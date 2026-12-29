@@ -180,7 +180,7 @@ impl fmt::Display for Ssrc {
 
 /// Strongly-typed RFC 5576 §4.2 `a=ssrc-group:<semantics>` token.
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::InspectLabel)]
-#[inspect(table = "sdp.ssrc_group", spec = media_standards::RFC5576, clause = "4.2")]
+#[inspect(table = "sdp.ssrc_group", ascii_case_insensitive, spec = media_standards::RFC5576, clause = "4.2")]
 pub enum SsrcGroupSemantics {
     /// RFC 5576 / RFC 4588 §8.6 Flow Identification (`FID`, primary + RTX SSRC pair).
     #[inspect(value = "FID", label = "FID")]
@@ -399,6 +399,29 @@ mod tests {
             );
             assert!(!report.tree.diagnostics.is_empty());
             assert!(!format!("{err:?}").contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn group_semantics_resolve_assigned_tokens_and_keep_extensions_unassigned() {
+        use wire_codec::{SyntaxValue, ValueKey};
+
+        for (raw, key) in [
+            ("fId", Some("FID")),
+            ("FeC", Some("FEC")),
+            ("Sim", None),
+            ("foo", None),
+        ] {
+            let input = format!("{raw} 7 8");
+            let report = SsrcGroup::inspect_text(&input);
+            assert_eq!(report.parsed.unwrap(), input.parse().unwrap());
+            let field = report.tree.find_by_path("semantics").unwrap();
+            assert_eq!(&input[field.span.byte_range()], raw);
+            assert!(matches!(&field.value, SyntaxValue::Text(value) if value == raw));
+            assert_eq!(
+                field.value_info().map(|row| row.key),
+                key.map(ValueKey::Text)
+            );
         }
     }
 

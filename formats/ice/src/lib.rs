@@ -384,6 +384,39 @@ mod tests {
     }
 
     #[test]
+    fn uri_tokens_match_ascii_case_without_changing_the_requested_transport() {
+        use wire_codec::{SyntaxValue, ValueKey};
+
+        let input = "TuRnS:example.test?transport=UdP";
+        let report = IceServerConfig::inspect_text(input);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, IceServerConfig::parse_entry(input).unwrap());
+        assert_eq!(parsed.wire_transport().unwrap(), IceWireTransport::Dtls);
+        for (path, raw, key) in [
+            ("ice_server.url.scheme", "TuRnS", "turns"),
+            ("ice_server.url.parameter[0].transport", "UdP", "udp"),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(&input[node.span.byte_range()], raw);
+            assert!(matches!(&node.value, SyntaxValue::Text(value) if value == raw));
+            assert_eq!(node.value_info().unwrap().key, ValueKey::Text(key));
+        }
+        let input = r#"<turn:example.test>; ReL="ice-server"; CrEdEnTiAl="PRIVATE""#;
+        let report = IceLinkHeader::inspect_text(input);
+        assert!(report.parsed.unwrap().links[0].has_rel("ice-server"));
+        let field = report
+            .tree
+            .find_by_path("ice_link_header.links[0].params[1].name")
+            .unwrap();
+        assert_eq!(&input[field.span.byte_range()], "CrEdEnTiAl");
+        assert_eq!(
+            field.value_info().unwrap().key,
+            ValueKey::Text("credential")
+        );
+        assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+    }
+
+    #[test]
     fn inspection_distinguishes_uri_tokens_from_resolved_transport() {
         let report = IceServerConfig::inspect_text("turns:example.test?transport=udp");
         assert_eq!(

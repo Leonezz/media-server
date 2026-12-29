@@ -32,13 +32,13 @@ macro_rules! header_names {
             const TABLE: &'static wire_codec::ValueTable = {
                 use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
 
-                static TABLE: ValueTable = ValueTable::new(
+                static TABLE: ValueTable = ValueTable::new_ascii_case_insensitive(
                     "rtsp.header_name",
                     &[
                         media_standards::RFC7826.reference(RefRole::ValueTable, Some("18")),
                         media_standards::RFC2326.reference(RefRole::ValueTable, Some("12")),
                     ],
-                    &ValueTable::sorted([$(ValueInfo {
+                    &ValueTable::sorted_ascii_case_insensitive([$(ValueInfo {
                         key: ValueKey::Text(header_names::$name),
                         label: header_names::$name,
                         summary: None,

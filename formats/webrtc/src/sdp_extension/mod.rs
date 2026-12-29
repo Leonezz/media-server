@@ -301,6 +301,72 @@ mod tests {
     }
 
     #[test]
+    fn case_matching_follows_the_attribute_grammar_and_keeps_source_tokens() {
+        use wire_codec::{SyntaxTree, SyntaxValue, ValueKey};
+
+        let check =
+            |tree: &SyntaxTree, source: &str, path: &str, raw: &str, key: Option<&'static str>| {
+                let field = tree.find_by_path(path).unwrap();
+                assert_eq!(&source[field.span.byte_range()], raw);
+                assert!(matches!(&field.value, SyntaxValue::Text(value) if value == raw));
+                assert_eq!(
+                    field.value_info().map(|row| row.key),
+                    key.map(ValueKey::Text)
+                );
+            };
+        let input = "f 1 TcP 123 192.0.2.1 9 typ HoSt tcptype AcTiVe";
+        let report = Candidate::inspect_text(input);
+        assert_eq!(report.parsed.unwrap(), input.parse().unwrap());
+        for (path, raw, key) in [
+            ("transport", "TcP", "TCP"),
+            ("candidate_type", "HoSt", "host"),
+            ("tcp_type", "AcTiVe", "active"),
+        ] {
+            check(&report.tree, input, path, raw, Some(key));
+        }
+        let input = "f 1 Future 123 192.0.2.1 9 typ HoSt2";
+        let report = Candidate::inspect_text(input);
+        assert!(report.parsed.is_ok());
+        check(&report.tree, input, "transport", "Future", None);
+        check(&report.tree, input, "candidate_type", "HoSt2", None);
+
+        let input = "SHA-256 AA:BB";
+        let report = Fingerprint::inspect_text(input);
+        assert_eq!(report.parsed.unwrap().hash_func, "sha-256");
+        check(&report.tree, input, "hash_func", "SHA-256", Some("sha-256"));
+
+        let input = "7/SeNdOnLy urn:ietf:params:rtp-hdrext:sdes:mid";
+        let report = ExtMap::inspect_text(input);
+        assert_eq!(report.parsed.unwrap(), input.parse().unwrap());
+        check(
+            &report.tree,
+            input,
+            "direction",
+            "SeNdOnLy",
+            Some("sendonly"),
+        );
+        for (raw, key) in [("ls", "LS"), ("fId", "FID"), ("bUnDlE", "BUNDLE")] {
+            let input = format!("{raw} A b");
+            let report = Group::inspect_text(&input);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(parsed, input.parse().unwrap());
+            assert_eq!(parsed.semantics, raw);
+            assert_eq!(parsed.mids, ["A", "b"]);
+            check(&report.tree, &input, "semantics", raw, Some(key));
+        }
+
+        // RFC 8851 §10 and RFC 8853 §5.1 use case-sensitive ABNF literals.
+        let input = "h SeNd";
+        let report = Rid::inspect_text(input);
+        assert_eq!(report.parsed.unwrap().direction, RidDirection::Send);
+        check(&report.tree, input, "direction", "SeNd", None);
+        let input = "SeNd h";
+        let report = Simulcast::inspect_text(input);
+        assert_eq!(report.parsed.unwrap().send.len(), 1);
+        check(&report.tree, input, "direction", "SeNd", None);
+    }
+
+    #[test]
     fn full_sdp_preserves_case_and_offsets_in_delegated_webrtc_attributes() {
         use super::rfc8841::WebRtcSdpInspector;
         use wire_codec::{TextInspectWith, ValueKey};

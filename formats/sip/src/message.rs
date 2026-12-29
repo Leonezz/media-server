@@ -2,9 +2,7 @@
 
 use std::fmt;
 
-use wire_codec::{
-    FieldSpec, InspectLabel, StructSchema, TextCursor, TextInspect, ValueKey, WireSchema,
-};
+use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, ValueKey, WireSchema};
 
 use crate::{
     errors::{SipFormatError, SipFormatResult},
@@ -79,36 +77,10 @@ sip_methods! {
     Options = "OPTIONS",
 }
 
-// Only grammars with ASCII-insensitive tokens use this projection. Keep
-// unknown extensions verbatim and never change the parser's input or span.
-pub(super) fn ascii_code<'a, C: TextCursor<'a>>(field: FieldSpec, token: &'a str) -> &'a str {
-    if C::TRACING
-        && let Some(table) = field.descriptor().semantics.values
-        && table.lookup_text(token).is_none()
-    {
-        for entry in table.entries() {
-            if let ValueKey::Text(key) = entry.key
-                && key.eq_ignore_ascii_case(token)
-            {
-                return key;
-            }
-        }
-    }
-    token
-}
-
-fn record_name<'a, C: TextCursor<'a>>(
-    c: &mut C,
-    field: FieldSpec,
-    raw: &'a str,
-) -> SipFormatResult<()> {
-    c.try_map_token(field, raw, ascii_code::<C>(field, raw), |_| Ok(()))
-}
-
-// RFC 3261 section 20 names and the compact spellings from 25.1.
+// RFC 3261 §7.3.1 governs field names, including compact spellings from §25.1.
 // A later extension stays visible as an unrecognized token.
 wire_codec::value_table! {
-    HeaderName, "sip.header_name", media_standards::RFC3261, "25.1",
+    HeaderName, "sip.header_name", media_standards::RFC3261, "25.1", ascii_case_insensitive,
     [
         (Text("Accept"), Assigned, "Accept", "Media types acceptable in the response."),
         (Text("Accept-Encoding"), Assigned, "Accept-Encoding", "Content codings acceptable in the response."),
@@ -285,7 +257,7 @@ macro_rules! sip_tokens {
         impl wire_codec::InspectValues for $ty {
             const TABLE: &'static wire_codec::ValueTable = {
                 use wire_codec::{RefRole, ValueInfo, ValueStatus, ValueTable};
-                static TABLE: ValueTable = ValueTable::new($name, &[], &[
+                static TABLE: ValueTable = ValueTable::new_ascii_case_insensitive($name, &[], &[
                     $(ValueInfo {
                         key: ValueKey::Text($ty::$symbol),
                         label: $ty::$symbol,
@@ -312,7 +284,7 @@ sip_tokens! {
 }
 
 wire_codec::value_table! {
-    ViaTransport, "sip.via_transport", media_standards::RFC3261, "25.1",
+    ViaTransport, "sip.via_transport", media_standards::RFC3261, "25.1", ascii_case_insensitive,
     [
         (Text("SCTP"), Assigned, "SCTP", "Stream Control Transmission Protocol."),
         (Text("TCP"), Assigned, "TCP", "Transmission Control Protocol."),
@@ -370,7 +342,7 @@ impl TextInspect for SipVia {
             .next()
             .filter(|t| !t.is_empty())
             .ok_or(SipFormatError::InvalidHeader { header: "Via" })?;
-        record_name(c, f.transport, transport_slice)?;
+        c.record_str(f.transport, transport_slice);
         let transport = transport_slice.to_ascii_uppercase();
         let rest_trimmed = rest.trim();
         let mut parts = rest_trimmed.split(';');
@@ -404,13 +376,13 @@ impl TextInspect for SipVia {
                     let key = k.trim();
                     let val = v.trim();
                     if key.eq_ignore_ascii_case(ViaParameter::BRANCH) {
-                        record_name(pc, f.name, key)?;
+                        pc.record_str(f.name, key);
                         branch = Some(pc.record_str(f.branch, val).to_owned());
                     } else if key.eq_ignore_ascii_case(ViaParameter::RECEIVED) {
-                        record_name(pc, f.name, key)?;
+                        pc.record_str(f.name, key);
                         received = Some(pc.record_str(f.received, val).to_owned());
                     } else if key.eq_ignore_ascii_case(ViaParameter::RPORT) {
-                        record_name(pc, f.name, key)?;
+                        pc.record_str(f.name, key);
                         let port = pc.try_map_uint_str(f.rport, val, |raw| {
                             let n = raw
                                 .parse::<u16>()
@@ -733,7 +705,7 @@ impl TextInspect for SipAuthHeader {
                 .ok_or(SipFormatError::InvalidHeader {
                     header: "Authorization",
                 })?;
-        record_name(c, f.scheme, scheme)?;
+        c.record_str(f.scheme, scheme);
         let mut out = Self {
             scheme: scheme.to_owned(),
             username: None,
@@ -850,7 +822,7 @@ impl SipAuthHeader {
         if key.is_empty() || key.contains(['"', ' ', '\t']) {
             return Err(invalid_auth_attribute());
         }
-        record_name(c, f.name, key)?;
+        c.record_str(f.name, key);
         let lower = key.to_ascii_lowercase();
         let (field, slot) = match lower.as_str() {
             AuthParameter::USERNAME => (f.username, &mut self.username),
@@ -1205,7 +1177,7 @@ impl SipMessage {
                 if name.is_empty() {
                     return Err(SipFormatError::InvalidHeader { header: "name" });
                 }
-                record_name(hc, f.name, name)?;
+                hc.record_str(f.name, name);
                 if is_content_length(name) {
                     content_length = Some(hc.try_map_checked_uint_str(
                         f.value,
@@ -1588,6 +1560,7 @@ mod field_tests {
                 .find_by_path(&format!("header[{i}].header_name"))
                 .unwrap();
             assert_eq!(&msg[node.span.byte_range()], raw);
+            assert!(matches!(&node.value, wire_codec::SyntaxValue::Text(value) if value == raw));
             assert_eq!(node.value_info().map(|r| r.label), label);
         }
         let len = report.tree.find_by_path("header[2].header_value").unwrap();
