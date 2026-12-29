@@ -283,6 +283,67 @@ fn field_preflight_distinguishes_incomplete_invalid_and_over_budget_submissions(
 }
 
 #[test]
+fn field_preflight_checks_the_active_sequence_and_both_slice_origins() {
+    let units = stream(Bytes::from_static(include_bytes!(
+        "../../../tests/fixtures/paff-fields-cabac.264"
+    )));
+    let pair = display_slices(&units).next().unwrap();
+    let [top, bottom] = pair[..] else {
+        panic!("expected one slice per field");
+    };
+    // Same slice headers with first_mb_in_slice changed from ue(0) to
+    // ue(1). The prefixes contain no usable entropy payload.
+    let later_top = Slice {
+        nal: &[0x65, 0x42, 0x21, 0x40, 0xdf, 0x0d, 0xb4, 0x2f],
+        ..top
+    };
+    let later_bottom = Slice {
+        nal: &[0x41, 0x46, 0x86, 0x39, 0xf6, 0x47, 0x25, 0xbb],
+        ..bottom
+    };
+    for slice in [later_top, later_bottom] {
+        let (header, _) = slice.parameters.parse_slice(slice.nal).unwrap();
+        assert_eq!(header.first_mb_in_slice, 1);
+    }
+    // Each field must supply its own origin, which can arrive late.
+    assert!(
+        check_picture_configuration([later_top, top, later_bottom, bottom].into_iter()).unwrap()
+    );
+    let mut changed = bottom.parameters.clone();
+    let (_, sps) = bottom.parameters.parse_slice(bottom.nal).unwrap();
+    let mut sps = sps.clone();
+    sps.gaps_in_frame_num_value_allowed_flag = !sps.gaps_in_frame_num_value_allowed_flag;
+    assert!(changed.observe(&sps.try_to_nalu().unwrap()));
+    let replaced = Slice {
+        parameters: &changed,
+        ..bottom
+    };
+    for slices in [[top, replaced], [later_top, bottom], [top, later_bottom]] {
+        let H264CodecError::SyntaxError(expected) = PictureTracker::default()
+            .push(0, slices.map(|s| s.parameters.parse_slice(s.nal)))
+            .unwrap_err()
+        else {
+            panic!("expected an inconsistent picture");
+        };
+        for error in [
+            check_picture_configuration(slices.into_iter()).unwrap_err(),
+            Decoder::default()
+                .decode(0, &slices, Capture::default(), || false)
+                .unwrap_err(),
+            Decoder::default()
+                .inspect(0, &slices, 1, Capture::default(), || false)
+                .parsed
+                .unwrap_err(),
+        ] {
+            let DecodeError::Header(H264CodecError::SyntaxError(cause)) = error else {
+                panic!("expected picture header error, got {error}");
+            };
+            assert_eq!(cause, expected);
+        }
+    }
+}
+
+#[test]
 fn a_failed_second_field_discards_the_first_and_cancellation_is_retryable() {
     let units = stream(Bytes::from_static(include_bytes!(
         "../../../tests/fixtures/paff-fields-cabac.264"

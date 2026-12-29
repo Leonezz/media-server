@@ -40,7 +40,7 @@ use self::{
 use crate::{
     errors::H264CodecError,
     nalu_header::NaluHeader,
-    picture::PictureTracker,
+    picture::{PictureSlices, PictureTracker},
     pps::Pps,
     slice::{SliceHeader, SliceType},
     sps::Sps,
@@ -169,19 +169,20 @@ fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<He
     Ok(Header { syntax, pps, sps })
 }
 
-impl Slice<'_> {
-    fn checked_header(self) -> Result<SliceHeader> {
+impl<'a> Slice<'a> {
+    fn checked_header(self) -> Result<Header<'a>> {
         let (syntax, sps) = self.parameters.parse_slice(self.nal)?;
         let header = resolve(self, syntax, sps)?;
         Geometry::from_sps(sps)?;
-        Ok(header.syntax)
+        Ok(header)
     }
 
     /// Check the tools and picture format selected by this slice without
     /// allocating a picture, consuming entropy data or changing the DPB.
     /// Return the independently coded field, if one must be paired.
     pub fn check_configuration(self) -> Result<Option<crate::picture::Parity>> {
-        Ok(self.checked_header()?.bottom_field_flag.map(|bottom| {
+        let syntax = self.checked_header()?.syntax;
+        Ok(syntax.bottom_field_flag.map(|bottom| {
             if bottom {
                 crate::picture::Parity::Bottom
             } else {
@@ -198,32 +199,38 @@ enum PictureLayout {
 }
 
 // Preflight streams owned headers, while reconstruction already has the
-// parsed headers and entropy cursors. Only the first slice of each field
-// needs to be retained to decide the boundary.
-fn picture_layout<H: Borrow<SliceHeader>>(
+// parsed headers and entropy cursors. Check each slice's active SPS and
+// keep separate origin and marking checks for the two fields.
+fn picture_layout<'a, H: Borrow<Header<'a>>>(
     mut headers: impl Iterator<Item = Result<H>>,
 ) -> Result<PictureLayout> {
     let first = headers
         .next()
         .ok_or(DecodeError::Invalid("empty access unit"))??;
     let first = first.borrow();
+    let mut group = PictureSlices::try_new(&first.syntax, first.sps)?;
     for (i, next) in headers.by_ref().enumerate() {
         let next = next?;
         let second = next.borrow();
-        if first.same_picture(second) {
+        if group.try_add(&second.syntax, second.sps)? {
             continue;
         }
-        if !first.complementary_field(second) {
+        if !group.check_complement(&second.syntax, second.sps)? {
             return Err(DecodeError::MultiplePictures);
         }
+        let mut group = PictureSlices::try_new(&second.syntax, second.sps)?;
         for rest in headers {
-            if !second.same_picture(rest?.borrow()) {
+            let rest = rest?;
+            let rest = rest.borrow();
+            if !group.try_add(&rest.syntax, rest.sps)? {
                 return Err(DecodeError::MultiplePictures);
             }
         }
+        group.finish()?;
         return Ok(PictureLayout::FieldPair { second: i + 1 });
     }
-    Ok(if first.field_pic_flag == Some(true) {
+    group.finish()?;
+    Ok(if first.syntax.field_pic_flag == Some(true) {
         PictureLayout::SingleField
     } else {
         PictureLayout::Frame
@@ -339,7 +346,7 @@ impl Decoder {
             headers.push((parsed, plain));
         }
 
-        let split = match picture_layout(headers.iter().map(|(h, _)| Ok(&h.syntax)))? {
+        let split = match picture_layout(headers.iter().map(|(h, _)| Ok(h)))? {
             PictureLayout::Frame => None,
             PictureLayout::SingleField => return Err(Invalid("missing complementary field")),
             PictureLayout::FieldPair { second } => Some(second),

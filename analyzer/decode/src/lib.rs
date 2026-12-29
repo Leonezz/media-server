@@ -854,6 +854,47 @@ mod tests {
     }
 
     #[test]
+    fn rtp_field_preflight_rejects_an_incompatible_sps_or_missing_bottom_origin() {
+        use analyzer_core::FrameId;
+        use wire_codec::nalu::find_annexb_nalu_ranges;
+
+        let stream = include_bytes!("../../../codec/h264/tests/fixtures/paff-fields-cabac.264");
+        let nals: Vec<_> = find_annexb_nalu_ranges(stream)
+            .take(6)
+            .map(|(_, range)| &stream[range])
+            .collect();
+        // Repeat SPS 0 between fields, then change only its frame_num gap
+        // policy. The other damaged case starts the bottom field at MB 1.
+        let mut changed = nals[0].to_vec();
+        changed[5] ^= 0x02;
+        let later = &[0x41, 0x46, 0x86, 0x39, 0xf6, 0x47, 0x25, 0xbb];
+        let id = FrameId(0);
+        let mut video = crate::playback().video();
+        for (sps, bottom, valid) in [
+            (nals[0], nals[5], true),
+            (&changed, nals[5], false),
+            (nals[0], later, false),
+        ] {
+            let [start, end] = fu_a(nals[4]);
+            for top in [&[nals[4]][..], &[&start[..], &end[..]]] {
+                let packets = [&[nals[0], nals[1]][..], top, &[sps, bottom]].concat();
+                let session =
+                    rtp_capture(packets.iter().enumerate().map(|(i, &payload)| {
+                        (1, i as u16, 90_000, i + 1 == packets.len(), payload)
+                    }));
+                assert_eq!(session.frames.len(), 1);
+                assert!(!session.frames[0].is_corrupted);
+                assert_eq!(
+                    session.picture_references(id).is_some(),
+                    valid && top.len() == 1
+                );
+                assert_eq!(video.supports_thumbnail(&session, id), valid);
+                assert_eq!(video.decode_frame(&session, id).frame().is_some(), valid);
+            }
+        }
+    }
+
+    #[test]
     fn rtp_stap_a_needs_an_idr_to_start_a_new_gop() {
         use analyzer_core::FrameId;
         use tokio_util::bytes::BufMut;
