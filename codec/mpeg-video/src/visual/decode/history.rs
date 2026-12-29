@@ -127,7 +127,7 @@ impl History {
 }
 
 pub(super) struct Between<'a> {
-    pub(super) past: &'a Image,
+    pub(super) past: &'a Arc<Image>,
     pub(super) future: &'a Image,
     vectors: &'a Vectors,
     pub(super) time: Times,

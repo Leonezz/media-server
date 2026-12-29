@@ -309,3 +309,129 @@ fn direct_fields_scale_in_frame_units_before_converting_the_two_directions() {
         }
     }
 }
+
+#[test]
+fn all_implicit_b_pictures_share_validated_reference_storage() {
+    let mut d = decoder(&rectangular_vol(8, 32, 16, false, false));
+    let past = d.decode(FIRST, || false).unwrap();
+    d.decode(&b"\0\0\x01\xb6\x57\xc0\xce"[..], || false)
+        .unwrap();
+    let sample = b"\0\0\x01\xb6\x93\x81\x92";
+    for suffix in [&[0][..], &[0, 0], END] {
+        let bad = [&sample[..], suffix].concat();
+        assert!(d.decode(&bad[..], || false).is_err());
+    }
+    let frame = d.decode(&sample[..], || false).unwrap();
+    assert_eq!(frame.header().vop_coding_type, CodingType::Bidirectional);
+    for plane in [Luma, Cb, Cr] {
+        let mut rows = frame.visible_rows(plane);
+        assert!(std::ptr::eq(
+            rows.next().unwrap(),
+            past.visible_rows(plane).next().unwrap()
+        ));
+    }
+    bar(&frame, 8);
+}
+
+#[test]
+fn a_leading_implicit_run_is_filled_only_after_the_first_valid_explicit_motion() {
+    let mut d = decoder(&rectangular_vol(8, 32, 16, false, true));
+    d.decode(FIRST, || false).unwrap();
+    let mut p = predictive::prefix(1, false);
+    p.extend([(1, 1), (4, 7), (2, 3)]);
+    d.decode(&syntax(0xb6, &p)[..], || false).unwrap();
+    let mut bits = prefix(1, 1, false, 3);
+    bits.extend([(1, 0), (18, 1), (1, 1), (5, 3), (1, 0)]);
+    let mut bad = bits.clone();
+    bad.extend([(2, 1), (1, 1), (13, 4), (1, 1)]); // invalid dx
+    let error = d.decode(&syntax(0xb6, &bad)[..], || false).unwrap_err();
+    assert_eq!(
+        error.diagnostic().unwrap().code(),
+        "mpeg_video.motion_range"
+    );
+    bits.extend([(2, 1), (4, 1), (13, 5), (1, 1)]); // forward dx=-32
+    let sample = syntax(0xb6, &bits);
+    let mut checks = 0;
+    assert!(matches!(
+        d.decode(&sample[..], || {
+            checks += 1;
+            checks == 4 // during the deferred copy
+        }),
+        Err(VideoError::Cancelled)
+    ));
+    let frame = d.decode(&sample[..], || false).unwrap();
+    for row in frame.visible_rows(Luma) {
+        assert_eq!(&row[..8], &[128; 8]);
+        assert_eq!(&row[8..16], &[32; 8]);
+        assert_eq!(&row[16..], &row[..16]);
+    }
+}
+
+#[test]
+fn first_direct_or_skipped_macroblock_resets_predictors_on_a_new_row() {
+    // FFmpeg I, 32x32 at 8 Hz, -q:v 3. Each macroblock starts with
+    // eight columns of 128 followed by eight of 32.
+    let raw = b"\0\0\x01\xb6\x11\x81\xc6\xc1\x3e\xdf\xc6\x0e\x00\x4f\xb7\xf1\xb6\xdf\xc6\xdb\x7e";
+    for skipped in [false, true] {
+        let mut d = decoder(&rectangular_vol(8, 32, 32, false, false));
+        let past = d.decode(&raw[..], || false).unwrap();
+        let mut p = predictive::prefix(1, false);
+        for index in 0..4 {
+            if index == 2 && skipped {
+                p.push((1, 1));
+            } else {
+                p.extend([(4, 7), (2, 3)]);
+            }
+        }
+        d.decode(&syntax(0xb6, &p)[..], || false).unwrap();
+        let mut bits = prefix(1, 1, false, 3);
+        bits.extend([(1, 1), (2, 1), (2, 1), (5, 5), (5, 5)]); // interpolate dx=+2
+        if !skipped {
+            bits.push((1, 1));
+        }
+        bits.extend([(2, 1), (2, 1), (4, 15)]); // zero differences
+        let frame = d.decode(&syntax(0xb6, &bits)[..], || false).unwrap();
+        for (y, (row, source)) in frame
+            .visible_rows(Luma)
+            .zip(past.visible_rows(Luma))
+            .enumerate()
+        {
+            if y < 16 {
+                assert_eq!(&row[16..31], &source[17..]);
+            } else {
+                assert_eq!(row, source);
+            }
+        }
+    }
+}
+
+#[test]
+fn quarter_sample_direct_and_field_interpolation_have_different_filter_supports() {
+    // 32x16 at 8 Hz. Independent FFmpeg and Xvid reconstructions.
+    // Direct scales one future +1/2 MV into two +1/4 and -1/4
+    // predictions filtered in 8x8 blocks. Field vectors use 16x8.
+    for (vol, first, future, b, edge) in [
+        (
+            &b"\0\0\x01\x20\x08\xd4\x8d\x08\x00\x45\x01\x04\x02\x14\x38\x3f"[..],
+            FIRST,
+            &b"\0\0\x01\xb6\x55\xb9\x4b\x96"[..],
+            EARLY,
+            [132, 124, 136, 103, 32, 32, 33],
+        ),
+        (
+            &b"\0\0\x01\x20\x08\xd4\x8d\x08\x00\x45\x01\x04\x02\x1c\x38\x3f"[..],
+            &b"\0\0\x01\xb6\x11\x80\x71\x98\x27\xdb\xf8\xcd\xb7\xef"[..],
+            &b"\0\0\x01\xb6\x55\xbc\x52\xee"[..],
+            &b"\0\0\x01\xb6\x93\x88\x64\xad\x55\x55\x5f"[..],
+            [130, 125, 134, 104, 26, 35, 31],
+        ),
+    ] {
+        let mut d = decoder(vol);
+        d.decode(first, || false).unwrap();
+        d.decode(future, || false).unwrap();
+        let frame = d.decode(b, || false).unwrap();
+        for row in frame.visible_rows(Luma) {
+            assert_eq!(row[4..11], edge);
+        }
+    }
+}

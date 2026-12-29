@@ -9,13 +9,13 @@ use super::{
 use crate::{
     VideoError, VideoResult,
     error::invalid,
-    raster::{Parity, Rounding},
+    raster::{Image, Parity, Rounding},
     visual::{
         CodedPlane,
         picture::{BMotion, Directions, Macroblock, MacroblockType, MotionVector},
     },
 };
-use std::num::NonZeroU8;
+use std::{num::NonZeroU8, sync::Arc};
 
 struct Predictor {
     fcode: NonZeroU8,
@@ -78,6 +78,14 @@ impl<'a> Bidirectional<'a> {
         Ok(matches!(self.pair.colocated(index)?, Colocated::Skipped))
     }
 
+    pub(super) fn repeated_image(&self) -> Arc<Image> {
+        Arc::clone(self.pair.past)
+    }
+
+    pub(super) fn repeat(&self) -> Prediction<'a> {
+        Prediction::Single(self.pair.past, Motion::Frame(Vector::ZERO), Rounding::Up)
+    }
+
     pub(super) fn finish(self) -> Update {
         self.pair.finish()
     }
@@ -95,11 +103,7 @@ impl<'a> Bidirectional<'a> {
         let past = self.pair.past;
         let future = self.pair.future;
         if mb.kind() == MacroblockType::CoLocatedSkip {
-            return Ok(Prediction::Single(
-                past,
-                Motion::Frame(Vector::ZERO),
-                Rounding::Up,
-            ));
+            return Ok(self.repeat());
         }
         let header = mb
             .bidirectional()
