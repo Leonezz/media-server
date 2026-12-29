@@ -585,6 +585,7 @@ impl<'a> RbspBitReader<'a> {
             &self.ebsp[self.next_idx..],
             self.zeros_run,
             self.bits_left,
+            |_| {},
         )
     }
 

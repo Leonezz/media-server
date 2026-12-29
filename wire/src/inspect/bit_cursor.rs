@@ -382,12 +382,15 @@ impl<R: BitRead + ?Sized> BitCursor for BitReadCursor<'_, R> {}
 
 pub trait TracedBitSource: BitRead {
     const BIT_ORDER: BitOrder;
-    /// Streaming readers stop at the actual failed read, which may be the
-    /// end of a bounded child rather than the end of its enclosing stream.
-    const CONSUMES_ON_EOF: bool = false;
 
     fn wire_pos(&self, base_byte: u32) -> BitPos;
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32);
+
+    /// Locate the end of a failed read and record any escape bytes it
+    /// encompassed, even if a length check left the source untouched.
+    fn trace_eof(&self, base_byte: u32, _escapes: &mut Vec<u32>) -> (BitPos, u32) {
+        self.eof_pos(base_byte)
+    }
 
     /// Exclusive physical byte bound for table lookups. A source with byte
     /// escapes can answer without measuring its remaining logical length.

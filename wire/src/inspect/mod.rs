@@ -1394,6 +1394,89 @@ mod tests {
     }
 
     #[test]
+    fn sub_bits_alignment_never_invents_padding_at_eof() {
+        for used in [3u32, 5] {
+            let f = SubScopeTest::F;
+            let mut c =
+                InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0xbf]));
+            let parsed = c.msb_bits(f.bits, 1, |b| {
+                b.sub_bits(f.sub, 5, |b| {
+                    b.u8_bits(f.field, used)?;
+                    b.align_byte(RawIdentPkt::F.pad);
+                    b.align_byte(RawIdentPkt::F.pad);
+                    Ok::<_, WireCodecError>(())
+                })?;
+                b.u8_bits(RawIdentPkt::F.tail, 3)
+            });
+            let report = c.finish(parsed);
+            assert_eq!(report.parsed.unwrap(), 7);
+            let pads = report
+                .tree
+                .nodes
+                .iter()
+                .filter(|n| n.meaning.as_deref() == Some("byte_alignment"))
+                .map(|n| n.span.effective_bits)
+                .collect::<Vec<_>>();
+            assert_eq!(pads, if used == 5 { vec![] } else { vec![2] });
+        }
+    }
+
+    #[test]
+    fn rbsp_failed_byte_preflight_preserves_escapes_and_cursor() {
+        use crate::BitRead;
+        let f = SubScopeTest::F;
+        let data = Bytes::from_static(&[0xaa, 0, 0, 3, 1, 0, 0, 3, 2]);
+        let mut c = InspectByteReader::new_root(SubScopeTest::SCHEMA.root, data.clone());
+        c.u8(f.field).unwrap();
+        let result = c.rbsp_bits(f.bits, 4, |b| {
+            b.u8_bits(f.field, 8)?;
+            b.scope(f.sub, |b| {
+                b.byte_field(
+                    IntegerCodes::F.residual,
+                    |r| r.read_bytes_vec(4),
+                    |_, _| (SyntaxValue::Group, None),
+                )
+            })
+        });
+        let report = c.finish(result);
+        assert!(matches!(
+            report.parsed,
+            Err(WireCodecError::UnexpectedEof { .. })
+        ));
+        for (path, effective) in [
+            ("bits", 24),
+            ("bits.sub", 16),
+            ("bits.sub.residual", 16),
+            ("", 32),
+        ] {
+            let span = report.tree.find_by_path(path).unwrap().span;
+            assert_eq!(span.end, BitPos::from_byte(5));
+            assert_eq!(span.effective_bits, effective, "{path}");
+        }
+        assert_eq!(report.tree.ebsp_escapes, [3]);
+        let (report, mut source) =
+            inspect_rbsp_prefix(SubScopeTest::SCHEMA.root, &data[1..], |b| {
+                b.u8_bits(f.field, 8)?;
+                b.with_rbsp_bytes(2, |b| {
+                    b.byte_field(
+                        IntegerCodes::F.residual,
+                        |r| r.read_bytes_vec(4),
+                        |_, _| (SyntaxValue::Group, None),
+                    )
+                })
+            });
+        assert!(matches!(
+            report.parsed,
+            Err(WireCodecError::UnexpectedEof { .. })
+        ));
+        assert_eq!(report.tree.ebsp_escapes, [2]);
+        let root = report.tree.find_by_path("").unwrap().span;
+        assert_eq!(root.end, BitPos::from_byte(4));
+        assert_eq!(root.effective_bits, 24);
+        assert_eq!(source.read_bytes_vec(5).unwrap(), [0, 1, 0, 0, 2]);
+    }
+
+    #[test]
     fn sub_bits_bounds_truncation_inside_all_enclosing_scopes() {
         fn read(b: &mut impl MsbBitCursor) -> crate::WireCodecResult<u8> {
             let f = SubScopeTest::F;

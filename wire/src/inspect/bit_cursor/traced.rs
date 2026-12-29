@@ -92,7 +92,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
     ) -> WireCodecResult<(T, BitSpan)> {
         if self.options.is_none() {
             let result = read_fn(&mut self.source);
-            if !S::CONSUMES_ON_EOF && matches!(result, Err(WireCodecError::UnexpectedEof { .. })) {
+            if matches!(result, Err(WireCodecError::UnexpectedEof { .. })) {
                 self.truncated_end = Some(self.source.eof_pos(self.base_byte).0);
             }
             return result.map(|val| (val, BitSpan::default()));
@@ -107,7 +107,8 @@ impl<S: TracedBitSource> InspectBitReader<S> {
 
         let truncated = matches!(result, Err(WireCodecError::UnexpectedEof { .. }));
         let (end, end_logical) = if truncated {
-            self.source.eof_pos(self.base_byte)
+            self.source
+                .trace_eof(self.base_byte, self.builder.ebsp_escapes_mut())
         } else {
             (
                 self.source.wire_pos(self.base_byte),
@@ -551,7 +552,7 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
             self.source.byte_align();
             return;
         }
-        if !self.source.is_byte_aligned() {
+        if !self.source.is_byte_aligned() && self.source.has_bits(1) {
             self.source
                 .prepare_field_start(self.base_byte, self.builder.ebsp_escapes_mut());
             let start = self.source.wire_pos(self.base_byte);
