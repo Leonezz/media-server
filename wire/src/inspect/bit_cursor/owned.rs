@@ -171,6 +171,18 @@ impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
 impl<B: AsRef<[u8]>> BitCursor for OwnedMsbBitReader<B> {}
 
 impl<B: AsRef<[u8]>> MsbBitCursor for OwnedMsbBitReader<B> {
+    #[inline]
+    fn peek_bits(&self, count: u32) -> WireCodecResult<u64> {
+        // Borrow even a non-Clone buffer. The probe inherits the exact bit
+        // window, including an end in the middle of a physical byte.
+        OwnedMsbBitReader {
+            buf: self.buf.as_ref(),
+            bit_pos: self.bit_pos,
+            window: self.window.clone(),
+        }
+        .read_bits(count)
+    }
+
     fn sub_bits<Sc, T, E, F>(&mut self, _scope: Sc, bit_len: usize, read: F) -> Result<T, E>
     where
         Sc: ScopeTarget,
