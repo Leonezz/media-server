@@ -153,13 +153,16 @@ impl MediaProgress {
     }
 }
 
-/// A picture buffered until timeline or stream EOF still belongs to the
-/// response that carried it. Preserve its original overlap and switch gates
-/// separately from the latest committed media positions.
+/// State that follows a TS demuxer across response boundaries. A buffered
+/// VVC picture keeps its own overlap gates. AVC and HEVC configurations
+/// stay staged until a picture names their exact publication packet.
 #[derive(Default)]
 pub struct MpegTsVideoTail {
     after: Option<VideoProgress>,
     switch_entry: Option<i128>,
+    // A configuration may be complete long before its first timed picture.
+    // Keep only the latest, with the original frame sequence for lineage.
+    configuration: Option<(u64, SequencedMediaFrame)>,
 }
 
 /// Only compare against positions committed *before* this response. A response
@@ -259,10 +262,22 @@ impl<'a> SegmentContinuation<'a> {
         }
     }
 
-    fn stage_inband_config(&mut self, item: SequencedMediaFrame) -> Result<(), Mp4AdapterError> {
+    fn stage_inband_config(
+        &mut self,
+        item: SequencedMediaFrame,
+        video_config_packet: Option<u64>,
+    ) -> Result<(), Mp4AdapterError> {
         match item.frame {
             MediaFrame::VideoConfig { timestamp_nano, .. } => {
                 let _ = shift_timestamp_ns(timestamp_nano, self.timestamp_shift_ns)?;
+                if let Some(tail) = &mut self.ts_tail {
+                    if let Some(packet) = video_config_packet {
+                        self.pending_inband_video_cfg = None;
+                        tail.configuration = Some((packet, item));
+                        return Ok(());
+                    }
+                    tail.configuration = None;
+                }
                 self.pending_inband_video_cfg = Some(item);
             }
             MediaFrame::AudioConfig { timestamp_nano, .. } => {
@@ -272,6 +287,21 @@ impl<'a> SegmentContinuation<'a> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn take_video_config(
+        &mut self,
+        video_config_packet: Option<u64>,
+    ) -> Option<SequencedMediaFrame> {
+        let staged = self
+            .ts_tail
+            .as_deref_mut()
+            .and_then(|tail| tail.configuration.take());
+        if let Some((packet, config)) = staged {
+            // A PMT can reassign even the same PID to a new parameter table.
+            return (Some(packet) == video_config_packet).then_some(config);
+        }
+        self.pending_inband_video_cfg.take()
     }
 
     #[cfg(test)]
@@ -689,7 +719,7 @@ impl TrackResponse<'_> {
         let trailing_discontinuity = self.demux.take_discontinuity() && !audio_only;
 
         let in_mdat = self.demux.last_batch_in_mdat();
-        let after_disc = self.demux.last_batch_after_discontinuity();
+        let ts_frames = self.demux.last_batch_ts_frames();
         let active = self.continuation.active();
         let saved_pending = (
             self.continuation.pending,
@@ -702,7 +732,8 @@ impl TrackResponse<'_> {
         let raw_batch = out.split_off(initial);
 
         for (rel_idx, mut item) in raw_batch.into_iter().enumerate() {
-            if after_disc.get(rel_idx).copied().unwrap_or(false) && !audio_only {
+            let ts = ts_frames.get(rel_idx).copied().unwrap_or_default();
+            if ts.after_discontinuity && !audio_only {
                 *self.awaiting_video_keyframe = true;
             }
             let from_mdat = in_mdat.get(rel_idx).copied().unwrap_or(false);
@@ -712,7 +743,10 @@ impl TrackResponse<'_> {
                     MediaFrame::VideoConfig { .. } | MediaFrame::AudioConfig { .. }
                 )
             {
-                if let Err(err) = self.continuation.stage_inband_config(item) {
+                if let Err(err) = self
+                    .continuation
+                    .stage_inband_config(item, ts.video_config_packet)
+                {
                     (
                         self.continuation.pending,
                         self.continuation.switch_entered,
@@ -769,7 +803,9 @@ impl TrackResponse<'_> {
             }
             match &item.frame {
                 MediaFrame::Video { .. } => {
-                    if let Some(mut cfg_item) = self.continuation.pending_inband_video_cfg.take() {
+                    if let Some(mut cfg_item) =
+                        self.continuation.take_video_config(ts.video_config_packet)
+                    {
                         cfg_item
                             .frame
                             .set_decode_timestamp_ns(item.frame.get_decode_timestamp_ns());
@@ -795,7 +831,7 @@ impl TrackResponse<'_> {
                 *self.awaiting_video_keyframe = false;
             }
         }
-        if trailing_discontinuity && !after_disc.iter().any(|&flag| flag) {
+        if trailing_discontinuity && !ts_frames.iter().any(|frame| frame.after_discontinuity) {
             *self.awaiting_video_keyframe = true;
         }
         if self.continuation.active() {
@@ -955,12 +991,12 @@ mod tests {
         cfg_item.frame.set_decode_timestamp_ns(500_000_000);
         let mut progress = MediaProgress::default();
         let mut cont = SegmentContinuation::resume_at(&mut progress, 250_000_000);
-        cont.stage_inband_config(cfg_item.clone()).unwrap();
+        cont.stage_inband_config(cfg_item.clone(), None).unwrap();
         assert!(cont.pending_inband_video_cfg.is_some());
 
         for bad_shift in [i128::MAX, i128::MIN, i128::from(u64::MAX)] {
             let mut cont = SegmentContinuation::resume_at(&mut progress, bad_shift);
-            assert!(cont.stage_inband_config(cfg_item.clone()).is_err());
+            assert!(cont.stage_inband_config(cfg_item.clone(), None).is_err());
             assert!(cont.pending_inband_video_cfg.is_none());
         }
     }

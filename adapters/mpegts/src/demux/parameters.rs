@@ -41,6 +41,8 @@ const MAX_DECISIONS: usize = 4096;
 
 pub(super) struct VideoChanges {
     enabled: bool,
+    /// A validated installation or repeat, independent of trace retention.
+    pub(super) accepted: bool,
     pub(super) entries: Vec<ParameterNal>,
     pub(super) omitted: ParameterOmissions,
 }
@@ -49,6 +51,7 @@ impl VideoChanges {
     pub(super) fn new(enabled: bool) -> Self {
         Self {
             enabled,
+            accepted: false,
             entries: Vec::new(),
             omitted: ParameterOmissions::default(),
         }
@@ -88,6 +91,7 @@ impl VideoChanges {
             table.insert(key.id, bytes);
             ParameterEffect::Installed(key)
         };
+        self.accepted = true;
         self.record(ordinal, range, effect);
         effect.changed()
     }

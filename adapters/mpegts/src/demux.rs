@@ -257,6 +257,10 @@ pub enum PsiEvent {
 pub struct DemuxedFrame {
     pub frame: MediaFrame,
     pub pid: Pid,
+    /// First TS packet of the PES that published this AVC/HEVC configuration.
+    /// Following pictures name the same packet until the selected table changes
+    /// configuration. This identity is local to the demuxer.
+    pub video_config_packet: Option<u64>,
     pub pts_ticks_rel: u64,
     pub dts_ticks_rel: u64,
     pub is_inband_config: bool,
@@ -386,6 +390,7 @@ impl PesBuffer {
     fn video_frame(
         &self,
         pid: Pid,
+        video_config_packet: Option<u64>,
         payload: VideoFrameUnit,
         timestamp: MediaFrameTimestamp,
         pts_ticks_rel: u64,
@@ -404,6 +409,7 @@ impl PesBuffer {
                 payload,
             },
             pid,
+            video_config_packet,
             pts_ticks_rel,
             dts_ticks_rel,
             is_inband_config: false,
@@ -587,6 +593,9 @@ struct VideoParamState {
     // Packet numbers are monotone across PID reassignments in this demuxer.
     first_packet: Option<u64>,
     previous_update: Option<u64>,
+    config_packet: Option<u64>,
+    last_accepted_parameters: Option<u64>,
+    last_picture: Option<u64>,
     // A loss may be detected on a continuation packet of a discarded PES.
     // Keep the reference boundary until this table emits its next record.
     pending_after_disc: bool,
@@ -706,6 +715,18 @@ impl MpegTsStreamDemuxEngine {
     /// Next monotonic packet sequence number that will be assigned to a decoded TS packet.
     pub fn packet_seq(&self) -> u64 {
         self.next_packet_seq
+    }
+
+    /// A selected AVC/HEVC stream accepted parameter sets in this packet
+    /// interval without a coded picture. A picture lacking timestamps still
+    /// counts as a picture, even though it cannot be emitted as a sample.
+    pub fn parameters_only_since(&self, first_packet: u64) -> bool {
+        self.video_params.values().any(|table| {
+            table
+                .last_accepted_parameters
+                .is_some_and(|seq| seq >= first_packet)
+                && table.last_picture.is_none_or(|seq| seq < first_packet)
+        })
     }
 
     /// Original packets still needed for VVC lineage, in ascending order.
@@ -1758,15 +1779,25 @@ impl MpegTsStreamDemuxEngine {
                     StreamCodec::Hevc => Self::emit_hevc(params, raw_payload, &mut changes),
                     _ => unreachable!(),
                 };
+                let packet = pes.packet_seqs[0];
+                if changes.accepted {
+                    params.last_accepted_parameters = Some(packet);
+                }
+                if picture.is_some() {
+                    params.last_picture = Some(packet);
+                }
+                if config.is_some() {
+                    params.config_packet = Some(packet);
+                }
                 let picture = picture.filter(|_| allow_vcl);
                 params.pending_after_disc |= pes.after_discontinuity;
                 let previous = params.previous_update;
                 if changes.observed() {
-                    params.previous_update = Some(pes.packet_seqs[0]);
+                    params.previous_update = Some(packet);
                 }
                 if changes.observed() || config.is_some() || picture.is_some() {
                     let after_discontinuity = std::mem::take(&mut params.pending_after_disc);
-                    let first_packet = *params.first_packet.get_or_insert(pes.packet_seqs[0]);
+                    let first_packet = *params.first_packet.get_or_insert(packet);
                     let output = match (&config, &picture) {
                         (Some(_), Some(_)) => VideoPesOutput::ConfigurationAndSample,
                         (None, Some(_)) => VideoPesOutput::Sample,
@@ -1796,6 +1827,7 @@ impl MpegTsStreamDemuxEngine {
                             layer_id: None,
                         },
                         pid,
+                        video_config_packet: params.config_packet,
                         pts_ticks_rel,
                         dts_ticks_rel,
                         is_inband_config: true,
@@ -1811,6 +1843,7 @@ impl MpegTsStreamDemuxEngine {
                 if let Some(payload) = picture {
                     on_event(DemuxTraceEvent::Frame(Box::new(pes.video_frame(
                         pid,
+                        params.config_packet,
                         payload,
                         MediaFrameTimestamp::new(pts_ns, dts_ns),
                         pts_ticks_rel,
@@ -2312,6 +2345,7 @@ impl MpegTsStreamDemuxEngine {
                                     pid,
                                     pts_ticks_rel: ticks_rel,
                                     dts_ticks_rel: ticks_rel,
+                                    video_config_packet: None,
                                     is_inband_config: true,
                                     packet_seqs: packet_seqs.clone(),
                                     pes_header_ref: pes.header_slices.first().cloned(),
@@ -2340,6 +2374,7 @@ impl MpegTsStreamDemuxEngine {
                         pid,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
+                        video_config_packet: None,
                         is_inband_config: false,
                         packet_seqs,
                         pes_header_ref: pes.header_slices.first().cloned(),
@@ -2403,6 +2438,7 @@ impl MpegTsStreamDemuxEngine {
                                 pid,
                                 pts_ticks_rel: ticks_rel,
                                 dts_ticks_rel: ticks_rel,
+                                video_config_packet: None,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
                                 pes_header_ref: pes.header_slices.first().cloned(),
@@ -2430,6 +2466,7 @@ impl MpegTsStreamDemuxEngine {
                         pid,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
+                        video_config_packet: None,
                         is_inband_config: false,
                         packet_seqs,
                         pes_header_ref: pes.header_slices.first().cloned(),
@@ -2494,6 +2531,7 @@ impl MpegTsStreamDemuxEngine {
                                 pid,
                                 pts_ticks_rel: ticks_rel,
                                 dts_ticks_rel: ticks_rel,
+                                video_config_packet: None,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
                                 pes_header_ref: pes.header_slices.first().cloned(),
@@ -2521,6 +2559,7 @@ impl MpegTsStreamDemuxEngine {
                         pid,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
+                        video_config_packet: None,
                         is_inband_config: false,
                         packet_seqs,
                         pes_header_ref: pes.header_slices.first().cloned(),
@@ -2593,6 +2632,7 @@ impl MpegTsStreamDemuxEngine {
                                 pid,
                                 pts_ticks_rel: ticks_rel,
                                 dts_ticks_rel: ticks_rel,
+                                video_config_packet: None,
                                 is_inband_config: true,
                                 packet_seqs: packet_seqs.clone(),
                                 pes_header_ref: pes.header_slices.first().cloned(),
@@ -2620,6 +2660,7 @@ impl MpegTsStreamDemuxEngine {
                         pid,
                         pts_ticks_rel: ticks_rel,
                         dts_ticks_rel: ticks_rel,
+                        video_config_packet: None,
                         is_inband_config: false,
                         packet_seqs,
                         pes_header_ref: pes.header_slices.first().cloned(),

@@ -430,16 +430,14 @@ impl HlsPullEngine {
     ) {
         self.queue
             .retain(|step| !change_audio && step.role() == Some(HlsTrackRole::Audio));
-        std::mem::swap(&mut primary.track.demux, &mut self.primary.demux);
+        primary.track.inherit_demux(&mut self.primary);
         self.primary = primary.track;
-        self.primary.demux.reset_transport();
         self.commit_plan(primary.plan);
         if change_audio {
             self.audio = audio.map(|mut audio| {
                 if let Some(old) = &mut self.audio {
-                    std::mem::swap(&mut audio.track.demux, &mut old.demux);
+                    audio.track.inherit_demux(old);
                 }
-                audio.track.demux.reset_transport();
                 self.commit_plan(audio.plan);
                 audio.track
             });
@@ -449,6 +447,14 @@ impl HlsPullEngine {
 }
 
 impl HlsTrackState {
+    fn inherit_demux(&mut self, old: &mut Self) {
+        // Transport resets discard partial pictures but keep the selected
+        // parameter table. Only that demuxer can identify its pending config.
+        std::mem::swap(&mut self.demux, &mut old.demux);
+        self.ts_tail = std::mem::take(&mut old.ts_tail);
+        self.demux.reset_transport();
+    }
+
     fn merge_audio_progress(&mut self, old: &Self) {
         let Some(audio) = old.progress else { return };
         if let Some(progress) = &mut self.progress {

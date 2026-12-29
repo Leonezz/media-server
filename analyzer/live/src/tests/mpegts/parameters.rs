@@ -358,6 +358,127 @@ fn lost_video_continuation_breaks_file_and_live_picture_references() {
 }
 
 #[test]
+fn hls_parameter_only_head_preserves_active_nals_and_their_original_files() {
+    // The AVC SPS crosses two transport packets, with the PPS in the next
+    // segment. HEVC completes the whole configuration before the first IDR.
+    let (avc, [sps, pps, _]) = split_avc();
+    let hevc = split_annexb_nalus(Bytes::from_static(include_bytes!(
+        "../../../../decode/tests/translation.h265"
+    )));
+    let bytes = transport(
+        stream_type::HEVC,
+        &[
+            (&annex_b(&hevc[..3]), None, None),
+            (&annex_b(&hevc[3..4]), Some(BASE), None),
+        ],
+    );
+    for (wire, expected, samples) in [(avc, vec![sps, pps], 2), (bytes, hevc[..3].to_vec(), 1)] {
+        check_ts_sources(&wire, second_pes(&wire), |session, epoch| {
+            let coverage = session.parameter_coverage();
+            assert!(coverage.is_complete(), "{coverage:?}");
+            let graph = session.presentation();
+            assert_eq!(graph.samples().len(), samples);
+            let first = &graph.samples()[0];
+            let frame = session.frame(first.record).unwrap();
+            assert_eq!(frame.kind, FrameKind::VideoKey);
+            assert_eq!(session.sample_binding(frame).discontinuity, Some(epoch));
+            // The first timed picture establishes the AVC/HEVC clock origin.
+            assert_eq!(session.frame_time(frame.id).unwrap().ticks, 0);
+            let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+            let active = session.parameter_activation(slice).unwrap();
+            let owners = [active.vps, active.sps, active.pps];
+            assert_eq!(owners.iter().flatten().count(), expected.len());
+            for (owner, nal) in owners.into_iter().flatten().zip(&expected) {
+                let id = owner.unit.unwrap();
+                let unit = session.sub_unit(id).unwrap();
+                let ranges = session.unit_ranges(unit);
+                assert_eq!(
+                    session.source.gather_bytes(ranges, nal.len()).unwrap(),
+                    *nal
+                );
+                assert!(
+                    session
+                        .parameter_users(owner)
+                        .unwrap()
+                        .iter()
+                        .any(|&user| user == slice)
+                );
+                let files: &[&str] = match (active.vps, owner.kind) {
+                    (None, ParameterKind::Sps) => &["head.ts", "head.ts"],
+                    (None, ParameterKind::Pps) => &["tail.ts"],
+                    _ => &["head.ts"],
+                };
+                check_fragments(session, id, files);
+            }
+            let ranges = session.unit_ranges(session.sub_unit(slice).unwrap());
+            check_fragments(session, slice, &vec!["tail.ts"; ranges.len()]);
+            let config = graph.configuration(first.configuration.unwrap()).unwrap();
+            assert_eq!(
+                session.sample_binding(frame).configuration,
+                Some(config.record)
+            );
+        });
+    }
+}
+
+#[test]
+fn hls_first_picture_uses_the_replacement_of_a_staged_configuration() {
+    let (units, replacement) = avc_with_replacement();
+    let wire = transport(
+        stream_type::AVC,
+        &[
+            (&annex_b(&units[..2]), None, None),
+            (&annex_b(std::slice::from_ref(&replacement)), None, None),
+            (&annex_b(&units[2..3]), Some(BASE), None),
+        ],
+    );
+    check_ts_sources(&wire, second_pes(&wire), |session, _| {
+        assert!(session.parameter_coverage().is_complete());
+        let graph = session.presentation();
+        assert_eq!(graph.samples().len(), 1);
+        let first = &graph.samples()[0];
+        let slice = session.picture_references(first.record).unwrap().slices[0].sub_unit_id;
+        let active = session.parameter_activation(slice).unwrap();
+        let sps = active.sps.unwrap().unit.unwrap();
+        check_fragments(session, active.pps.unwrap().unit.unwrap(), &["head.ts"]);
+        check_fragments(session, sps, &["tail.ts"]);
+        let ranges = session.unit_ranges(session.sub_unit(sps).unwrap());
+        assert_eq!(
+            session
+                .source
+                .gather_bytes(ranges, replacement.len())
+                .unwrap(),
+            replacement
+        );
+        assert!(
+            graph
+                .configuration(first.configuration.unwrap())
+                .unwrap()
+                .units
+                .contains(&sps)
+        );
+    });
+}
+
+#[test]
+fn parameter_only_recording_without_a_picture_is_still_empty_at_eof() {
+    let (units, _) = avc_with_replacement();
+    let bytes = transport(stream_type::AVC, &[(&annex_b(&units[..2]), None, None)]);
+    let dir = tempfile::tempdir().unwrap();
+    let playlist = dir.path().join("index.m3u8");
+    std::fs::write(
+        &playlist,
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:0.04,\nhead.ts\n#EXT-X-ENDLIST\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("head.ts"), bytes).unwrap();
+    assert!(matches!(
+        super::open_recording(&playlist),
+        Err(analyzer_core::AnalyzerError::UnsupportedFormat(message)) if message.contains("no MPEG-TS media samples")
+    ));
+}
+
+#[test]
 fn http_ts_and_hls_keep_split_parameter_origins_across_config_and_repeat() {
     let (bytes, expected) = split_avc();
     // Each HLS segment delivers a picture. The new SPS ends the first segment,

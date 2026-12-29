@@ -61,6 +61,9 @@ pub enum SegmentKind {
 pub enum SegmentStreamOutcome {
     Completed,
     Missing,
+    /// The demuxer has consumed transport packets, but the response provided
+    /// neither samples nor valid continuation state. Do not replay this body.
+    ConsumedWithoutMedia,
     /// Only a failed response has a cause. Superseded, missing or dependent
     /// probes need no warning. The owner must restore playback before reporting.
     ProbeRejected(Option<HttpFmp4ClientError>),
@@ -815,11 +818,20 @@ impl SegmentEvidence {
                 input.continuation.remember_video_tail();
                 Ok(SegmentStreamOutcome::Completed)
             }
+            // A complete parameter PES has already advanced the selected
+            // transport and decoder state. Replaying it would break CC.
+            SegmentKind::Media if input.demux.ts_parameters_only_since(self.first_packet) => {
+                Ok(SegmentStreamOutcome::Completed)
+            }
             SegmentKind::Media
                 if input.demux.fragments_received() <= self.fragments
                     || input.demux.media_samples_received() <= self.samples =>
             {
-                Ok(SegmentStreamOutcome::Missing)
+                Ok(if input.demux.next_ts_packet() > self.first_packet {
+                    SegmentStreamOutcome::ConsumedWithoutMedia
+                } else {
+                    SegmentStreamOutcome::Missing
+                })
             }
             SegmentKind::Subtitle if input.demux.fragments_received() <= self.fragments => {
                 Ok(SegmentStreamOutcome::Missing)

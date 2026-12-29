@@ -430,30 +430,46 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
                         engine.track_input(role, request),
                     )
                     .await?;
-                let missing = match outcome {
-                    SegmentStreamOutcome::Stopped => break,
-                    SegmentStreamOutcome::Completed => false,
-                    SegmentStreamOutcome::Missing => true,
-                    SegmentStreamOutcome::ProbeRejected(_) => {
-                        unreachable!("HLS probes playlists only")
-                    }
+                use SegmentStreamOutcome::{
+                    Completed, ConsumedWithoutMedia, Missing, ProbeRejected, Stopped,
                 };
-                if observe_media && !missing && observed.first_media_complete.is_none() {
+                if observe_media
+                    && matches!(outcome, Completed)
+                    && observed.first_media_complete.is_none()
+                {
                     observed.first_media_complete = Some(started.elapsed());
                 }
-                match action {
-                    HlsAction::FetchInit { .. } if missing => {
+                match (action, outcome) {
+                    (_, Stopped) => break,
+                    (_, ProbeRejected(_)) => unreachable!("HLS probes playlists only"),
+                    (HlsAction::FetchInit { .. }, ConsumedWithoutMedia) => {
+                        return Err(mp4_adapter::errors::Mp4AdapterError::InvalidFragment(
+                            "initialization segment yielded no usable initialization".into(),
+                        )
+                        .into());
+                    }
+                    (HlsAction::FetchInit { .. }, Missing) => {
                         return Err(HlsClientError::UnexpectedHttpStatus { status: 404 });
                     }
-                    HlsAction::FetchInit { init, .. } => engine.note_init_fetched(role, init),
-                    HlsAction::FetchSegment { msn, .. } if missing => {
+                    (HlsAction::FetchInit { init, .. }, Completed) => {
+                        engine.note_init_fetched(role, init)
+                    }
+                    (HlsAction::FetchSegment { msn, .. }, ConsumedWithoutMedia) => {
+                        engine.finish_media_gap(role, msn, None)?
+                    }
+                    (HlsAction::FetchSegment { msn, .. }, Missing) => {
                         engine.schedule_missing_segment(role, msn)?
                     }
-                    HlsAction::FetchSegment { msn, .. } => engine.note_segment_fetched(role, msn),
-                    HlsAction::FetchPart { msn, part, .. } if missing => {
+                    (HlsAction::FetchSegment { msn, .. }, Completed) => {
+                        engine.note_segment_fetched(role, msn)
+                    }
+                    (HlsAction::FetchPart { msn, part, .. }, ConsumedWithoutMedia) => {
+                        engine.finish_media_gap(role, msn, Some(part))?
+                    }
+                    (HlsAction::FetchPart { msn, part, .. }, Missing) => {
                         engine.schedule_missing_part(role, msn, part)?
                     }
-                    HlsAction::FetchPart { msn, part, .. } => {
+                    (HlsAction::FetchPart { msn, part, .. }, Completed) => {
                         engine.note_part_fetched(role, msn, part)
                     }
                     _ => unreachable!("only segment requests reach this point"),
