@@ -3363,6 +3363,41 @@ fn resampled_ciip_keeps_the_scaled_base_and_native_previous_upper() {
 }
 
 #[test]
+fn mixed_temporal_ciip_keeps_the_selected_spatial_or_temporal_merge_motion() {
+    let middle = "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c";
+    for (temporal, hash) in gpm::MIXED_TEMPORAL_CIIP_VTM {
+        let aus = without_suffix_sei(&gpm::mixed_temporal_ciip_upper(temporal));
+        let upper = aus[1].pictures().nth(2).unwrap();
+        assert_eq!(
+            upper.slices()[0].collocated_reference(upper.picture_header()),
+            Some((1, 0))
+        );
+        check_resampled_outputs(&aus, [middle, hash], |i, _, top| {
+            if i == 1 {
+                let left = [direct_vector(1)(0, 32), direct_vector(0)(0, 0)];
+                let selected = if temporal {
+                    [direct_vector(1)(-24, 28), None]
+                } else {
+                    left
+                };
+                assert_eq!(
+                    top.at(20, 0).unwrap().motion,
+                    InterMotion::Translational(left)
+                );
+                for x in [24, 32] {
+                    let cu = top.at(x, 0).unwrap();
+                    assert!(cu.merge && !cu.skip);
+                    assert_eq!(cu.hpel_if_idx.is_none(), x == 24);
+                    assert_eq!(cu.motion, InterMotion::Translational(selected));
+                }
+            } else if i == 2 {
+                assert_eq!(top.at(0, 16).unwrap().motion, InterMotion::Geometric);
+            }
+        });
+    }
+}
+
+#[test]
 fn resampled_ciip_keeps_two_sample_chroma_inter_and_repeated_slots() {
     // VTM 24.0. All four active slots name layer 2, no LMCS. Scale
     // the 64×64 reference into the upper picture's 62×64 window.
@@ -4254,9 +4289,9 @@ fn mixed_temporal_amvp_rejects_a_substituted_or_resampled_colpic() {
 }
 
 #[test]
-fn mixed_temporal_prediction_still_rejects_ciip() {
+fn mixed_temporal_ciip_still_rejects_the_following_subblock_merge() {
     let mut data = gpm::mixed_spatial_ciip_upper();
-    data[885] |= 0x80; // Disable PROF so the actual CIIP reaches the sampler.
+    data[885] |= 0x80; // Disable PROF. The CU after CIIP selects subblock merge.
     let good = without_suffix_sei(&data);
     gpm::SpatialProf::L1.enable_tmvp_header(&mut data[884..901]);
     let bad = without_suffix_sei(&data);
@@ -4269,7 +4304,7 @@ fn mixed_temporal_prediction_still_rejects_ciip() {
     decoder.decode(&bad[0]).unwrap();
     assert!(matches!(
         failure(decoder.decode_without_block_maps(&bad[1]), Some(2)),
-        DecodeError::Unsupported("mixed inter-layer temporal MVP mode")
+        DecodeError::Unsupported("mixed inter-layer subblock merge")
     ));
     assert!(matches!(
         failure(decoder.decode(&good[1]), None),

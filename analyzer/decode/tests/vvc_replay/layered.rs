@@ -872,6 +872,40 @@ fn mixed_spatial_ciip_replays_the_scaled_base_and_previous_upper() {
 }
 
 #[test]
+fn mixed_temporal_ciip_replays_the_selected_merge_sources() {
+    for (temporal, hash) in gpm::MIXED_TEMPORAL_CIIP_VTM {
+        replay_weighted_upper(
+            &gpm::mixed_temporal_ciip_upper(temporal),
+            hash,
+            |i, [base, _], previous, units| {
+                if i == 5 {
+                    let left = [
+                        spatial_vector(base, 1, 0, 0, 32),
+                        spatial_vector(previous.unwrap(), 0, 0, 0, 0),
+                    ];
+                    let selected = if temporal {
+                        [spatial_vector(base, 1, 0, -24, 28), None]
+                    } else {
+                        left
+                    };
+                    assert_eq!(
+                        units.at(20, 0).unwrap().motion,
+                        SpatialMotion::Translational(left)
+                    );
+                    for x in [24, 32] {
+                        let cu = units.at(x, 0).unwrap();
+                        assert!(cu.merge && !cu.skip);
+                        assert_eq!(cu.motion, SpatialMotion::Translational(selected));
+                    }
+                } else if i == 8 {
+                    assert_eq!(units.at(0, 16).unwrap().motion, SpatialMotion::Geometric);
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
     for (data, gpm, hash) in [
         (

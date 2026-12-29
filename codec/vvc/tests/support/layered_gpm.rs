@@ -617,6 +617,38 @@ pub fn mixed_spatial_ciip_upper() -> Vec<u8> {
 pub const MIXED_SPATIAL_CIIP_HASH: &str =
     "ec3989ab849d1491bfa871c74c20eb364c1d2c2ef19508d49af402d4bcb0043d";
 
+// VTM 24.0 BinEncoder_Std at QP 45. The two payloads differ only
+// in the CIIP merge index at (24,0). The next 32×32 CU uses regular
+// merge in both. DecoderApp -p 2 checks all three upper pictures.
+pub const MIXED_TEMPORAL_CIIP_VTM: [(bool, &str); 2] = [
+    (
+        false,
+        "30be4cf2086e83f989895cf3eaae67cf13d30c97a829ac805f34e6e6a40a8f85",
+    ),
+    (
+        true,
+        "57512af01cf50556957ace9212855c312cce41f9d0559f0aa67ceb57fab118ae",
+    ),
+];
+
+pub fn mixed_temporal_ciip_upper(temporal: bool) -> Vec<u8> {
+    let mut data = mixed_spatial_ciip_upper();
+    SpatialProf::L1.enable_tmvp_header(&mut data[884..901]);
+    let tail = if temporal {
+        [
+            0xa4, 0x5d, 0x82, 0x68, 0x9e, 0xec, 0x9e, 0x60, 0xa8, 0x63, 0x3a, 0x14, 0x7b, 0x3f,
+            0xba, 0x03, 0x9f, 0x37, 0xb6, 0xd5, 0x51, 0xb6, 0x35, 0x5a,
+        ]
+    } else {
+        [
+            0x9a, 0x22, 0x39, 0xcb, 0xbb, 0x27, 0x98, 0x2a, 0x19, 0xad, 0x0b, 0x0d, 0x85, 0x42,
+            0xe0, 0x35, 0x6f, 0xd0, 0xb5, 0x54, 0x6d, 0x91, 0x56, 0x80,
+        ]
+    };
+    data.splice(912..937, tail);
+    data
+}
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();

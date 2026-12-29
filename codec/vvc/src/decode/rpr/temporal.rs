@@ -35,9 +35,10 @@ impl Sampler<'_> {
             && self.single_region
             && self.chroma == VvcChromaFormat::Yuv420
             && walker.slice_header().sh_slice_type == SliceType::B
-            // §§8.5.5.9, 8.5.6.7 and 8.5.7. Without a ColPic, a native
-            // STRP and a scaled ILRP keep their actual spatial candidates.
-            && ((self.mixed_rpr_pair && self.col_slot.is_none()) || geometric::resampled_ilrp(refs, self.col_slot))
+            // §§8.5.6.7 and 8.5.7. With a native ColPic, only
+            // CIIP uses the walker's original regular merge list here.
+            && ((self.mixed_rpr_pair && (self.col_slot.is_none() || info.inter.merge_data.ciip_flag))
+                || geometric::resampled_ilrp(refs, self.col_slot))
     }
 
     pub(in crate::decode) fn inter_input<R: Copy>(
@@ -54,8 +55,8 @@ impl Sampler<'_> {
         let direct = (self.col_slot.is_some() || merge.gpm_flag || subblock)
             && self.resampled_direct_prediction(walker, info, refs);
         if direct && !merge.gpm_flag && !subblock {
-            // §8.3.3. The walker already has both long-term lists and
-            // the real ColPic. Sample its final slots, including CIIP.
+            // §8.3.3. The walker already has the actual list markings
+            // and ColPic. Keep CIIP's merge index and Planar prediction.
             return Ok(None);
         }
         let Some((list, index)) = self.col_slot else {
@@ -92,20 +93,12 @@ impl Sampler<'_> {
                 .direct_projection(walker, info, refs, temporal)
                 .map(Some);
         }
-        let field = col
-            .picture
-            .motion_field
-            .as_deref()
-            .ok_or(DecodeError::MissingReference)?;
+        if col.picture.motion_field.is_none() {
+            return Err(DecodeError::MissingReference);
+        }
         let inter_layer_col = matches!(binding.target, VvcReferenceTarget::InterLayer { .. });
         if info.inter.non_merge.inter_affine_flag {
-            // §§8.5.5.7 and 8.5.2.12. A checked pair of native STRP
-            // slots supplies only the short-term candidate. The current
-            // ILRP still needs its own LT marking to exclude that motion.
-            if self.mixed_rpr_pair
-                && t.input.current_ref_long_term
-                && (field.is_long_term(col_poc) || col.shared_strp.is_some())
-            {
+            if self.mixed_rpr_pair {
                 return subblock::resampled_affine(walker, refs, info, &self.projected_sbcol)
                     .map(Some);
             }
