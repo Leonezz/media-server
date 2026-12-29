@@ -362,6 +362,44 @@ fn vcl_association_depends_on_the_direct_payload_types() {
 }
 
 #[test]
+fn repetition_ranges_remain_logical_across_escapes_nesting_and_omission() {
+    for omitted in [false, true] {
+        let mut raw = [42, 1, 0x55].repeat(if omitted { MAX_SEI_MESSAGES } else { 0 });
+        raw.extend([42, 4, 0, 0, 1, 2]);
+        let start = raw.len() as u32;
+        raw.extend([133, 7, 0x14, 147, 1, 18, 227, 1, 0x55, 147, 1, 18, 0x80]);
+        let input = rbsp_vec_to_ebsp_bytes(raw.clone());
+        assert_eq!(input.len(), raw.len() + 1);
+        let sei = inspect(Prefix, &input).parsed.unwrap();
+        assert_eq!(sei.omitted_pu_payloads.len(), if omitted { 4 } else { 0 });
+        assert_eq!(sei.pu_payload_count(), 4);
+        assert!(
+            sei.pu_payloads()
+                .map(|(h, off)| (h.kind, h.size, off - start))
+                .eq([(133, 7, 2), (147, 1, 5), (227, 1, 8), (147, 1, 11)])
+        );
+    }
+}
+
+#[test]
+fn repetition_index_is_bounded_independently_of_du_and_user_messages() {
+    let n = VvcSeiMessages::MAX_PU_PAYLOADS;
+    let mut raw = [201, 1, 0x55].repeat(n);
+    raw.extend([130, 1, 0x80].repeat(5));
+    raw.extend([4, 3, 181, 0, 1, 228, 1, 0x80, 0x80]);
+    let sei = plain(Prefix, &raw).unwrap();
+    assert_eq!(sei.pu_payload_count(), n);
+    assert_eq!(sei.pu_payloads().count(), n);
+    assert!(buffer_bytes(&sei.omitted_pu_payloads) <= 384 * 1024);
+    raw.pop();
+    raw.extend([203, 1, 0x55, 0x80]);
+    assert!(matches!(inspect(Prefix, &raw).parsed,
+        Err(SeiError::Framing(WireCodecError::LengthOverflow { value, max }))
+        if max == n && value == n + 1
+    ));
+}
+
+#[test]
 fn late_hashes_and_framing_are_checked_after_detail_and_tree_omission() {
     let n = SyntaxTree::MAX_NODES / 5 + 2;
     let mut raw = [42, 1, 0x55].repeat(n);
@@ -375,6 +413,7 @@ fn late_hashes_and_framing_are_checked_after_detail_and_tree_omission() {
     assert_eq!(
         sei.retained_heap_bytes(),
         MAX_SEI_MESSAGES * size_of::<SeiMessage<VvcSeiPayload>>()
+            + sei.omitted_pu_payloads.capacity() * size_of::<(SeiPayload, u32)>()
     );
     assert!(sei.picture_hashes().iter().eq([Crc(Monochrome(0xa1b2))]));
     raw.pop();
@@ -804,7 +843,9 @@ fn nested_hdr_heap_limit_does_not_hide_late_hash_declarations() {
     assert_eq!(sei.omitted_messages, 2);
     assert_eq!(
         sei.retained_heap_bytes(),
-        sei.messages.capacity() * size_of::<SeiMessage<VvcSeiPayload>>() + limit * cost
+        sei.messages.capacity() * size_of::<SeiMessage<VvcSeiPayload>>()
+            + limit * cost
+            + sei.omitted_pu_payloads.capacity() * size_of::<(SeiPayload, u32)>()
     );
     assert!(sei.picture_hashes().iter().eq([Crc(Monochrome(0x1234))]));
 }

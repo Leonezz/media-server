@@ -3,7 +3,8 @@
 use super::{
     VvcSequenceHeader, VvcVideoParameters,
     assembler::{
-        aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header, check_pu_order,
+        PuSei, aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header,
+        check_pu_order,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     layers::{LayerRules, bit},
@@ -194,7 +195,8 @@ impl SourceSequence {
             let group = &units[pu.start..end];
             pu.sps_updates
                 .check(&mut self.sps_in_cvs, group, &mut *at)?;
-            for (n, tag) in group {
+            let mut sei = PuSei::default();
+            for (index, (n, tag)) in group.iter().enumerate() {
                 if n.must_discard() {
                     continue;
                 }
@@ -216,6 +218,7 @@ impl SourceSequence {
                     }
                 } else {
                     check_non_vcl_header(n, pu.layer, pu.temporal_id).inspect_err(|_| at(tag))?;
+                    sei.observe(group, index).inspect_err(|_| at(tag))?;
                 }
             }
         }

@@ -5,6 +5,7 @@
 mod extract;
 mod hash;
 mod nesting;
+mod repetition;
 pub use nesting::VvcScalableNesting;
 pub(super) mod prefix;
 pub use hash::{VvcComponents, VvcDecodedPictureHash, VvcPictureHash, VvcPictureHashes};
@@ -41,6 +42,9 @@ pub struct VvcSeiMessages {
     direct_vcl: bool,
     required_olss: u16,
     omitted_nesting: Option<VvcSei>,
+    // D.3.1 applies even after optional detail retention has stopped.
+    pu_payload_count: usize,
+    omitted_pu_payloads: Vec<(SeiPayload, u32)>,
 }
 
 impl VvcSeiMessages {
@@ -71,6 +75,7 @@ impl VvcSeiMessages {
     /// Owned allocations only. The enclosing NAL owns the original EBSP.
     pub fn retained_heap_bytes(&self) -> usize {
         buffer_bytes(&self.messages)
+            + buffer_bytes(&self.omitted_pu_payloads)
             + self
                 .messages
                 .iter()
@@ -135,10 +140,11 @@ impl VvcSeiMessages {
             }
             _ => false,
         };
-        if self.omitted_messages == 0
-            && self.messages.len() < MAX_SEI_MESSAGES
-            && let Some(left) = budget.checked_sub(detail_bytes(&data))
-        {
+        let remaining = (self.omitted_messages == 0 && self.messages.len() < MAX_SEI_MESSAGES)
+            .then(|| budget.checked_sub(detail_bytes(&data)))
+            .flatten();
+        self.record_pu_payloads(header, start / 8, &data, remaining.is_none());
+        if let Some(left) = remaining {
             *budget = left;
             self.messages.push(SeiMessage {
                 header,
@@ -315,6 +321,7 @@ impl VvcSei {
         read_sei(b, ebsp, &[], SeiMode::Vvc(self), |c, header| {
             messages.read_message(c, self, nal_layer_id, header, &mut budget)
         })?;
+        messages.check_pu_payload_budget()?;
         Ok(messages)
     }
 

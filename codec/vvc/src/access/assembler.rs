@@ -12,7 +12,9 @@ use crate::{
 use std::sync::Arc;
 use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspectWith};
 mod layered;
+mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
+pub(super) use repetition::PuSei;
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,7 +255,7 @@ pub(super) fn check_non_vcl_header(
     Ok(())
 }
 
-pub(super) fn vcl_associated_sei(nal: &VvcNalUnit) -> bool {
+fn vcl_associated_sei(nal: &VvcNalUnit) -> bool {
     matches!(nal.syntax(), VvcSyntax::Sei(messages) if messages.has_vcl_associated())
 }
 
@@ -612,6 +614,7 @@ pub struct VvcAccessUnitAssembler<T = ()> {
     operating: OperatingState,
     units: Vec<(VvcNalUnit, T)>,
     bytes: usize,
+    sei: PuSei,
     standalone: Option<usize>,
     picture: Option<Picture>,
     // Only the multi-layer assembler can pass a selected PU for parsing.
@@ -628,6 +631,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
             operating: OperatingState::default(),
             units: Vec::new(),
             bytes: 0,
+            sei: PuSei::default(),
             standalone: None,
             picture: None,
             layered: false,
@@ -899,6 +903,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             },
         };
         self.bytes = 0;
+        self.sei = PuSei::default();
         self.standalone = None;
         self.sets.next_picture();
         units
@@ -956,6 +961,9 @@ impl<T> VvcAccessUnitAssembler<T> {
             self.sets.insert(&nal)?;
         }
         self.units.push((nal, source));
+        if !self.layered && matches!(kind, PrefixSeiNut | SuffixSeiNut) {
+            self.sei.observe(&self.units, self.units.len() - 1)?;
+        }
         Ok(ready)
     }
 

@@ -802,6 +802,204 @@ fn original_opi_is_checked_before_layer_and_temporal_rewriting() {
 }
 
 #[test]
+fn sei_repetition_is_per_physical_pu_even_before_layer_selection() {
+    let source = input();
+    let first = &source[0];
+    let direct = nal(PrefixSeiNut, &[147, 1, 18, 0x80]);
+    let four = nal(
+        PrefixSeiNut,
+        &[147, 1, 18, 147, 1, 18, 147, 1, 18, 147, 1, 18, 0x80],
+    );
+    let mut legal = first.clone();
+    legal.insert(13, (second_layer(6, &four), 41));
+    legal.insert(7, (four, 40));
+    let mut splitter = VvcAccessUnitSplitter::default();
+    let nested = nal(PrefixSeiNut, &[133, 4, 0x18, 147, 1, 18, 0x80]);
+    for (index, fifth) in [
+        (7, direct.clone()),
+        (14, second_layer(6, &direct)),
+        (14, second_layer(6, &nested)),
+    ] {
+        let mut wrong = legal.clone();
+        wrong.insert(index + 1, (fifth, 42));
+        for selection in [0, 1] {
+            let selected = plan(&source, selection);
+            assert!(selected.extract_au(legal.clone()).is_ok());
+            assert!(matches!(
+                selected.extract_au(wrong.clone()),
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "more than four identical SEI payloads in a picture unit"
+                })
+            ));
+        }
+        for (n, tag) in wrong {
+            assert!(splitter.push(n, tag).unwrap().is_none());
+        }
+        let mut at = None;
+        let result =
+            splitter.push_tracked(source[1][0].0.clone(), 50, |&t| at = Some(t), Err, |_| {});
+        assert!(matches!(
+            result,
+            Err(VvcCodecError::InvalidPicture {
+                reason: "more than four identical SEI payloads in a picture unit"
+            })
+        ));
+        assert_eq!(at, Some(42));
+    }
+    for (n, tag) in legal {
+        assert!(splitter.push(n, tag).unwrap().is_none());
+    }
+    assert_eq!(
+        splitter.finish().unwrap().unwrap().units().len(),
+        first.len() + 2
+    );
+}
+
+#[test]
+fn sei_repetition_counts_wrappers_and_children_even_after_detail_omission() {
+    let prefix = |mut rbsp: Vec<u8>| {
+        rbsp.push(0x80);
+        VvcNalUnit::try_new(
+            VvcNaluHeader::new(PrefixSeiNut),
+            wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(rbsp),
+        )
+        .unwrap()
+    };
+    let check = |n: VvcNalUnit| {
+        let mut units = vtm()[..7].to_vec();
+        units.insert(5, n);
+        VvcAccessUnit::try_new(None, units)
+    };
+    let direct = [147, 1, 18];
+    let wrapper = [133, 4, 0x18, 42, 1, 55];
+    let nested = [133, 4, 0x18, 147, 1, 18];
+    for record in [&direct[..], &wrapper[..]] {
+        assert!(check(prefix(record.repeat(4))).is_ok());
+        assert!(matches!(
+            check(prefix(record.repeat(5))),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "more than four identical SEI payloads in a picture unit"
+            })
+        ));
+    }
+    for count in [0, 4096] {
+        let mut raw = [42, 1, 55].repeat(count);
+        raw.extend(direct.repeat(3));
+        raw.extend(nested);
+        assert!(check(prefix(raw.clone())).is_ok());
+        raw.extend(nested);
+        assert!(check(prefix(raw)).is_err());
+    }
+    for code in [130, 228] {
+        assert!(check(prefix([code, 1, 0x55].repeat(5))).is_ok());
+    }
+}
+
+#[test]
+fn sei_repetition_follows_the_picture_across_slices_and_stops_before_the_next_ph() {
+    let direct = nal(PrefixSeiNut, &[147, 1, 18, 0x80]);
+    let mut first = two_slices();
+    let projection = VvcIndependentSubBitstream::for_config(
+        VvcAccessUnit::try_new(None, first.clone())
+            .unwrap()
+            .config(),
+        VvcOperatingPoint::try_new(0, 0).unwrap(),
+        first.iter().map(VvcNalUnit::header),
+    )
+    .unwrap();
+    // Three before the PH, one between the slices.
+    first.insert(4, direct.clone());
+    first.splice(2..2, [direct.clone(), direct.clone(), direct.clone()]);
+    for extra in [false, true] {
+        let mut current = first.clone();
+        if extra {
+            current.insert(8, direct.clone());
+        }
+        let units: Au = current.iter().cloned().zip(0..).collect();
+        assert_eq!(projection.extract_au(units).is_err(), extra);
+        assert_eq!(
+            VvcAccessUnit::try_new(None, current.clone()).is_err(),
+            extra
+        );
+        let mut splitter = VvcAccessUnitSplitter::default();
+        for (i, n) in current.into_iter().enumerate() {
+            assert!(splitter.push(n, i).unwrap().is_none());
+        }
+        // This prefix belongs to a new PH and does not add a fifth copy.
+        assert!(splitter.push(direct.clone(), 20).unwrap().is_none());
+        let next = two_slice_refresh(CraNut);
+        assert!(splitter.push(next[2].clone(), 21).unwrap().is_none());
+        let mut at = None;
+        let result = splitter.push_tracked(next[3].clone(), 22, |&t| at = Some(t), Err, |_| {});
+        if extra {
+            assert!(result.is_err());
+            assert_eq!(at, Some(8));
+        } else {
+            assert_eq!(result.unwrap().unwrap().units().len(), first.len());
+            assert!(splitter.push(next[4].clone(), 23).unwrap().is_none());
+            assert_eq!(splitter.finish().unwrap().unwrap().units()[0].1, 20);
+        }
+    }
+
+    // Four legal repetitions do not move a subsequent VCL NAL type error
+    // to a prefix, nor does a later slice mask the earlier fifth copy.
+    for extra in [false, true] {
+        let mut current = first[..first.len() - 1].to_vec();
+        if extra {
+            current.push(direct.clone());
+        }
+        let last = first.last().unwrap();
+        let mut header = last.header();
+        header.nal_unit_type = IdrWRadl;
+        current.push(VvcNalUnit::try_new(header, last.payload().clone()).unwrap());
+        let mut reader = VvcAccessUnitSplitter::default();
+        for (i, n) in current.into_iter().enumerate() {
+            assert!(reader.push(n, i).unwrap().is_none());
+        }
+        let mut at = None;
+        let result = reader.finish_tracked(|&t| at = Some(t), Err, |_| {});
+        assert_eq!(at, Some(8));
+        let Err(VvcCodecError::InvalidPicture { reason }) = result else {
+            panic!()
+        };
+        assert_eq!(
+            reason,
+            if extra {
+                "more than four identical SEI payloads in a picture unit"
+            } else {
+                "different VCL types in an unmixed picture"
+            }
+        );
+    }
+}
+
+#[test]
+fn sei_repetition_checks_suffix_hashes_and_resets_after_errors_and_picture_end() {
+    let original = vtm();
+    let mut reader = VvcAccessUnitAssembler::default();
+    for copies in [5, 4] {
+        for (i, n) in original[..6].iter().enumerate() {
+            assert!(reader.push(n.clone(), i).unwrap().is_none());
+        }
+        for i in 1..=copies {
+            let result = reader.push(original[6].clone(), 5 + i);
+            if i == 5 {
+                assert!(matches!(result, Err(VvcCodecError::InvalidPicture { .. })));
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+        }
+    }
+    // No previous DPH or pending source index can enter the next PU.
+    assert!(reader.push(original[7].clone(), 20).unwrap().is_some());
+    assert!(reader.push(original[8].clone(), 21).unwrap().is_none());
+    for i in 0..4 {
+        assert!(reader.push(original[9].clone(), 22 + i).unwrap().is_none());
+    }
+    assert!(reader.finish().unwrap().is_some());
+}
+
+#[test]
 fn direct_sei_layer_is_checked_at_the_associated_vcl_before_extraction() {
     let source = input();
     let first = &source[0];

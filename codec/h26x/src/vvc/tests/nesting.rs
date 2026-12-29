@@ -520,7 +520,9 @@ fn nested_allocations_are_capped_and_promotion_replays_only_omitted_wrappers() {
     assert_eq!(sei.omitted_messages, 2);
     assert_eq!(
         sei.retained_heap_bytes(),
-        sei.messages.capacity() * descriptor + kept * cost
+        sei.messages.capacity() * descriptor
+            + kept * cost
+            + sei.omitted_pu_payloads.capacity() * size_of::<(SeiPayload, u32)>()
     );
     let mut expected = [42, 1, 0x59].repeat(kept + 2);
     expected.push(0x80);

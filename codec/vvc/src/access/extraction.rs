@@ -4,7 +4,7 @@
 use super::{
     VvcAccessUnitAssembler, VvcConfig, VvcOperatingPoint, VvcPhysicalAccessUnit,
     VvcVideoParameters,
-    assembler::{aud_nal, check_au_size, check_non_vcl_header, vcl_associated_sei},
+    assembler::{PuSei, aud_nal, check_au_size, check_non_vcl_header},
     config::check_budget,
     layers::bit,
 };
@@ -408,7 +408,8 @@ impl VvcIndependentSubBitstream {
         let mut pending_ph = None;
         let mut pending_prefix = None;
         let mut refresh = None;
-        for (nal, _) in units {
+        let mut sei = PuSei::default();
+        for (index, (nal, _)) in units.iter().enumerate() {
             size += nal.encoded_len();
             check_au_size(units.len(), size)?;
             if nal.must_discard() {
@@ -432,24 +433,20 @@ impl VvcIndependentSubBitstream {
             }
             if !h.nal_unit_type.is_vcl() {
                 // §§3.10, D.3.1 apply before §C.6 can remove either side.
-                // Prefix SEIs subject to the layer constraint share one
-                // upcoming VCL header, so a single pending NAL suffices.
-                if vcl_associated_sei(nal) {
+                if matches!(nal.syntax(), VvcSyntax::Sei(_)) {
                     if h.nal_unit_type.requires_preceding_vcl() {
                         let vcl = previous.ok_or_else(|| {
                             VvcCodecError::picture("suffix SEI without preceding VCL")
                         })?;
                         check_non_vcl_header(nal, vcl.nuh_layer_id, vcl.temporal_id())?;
-                    } else if let Some(prefix) = pending_prefix.replace(nal) {
-                        check_non_vcl_header(prefix, h.nuh_layer_id, h.temporal_id())?;
+                        sei.observe(units, index)?;
+                    } else {
+                        pending_prefix.get_or_insert(index);
                     }
                 }
                 continue;
             }
             let layer = h.nuh_layer_id;
-            if let Some(prefix) = pending_prefix.take() {
-                check_non_vcl_header(prefix, layer, h.temporal_id())?;
-            }
             if self.observed[usize::from(layer.get())] & (1 << h.temporal_id()) == 0 {
                 return Err(VvcCodecError::picture(
                     "VCL header not covered by input index",
@@ -467,8 +464,22 @@ impl VvcIndependentSubBitstream {
                         "invalid picture layer order in input AU",
                     ));
                 }
+                sei = PuSei::default();
             } else if previous_layer != Some(layer.get()) {
                 return Err(VvcCodecError::picture("missing picture header in input AU"));
+            }
+            // A prefix between slices belongs to this PU; one preceding
+            // a new PH does not. Only the next VCL resolves the boundary.
+            if let Some(first) = pending_prefix.take() {
+                for i in first..index {
+                    let prefix = &units[i].0;
+                    if !prefix.must_discard()
+                        && prefix.header().nal_unit_type == VvcNaluType::PrefixSeiNut
+                    {
+                        check_non_vcl_header(prefix, layer, h.temporal_id())?;
+                        sei.observe(units, i)?;
+                    }
+                }
             }
             // §§3.58, 3.72, 7.4.3.8. An IRAP need not be flagged in
             // the PH. A mixed IRAP/TRAIL picture is never an IRAP.
