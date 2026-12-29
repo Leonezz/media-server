@@ -108,7 +108,8 @@ impl LayeredDecodeSupport {
                 }
             }
             let mut decode = DecodePlan::select(&picture, batch)?;
-            let inter_layer = plan_inter_layer(au, &batches[..i], transition, pu, &mut decode)?;
+            let inter_layer =
+                plan_inter_layer(au, &batches[..i], &plans, transition, pu, &mut decode)?;
             let filters = if deblocking::independent(&picture) {
                 FilterPlan::Separate
             } else {
@@ -194,7 +195,14 @@ fn reference_source<S, T: Copy + Eq>(
 
 struct InterLayer {
     index: usize,
-    temporal: bool,
+    temporal: ColMotion,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColMotion {
+    Unused,
+    Native,
+    Projected,
 }
 
 // Every active ILRP names one direct layer at the current AU's POC.
@@ -213,6 +221,7 @@ pub(super) fn active_ilrp_poc<T>(refs: &crate::output::VvcSliceReferences<T>) ->
 fn plan_inter_layer<S, T: Copy + Eq>(
     au: &VvcLayeredAccessUnit<S>,
     earlier: &[VvcPictureOutputBatch<T>],
+    plans: &[(DecodePlan, Vec<InterLayer>)],
     transition: &VvcPictureOutputBatch<T>,
     pu: VvcPictureUnit<'_, S>,
     decode: &mut DecodePlan,
@@ -234,7 +243,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                 if !selected.iter().any(|entry| entry.index == source) {
                     selected.push(InterLayer {
                         index: source,
-                        temporal: false,
+                        temporal: ColMotion::Unused,
                     });
                 }
                 Ok(())
@@ -243,28 +252,25 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     }
     let temporal = pu.picture_header().ph_temporal_mvp_enabled_flag == Some(true);
     let multiple = selected.len() > 1;
-    if multiple {
-        // Only direct, unscaled ILRPs in one native B slice. A translation
-        // would key adjusted planes by POC. Native affine retains the
-        // signalled PROF state and uses the same active slots.
-        let config = pu.config();
-        let seq = config.sequence();
-        if local
-            || pu.slices().len() != 1
-            || config.picture().tile_count() != 1
-            || seq.subpictures.is_some()
-            || seq.prefix.sps_chroma_format_idc != crate::VvcChromaFormat::Yuv420
-            || pu.slices()[0].slice_type() != crate::access::VvcSliceType::B
-            || config.picture().pps_ref_wraparound_enabled_flag
-            || config.picture().pps_weighted_bipred_flag
-            || seq.sps_ibc_enabled_flag
-            || seq.sps_smvd_enabled_flag
-            || !decode.sampling.unshifted()
-        {
-            return Err(DecodeError::Unsupported(
-                "multiple inter-layer prediction tools",
-            ));
-        }
+    // Multiple direct layers share a POC. The native walker preserves
+    // their slots, while adjusted planes would be keyed by POC alone.
+    let config = pu.config();
+    let seq = config.sequence();
+    let native = !local
+        && pu.slices().len() == 1
+        && config.picture().tile_count() == 1
+        && seq.subpictures.is_none()
+        && seq.prefix.sps_chroma_format_idc == crate::VvcChromaFormat::Yuv420
+        && pu.slices()[0].slice_type() == crate::access::VvcSliceType::B
+        && !config.picture().pps_ref_wraparound_enabled_flag
+        && !config.picture().pps_weighted_bipred_flag
+        && !seq.sps_ibc_enabled_flag
+        && !seq.sps_smvd_enabled_flag
+        && decode.sampling.unshifted();
+    if multiple && !native {
+        return Err(DecodeError::Unsupported(
+            "multiple inter-layer prediction tools",
+        ));
     }
     if !pu.is_independent_layer() {
         // §§7.4.8 and 8.3.6. A different slot can name ColPic in each
@@ -284,7 +290,6 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                 return Err(DecodeError::InconsistentPicture);
             }
             if !selected.is_empty() {
-                let seq = pu.config().sequence();
                 if let VvcReferenceTarget::InterLayer { layer_id, .. } = col.target {
                     // reference_source checked this slot's id, layer and POC.
                     // Other direct layers in the same AU share the POC.
@@ -305,24 +310,44 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // when all its active references are short-term (or
                     // absent). Both LTRPs and ILRPs can supply a candidate.
                     let lower = &earlier[source.index].batch.references;
-                    if !local
-                        && lower
+                    let active = || {
+                        lower
                             .iter()
                             .flat_map(|r| r.lists.iter().flatten())
                             .filter(|r| r.active)
-                            .all(|r| matches!(r.target, VvcReferenceTarget::ShortTerm(_)))
+                    };
+                    if !local
+                        && active().all(|r| matches!(r.target, VvcReferenceTarget::ShortTerm(_)))
                     {
                         continue;
                     }
-                    // Only the single-source sampler can consume a field
-                    // from a dependent layer, with checked ILRPs and STRPs.
+                    // §§8.5.2.11–12 and 8.5.5.3–4. Require an original,
+                    // unscaled field with only real long-term references.
+                    // The walker checks each selected list's marking during
+                    // temporal and subblock candidate derivation.
+                    if native
+                        && lower.len() == 1
+                        && picture.config().picture().tile_count() == 1
+                        && plans[source.index].0.sampling.unshifted()
+                        && active().all(|r| {
+                            (r.target.long_term()
+                                || matches!(r.target, VvcReferenceTarget::InterLayer { .. }))
+                                && r.source.id().is_some()
+                                && r.scale.is_some_and(|s| !s.constraints_active)
+                        })
+                    {
+                        source.temporal = ColMotion::Native;
+                        continue;
+                    }
+                    // Only the single-source sampler can project the
+                    // checked ILRPs and STRPs of a dependent layer.
                     if multiple || picture.is_independent_layer() {
                         return Err(DecodeError::Unsupported("inter-layer collocated picture"));
                     }
                     if lower.len() != 1 {
                         return Err(DecodeError::Unsupported("multi-slice inter-layer ColPic"));
                     }
-                    source.temporal = true;
+                    source.temporal = ColMotion::Projected;
                 }
                 if seq.subpictures.is_some()
                     || pu.config().picture().tile_count() != 1
@@ -342,7 +367,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
         }
     }
     if let [source] = selected.as_slice()
-        && (local || source.temporal)
+        && (local || source.temporal == ColMotion::Projected)
     {
         // A sole ILRP cannot form the opposite-side STRP pair needed
         // by DMVR or BDOF. The sampler checks actual affine and subblock
@@ -383,10 +408,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
 }
 
 // §§8.3.3 and 8.5.2.12. A reference at ColPic's own POC must be
-// an ILRP: a same-layer picture cannot have that POC. For an STRP
-// request the walker's zero-distance exclusion therefore implements
-// the long-term mismatch, including the centre fallback. Verify the
-// actual export before allowing any access to the walker's fallback POC.
+// an ILRP. An independent ColPic can also reference an LTRP at a
+// different POC. Check the actual slot and the native field's marking
+// before allowing the walker to read the stored motion.
 #[cfg(feature = "decode")]
 pub(super) fn check_temporal_field(
     field: &oxideav_h266::inter::MotionField,
@@ -401,7 +425,7 @@ fn validate_temporal_field(
     field: &oxideav_h266::inter::MotionField,
     col_poc: i32,
     (width, height): (u32, u32),
-    refs: Option<&crate::output::VvcSliceReferences<u64>>,
+    refs: Option<(&crate::output::VvcSliceReferences<u64>, ColMotion)>,
 ) -> Result<(), DecodeError> {
     // The exported motion grid has one entry per 4×4 luma block.
     let (cols, rows) = (width.div_ceil(4), height.div_ceil(4));
@@ -430,13 +454,14 @@ fn validate_temporal_field(
                 diff_pic_order_cnt(col_poc, poc)?;
                 // The second list selection is the collocated block's own
                 // reference. Its slot was bound to an exact PU by the plan.
-                if let Some(refs) = refs {
+                if let Some((refs, motion)) = refs {
                     let binding = refs.lists[list]
                         .get(index as usize)
                         .filter(|r| r.active && r.source.poc() == Some(poc))
                         .ok_or(DecodeError::MissingReference)?;
                     if matches!(binding.target, VvcReferenceTarget::InterLayer { .. })
                         != (poc == col_poc)
+                        || (motion == ColMotion::Native && !field.is_long_term(poc))
                     {
                         return Err(DecodeError::InconsistentPicture);
                     }
@@ -481,9 +506,19 @@ fn an_inter_layer_field_must_resolve_the_blocks_own_list_and_slot() {
         lists: [vec![local], vec![local, lower]],
         collocated: None,
     };
-    let check =
-        |refs: &VvcSliceReferences<u64>| validate_temporal_field(&field, 2, (4, 4), Some(refs));
+    let check = |refs: &VvcSliceReferences<u64>| {
+        validate_temporal_field(&field, 2, (4, 4), Some((refs, ColMotion::Projected)))
+    };
     check(&refs).unwrap();
+    // The slots and POCs resolve, but this export has no LT marking.
+    let mut long_term = refs.clone();
+    for list in &mut long_term.lists {
+        list[0].target = VvcReferenceTarget::LongTerm(1);
+    }
+    assert!(matches!(
+        validate_temporal_field(&field, 2, (4, 4), Some((&long_term, ColMotion::Native))),
+        Err(DecodeError::InconsistentPicture)
+    ));
     refs.lists[1].swap(0, 1);
     assert!(matches!(check(&refs), Err(DecodeError::MissingReference)));
     refs.lists[1][1] = lower;
@@ -677,7 +712,7 @@ impl LayeredDecoder {
                     let i = source.index;
                     let pic = output[i].as_ref().ok_or(DecodeError::MissingReference)?;
                     let lower = au.pictures().nth(i).expect("earlier PU");
-                    let motion_field = if source.temporal {
+                    let motion_field = if source.temporal != ColMotion::Unused {
                         // This must be the field retained with this AU's actual
                         // frame. The base and every ancestor share its POC.
                         let field = self
@@ -691,7 +726,7 @@ impl LayeredDecoder {
                             field,
                             pic.poc(),
                             pu.config().reference_geometry().coded_size(),
-                            Some(&batches[i].batch.references[0]),
+                            Some((&batches[i].batch.references[0], source.temporal)),
                         )?;
                         Some(Arc::clone(field))
                     } else {

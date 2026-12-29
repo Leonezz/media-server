@@ -29,6 +29,10 @@ const AFFINE_MER: &[u8] = include_bytes!("../vtm-ilrp-affine-mer.vvc");
 // plane four samples left. Layers 2 and 3 enable TMVP, layer 3 also
 // enables SbTMVP. Both select layer 0 as ColPic in both AUs.
 const MULTI_TMVP: &[u8] = include_bytes!("../vtm-ilrp-chain-multi-tmvp.vvc");
+// VTM 24.0, same layers with alternating ±4-pixel motion in eight-row
+// bands. Log2ParMrgLevel = 5, affine off. The base SPS and POC 1 slice
+// header signal an LTRP by LSB. Original CABAC, no DPH. DecoderApp -p 2.
+const MULTI_SBCOL: &[u8] = include_bytes!("../vtm-ilrp-chain-multi-sbcol.vvc");
 const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
 // Same OLS. QP 34, phase-shifted quadrants, 64² merge regions on
 // layer 3. The middle layer's pairwise averages include −5/16 and
@@ -784,6 +788,10 @@ fn dependent_motion_matches_vtm_with_or_without_prerequisite_maps() {
         "5af62e6ea4f07d91fb88950329e1ccd075bb654c5935fa574526c91e7cde5451",
         "f93e3b0529c5f9c06104c4c195260428078d2b88a7f5437904920b9fb16e1c2f",
     ];
+    let above = [
+        "ae82210388b6e0f5be23a4595756b09cbb56e5190eed6e0403de5c118c8175df",
+        "12618e9c6e7c0994d35b7ba59a7c3cf5b979e60f1ff7649a566eab84fc1d649a",
+    ];
     for (data, [base_hash, middle_hash], upper_hash) in [
         (
             CHAIN_TMVP,
@@ -848,11 +856,13 @@ fn dependent_motion_matches_vtm_with_or_without_prerequisite_maps() {
             "086fb1930193ffabe46c153ee1ee130634e35412c810321775341c1d19cb9713",
         ),
         (
+            AFFINE_PROJECTED,
+            above,
+            "8f29eb84cff0a5013eb586762ac38601e4a24b17078e6702779401ced3ef2b65",
+        ),
+        (
             AFFINE_ABOVE,
-            [
-                "ae82210388b6e0f5be23a4595756b09cbb56e5190eed6e0403de5c118c8175df",
-                "12618e9c6e7c0994d35b7ba59a7c3cf5b979e60f1ff7649a566eab84fc1d649a",
-            ],
+            above,
             "8115fca2a6a523907e2f1469defa54943b7b12c703dc40f664a45faba1b2a345",
         ),
     ] {
@@ -954,6 +964,26 @@ fn dependent_motion_matches_vtm_with_or_without_prerequisite_maps() {
                         check_pairs_and_padding(top, i, data == AFFINE_PAIRS);
                     } else if matches!(data, AFFINE_INHERITED | AFFINE_ABOVE) {
                         check_inherited(top, i, data == AFFINE_ABOVE);
+                    } else if data == AFFINE_PROJECTED {
+                        if i == 0 {
+                            // The above SbCol supplies no affine control
+                            // points to the following 8×16 merge at idx 1.
+                            assert_eq!(top.subblock_at(32, 32), Some([mv(0, 0, 16); 2]));
+                            for y in (0..16).step_by(4) {
+                                for x in [0, 4] {
+                                    let motion = Translation {
+                                        ref_idx: 0,
+                                        reference: VvcReferenceSource::Picture { id: (), poc: 0 },
+                                        dx_16: 36 - 2 * x + 4 * y,
+                                        dy_16: 20 - 4 * x - 2 * y,
+                                    };
+                                    assert_eq!(
+                                        top.subblock_at(32 + x as u32, 48 + y as u32),
+                                        Some([Some(motion), None])
+                                    );
+                                }
+                            }
+                        }
                     } else if i == 0 {
                         // VTM D_BLOCK_STATISTICS_ALL. At (12,0) the bottom-right
                         // candidate is intra. The centre's L0[0] supplies both
@@ -1924,7 +1954,7 @@ fn multiple_ilrps_use_the_signalled_intra_or_short_term_colpic() {
 }
 
 #[test]
-fn ilrp_colpic_with_long_term_motion_cannot_be_treated_as_intra() {
+fn ilrp_colpic_with_long_term_motion_uses_the_original_vector_on_both_lists() {
     // Recode only the base SPS and POC 1 slice header for an LTRP.
     // VTM now predicts (+4, 0) for both lists of layer 2's 64² merge.
     // With layer 2 TMVP off, layer 3 still selects two SbCol merges.
@@ -1938,9 +1968,9 @@ fn ilrp_colpic_with_long_term_motion_cannot_be_treated_as_intra() {
             &[0x94, 0x05, 0x24, 0x00, 0xd0, 0x03, 0x0d, 0xc0],
         ),
     ] {
-        for index in [1, 2] {
+        for middle_tmvp in [true, false] {
             let mut bytes = MULTI_TMVP.to_vec();
-            if index == 2 {
+            if !middle_tmvp {
                 // VTM --TMVPMode=0 on layer 2. Same CABAC in both AUs.
                 bytes[364..370].copy_from_slice(&[0x48, 0x7d, 0xce, 0xc6, 0x20, 0x40]);
                 bytes[395..399].copy_from_slice(&[0x24, 0x5a, 0xc3, 0xf0]);
@@ -1959,28 +1989,86 @@ fn ilrp_colpic_with_long_term_motion_cannot_be_treated_as_intra() {
             );
             let aus = without_suffix_sei(&bytes);
             let mut order = VvcLayeredOutputOrder::default();
-            let mut support = LayeredDecodeSupport::default();
-            let mut decoder = LayeredDecoder::default();
-            let first = order.observe_au(&aus[0], &[0, 1, 2]).unwrap();
-            support.advance(&aus[0], &first).unwrap();
+            let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+            order.observe_au(&aus[0], &[0, 1, 2]).unwrap();
             decoder.decode_without_block_maps(&aus[0]).unwrap();
             let next = order.observe_au(&aus[1], &[3, 4, 5]).unwrap();
             assert_eq!(next[0].batch.references[0].lists[0][0].target, target);
-            for error in [
-                failure(support.advance(&aus[1], &next), Some(index)),
-                failure(decoder.decode_without_block_maps(&aus[1]), Some(index)),
-            ] {
-                assert!(matches!(
-                    error,
-                    DecodeError::Unsupported("inter-layer collocated picture")
-                ));
+            let pictures = decoder.decode(&aus[1]).unwrap();
+            let middle = pictures[1].as_ref().unwrap().block_map().unwrap();
+            let mv = |dx_16| {
+                Some(Translation {
+                    ref_idx: 0,
+                    reference: VvcReferenceSource::Picture { id: (), poc: 1 },
+                    dx_16,
+                    dy_16: 0,
+                })
+            };
+            assert_eq!(
+                middle.at(0, 0).unwrap().motion,
+                InterMotion::Translational([mv(if middle_tmvp { 64 } else { 0 }); 2])
+            );
+            let top = pictures[2].as_ref().unwrap();
+            for y in [0, 32] {
+                assert_eq!(
+                    top.block_map().unwrap().subblock_at(48, y),
+                    Some([mv(64); 2])
+                );
+            }
+            let expected = if middle_tmvp {
+                "a8f576eafc8b2f7697010c8c1f1262ffb70aeaed6e26db34ee724c9e0015255d"
+            } else {
+                "860a60e4fea9874a4375d68afd48a11a5bc130bfe9e6506a51cc2968f1a053c3"
+            };
+            assert_eq!(native_sha256(top), expected);
+        }
+    }
+}
+
+#[test]
+fn multiple_ilrps_keep_nonuniform_sbcol_motion_without_affine_or_hashes() {
+    let aus = projected(MULTI_SBCOL);
+    let upper = aus[1].pictures().nth(2).unwrap();
+    let seq = upper.config().sequence();
+    assert!(!seq.sps_affine_enabled_flag);
+    assert_eq!(seq.sps_sbtmvp_enabled_flag, Some(true));
+    for budget in [0, 1 << 20] {
+        let mut decoder = LayeredDecoder::with_block_maps(budget);
+        decoder.decode_without_block_maps(&aus[0]).unwrap();
+        let pictures = decoder.decode(&aus[1]).unwrap();
+        let top = pictures[2].as_ref().unwrap();
+        assert!(top.hash_checks().next().is_none());
+        assert_eq!(
+            native_sha256(top),
+            "fd5986e9e643c002999beea04bbe13ecc81a08126733206660b47bf37e25112d"
+        );
+        if budget == 0 {
+            assert_eq!(top.block_map(), Err(BlockMapError::BudgetExceeded));
+            continue;
+        }
+        let map = top.block_map().unwrap();
+        let cu = map.at(0, 48).unwrap();
+        assert_eq!((cu.rect.width, cu.rect.height, cu.merge), (16, 16, true));
+        for y in (48..64).step_by(4) {
+            for x in (0..16).step_by(4) {
+                assert_eq!(
+                    map.subblock_at(x, y),
+                    Some(
+                        [Some(Translation {
+                            ref_idx: 0,
+                            reference: VvcReferenceSource::Picture { id: (), poc: 1 },
+                            dx_16: if y < 56 { -64 } else { 64 },
+                            dy_16: 0,
+                        }); 2]
+                    )
+                );
             }
         }
     }
 }
 
 #[test]
-fn multi_ilrp_rejects_eligible_sbcol_and_clears_failed_reconstructions() {
+fn multi_ilrp_uses_sbcol_from_the_selected_dependent_picture() {
     // Only change sh_collocated_ref_idx to 1. VTM now takes layer 2's
     // ILRP motion and uses SbCol in three of the six upper CUs.
     let mut temporal = MULTI_TMVP.to_vec();
@@ -1995,24 +2083,35 @@ fn multi_ilrp_rejects_eligible_sbcol_and_clears_failed_reconstructions() {
         Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
     );
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    for error in [
-        failure(
-            LayeredDecodeSupport::default().advance(au, &batches),
-            Some(2),
-        ),
-        failure(decoder.decode_without_block_maps(au), Some(2)),
-        failure(LayeredDecoder::with_block_maps(0).decode(au), Some(2)),
-        failure(decoder.decode(au), Some(2)),
-    ] {
-        assert!(matches!(
-            error,
-            DecodeError::Unsupported("inter-layer collocated picture")
-        ));
+    LayeredDecodeSupport::default()
+        .advance(au, &batches)
+        .unwrap();
+    let pictures = decoder.decode(au).unwrap();
+    let top = pictures[2].as_ref().unwrap();
+    let map = top.block_map().unwrap();
+    for (x, y) in [(16, 0), (0, 32), (16, 32)] {
+        assert_eq!(
+            map.subblock_at(x, y),
+            Some(
+                [Some(Translation {
+                    ref_idx: 0,
+                    reference: VvcReferenceSource::Picture { id: (), poc: 0 },
+                    dx_16: 0,
+                    dy_16: 0,
+                }); 2]
+            )
+        );
     }
-    assert!(matches!(
-        failure(decoder.decode(&aus[1]), None),
-        DecodeError::MissingReference
-    ));
+    assert_eq!(
+        native_sha256(top),
+        "0450b12ecae1169b95a87ac4ab6bb2413404c8f3cdb6d5d3e4835a41fbab1420"
+    );
+    decoder.decode_without_block_maps(&aus[1]).unwrap();
+}
+
+#[test]
+fn multi_ilrp_affine_clears_failed_reconstructions() {
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     // POC 1 from AFFINE_MER's VTM run with suffix SEIs removed. Its base
     // still needs POC 0, even though the upper layer uses only ILRPs.
     let next = [
@@ -2189,12 +2288,15 @@ fn multi_ilrp_failures_discard_the_au_and_identify_the_failed_picture() {
 }
 
 #[test]
-fn unverified_affine_candidates_discard_the_entire_au() {
-    let good = projected(CHAIN_MULTI);
+fn projected_affine_candidates_discard_the_au_when_the_colpic_uses_a_shifted_base() {
+    let good = projected(AFFINE_PROJECTED);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    let data = AFFINE_PROJECTED;
+    // Keep the upper and middle windows aligned. Shift the base PPS by
+    // (+1, −1) so the middle layer cannot export a native ILRP field.
+    let mut shifted = AFFINE_PROJECTED.to_vec();
+    shifted.splice(152..=152, [0x0a, 0x9e]);
     let reason = "projected SbTMVP in affine inheritance";
-    let bad = projected(data);
+    let bad = without_suffix_sei(&shifted);
     let mut order = VvcLayeredOutputOrder::default();
     let batches = order.observe_au(&bad[0], &[0, 1, 2]).unwrap();
     let refs = &batches[2].batch.references[0];
@@ -2205,7 +2307,7 @@ fn unverified_affine_candidates_discard_the_entire_au() {
         .advance(&bad[0], &batches)
         .unwrap();
     assert!(matches!(
-        failure(decoder.decode_without_block_maps(&without_suffix_sei(data)[0]), Some(2)),
+        failure(decoder.decode_without_block_maps(&bad[0]), Some(2)),
         DecodeError::Unsupported(why) if why == reason
     ));
     assert_eq!(
@@ -2221,10 +2323,6 @@ fn unverified_affine_candidates_discard_the_entire_au() {
             DecodeError::Unsupported(why) if why == reason
         ));
     }
-    assert!(matches!(
-        failure(decoder.decode_without_block_maps(&bad[0]), Some(2)),
-        DecodeError::Unsupported(why) if why == reason
-    ));
     verified(decoder.decode(&good[0]).unwrap());
     assert!(matches!(
         failure(decoder.decode(&bad[0]), Some(2)),

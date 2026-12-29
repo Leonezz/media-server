@@ -9,6 +9,8 @@ const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.v
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const CHAIN: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain.vvc");
 const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi.vvc");
+const MULTI_SBCOL: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi-sbcol.vvc");
 const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
 const CHAIN_SBCOL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-sbcol.vvc");
 const CHAIN_AFFINE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine.vvc");
@@ -667,7 +669,11 @@ fn layered_outputs_have_distinct_records_no_synthetic_clock_and_one_verified_anc
 
 #[test]
 fn both_lists_resolve_to_the_exact_earlier_pu_without_duplicate_dependents() {
-    for (data, layers) in [(ILRP, &[0, 1][..]), (CHAIN, &[0, 2, 3][..])] {
+    for (data, layers) in [
+        (ILRP, &[0, 1][..]),
+        (CHAIN, &[0, 2, 3][..]),
+        (AFFINE_PROJECTED, &[0, 2, 3][..]),
+    ] {
         let session = raw(data.to_vec());
         let frames = assemblies(&session).unwrap().frames();
         assert_eq!(frames.len(), layers.len() * 3);
@@ -816,6 +822,28 @@ fn dependent_layers_keep_the_real_list_order_and_a_candidate_until_cu_decode() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn a_hidden_long_term_reference_does_not_replace_either_direct_layer() {
+    let s = raw(with_eob(MULTI_SBCOL));
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(targets(&s), [1, 2, 4, 5]);
+    let base = s.picture_references(frames[3].record).unwrap();
+    let PictureDetails::ReferenceSet { rps, .. } = &base.details else {
+        panic!()
+    };
+    assert!(rps.iter().any(|r| r.used
+        && r.target == ReferenceTarget::LongTermLsb(0)
+        && r.source.frame_id() == Some(frames[0].record)));
+    for start in [0, 3] {
+        let [base, middle, top] = std::array::from_fn(|i| &frames[start + i]);
+        assert_ilrp(&s, base, middle);
+        assert!(middle.reconstruction_supported && top.reconstruction_supported);
+        let direct = vec![Some(base.record), Some(middle.record)];
+        let refs = s.picture_references(top.record).unwrap();
+        assert_eq!(refs.slices[0].lists, [direct.clone(), direct]);
     }
 }
 

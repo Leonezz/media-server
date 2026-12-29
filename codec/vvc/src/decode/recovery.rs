@@ -417,6 +417,21 @@ impl Recovery {
                     walker.mark_long_term_reference(poc);
                 }
             }
+            // §8.3.3. In a native all-ILRP picture every active slot
+            // names a long-term picture at this AU's POC. Record it
+            // before temporal prediction and export it with the field.
+            if !inter_layer.is_empty()
+                && sampling.unshifted()
+                && let [refs] = batch.references.as_slice()
+                && refs
+                    .lists
+                    .iter()
+                    .flatten()
+                    .filter(|r| r.active)
+                    .all(|r| matches!(r.target, VvcReferenceTarget::InterLayer { .. }))
+            {
+                walker.mark_long_term_reference(batch.poc);
+            }
             configure_picture(&mut walker, &sps, &pps, &ph, slice_aps(sh))?;
             if !inter_layer.is_empty() {
                 // §§8.5.1 and 8.5.6.1 require two STRPs. In mixed

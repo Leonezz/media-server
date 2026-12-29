@@ -10,6 +10,8 @@ const GROUPED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.v
 const ILRP: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp.vvc");
 const CHAIN: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain.vvc");
 const CHAIN_MULTI: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi.vvc");
+const MULTI_SBCOL: &[u8] =
+    include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-multi-sbcol.vvc");
 const CHAIN_COL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-col.vvc");
 const CHAIN_SBCOL: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-sbcol.vvc");
 const CHAIN_AFFINE: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-ilrp-chain-affine.vvc");
@@ -192,6 +194,7 @@ fn a_chain_replays_both_outputs_with_their_own_motion_sources() {
         AFFINE_PAIRS,
         AFFINE_INHERITED,
         AFFINE_ABOVE,
+        AFFINE_PROJECTED,
     ] {
         replay_chain(data);
     }
@@ -254,15 +257,27 @@ fn replay_chain(data: &[u8]) {
                                 };
                                 assert_eq!(cell.vectors, [Some(vector), None]);
                                 affine_cells += 1;
-                            } else if i == 2 && matches!(data, AFFINE_INHERITED | AFFINE_ABOVE) {
-                                // The coded CU survives the walker's slot remapping.
-                                // Check both sources, including the second SbCol view.
+                            } else if i == 2
+                                && matches!(
+                                    data,
+                                    AFFINE_INHERITED | AFFINE_ABOVE | AFFINE_PROJECTED
+                                )
+                            {
+                                // Check each coded CU and both slots, including an
+                                // affine merge immediately below a native SbCol.
                                 let first = match (data, r.x, r.y) {
                                     (AFFINE_ABOVE, 32, 0) => [Some((76, 4)); 2],
                                     (AFFINE_ABOVE, 32, 8) => [Some((60, 4)); 2],
                                     (AFFINE_ABOVE, 32, 16) => [Some((44, 4)); 2],
                                     (AFFINE_ABOVE, 48, 16) => [Some((42, 54)), None],
-                                    (AFFINE_INHERITED, _, 56) => [Some((16, 0)); 2],
+                                    (AFFINE_INHERITED, _, 56) | (AFFINE_PROJECTED, 32, 32) => {
+                                        [Some((16, 0)); 2]
+                                    }
+                                    (AFFINE_PROJECTED, 40, 8) => [Some((-92, -4)), None],
+                                    (AFFINE_PROJECTED, 40, 16) => [Some((-72, -8)), None],
+                                    (AFFINE_PROJECTED, 56, 16) => [Some((-72, -56)), None],
+                                    (AFFINE_PROJECTED, 32, 48) => [Some((36, 20)), None],
+                                    (AFFINE_PROJECTED, 16, 52) => [Some((56, 88)), None],
                                     _ => [Some((0, 0)); 2],
                                 };
                                 assert_eq!(
@@ -315,6 +330,7 @@ fn replay_chain(data: &[u8]) {
                 (AFFINE_LATER, 5 | 8) => 256,
                 (AFFINE_INHERITED, 2) => 96,
                 (AFFINE_ABOVE, 2) => 152,
+                (AFFINE_PROJECTED, 2) => 32,
                 _ => 0,
             }
         );
@@ -390,16 +406,8 @@ fn replay_chain(data: &[u8]) {
         }
         images.push(image.planes);
     }
-    if data == CHAIN_MULTI {
-        // Keep the original VCLs and both direct lists. No picture has
-        // a digest to detect or mask selection of the wrong lower layer.
-        let mut clean = data.to_vec();
-        let annex = VvcAnnexB::decode_exact(data).unwrap();
-        for unit in annex.units().iter().rev() {
-            if unit.nal.header().nal_unit_type == VvcNaluType::SuffixSeiNut {
-                clean.drain(unit.packet.clone());
-            }
-        }
+    if matches!(data, CHAIN_MULTI | AFFINE_PROJECTED) {
+        let clean = without_hashes(data);
         let unverified = open("no-hash.vvc", ended(&clean));
         let mut replay = playback().video();
         for (i, expected) in [1, 2, 4, 5, 7, 8].into_iter().zip(&images).rev() {
@@ -432,6 +440,47 @@ fn replay_chain(data: &[u8]) {
     }
 }
 
+fn without_hashes(data: &[u8]) -> Vec<u8> {
+    let mut clean = data.to_vec();
+    let annex = VvcAnnexB::decode_exact(data).unwrap();
+    for unit in annex.units().iter().rev() {
+        if unit.nal.header().nal_unit_type == VvcNaluType::SuffixSeiNut {
+            clean.drain(unit.packet.clone());
+        }
+    }
+    clean
+}
+
+#[test]
+fn native_sbcol_replay_preserves_both_lists_and_each_subblock() {
+    let s = open("sbcol.vvc", ended(MULTI_SBCOL));
+    let frames = assemblies(&s).unwrap().frames();
+    let mut cursor = playback().video();
+    let expected = ready(&mut cursor, &s, 5);
+    let _ = ready(&mut cursor, &s, 1);
+    let DecodeState::Ready(image) = select(&mut cursor, &s, 5) else {
+        panic!("missing upper PU after rewind")
+    };
+    assert!(image.picture_hash.is_none());
+    assert_eq!(image.planes, expected);
+    let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+    // The collocated picture references a different POC. Both current
+    // lists still point to the hidden layer at this AU's own POC.
+    for (y, dx_16) in [(48, -64), (56, 64)] {
+        let cell = units.subblock_at(0, y).unwrap();
+        assert_eq!(
+            cell.vectors,
+            [Some(SpatialTranslation {
+                source: ReferenceSource::Coded(frames[3].record),
+                poc: 1,
+                slot: 0,
+                dx_16,
+                dy_16: 0,
+            }); 2]
+        );
+    }
+}
+
 #[test]
 fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
@@ -441,7 +490,12 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
     // Remove only CABAC bytes from the top VCL at POC 0. All three
     // pictures and both direct reference slots are still indexed.
     let damaged = [&CHAIN_MULTI[..592], &CHAIN_MULTI[607..]].concat();
-    for bad in [AFFINE_PROJECTED, damaged.as_slice()] {
+    // A (+1, −1) scaling window on the hidden base forces the
+    // collocated motion through the projected inheritance path.
+    let mut shifted = AFFINE_PROJECTED.to_vec();
+    shifted.splice(152..=152, [0x0a, 0x9e]);
+    let projected = without_hashes(&shifted);
+    for bad in [projected.as_slice(), damaged.as_slice()] {
         let session = open("limits.vvc", ended(&[bad, CHAIN].concat()));
         let frames = assemblies(&session).unwrap().frames();
         for i in [1, 2, 8] {
@@ -453,7 +507,7 @@ fn a_rejected_top_layer_or_a_damaged_middle_layer_cannot_publish_a_partial_chain
             assert_eq!(missing_prereq.stage(), "picture.decode");
             let cause =
                 yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq);
-            if bad == AFFINE_PROJECTED {
+            if bad == projected.as_slice() {
                 assert!(matches!(
                     cause,
                     Some(codec_vvc::decode::DecodeError::Unsupported(

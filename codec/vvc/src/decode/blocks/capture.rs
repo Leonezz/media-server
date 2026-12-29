@@ -267,7 +267,7 @@ impl Capture {
         (slice_index, placement): (usize, Option<Rect>),
     ) -> std::result::Result<u64, DecodeError> {
         let observing = self.map.is_ok() || multiple_ilrps;
-        let mut affine = Ok(());
+        let mut subblock = Ok(());
         let mut observe = |walker: &CtuWalker<'_, '_>,
                            cu: &CtuCu,
                            info: &LeafCuInfo,
@@ -278,12 +278,12 @@ impl Capture {
             // Keep checking reconstruction when the map is disabled
             // or its independent budget has already been exhausted.
             if multiple_ilrps
-                && affine.is_ok()
+                && subblock.is_ok()
                 && info.pred_mode == CuPredMode::Inter
                 && (info.inter.merge_data.merge_subblock_flag
                     || info.inter.non_merge.inter_affine_flag)
             {
-                affine = check_multi_ilrp_affine(walker, info, references);
+                subblock = check_multi_ilrp_subblock(walker, info, references);
             }
             if let Ok(builder) = &mut self.map {
                 let recorded = leaf(walker, cu, info, references).and_then(|mut unit| {
@@ -331,7 +331,7 @@ impl Capture {
                 walker.decode_picture_into(frame).map_err(backend)?;
             }
             walker.finish_slice().map_err(backend)?;
-            affine?;
+            subblock?;
             return Ok(walker.arith_bits_consumed());
         }
         if multiple_ilrps {
@@ -719,16 +719,20 @@ fn leaf<R: Copy>(
     })
 }
 
-// §§8.5.5.2, 8.5.5.7 and 8.5.5.9. Layered preflight excludes eligible
-// collocated motion even when TMVP is enabled, so no SbCol can precede
-// the affine candidates. A merge inherits its slots and BCW. Explicit
-// affine uses the coded slots. Only motion varies per 4×4 cell.
-fn check_multi_ilrp_affine<R: Copy>(
+// §§8.5.5.2–4, 8.5.5.7 and 8.5.5.9. A merge can select SbCol
+// before the affine candidates. All active references are long-term
+// at the same POC, so both SbCol lists can use either collocated list.
+// Only motion varies per cell. Explicit affine uses the coded slots.
+fn check_multi_ilrp_subblock<R: Copy>(
     walker: &CtuWalker<'_, '_>,
     info: &LeafCuInfo,
     references: &VvcSliceReferences<R>,
 ) -> std::result::Result<(), DecodeError> {
-    if info.tree != TreeType::SingleTree || !walker.sps().tool_flags.affine_enabled_flag {
+    let tools = &walker.sps().tool_flags;
+    if info.tree != TreeType::SingleTree
+        || !(tools.affine_enabled_flag
+            || (tools.sbtmvp_enabled_flag && info.inter.merge_data.merge_subblock_flag))
+    {
         return Err(DecodeError::Unsupported(
             "multiple inter-layer CU prediction tools",
         ));
@@ -742,7 +746,11 @@ fn check_multi_ilrp_affine<R: Copy>(
             m.bcw_idx,
         )
     };
-    let expected = if info.inter.merge_data.merge_subblock_flag {
+    let expected = if !tools.affine_enabled_flag {
+        // §8.5.5.2. Both SbCol and zero padding use slot 0 on each
+        // list of this B slice, with the default bi-prediction weight.
+        (Some(0), Some(0), 0)
+    } else if info.inter.merge_data.merge_subblock_flag {
         selection(first)
     } else {
         let syntax = info.inter.non_merge;

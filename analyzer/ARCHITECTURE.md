@@ -341,6 +341,10 @@ configuration. A citation alone says nothing about which checks ran.
   reference of that source is short-term, none supplies eligible motion for
   an inter-layer-only request. A long-term reference cannot be discarded by
   this test, even when its POC matches that of another layer.
+  For an unscaled collocated picture with a single slice of resolved
+  long-term or inter-layer references, the native path checks the original
+  slots, POCs and long-term marks before using the field. Subblock motion
+  may vary across the CU even when the selected slots stay the same.
   [`VvcOutputOrder`](../codec/vvc/src/output.rs) consumes committed access units,
   derives signed picture order counts, binds each slice's short- and long-term
   L0/L1 entries and maintains the decoded picture buffer (DPB). Its reorder
