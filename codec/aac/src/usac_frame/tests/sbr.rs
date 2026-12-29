@@ -1,7 +1,7 @@
 use super::*;
 
 const PVC: &[u8] = &[0x1b, 0x08, 0x05, 0x59, 0x00];
-const FIRST: &[u8] = &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0xa6];
+const FIRST: &[u8] = &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0xa6, 0x1c];
 
 fn controls(frame: &UsacFrame) -> &SbrPrefix {
     let FrameElement::Channel { sbr: Some(sbr), .. } = &frame.elements[0] else {
@@ -11,10 +11,87 @@ fn controls(frame: &UsacFrame) -> &SbrPrefix {
 }
 
 #[test]
+fn inverse_filtering_follows_the_noise_bands_even_in_pvc_mode() {
+    use InverseFilterMode::{Low, Mid, Off};
+    let (frame, tree) = checked(PVC, FIRST);
+    let spectrum = controls(&frame).spectrum().unwrap();
+    assert_eq!(spectrum.inverse_filtering.len(), 1);
+    assert_eq!(spectrum.inverse_filtering[0].bs_invf_mode, [Mid, Off, Low]);
+    assert_eq!(spectrum.frequencies.noise_borders().len(), 4);
+    span(&tree, "sbr_invf[0].band[0].bs_invf_mode", 46, 48);
+    span(&tree, "sbr_invf[0].band[2].bs_invf_mode", 50, 52);
+    let (_, truncated) = rejected(PVC, &FIRST[..6]);
+    let mode = truncated
+        .find_by_path("sbr_invf[0].band[1].bs_invf_mode")
+        .unwrap();
+    assert_eq!(mode.status, NodeStatus::Truncated);
+    assert_eq!(mode.span.start, BitPos::from_byte(6));
+    assert_eq!(truncated.diagnostics[0].node_id, mode.id);
+}
+
+#[test]
+fn in_band_tables_use_the_signalled_ratio_and_output_frequency() {
+    // Independent zero-band core, libxaac frequency parameters, FIXFIX,
+    // distinct modes. The 8:3 analysis bank has 24 bands but k_x is 31.
+    let (frame, tree) = checked(
+        &[0x1a, 0x08, 0x00, 0x59, 0x00],
+        &[0x80, 0x00, 0x04, 0x0f, 0xc9, 0xe0, 0x1b, 0xc0],
+    );
+    let spectrum = controls(&frame).spectrum().unwrap();
+    let f = &spectrum.frequencies;
+    assert_eq!(
+        f.master(),
+        &[31, 32, 34, 36, 38, 40, 42, 44, 47, 50, 53, 56, 59]
+    );
+    assert_eq!(f.grid(true), f.master());
+    assert_eq!(f.grid(false), &[31, 34, 38, 42, 47, 53, 59]);
+    assert_eq!(f.noise_borders(), &[31, 38, 47, 59]);
+    span(&tree, "sbr_invf[0].band[2].bs_invf_mode", 52, 54);
+    let (frame, tree) = checked(
+        &[0x1c, 0x08, 0x00, 0x59, 0x00],
+        &[0x80, 0x00, 0x04, 0x0a, 0xbb, 0xa0, 0xdf],
+    );
+    let spectrum = controls(&frame).spectrum().unwrap();
+    let f = &spectrum.frequencies;
+    assert_eq!(
+        f.master(),
+        &[14, 15, 16, 18, 20, 22, 24, 26, 28, 31, 34, 38, 42, 47, 52]
+    );
+    assert_eq!(f.grid(false), &[14, 16, 20, 24, 28, 34, 42, 52]);
+    assert_eq!(f.noise_borders(), &[14, 24, 52]);
+    assert_eq!(
+        spectrum.inverse_filtering[0].bs_invf_mode,
+        [InverseFilterMode::High, InverseFilterMode::Low]
+    );
+    span(&tree, "sbr_invf[0].band[1].bs_invf_mode", 50, 52);
+}
+
+#[test]
+fn table_errors_belong_to_the_active_header_or_its_update() {
+    let invalid = |t: SyntaxTree, path: &str| {
+        let node = t.find_by_path(path).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid, "{path}");
+        assert_eq!(t.diagnostics[0].node_id, node.id);
+        assert!(t.find_by_path("sbr_grid[0]").is_none());
+    };
+    let (_, tree) = rejected(ENVELOPE, &[0x80, 0x00, 0x04, 0x00, 0xd0, 0x00, 0x7c]);
+    invalid(tree, "sbr_header.bs_stop_freq");
+    let (_, tree) = rejected(&[0x1b, 0x08, 0x05, 0x0d, 0x00], FIRST);
+    invalid(tree, "sbr_use_dflt_header");
+    let (first, _) = checked(PVC, FULL);
+    let config = UsacConfig::decode_exact(PVC).unwrap();
+    let (_, tree) = rejected_with(
+        FrameContext::new(&config).with_previous(&first),
+        &[0x00, 0x00, 0x02, 0x79, 0x80, 0x00],
+    );
+    invalid(tree, "sbr_info.bs_xover_band");
+}
+
+#[test]
 fn independent_pvc_uses_the_configured_header_and_explicit_pitch() {
     let (u, t) = checked(PVC, FIRST);
     let s = controls(&u);
-    assert_eq!(s.bits, 21..46);
+    assert_eq!(s.bits, 21..52);
     let h = s.effective_header().unwrap();
     assert_eq!((h.bs_start_freq, h.bs_stop_freq), (5, 9));
     assert!(h.extra1.is_none() && h.extra2.is_none());
@@ -39,14 +116,14 @@ fn independent_pvc_uses_the_configured_header_and_explicit_pitch() {
         }))
     );
     assert_eq!(u.end, FrameEnd::Sbr);
-    assert_eq!(u.elements[0].bits(), 1..46);
-    assert_eq!(u.tail(), 46..48);
+    assert_eq!(u.elements[0].bits(), 1..52);
+    assert_eq!(u.tail(), 52..56);
     assert!(t.find_by_path("sbr_info_present").is_none());
     span(&t, "sbr_info.bs_xover_band", 22, 26);
     span(&t, "sbr_info.bs_pvc_mode", 27, 29);
     span(&t, "sbr_use_dflt_header", 29, 30);
     span(&t, "patching[0].sbr_pitch_in_bins", 33, 40);
-    span(&t, "sbr_data", 46, 48);
+    span(&t, "sbr_data", 52, 56);
 }
 
 const STEREO: &[u8] = &[0x1b, 0x10, 0x24, 0x59, 0x00];
@@ -72,6 +149,9 @@ fn dependent_updates_preserve_only_known_fields() {
     assert_eq!(params.info.bs_pvc_mode, Some(PvcMode::Mode1));
     assert_eq!(params.header, None);
     assert_eq!(controls(&partial).effective_header(), None);
+    assert_eq!(partial.end, FrameEnd::NeedsPreviousSbrHeader);
+    assert!(tree.find_by_path("previous_sbr_header_missing").is_some());
+    assert!(tree.find_by_path("sbr_invf[0]").is_none());
 
     let (first, _) = checked(PVC, FIRST);
     let (edited, _) = after(PVC, &first, CHANGE);
@@ -80,6 +160,15 @@ fn dependent_updates_preserve_only_known_fields() {
     assert_eq!(params.header, Some(HeaderSource::Configured));
     let (next, _) = after(PVC, &edited, REUSE);
     assert_eq!(controls(&next).update, SbrUpdate::Reuse(Some(params)));
+    let revised = &controls(&edited).spectrum().unwrap().frequencies;
+    assert_ne!(
+        controls(&first).spectrum().unwrap().frequencies.grid(true),
+        revised.grid(true)
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        revised,
+        &controls(&next).spectrum().unwrap().frequencies
+    ));
 }
 
 #[test]
@@ -137,7 +226,9 @@ fn explicit_replacement_carries_both_groups_until_another_header() {
 fn coupling_selects_one_patching_record_instead_of_two() {
     let (separate, t) = checked(
         STEREO,
-        &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x48, 0x00, 0x00, 0x00],
+        &[
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x48, 0x00, 0x00, 0x00, 0x00,
+        ],
     );
     assert_eq!(
         controls(&separate).channels,
@@ -153,6 +244,16 @@ fn coupling_selects_one_patching_record_instead_of_two() {
     span(&t, "bs_coupling", 48, 49);
     span(&t, "patching[0].sbr_patching_mode", 49, 50);
     span(&t, "patching[1].sbr_pitch_in_bins", 53, 60);
+    assert_eq!(
+        controls(&separate)
+            .spectrum()
+            .unwrap()
+            .inverse_filtering
+            .len(),
+        2
+    );
+    span(&t, "sbr_invf[0].band[0].bs_invf_mode", 70, 72);
+    span(&t, "sbr_invf[1].band[0].bs_invf_mode", 78, 80);
     let (coupled, t) = checked(
         STEREO,
         &[0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x00, 0x00],
@@ -165,7 +266,17 @@ fn coupling_selects_one_patching_record_instead_of_two() {
         }))
     );
     assert!(t.find_by_path("patching[1]").is_none());
-    span(&t, "sbr_data", 57, 72);
+    span(&t, "sbr_invf[0].band[3].bs_invf_mode", 63, 65);
+    assert!(t.find_by_path("sbr_invf[1]").is_none());
+    assert_eq!(
+        controls(&coupled)
+            .spectrum()
+            .unwrap()
+            .inverse_filtering
+            .len(),
+        1
+    );
+    span(&t, "sbr_data", 65, 72);
 }
 
 #[test]
@@ -191,6 +302,9 @@ fn residual_pairs_use_their_sbr_layout_even_with_two_core_channels() {
 #[test]
 fn sbr_history_does_not_cross_incompatible_tool_configuration() {
     let (first, _) = checked(PVC, FIRST);
+    let (new_rate, _) = after(&[0x23, 0x08, 0x05, 0x59, 0], &first, REUSE);
+    assert_eq!(new_rate.end, FrameEnd::NeedsPreviousSbrInfo);
+    assert!(controls(&new_rate).spectrum().is_none());
     let no_pvc = &[0x1b, 0x08, 0x04, 0x59, 0x00];
     let (changed, _) = after(no_pvc, &first, REUSE);
     assert_eq!(controls(&changed).update, SbrUpdate::Reuse(None));
@@ -229,7 +343,7 @@ fn the_decisive_sbr_field_reports_reserved_pvc_or_truncation() {
 const ENVELOPE: &[u8] = &[0x1b, 0x08, 0x00, 0x59, 0x00];
 
 fn timing(frame: &UsacFrame) -> &SbrTiming {
-    controls(frame).timing.as_ref().unwrap()
+    controls(frame).timing().unwrap()
 }
 
 fn envelope(frame: &UsacFrame) -> &EnvelopeGrid {
@@ -260,7 +374,7 @@ fn eight_fixed_envelopes_share_one_resolution_and_infer_the_first_flags() {
     assert!(t.find_by_path("sbr_dtdf[0].envelope[0]").is_none());
     span(&t, "sbr_dtdf[0].envelope[1].bs_df_env", 33, 34);
     span(&t, "sbr_dtdf[0].noise[1].bs_df_noise", 40, 41);
-    assert_eq!(frame.tail(), 41..56);
+    assert_eq!(frame.tail(), 49..56);
 }
 
 #[test]
@@ -296,7 +410,7 @@ fn variable_grids_keep_wire_order_for_steps_and_time_order_for_resolution() {
     span(&t, "sbr_grid[0].relative[0].bs_rel_bord_0", 38, 40);
     span(&t, "sbr_grid[0].relative[1].bs_rel_bord_1", 40, 42);
     span(&t, "sbr_grid[0].bs_pointer", 44, 47);
-    assert_eq!(frame.tail(), 55..64);
+    assert_eq!(frame.tail(), 63..64);
 }
 
 #[test]
@@ -319,7 +433,7 @@ fn a_coupled_pair_shares_the_grid_but_signals_both_sets_of_directions() {
     let (frame, t) = checked(
         STEREO,
         &[
-            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x48, 0x00, 0x16, 0xc0, 0x00,
+            0x80, 0x00, 0x00, 0x00, 0x00, 0x01, 0x48, 0x00, 0x16, 0xc0, 0x00, 0x00,
         ],
     );
     let s = timing(&frame);
@@ -349,7 +463,7 @@ fn pvc_trailing_codes_are_self_delimiting_and_limit_the_next_split() {
         assert_eq!(timing(&frame).grids[0].envelope_count(), 1);
         assert!(timing(&frame).coding[0].envelope().is_empty());
         assert_eq!(timing(&frame).coding[0].noise(), &[false]);
-        assert_eq!(frame.tail(), 44 + width..48);
+        assert_eq!(frame.tail(), 50 + width..56);
     }
 
     let (previous, _) = checked(PVC, &[0x80, 0x00, 0x04, 0xf5, 0x9a, 0x0c, 0x00]);
@@ -379,12 +493,12 @@ fn pvc_trailing_codes_are_self_delimiting_and_limit_the_next_split() {
 fn only_a_missing_pvc_choice_stops_before_the_grid() {
     let (frame, t) = checked(PVC, REUSE);
     assert_eq!(frame.end, FrameEnd::NeedsPreviousSbrInfo);
-    assert!(controls(&frame).timing.is_none());
+    assert!(controls(&frame).timing().is_none());
     assert!(t.find_by_path("previous_sbr_info_missing").is_some());
     assert!(t.find_by_path("sbr_grid[0]").is_none());
     span(&t, "sbr_data", 24, 40);
     let (frame, t) = checked(&[0x1b, 0x08, 0x04, 0x59, 0x00], REUSE);
-    assert_eq!(frame.end, FrameEnd::Sbr);
+    assert_eq!(frame.end, FrameEnd::NeedsPreviousSbrHeader);
     assert!(t.find_by_path("previous_sbr_info_missing").is_none());
     span(&t, "sbr_grid[0].bs_frame_class", 24, 26);
     span(&t, "sbr_dtdf[0].envelope[0].bs_df_env", 29, 30);
@@ -438,7 +552,7 @@ fn invalid_counts_pointers_crossings_and_truncation_stop_on_the_decisive_field()
         (
             PVC,
             &[0x80, 0x00, 0x04, 0x15, 0x04],
-            "sbr_data",
+            "sbr_invf[0].band[0].bs_invf_mode",
             NodeStatus::Truncated,
         ),
     ] {

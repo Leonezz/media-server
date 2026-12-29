@@ -7,6 +7,7 @@ use std::ops::Range;
 use num::complex::Complex64 as C;
 
 use super::{Packet, qmf::Row, tables::NOISE};
+use crate::sbr::InverseFilterMode;
 
 fn predictor(low: &[Row], band: usize) -> (C, C) {
     let (mut r01, mut r02, mut r12) = (C::default(), C::default(), C::default());
@@ -37,13 +38,14 @@ fn predictor(low: &[Row], band: usize) -> (C, C) {
     }
 }
 
-fn chirp(old: u8, mode: u8, previous: f64) -> f64 {
+fn chirp(old: InverseFilterMode, mode: InverseFilterMode, previous: f64) -> f64 {
+    use InverseFilterMode::*;
     let value = match (old, mode) {
-        (0, 1) | (1, 0) => 0.6,
-        (_, 0) => 0.,
-        (_, 1) => 0.75,
-        (_, 2) => 0.9,
-        _ => 0.98,
+        (Off, Low) | (Low, Off) => 0.6,
+        (_, Off) => 0.,
+        (_, Low) => 0.75,
+        (_, Mid) => 0.9,
+        (_, High) => 0.98,
     };
     let weight = if value < previous { 0.75 } else { 0.90625 };
     let smoothed = weight * value + (1. - weight) * previous;
@@ -98,7 +100,10 @@ impl Adjustment {
             self.phase = rows % 4;
         }
         for (i, &mode) in packet.invf.iter().enumerate() {
-            let old = previous.and_then(|p| p.invf.get(i)).copied().unwrap_or(0);
+            let old = previous
+                .and_then(|p| p.invf.get(i))
+                .copied()
+                .unwrap_or(InverseFilterMode::Off);
             self.bw[i] = chirp(old, mode, self.bw[i]);
         }
     }
@@ -176,6 +181,7 @@ impl Adjustment {
             let (a, b) = *predictors[source].get_or_insert_with(|| predictor(low, source));
             let group = p
                 .bands
+                .frequencies()
                 .noise_borders()
                 .partition_point(|&edge| edge as usize <= k)
                 - 1;
@@ -190,7 +196,13 @@ impl Adjustment {
 
     fn tones(&self, p: &Packet, envelope: usize) -> u64 {
         let mut tones = 0;
-        for (range, &active) in p.bands.grid(true).windows(2).zip(&p.harmonics) {
+        for (range, &active) in p
+            .bands
+            .frequencies()
+            .grid(true)
+            .windows(2)
+            .zip(&p.harmonics)
+        {
             let center = (range[0] + range[1]) / 2;
             if active
                 && (p.grid.attack.is_none_or(|i| envelope >= i)
@@ -265,7 +277,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
         measured[k] = rows.iter().map(|row| row[k].norm_sqr()).sum::<f64>() / rows.len() as f64;
     }
     let noise = &p.noise[usize::from(i >= p.grid.middle)];
-    let grid = p.bands.grid(p.grid.high[i]);
+    let grid = p.bands.frequencies().grid(p.grid.high[i]);
     for (bounds, &energy) in grid.windows(2).zip(&p.energy[i]) {
         let k = bounds[0] as usize..bounds[1] as usize;
         if p.settings.extra2.is_some_and(|s| !s.bs_interpol_freq) {
@@ -277,6 +289,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
             target[j] = energy;
             let q = noise[p
                 .bands
+                .frequencies()
                 .noise_borders()
                 .partition_point(|&x| x as usize <= j)
                 - 1];

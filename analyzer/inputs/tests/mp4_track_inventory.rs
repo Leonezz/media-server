@@ -2894,7 +2894,9 @@ fn usac_sbr_controls_keep_sample_offsets_and_isolate_a_bad_pvc_mode() {
             ("patching[0].sbr_pitch_in_bins", 48, 55),
             ("sbr_grid[0].bs_noise_position", 55, 59),
             ("sbr_grid[0].bs_var_len_hf", 59, 60),
-            ("sbr_data", 60, 96),
+            ("sbr_invf[0].band[0].bs_invf_mode", 60, 62),
+            ("sbr_invf[0].band[1].bs_invf_mode", 62, 64),
+            ("sbr_data", 64, 96),
         ] {
             let n = view.tree.find_by_path(field).unwrap();
             let pos = BitPos::from_total_bits(0, start);

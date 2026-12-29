@@ -20,7 +20,10 @@ use wire_codec::{
     WireInspectWith, WireSchema,
 };
 
-pub use crate::sbr::{DifferentialCoding, EnvelopeGrid, FrameClass};
+pub use crate::mpeg4_configuration::sbr_header::SbrFrequencies;
+pub use crate::sbr::{
+    DifferentialCoding, EnvelopeGrid, FrameClass, InverseFilterMode, InverseFiltering,
+};
 pub use crate::transform::{TransformShape, WindowSequence};
 use crate::{
     errors::{AACCodecError, AACCodecResult},
@@ -45,7 +48,8 @@ pub use lpd::{
 pub use pre_roll::{AudioPreRoll, EmbeddedConfig};
 pub use sbr::{
     HarmonicPatching, HeaderSource, Patching, PvcGrid, PvcLength, PvcMode, SbrChannels, SbrGrid,
-    SbrHeader, SbrInfo, SbrParameters, SbrPrefix, SbrTiming, SbrUpdate,
+    SbrHeader, SbrInfo, SbrParameters, SbrPrefix, SbrProgress, SbrSpectralData, SbrTiming,
+    SbrUpdate,
 };
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
 
@@ -69,7 +73,7 @@ enum ChannelSlot<'a> {
 pub enum FrameElement {
     Channel {
         core: CorePrefix,
-        sbr: Option<SbrPrefix>,
+        sbr: Option<Box<SbrPrefix>>,
     },
     Extension(Extension),
 }
@@ -92,6 +96,7 @@ pub enum FrameEnd {
     Aligned,
     NeedsPreviousWindow,
     NeedsPreviousSbrInfo,
+    NeedsPreviousSbrHeader,
     Sbr,
 }
 
@@ -124,6 +129,8 @@ pub struct UsacFrame {
     /// Active transform length after any in-band pre-roll change.
     #[wire(skip)]
     core_frame_length: FrameLength,
+    #[wire(skip)]
+    output_rate: u32,
     /// Reason the element walk ended.
     #[wire(skip)]
     pub end: FrameEnd,
@@ -152,15 +159,16 @@ impl UsacFrame {
         let f = &Self::F;
         let usac_independency_flag = b.bit(f.usac_independency_flag)?;
         let mut elements = Vec::new();
-        let (end, core_frame_length) = loop {
+        let (end, core_frame_length, output_rate) = loop {
             // Only the first extension can change the active configuration.
             // The nested AU belongs to that same configuration.
             let active = context.after_first(elements.first());
             let index = elements.len();
             let length = active.config.frame_length();
+            let rate = active.config.frequency().hz();
             let Some(slot) = active.config.elements().get(index) else {
                 b.align_byte(f.byte_alignment);
-                break (FrameEnd::Aligned, length);
+                break (FrameEnd::Aligned, length, rate);
             };
             let entry = b.scope_indexed(f.elements, index as u32, |b| {
                 let slot = match slot {
@@ -190,10 +198,12 @@ impl UsacFrame {
                         SbrPrefix::read(
                             b,
                             config,
+                            active.config,
                             usac_independency_flag,
                             active.sbr(index),
                             bits.end,
                         )
+                        .map(Box::new)
                     })?)
                 } else {
                     None
@@ -205,10 +215,10 @@ impl UsacFrame {
                     Some((FrameEnd::NeedsPreviousWindow, f.coded_data))
                 }
                 FrameElement::Channel { sbr: Some(sbr), .. } => {
-                    let reason = if sbr.timing.is_none() {
-                        FrameEnd::NeedsPreviousSbrInfo
-                    } else {
-                        FrameEnd::Sbr
+                    let reason = match &sbr.progress {
+                        SbrProgress::NeedsPreviousInfo => FrameEnd::NeedsPreviousSbrInfo,
+                        SbrProgress::NeedsPreviousHeader(_) => FrameEnd::NeedsPreviousSbrHeader,
+                        SbrProgress::Spectral(_) => FrameEnd::Sbr,
                     };
                     Some((reason, f.sbr_data))
                 }
@@ -218,7 +228,7 @@ impl UsacFrame {
             if let Some((reason, field)) = stop {
                 let remaining = b.available_bits_up_to(bits.end);
                 b.bit_range(field, remaining.max(1) as u32)?;
-                break (reason, length);
+                break (reason, length, rate);
             }
         };
         Ok(Self {
@@ -226,6 +236,7 @@ impl UsacFrame {
             usac_independency_flag,
             elements,
             core_frame_length,
+            output_rate,
             end,
         })
     }

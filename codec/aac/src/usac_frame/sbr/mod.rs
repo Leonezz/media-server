@@ -7,9 +7,41 @@ pub use grid::{PvcGrid, PvcLength, SbrGrid, SbrTiming};
 pub use header::{HeaderSource, PvcMode, SbrHeader, SbrInfo, SbrParameters, SbrUpdate};
 
 use super::{AACCodecError, AACCodecResult, ChannelSlot, position};
-use crate::mpeg4_configuration::usac_specific_config::{SbrConfig, StereoConfig};
-use std::ops::Range;
-use wire_codec::{BitCursor, MsbBitCursor, WireSchema};
+use crate::{
+    mpeg4_configuration::{
+        sbr_header::SbrFrequencies,
+        usac_specific_config::{SbrConfig, StereoConfig, UsacConfig},
+    },
+    sbr::{InverseFiltering, SbrInput},
+};
+use std::{ops::Range, sync::Arc};
+use wire_codec::{BitCursor, FieldSpec, MsbBitCursor, SyntaxValue, WireSchema};
+
+struct Usac;
+impl SbrInput for Usac {
+    type Error = AACCodecError;
+    fn number(
+        &mut self,
+        b: &mut impl BitCursor,
+        field: FieldSpec,
+        width: u32,
+    ) -> AACCodecResult<u8> {
+        Ok(b.u8_bits(field, width)?)
+    }
+    fn flag(&mut self, b: &mut impl BitCursor, field: FieldSpec) -> AACCodecResult<bool> {
+        Ok(b.bit(field)?)
+    }
+    fn invalid(
+        &self,
+        b: &mut impl BitCursor,
+        field: FieldSpec,
+        _width: u32,
+        _value: u8,
+        reason: &'static str,
+    ) -> Self::Error {
+        b.field_error(field, AACCodecError::InvalidSyntax(reason))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SbrSlot {
@@ -100,53 +132,24 @@ pub struct SbrPrefix {
     pub update: SbrUpdate,
     #[wire(skip)]
     pub channels: SbrChannels,
-    /// None only when an omitted PVC mode prevents locating the grid.
     #[wire(skip)]
-    pub timing: Option<SbrTiming>,
+    pub progress: SbrProgress,
 }
 
 impl SbrPrefix {
-    /// Resolve the selected fields without inventing default-header bits.
-    pub fn effective_header(&self) -> Option<SbrHeader> {
-        match self.update.parameters()?.header? {
-            HeaderSource::InBand(header) => Some(header),
-            HeaderSource::Configured => {
-                let h = self.slot.config().sbr_dflt_header;
-                Some(SbrHeader {
-                    bs_start_freq: h.dflt_start_freq,
-                    bs_stop_freq: h.dflt_stop_freq,
-                    extra1: h.extra1,
-                    extra2: h.extra2,
-                })
-            }
+    pub fn timing(&self) -> Option<&SbrTiming> {
+        match &self.progress {
+            SbrProgress::NeedsPreviousInfo => None,
+            SbrProgress::NeedsPreviousHeader(timing) => Some(timing),
+            SbrProgress::Spectral(data) => Some(&data.timing),
         }
     }
 
-    fn update(
-        b: &mut impl BitCursor,
-        config: SbrConfig,
-        independent: bool,
-        previous: Option<SbrParameters>,
-    ) -> AACCodecResult<SbrUpdate> {
-        let f = &Self::F;
-        if !independent && !b.bit(f.sbr_info_present)? {
-            return Ok(SbrUpdate::Reuse(previous));
+    pub fn spectrum(&self) -> Option<&SbrSpectralData> {
+        match &self.progress {
+            SbrProgress::Spectral(data) => Some(data),
+            _ => None,
         }
-        // Both presence bits precede the info. Independent AUs imply both.
-        let replace = independent || b.bit(f.sbr_header_present)?;
-        let info = b.scope(f.sbr_info, |b| SbrInfo::read(b, config))?;
-        if !replace {
-            return Ok(SbrUpdate::Info {
-                info,
-                previous_header: previous.and_then(|p| p.header),
-            });
-        }
-        let header = if b.bit(f.sbr_use_dflt_header)? {
-            HeaderSource::Configured
-        } else {
-            HeaderSource::InBand(b.scope(f.sbr_header, SbrHeader::read)?)
-        };
-        Ok(SbrUpdate::Both { info, header })
     }
 
     fn patching(b: &mut impl BitCursor, config: SbrConfig, index: u32) -> AACCodecResult<Patching> {
@@ -172,18 +175,14 @@ impl SbrPrefix {
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
         slot: SbrSlot,
+        active: &UsacConfig,
         independent: bool,
         previous: Option<&Self>,
         end: usize,
     ) -> AACCodecResult<Self> {
         let start = position(b, end);
         let config = slot.config();
-        let update = Self::update(
-            b,
-            config,
-            independent,
-            previous.and_then(|p| p.update.parameters()),
-        )?;
+        let (update, frequencies) = Self::update(b, active, config, independent, previous)?;
         let channels = if !slot.stereo() {
             SbrChannels::Single(Self::patching(b, config, 0)?)
         } else if b.bit(Self::F.bs_coupling)? {
@@ -192,12 +191,70 @@ impl SbrPrefix {
             SbrChannels::Separate([Self::patching(b, config, 0)?, Self::patching(b, config, 1)?])
         };
         let timing = SbrTiming::read(b, slot, update, channels, independent, previous)?;
+        let progress = SbrProgress::read(b, timing, frequencies)?;
         Ok(Self {
-            timing,
+            progress,
             bits: start..position(b, end),
             slot,
             update,
             channels,
         })
+    }
+}
+
+/// The first field that cannot be located without the previous frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SbrProgress {
+    NeedsPreviousInfo,
+    NeedsPreviousHeader(SbrTiming),
+    Spectral(SbrSpectralData),
+}
+
+/// The retained tables are immutable and can be reused by dependent AUs.
+/// The number of filter sets follows the grids, not the direction lists.
+#[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
+#[wire(spec=media_standards::ISO_23003_3_2020, syntax="Table 48",reference(spec=media_standards::ISO_23003_3_2020,clause="Table 49",role=syntax),semantics="7.5.1.2")]
+#[wire_computed(
+    previous_sbr_header_missing,
+    local,
+    doc = "The header that determines the noise bands is unavailable."
+)]
+pub struct SbrSpectralData {
+    #[wire(skip)]
+    pub timing: SbrTiming,
+    #[wire(skip)]
+    pub frequencies: Arc<SbrFrequencies>,
+    /// Inverse filtering modes for one or two SBR grids.
+    #[wire(rename = "sbr_invf")]
+    pub inverse_filtering: Vec<InverseFiltering>,
+}
+
+impl SbrProgress {
+    fn read(
+        b: &mut impl MsbBitCursor,
+        timing: Option<SbrTiming>,
+        frequencies: Option<Arc<SbrFrequencies>>,
+    ) -> AACCodecResult<Self> {
+        let Some(timing) = timing else {
+            return Ok(Self::NeedsPreviousInfo);
+        };
+        let f = &SbrSpectralData::F;
+        let Some(frequencies) = frequencies else {
+            b.computed(f.previous_sbr_header_missing, || {
+                (SyntaxValue::Bool(true), None)
+            });
+            return Ok(Self::NeedsPreviousHeader(timing));
+        };
+        let mut inverse_filtering = Vec::with_capacity(timing.grids.len());
+        for i in 0..timing.grids.len() {
+            inverse_filtering.push(b.scope_indexed(f.inverse_filtering, i as u32, |b| {
+                InverseFiltering::read(b, &mut Usac, &frequencies)
+            })?);
+        }
+        Ok(Self::Spectral(SbrSpectralData {
+            timing,
+            frequencies,
+            inverse_filtering,
+        }))
     }
 }

@@ -801,7 +801,10 @@ pub(super) fn build(
                     "Inverse filtering",
                     "Noise band",
                     "mode",
-                    ext.inverse_filter.iter().copied().map(f32::from).collect(),
+                    ext.inverse_filter
+                        .iter()
+                        .map(|&mode| f32::from(u8::from(mode)))
+                        .collect(),
                 ),
             ],
         });

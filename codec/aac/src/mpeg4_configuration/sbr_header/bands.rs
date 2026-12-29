@@ -1,15 +1,46 @@
 //! SBR frequency grids and patch construction. ISO/IEC 14496-3
-//! §§4.6.18.3.2, 4.6.18.6.3. Every grid includes both outside borders.
+//! §§4.6.18.3.2, 4.6.18.6.3 and ISO/IEC 23003-3 §§7.5.1.2, 7.5.5.2.
+//! Envelope and noise syntax need the frequency tables even in the
+//! absence of a synthesis path. Only the AAC renderer needs patches.
 
-use super::SbrHeader;
+use super::{BsHeaderExtra1, SbrHeader};
 
-/// Validated SBR grids for a particular header and core clock. All band
-/// tables contain both outer boundaries, in increasing QMF frequency order.
+const QMF_BANDS: u8 = 64;
+const STOP_INTERVALS: usize = 13;
+const MAX_NOISE_BANDS: usize = 5;
+
+/// Each table contains both outer boundaries, in increasing QMF band order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SbrBands {
-    high: Vec<u8>,
+pub struct SbrFrequencies {
+    master: Vec<u8>,
+    crossover: usize,
     low: Vec<u8>,
     noise: Vec<u8>,
+}
+
+impl SbrFrequencies {
+    /// All master borders, including the ones below the selected crossover.
+    pub fn master(&self) -> &[u8] {
+        &self.master
+    }
+
+    pub fn grid(&self, high: bool) -> &[u8] {
+        if high {
+            &self.master[self.crossover..]
+        } else {
+            &self.low
+        }
+    }
+
+    pub fn noise_borders(&self) -> &[u8] {
+        &self.noise
+    }
+}
+
+/// Fully prepared conventional SBR synthesis bands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SbrBands {
+    frequencies: SbrFrequencies,
     limiter: Vec<u8>,
     /// Contiguous source runs, in ascending target frequency.
     patches: Vec<std::ops::Range<usize>>,
@@ -19,77 +50,27 @@ impl SbrHeader {
     /// Derive the same tables for configuration checks and in-band updates.
     /// Single-rate SBR downsamples only at synthesis.
     pub fn frequency_bands(&self, core_rate: u32) -> Option<SbrBands> {
-        let h = self;
-        let rate = core_rate.checked_mul(2)?;
         self.validate().ok()?;
-        let offset = match rate {
-            16000 => [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7],
-            22050 => [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13],
-            24000 => [-5, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16],
-            32000 => [-6, -4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16],
-            44100 | 48000 | 64000 => [-4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20],
-            88200 | 96000 => [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20, 24],
-            _ => return None,
-        };
-        let base = match rate {
-            ..32000 => 3000,
-            32000..64000 => 4000,
-            _ => 5000,
-        };
-        let start = (128 * base + rate / 2) / rate;
-        let k0 = (start as i32 + offset[h.bs_start_freq as usize]) as u8;
-        let stop = ((256 * base + rate / 2) / rate) as u8;
-        let k2 = match h.bs_stop_freq {
-            14 => (2 * k0).min(64),
-            15 => (3 * k0).min(64),
-            n => stop + geometric(stop, 64, 13)[..n as usize].iter().sum::<u8>(),
-        };
-        let max_span = match rate {
-            ..=32000 => 48,
-            44100 => 35,
-            _ => 32,
-        };
-        if k0 >= k2 || k2 - k0 > max_span {
-            return None;
-        }
-        let scale = h.extra1.map_or(2, |s| s.bs_freq_scale);
-        let alter = h.extra1.is_none_or(|s| s.bs_alter_scale);
-        let steps = if scale == 0 {
-            linear(k2 - k0, alter)?
-        } else {
-            logarithmic(k0, k2, scale, alter)?
-        };
-        let mut master = vec![k0];
-        for step in steps {
-            if step == 0 {
-                return None;
-            }
-            master.push(master.last()? + step);
-        }
-        let high = master.get(h.bs_xover_band as usize..)?.to_vec();
-        let kx = *high.first()?;
-        if high.len() < 2 || kx > 32 {
-            return None;
-        }
-        let mut low = vec![kx];
-        low.extend(high.iter().skip(1 + high.len() % 2).step_by(2));
-        let density = h.extra1.map_or(2, |s| s.bs_noise_bands);
-        let nq = (f64::from(density) * octaves(kx, k2)).round().max(1.) as usize;
-        if nq > 5 || nq >= low.len() {
-            return None;
-        }
-        let mut noise = vec![kx];
-        let mut i = 0;
-        for remaining in (1..=nq).rev() {
-            i += (low.len() - 1 - i) / remaining;
-            noise.push(low[i]);
-        }
-        let patches = patches(&master, kx, rate)?;
-        let limiter = limiter(&low, &patches, h.extra2.map_or(2, |s| s.bs_limiter_bands));
+        let rate = core_rate.checked_mul(2)?;
+        let frequencies = BandMode::Aac
+            .derive(
+                rate,
+                BandParameters {
+                    start: self.bs_start_freq,
+                    stop: self.bs_stop_freq,
+                    crossover: self.bs_xover_band,
+                    extra1: self.extra1,
+                },
+            )
+            .ok()?;
+        let patches = patches(frequencies.master(), frequencies.grid(true)[0], rate)?;
+        let limiter = limiter(
+            frequencies.grid(false),
+            &patches,
+            self.extra2.map_or(2, |s| s.bs_limiter_bands),
+        );
         Some(SbrBands {
-            high,
-            low,
-            noise,
+            frequencies,
             limiter,
             patches,
         })
@@ -97,13 +78,8 @@ impl SbrHeader {
 }
 
 impl SbrBands {
-    /// Borders of an envelope at the selected frequency resolution.
-    pub fn grid(&self, high: bool) -> &[u8] {
-        if high { &self.high } else { &self.low }
-    }
-
-    pub fn noise_borders(&self) -> &[u8] {
-        &self.noise
+    pub fn frequencies(&self) -> &SbrFrequencies {
+        &self.frequencies
     }
     pub fn limiter_borders(&self) -> &[u8] {
         &self.limiter
@@ -115,7 +91,190 @@ impl SbrBands {
 
     /// Region reconstructed from lower frequencies.
     pub fn range(&self) -> std::ops::Range<usize> {
-        self.high[0] as usize..self.high[self.high.len() - 1] as usize
+        let high = self.frequencies.grid(true);
+        high[0] as usize..high[high.len() - 1] as usize
+    }
+}
+
+/// The two header grammars give the crossover different widths and
+/// locations. Only their decoded parameters are common.
+pub(crate) struct BandParameters {
+    pub start: u8,
+    pub stop: u8,
+    pub crossover: u8,
+    pub extra1: Option<BsHeaderExtra1>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BandMode {
+    Aac,
+    Usac,
+    Usac4To1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BandError {
+    Range,
+    Master,
+    Crossover,
+    Noise,
+}
+
+// Table 115 maps the start-frequency offsets. In particular, the 40 kHz
+// interval differs from the core transform's Table 84.
+fn mapped_rate(hz: u32) -> u32 {
+    match hz {
+        92_017.. => 96_000,
+        75_132.. => 88_200,
+        55_426.. => 64_000,
+        46_009.. => 48_000,
+        42_000.. => 44_100,
+        35_777.. => 40_000,
+        27_713.. => 32_000,
+        23_004.. => 24_000,
+        18_783.. => 22_050,
+        _ => 16_000,
+    }
+}
+
+fn base_frequency(rate: u32) -> u32 {
+    match rate {
+        ..32_000 => 3000,
+        32_000..64_000 => 4000,
+        _ => 5000,
+    }
+}
+
+impl BandMode {
+    // §7.5.1.6 changes the analysis filterbank for 8:3, but not the
+    // MPEG-4 SBR crossover constraint. Only §7.5.5.2 lowers k_x to 16.
+    fn max_crossover(self) -> u8 {
+        match self {
+            Self::Usac4To1 => 16,
+            Self::Aac | Self::Usac => 32,
+        }
+    }
+
+    fn range(self, output_rate: u32, p: &BandParameters) -> Result<(u8, u8), BandError> {
+        let quad = self == Self::Usac4To1;
+        let rate = if quad { output_rate / 2 } else { output_rate };
+        if rate == 0 || p.start > 15 || p.stop > 15 {
+            return Err(BandError::Range);
+        }
+        let mapped = if self == Self::Aac {
+            rate
+        } else {
+            mapped_rate(rate)
+        };
+        let offset = match mapped {
+            16000 => [-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7],
+            22050 => [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13],
+            24000 => [-5, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16],
+            32000 => [-6, -4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16],
+            40000 if self != Self::Aac => [-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 17, 19],
+            44100 | 48000 | 64000 => [-4, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20],
+            88200 | 96000 => [-2, -1, 0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 13, 16, 20, 24],
+            _ => return Err(BandError::Range),
+        };
+
+        // §7.5.5.2 halves both the reference frequency and QMF count
+        // in the boundary formulae. The stop vector uses the actual rate.
+        let units = if quad { 64 } else { 128 };
+        let start = (units * base_frequency(mapped) + mapped / 2) / mapped;
+        let k0 = u8::try_from(start as i32 + offset[usize::from(p.start)])
+            .map_err(|_| BandError::Range)?;
+        let k2 = match p.stop {
+            14 => (2 * k0).min(QMF_BANDS),
+            15 => (3 * k0).min(QMF_BANDS),
+            n => {
+                let stop = ((2 * units * base_frequency(rate) + rate / 2) / rate)
+                    .min(u32::from(QMF_BANDS)) as u8;
+                if stop == 0 {
+                    return Err(BandError::Range);
+                }
+                stop + geometric(stop, QMF_BANDS, STOP_INTERVALS)[..usize::from(n)]
+                    .iter()
+                    .sum::<u8>()
+            }
+        };
+        let max_span = match (quad, mapped) {
+            (true, _) => 56,
+            (false, ..=40_000) => 48,
+            (false, 44_100) => 35,
+            _ => 32,
+        };
+        if k0 >= k2 || k2 - k0 > max_span {
+            return Err(BandError::Range);
+        }
+        Ok((k0, k2))
+    }
+
+    pub(crate) fn derive(
+        self,
+        output_rate: u32,
+        p: BandParameters,
+    ) -> Result<SbrFrequencies, BandError> {
+        let (k0, k2) = self.range(output_rate, &p)?;
+        let scale = p.extra1.map_or(2, |s| s.bs_freq_scale);
+        if scale > 3 {
+            return Err(BandError::Master);
+        }
+        let alter = p.extra1.is_none_or(|s| s.bs_alter_scale);
+        let quad = self == Self::Usac4To1;
+        let steps = if scale == 0 {
+            linear(k2 - k0, alter)
+        } else {
+            // Figure 12 caps logarithmic density at the largest even
+            // number of bands no greater than the lower border.
+            let bands = 14 - 2 * scale;
+            let density = if quad { bands.min(k0 & !1) } else { bands };
+            logarithmic(k0, k2, density, alter)
+        }
+        .ok_or(BandError::Master)?;
+        if quad && steps.last().is_none_or(|&step| step + 2 > k0) {
+            return Err(BandError::Master);
+        }
+        let mut master = Vec::with_capacity(steps.len() + 1);
+        master.push(k0);
+        let mut edge = k0;
+        for step in steps {
+            if step == 0 {
+                return Err(BandError::Master);
+            }
+            edge += step;
+            master.push(edge);
+        }
+        let crossover = usize::from(p.crossover);
+        let high = master
+            .get(crossover..)
+            .filter(|h| h.len() >= 2)
+            .ok_or(BandError::Crossover)?;
+        let kx = high[0];
+        if kx > self.max_crossover() {
+            return Err(BandError::Crossover);
+        }
+        let mut low = vec![kx];
+        low.extend(high.iter().skip(1 + high.len() % 2).step_by(2));
+        let density = p.extra1.map_or(2, |s| s.bs_noise_bands);
+        if density > 3 {
+            return Err(BandError::Noise);
+        }
+        let nq = (f64::from(density) * octaves(kx, k2)).round().max(1.) as usize;
+        if nq > MAX_NOISE_BANDS || nq >= low.len() {
+            return Err(BandError::Noise);
+        }
+        let mut noise = vec![kx];
+        let mut i = 0;
+        for remaining in (1..=nq).rev() {
+            i += (low.len() - 1 - i) / remaining;
+            noise.push(low[i]);
+        }
+        Ok(SbrFrequencies {
+            master,
+            crossover,
+            low,
+            noise,
+        })
     }
 }
 
@@ -157,13 +316,13 @@ fn linear(span: u8, alter: bool) -> Option<Vec<u8>> {
     Some(widths)
 }
 
-fn logarithmic(k0: u8, k2: u8, scale: u8, alter: bool) -> Option<Vec<u8>> {
+fn logarithmic(k0: u8, k2: u8, per_octave: u8, alter: bool) -> Option<Vec<u8>> {
     let k1 = if f64::from(k2) > 2.2449 * f64::from(k0) {
         2 * k0
     } else {
         k2
     };
-    let per_octave = f64::from(14 - 2 * scale);
+    let per_octave = f64::from(per_octave);
     let count = |a, b, warp: f64| 2 * (per_octave * octaves(a, b) / (2. * warp)).round() as usize;
     let mut widths = geometric(k0, k1, count(k0, k1, 1.));
     let last = *widths.last()?;
@@ -241,4 +400,65 @@ fn limiter(low: &[u8], patches: &[std::ops::Range<usize>], density: u8) -> Vec<u
         }
     }
     candidates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(start: u8, stop: u8) -> BandParameters {
+        BandParameters {
+            start,
+            stop,
+            crossover: 0,
+            extra1: None,
+        }
+    }
+
+    #[test]
+    fn usac_uses_the_40_khz_offset_row_and_an_unmapped_stop_minimum() {
+        // Table 115 chooses the start row. With stop_freq=0 the upper
+        // border is NINT(8000 * 128 / actual_rate).
+        for (rate, range) in [
+            (35_776, (10, 29)),
+            (35_777, (12, 29)),
+            (38_400, (12, 27)),
+            (40_000, (12, 26)),
+            (41_999, (12, 24)),
+            (42_000, (8, 24)),
+        ] {
+            assert_eq!(
+                BandMode::Usac.range(rate, &params(0, 0)),
+                Ok(range),
+                "{rate}"
+            );
+        }
+        assert_eq!(
+            BandMode::Aac.range(40_000, &params(0, 0)),
+            Err(BandError::Range)
+        );
+    }
+
+    #[test]
+    fn quad_rate_checks_the_selected_crossover_and_the_largest_step() {
+        let quad = BandMode::Usac4To1;
+        let mut p = params(10, 11);
+        p.extra1 = Some(BsHeaderExtra1 {
+            bs_freq_scale: 3,
+            bs_alter_scale: true,
+            bs_noise_bands: 1,
+        });
+        p.crossover = 3; // Master borders start at 14, 15, 16, 18.
+        assert_eq!(quad.derive(48_000, p), Err(BandError::Crossover));
+        // A valid k0=3 with linear two-bin steps violates step <= k0 - 2.
+        let mut p = params(0, 14);
+        p.extra1 = Some(BsHeaderExtra1 {
+            bs_freq_scale: 0,
+            bs_alter_scale: true,
+            bs_noise_bands: 1,
+        });
+        assert_eq!(quad.range(48_000, &p), Ok((3, 6)));
+        assert_eq!(quad.derive(48_000, p), Err(BandError::Master));
+        assert_eq!(quad.range(48_000, &params(0, 13)), Err(BandError::Range));
+    }
 }

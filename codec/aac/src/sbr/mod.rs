@@ -101,3 +101,72 @@ impl DifferentialCoding {
         })
     }
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(table = "aac.sbr.bs_invf_mode", spec = media_standards::ISO_14496_3_2019, clause = "4.6.18.6")]
+#[repr(u8)]
+pub enum InverseFilterMode {
+    Off = 0,
+    Low = 1,
+    Mid = 2,
+    High = 3,
+}
+
+impl TryFrom<u8> for InverseFilterMode {
+    type Error = crate::errors::AACCodecError;
+
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        match raw {
+            0 => Ok(Self::Off),
+            1 => Ok(Self::Low),
+            2 => Ok(Self::Mid),
+            3 => Ok(Self::High),
+            _ => Err(crate::errors::AACCodecError::InvalidSyntax(
+                "invalid SBR inverse filtering mode",
+            )),
+        }
+    }
+}
+
+impl From<InverseFilterMode> for u8 {
+    fn from(mode: InverseFilterMode) -> Self {
+        mode as u8
+    }
+}
+
+/// Inverse filtering is transmitted once per noise band, not once per
+/// noise envelope. A coupled pair shares all of these modes.
+#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[wire(name="sbr_invf",spec = media_standards::ISO_14496_3_2019, syntax="4.4.2.8",semantics="4.6.18.6")]
+#[wire_scope(band, doc = "One noise band.")]
+pub struct InverseFiltering {
+    /// Inverse filtering strength in ascending frequency order.
+    #[wire(values=InverseFilterMode)]
+    pub bs_invf_mode: Vec<InverseFilterMode>,
+}
+
+impl InverseFiltering {
+    pub(crate) fn read<R: SbrInput>(
+        b: &mut impl BitCursor,
+        r: &mut R,
+        frequencies: &crate::mpeg4_configuration::sbr_header::SbrFrequencies,
+    ) -> Result<Self, R::Error> {
+        let f = &Self::F;
+        let mut bs_invf_mode = Vec::with_capacity(frequencies.noise_borders().len() - 1);
+        for (i, _) in frequencies.noise_borders().windows(2).enumerate() {
+            bs_invf_mode.push(b.scope_indexed(f.band, i as u32, |b| {
+                let raw = r.number(b, f.bs_invf_mode, 2)?;
+                InverseFilterMode::try_from(raw).map_err(|_| {
+                    r.invalid(
+                        b,
+                        f.bs_invf_mode,
+                        2,
+                        raw,
+                        "invalid SBR inverse filtering mode",
+                    )
+                })
+            })?);
+        }
+        Ok(Self { bs_invf_mode })
+    }
+}

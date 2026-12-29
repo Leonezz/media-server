@@ -1354,7 +1354,11 @@ the envelope grid and differential flag reader. Only USAC accepts eight
 fixed envelopes. A coupled pair has one grid and two flag sets. Single-channel
 PVC reads noise borders and the variable-length trailing offset. If the
 prior PVC mode is unknown and determines the grid syntax, inspection stops
-before the grid. Otherwise the unresolved range starts at inverse filtering
+before the grid. A known grid without a prior header stops before inverse
+filtering. With a known header, the codec derives the master, high, low and
+noise tables for 2:1, 8:3 or 4:1 and reads one inverse filtering mode per
+noise band. Coupled channels share one set. A rate change invalidates
+previous tables. The remaining range starts with the envelope payload
 and includes any MPS data and later slots.
 Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque

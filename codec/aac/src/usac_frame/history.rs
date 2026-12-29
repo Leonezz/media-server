@@ -219,7 +219,9 @@ impl FrameElement {
 
 impl UsacFrame {
     fn compatible_slots(&self, config: &UsacConfig) -> &[FrameElement] {
-        if self.core_frame_length != config.frame_length() {
+        if self.core_frame_length != config.frame_length()
+            || self.output_rate != config.frequency().hz()
+        {
             return &[];
         }
         match Extension::pre_roll(self.elements.first()) {

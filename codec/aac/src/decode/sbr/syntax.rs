@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     decode::SbrReference,
-    sbr::{DifferentialCoding, DifferentialLayout},
+    sbr::{DifferentialCoding, DifferentialLayout, InverseFiltering},
 };
 
 /// Syntax elements of sbr_extension_data() and nested SBR channel, envelope, noise, sinusoidal, and extension blocks.
@@ -78,13 +78,7 @@ use crate::{
 )]
 #[wire_scope(
     band,
-    doc = "One frequency band inside sbr_invf, sbr_envelope, sbr_noise, or sbr_sinusoidal_coding."
-)]
-#[wire_transient(
-    bs_invf_mode,
-    clause = "4.6.18.6",
-    note = "0=OFF, 1=LOW, 2=MID, 3=HIGH inverse filtering strength.",
-    doc = "2-bit inverse filtering level selector for a noise-floor band."
+    doc = "One frequency band inside sbr_envelope, sbr_noise, or sbr_sinusoidal_coding."
 )]
 #[wire_scope(
     sbr_envelope,
@@ -340,9 +334,7 @@ fn read_payload(
             channels[0].invf.clone()
         } else {
             b.scope_indexed(f.sbr_invf, i as u32, |b| {
-                (0..bands.noise_borders().len() - 1)
-                    .map(|j| b.scope_indexed(f.band, j as u32, |b| r.read(b, f.bs_invf_mode, 2)))
-                    .collect::<Result<Vec<_>, _>>()
+                InverseFiltering::read(b, r, bands.frequencies()).map(|filter| filter.bs_invf_mode)
             })?
         };
     }
@@ -372,7 +364,7 @@ fn read_payload(
     for (i, ch) in channels.iter_mut().enumerate() {
         b.scope_indexed(f.sbr_sinusoidal_coding, i as u32, |b| {
             let present = r.flag(b, f.bs_add_harmonic_flag)?;
-            for k in 0..bands.grid(true).len() - 1 {
+            for k in 0..bands.frequencies().grid(true).len() - 1 {
                 ch.harmonics.push(
                     present
                         && b.scope_indexed(f.band, k as u32, |b| r.flag(b, f.bs_add_harmonic))?,
@@ -527,9 +519,9 @@ impl Coding {
         let scope = if self.noise { f.noise } else { f.envelope };
         for (i, &time) in flags.iter().enumerate() {
             let grid = if self.noise {
-                current.bands.noise_borders()
+                current.bands.frequencies().noise_borders()
             } else {
-                current.bands.grid(current.grid.high[i])
+                current.bands.frequencies().grid(current.grid.high[i])
             };
             let row = b.scope_indexed(scope, i as u32, |b| {
                 let mut row = Vec::with_capacity(grid.len() - 1);
@@ -560,9 +552,9 @@ impl Coding {
                                     (packet, &prior[prior.len() - 1], prior.len() - 1)
                                 };
                                 let borders = if self.noise {
-                                    prior.bands.noise_borders()
+                                    prior.bands.frequencies().noise_borders()
                                 } else {
-                                    prior.bands.grid(prior.grid.high[j])
+                                    prior.bands.frequencies().grid(prior.grid.high[j])
                                 };
                                 let index = borders.partition_point(|&x| x <= edge);
                                 if index == 0 || index > values.len() {

@@ -26,6 +26,7 @@ use wire_codec::{
 };
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
+pub use crate::sbr::InverseFilterMode;
 pub use crate::transform::WindowSequence;
 use crate::{
     mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
