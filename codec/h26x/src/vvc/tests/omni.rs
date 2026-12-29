@@ -378,3 +378,116 @@ fn maximum_regions_stop_retaining_details_at_a_whole_message() {
             >= buffer_bytes(&m.messages) + n * charge + buffer_bytes(&m.omitted_pu_payloads)
     );
 }
+
+#[test]
+fn repeated_and_nested_tables_beyond_the_detail_budget_only_claim_new_targets() {
+    use crate::VvcOmnidirectionalKind::GeneralizedCubemapProjection;
+    let mut raw = [42, 1, 0x55].repeat(MAX_SEI_MESSAGES);
+    let first = raw.len() as u32 + 2;
+    raw.extend(&CUBE[..CUBE.len() - 1]);
+    for _ in 0..3 {
+        raw.extend([133, 8, 0x30]); // one child for every layer
+        raw.extend(&CUBE[..CUBE.len() - 1]);
+    }
+    raw.extend([150, 1, 0xc0, 0x80]);
+    let m = plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw)).unwrap();
+    assert_eq!(m.omitted_messages, 5);
+    let entries = m.layer_payloads(0).collect::<Vec<_>>();
+    assert_eq!(entries.len(), 5);
+    assert_eq!(entries[0].1, first);
+    for (i, &(header, offset, mask, _)) in entries[..4].iter().enumerate() {
+        let (kind, p) = m.omnidirectional_at(header, offset).unwrap();
+        assert_eq!(kind, GeneralizedCubemapProjection);
+        assert_eq!(mask, if i == 0 { 1 } else { u64::MAX });
+        assert_eq!(p.is_some(), i < 2);
+        if let Some(VvcSeiPayload::GeneralizedCubemapProjection(Some(info))) = p {
+            assert_eq!(info.faces.len(), 6);
+        }
+        assert!(m.omnidirectional_at(entries[4].0, offset).is_none());
+    }
+    assert!(matches!(
+        m.omnidirectional_at(entries[4].0, entries[4].1),
+        Some((_, Some(VvcSeiPayload::EquirectangularProjection(None))))
+    ));
+    assert_eq!(
+        m.retained_heap_bytes(),
+        buffer_bytes(&m.messages)
+            + buffer_bytes(&m.omitted_pu_payloads)
+            + m.omitted_omni.as_ref().unwrap().heap_bytes()
+            + m.omitted_targets.as_ref().unwrap().heap_bytes()
+    );
+}
+
+fn layout(data: &[u8]) -> Arc<VvcRegionWisePacking> {
+    let m = plain(Prefix, &frame_then_transfer(155, data)).unwrap();
+    let VvcSeiPayload::RegionWisePacking(Some(info)) = codec(&m, 0) else {
+        panic!()
+    };
+    info
+}
+
+#[test]
+fn matching_checks_replica_origins_and_replicated_guard_intersections() {
+    use crate::VvcPackingType::*;
+    let mut data = strips(2, true);
+    data[0] |= 0x20;
+    // Two packed strips plus their matching copies exactly touch. Both
+    // projected regions wrap within their own constituent picture.
+    data[10..12].copy_from_slice(&16u16.to_be_bytes());
+    data[30] = 15;
+    data[61] = 15;
+    let p = layout(&data);
+    assert!(p.supports_layout(Some(SideBySide)));
+    assert!(!p.supports_layout(Some(TopBottom)));
+    assert!(!p.supports_layout(Some(TemporalInterleaving)));
+    assert!(!p.supports_layout(None));
+    // The second region's right guard now intersects only the translated
+    // first region. Neither pair in the encoded list overlaps.
+    data[71] = 2;
+    invalid(155, &data, "");
+    data[71] = 1;
+    data[61] = 16; // projected left of replica would be picture width
+    invalid(155, &data, "");
+    data[61] = 15;
+    data[11] = 15; // half truncated, the last packed column is outside
+    data[63] = 3;
+    invalid(155, &data, "");
+    let mut max = strips(255, true);
+    max[0] |= 0x20;
+    max[5] = 64;
+    max[10..12].copy_from_slice(&2040u16.to_be_bytes());
+    assert!(layout(&max).supports_layout(Some(SideBySide)));
+}
+
+#[test]
+fn the_active_spatial_arrangement_selects_the_axis_and_integer_halves() {
+    use crate::VvcPackingType::*;
+    let mut data = strips(1, true);
+    data[0] |= 0x20;
+    data[7..10].copy_from_slice(&[0, 0, 32]);
+    data[11] = 4;
+    data[13] = 32;
+    data[34] = 14;
+    data[36] = 1;
+    data[41] = 1;
+    data[42] = 1;
+    assert!(layout(&data).supports_layout(Some(TopBottom)));
+    assert!(!layout(&data).supports_layout(Some(SideBySide)));
+    data[42] = 2;
+    invalid(155, &data, "");
+    data[42] = 1;
+    data[26] = 1; // projected region crosses the vertical split
+    invalid(155, &data, "");
+    // Without matching, a coded region can start in the second half
+    // but cannot straddle the boundary or use the odd leftover line.
+    data[0] &= !0x20;
+    assert!(layout(&data).supports_layout(None));
+    assert!(!layout(&data).supports_layout(Some(TopBottom)));
+    data[26] = 16;
+    assert!(layout(&data).supports_layout(Some(TopBottom)));
+    data[13] = 33;
+    data[36] = 19;
+    assert!(!layout(&data).supports_layout(Some(TopBottom)));
+    data[36] = 18;
+    assert!(layout(&data).supports_layout(Some(TopBottom)));
+}

@@ -31,6 +31,7 @@ pub(crate) struct OutputSignals<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct PictureTargets {
+    pub(super) omni: Option<Box<super::omni::OmniTargets>>,
     pub(in crate::access) lighting: super::lighting::Lighting,
     pub(in crate::access) packing: Targets<codec_h26x::VvcFramePacking>,
     pub(in crate::access) source_timing: Targets<VvcDisplayUpdate<VvcSourcePictureTiming>>,
@@ -58,6 +59,7 @@ impl Default for PictureTargets {
 impl PictureTargets {
     pub(super) fn new(present: u64) -> Self {
         Self {
+            omni: None,
             lighting: super::lighting::Lighting::new(present),
             packing: Targets::new(present),
             source_timing: Targets::new(present),
@@ -89,6 +91,7 @@ impl PictureTargets {
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
         self.lighting.heap_bytes()
+            + self.omni.as_ref().map_or(0, |signals| signals.heap_bytes())
             + self.packing.retained_heap_bytes()
             + self.source_timing.retained_heap_bytes()
             + self.volume.retained_heap_bytes()
@@ -182,7 +185,7 @@ impl<S: Copy> Targets<S> {
         }
     }
 
-    fn record(&self, layer: VvcLayerId) -> Option<(Source, S)> {
+    pub(super) fn record(&self, layer: VvcLayerId) -> Option<(Source, S)> {
         let bit = bit(layer);
         self.records
             .iter()

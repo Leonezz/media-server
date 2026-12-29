@@ -35,8 +35,11 @@ macro_rules! geometry_codes {
 
 mod cubemap;
 mod packing;
+mod signals;
 pub use cubemap::*;
 pub use packing::*;
+pub(super) use signals::Omitted;
+pub use signals::VvcOmnidirectionalKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
 #[inspect(table = "h274.omni_viewport_id", spec = media_standards::H274_V4, clause = "8.15.6.2")]

@@ -22,7 +22,7 @@ pub(super) use repetition::{
     TimingOls,
 };
 pub(crate) use repetition::{MaskGeometry, MaskInput, OutputSignals};
-pub use repetition::{VvcLighting, VvcLightingSignal};
+pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,6 +482,12 @@ impl<T> VvcAccessUnit<T> {
         self.targets
             .alpha
             .source(self.picture.header.nuh_layer_id, false)
+    }
+    /// Local §8.15 declarations in the entire AU, including partial
+    /// coverage. Persistence and applicability depend on output order.
+    pub fn omnidirectional(&self) -> crate::access::VvcOmnidirectionalSources {
+        self.targets
+            .omni_sources(self.picture.header.nuh_layer_id, false)
     }
     /// Static display metadata for this picture.
     /// Local sources address the entire AU, including other carrier layers.
@@ -1144,6 +1150,13 @@ impl<T> VvcAccessUnitAssembler<T> {
             }
             self.nesting = match contents.finish(&self.units) {
                 Ok(checked) => {
+                    if let Err((i, error)) = checked
+                        .targets
+                        .check_omni_single(&picture.config, &self.units)
+                    {
+                        at(&self.units[i].1);
+                        return Err(error);
+                    }
                     if let Err((i, error)) = checked.regions.check_single(&picture.config) {
                         at(&self.units[i].1);
                         return Err(error);

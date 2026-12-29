@@ -7,8 +7,8 @@ pub(crate) use assembler::{
 };
 pub use assembler::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcLayeredAccessUnit,
-    VvcLayeredAccessUnitAssembler, VvcLighting, VvcLightingSignal, VvcPictureUnit, VvcRandomAccess,
-    VvcSuffixHistory,
+    VvcLayeredAccessUnitAssembler, VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources,
+    VvcPictureUnit, VvcRandomAccess, VvcSuffixHistory,
 };
 mod picture;
 pub use picture::{VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType};

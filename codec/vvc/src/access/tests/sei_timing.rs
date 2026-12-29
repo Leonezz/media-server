@@ -9,6 +9,7 @@ mod display;
 mod drap;
 mod frame_field;
 mod lighting;
+mod omni;
 mod packing;
 mod picture_timing;
 mod shutter;

@@ -156,6 +156,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.alpha.source(layer, true)
     }
+    /// Local §8.15 declarations in the entire physical AU, including partial
+    /// coverage. Persistence and applicability depend on output order.
+    pub fn omnidirectional(&self, layer: VvcLayerId) -> crate::access::VvcOmnidirectionalSources {
+        self.targets.omni_sources(layer, true)
+    }
     /// Static display metadata for a present layer before OLS extraction.
     /// Local sources address the entire AU, including other carrier layers.
     pub fn lighting(&self, layer: VvcLayerId) -> crate::access::VvcLighting {
@@ -495,6 +500,13 @@ impl SourceSequence {
             at(tag);
             error
         })?;
+        if let Err((i, error)) = checked_sei
+            .targets
+            .check_omni_physical(&mut pictures, &units)
+        {
+            at(&units[i].1);
+            return Err(error);
+        }
         if let Err((i, error)) = checked_sei.regions.check_physical(&mut pictures) {
             at(&units[i].1);
             return Err(error);

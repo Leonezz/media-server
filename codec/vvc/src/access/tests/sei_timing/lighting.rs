@@ -16,7 +16,7 @@ const OTHER: &[u8] = &[144, 4, 3, 0xe8, 1, 0x91];
 const AVE: &[u8] = &[148, 8, 0, 1, 0x86, 0xa0, 0x3d, 0x13, 0x40, 0x42];
 const BASE: VvcLayerId = VvcLayerId::BASE;
 
-fn groups(units: Vec<VvcNalUnit>) -> Vec<VvcPhysicalAccessUnit<usize>> {
+pub(super) fn groups(units: Vec<VvcNalUnit>) -> Vec<VvcPhysicalAccessUnit<usize>> {
     let mut split = VvcAccessUnitSplitter::default();
     let mut groups = Vec::new();
     for (i, n) in units.into_iter().enumerate() {

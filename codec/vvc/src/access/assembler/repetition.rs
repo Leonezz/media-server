@@ -6,6 +6,8 @@ mod declarations;
 mod depth;
 mod lighting;
 mod masks;
+mod omni;
+pub use omni::VvcOmnidirectionalSources;
 mod regions;
 mod targets;
 mod timing;
@@ -786,6 +788,20 @@ impl<'a> AuSei<'a> {
                 kept: index,
                 offset,
             };
+            if let Some((kind, _)) = messages.omnidirectional_at(header, offset) {
+                let present = layers & self.targets.packing.layers;
+                if present != 0 {
+                    if let Some(projection) = omni::Projection::of(kind) {
+                        self.nesting.transfer.observe(
+                            present,
+                            whole,
+                            ids,
+                            transfer::Update::Projection(projection),
+                        )?;
+                    }
+                    self.targets.add_omni(kind, present, whole, source, header);
+                }
+            }
             if let Some(packing) = messages.frame_packing_at(header, offset)
                 && !packing.ignored()
             {

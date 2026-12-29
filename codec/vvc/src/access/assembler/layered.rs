@@ -91,6 +91,11 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn alpha_channel_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.alpha.source(layer, false)
     }
+    /// Local §8.15 declarations in the entire AU, including partial
+    /// coverage. Persistence and applicability depend on output order.
+    pub fn omnidirectional(&self, layer: VvcLayerId) -> crate::access::VvcOmnidirectionalSources {
+        self.targets.omni_sources(layer, false)
+    }
     /// Static display metadata for a present layer in the selected OLS.
     /// Local sources address the entire AU, including other carrier layers.
     pub fn lighting(&self, layer: VvcLayerId) -> crate::access::VvcLighting {
@@ -338,6 +343,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// including cancellation and partial coverage.
     pub fn alpha_channel_update(&self) -> Option<(usize, u32)> {
         self.targets.alpha.source(self.layer_id(), false)
+    }
+    /// Local §8.15 declarations in the entire AU, including partial
+    /// coverage. Persistence and applicability depend on output order.
+    pub fn omnidirectional(&self) -> crate::access::VvcOmnidirectionalSources {
+        self.targets.omni_sources(self.layer_id(), false)
     }
     /// Static display metadata for this picture in the selected OLS.
     /// Local sources address the entire AU, including other carrier layers.

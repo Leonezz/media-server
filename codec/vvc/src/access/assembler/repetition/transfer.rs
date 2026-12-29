@@ -1,7 +1,7 @@
-//! H.274 §§8.6, 8.9, 8.10, 8.12, 8.13 and 8.27. One CLVS budget
-//! covers intersecting targets. Compare complete payloads except for
-//! frame packing, where only the two self-containment flags must be
-//! stable, even across cancellation.
+//! H.274 §§8.6, 8.9, 8.10, 8.12, 8.13, 8.15 and 8.27. One CLVS budget
+//! covers intersecting targets. Compare complete payloads except when
+//! the CLVS invariant is only the frame packing self-containment flags
+//! or the projection type, including across cancellation.
 use super::{
     MAX_AU_TARGETS, Target,
     lighting::{Declaration, Values as Lighting},
@@ -86,6 +86,7 @@ enum Kind {
     Content,
     Ambient,
     Packing,
+    Projection,
 }
 
 pub(super) enum Update {
@@ -93,6 +94,7 @@ pub(super) enum Update {
     Shutter(VvcShutterInterval, Bytes),
     Light(Declaration, Bytes),
     Packing([bool; 2]),
+    Projection(super::omni::Projection),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,7 @@ enum Identity {
     Transfer(VvcAlternativeTransfer),
     Payload(usize),
     Packing([bool; 2]),
+    Projection(super::omni::Projection),
 }
 
 #[derive(Clone, Default)]
@@ -167,6 +170,7 @@ pub(super) struct History {
     ave: Presence,
     pub(super) lighting: Lighting,
     packing: u64,
+    projection: Presence,
     table: Option<Arc<Table>>,
     pub(super) active: Active<VvcAlternativeTransfer>,
     pub(super) shutter: Active<VvcShutterInterval>,
@@ -175,6 +179,7 @@ pub(super) struct History {
 impl History {
     pub(super) fn finish(&mut self, first_irap: u64, first_picture: u64) {
         self.atc.blocked |= first_irap & !self.atc.seen;
+        self.projection.blocked |= first_picture & !self.projection.seen;
         self.sii.blocked |= first_picture & !self.sii.seen;
         self.mdcv.blocked |= first_picture & !self.mdcv.seen;
         self.ave.blocked |= first_irap & !self.ave.seen;
@@ -188,11 +193,14 @@ impl History {
             | self.ave.seen
             | self.clli.seen
             | self.packing
+            | self.projection.seen
     }
 
     pub(super) fn end(&mut self, layers: u64) {
         let affected = self.seen() & layers;
         self.packing &= !layers;
+        self.projection.blocked &= !layers;
+        self.projection.seen &= !layers;
         self.atc.end(layers, &mut self.active);
         self.sii.end(layers, &mut self.shutter);
         self.mdcv.end(layers, &mut self.lighting.mastering);
@@ -269,6 +277,12 @@ impl History {
                 )?,
                 "different ambient viewing environments for the same CLVS target",
             ),
+            Update::Projection(_) => (
+                Kind::Projection,
+                self.projection
+                    .check(layers, "projection missing on initial CLVS picture")?,
+                "different projection types for the same CLVS target",
+            ),
             Update::Packing(_) => (
                 Kind::Packing,
                 &mut self.packing,
@@ -281,6 +295,7 @@ impl History {
             && layers & *seen_layers != 0
         {
             let identity = match &update {
+                Update::Projection(kind) => Some(Identity::Projection(*kind)),
                 Update::Packing(flags) => Some(Identity::Packing(*flags)),
                 Update::Transfer(info, None) => Some(Identity::Transfer(*info)),
                 Update::Transfer(_, Some(raw))
@@ -307,6 +322,7 @@ impl History {
         }
         let table = Arc::make_mut(self.table.get_or_insert_with(Default::default));
         let identity = match &update {
+            Update::Projection(kind) => Identity::Projection(*kind),
             Update::Packing(flags) => Identity::Packing(*flags),
             Update::Transfer(info, None) => Identity::Transfer(*info),
             Update::Transfer(_, Some(raw)) | Update::Shutter(_, raw) | Update::Light(_, raw) => {
@@ -346,7 +362,7 @@ impl History {
                 Update::Light(Declaration::Ambient(value), _) => {
                     self.lighting.ambient.set(layer, whole, value)
                 }
-                Update::Packing(_) => {} // display persistence follows output order
+                Update::Packing(_) | Update::Projection(_) => {} // display persistence follows output order
             }
         }
         Ok(())

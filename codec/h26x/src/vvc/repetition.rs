@@ -574,7 +574,7 @@ impl VvcSeiMessages {
         )
     }
 
-    fn signal_at<'a, T>(
+    pub(super) fn signal_at<'a, T>(
         &'a self,
         offset: u32,
         omitted: impl Fn(&'a Self) -> Option<T>,
@@ -701,6 +701,7 @@ impl VvcSeiMessages {
                 .push(sn, duis);
         }
         self.keep_regions(offset, data, omitted);
+        self.keep_omni(offset, data, omitted);
         if omitted {
             self.keep_declarations(header, offset, data);
             // Keep the parsed fields only when dropping their owning

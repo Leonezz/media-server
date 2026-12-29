@@ -147,6 +147,16 @@ pub(super) fn cropped_grid(
     }))
 }
 
+pub(super) fn projection_grid(
+    pictures: &mut [PhysicalPu],
+    layer: u8,
+) -> VvcCodecResult<Option<super::omni::Grid>> {
+    Ok(geometry(pictures, layer)?.map(|g| super::omni::Grid {
+        size: g.size,
+        chroma: g.chroma,
+    }))
+}
+
 fn geometry(pictures: &mut [PhysicalPu], layer: u8) -> VvcCodecResult<Option<Geometry>> {
     // The splitter starts a new AU at every non-increasing layer ID.
     // An isolated AU supplied for extraction has no activation history.

@@ -1,4 +1,4 @@
-use super::super::prefix::VvcGuardBandType;
+use super::super::prefix::{VvcGuardBandType, VvcPackingType};
 use std::{collections::BTreeMap, sync::Arc};
 use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema};
 
@@ -121,14 +121,76 @@ impl VvcRegionWisePacking {
         for i in 0..count {
             regions.push(b.scope_indexed(f.regions, i, |b| VvcPackedRegion::decode(b, &picture))?);
         }
-        if overlaps(&regions) {
+        picture.regions = regions.into_boxed_slice();
+        if rwp_constituent_picture_matching_flag {
+            // Neither arrangement may be assumed at NAL read time. Reject
+            // only if no possible arrangement satisfies the derived bounds.
+            if !picture.supports_layout(Some(VvcPackingType::SideBySide))
+                && !picture.supports_layout(Some(VvcPackingType::TopBottom))
+            {
+                return Err(b.field_error(
+                    f.regions,
+                    WireCodecError::InvalidData("no valid RWP constituent layout"),
+                ));
+            }
+        } else if overlaps(&picture.regions, None) {
             return Err(b.field_error(
                 f.regions,
                 WireCodecError::InvalidData("overlapping packed regions or guard bands"),
             ));
         }
-        picture.regions = regions.into_boxed_slice();
         Ok(Some(Arc::new(picture)))
+    }
+
+    /// §8.15.5.2 bounds for the applicable frame packing (without
+    /// quincunx sampling). None denotes no applicable arrangement.
+    /// The layer's SPS and cropped grid are checked separately.
+    pub fn supports_layout(&self, arrangement: Option<VvcPackingType>) -> bool {
+        let duplicate = self.rwp_constituent_picture_matching_flag;
+        // §5.2 integer division. The second part also ends at twice
+        // the truncated half, not the nominal edge of an odd picture.
+        let within = |origin: u32, extent: u32, half: u32| {
+            let limit = if duplicate || origin < half {
+                half
+            } else {
+                half * 2
+            };
+            origin.checked_add(extent).is_some_and(|end| end <= limit)
+        };
+        let shift = match arrangement {
+            Some(VvcPackingType::SideBySide) => {
+                let packed = self.rwp_packed_picture_width / 2;
+                let proj = self.rwp_proj_picture_width;
+                // Horizontal wrap is legal. Only the translated left
+                // coordinate has a further limit in the projected grid.
+                if self.regions.iter().any(|r| {
+                    !within(
+                        r.rwp_packed_region_left.into(),
+                        r.rwp_packed_region_width.into(),
+                        packed.into(),
+                    ) || duplicate && r.rwp_proj_region_left >= proj - proj / 2
+                }) {
+                    return false;
+                }
+                (packed, 0)
+            }
+            Some(VvcPackingType::TopBottom) => {
+                let packed = self.rwp_packed_picture_height / 2;
+                let proj = self.rwp_proj_picture_height / 2;
+                if self.regions.iter().any(|r| {
+                    !within(
+                        r.rwp_packed_region_top.into(),
+                        r.rwp_packed_region_height.into(),
+                        packed.into(),
+                    ) || !within(r.rwp_proj_region_top, r.rwp_proj_region_height, proj)
+                }) {
+                    return false;
+                }
+                (0, packed)
+            }
+            _ => return !duplicate,
+        };
+        !duplicate || !overlaps(&self.regions, Some(shift))
     }
 
     pub(in crate::vvc) fn detail_bytes(&self) -> usize {
@@ -260,14 +322,14 @@ impl VvcRegionGuardBand {
 }
 
 // §8.15.5.2 disallows overlap of packed regions and their guard bands.
-// Sweep at most 510 edges, closing before opening on a shared boundary.
+// Sweep at most 2 × 255 × 2 edges, closing before opening on a shared boundary.
 // The active intervals are disjoint until the first conflict, so checking
 // the last interval starting before the new bottom is sufficient.
-fn overlaps(regions: &[VvcPackedRegion]) -> bool {
-    if regions.len() < 2 {
+fn overlaps(regions: &[VvcPackedRegion], replica: Option<(u16, u16)>) -> bool {
+    if replica.is_none() && regions.len() < 2 {
         return false;
     }
-    let mut edges = Vec::with_capacity(2 * regions.len());
+    let mut edges = Vec::with_capacity(2 * regions.len() * (1 + usize::from(replica.is_some())));
     for region in regions {
         let mut left = i32::from(region.rwp_packed_region_left);
         let mut right = left + i32::from(region.rwp_packed_region_width);
@@ -281,6 +343,11 @@ fn overlaps(regions: &[VvcPackedRegion]) -> bool {
         }
         edges.push((left, true, top, bottom));
         edges.push((right, false, top, bottom));
+        if let Some((x, y)) = replica {
+            let (x, y) = (i32::from(x), i32::from(y));
+            edges.push((left + x, true, top + y, bottom + y));
+            edges.push((right + x, false, top + y, bottom + y));
+        }
     }
     edges.sort_unstable();
     let mut active = BTreeMap::new();
