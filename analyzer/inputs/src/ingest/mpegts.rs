@@ -411,6 +411,7 @@ pub(crate) fn ingest_observed(
                     ),
                 });
             }
+            DemuxTraceEvent::VideoPes(_) => {}
             DemuxTraceEvent::Psi(psi) => {
                 index_psi_event(&mut draft, &pkt_origins, &pkt_map, psi, last_frame_dts_us);
             }

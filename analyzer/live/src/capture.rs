@@ -304,6 +304,7 @@ impl Input {
             }
             Self::Tap(_, TapEvent::Qos(TapQosEvent::FrameLineage { units, source, .. })) => {
                 let extra = match source {
+                    Some(TapFrameSource::MpegTsVideo(video)) => video.retained_records(),
                     Some(TapFrameSource::MpegTsVvc(vvc)) => {
                         vvc.framed_slices.len()
                             + vvc.source.nals.len()

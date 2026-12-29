@@ -410,6 +410,9 @@ pub enum TapDeliveryStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TapFrameSource {
     IsoBmff(TapSampleSource),
+    /// AVC/HEVC parameter decisions from the demuxer's actual table.
+    #[cfg(feature = "mpegts-lineage")]
+    MpegTsVideo(Box<TapVideoSource>),
     #[cfg(feature = "mpegts-lineage")]
     MpegTsVvc(Box<TapVvcSource>),
     /// The adapter synthesized a configuration immediately before the AU.
@@ -420,6 +423,84 @@ pub enum TapFrameSource {
         discontinuity_sequence: Option<u64>,
         after_discontinuity: bool,
     },
+}
+
+/// Configurations identify their PES but leave its decisions for the next
+/// picture. A segmented client can replace or suppress a synthesized config.
+#[cfg(feature = "mpegts-lineage")]
+#[derive(Clone, PartialEq, Eq)]
+pub struct TapVideoSource {
+    pub pid: u16,
+    pub discontinuity_sequence: Option<u64>,
+    /// First PES of this parameter table, in the demuxer's packet domain.
+    pub first_packet: u64,
+    /// Session-wide identity of that packet, even after local counters restart.
+    pub table_unit: Option<TapUnitId>,
+    /// First packet of the PES that produced this configuration or picture.
+    pub packet_seq: u64,
+    /// Unmapped TS packets of this frame, excluded from FrameLineage::units.
+    pub missing_packets: usize,
+    /// Standalone parameter PES since the preceding picture, in source order.
+    pub pending: Vec<TapVideoPes>,
+    /// Present only on the picture, including pictures with no parameter NALs.
+    pub sample: Option<TapVideoPes>,
+    /// Standalone decisions lost to missing packet mappings or retention limits.
+    pub omitted: usize,
+}
+
+#[cfg(feature = "mpegts-lineage")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TapVideoPes {
+    pub packet_seq: u64,
+    pub previous_update: Option<u64>,
+    pub after_discontinuity: bool,
+    /// The demuxer emitted a synthesized configuration for this PES.
+    pub configuration: bool,
+    pub changes: Vec<codec_h26x::ParameterNal>,
+    /// Additional decisions beyond the per-PES tracing limit.
+    pub omitted: usize,
+    /// Standalone PES only. Samples use their frame's existing projection.
+    pub packets: Vec<(u64, TapUnitId)>,
+    pub payload_slices: Vec<mpegts_formats::PacketSliceRef>,
+}
+
+#[cfg(feature = "mpegts-lineage")]
+impl std::fmt::Debug for TapVideoSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TapVideoSource")
+            .field("pid", &self.pid)
+            .field("packet_seq", &self.packet_seq)
+            .field("pending", &self.pending.len())
+            .field("omitted", &self.omitted)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "mpegts-lineage")]
+impl TapVideoSource {
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.pending.capacity() * size_of::<TapVideoPes>()
+            + self
+                .pending
+                .iter()
+                .chain(&self.sample)
+                .map(|pes| {
+                    pes.changes.capacity() * size_of::<codec_h26x::ParameterNal>()
+                        + pes.packets.capacity() * size_of::<(u64, TapUnitId)>()
+                        + pes.payload_slices.capacity()
+                            * size_of::<mpegts_formats::PacketSliceRef>()
+                })
+                .sum::<usize>()
+    }
+
+    pub fn retained_records(&self) -> usize {
+        self.pending
+            .iter()
+            .chain(&self.sample)
+            .map(|pes| 1 + pes.changes.len() + pes.packets.len() + pes.payload_slices.len())
+            .sum()
+    }
 }
 
 /// Original demux packet numbers correspond one-to-one with FrameLineage::units.
@@ -852,10 +933,14 @@ impl TapEvent {
                     };
                     let bytes = slots * size_of::<TapUnitId>();
                     #[cfg(feature = "mpegts-lineage")]
-                    let bytes = if let Some(TapFrameSource::MpegTsVvc(vvc)) = source {
-                        bytes.saturating_add(vvc.retained_bytes())
-                    } else {
-                        bytes
+                    let bytes = match source {
+                        Some(TapFrameSource::MpegTsVideo(video)) => {
+                            bytes.saturating_add(video.retained_bytes())
+                        }
+                        Some(TapFrameSource::MpegTsVvc(vvc)) => {
+                            bytes.saturating_add(vvc.retained_bytes())
+                        }
+                        _ => bytes,
                     };
                     bytes
                 }
@@ -984,6 +1069,64 @@ fn bounded_capture_charges_spilled_lineage_even_for_synthesized_configs() {
             assert_eq!(futures::executor::block_on(rx.recv()).is_some(), accepted);
         }
     }
+}
+
+#[cfg(all(test, feature = "mpegts-lineage"))]
+#[test]
+fn bounded_capture_charges_video_decisions_and_standalone_packet_maps() {
+    use codec_h26x::{ParameterEffect, ParameterKind, ParameterNal};
+    use mpegts_formats::PacketSliceRef;
+
+    let entry = |packet_seq| TapVideoPes {
+        packet_seq,
+        previous_update: None,
+        after_discontinuity: false,
+        configuration: false,
+        changes: vec![ParameterNal {
+            ordinal: 0,
+            range: 4..12,
+            effect: ParameterEffect::Ignored(ParameterKind::Sps),
+        }],
+        omitted: 0,
+        packets: Vec::new(),
+        payload_slices: Vec::new(),
+    };
+    let mut pending = entry(1);
+    pending.packets = vec![(1, TapUnitId(3))];
+    pending.payload_slices = vec![PacketSliceRef {
+        packet_seq: 1,
+        byte_range: 176..188,
+    }];
+    let source = TapVideoSource {
+        pid: 0x100,
+        discontinuity_sequence: None,
+        first_packet: 1,
+        table_unit: Some(TapUnitId(3)),
+        packet_seq: 2,
+        missing_packets: 0,
+        pending: vec![pending],
+        sample: Some(entry(2)),
+        omitted: 0,
+    };
+    assert_eq!(source.retained_records(), 6);
+    let event = TapEvent::Qos(TapQosEvent::FrameLineage {
+        frame_seq: 1,
+        units: SmallVec::from_slice(&[TapUnitId(4)]),
+        source: Some(TapFrameSource::MpegTsVideo(Box::new(source))),
+        missing_fragments: 0,
+        is_keyframe: true,
+    });
+    let cost = size_of::<(Instant, TapEvent)>()
+        + size_of::<TapUnitId>()
+        + size_of::<TapVideoSource>()
+        + size_of::<TapVideoPes>()
+        + 2 * size_of::<ParameterNal>()
+        + size_of::<(u64, TapUnitId)>()
+        + size_of::<PacketSliceRef>();
+    assert_eq!(event.retained_size(), cost);
+    let (mut tap, rx) = BoundedTap::capture(std::num::NonZeroUsize::MIN, cost - 1);
+    tap.on_event(Instant::now(), event);
+    assert!(rx.truncated());
 }
 
 pub const MAX_HTTP_HEAD_BYTES: usize = 64 * 1024;

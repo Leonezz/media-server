@@ -10,7 +10,10 @@ use bytes::BytesMut;
 use client_utils::{
     http::native::NativeHttp1Backend,
     sink::{SessionOptions, frame_channel},
-    tap::{MemoryTap, TapEvent, TapQosEvent, TapTransportKind},
+    tap::{
+        MemoryTap, NoopTap, TapEvent, TapFrameSource, TapQosEvent, TapTransportKind, TapUnitId,
+        TapVideoSource,
+    },
 };
 use codec_aac::mpeg4_configuration::audio_specific_config::AudioSpecificConfig;
 use codec_common::{
@@ -27,7 +30,10 @@ use codec_h264::{
 use futures::StreamExt;
 use media_core::MediaFrame;
 use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer};
-use mpegts_client::{HttpTsClient, HttpTsClientConfig, UdpTsClient, UdpTsClientConfig, UdpTsMode};
+use mpegts_client::{
+    HttpTsClient, HttpTsClientConfig, MpegTsTapDemuxEngine, UdpTsClient, UdpTsClientConfig,
+    UdpTsMode,
+};
 use mpegts_formats::TS_PACKET_LEN;
 use rtp_adapter::mp2t::RtpMp2tMuxBridge;
 use rtp_formats::codec::mp2t::MP2T_STATIC_PT;
@@ -123,12 +129,185 @@ fn mux_stream() -> Vec<u8> {
     out.to_vec()
 }
 
+fn video_lineage(tap: &MemoryTap) -> Vec<(Vec<TapUnitId>, Box<TapVideoSource>)> {
+    tap.snapshot()
+        .into_iter()
+        .filter_map(|(_, event)| match event {
+            TapEvent::Qos(TapQosEvent::FrameLineage {
+                units,
+                source: Some(TapFrameSource::MpegTsVideo(source)),
+                ..
+            }) => Some((units.into_vec(), source)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn standalone_parameter_pes_survive_config_and_are_consumed_once() {
+    use mpegts_formats::stream_type;
+    check_standalone(stream_type::AVC, &[SPS], PPS, IDR, NON_IDR);
+    let hevc = wire_codec::nalu::split_annexb_nalus(Bytes::from_static(include_bytes!(
+        "../../../analyzer/decode/tests/translation.h265"
+    )));
+    let [vps, sps, pps, idr, ..] = hevc.as_slice() else {
+        unreachable!()
+    };
+    check_standalone(stream_type::HEVC, &[vps, sps], pps, idr, idr);
+}
+
+fn check_standalone(kind: u8, initial: &[&[u8]], pps_nal: &[u8], first: &[u8], next: &[u8]) {
+    use vvc_fixture::{BASE, transport};
+    let annex_b = |nals: &[&[u8]]| {
+        let mut buf = BytesMut::new();
+        let mut writer = wire_codec::ByteWriter::new(&mut buf);
+        for nal in nals {
+            wire_codec::nalu::write_annexb_start_code(&mut writer, true);
+            writer.write_slice(nal);
+        }
+        buf
+    };
+    let wire = transport(
+        kind,
+        &[
+            (&annex_b(initial), Some(BASE), None),
+            (&annex_b(&[pps_nal]), None, None),
+            (&annex_b(&[first]), Some(BASE), None),
+            (&annex_b(&[next]), Some(BASE + 3600), None),
+        ],
+    );
+    let mut engine = MpegTsTapDemuxEngine::new(Default::default());
+    let mut tap = MemoryTap::new();
+    let mut frames = Vec::new();
+    let now = std::time::Instant::now();
+    for (index, packet) in wire.chunks(TS_PACKET_LEN).enumerate() {
+        engine
+            .push_bytes(packet, now, &mut tap, &mut frames)
+            .unwrap();
+        if index == 5 {
+            // A clock reset after config publication discards staging, while
+            // both the table and its earlier packet mappings survive.
+            engine.reset_timeline();
+        }
+    }
+    engine.finish_eof(now, &mut tap, &mut frames).unwrap();
+    let mut plain = MpegTsTapDemuxEngine::new(Default::default());
+    let mut expected = Vec::new();
+    plain
+        .push_bytes(&wire, now, &mut NoopTap, &mut expected)
+        .unwrap();
+    plain.finish_eof(now, &mut NoopTap, &mut expected).unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames.len(), expected.len());
+    for (got, want) in frames.iter().zip(&expected) {
+        assert_eq!(got.frame_seq, want.frame_seq);
+        assert_eq!(
+            got.frame.payload_bytes_len(),
+            want.frame.payload_bytes_len()
+        );
+        assert_eq!(
+            got.frame.is_sequence_header(),
+            want.frame.is_sequence_header()
+        );
+    }
+
+    let lineage = video_lineage(&tap);
+    let [(_, config), (units, idr), (_, next)] = lineage.as_slice() else {
+        panic!("{lineage:?}")
+    };
+    assert!(config.pending.is_empty() && config.sample.is_none());
+    assert_eq!(config.packet_seq, 5);
+    assert_eq!(config.table_unit, Some(TapUnitId(2)));
+    assert_eq!(idr.table_unit, config.table_unit);
+    assert_eq!(idr.first_packet, 2);
+    assert_eq!(idr.packet_seq, 6);
+    assert_eq!(idr.missing_packets + idr.omitted, 0);
+    assert_eq!(units, &[TapUnitId(6)]);
+    let [sps, pps] = idr.pending.as_slice() else {
+        panic!("{idr:?}")
+    };
+    // The first PES header straddles packets 2 and 4, with a null PID in between.
+    assert_eq!(sps.packets, [(2, TapUnitId(2)), (4, TapUnitId(4))]);
+    assert_eq!(pps.packets, [(5, TapUnitId(5))]);
+    assert!(!sps.configuration && pps.configuration);
+    assert_eq!(pps.previous_update, Some(sps.packet_seq));
+    for (pes, nals) in [(sps, initial), (pps, &[pps_nal][..])] {
+        let payload = pes
+            .payload_slices
+            .iter()
+            .flat_map(|slice| {
+                let start = slice.packet_seq as usize * TS_PACKET_LEN;
+                &wire[start..][slice.byte_range.clone()]
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        assert_eq!(pes.changes.len(), nals.len());
+        for (change, &nal) in pes.changes.iter().zip(nals) {
+            assert_eq!(&payload[change.range.clone()], nal);
+        }
+    }
+    for frame in [idr, next] {
+        let sample = frame.sample.as_ref().unwrap();
+        assert_eq!(sample.previous_update, Some(pps.packet_seq));
+        assert!(sample.changes.is_empty());
+        assert!(sample.packets.is_empty() && sample.payload_slices.is_empty());
+    }
+    assert!(next.pending.is_empty());
+}
+
+#[test]
+fn video_lineage_reports_a_missing_packet_and_bounds_pending_decisions() {
+    use vvc_fixture::{BASE, transport};
+    let idr = [&[0, 0, 0, 1][..], IDR].concat();
+    let wire = transport(
+        mpegts_formats::stream_type::AVC,
+        &[(&idr, Some(BASE), None)],
+    );
+    // Start tapping mid-PES. A missing header must not shift the payload mapping.
+    let (head, rest) = wire.split_at(4 * TS_PACKET_LEN);
+    let mut engine = MpegTsTapDemuxEngine::new(Default::default());
+    let now = std::time::Instant::now();
+    let mut frames = Vec::new();
+    let mut tap = MemoryTap::new();
+    engine
+        .push_bytes(head, now, &mut NoopTap, &mut frames)
+        .unwrap();
+    engine.push_bytes(rest, now, &mut tap, &mut frames).unwrap();
+    engine.finish_eof(now, &mut tap, &mut frames).unwrap();
+    let lineage = video_lineage(&tap);
+    let [(units, sample)] = lineage.as_slice() else {
+        panic!("{lineage:?}")
+    };
+    assert_eq!(sample.missing_packets, 1);
+    assert_eq!(sample.table_unit, None);
+    assert_eq!(units.len(), 1);
+
+    // Eight PES exceed the pending budget, each also exceeding the per-PES
+    // limit by one decision. The following small PES starts a fresh suffix.
+    let invalid = [0, 0, 0, 1, 0x67, 0xff].repeat(4097);
+    let sps = [&[0, 0, 0, 1][..], SPS].concat();
+    let mut parts = vec![(invalid.as_slice(), None, None); 8];
+    parts.extend([(&sps[..], None, None), (&idr[..], Some(BASE), None)]);
+    let wire = transport(mpegts_formats::stream_type::AVC, &parts);
+    let mut engine = MpegTsTapDemuxEngine::new(Default::default());
+    let mut tap = MemoryTap::new();
+    frames.clear();
+    engine
+        .push_bytes(&wire, now, &mut tap, &mut frames)
+        .unwrap();
+    engine.finish_eof(now, &mut tap, &mut frames).unwrap();
+    let lineage = video_lineage(&tap);
+    let [(_, sample)] = lineage.as_slice() else {
+        panic!("{lineage:?}")
+    };
+    assert_eq!(sample.omitted, 8 * 4097);
+    assert_eq!(sample.pending.len(), 1);
+    assert_eq!(sample.pending[0].changes.len(), 1);
+}
+
 #[tokio::test]
 async fn live_vvc_delivery_gates_only_the_disrupted_video_pid() {
-    use client_utils::{
-        sink::DeliveryDriver,
-        tap::{TapFrameSource, TapSequencer},
-    };
+    use client_utils::{sink::DeliveryDriver, tap::TapSequencer};
     use mpegts_client::DatagramTsDelivery;
     use vvc_fixture::*;
 
@@ -271,6 +450,12 @@ async fn http_ts_client_pulls_chunked_stream_and_emits_packet_lineage() {
         .count();
     assert_eq!(ts_unit_count, ts_bytes.len() / TS_PACKET_LEN);
     assert!(lineage_count >= 2);
+    assert!(video_lineage(&tap).iter().any(|(_, source)| {
+        source
+            .sample
+            .as_ref()
+            .is_some_and(|pes| pes.configuration && pes.changes.len() >= 2)
+    }));
 }
 
 #[tokio::test]
@@ -376,6 +561,12 @@ async fn udp_ts_client_pulls_raw_ts_and_rtp_mp2t_and_handles_loss_policy() {
                 ..
             }
         )
+    }));
+    assert!(video_lineage(&tap).iter().any(|(_, source)| {
+        source
+            .sample
+            .as_ref()
+            .is_some_and(|pes| pes.configuration && pes.changes.len() >= 2)
     }));
 }
 

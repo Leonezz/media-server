@@ -59,6 +59,16 @@ impl ParameterEffect {
     }
 }
 
+/// One parameter-table decision in a framed list of NAL units. The zero-based
+/// ordinal counts all non-empty NALs, including ones with an invalid header.
+/// The range excludes framing and is relative to the original sample.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParameterNal {
+    pub ordinal: usize,
+    pub range: Range<usize>,
+    pub effect: ParameterEffect,
+}
+
 /// ITU-T H.264 §7.3.1 and H.265 §7.3.1.1 share the first NAL header bit.
 pub const fn forbidden_zero_bit(first: u8) -> bool {
     first & 0x80 != 0

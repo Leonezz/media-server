@@ -3,14 +3,57 @@
 pub use yams_net::tap::*;
 
 /// Per-demuxer association between transport packet numbers and capture IDs.
-/// Keep the normal rolling history plus only the older packets that still
-/// belong to an uncommitted VVC picture. The demuxer's own budgets bound those.
+/// Keep the rolling history plus older packets still held by the demuxer.
 #[cfg(feature = "mpegts-tap")]
 #[derive(Default)]
 pub struct TapMpegTsPackets {
     units: std::collections::HashMap<u64, TapUnitId>,
     next_trim: usize,
+    video: Option<Box<VideoHistory>>,
     pub discontinuity_sequence: Option<u64>,
+}
+
+/// The selected program has one video PID. Capture no payload and retain
+/// standalone decisions only until the next picture on the same table.
+#[cfg(feature = "mpegts-tap")]
+struct VideoHistory {
+    pid: u16,
+    first_packet: u64,
+    table_unit: Option<TapUnitId>,
+    pending: Vec<TapVideoPes>,
+    pending_records: usize,
+    omitted: usize,
+    sample: Option<TapVideoPes>,
+}
+
+#[cfg(feature = "mpegts-tap")]
+impl VideoHistory {
+    fn lineage(
+        &mut self,
+        packet_seq: u64,
+        missing_packets: usize,
+        config: bool,
+        discontinuity_sequence: Option<u64>,
+    ) -> TapFrameSource {
+        let mut source = TapVideoSource {
+            pid: self.pid,
+            discontinuity_sequence,
+            first_packet: self.first_packet,
+            table_unit: self.table_unit,
+            packet_seq,
+            missing_packets,
+            pending: Vec::new(),
+            sample: None,
+            omitted: 0,
+        };
+        if !config {
+            source.pending = std::mem::take(&mut self.pending);
+            source.sample = self.sample.take();
+            source.omitted = std::mem::take(&mut self.omitted);
+            self.pending_records = 0;
+        }
+        TapFrameSource::MpegTsVideo(Box::new(source))
+    }
 }
 
 #[cfg(feature = "mpegts-tap")]
@@ -19,12 +62,19 @@ impl TapMpegTsPackets {
         *self = Self::default();
     }
 
+    /// Transport and timeline resets retain the demuxer's committed parameter
+    /// table. Pending decisions already own their packet mappings.
+    pub fn discard_in_flight(&mut self) {
+        self.units.clear();
+        self.next_trim = 0;
+    }
+
     pub fn insert(&mut self, packet_seq: u64, unit: TapUnitId) {
         self.units.insert(packet_seq, unit);
     }
 
     pub fn trim(&mut self, demux: &mpegts_adapter::MpegTsStreamDemuxEngine) {
-        self.trim_at(demux.packet_seq(), demux.pending_vvc_packet_seqs());
+        self.trim_at(demux.packet_seq(), demux.pending_video_packet_seqs());
     }
 
     fn trim_at(&mut self, next: u64, pending: impl Iterator<Item = u64>) {
@@ -40,11 +90,93 @@ impl TapMpegTsPackets {
         self.next_trim = self.units.len() + HISTORY;
     }
 
-    pub fn lineage(&self, frame_seq: u64, df: &mut mpegts_adapter::DemuxedFrame) -> TapQosEvent {
+    pub fn video_pes(&mut self, pes: mpegts_adapter::VideoPes<'_>) {
+        use mpegts_adapter::VideoPesOutput::{Configuration, ConfigurationAndSample, Sample};
+
+        // Bound metadata even if a stream never supplies a picture. Check the
+        // entire PES before allocating either packet or slice arrays.
+        const MAX_PENDING_RECORDS: usize = 32_768;
+        let Some(&packet_seq) = pes.packet_seqs.first() else {
+            // Without a PES identity no subsequent frame may inherit this table.
+            self.video = None;
+            return;
+        };
+        let pid = pes.pid.get();
+        if self
+            .video
+            .as_ref()
+            .is_some_and(|history| history.pid != pid || history.first_packet != pes.first_packet)
+        {
+            self.video = None;
+        }
+        let history = self.video.get_or_insert_with(|| {
+            Box::new(VideoHistory {
+                pid,
+                first_packet: pes.first_packet,
+                table_unit: self.units.get(&pes.first_packet).copied(),
+                pending: Vec::new(),
+                pending_records: 0,
+                omitted: 0,
+                sample: None,
+            })
+        });
+        let mut entry = TapVideoPes {
+            packet_seq,
+            previous_update: pes.previous_update,
+            after_discontinuity: pes.after_discontinuity,
+            configuration: matches!(pes.output, Configuration | ConfigurationAndSample),
+            changes: pes.changes,
+            omitted: pes.omitted,
+            packets: Vec::new(),
+            payload_slices: Vec::new(),
+        };
+        if matches!(pes.output, Sample | ConfigurationAndSample) {
+            history.sample = Some(entry);
+            return;
+        }
+        let records = 1 + entry.changes.len() + pes.packet_seqs.len() + pes.payload_slices.len();
+        if records <= MAX_PENDING_RECORDS - history.pending_records
+            && !pes.payload_slices.is_empty()
+            && let Some(packets) = pes
+                .packet_seqs
+                .iter()
+                .map(|&seq| self.units.get(&seq).map(|&id| (seq, id)))
+                .collect::<Option<Vec<_>>>()
+        {
+            entry.packets = packets;
+            entry.payload_slices = pes.payload_slices.to_vec();
+            history.pending_records += records;
+            history.pending.push(entry);
+        } else {
+            // Retain only a contiguous suffix. A later PES must not appear to
+            // continue a prefix from before a missing table update.
+            for lost in std::mem::take(&mut history.pending)
+                .into_iter()
+                .chain([entry])
+            {
+                history.omitted = history
+                    .omitted
+                    .saturating_add(lost.changes.len())
+                    .saturating_add(lost.omitted);
+            }
+            history.pending_records = 0;
+        }
+    }
+
+    pub fn lineage(
+        &mut self,
+        frame_seq: u64,
+        df: &mut mpegts_adapter::DemuxedFrame,
+    ) -> TapQosEvent {
+        let mut missing_packets = 0;
         let units = df
             .packet_seqs
             .iter()
-            .filter_map(|seq| self.units.get(seq).copied())
+            .filter_map(|seq| {
+                let id = self.units.get(seq).copied();
+                missing_packets += usize::from(id.is_none());
+                id
+            })
             .collect();
         let is_vvc = df.is_vvc();
         let source = if let Some(mut source) = df.vvc_source.take() {
@@ -72,6 +204,18 @@ impl TapMpegTsPackets {
                 discontinuity_sequence: self.discontinuity_sequence,
                 after_discontinuity: df.after_discontinuity,
             })
+        } else if !is_vvc
+            && df.frame.is_video()
+            && let Some(video) = self.video.as_mut()
+            && video.pid == df.pid.get()
+            && let Some(&packet_seq) = df.packet_seqs.first()
+        {
+            Some(video.lineage(
+                packet_seq,
+                missing_packets,
+                df.is_synthesized_config,
+                self.discontinuity_sequence,
+            ))
         } else {
             None
         };
