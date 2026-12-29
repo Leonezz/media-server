@@ -207,3 +207,51 @@ pub fn temporal_const3_upper(chain_sbcol: &[u8]) -> Vec<u8> {
     ]);
     data
 }
+
+// VTM 24.0 BinEncoder_Std, B slice, QP 35. Replace only layer 3's
+// first CABAC payload. ColPic stays at L1[1] and layer 0 is scaled.
+#[derive(Clone, Copy)]
+pub enum TemporalAffine {
+    Const2,
+    Const4,
+    Amvp,
+}
+
+impl TemporalAffine {
+    // SHA-256 of the three upper Y/Cb/Cr pictures from DecoderApp -p 2.
+    pub const VTM: [(Self, &str); 3] = [
+        (
+            Self::Const2,
+            "4b629e67ae0a10b83cfb6f553e8101498b3ed4e3d256def623d07871b10babb6",
+        ),
+        (
+            Self::Const4,
+            "f0dcfb6e261c1513c01b4550c1e7bd1511df5e39adbd1679b40dc35465304faf",
+        ),
+        (
+            Self::Amvp,
+            "ca3324914191e41e231b837c6f08139204fcf1f3464c7927709ccd8c8c7991cb",
+        ),
+    ];
+
+    pub fn upper(self, disable_prof: bool) -> Vec<u8> {
+        let mut data = mixed_window(temporal_dual_ciip_upper(true), 152, disable_prof);
+        let payload: &[u8] = match self {
+            // (0,36) uses merge index 1. Only L1 matches BR (32,56).
+            Self::Const2 => &[
+                0xf9, 0x3e, 0x08, 0x9c, 0x91, 0x18, 0x01, 0xd4, 0x52, 0xfd, 0xcb, 0x94, 0xf6, 0x8b,
+                0x46, 0xfe, 0x94, 0x02, 0x98, 0x78, 0xf7, 0xdc, 0xa8, 0xad, 0xac, 0x61, 0xc1, 0x35,
+                0xe2, 0x06, 0x74, 0x3b, 0x9e, 0xfc, 0xe8, 0xc0,
+            ],
+            // (16,16) selects slot 1. Only TL uses the other reference index.
+            Self::Const4 => &[
+                0xfa, 0xc5, 0x03, 0xce, 0xf4, 0x9f, 0xd0, 0x49, 0x30, 0x3b, 0xa8,
+            ],
+            // (0,0) selects the temporal predictor on L0 and padding on L1.
+            // Six-parameter MVDs on L0 are (+1,0), (0,+1) and (−1,0).
+            Self::Amvp => &[0xf5, 0x29, 0xe1, 0x94, 0x73, 0x89, 0xa2, 0xe5, 0x60],
+        };
+        data.splice(614..649, payload.iter().copied());
+        data
+    }
+}

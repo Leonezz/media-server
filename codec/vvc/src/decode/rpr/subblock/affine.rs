@@ -151,7 +151,7 @@ pub(super) fn resampled<R>(
     fourth: Option<MvField>,
 ) -> Result<Affine> {
     if info.inter.non_merge.inter_affine_flag {
-        return Affine::spatial_amvp(walker, refs, info);
+        return Affine::direct_amvp(walker, refs, info);
     }
     let list = candidates(
         info,
@@ -178,10 +178,10 @@ fn affine_candidate(
     native_fourth: bool,
 ) -> Result<(SubblockMergeCandidateKind, AffineMergeCandidate)> {
     let (kind, selected) = list.pick(index).ok_or(DecodeError::InconsistentPicture)?;
-    // (793–799). Const3 uses corners 0, 2 and 3. A projected list
-    // cannot substitute a different temporal corner at the same index.
+    // (786–806). Const2–4 use the bottom-right temporal corner.
+    // A projected list can have a different corner at the same index.
     if matches!(kind, InheritedA | InheritedB | Const(1 | 5 | 6) | Zero)
-        || (native_fourth && kind == Const(3))
+        || (native_fourth && matches!(kind, Const(2..=4)))
     {
         return Ok((kind, selected));
     }
@@ -348,11 +348,10 @@ fn fold_mvd(
 }
 
 impl Affine {
-    // §§8.5.5.7–8. With TMVP disabled for this single region the
-    // walker has only genuine spatial neighbours and padding. Query
-    // its predictor before reconstruction, keeping each coded list's
-    // own index, precision and differences even for identical ILRPs.
-    fn spatial_amvp<R>(
+    // §§8.5.5.7–8. On direct ILRP lists the walker has the original
+    // neighbours and any eligible temporal predictor. Query it before
+    // reconstruction, preserving each list's slot, MVP flag and MVD.
+    fn direct_amvp<R>(
         walker: &CtuWalker<'_, '_>,
         refs: &VvcSliceReferences<R>,
         info: &LeafCuInfo,
@@ -585,13 +584,13 @@ mod tests {
     }
 
     #[test]
-    fn a_native_temporal_corner_can_supply_const3_even_without_sbcol() {
+    fn a_native_temporal_corner_supplies_const2_through_const4_even_without_sbcol() {
         let point = corner(Some(vector(32)));
         let missing = corner(None);
-        for (corners, kind) in [
-            ([point, point, missing], Const(2)),
-            ([point, missing, point], Const(3)),
-            ([missing, point, point], Const(4)),
+        for (corners, kind, vertical, next) in [
+            ([point, point, missing], Const(2), [32, 32, 16], Const(5)),
+            ([point, missing, point], Const(3), [32, 16, 32], Const(6)),
+            ([missing, point, point], Const(4), [48, 32, 32], Zero),
         ] {
             for sbcol in [false, true] {
                 let index = u32::from(sbcol);
@@ -610,20 +609,10 @@ mod tests {
                         "inter-layer temporal affine candidate"
                     ))
                 ));
-                let native = affine_candidate(&list, index, true);
-                if kind == Const(3) {
-                    let (_, selected) = native.unwrap();
-                    assert_eq!(selected.motion_model, Affine6Param);
-                    assert_eq!(selected.cpmvs_l0.cpmvs.map(|v| v.y), [32, 16, 32]);
-                    assert_eq!(list.pick(index + 1).unwrap().0, Const(6));
-                } else {
-                    assert!(matches!(
-                        native,
-                        Err(DecodeError::Unsupported(
-                            "inter-layer temporal affine candidate"
-                        ))
-                    ));
-                }
+                let (_, selected) = affine_candidate(&list, index, true).unwrap();
+                assert_eq!(selected.motion_model, Affine6Param);
+                assert_eq!(selected.cpmvs_l0.cpmvs.map(|v| v.y), vertical);
+                assert_eq!(list.pick(index + 1).unwrap().0, next);
             }
         }
     }

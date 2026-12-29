@@ -3742,6 +3742,61 @@ fn resampled_const3_uses_the_bottom_right_corner_and_the_scaled_base() {
 }
 
 #[test]
+fn resampled_temporal_affine_preserves_per_list_predictors_and_control_points() {
+    use gpm::TemporalAffine::{self, Amvp, Const2, Const4};
+
+    let middle = "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c";
+    for (case, hash) in TemporalAffine::VTM {
+        let aus = without_suffix_sei(&case.upper(true));
+        check_resampled_outputs(&aus, [middle, hash], |i, _, top| {
+            if i != 0 {
+                return;
+            }
+            let mv = direct_vector(0);
+            match case {
+                Const2 => {
+                    assert!(top.at(0, 40).unwrap().merge);
+                    for (y, dy) in [(40, 16), (44, 48), (48, 80), (52, 112)] {
+                        for x in (0..32).step_by(4) {
+                            assert_eq!(top.subblock_at(x, y), Some([None, mv(16, dy)]));
+                        }
+                    }
+                }
+                Const4 => {
+                    assert!(top.at(16, 16).unwrap().skip);
+                    // VTM MotionBufL0/L1. The unselected TL slot must not
+                    // replace the control point derived from TR + BL − BR.
+                    let diagonals = [-96, -64, -32, 0, 32, 64, 96];
+                    for (row, y) in (16..32).step_by(4).enumerate() {
+                        for (col, x) in (16..32).step_by(4).enumerate() {
+                            assert_eq!(
+                                top.subblock_at(x, y),
+                                Some([mv(16, diagonals[row + col]); 2])
+                            );
+                        }
+                    }
+                }
+                Amvp => {
+                    assert!(!top.at(0, 0).unwrap().merge);
+                    let l1 = Some(Translation {
+                        ref_idx: 1,
+                        ..mv(0, 0).unwrap()
+                    });
+                    for (y, dx) in (0..32).step_by(4).zip([20, 19, 19, 18, 18, 17, 17, 16]) {
+                        for (x, dy) in (0..32)
+                            .step_by(4)
+                            .zip([128, 129, 129, 130, 130, 131, 131, 132])
+                        {
+                            assert_eq!(top.subblock_at(x, y), Some([mv(dx, dy), l1]));
+                        }
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[test]
 fn weighted_dual_ilrp_rejects_a_shifted_colpic_or_prediction_slot_and_can_restart() {
     let good = without_suffix_sei(&gpm::mixed_temporal_dual_ciip_upper(true));
     let bad = without_suffix_sei(&gpm::shifted_temporal_dual_ciip_upper(true));
@@ -3799,8 +3854,12 @@ fn weighted_dual_ilrp_rejects_a_shifted_colpic_or_prediction_slot_and_can_restar
 
 #[test]
 fn mixed_dual_ilrp_with_prof_cannot_publish_a_partial_chain() {
-    let data = gpm::mixed_dual_ciip_upper(false);
-    let bad = without_suffix_sei(&data);
+    reject_mixed_prof(&gpm::mixed_dual_ciip_upper(false));
+    reject_mixed_prof(&gpm::TemporalAffine::Amvp.upper(false));
+}
+
+fn reject_mixed_prof(data: &[u8]) {
+    let bad = without_suffix_sei(data);
     let good = projected(AFFINE_PROJECTED);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     let check = |result| {

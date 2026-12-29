@@ -1036,6 +1036,44 @@ fn temporal_affine_candidates_keep_their_actual_reference_layers() {
 }
 
 #[test]
+fn temporal_affine_replay_keeps_single_list_and_distinct_layer_sources() {
+    use gpm::TemporalAffine::{self, Amvp, Const2, Const4};
+
+    for (case, hash) in TemporalAffine::VTM {
+        replay_weighted_upper(&case.upper(true), hash, |i, [base, middle], units| {
+            if i != 2 {
+                return;
+            }
+            let mv = |id, slot, dx_16, dy_16| {
+                Some(SpatialTranslation {
+                    source: ReferenceSource::Coded(id),
+                    poc: 0,
+                    slot,
+                    dx_16,
+                    dy_16,
+                })
+            };
+            let at = |x, y| units.subblock_at(x, y).unwrap().vectors;
+            match case {
+                Const2 => {
+                    assert_eq!(at(0, 40), [None, mv(base, 0, 16, 16)]);
+                    assert_eq!(at(28, 52), [None, mv(base, 0, 16, 112)]);
+                }
+                Const4 => {
+                    assert_eq!(at(16, 16), [mv(base, 0, 16, -96); 2]);
+                    assert_eq!(at(28, 28), [mv(base, 0, 16, 96); 2]);
+                }
+                Amvp => {
+                    let l1 = mv(middle, 1, 0, 0);
+                    assert_eq!(at(0, 0), [mv(base, 0, 20, 128), l1]);
+                    assert_eq!(at(28, 28), [mv(base, 0, 16, 132), l1]);
+                }
+            }
+        });
+    }
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();
@@ -1048,9 +1086,11 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
     let mixed = without_hashes(&gpm::mixed_dual_ciip_upper(false));
+    let amvp = without_hashes(&gpm::TemporalAffine::Amvp.upper(false));
     let temporal = without_hashes(&gpm::shifted_temporal_dual_ciip_upper(true));
     for (bad, failed, reason) in [
         (mixed.as_slice(), 2, Some("mixed or subpicture RPR")),
+        (amvp.as_slice(), 2, Some("mixed or subpicture RPR")),
         (
             temporal.as_slice(),
             2,

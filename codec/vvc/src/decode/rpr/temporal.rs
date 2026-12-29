@@ -166,6 +166,11 @@ impl Sampler<'_> {
             let candidate = temporal_merge(t.motion(0, 0)?[0], t.motion(1, 0)?[0]);
             return Geometric::resampled(walker, info, refs, candidate);
         }
+        if tools.affine_enabled_flag && info.inter.non_merge.inter_affine_flag {
+            // §8.5.5.7. The walker has the actual LT lists and ColPic.
+            // AMVP uses its own predictor list, independent of SbCol.
+            return subblock::resampled_affine(walker, refs, info, &self.projected_sbcol);
+        }
         if tools.sbtmvp_enabled_flag
             && merge.merge_subblock_flag
             && (merge.merge_subblock_idx == 0 || tools.affine_enabled_flag)
