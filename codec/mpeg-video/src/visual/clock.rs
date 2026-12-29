@@ -102,17 +102,12 @@ impl Clock {
     }
 
     pub(super) fn between(self, prefix: Prefix, origin: Origin) -> VideoResult<Option<Times>> {
-        let Some(Anchors {
-            past: Some(past),
-            base,
-            latest,
-        }) = self.anchors
-        else {
+        let Some(Anchors { past, base, latest }) = self.anchors else {
             // An index may start at a leading B without its previous group.
             return Ok(None);
         };
         let current = self.timestamp(base, prefix.seconds, prefix.increment)?;
-        Times::new(past, current, latest, self.period(origin)).map(Some)
+        Times::between(past, current, latest, self.period(origin))
     }
 
     pub(super) fn advance_b(&mut self, plane: &Plane, origin: Origin) -> VideoResult<()> {
@@ -134,7 +129,7 @@ impl Clock {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Times {
     pub(super) past: u64,
     pub(super) current: u64,
@@ -143,26 +138,29 @@ pub(super) struct Times {
 }
 
 impl Times {
-    pub(super) fn new(
-        past: u64,
+    pub(super) fn between(
+        past: Option<u64>,
         current: u64,
         future: u64,
         period: Option<NonZeroU64>,
-    ) -> VideoResult<Self> {
+    ) -> VideoResult<Option<Self>> {
         if current >= future {
             return Err(invalid("b_vop_time", current));
         }
+        // A known future picture bounds leading B pictures even when we
+        // have no previous group from which to infer a frame period.
+        let Some(past) = past else { return Ok(None) };
         let distance = current
             .checked_sub(past)
             .and_then(NonZeroU64::new)
             .ok_or_else(|| invalid("b_vop_time", current))?;
         let period = period.unwrap_or(distance);
-        Ok(Self {
+        Ok(Some(Self {
             past,
             current,
             future,
             period,
-        })
+        }))
     }
 }
 
@@ -222,6 +220,6 @@ mod tests {
             (last.past, last.current, last.future),
             (691198, 691199, 691201)
         );
-        assert!(before(next, 1, 0) == zero);
+        assert_eq!(before(next, 1, 0), zero);
     }
 }

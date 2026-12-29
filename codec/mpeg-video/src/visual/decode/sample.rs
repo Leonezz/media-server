@@ -1,7 +1,7 @@
 //! One externally bounded sample at a time. Bind the entire prefix and
 //! suffix before reconstruction. A failed sample cannot activate a VOL,
 //! discard the previous group, or end the sequence.
-use super::{DecodedFrame, Decoder, FrameSource};
+use super::{DecodedFrame, Decoder, FrameSource, History};
 use crate::{
     VideoError, VideoResult,
     visual::{
@@ -58,7 +58,7 @@ impl SampleDecoder {
             return Ok(Self::default());
         };
         let mut active = Active::new(configuration)?;
-        active.decoder.history.clock = clock;
+        active.decoder.history = History::from_clock(clock);
         Ok(Self {
             active: Some(active),
         })

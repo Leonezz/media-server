@@ -1,5 +1,5 @@
 use super::{
-    END, GOV, USER,
+    END, GOV, OBJECT, SEQUENCE, USER,
     b_frames::{EARLY, FUTURE, LATE, bar},
     bidirectional::prefix,
     check,
@@ -12,7 +12,10 @@ use codec_mpeg_video::{
     visual::{
         Context,
         access::Timeline,
-        decode::{ComponentPlane::Luma, Direction, SampleDecoder},
+        decode::{
+            ComponentPlane::{Cb, Cr, Luma},
+            Decoder, Direction, SampleDecoder,
+        },
     },
 };
 
@@ -22,6 +25,32 @@ fn sample(parts: &[&[u8]]) -> Bytes {
 
 fn vol() -> Vec<u8> {
     rectangular_vol(8, 32, 16, false, false)
+}
+
+#[test]
+fn a_sequence_end_preserves_the_last_pictures_signal() {
+    let visual = syntax(0xb5, &[(1, 0), (4, 1), (1, 1), (3, 5), (1, 1), (1, 0)]);
+    let mut d = SampleDecoder::from_timeline(Timeline::default()).unwrap();
+    let last = d
+        .decode(
+            sample(&[SEQUENCE, &visual, OBJECT, &vol(), FIRST, END]),
+            || false,
+        )
+        .unwrap();
+    assert!(d.configuration().is_none());
+    let config = last.configuration().unwrap();
+    assert!(config.signal().unwrap().video_range);
+    let bare = Decoder::try_from(config.layer())
+        .unwrap()
+        .decode(FIRST, || false)
+        .unwrap();
+    assert!(bare.configuration().is_none());
+    for component in [Luma, Cb, Cr] {
+        assert!(
+            last.visible_rows(component)
+                .eq(bare.visible_rows(component))
+        );
+    }
 }
 
 #[test]
@@ -158,6 +187,19 @@ fn leading_b_uses_the_new_group_second_including_at_midnight() {
             // A seek to the I can bypass a leading B even with no past.
             let mut cold = SampleDecoder::default();
             cold.advance_references(entry, || false).unwrap();
+            let mut late = bits.clone();
+            for tick in [2, 3] {
+                late[3] = (3, tick);
+                let error = cold
+                    .advance_references(sample(&[&syntax(0xb6, &late), END]), || false)
+                    .unwrap_err();
+                assert_eq!(
+                    yams_diagnostics::Diagnostic::diagnostic(&error)
+                        .unwrap()
+                        .code(),
+                    "mpeg_video.invalid"
+                );
+            }
             cold.advance_references(sample(&[&b]), || false).unwrap();
             bar(&cold.decode(sample(&[FUTURE]), || false).unwrap(), 2);
         }
@@ -304,7 +346,18 @@ fn group_only_restart_keeps_the_period_until_a_vol_is_sent() {
             d.advance_references(raw.clone(), || false).unwrap();
         }
         let gov = group(0, 0, 0, closed, broken);
+        assert!(
+            d.advance_references(sample(&[&gov, &i[..i.len() - 1]]), || false)
+                .is_err()
+        );
+        d.decode(first[2].clone(), || false).unwrap();
         d.advance_references(sample(&[&gov, &i]), || false).unwrap();
+        assert!(matches!(
+            d.decode(first[2].clone(), || false),
+            Err(VideoError::MissingReference {
+                direction: Direction::Forward
+            })
+        ));
         d.advance_references(syntax(0xb6, &p).into(), || false)
             .unwrap();
         // Recomputing Tframe at B7 would collapse B7 and P8 after rounding.
@@ -371,12 +424,22 @@ fn random_access_at_later_intra_uses_the_first_b_period_of_the_layer() {
         timeline.advance(&check(raw, context).0).unwrap();
         linear.decode(raw.clone(), || false).unwrap();
     }
-    let mut closed = SampleDecoder::from_timeline(timeline.clone()).unwrap();
+    let mut closed =
+        SampleDecoder::from_configuration(timeline.configuration().unwrap().clone()).unwrap();
+    for raw in &first {
+        closed.advance_references(raw.clone(), || false).unwrap();
+    }
     let mut seek = SampleDecoder::from_timeline(timeline).unwrap();
     assert!(matches!(
         seek.decode(first[1].clone(), || false),
         Err(VideoError::MissingReference {
             direction: Direction::Forward
+        })
+    ));
+    assert!(matches!(
+        seek.advance_references(sample(&[&first[2], END]), || false),
+        Err(VideoError::MissingReference {
+            direction: Direction::Backward
         })
     ));
     for (index, raw) in second.iter().enumerate() {
@@ -388,14 +451,10 @@ fn random_access_at_later_intra_uses_the_first_b_period_of_the_layer() {
             raw.clone()
         };
         let c = closed.decode(block, || false).unwrap();
-        assert!(a.visible_rows(Luma).eq(c.visible_rows(Luma)));
         let b = seek.decode(raw.clone(), || false).unwrap();
-        let mismatches = a
-            .visible_rows(Luma)
-            .flatten()
-            .zip(b.visible_rows(Luma).flatten())
-            .filter(|(x, y)| x != y)
-            .count();
-        assert_eq!(mismatches, 0, "{:?}", a.header().vop_coding_type);
+        for component in [Luma, Cb, Cr] {
+            assert!(a.visible_rows(component).eq(c.visible_rows(component)));
+            assert!(a.visible_rows(component).eq(b.visible_rows(component)));
+        }
     }
 }
