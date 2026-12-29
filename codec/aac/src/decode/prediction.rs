@@ -2,6 +2,8 @@
 //! ISO/IEC 13818-7:2004 §§13.3.2–3. No synthesis state belongs to the
 //! syntax reader. An update is published only with the complete block.
 
+use std::sync::Arc;
+
 use super::{
     AacCoreConfig, ChannelEvidence, DecodeError, PredictorResetGroup, StereoBand, SynthesisMode,
     WindowSequence, bands::Bands,
@@ -107,11 +109,19 @@ enum Owner {
     Coupling(u8),
 }
 
-/// A seek can begin between group resets. An unknown line stays unknown
-/// through adaptation until a group, short window or PNS band resets it.
-struct Bank {
-    owner: Owner,
-    lines: Box<[Option<Line>]>,
+/// A short window is an explicit reset. An absent CCE does not reset its
+/// predictor, and must not be mistaken for one after a discontinuity.
+#[derive(Clone)]
+enum Bank {
+    Reset,
+    Long(Arc<[Option<Line>]>),
+}
+
+#[derive(Clone, Copy, Default)]
+enum Origin {
+    #[default]
+    StreamStart,
+    AfterLoss,
 }
 
 #[derive(Clone, Copy)]
@@ -124,13 +134,16 @@ enum Gap {
 
 #[derive(Default)]
 pub(super) struct History {
-    banks: Vec<Bank>,
+    banks: Vec<(Owner, Bank)>,
+    // A CCE may first appear long after the overlap has recovered.
+    origin: Origin,
     gap: Option<Gap>,
 }
 
 impl History {
     pub(super) fn after_loss() -> Self {
         Self {
+            origin: Origin::AfterLoss,
             gap: Some(Gap::Discontinuity),
             ..Self::default()
         }
@@ -154,7 +167,8 @@ impl<'a> Update<'a> {
         config.is_main().then(|| Self {
             previous,
             next: History {
-                banks: Vec::with_capacity(config.channels()),
+                banks: Vec::with_capacity(previous.banks.len().max(config.channels())),
+                origin: previous.origin,
                 gap: None,
             },
             bands: Bands::new(config, false),
@@ -162,7 +176,7 @@ impl<'a> Update<'a> {
         })
     }
 
-    pub(super) fn finish(self, mode: SynthesisMode) -> Result<History, DecodeError> {
+    pub(super) fn finish(mut self, mode: SynthesisMode) -> Result<History, DecodeError> {
         // Preroll never exports samples. Unknown estimates invalidate the
         // entire tail, even if TNS or coupling moves their contribution.
         if mode != SynthesisMode::Preroll {
@@ -171,6 +185,15 @@ impl<'a> Update<'a> {
             }
             if self.previous.gap.is_some() {
                 return Err(DecodeError::MissingOverlap);
+            }
+        }
+        // Optional CCEs retain their last state by instance tag. The tag
+        // namespace is bounded to four bits and only dormant banks are shared.
+        for (owner, bank) in &self.previous.banks {
+            if matches!(owner, Owner::Coupling(_))
+                && !self.next.banks.iter().any(|(id, _)| id == owner)
+            {
+                self.next.banks.push((*owner, bank.clone()));
             }
         }
         Ok(self.next)
@@ -214,11 +237,13 @@ impl<'a> Update<'a> {
         let mut missing = MissingLines::default();
         // Short windows reset the entire bank, including bands above max_sfb.
         if channel.window_sequence == WindowSequence::EightShort {
+            self.next.banks.push((owner, Bank::Reset));
             return Ok(missing);
         }
-        let previous = self.previous.banks.iter().find(|bank| bank.owner == owner);
-        let initial = match self.previous.gap {
-            Some(Gap::Discontinuity) => None,
+        let previous = self.previous.banks.iter().find(|(id, _)| *id == owner);
+        let prior = |line: usize| match previous {
+            Some((_, Bank::Long(lines))) => lines[line],
+            None if matches!(self.previous.origin, Origin::AfterLoss) => None,
             _ => Some(Line::default()),
         };
         let mut next = Vec::with_capacity(self.bands.offset(self.count));
@@ -240,7 +265,7 @@ impl<'a> Update<'a> {
                     .copied()
                     .unwrap_or(false);
             for line in range {
-                let old = previous.map_or(initial, |bank| bank.lines[line]);
+                let old = prior(line);
                 let state = if intensity && peer.0.binary_search(&line).is_ok() {
                     None
                 } else if let Some(old) = old {
@@ -272,10 +297,7 @@ impl<'a> Update<'a> {
                 *state = Some(Line::default());
             }
         }
-        self.next.banks.push(Bank {
-            owner,
-            lines: next.into_boxed_slice(),
-        });
+        self.next.banks.push((owner, Bank::Long(next.into())));
         Ok(missing)
     }
 }

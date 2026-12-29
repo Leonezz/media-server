@@ -15,17 +15,33 @@ use crate::{
     source::ByteSource,
 };
 
-/// Ordinary single-block ADTS needs no auxiliary storage. Only remember
-/// in-band program changes and extra blocks that affect random access.
+/// Identity of a usable in-band configuration. Equal PCEs reuse the
+/// declaration already stored in the sparse program index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Configuration {
+    Indexed([u8; 2]),
+    Program(FrameId),
+}
+
+/// A single-block stream with a fixed indexed layout needs no extra storage.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Index {
     programs: imbl::OrdMap<FrameId, Option<AudioConfig>>,
+    changes: imbl::OrdSet<FrameId>,
     additional_blocks: imbl::OrdMap<FrameId, u64>,
 }
 
 impl Index {
     pub(crate) fn program(&self, id: FrameId) -> Option<&AudioConfig> {
         self.programs.get_prev(&id)?.1.as_ref()
+    }
+
+    fn configuration(&self, id: FrameId, header: AdtsHeader) -> Option<Configuration> {
+        if let Some(bytes) = header.audio_specific_config() {
+            return Some(Configuration::Indexed(bytes));
+        }
+        let (&first, program) = self.programs.get_prev(&id)?;
+        program.as_ref().map(|_| Configuration::Program(first))
     }
 
     fn extra_before(&self, id: FrameId) -> u64 {
@@ -84,6 +100,15 @@ impl Index {
     }
 }
 
+/// True only at a transition between two known decoder configurations.
+/// A damaged predecessor cannot establish a clean prediction boundary.
+pub fn starts_configuration(session: &AnalysisSession, id: FrameId) -> bool {
+    session.format == crate::formats::ADTS
+        && session
+            .builtin()
+            .is_some_and(|s| s.container_configs.adts.changes.contains(&id))
+}
+
 /// Ordinal of the first coded block, including earlier multi-block records.
 /// The elementary reader produces exactly one track and one frame per record.
 pub fn raw_block_index(session: &AnalysisSession, id: FrameId) -> Option<u64> {
@@ -137,6 +162,7 @@ pub(super) fn ingest_aac_adts_observed(
         channels,
     );
     let mut previous = None;
+    let mut previous_config = None;
     let mut offset = 0;
     while offset < bytes.len() {
         observer.checkpoint(crate::IndexPhase::Reading {
@@ -183,6 +209,15 @@ pub(super) fn ingest_aac_adts_observed(
             }
         }
         let error = parsed.as_ref().err().or_else(|| observation.as_ref().err());
+        let current = header
+            .filter(|_| error.is_none() && payload_start < end)
+            .and_then(|h| adts.configuration(id, h));
+        if let (Some(old), Some(new)) = (previous_config, current)
+            && old != new
+        {
+            adts.changes.insert(id);
+        }
+        previous_config = current;
         let summary = match error {
             None => format!("AAC ADTS #{} ({len}B)", index),
             Some(err) => format!(
@@ -295,6 +330,17 @@ mod tests {
         assert!(draft.frames[0].is_corrupted && draft.frames[1].is_corrupted);
         assert!(!draft.frames[2].is_corrupted);
         assert_eq!(draft.frames[2].payload_range, 31..33);
+        assert!(draft.container_configs.adts.changes.is_empty());
+        // A damaged LC header followed by Main does not prove a fresh run.
+        let mut main = SINGLE;
+        main[2] = 0x0c;
+        assert!(
+            ingest(&[&bad, &main])
+                .container_configs
+                .adts
+                .changes
+                .is_empty()
+        );
     }
 
     #[test]
@@ -315,6 +361,11 @@ mod tests {
         let mut at_44k = SINGLE;
         at_44k[2] = 0x50;
         let draft = ingest(&[&SINGLE, &SINGLE, &at_32k, &at_44k, &SINGLE]);
+        let changes = &draft.container_configs.adts.changes;
+        assert_eq!(
+            changes.iter().copied().collect::<Vec<_>>(),
+            [FrameId(2), FrameId(3), FrameId(4)]
+        );
         let timescale = draft.tracks[0].timescale;
         assert_eq!(timescale, 28_224_000);
         assert_eq!(draft.tracks[0].sample_rate, Some(48_000));

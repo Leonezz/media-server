@@ -539,3 +539,30 @@ fn intensity_uses_the_predicted_left_value_and_trains_the_right_predictor() {
         assert_eq!(next.channels[1].spectrum[0], sign * 442368.);
     }
 }
+
+#[test]
+fn a_missing_left_estimate_invalidates_the_right_intensity_history() {
+    let asc = AudioSpecificConfig::parse(&[0x09, 0x90]).unwrap();
+    // An independent right short window resets its predictor. The
+    // left side has a long window and no reset after the discontinuity.
+    let short = Bytes::from_static(&[0x20, 0xb4, 0, 0x40, 0x11, 0x68, 0x81, 0xfc, 0x70]);
+    let stop = Bytes::from_static(&[0x20, 0xb4, 0, 0x40, 0x11, 0x68, 0xc0, 0x80, 0x23, 0x80]);
+    let intensity = Bytes::from_static(&[0x21, 0, 0x6d, 0x68, 0x01, 0x16, 0x9e, 0x10, 0xe0]);
+    let right = Bytes::from_static(&[0x20, 0xb4, 0, 0x40, 0x11, 0x68, 0, 0xd0, 0x08, 0xe0]);
+    let mut d = Decoder::try_new(&asc).unwrap();
+    d.reset_after_loss();
+    d.preroll(short, 4).unwrap();
+    d.preroll(stop, 3).unwrap();
+    d.decode_pcm(right.clone()).unwrap();
+    d.preroll(intensity, 2).unwrap();
+    // Restore the overlap without resetting any predictors.
+    let long = Bytes::from_static(&[0x20, 0xb4, 0, 0x40, 0x11, 0x68, 0, 0x80, 0x23, 0x80]);
+    d.preroll(long, 1).unwrap();
+    assert!(matches!(
+        d.decode_pcm(right),
+        Err(DecodeError::MissingPrediction {
+            channel: 1,
+            line: 0
+        })
+    ));
+}

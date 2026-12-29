@@ -1656,6 +1656,38 @@ mod tests {
     }
 
     #[test]
+    fn main_seek_at_the_adts_replay_limit_recognizes_a_profile_change() {
+        // The AAC Main run starts at raw block 1, after one LC header.
+        let train = [
+            0xff, 0xf1, 0x0c, 0x40, 1, 0xbf, 0xfc, 0x01, 0x68, 0x00, 0x84, 0x21, 0x0e,
+        ];
+        let predict = [
+            0xff, 0xf1, 0x0c, 0x40, 1, 0xbf, 0xfc, 0x01, 0x68, 0x00, 0xd0, 0x08, 0xe0,
+        ];
+        let mut bytes = train.repeat(MAX_ANALYSIS_RECORDS + 1);
+        bytes[2] = 0x4c;
+        bytes.extend(predict);
+        bytes.extend(predict);
+        let s = analyzer_inputs::Inputs::from_bytes("switch.aac", bytes.into(), None).unwrap();
+        let target = MAX_ANALYSIS_RECORDS as u32 + 1;
+        let mut warm = AacDecoder::default();
+        for i in 0..target {
+            warm.decode_request(&s, FrameId(i), AudioPurpose::Pcm, &mut || false)
+                .unwrap();
+        }
+        let samples = warm.decode_audio(&s, FrameId(target)).unwrap().samples;
+        assert!(samples.iter().any(|v| *v != 0.));
+        assert_eq!(decode(&s, FrameId(target)).samples, samples);
+        let error = AacDecoder::default()
+            .decode_audio(&s, FrameId(target + 1))
+            .unwrap_err();
+        assert!(matches!(
+            yams_diagnostics::find_source::<codec_aac::decode::DecodeError>(&error),
+            Some(codec_aac::decode::DecodeError::MissingPrediction { .. })
+        ));
+    }
+
+    #[test]
     fn ld_prediction_preserves_the_unsupported_tool_and_physical_bit() {
         use yams_diagnostics::{DiagnosticReport, find_source};
         // The predictor flag is bit 22. A forbidden short window instead

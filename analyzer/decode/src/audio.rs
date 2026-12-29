@@ -143,6 +143,22 @@ impl<'a> Access<'a> {
             && self.prior(1).is_ok_and(|prior| prior.is_some())
     }
 
+    /// Is this the first sample of an indexed run? At the replay limit we
+    /// can consult binding identities but cannot open another track record.
+    pub fn starts_binding(&self) -> bool {
+        let Some(index) = self.position.index.checked_sub(1) else {
+            return true;
+        };
+        let previous = self.session.track_frames(self.position.track)[index];
+        self.position.binding.configuration == Some(previous)
+            || self
+                .session
+                .queries()
+                .container()
+                .and_then(|reader| reader.sample_binding(previous))
+                .is_some_and(|binding| binding != self.position.binding)
+    }
+
     /// Read a preceding *physical* record. Only contiguous positions on this
     /// track may be counted as reservoir slots. A clock hole is not a start.
     pub fn prior(&self, distance: usize) -> Result<Option<Self>, AudioIssue> {

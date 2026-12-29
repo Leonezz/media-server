@@ -139,11 +139,16 @@ pub(super) fn prime(
         check(stop)?;
         let prior = access.prior(distance)?.ok_or(AudioIssue::InvalidUnit)?;
         let sample = Sample::read(&prior).map_err(|e| e.preroll(prior.frame, "aac.preroll"))?;
-        let index = ordinal(access.session, prior.frame);
-        if distance == MAX_ANALYSIS_RECORDS && index != 0 {
+        // The PNS ordinal counts coded blocks, including blocks before
+        // in-band profile changes. Only an indexed run boundary establishes
+        // a fresh predictor without reading beyond the replay budget.
+        if distance == MAX_ANALYSIS_RECORDS
+            && !prior.starts_binding()
+            && !analyzer_inputs::ingest::adts::starts_configuration(access.session, prior.frame.id)
+        {
             decoder.reset_after_loss();
         }
-        decoder.set_frame_index(index);
+        decoder.set_frame_index(ordinal(access.session, prior.frame));
         let result = match sample {
             Sample::Raw(bytes) => decoder.preroll(bytes, distance),
             Sample::Adts(bytes) => decoder.preroll_adts(bytes),
