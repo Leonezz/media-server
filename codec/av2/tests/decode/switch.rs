@@ -11,10 +11,15 @@ const TD: &[u8] = &[0x01, 0x08];
 // 64x64 I420, two switch modes and an optional retained LT0. The VCL
 // payloads are identical across modes. Skip the initial closed key to
 // model random access; AVM's file reader itself expects a leading key.
-const RAS_START: &[u8] = include_bytes!("../data/avm-ras-start.obu");
+#[path = "../support/local_ras.rs"]
+mod local_ras;
+use local_ras::{
+    LAYERED_CUT, RAS_CUT, RAS_START, hidden_intra_ras, layered_hidden_intra_ras,
+    local_predictions_ras, lower_output_ras,
+};
+
 const RAS_RETAINED: &[u8] = include_bytes!("../data/avm-ras-retained.obu");
 const RAS_IMPORT: &[u8] = include_bytes!("../data/avm-ras-import.obu");
-const RAS_CUT: usize = 115;
 
 // §7.3.9.1. With no preceding CLK, only the tile of the hidden OLK
 // changes between these AVM vectors. RAS and P both predict from LT0,
@@ -130,33 +135,68 @@ fn ras_entry_without_retained_keys_reconstructs_both_switch_modes() {
     }
 }
 
-// §7.4.1, step 3.3. This is an ordinary non-output intra frame in
-// the same M0 as the switch. No §7.3.9.1 long-term keys are supplied.
-// Reuse an AVM flat tile at value 71, refreshing only slot 1.
-fn hidden_intra_ras(source: &[u8]) -> Vec<u8> {
-    [
-        &source[..141],
-        &[0x14, 0x1c, 0xe0, 4, 8, 0x23, 0, 0],
-        &include_bytes!("../data/avm-olk-warm.obu")[33..46],
-        &source[141..],
-    ]
-    .concat()
+#[test]
+fn ras_entry_includes_the_lower_layers_output() {
+    use codec_av2::assembly::{Av2DecodeStep, Av2Output, Av2RandomAccess};
+
+    for (implicit, output) in [(false, Av2Output::Immediate), (true, Av2Output::Implicit)] {
+        let bytes = lower_output_ras(implicit);
+        let warm = assemble(&bytes, &[(0, bytes.len())]);
+        assert_eq!(warm[1].decode_step(), Av2DecodeStep::Continue);
+        let cold = assemble(&bytes, &[(LAYERED_CUT, bytes.len())]);
+        assert_eq!(cold[0].frames()[0].output(), output);
+        assert_eq!(cold[0].frames()[1].header().mlayer_id(), 7);
+        assert_eq!(cold[0].random_access(), Av2RandomAccess::OpenOrSwitch);
+        assert_eq!(cold[0].decode_step(), Av2DecodeStep::Restart);
+        let (ids, pixels) = mlayer::rendered(&cold, OutputMode::Reconstruction);
+        assert_eq!(ids, [0, 1]);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&pixels)),
+            "c2f335e5878f512ffc534a4e1458e4a764d98e57c67048a7b5f95a6dca8baf1a"
+        );
+    }
 }
 
-const LAYERED_CUT: usize = 211;
+#[test]
+fn ras_entry_resolves_local_predictions_but_never_guesses_prior_slots() {
+    use codec_av2::assembly::Av2DecodeStep;
 
-fn layered_hidden_intra_ras() -> Vec<u8> {
-    let switch_tile = &RAS_START[145..164];
-    [
-        &include_bytes!("../data/avm-mlayer-ras-m7.obu")[..246],
-        &[0x15, 0x1c, 0xc2, 0, 4, 8, 0x23, 0, 0],
-        &include_bytes!("../data/avm-olk-warm.obu")[33..46],
-        &[0x18, 0x54, 0xc2, 0x11, 2, 6], // M0 replaces slots 0 and 1
-        switch_tile,
-        &[0x19, 0xd4, 0xe0, 0xc2, 0x11, 3, 0], // M7 replaces slot 7
-        switch_tile,
-    ]
-    .concat()
+    for explicit in [false, true] {
+        let bytes = local_predictions_ras(explicit);
+        let warm = assemble(&bytes, &[(0, bytes.len())]);
+        assert_eq!(warm[1].decode_step(), Av2DecodeStep::Continue);
+        let cold = assemble(&bytes, &[(RAS_CUT, bytes.len())]);
+        let info = cold[0].frames()[2].info();
+        let params = info.parameters.as_ref().unwrap();
+        assert_eq!(params.found_ref, [true]);
+        assert_eq!(params.primary_ref_frame, explicit.then_some(0));
+        assert_eq!(info.primary_reference(), Some(0));
+        assert_eq!(
+            info.reference_slots(),
+            Some([if explicit { 2 } else { 0 }].as_slice())
+        );
+        assert_eq!(cold[0].decode_step(), Av2DecodeStep::Restart);
+        // Compare hidden reconstructions too. RAS itself overwrites them.
+        let pictures = decode(&cold);
+        assert_eq!(pixel_hash(&pictures), pixel_hash(&decode(&warm)[1..]));
+        assert_eq!(
+            pixel_hash(&pictures),
+            "5700a0bb12650ec87e2eab20acca455c91ccad86f177ca59fd3da80f533199bf"
+        );
+
+        let unresolved = if explicit { 1 } else { 2 };
+        let bytes = local_ras::unresolved_predictions_ras(explicit);
+        let warm = assemble(&bytes, &[(0, bytes.len())]);
+        assert_eq!(decode(&warm).len(), 6);
+        let cold = assemble(&bytes, &[(RAS_CUT, bytes.len())]);
+        let info = cold[0].frames()[unresolved].info();
+        assert!(info.missing_reference_history());
+        assert_eq!(cold[0].decode_step(), Av2DecodeStep::Continue);
+        assert!(matches!(
+            check_unit(&cold[0]),
+            Err(DecodeError::MissingReference)
+        ));
+    }
 }
 
 #[test]
@@ -282,11 +322,15 @@ fn hidden_intra_before_ras_respects_frame_and_metadata_dependencies() {
 
 #[test]
 #[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
-fn hidden_intra_before_ras_preserves_the_avm_output_suffix() {
+fn ordinary_prefixes_before_ras_preserve_the_avm_output_suffix() {
     let mode = OutputMode::Reconstruction;
     for (bytes, cut, keys) in [
         (hidden_intra_ras(RAS_START), RAS_CUT, 1),
         (layered_hidden_intra_ras(), LAYERED_CUT, 2),
+        (lower_output_ras(false), LAYERED_CUT, 2),
+        (lower_output_ras(true), LAYERED_CUT, 2),
+        (local_predictions_ras(false), RAS_CUT, 1),
+        (local_predictions_ras(true), RAS_CUT, 1),
     ] {
         let reference = grain::avm_output(&assemble(&bytes, &[(0, bytes.len())]), mode);
         let cold = assemble(&bytes, &[(cut, bytes.len())]);

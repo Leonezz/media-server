@@ -738,22 +738,16 @@ pub(super) fn random_access_kind(kind: Kind) -> bool {
     )
 }
 
-// §7.4.1 step 3.3 tests the whole coded extended layer unit for a
-// switch. Ordinary hidden intra frames before it can be reconstructed
-// locally. They are not §7.3.9.1 imports and cannot supply missing keys.
+// §7.4.1 step 3.3 tests the whole coded extended layer unit for RAS.
+// §7.3.6 permits earlier ordinary frames, including lower-layer outputs.
+// With a fresh DPB the caller requires every header and reference to
+// resolve, so inter frames can only use predictions and sizes from this TU.
 fn starts_at_access(group: &[Av2CodedFrame]) -> bool {
-    if random_access_kind(group[0].header.obu_type) {
-        return true;
-    }
-    for frame in group {
-        match frame.header.obu_type {
-            Kind::RegularTileGroup
-                if frame.output() == Av2Output::NotOutput
-                    && frame.info.frame_is_inter == Some(false) => {}
-            kind => return kind == Kind::RasFrame,
-        }
-    }
-    false
+    random_access_kind(group[0].header.obu_type)
+        || group
+            .iter()
+            .find(|f| f.header.obu_type != Kind::RegularTileGroup)
+            .is_some_and(|f| f.header.obu_type == Kind::RasFrame)
 }
 
 /// §7.4.6 applies the leading-picture rule independently to each stream.

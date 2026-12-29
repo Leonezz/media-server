@@ -344,7 +344,24 @@ fn av2_imported_keys_survive_cold_seek_and_sef_replay() {
     }
 }
 
+#[path = "../../../codec/av2/tests/support/local_ras.rs"]
+mod local_ras;
+
 fn verify_ras_replay(s: &AnalysisSession, hidden: usize) {
+    verify_ras_outputs(
+        s,
+        hidden,
+        [None, Some(hidden)],
+        "96cd91f45f2a5aaee7624926f6dd506e307fd80a9bd6d72e186797c906457087",
+    );
+}
+
+fn verify_ras_outputs(
+    s: &AnalysisSession,
+    hidden: usize,
+    previous: [Option<usize>; 2],
+    expected_hash: &str,
+) {
     let graph = s.presentation();
     assert_eq!(graph.pictures().len(), hidden + 2);
     assert_eq!(graph.displays().len(), 2);
@@ -371,32 +388,79 @@ fn verify_ras_replay(s: &AnalysisSession, hidden: usize) {
         let record = graph.action(picture.producer).unwrap().record;
         let uses = cursor.scan_pictures(s, record, || false).unwrap().unwrap();
         let usage = uses.iter().find(|u| u.picture == picture.id).unwrap();
-        let expected = graph.pictures().iter().skip(hidden).take(i).map(|p| p.id);
+        let expected = previous[i].map(|index| graph.pictures()[index].id);
         assert!(usage.references.iter().copied().eq(expected));
     }
-    assert_eq!(
-        format!("{:x}", hash.finalize()),
-        "96cd91f45f2a5aaee7624926f6dd506e307fd80a9bd6d72e186797c906457087"
-    );
+    assert_eq!(format!("{:x}", hash.finalize()), expected_hash);
+}
+
+#[test]
+fn av2_ras_replays_a_local_prediction_chain_only_with_known_sources() {
+    for explicit in [false, true] {
+        let bytes = local_ras::local_predictions_ras(explicit);
+        let valid = open("local.obu", bytes[local_ras::RAS_CUT..].to_vec());
+        verify_ras_replay(&valid, 3);
+        let graph = valid.presentation();
+        let mut cursor = playback().video();
+        // Ask for the last hidden prediction first, then seek back to each
+        // producer. The displayed RAS does not consume those references.
+        for i in [2usize, 0, 1] {
+            let picture = &graph.pictures()[i];
+            let record = graph.action(picture.producer).unwrap().record;
+            // Hidden reconstructions are available to analysis, never as
+            // previews. Seeking backwards must not redirect them to RAS.
+            assert!(matches!(
+                cursor.decode_selection(
+                    &valid,
+                    record,
+                    VideoSelection::Picture(picture.id),
+                    || false
+                ),
+                DecodeState::Undecodable { .. }
+            ));
+            let uses = cursor
+                .scan_pictures(&valid, record, || false)
+                .unwrap()
+                .unwrap();
+            let usage = uses.iter().find(|u| u.picture == picture.id).unwrap();
+            let expected = i.checked_sub(1).map(|j| graph.pictures()[j].id);
+            assert!(usage.references.iter().copied().eq(expected));
+        }
+
+        let bytes = local_ras::unresolved_predictions_ras(explicit);
+        let invalid = open("prior.obu", bytes[local_ras::RAS_CUT..].to_vec());
+        let graph = invalid.presentation();
+        assert!(!graph.pictures().is_empty());
+        for picture in graph.pictures() {
+            let trigger = graph.action(picture.producer).unwrap().record;
+            assert_eq!(invalid.nearest_restart_before(trigger), None);
+        }
+    }
+}
+
+#[test]
+fn av2_ras_preserves_the_output_from_the_lower_layer() {
+    for implicit in [false, true] {
+        let bytes = local_ras::lower_output_ras(implicit);
+        let s = open("lower.obu", bytes[local_ras::LAYERED_CUT..].to_vec());
+        verify_ras_outputs(
+            &s,
+            0,
+            [None, None],
+            "c2f335e5878f512ffc534a4e1458e4a764d98e57c67048a7b5f95a6dca8baf1a",
+        );
+    }
 }
 
 #[test]
 fn av2_ras_replays_the_hidden_intra_in_the_same_temporal_unit() {
     // The hidden intra refreshes slot 1. The displayed RAS replaces it
     // and supplies the reference for the next TU. Neither is a closed key.
-    let ras = include_bytes!("../../../codec/av2/tests/data/avm-ras-start.obu");
-    let intra = include_bytes!("../../../codec/av2/tests/data/avm-olk-warm.obu");
-    let first = [
-        &ras[115..141],
-        &[0x14, 0x1c, 0xe0, 4, 8, 0x23, 0, 0],
-        &intra[33..46],
-        &ras[141..164],
-    ]
-    .concat();
-    let tail = &ras[164..];
-    let raw = [first.as_slice(), tail].concat();
+    let bytes = local_ras::hidden_intra_ras(local_ras::RAS_START);
+    let raw = bytes[local_ras::RAS_CUT..].to_vec();
+    let (first, tail) = raw.split_at(raw.len() - local_ras::RAS_START[164..].len());
     verify_ras_replay(&open("hidden.obu", raw.clone()), 1);
-    for records in [vec![raw.as_slice()], vec![first.as_slice(), tail]] {
+    for records in [vec![raw.as_slice()], vec![first, tail]] {
         let mut ivf = IVF[..32].to_vec();
         ivf[12..16].copy_from_slice(&[64, 0, 64, 0]);
         ivf[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
