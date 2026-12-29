@@ -13,7 +13,10 @@ use crate::{
     },
 };
 
-use super::{BitCursor, BitReadCursor, OwnedRbspBitReader, RbspBitCursor, TracedBitSource};
+use super::{
+    BitCursor, BitReadCursor, MsbBitCursor, OwnedMsbBitReader, OwnedRbspBitReader, RbspBitCursor,
+    TracedBitSource,
+};
 
 /// Traced bit cursor recording exact [`BitSpan`]s, [`FieldDescriptor`] pointers, and diagnostics.
 #[derive(Debug)]
@@ -83,7 +86,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
     /// Keep wire and logical offsets synchronized even if the read crosses an escape or fails.
     fn read_spanned<T>(
         &mut self,
-        field: FieldSpec,
+        field: impl ScopeTarget,
         coding: BitCoding,
         read_fn: impl FnOnce(&mut S) -> WireCodecResult<T>,
     ) -> WireCodecResult<(T, BitSpan)> {
@@ -126,7 +129,7 @@ impl<S: TracedBitSource> InspectBitReader<S> {
                     NodeStatus::Invalid
                 };
                 let id = self.builder.push_node(
-                    field.descriptor(),
+                    field.scope_descriptor(),
                     None,
                     span,
                     coding,
@@ -273,14 +276,10 @@ impl<S: TracedBitSource> InspectBitReader<S> {
         } else {
             None
         };
-        let (end, end_logical) = if failed == Some(NodeStatus::Truncated) && !S::CONSUMES_ON_EOF {
-            self.source.eof_pos(self.base_byte)
-        } else {
-            (
-                self.source.wire_pos(self.base_byte),
-                self.source.logical_bits_read(),
-            )
-        };
+        // A bounded child has restored its parent by now. exit_scope extends
+        // the committed position to the precise span of any failed read.
+        let end = self.source.wire_pos(self.base_byte);
+        let end_logical = self.source.logical_bits_read();
         if let Err(ref err) = res
             && !self.builder.has_error_since(diags_before)
         {
@@ -765,6 +764,22 @@ impl<S: TracedBitSource + Clone> BitCursor for InspectBitReader<S> {
             meaning,
             NodeStatus::Ok,
         );
+    }
+}
+
+impl<B: AsRef<[u8]> + Clone> MsbBitCursor for InspectBitReader<OwnedMsbBitReader<B>> {
+    fn sub_bits<Sc, T, E, F>(&mut self, scope: Sc, bit_len: usize, read: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        let (parent, _) =
+            self.read_spanned(scope, BitCoding::Group, |s| s.enter_window(bit_len))?;
+        self.scope(scope, |b| {
+            let result = read(b);
+            b.source.finish_window(parent, result)
+        })
     }
 }
 

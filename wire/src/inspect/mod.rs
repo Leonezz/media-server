@@ -22,7 +22,7 @@ use bytes::Bytes;
 
 pub use arithmetic::{ArithmeticTrace, SymbolScope};
 pub use bit_cursor::{
-    BitCursor, BitReadCursor, InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader,
+    BitCursor, BitReadCursor, InspectBitReader, MsbBitCursor, OwnedLsbBitReader, OwnedMsbBitReader,
     OwnedRbspBitReader, RbspBitCursor, TracedBitSource, decode_rbsp, inspect_rbsp,
     inspect_rbsp_prefix,
 };
@@ -1334,6 +1334,226 @@ mod tests {
     #[wire_scope(sub, doc = "Bounded subregion.")]
     #[wire_scope(bits, doc = "Nested bit fields.")]
     struct SubScopeTest;
+
+    #[test]
+    fn sub_bits_aligns_locally_and_keeps_physical_spans() {
+        use crate::BitRead;
+        // 101 | 11001 000 10100110 | 10101
+        let data = Bytes::from_static(&[0xb9, 0x14, 0xd5]);
+        let f = SubScopeTest::F;
+        fn read(b: &mut impl MsbBitCursor) -> crate::WireCodecResult<[u8; 4]> {
+            let f = SubScopeTest::F;
+            let first = b.u8_bits(f.field, 3)?;
+            let (value, byte) = b.sub_bits(f.sub, 16, |b| {
+                assert!(b.is_byte_aligned());
+                let value = b.u8_bits(IntegerCodes::F.quotient, 5)?;
+                assert!(!b.is_byte_aligned());
+                b.align_byte(RawIdentPkt::F.pad);
+                assert_eq!(b.available_bits_up_to(32), 8);
+                let byte = b.u8_bits(IntegerCodes::F.residual, 8)?;
+                Ok::<_, WireCodecError>((value, byte))
+            })?;
+            assert!(!b.is_byte_aligned());
+            Ok([first, value, byte, b.u8_bits(RawIdentPkt::F.tail, 5)?])
+        }
+        let mut plain = OwnedMsbBitReader::new(data.clone());
+        let values = read(&mut plain).unwrap();
+        assert_eq!(values, [5, 25, 0xa6, 21]);
+        assert_eq!(plain.remaining_bits(), 0);
+        let mut c = InspectByteReader::new_root(SubScopeTest::SCHEMA.root, data.clone());
+        let parsed = c.msb_bits(f.bits, data.len(), read);
+        let report = c.finish(parsed);
+        assert_eq!(report.parsed.unwrap(), values);
+        for (path, start, end) in [
+            ("bits.field", 0, 3),
+            ("bits.sub.quotient", 3, 8),
+            ("bits.sub.pad", 8, 11),
+            ("bits.sub.residual", 11, 19),
+            ("bits.tail", 19, 24),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(
+                (node.span.start.to_wire_bits(), node.span.end.to_wire_bits()),
+                (start, end)
+            );
+            assert_eq!(u64::from(node.span.effective_bits), end - start);
+            for bit in start..end {
+                assert_eq!(
+                    report
+                        .tree
+                        .node_at_bit(BitPos::from_total_bits(0, bit as usize)),
+                    BitHit::Node(node.id)
+                );
+            }
+        }
+        let mut r = OwnedMsbBitReader::new(data);
+        r.skip_bits(3).unwrap();
+        let bytes = r.sub_bits(f.sub, 16, |b| b.read_bytes_vec(2)).unwrap();
+        assert_eq!(bytes, [0xc8, 0xa6]);
+        assert_eq!(r.read_bits(5).unwrap(), 21);
+    }
+
+    #[test]
+    fn sub_bits_bounds_truncation_inside_all_enclosing_scopes() {
+        fn read(b: &mut impl MsbBitCursor) -> crate::WireCodecResult<u8> {
+            let f = SubScopeTest::F;
+            b.bit_range(f.field, 3)?;
+            b.sub_bits(f.outer, 16, |b| {
+                b.sub_bits(f.sub, 6, |b| {
+                    b.bit_range(IntegerCodes::F.quotient, 2)?;
+                    b.u8_bits(IntegerCodes::F.residual, 5)
+                })
+            })
+        }
+        let input = Bytes::from_static(&[0x7e, 0xb9, 0x14, 0xd5]);
+        let mut plain = OwnedMsbBitReader::new(input.slice(1..));
+        let error = read(&mut plain).unwrap_err();
+        assert!(matches!(
+            error,
+            WireCodecError::UnexpectedEof {
+                needed: 5,
+                remaining: 4,
+                ..
+            }
+        ));
+        assert_eq!(plain.remaining_bits(), 19);
+        let f = SubScopeTest::F;
+        let mut c = InspectByteReader::new_root(SubScopeTest::SCHEMA.root, input);
+        c.u8(f.field).unwrap();
+        let parsed = c.msb_fields::<3, _, _, _, _>(f.bits, |b| {
+            let result = read(b);
+            assert_eq!(b.logical_bits_read(), 5);
+            result
+        });
+        let report = c.finish(parsed);
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        let leaf = report.tree.find_by_path("bits.outer.sub.residual").unwrap();
+        assert_eq!(leaf.span.start, BitPos::new(1, 5));
+        assert_eq!(report.tree.diagnostics[0].node_id, leaf.id);
+        for path in [
+            "bits.outer.sub.residual",
+            "bits.outer.sub",
+            "bits.outer",
+            "bits",
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.status, NodeStatus::Truncated, "{path}");
+            assert_eq!(node.span.end, BitPos::new(2, 1), "{path}");
+            assert_eq!(
+                node.span.start.to_wire_bits() + u64::from(node.span.effective_bits),
+                17
+            );
+        }
+    }
+
+    #[test]
+    fn sub_bits_preflights_and_restores_the_parent_after_errors() {
+        use crate::BitRead;
+        let f = SubScopeTest::F;
+        let mut reader = OwnedMsbBitReader::new([0x81, 0xaa]);
+        assert!(reader.bit(f.field).unwrap());
+        reader
+            .sub_bits(f.sub, 0, |_| Ok::<_, WireCodecError>(()))
+            .unwrap();
+        let err =
+            reader.sub_bits::<_, (), WireCodecError, _>(f.sub, usize::MAX, |_| unreachable!());
+        assert!(matches!(
+            err,
+            Err(WireCodecError::UnexpectedEof { remaining: 15, .. })
+        ));
+        let err = reader.sub_bits(f.sub, 6, |b| b.unary(f.field, 10));
+        assert!(matches!(err, Err(WireCodecError::UnexpectedEof { .. })));
+        assert!(reader.bit(f.field).unwrap());
+        let err = reader.sub_bits(f.sub, 7, |b| b.u8_bits(f.field, 2));
+        assert!(matches!(err, Err(WireCodecError::TrailingBits(5))));
+        assert_eq!(reader.read_bits(6).unwrap(), 0x2a);
+
+        for len in [6, usize::MAX] {
+            let mut c =
+                InspectByteReader::new_root(SubScopeTest::SCHEMA.root, Bytes::from_static(&[0x81]));
+            let result = c.msb_bits(f.bits, 1, |b| {
+                b.bit(f.field)?;
+                b.sub_bits(f.sub, len, |b| b.u8_bits(f.field, 2))
+            });
+            let r = c.finish(result);
+            let sub = r.tree.find_by_path("bits.sub").unwrap();
+            assert_eq!(r.tree.diagnostics[0].node_id, sub.id);
+            if len == 6 {
+                assert!(matches!(r.parsed, Err(WireCodecError::TrailingBits(4))));
+                assert_eq!(sub.status, NodeStatus::Invalid);
+                assert_eq!(sub.span.end, BitPos::new(0, 3));
+            } else {
+                assert!(matches!(
+                    r.parsed,
+                    Err(WireCodecError::UnexpectedEof { remaining: 7, .. })
+                ));
+                assert_eq!(sub.status, NodeStatus::Truncated);
+                assert_eq!(sub.span.end, BitPos::new(1, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn sub_bits_keeps_partial_final_rows_in_folded_and_focused_tables() {
+        fn read(c: &mut impl ByteCursor, values: &mut Vec<u8>) -> crate::WireCodecResult<()> {
+            c.msb_bits(SubScopeTest::F.bits, 3, |b| {
+                b.bit(DemoTable::F.tail_tag)?;
+                b.extend_table(DemoTable::F.entries, 0..5, values, |row, index| {
+                    row.sub_bits(
+                        SubScopeTest::F.sub,
+                        if index == 4 { 3 } else { 4 },
+                        |body| body.u8_bits(DemoTableEntry::F.id, 4),
+                    )
+                })
+            })
+        }
+        // 0 | 0001 0010 0011 0100 | 101 | 1111. The final nibble is outside row 4.
+        let bytes = Bytes::from_static(&[0x09, 0x1a, 0x5f]);
+        let mut plain = ByteReader::new(bytes.clone());
+        let mut expected = vec![];
+        let error = read(&mut plain, &mut expected).unwrap_err();
+        assert_eq!(expected, [1, 2, 3, 4]);
+        let small = InspectOptions::default().with_table_inline_limit(1);
+        for options in [
+            small.clone(),
+            small.with_table_page(&InspectFocus::Byte(2), 1),
+        ] {
+            let mut c = InspectByteReader::new_root_with_options(
+                DemoTable::SCHEMA.root,
+                bytes.clone(),
+                options,
+            );
+            let mut values = vec![];
+            let result = read(&mut c, &mut values);
+            let report = c.finish(result);
+            assert_eq!(values, expected);
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            let last = report.tree.find_by_path("bits.entries[4].sub.id").unwrap();
+            assert_eq!(last.status, NodeStatus::Truncated);
+            assert_eq!(
+                (last.span.start, last.span.end),
+                (BitPos::new(2, 1), BitPos::new(2, 4))
+            );
+            assert_eq!(report.tree.diagnostics[0].node_id, last.id);
+        }
+    }
+
+    #[test]
+    fn sub_bits_never_takes_a_unary_terminator_from_the_next_field() {
+        use crate::BitRead;
+        let f = SubScopeTest::F;
+        for start in 0..8 {
+            for width in 0..=16 {
+                let data = (1u32 << (31 - start - width)).to_be_bytes();
+                let mut b = OwnedMsbBitReader::new(data);
+                b.bit_range(f.field, start as u32).unwrap();
+                let result = b.sub_bits(f.sub, width, |b| b.unary(f.field, 16));
+                assert!(matches!(result, Err(WireCodecError::UnexpectedEof { .. })));
+                assert_eq!(b.remaining_bits(), 32 - start - width);
+                assert!(b.read_bit().unwrap());
+            }
+        }
+    }
 
     #[test]
     fn sub_bytes_and_bit_subscopes_keep_effective_bits_synced_on_failure_and_rbsp_escapes() {

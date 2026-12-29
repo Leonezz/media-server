@@ -73,6 +73,9 @@ pub enum WireCodecError {
     #[error("unexpected {0} trailing bytes")]
     TrailingBytes(usize),
 
+    #[error("unexpected {0} trailing bits")]
+    TrailingBits(usize),
+
     #[error("length overflow: {value} exceeds maximum {max}")]
     LengthOverflow { value: usize, max: usize },
 
@@ -132,6 +135,7 @@ impl Diagnostic for WireCodecError {
                 origin,
             } => reason!("wire.unexpected_eof", needed, remaining, unit).with_origin(origin),
             Self::TrailingBytes(remaining) => reason!("wire.trailing_bytes", remaining),
+            Self::TrailingBits(remaining) => reason!("wire.trailing_bits", remaining),
             Self::LengthOverflow { value, max } => reason!("wire.length_overflow", value, max),
             Self::ValueOutOfRange { value, min, max } => {
                 reason!("wire.value_out_of_range", value, min, max)

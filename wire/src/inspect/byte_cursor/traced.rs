@@ -354,8 +354,6 @@ impl InspectByteReader {
         };
         let (scope_end, scope_eff) = if res.is_ok() {
             (BitPos::from_byte(end_byte), full_slice_logical_bits)
-        } else if failed == Some(NodeStatus::Truncated) {
-            source_after.eof_pos(start_byte as u32)
         } else {
             (
                 source_after.wire_pos(start_byte as u32),

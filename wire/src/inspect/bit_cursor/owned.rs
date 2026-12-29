@@ -1,47 +1,86 @@
 //! Owned MSB-first and LSB-first bit sources with direct wire coordinates.
+use std::{fmt, ops::Range};
+
 use crate::{
     bit_reader::BitRead,
     errors::{WireCodecError, WireCodecResult},
     inspect::tree::{BitOrder, BitPos},
 };
 
-use super::{BitCursor, TracedBitSource};
+use super::{BitCursor, MsbBitCursor, ScopeTarget, TracedBitSource};
 
 /// Stack-allocated MSB-first bit reader over `[u8; N]` or `Bytes`.
 #[derive(Debug, Clone)]
 pub struct OwnedMsbBitReader<B> {
     buf: B,
     bit_pos: usize,
+    window: Range<usize>,
 }
 
 impl<B: AsRef<[u8]>> OwnedMsbBitReader<B> {
     #[inline]
     pub const fn new(buf: B) -> Self {
-        Self { buf, bit_pos: 0 }
+        Self {
+            buf,
+            bit_pos: 0,
+            window: 0..usize::MAX,
+        }
+    }
+
+    #[inline]
+    fn end_bit(&self) -> usize {
+        self.buf
+            .as_ref()
+            .len()
+            .saturating_mul(8)
+            .min(self.window.end)
     }
 
     #[inline]
     pub fn total_bits(&self) -> usize {
-        self.buf.as_ref().len().saturating_mul(8)
+        self.end_bit().saturating_sub(self.window.start)
     }
 
     #[inline]
     pub fn remaining_bits(&self) -> usize {
-        self.total_bits().saturating_sub(self.bit_pos)
+        self.end_bit().saturating_sub(self.bit_pos)
+    }
+
+    pub(super) fn enter_window(&mut self, len: usize) -> WireCodecResult<Range<usize>> {
+        let remaining = self.remaining_bits();
+        if len > remaining {
+            return Err(WireCodecError::eof_bits(len, remaining));
+        }
+        let child = self.bit_pos..self.bit_pos + len;
+        Ok(std::mem::replace(&mut self.window, child))
+    }
+
+    pub(super) fn finish_window<T, E: From<WireCodecError>>(
+        &mut self,
+        parent: Range<usize>,
+        result: Result<T, E>,
+    ) -> Result<T, E> {
+        let remaining = self.remaining_bits();
+        self.window = parent;
+        let value = result?;
+        if remaining != 0 {
+            return Err(WireCodecError::TrailingBits(remaining).into());
+        }
+        Ok(value)
     }
 }
 
 impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
     #[inline]
     fn read_unary(&mut self, max: u32) -> WireCodecResult<u32> {
-        crate::bit_reader::read_msb_unary(self.buf.as_ref(), &mut self.bit_pos, max)
+        let end = self.end_bit();
+        crate::bit_reader::read_msb_unary(self.buf.as_ref(), &mut self.bit_pos, end, max)
     }
 
     #[inline]
     fn read_bit(&mut self) -> WireCodecResult<bool> {
         let slice = self.buf.as_ref();
-        let total = slice.len().saturating_mul(8);
-        if self.bit_pos >= total {
+        if self.bit_pos >= self.end_bit() {
             return Err(WireCodecError::eof_bits(1, 0));
         }
         let byte_idx = self.bit_pos >> 3;
@@ -85,14 +124,14 @@ impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
 
     #[inline]
     fn is_byte_aligned(&self) -> bool {
-        (self.bit_pos & 7) == 0
+        (self.bit_pos - self.window.start) & 7 == 0
     }
 
     #[inline]
     fn byte_align(&mut self) {
-        let rem = self.bit_pos & 7;
+        let rem = (self.bit_pos - self.window.start) & 7;
         if rem != 0 {
-            self.bit_pos = (self.bit_pos + (8 - rem)).min(self.total_bits());
+            self.bit_pos = self.bit_pos.saturating_add(8 - rem).min(self.end_bit());
         }
     }
 
@@ -115,6 +154,7 @@ impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
         if needed_bits > rem {
             return Err(WireCodecError::eof_bits(needed_bits, rem));
         }
+        // Only physical alignment permits a direct slice.
         if (self.bit_pos & 7) == 0 {
             let start = self.bit_pos >> 3;
             self.bit_pos += needed_bits;
@@ -129,6 +169,19 @@ impl<B: AsRef<[u8]>> BitRead for OwnedMsbBitReader<B> {
 }
 
 impl<B: AsRef<[u8]>> BitCursor for OwnedMsbBitReader<B> {}
+
+impl<B: AsRef<[u8]>> MsbBitCursor for OwnedMsbBitReader<B> {
+    fn sub_bits<Sc, T, E, F>(&mut self, _scope: Sc, bit_len: usize, read: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>,
+    {
+        let parent = self.enter_window(bit_len)?;
+        let result = read(self);
+        self.finish_window(parent, result)
+    }
+}
 
 /// Stack-allocated LSB-first bit reader over `[u8; N]` or `Bytes` (RFC 6386 VP8 headers).
 #[derive(Debug, Clone)]
@@ -223,7 +276,7 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedMsbBitReader<B> {
 
     #[inline]
     fn eof_pos(&self, base_byte: u32) -> (BitPos, u32) {
-        let total = self.total_bits();
+        let total = self.end_bit();
         (BitPos::from_total_bits(base_byte, total), total as u32)
     }
 

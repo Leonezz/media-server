@@ -276,6 +276,20 @@ pub trait BitCursor: BitRead {
     }
 }
 
+/// MSB-first syntax with length-delimited child records, including records
+/// that start between physical bytes.
+pub trait MsbBitCursor: BitCursor {
+    /// Parse exactly `bit_len` bits without copying them. Byte alignment is
+    /// relative to the child's first bit. Wire positions stay in the parent.
+    /// A short input fails before calling `read`. Otherwise only consumed bits
+    /// advance the cursor, including on error. Unread child bits are an error.
+    fn sub_bits<Sc, T, E, F>(&mut self, scope: Sc, bit_len: usize, read: F) -> Result<T, E>
+    where
+        Sc: ScopeTarget,
+        E: From<WireCodecError> + fmt::Display,
+        F: FnOnce(&mut Self) -> Result<T, E>;
+}
+
 /// Extension subtrait for RBSP bit cursors supporting ITU-T `more_rbsp_data()`.
 pub trait RbspBitCursor: BitCursor {
     fn more_rbsp_data(&self) -> bool;

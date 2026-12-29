@@ -298,11 +298,18 @@ fn unary_overflow(max: u32) -> WireCodecError {
 
 /// The owned and borrowed MSB readers can skip a whole zero byte at
 /// once. Keep the same failure position as the bit-at-a-time fallback.
-pub(crate) fn read_msb_unary(data: &[u8], pos: &mut usize, max: u32) -> WireCodecResult<u32> {
+pub(crate) fn read_msb_unary(
+    data: &[u8],
+    pos: &mut usize,
+    end: usize,
+    max: u32,
+) -> WireCodecResult<u32> {
     let mut count = 0;
-    while let Some(&byte) = data.get(*pos >> 3) {
-        let offset = (*pos & 7) as u32;
-        let left = u8::BITS - offset;
+    while *pos < end
+        && let Some(&byte) = data.get(*pos >> 3)
+    {
+        let offset = *pos & 7;
+        let left = (8 - offset).min(end - *pos) as u32;
         let zeros = (byte << offset).leading_zeros().min(left);
         if zeros > max - count {
             *pos += (max - count) as usize + 1;
@@ -356,7 +363,8 @@ impl<'a> MsbBitReader<'a> {
 impl<'a> BitRead for MsbBitReader<'a> {
     #[inline]
     fn read_unary(&mut self, max: u32) -> WireCodecResult<u32> {
-        read_msb_unary(self.data, &mut self.bit_pos, max)
+        let end = self.total_bits();
+        read_msb_unary(self.data, &mut self.bit_pos, end, max)
     }
 
     #[inline]
