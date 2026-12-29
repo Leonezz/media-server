@@ -190,7 +190,10 @@ impl<A: Algorithm> Producers<A> {
             };
             // Config children may overlap their owning record. Publish the
             // original record once, never its mounts as extra source bytes.
-            let origins = configuration_origins(record);
+            let (cause, origins) = match update {
+                Some(committed) => (ConfigurationCause::InBand, committed.units.to_vec()),
+                None => (cause, configuration_origins(record)),
+            };
             let id = producer.configure(cause, origins);
             A::configuration(&mut producer, id, record)?;
             return Ok(None);

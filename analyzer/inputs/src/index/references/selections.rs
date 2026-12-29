@@ -23,6 +23,11 @@ pub struct ParameterCoverage {
     /// including a blocked track when all its descriptions are AVC or HEVC.
     /// A rejected transaction on a usable description is separate.
     pub uninterpreted_samples: u64,
+    /// Records that exposed a gap or are awaiting their wire sources.
+    /// A recorded rejection is a known decision and does not count as a gap.
+    pub unobserved_parameter_records: usize,
+    /// Smallest assigned affected ID. Pending deliveries may not have one yet.
+    pub first_unobserved_record: Option<FrameId>,
     /// Parameter observations not retained by the change history budget.
     pub omitted_changes: usize,
     /// Smallest affected record ID. Later records may still be retained.
@@ -47,7 +52,19 @@ impl ParameterCoverage {
         !self.unavailable
             && !self.capture_incomplete
             && self.uninterpreted_samples == 0
+            && self.unobserved_parameter_records == 0
             && self.omitted_changes == 0
+    }
+
+    /// For an existing record, can a gap explain an empty declaration lookup?
+    /// Only the earliest affected record is retained for each kind of loss.
+    pub fn may_have_missing_declaration(&self, record: FrameId) -> bool {
+        self.unavailable
+            || self
+                .first_unobserved_record
+                .into_iter()
+                .chain(self.first_omitted_change)
+                .any(|first| record >= first)
     }
 
     /// Whether a negative or exact consumer count is supported by this index.
@@ -62,6 +79,14 @@ impl ParameterCoverage {
         self.uninterpreted_samples = self
             .uninterpreted_samples
             .saturating_add(other.uninterpreted_samples);
+        self.unobserved_parameter_records = self
+            .unobserved_parameter_records
+            .saturating_add(other.unobserved_parameter_records);
+        self.first_unobserved_record = self
+            .first_unobserved_record
+            .into_iter()
+            .chain(other.first_unobserved_record)
+            .min();
         self.omitted_changes = self.omitted_changes.saturating_add(other.omitted_changes);
         self.first_omitted_change = self
             .first_omitted_change
@@ -391,6 +416,29 @@ mod tests {
         assert_eq!(combined.omitted_selections, 4);
         assert_eq!(combined.first_omitted_change, Some(FrameId(5)));
         assert_eq!(combined.first_omitted_selection, Some(SubUnitId(16)));
+        assert!(!combined.may_have_missing_declaration(FrameId(4)));
+        assert!(combined.may_have_missing_declaration(FrameId(5)));
+    }
+
+    #[test]
+    fn unobserved_records_limit_negative_lookups_without_counting_unknown_changes() {
+        let mut coverage = ParameterCoverage::default();
+        for id in [9, 5] {
+            coverage.include(ParameterCoverage {
+                unobserved_parameter_records: 1,
+                first_unobserved_record: Some(FrameId(id)),
+                ..Default::default()
+            });
+        }
+        assert!(!coverage.changes_complete());
+        assert!(!coverage.is_complete());
+        assert_eq!(coverage.unobserved_parameter_records, 2);
+        assert_eq!(coverage.first_unobserved_record, Some(FrameId(5)));
+        assert_eq!(coverage.omitted_changes, 0);
+        assert_eq!(coverage.first_omitted_change, None);
+        assert!(!coverage.may_have_missing_declaration(FrameId(4)));
+        assert!(coverage.may_have_missing_declaration(FrameId(5)));
+        assert!(coverage.may_have_missing_declaration(FrameId(10)));
     }
 
     #[test]

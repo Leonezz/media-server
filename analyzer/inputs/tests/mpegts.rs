@@ -1,6 +1,8 @@
 //! Integration tests for MPEG-TS (188B) and M2TS (192B) ingestion, WireInspect,
 //! multi-packet AVC/HEVC/Opus/AAC/MP3/AC-3 indexing, RTP MP2T grafting, and lineage.
 
+#[path = "mpegts/parameters.rs"]
+mod parameters;
 #[path = "mpegts/vvc_fixture.rs"]
 mod vvc_fixture;
 
@@ -808,6 +810,29 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
     );
 }
 
+fn with_stride(raw: &[u8], stride: usize) -> Bytes {
+    use mpegts_formats::{TS_204_PACKET_LEN, Ts204Packet};
+
+    let mut wire = BytesMut::new();
+    for (i, bytes) in raw.as_chunks::<TS_PACKET_LEN>().0.iter().enumerate() {
+        let packet = TsPacket::decode_exact(Bytes::copy_from_slice(bytes)).unwrap();
+        match stride {
+            M2TS_PACKET_LEN => M2tsPacket {
+                copy_permission_indicator: 0,
+                arrival_time_stamp: i as u32 * 1000,
+                packet,
+            }
+            .encode(&mut ByteWriter::new(&mut wire))
+            .unwrap(),
+            TS_204_PACKET_LEN => Ts204Packet { packet }
+                .encode(&mut ByteWriter::new(&mut wire))
+                .unwrap(),
+            _ => wire.extend_from_slice(bytes),
+        }
+    }
+    wire.freeze()
+}
+
 #[test]
 fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
     use analyzer_inputs::{
@@ -815,29 +840,12 @@ fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
         ingest::{elementary::assemblies, mpegts::vvc_source},
         record_preview_compatible,
     };
-    use mpegts_formats::{PesHeader, TS_204_PACKET_LEN, Ts204Packet};
+    use mpegts_formats::{PesHeader, TS_204_PACKET_LEN};
     use vvc_fixture::*;
 
     let raw = crossing();
     for stride in [TS_PACKET_LEN, M2TS_PACKET_LEN, TS_204_PACKET_LEN] {
-        let mut wire = BytesMut::new();
-        for (i, bytes) in raw.as_chunks::<TS_PACKET_LEN>().0.iter().enumerate() {
-            let packet = TsPacket::decode_exact(Bytes::copy_from_slice(bytes)).unwrap();
-            match stride {
-                M2TS_PACKET_LEN => M2tsPacket {
-                    copy_permission_indicator: 0,
-                    arrival_time_stamp: i as u32 * 1000,
-                    packet,
-                }
-                .encode(&mut ByteWriter::new(&mut wire))
-                .unwrap(),
-                TS_204_PACKET_LEN => Ts204Packet { packet }
-                    .encode(&mut ByteWriter::new(&mut wire))
-                    .unwrap(),
-                _ => wire.extend_from_slice(bytes),
-            }
-        }
-        let s = Inputs::from_bytes("crossing.ts", wire.freeze(), None).unwrap();
+        let s = Inputs::from_bytes("crossing.ts", with_stride(&raw, stride), None).unwrap();
         let track = &s.tracks[0];
         assert_eq!(track.codec, codecs::VVC);
         assert_eq!(track.width.zip(track.height), Some((128, 96)));

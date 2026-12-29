@@ -591,6 +591,9 @@ impl DecoderParameters for AnalysisSession {
         use crate::CaptureEnd;
         let index = self.builtin();
         let mut coverage = ParameterCoverage {
+            unobserved_parameter_records: index.map_or(0, |index| {
+                index.container_configs.mpegts.pending_video_records
+            }),
             uninterpreted_samples: index.map_or(0, |index| {
                 index.container_configs.mp4.uninterpreted_parameter_samples
             }),
@@ -606,6 +609,8 @@ impl DecoderParameters for AnalysisSession {
         for codec in [crate::codecs::AVC_ID, crate::codecs::HEVC_ID] {
             if let Some(video) = index.and_then(|index| index.video(codec)) {
                 coverage.include(ParameterCoverage {
+                    unobserved_parameter_records: video.unobserved_parameter_records(),
+                    first_unobserved_record: video.first_unobserved_record(),
                     omitted_changes: video.omitted_parameter_changes(),
                     first_omitted_change: video.first_omitted_change(),
                     ..video.reference_index().selections.coverage

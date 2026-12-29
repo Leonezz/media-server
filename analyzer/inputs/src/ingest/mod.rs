@@ -26,7 +26,7 @@ pub mod ivf;
 pub mod matroska;
 pub mod moq;
 pub mod mp4;
-mod mpeg;
+pub(crate) mod mpeg;
 pub mod mpegps;
 pub mod mpegts;
 pub mod ogg;
@@ -100,6 +100,8 @@ pub(crate) struct RecordMetadata {
     pub description: Option<crate::SampleDescription>,
     pub sample: bool,
     pub suppress_output: bool,
+    /// A physical observation without a media clock or presentation time.
+    pub untimed: bool,
     pub decode_us: Option<i64>,
 }
 

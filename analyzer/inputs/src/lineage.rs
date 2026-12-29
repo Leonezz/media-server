@@ -350,6 +350,22 @@ impl Resolver<'_> {
     }
 
     fn resolve_track_config_lineage(&self, tid: TrackId) -> LineageStack {
+        // A synthesized configuration can name a prior parameter-only PES
+        // or the following sample. Follow its producer's exact unit.
+        if let Some(&config) = self.track_configs(tid).first()
+            && self
+                .frame(config)
+                .is_some_and(|frame| frame.byte_range.is_empty())
+            && let Some(unit) = self
+                .presentation()
+                .actions_for_record(config)
+                .filter(|action| {
+                    matches!(action.kind, crate::presentation::ActionKind::Configure(_))
+                })
+                .find_map(|action| action.units.first())
+        {
+            return self.resolve_lineage_for(EntityAnchor::SubUnit(*unit), None);
+        }
         let mut stack = self
             .track_config_source(tid)
             .map(|id| self.resolve_frame_lineage(id))

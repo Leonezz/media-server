@@ -87,6 +87,7 @@ fn metadata(source: &super::ContainerConfigs, id: FrameId) -> Option<super::Reco
         }),
         sample: m.clock().is_some(),
         suppress_output: false,
+        untimed: false,
         decode_us: Some((m.dts_ns / 1000) as i64),
     })
 }

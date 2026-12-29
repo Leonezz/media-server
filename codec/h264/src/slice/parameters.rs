@@ -376,6 +376,12 @@ impl AvcParameterSets {
         self.try_observe(n).unwrap_or(false)
     }
 
+    /// An external table can replace a PPS before the referenced SPS arrives.
+    /// Until the new bytes can be interpreted, no slice may use its predecessor.
+    pub fn remove_picture(&mut self, pps_id: u8) {
+        Arc::make_mut(&mut self.pictures).remove(&pps_id);
+    }
+
     /// Check a complete SPS or PPS before replacing its ID. Unrelated units
     /// and exact repeats leave the snapshot unchanged.
     pub fn try_observe(&mut self, n: &NalUnit) -> H264CodecResult<bool> {

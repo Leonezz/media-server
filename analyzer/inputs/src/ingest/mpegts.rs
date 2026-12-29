@@ -37,8 +37,21 @@ use crate::{
 
 use super::mpeg::{self, MpegUnitSpec, read_ranges, span_of};
 
+mod parameters;
 mod vvc;
+pub use crate::index::parameters::mpegts::{ParameterPes, ParameterPublication};
+pub use parameters::{index_parameter_pes, record_video_parameters};
 pub use vvc::{VvcIndex, VvcPesRecord, VvcRecord, VvcTransport, vvc_source};
+
+/// Local recovery may have consumed the next manifest number already.
+/// Only discontinuities in this video stream advance its reference epoch.
+pub(crate) fn video_epoch(previous: Option<u64>, sequence: Option<u64>, interrupted: bool) -> u64 {
+    match previous {
+        None => sequence.unwrap_or(u64::from(interrupted)),
+        Some(epoch) if interrupted => epoch.saturating_add(1).max(sequence.unwrap_or_default()),
+        Some(epoch) => epoch,
+    }
+}
 
 /// Per-frame MPEG-TS metadata retained for clocks, discontinuity epochs, and multi-packet reads.
 #[derive(Debug, Clone)]
@@ -55,6 +68,9 @@ pub struct MpegTsFrameRecord {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MpegTsRecords {
     pub(crate) frames: imbl::HashMap<FrameId, MpegTsFrameRecord>,
+    pub(crate) pending_video_records: usize,
+    pub(crate) parameters: crate::index::parameters::mpegts::TsParameters,
+    parameter_units: imbl::HashMap<FrameId, Vec<MpegUnitSpec>>,
     pub(crate) vvc: imbl::HashMap<FrameId, VvcRecord>,
     pub(crate) signaling_psi: imbl::HashMap<SignalingId, (Bytes, Vec<Range<usize>>)>,
 }
@@ -62,10 +78,8 @@ pub(crate) struct MpegTsRecords {
 impl MpegTsRecords {
     pub fn install(draft: &mut IngestDraft) {
         draft.container_configs.project = Some(project_metadata);
-        draft.container_configs.packet_units = Some(|configs, input| {
-            let rec = configs.mpegts.frames.get(&input.frame.id)?;
-            mpeg::project(&rec.projected_units, input)
-        });
+        draft.container_configs.packet_units =
+            Some(|configs, input| mpeg::project(configs.mpegts.units(input.frame.id)?, input));
     }
 
     pub(crate) fn sample_fragments(&self, id: FrameId) -> Option<&[Range<usize>]> {
@@ -76,21 +90,34 @@ impl MpegTsRecords {
             .or_else(|| self.vvc.get(&id).map(|au| au.payload.as_slice()))
     }
 
-    pub(crate) fn vvc_unit(&self, frame: FrameId, unit: SubUnitId) -> Option<&MpegUnitSpec> {
-        let au = self.vvc.get(&frame)?;
-        let offset = unit.0.checked_sub(au.pes.first()?.header.unit.0)? as usize;
-        if let Some(pes) = au.pes.get(offset) {
+    fn units(&self, frame: FrameId) -> Option<&[MpegUnitSpec]> {
+        self.frames
+            .get(&frame)
+            .map(|r| r.projected_units.as_slice())
+            .or_else(|| self.parameter_units.get(&frame).map(Vec::as_slice))
+    }
+
+    pub(crate) fn unit(&self, frame: FrameId, unit: SubUnitId) -> Option<&MpegUnitSpec> {
+        if let Some(au) = self.vvc.get(&frame)
+            && let Some(offset) = unit.0.checked_sub(au.pes.first()?.header.unit.0)
+            && let Some(pes) = au.pes.get(offset as usize)
+        {
             return Some(&pes.header);
         }
-        self.frames
-            .get(&frame)?
-            .projected_units
-            .get(offset - au.pes.len())
-            .filter(|spec| spec.unit == unit)
+        let units = self.units(frame)?;
+        let offset = unit.0.checked_sub(units.first()?.unit.0)?;
+        units.get(offset as usize).filter(|spec| spec.unit == unit)
     }
 }
 
 fn project_metadata(configs: &ContainerConfigs, id: FrameId) -> Option<RecordMetadata> {
+    if configs.mpegts.parameter_units.contains_key(&id) {
+        return Some(RecordMetadata {
+            suppress_output: true,
+            untimed: true,
+            ..Default::default()
+        });
+    }
     let rec = configs.mpegts.frames.get(&id)?;
     Some(RecordMetadata {
         binding: Some(crate::SampleBinding {
@@ -162,8 +189,7 @@ fn ensure_ts_track(
     label: String,
 ) -> TrackId {
     if let Some(&tid) = tracks.get(&(kind, key_id))
-        && (draft.tracks[tid.0 as usize].codec == crate::codecs::VVC)
-            == (codec == crate::codecs::VVC)
+        && (kind != TrackKind::Video || draft.tracks[tid.0 as usize].codec == codec)
     {
         let track = &mut draft.tracks[tid.0 as usize];
         if track.codec != codec && matches!(kind, TrackKind::Audio | TrackKind::Video) {
@@ -355,6 +381,8 @@ pub(crate) fn ingest_observed(
         strict_eof: false,
         ..Default::default()
     });
+    demux.set_parameter_tracing(true);
+    let mut sample_parameters = None;
     let mut pkt_origins: HashMap<u64, (usize, usize)> = HashMap::new();
     let mut pkt_map: HashMap<u64, PacketId> = HashMap::new();
     let mut tracks: HashMap<(TrackKind, u16), TrackId> = HashMap::new();
@@ -411,7 +439,56 @@ pub(crate) fn ingest_observed(
                     ),
                 });
             }
-            DemuxTraceEvent::VideoPes(_) => {}
+            DemuxTraceEvent::VideoPes(pes) => {
+                use mpegts_adapter::{StreamCodec, VideoPesOutput};
+                let codec = match pes.codec {
+                    StreamCodec::H264 => crate::codecs::AVC,
+                    StreamCodec::Hevc => crate::codecs::HEVC,
+                    _ => return,
+                };
+                let tid = ensure_ts_track(
+                    &mut draft,
+                    &mut tracks,
+                    TrackKind::Video,
+                    pes.pid.get(),
+                    codec.clone(),
+                    format!(
+                        "Video ({}, PID 0x{:04x})",
+                        codec.short_name(),
+                        pes.pid.get()
+                    ),
+                );
+                if pes.first_packet == pes.packet_seqs[0] {
+                    latest_video_cfg.remove(&tid);
+                }
+                let parameters = ParameterPes {
+                    table: pes.first_packet,
+                    packet_seq: pes.packet_seqs[0],
+                    after_discontinuity: pes.after_discontinuity,
+                    discontinuity_sequence: None,
+                    previous_update: pes.previous_update,
+                    changes: pes.changes,
+                    omitted: pes.omitted,
+                    omitted_prefix: 0,
+                    missing_prefix: false,
+                    publication: None,
+                };
+                match pes.output {
+                    VideoPesOutput::ParametersOnly | VideoPesOutput::Configuration => {
+                        index_parameter_pes(
+                            &mut draft,
+                            tid,
+                            parameters,
+                            pes.payload_slices,
+                            |seq| pkt_map.get(&seq).copied(),
+                            &read,
+                        );
+                    }
+                    VideoPesOutput::Sample | VideoPesOutput::ConfigurationAndSample => {
+                        sample_parameters = Some(parameters);
+                    }
+                }
+            }
             DemuxTraceEvent::Psi(psi) => {
                 index_psi_event(&mut draft, &pkt_origins, &pkt_map, psi, last_frame_dts_us);
             }
@@ -498,6 +575,20 @@ pub(crate) fn ingest_observed(
                             track.height = Some(height);
                         }
                         latest_video_cfg.insert(tid, frame_id);
+                        if let Some(publication) =
+                            ParameterPublication::from_config(frame_id, &config)
+                        {
+                            if let Some(parameters) = &mut sample_parameters {
+                                // Its NALs are indexed with the following picture.
+                                parameters.publication = Some(publication);
+                            } else {
+                                draft
+                                    .container_configs
+                                    .mpegts
+                                    .parameters
+                                    .publish(tid, publication);
+                            }
+                        }
                         let epoch = if codec_common == VideoCodecCommon::VVC {
                             vvc::register_track(&mut draft, tid);
                             vvc.epoch_for(tid, df.pid.get(), None, df.after_discontinuity)
@@ -505,7 +596,7 @@ pub(crate) fn ingest_observed(
                             draft
                                 .frame_times
                                 .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
-                            epoch
+                            draft.container_configs.mpegts.parameters.epoch(tid)
                         };
                         draft.frames.push(MediaFrame {
                             id: frame_id,
@@ -636,6 +727,9 @@ pub(crate) fn ingest_observed(
                                 audio_fragments: None,
                             },
                         );
+                        if let Some(parameters) = sample_parameters.take() {
+                            record_video_parameters(&mut draft, frame_id, parameters, &read);
+                        }
                         super::link_packets(&mut draft, frame_id, packet_ids);
                     }
                     StreamMediaFrame::AudioConfig {
@@ -1026,6 +1120,11 @@ where
                     audio_fragments: None,
                 },
             );
+            draft
+                .container_configs
+                .mpegts
+                .parameters
+                .await_source(&draft.frames[frame_id.0 as usize]);
             FrameKind::Config
         }
         StreamMediaFrame::Video {
@@ -1335,6 +1434,12 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// Ensure `MpegTsRecords` hooks are installed on a draft upgraded from another format (e.g. HLS).
 pub fn install_live_mpegts(draft: &mut IngestDraft) {
     MpegTsRecords::install(draft);
+}
+
+/// Delivered AVC/HEVC records awaiting their wire sources have no FrameId
+/// yet. Replace this snapshot-local count as the sink and tap catch up.
+pub fn set_pending_video_records(draft: &mut IngestDraft, count: usize) {
+    draft.container_configs.mpegts.pending_video_records = count;
 }
 
 /// Retain a reassembled multi-packet PAT/PMT PSI section for inspector backing.

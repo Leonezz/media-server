@@ -489,13 +489,9 @@ fn parameter_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeEr
     if let Some(id) = q.declared_by {
         let frame = FrameId(id);
         let declarations = session.parameter_declarations(frame);
-        // A valid record whose change history was clipped cannot be ruled
-        // out as a declaration. An out-of-range selector is still an error.
-        let may_be_omitted = coverage.unavailable
-            || coverage
-                .first_omitted_change
-                .is_some_and(|first| frame >= first);
-        if declarations.is_none() && (session.frame(frame).is_none() || !may_be_omitted) {
+        if declarations.is_none()
+            && (session.frame(frame).is_none() || !coverage.may_have_missing_declaration(frame))
+        {
             return Err(ProbeError::Usage("expected a parameter declaration record"));
         }
         return Ok(q

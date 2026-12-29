@@ -3,6 +3,7 @@
 //! the processing order and the current/deferred boundaries.
 
 pub(crate) mod mp4;
+pub(crate) mod mpegts;
 
 use crate::index::BuiltinSession;
 use std::sync::{Arc, LazyLock};
@@ -23,8 +24,36 @@ use wire_codec::WireDecode;
 
 use crate::{
     AnalysisSession, ByteSource, ConfigurationUpdate, FrameId, MediaFrame, SnapshotVec, SubUnit,
-    SubUnitId, SubUnitKind,
+    SubUnitId, SubUnitKind, TrackId,
 };
+
+/// Container transactions keep a single ordered history. The same history
+/// serves the reference index and field queries, including live snapshots.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ContainerParameters {
+    avc: imbl::HashMap<TrackId, ParameterTimeline>,
+    hevc: imbl::HashMap<TrackId, ParameterTimeline>,
+    publications: imbl::HashMap<FrameId, crate::ingest::presentation::InBandConfiguration>,
+}
+
+impl ContainerParameters {
+    /// Share persistent tables with the installed providers. A frozen or
+    /// incremental index never sees changes from a later ingest.
+    pub(crate) fn bind(&self, analyzers: &mut crate::TrackAnalyzers) {
+        for (codec, timelines) in [
+            (crate::codecs::AVC_ID, &self.avc),
+            (crate::codecs::HEVC_ID, &self.hevc),
+        ] {
+            if !timelines.is_empty()
+                && let Some(provider) = analyzers.video_mut(codec)
+                && let Some(video) = (provider as &mut dyn std::any::Any)
+                    .downcast_mut::<crate::index::video::NalVideo>()
+            {
+                video.bind_container(timelines.clone(), self.publications.clone());
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) enum VideoParameters {
@@ -197,6 +226,9 @@ pub(crate) struct ParameterTimeline {
     retained: usize,
     omitted: usize,
     first_omitted: Option<FrameId>,
+    pub(super) unobserved: usize,
+    pub(super) first_unobserved: Option<FrameId>,
+    pub(super) awaiting_sources: imbl::OrdSet<FrameId>,
 }
 
 // Independent of the essential decoder snapshots. After exhaustion a
@@ -280,7 +312,10 @@ impl ParameterTimeline {
             (VideoParameters::Hevc(a), VideoParameters::Hevc(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
-        if !unchanged {
+        let same_owners = self
+            .snapshot(frame, offset)
+            .map_or_else(|| next.slots.is_empty(), |old| old.slots == next.slots);
+        if !unchanged || !same_owners {
             self.changes.insert(
                 (frame, offset),
                 ParameterBoundary {

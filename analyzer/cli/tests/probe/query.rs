@@ -400,8 +400,11 @@ fn malformed_parameter_headers_keep_their_unit_without_replacing_a_slot() {
         let file = path.to_str().unwrap();
         let units = report(&["query", "units", file]);
         let units = units["data"]["rows"].as_array().unwrap();
-        let changes = report(&["query", "parameter-changes", file]);
+        let changes = report(&["query", "parameter-changes", file, "--require-complete"]);
         assert_eq!(changes["coverage"]["complete"], true);
+        let coverage = &changes["coverage"]["parameters"];
+        assert_eq!(coverage["unobserved_parameter_records"], 0);
+        assert_eq!(coverage.get("first_unobserved_record"), Some(&Value::Null));
         let mut expected = expected.into_iter();
         for row in changes["data"]["rows"].as_array().unwrap() {
             let change = &row["change"];
@@ -483,6 +486,8 @@ fn local_slice_selection_is_not_an_activation_or_proof_of_zero_users() {
     assert_eq!(rows[3]["change"]["outcome"], "rejected");
     assert_eq!(rows[3]["change"]["phase"], "in_band");
     assert_eq!(changes["coverage"]["complete"], true);
+    // A failed picture leaves a known rejection distinguishable from a lost declaration.
+    probe(&["query", "parameters", file, "--declared-by", "3"], 2);
     let declarations = json_status(&["query", "parameters", file, "--require-complete"], 5);
     assert_eq!(declarations["status"], "partial");
     assert_eq!(
