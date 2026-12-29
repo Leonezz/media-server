@@ -331,7 +331,10 @@ configuration. A citation alone says nothing about which checks ran.
   frame, including a cached header scheduled again after recovery.
   `live_queue_events(frame_seq)` looks up both roles even for inputs that
   never reached the sink. Admission charges the decision and each distinct
-  frame link together. The default capture policy stays ordered. Readers
+  frame link together. Repeating the same decision for an event ID leaves
+  both indexes unchanged. A conflicting decision is rejected before the
+  transport row is published. Equal decisions with different event IDs
+  remain separate observations. The default capture policy stays ordered. Readers
   leave missing decisions unknown and never infer eviction from a missing
   submission.
 - **AVC and HEVC Annex B.** Each parameter set has its own entry. An AUD immediately before

@@ -1088,18 +1088,19 @@ mod tests {
             inspect_target: InspectTarget::RawBytes,
             wire: None,
         });
-        draft.container_configs.record_live_queue(
-            id,
-            LiveQueueDecision {
-                trigger: QueueTrigger::Offer { frame_seq: 22 },
-                effect: QueueEffect::Frame {
-                    frame: 11,
-                    action: QueueFrameAction::Trimmed {
-                        cause: RecoveryCause::ByteLimit,
-                    },
+        let decision = LiveQueueDecision {
+            trigger: QueueTrigger::Offer { frame_seq: 22 },
+            effect: QueueEffect::Frame {
+                frame: 11,
+                action: QueueFrameAction::Trimmed {
+                    cause: RecoveryCause::ByteLimit,
                 },
             },
-        );
+        };
+        draft
+            .container_configs
+            .record_live_queue(id, decision)
+            .unwrap();
         let source = ByteSource::from_bytes("live", Default::default());
         let session = SessionBuilder::new(RTSP, SessionOrigin::LiveTransport)
             .finish(source, draft)
