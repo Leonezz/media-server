@@ -157,6 +157,8 @@ pub enum BitCoding {
     SignedBits(u8),
     BytesBe(u8),
     BytesLe(u8),
+    /// Count of consecutive one bits followed by a mandatory zero.
+    UnaryOnes,
     Ue,
     Se,
     Te(u64),
@@ -183,6 +185,7 @@ impl fmt::Display for BitCoding {
             Self::BytesBe(1) | Self::BytesLe(1) => f.write_str("u8"),
             Self::BytesBe(n) => write!(f, "u{}be", u16::from(*n) * 8),
             Self::BytesLe(n) => write!(f, "u{}le", u16::from(*n) * 8),
+            Self::UnaryOnes => f.write_str("unary(1*0)"),
             Self::Ue => f.write_str("ue(v)"),
             Self::Se => f.write_str("se(v)"),
             Self::Te(max) => write!(f, "te({max})"),

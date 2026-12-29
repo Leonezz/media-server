@@ -6,7 +6,7 @@ use std::{
     num::{NonZeroU8, NonZeroU16},
     ops::Range,
 };
-use wire_codec::{BitCursor, FieldSpec, WireSchema};
+use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Layout {
@@ -183,13 +183,15 @@ impl Plane {
                 Ok(coding)
             }
         })?;
-        let mut modulo_time_base = 0u16;
-        while b.bit(f.modulo_time_base)? {
-            modulo_time_base = modulo_time_base.checked_add(1).ok_or(VideoError::Limit {
-                resource: "modulo_time_base seconds",
-                limit: u16::MAX as usize,
-            })?;
-        }
+        let modulo_time_base = b
+            .unary_ones(f.modulo_time_base, u16::MAX.into())
+            .map_err(|e| match e {
+                WireCodecError::ValueOutOfRange { .. } => VideoError::Limit {
+                    resource: "modulo_time_base seconds",
+                    limit: u16::MAX as usize,
+                },
+                e => e.into(),
+            })? as u16;
         marker(b, f.marker_bit)?;
         let vop_time_increment =
             layout

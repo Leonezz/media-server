@@ -429,6 +429,15 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
         )
     }
 
+    fn unary_ones(&mut self, field: FieldSpec, max: u32) -> WireCodecResult<u32> {
+        self.trace_primitive(
+            field,
+            BitCoding::UnaryOnes,
+            |v| SyntaxValue::UInt(u64::from(v)),
+            |s| s.read_unary_ones(max),
+        )
+    }
+
     fn ue(&mut self, field: FieldSpec) -> WireCodecResult<u64> {
         self.trace_primitive(field, BitCoding::Ue, SyntaxValue::UInt, |s| s.read_ue())
     }

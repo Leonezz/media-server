@@ -118,6 +118,12 @@ pub trait BitCursor: BitRead {
         self.read_signed(count)
     }
 
+    /// One zero-terminated unary codeword, including the terminating bit.
+    #[inline(always)]
+    fn unary_ones(&mut self, _field: FieldSpec, max: u32) -> WireCodecResult<u32> {
+        self.read_unary_ones(max)
+    }
+
     #[inline(always)]
     fn ue(&mut self, _field: FieldSpec) -> WireCodecResult<u64> {
         self.read_ue()
