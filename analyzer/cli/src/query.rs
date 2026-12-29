@@ -7,7 +7,8 @@ use analyzer_core::{
     schema::{SyntaxLookup, lookup_syntax},
 };
 use analyzer_inputs::ingest::elementary::{
-    FrameSyntax, VvcPictureMetadata, VvcProjection, VvcSeiSource, assemblies,
+    FrameSyntax, VvcAnnotation, VvcMaskState, VvcPictureMetadata, VvcProjection, VvcRegionsState,
+    VvcSeiSource, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -35,6 +36,8 @@ pub enum Entity {
     Framing,
     Pictures,
     Displays,
+    /// Effective VVC mask identities, region labels and objects by producer picture.
+    Annotations,
     Gops,
     Timing,
     Issues,
@@ -186,7 +189,10 @@ impl Plan<'_> {
         } else {
             let s = session.ok_or(ProbeError::Usage("expected an input"))?;
             q.selection.check(s)?;
-            if matches!(q.entity, Entity::Pictures | Entity::Displays) {
+            if matches!(
+                q.entity,
+                Entity::Pictures | Entity::Displays | Entity::Annotations
+            ) {
                 let track = q.selection.track.or_else(|| {
                     q.selection
                         .record
@@ -327,6 +333,25 @@ impl Plan<'_> {
                 let raw = f.kind == FrameKind::Config && updates.peek().is_none();
                 updates.chain(raw.then(|| json!({"record":f.id,"track":f.track_id,"unit_ids":f.sub_units})))
             })),
+            Entity::Annotations => {
+                let index = assemblies(s);
+                // Filter by the producer, even for an implicit release. Only
+                // expand the selected page into owned JSON values.
+                let rows = graph.pictures().iter().filter_map(|p| {
+                    let a = graph.action(p.producer)?;
+                    if !accept(a.record) {return None;}
+                    let FrameSyntax::Vvc{ metadata:Some(metadata),.. } = &index?.for_action(a)?.syntax else { return None; };
+                    Some((p,a,metadata))
+                }).flat_map(|(p,a,metadata)| metadata.annotations().map(move |item| (p,a,item)));
+                page.collect_with(rows, |(p,a,item)| {
+                    let mut row = annotation_row(s,item);
+                    row["picture"] = p.id.0.into();
+                    row["record"] = json!(a.record);
+                    row["track"] = json!(a.track);
+                    row["spatial"] = json!(p.layer.map(|l|l.spatial));
+                    row
+                })
+            }
             Entity::Pictures => page.collect(graph.pictures().iter().filter_map(|p| {
                 let a = graph.action(p.producer)?;
                 let display = graph.reconstruction_display(p.id).map(|event| event.id);
@@ -406,19 +431,82 @@ impl Plan<'_> {
     }
 }
 
+fn vvc_sei_source(s: &AnalysisSession, origin: VvcSeiSource) -> Value {
+    json!({
+        "unit_id": origin.unit,
+        "record": s.sub_unit(origin.unit).map(|unit| unit.frame_id),
+        "rbsp_byte": origin.rbsp_byte,
+    })
+}
+
+fn annotation_row(s: &AnalysisSession, annotation: VvcAnnotation<'_>) -> Value {
+    let source = |origin| vvc_sei_source(s, origin);
+    match annotation {
+        VvcAnnotation::MaskPlane(plane) => json!({
+            "kind":"mask_plane", "layer_id":plane.layer_id.get(),
+            "source":plane.update.and_then(|u|u.id.local.mask).map(source),
+            "object_count":plane.objects.as_ref().map(|o|o.len()),
+        }),
+        VvcAnnotation::Mask(layer, identity) => json!({
+            "kind":"mask", "layer_id":layer.get(), "mask_id":identity.mask_id,
+            "origin":identity.origin.and_then(|u|u.id.local.mask).map(source),
+        }),
+        VvcAnnotation::Label(id, at) => json!({
+            "kind":"label","label_id":id,"source":at.message.id.local.regions.map(source),
+            "update":at.update,
+        }),
+        VvcAnnotation::Object(id, obj) => json!({
+            "kind":"object","object_id":id,"source":obj.source.message.id.local.regions.map(source),
+            "update":obj.source.update,
+            "label":obj.label.map(|(id,at)|json!({
+                "label_id":id,"source":at.message.id.local.regions.map(source),"update":at.update,
+            })),
+            "box":obj.bounding_box.map(|(rect,at)|json!({
+                "left":rect.ar_bounding_box_left,"top":rect.ar_bounding_box_top,
+                "width":rect.ar_bounding_box_width,"height":rect.ar_bounding_box_height,
+                "partial":rect.ar_partial_object_flag,"confidence":rect.ar_object_confidence,
+                "source":at.message.id.local.regions.map(source),"update":at.update,
+            })),
+        }),
+    }
+}
+
 fn vvc_metadata_fields(s: &AnalysisSession, row: &mut Value, metadata: &VvcPictureMetadata) {
-    let source = |origin: VvcSeiSource| {
-        json!({
-            "unit_id": origin.unit,
-            "record": s.sub_unit(origin.unit).map(|unit| unit.frame_id),
-            "rbsp_byte": origin.rbsp_byte,
-        })
-    };
+    let source = |origin| vvc_sei_source(s, origin);
     if let Some((origin, _)) = metadata.scalability {
         row["vvc_sdi"] = json!({
             "source": source(origin),
             "aux_id": metadata.auxiliary_id(),
         });
+    }
+    if let Some(origin) = metadata.local.mask {
+        row["vvc_omi_update"] = source(origin);
+    }
+    if let Some(origin) = metadata.local.regions {
+        row["vvc_regions_update"] = source(origin);
+    }
+    if let Some(event) = &metadata.object_masks {
+        let mut value = match &event.state {
+            VvcMaskState::Applied(planes) => json!({"state":"applied","planes":planes.len()}),
+            VvcMaskState::Cancelled => json!({"state":"cancelled"}),
+            VvcMaskState::Ignored => json!({"state":"ignored"}),
+            VvcMaskState::Unknown => json!({"state":"unknown"}),
+        };
+        value["source"] = json!(event.source.id.local.mask.map(source));
+        row["vvc_omi"] = value;
+    }
+    if let Some(event) = &metadata.annotated_regions {
+        let mut value = match &event.state {
+            VvcRegionsState::Applied(table) => json!({
+                "state":"applied","labels":table.labels.len(),"objects":table.objects().count(),
+                "occluded":table.format.occluded,"partial_present":table.format.partial_present,
+                "confidence_bits":table.format.confidence_bits,
+            }),
+            VvcRegionsState::Cancelled => json!({"state":"cancelled"}),
+            VvcRegionsState::Unknown => json!({"state":"unknown"}),
+        };
+        value["source"] = json!(event.source.id.local.regions.map(source));
+        row["vvc_regions"] = value;
     }
     if let Some(depth) = &metadata.depth {
         let value = &depth.value;

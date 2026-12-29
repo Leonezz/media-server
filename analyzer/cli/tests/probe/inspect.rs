@@ -158,6 +158,146 @@ fn vvc_depth_queries_follow_the_producer_and_replace_the_whole_declaration() {
 }
 
 #[test]
+fn vvc_annotations_page_by_producer_and_keep_separate_label_and_box_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("labels.vvc");
+    let stream = include_bytes!("../../../../codec/vvc/tests/vvenc-b.vvc");
+    // POC 1 follows POC 2 in decoding order. POC 3 replaces the label
+    // definition, keeping both the old assignment and the earlier box.
+    let first = [
+        0, 0, 0, 1, 0, 0xbe, 202, 30, 31, 226, 16, 97, 0, 0, 128, 0, 0, 32, 98, 0, 34, 92, 0, 8, 0,
+        6, 0, 10, 0, 13, 192, 0, 0, 128, 32, 16, 2, 72, 0x80,
+    ];
+    let replace = [
+        0, 0, 0, 1, 0, 0xbe, 202, 7, 31, 228, 64, 99, 0, 72, 64, 0x80,
+    ];
+    let bytes = [
+        &stream[..907],
+        &first,
+        &stream[907..1047],
+        &replace,
+        &stream[1047..],
+        &[0, 0, 0, 1, 0, 0xb1],
+    ]
+    .concat();
+    std::fs::write(&path, bytes).unwrap();
+    let path = path.to_str().unwrap();
+    let read = |entity: &str| report(&["query", entity, path]);
+    let pictures = read("pictures");
+    let rows = pictures["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 12);
+    let original = json!({"unit_id":5,"record":5,"rbsp_byte":2});
+    let fresh = json!({"unit_id":7,"record":7,"rbsp_byte":2});
+    assert_eq!(rows[3]["vvc_regions_update"], original);
+    assert!(rows[2].get("vvc_regions_update").is_none());
+    assert_eq!(rows[2]["vvc_regions"]["source"], original);
+    let info = &rows[4]["vvc_regions"];
+    assert_eq!(info["state"], "applied");
+    assert_eq!(info["source"], fresh);
+    assert_eq!(info["confidence_bits"], 16);
+    assert_eq!(info["labels"], 2);
+    assert_eq!(info["objects"], 2);
+    let displays = read("displays");
+    let events = displays["data"]["rows"].as_array().unwrap();
+    assert_eq!(events.len(), 12);
+    for event in events {
+        let i = event["picture"].as_u64().unwrap() as usize;
+        assert_eq!(event["vvc_regions"], rows[i]["vvc_regions"]);
+    }
+    let record = rows[4]["record"].to_string();
+    let page = |cursor: &str| {
+        report(&[
+            "query",
+            "annotations",
+            path,
+            "--record",
+            &record,
+            "--cursor",
+            cursor,
+            "--limit",
+            "2",
+        ])
+    };
+    let labels = page("0");
+    assert_eq!(labels["data"]["next_cursor"], 2);
+    let label = &labels["data"]["rows"][0];
+    assert_eq!(label["kind"], "label");
+    assert_eq!(label["label_id"], 3);
+    assert_eq!(label["source"], fresh);
+    let objects = page("2");
+    assert!(objects["data"]["next_cursor"].is_null());
+    let object = &objects["data"]["rows"][0];
+    assert_eq!(object["picture"], 4);
+    assert_eq!(object["object_id"], 1);
+    assert_eq!(object["source"], fresh);
+    assert_eq!(
+        object["label"],
+        json!({"label_id":3,"source":original,"update":2})
+    );
+    assert_eq!(object["box"]["source"], original);
+    assert_eq!(object["box"]["update"], 0);
+    assert_eq!(object["box"]["partial"], true);
+    assert_eq!(object["box"]["confidence"], 49152);
+}
+
+#[test]
+fn vvc_omi_update_is_visible_before_eob_but_inherited_identity_requires_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("masks.vvc");
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-tmvp-mixed.vvc");
+    let sdi = [0, 0, 0, 1, 0, 0xb9, 208, 6, 5, 4, 0, 0, 0x30, 0, 0x80];
+    let keep = [0, 0, 0, 1, 1, 0xbc, 217, 4, 0x76, 0x14, 0x80, 0x28, 0x80];
+    let one = [0, 0, 0, 1, 1, 0xbd, 217, 4, 0x36, 0x14, 0x80, 0x28, 0x80];
+    let mut bytes = [
+        &stream[..210],
+        &sdi,
+        &stream[210..1175],
+        &keep,
+        &stream[1175..1402],
+        &one,
+        &stream[1402..],
+    ]
+    .concat();
+    let read = |entity: &str| {
+        report(&[
+            "query",
+            entity,
+            path.to_str().unwrap(),
+            "--vvc-operating-point",
+            "1:4",
+        ])
+    };
+    std::fs::write(&path, &bytes).unwrap();
+    let pending = read("pictures");
+    assert_eq!(pending["data"]["rows"][5]["vvc_omi_update"]["unit_id"], 22);
+    assert!(pending["data"]["rows"][5].get("vvc_omi").is_none());
+    assert_eq!(read("annotations")["data"]["rows"], json!([]));
+    bytes.extend_from_slice(&[0, 0, 0, 1, 0, 0xb1]);
+    std::fs::write(&path, &bytes).unwrap();
+    let pictures = read("pictures");
+    let earlier = &pictures["data"]["rows"][3];
+    let source = json!({"record":22,"unit_id":22,"rbsp_byte":2});
+    assert!(earlier.get("vvc_omi_update").is_none());
+    assert_eq!(
+        earlier["vvc_omi"],
+        json!({"state":"applied","planes":1,"source":source})
+    );
+    let items = read("annotations");
+    let rows = items["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    assert_eq!(rows[0]["kind"], "mask_plane");
+    assert_eq!(rows[0]["object_count"], 1);
+    assert_eq!(rows[0]["source"], source);
+    assert_eq!(rows[1]["kind"], "mask");
+    assert_eq!(rows[1]["picture"], 3);
+    assert_eq!(rows[1]["record"], earlier["record"]);
+    assert_eq!(rows[1]["layer_id"], 0);
+    assert_eq!(rows[1]["mask_id"], 0);
+    assert_eq!(rows[1]["origin"], source);
+    assert_eq!(rows[5]["origin"]["unit_id"], 28);
+}
+
+#[test]
 fn vvc_operating_point_selects_pictures_without_renumbering_source_records() {
     let file = "../../codec/vvc/tests/vtm-ols.vvc";
     assert!(
