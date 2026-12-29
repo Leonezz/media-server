@@ -1126,6 +1126,7 @@ fn whep_fec_wire_packets(payload: VideoFrameUnit, use_flex: bool) -> (u32, Vec<R
         video: Some(NegotiatedTrack {
             mid: "0".into(),
             payload_type: 96,
+            remote_source: None,
             clock_rate: 90_000,
             channels: None,
             ssrc: video_ssrc,

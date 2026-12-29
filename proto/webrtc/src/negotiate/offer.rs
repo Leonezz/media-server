@@ -205,6 +205,7 @@ fn audio_track(
     Ok(NegotiatedTrack {
         mid: if video { "1" } else { "0" }.to_owned(),
         payload_type: pt,
+        remote_source: None,
         clock_rate,
         channels,
         ssrc: super::alloc_distinct_ssrc(used_ssrcs, rand::rng().random_range(100_000..u32::MAX)),
@@ -225,6 +226,7 @@ fn whep_video_track(codec: RtpVideoCodec, msids: Vec<Msid>) -> NegotiatedTrack<R
     NegotiatedTrack {
         mid: "0".to_owned(),
         payload_type: codec.default_payload_type(),
+        remote_source: None,
         clock_rate: codec.clock_rate(),
         channels: None,
         ssrc,
@@ -233,6 +235,7 @@ fn whep_video_track(codec: RtpVideoCodec, msids: Vec<Msid>) -> NegotiatedTrack<R
         fmtp: default_video_fmtp(codec),
         rtx: Some(NegotiatedRtx {
             payload_type: codec.default_rtx_payload_type(),
+            remote_source: None,
             ssrc: ssrc.wrapping_add(1),
             remote_ssrc: None,
             rtx_time_ms: None,
@@ -317,6 +320,7 @@ fn whip_video_track(
     NegotiatedTrack {
         mid: "0".to_owned(),
         payload_type: codec.default_payload_type(),
+        remote_source: None,
         clock_rate: codec.clock_rate(),
         channels: None,
         ssrc: primary_ssrc,
@@ -328,6 +332,7 @@ fn whip_video_track(
             .or_else(|| default_video_fmtp(codec)),
         rtx: params.enable_video_rtx.then_some(NegotiatedRtx {
             payload_type: codec.default_rtx_payload_type(),
+            remote_source: None,
             ssrc: primary_rtx_ssrc,
             remote_ssrc: None,
             rtx_time_ms: Some(3000),

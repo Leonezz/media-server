@@ -7,7 +7,7 @@ use std::{fmt, net::IpAddr};
 
 use codec_common::video::VideoCodecCommon;
 use rtp_formats::payload_types::{RtpAudioCodec, RtpCodec, RtpVideoCodec};
-use sdp_formats::errors::SDPError;
+use sdp_formats::{errors::SDPError, session::RtpPayloadSource};
 use webrtc_formats::sdp_extension::{
     rfc8122::SetupRole,
     rfc8445::{Candidate, ScopedIceCredentials},
@@ -102,10 +102,27 @@ pub struct OfferExtensions<'a> {
     pub aac: Option<&'a AacHbrParameters>,
 }
 
+/// The actual m= section and primary format in the remote offer or answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteRtpSource {
+    pub media_index: usize,
+    pub payload: RtpPayloadSource,
+}
+
+/// The selected repair format in the primary's media section, together with
+/// the apt read from that format's own fmtp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteRtxSource {
+    pub payload: RtpPayloadSource,
+    pub apt: u8,
+}
+
 /// Negotiated RFC 4588 RTX stream associated with a primary media track (`FID` pair).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NegotiatedRtx {
     pub payload_type: u8,
+    /// Absent on a local offer awaiting its remote answer.
+    pub remote_source: Option<RemoteRtxSource>,
     /// Local SSRC used when sending RTX packets.
     pub ssrc: u32,
     /// Remote RTX SSRC advertised via `a=ssrc-group:FID <primary> <rtx>`.
@@ -154,6 +171,8 @@ pub struct NegotiatedTelephoneEvent {
 pub struct NegotiatedTrack<C = RtpCodec> {
     pub mid: String,
     pub payload_type: u8,
+    /// A locally proposed track has no remote declaration until accepted.
+    pub remote_source: Option<RemoteRtpSource>,
     pub clock_rate: u32,
     /// Negotiated SDP `rtpmap` channel count (`encoding_params`) for audio tracks.
     pub channels: Option<u8>,
@@ -201,6 +220,7 @@ impl<C> NegotiatedTrack<C> {
         NegotiatedTrack {
             mid: self.mid,
             payload_type: self.payload_type,
+            remote_source: self.remote_source,
             clock_rate: self.clock_rate,
             channels: self.channels,
             ssrc: self.ssrc,
