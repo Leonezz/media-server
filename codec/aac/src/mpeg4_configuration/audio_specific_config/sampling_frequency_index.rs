@@ -91,21 +91,31 @@ macro_rules! sampling_frequencies {
     };
 }
 
-sampling_frequencies! {
-    0x0 => F96000, 96_000, "96000 Hz";
-    0x1 => F88200, 88_200, "88200 Hz";
-    0x2 => F64000, 64_000, "64000 Hz";
-    0x3 => F48000, 48_000, "48000 Hz";
-    0x4 => F44100, 44_100, "44100 Hz";
-    0x5 => F32000, 32_000, "32000 Hz";
-    0x6 => F24000, 24_000, "24000 Hz";
-    0x7 => F22050, 22_050, "22050 Hz";
-    0x8 => F16000, 16_000, "16000 Hz";
-    0x9 => F12000, 12_000, "12000 Hz";
-    0xa => F11025, 11_025, "11025 Hz";
-    0xb => F8000, 8_000, "8000 Hz";
-    0xc => F7350, 7_350, "7350 Hz";
+// USAC Table 72 shares only the assigned indices. Keep the labels and
+// numerical assignments together without importing the four-bit escape.
+macro_rules! standard_sampling_frequencies {
+    ($emit:ident $($extra:tt)*) => {
+        $emit! {
+            $($extra)*
+            0x0 => F96000, 96_000, "96000 Hz";
+            0x1 => F88200, 88_200, "88200 Hz";
+            0x2 => F64000, 64_000, "64000 Hz";
+            0x3 => F48000, 48_000, "48000 Hz";
+            0x4 => F44100, 44_100, "44100 Hz";
+            0x5 => F32000, 32_000, "32000 Hz";
+            0x6 => F24000, 24_000, "24000 Hz";
+            0x7 => F22050, 22_050, "22050 Hz";
+            0x8 => F16000, 16_000, "16000 Hz";
+            0x9 => F12000, 12_000, "12000 Hz";
+            0xa => F11025, 11_025, "11025 Hz";
+            0xb => F8000, 8_000, "8000 Hz";
+            0xc => F7350, 7_350, "7350 Hz";
+        }
+    };
 }
+pub(in crate::mpeg4_configuration) use standard_sampling_frequencies;
+
+standard_sampling_frequencies!(sampling_frequencies);
 
 impl TryFrom<u8> for KnownFrequencyIndex {
     type Error = AACCodecError;
