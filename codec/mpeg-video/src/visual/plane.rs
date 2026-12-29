@@ -90,7 +90,11 @@ pub struct CodedPlane {
     pub macroblocks: Range<usize>,
 }
 
-fn fcode(b: &mut impl BitCursor, field: FieldSpec, name: &'static str) -> VideoResult<NonZeroU8> {
+pub(super) fn fcode(
+    b: &mut impl BitCursor,
+    field: FieldSpec,
+    name: &'static str,
+) -> VideoResult<NonZeroU8> {
     b.try_map_bits(field, 3, |v| {
         NonZeroU8::new(v as u8).ok_or_else(|| invalid(name, v))
     })

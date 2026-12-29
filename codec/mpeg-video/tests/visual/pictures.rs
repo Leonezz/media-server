@@ -14,13 +14,13 @@ const INTRA: (u32, u64) = (6, 0b10_0011); // INTRA, no AC prediction, zero CBPY
 const FIRST: &str = "video_object_plane.coded.video_packet[0].macroblock[0]";
 const SECOND: &str = "video_object_plane.coded.video_packet[1].header";
 
-fn layout(rate: u16, width: u16, interlaced: bool, resync: bool) -> Combined {
+pub(super) fn layout(rate: u16, width: u16, interlaced: bool, resync: bool) -> Combined {
     let vol = rectangular_vol(rate, width, 16, interlaced, resync);
     let (packet, _) = check(&vol, Context::default());
     Combined::try_from(layer(&packet, 0)).unwrap()
 }
 
-fn picture(raw: &[u8], ctx: Combined) -> (Picture, SyntaxTree) {
+pub(super) fn picture(raw: &[u8], ctx: Combined) -> (Picture, SyntaxTree) {
     let report = Picture::inspect_slice_with(raw, ctx);
     let parsed =
         Picture::decode_with_exact(raw, ctx).unwrap_or_else(|e| panic!("{e:?}: {}", report.tree));
@@ -30,7 +30,7 @@ fn picture(raw: &[u8], ctx: Combined) -> (Picture, SyntaxTree) {
     (parsed, report.tree)
 }
 
-fn failure(raw: &[u8], ctx: Combined) -> SyntaxTree {
+pub(super) fn failure(raw: &[u8], ctx: Combined) -> SyntaxTree {
     let mut input = ByteReader::from_slice(raw);
     let error = Picture::decode_with(&mut input, ctx)
         .unwrap_err()
@@ -272,11 +272,11 @@ fn no_packet_for_an_uncoded_vop_and_no_consumption_of_the_next_prefix() {
     assert!(pic.header().coded.is_none());
     let vol = check(VOL, Context::default()).0;
     let other = Combined::try_from(layer(&vol, 0)).unwrap();
-    for raw in [P, B] {
-        let err = Picture::decode_with_exact(raw, other).unwrap_err();
-        assert_eq!(err.diagnostic().unwrap().code(), "mpeg_video.unsupported");
-        failure(raw, other);
-    }
+    let err = Picture::decode_with_exact(B, other).unwrap_err();
+    assert_eq!(err.diagnostic().unwrap().code(), "mpeg_video.unsupported");
+    failure(B, other);
+    // The P fixture contains the header and only a prefix of its texture.
+    failure(P, other);
     failure(GOV, ctx);
     let ctx = layout(25, 16, false, false);
     for len in 0..FLAT.len() {
