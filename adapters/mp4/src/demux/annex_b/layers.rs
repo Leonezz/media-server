@@ -2,7 +2,6 @@
 //! only the lowest embedded layer in the lowest extended layer.
 
 use super::*;
-use crate::track::av2_has_fourth_colour;
 use codec_av2::{lcr::Av2LayerConfigurationRecord, obu::GLOBAL_XLAYER_ID};
 
 pub(super) fn check_entry(
@@ -10,12 +9,7 @@ pub(super) fn check_entry(
     pixi: Option<&Av2PixelInformationBox>,
 ) -> Mp4AdapterResult<()> {
     av2::validate_sequence_bank(config)?;
-    av2::check_channels(pixi, Av2AlphaRole::Colour)?;
-    if av2_has_fourth_colour(pixi) {
-        return Err(Mp4AdapterError::UnsupportedCodec(
-            "AV2 Annex B cannot map a fourth colour channel".into(),
-        ));
-    }
+    av2::check_transport_channels(pixi)?;
     // §3.4.1 step 2 is a prefix, not a licence to interleave declarations
     // with sample data. AV2 §§7.3.6–7 require at least one output in X
     // before the first local declaration of a later X. See also Issue 2.

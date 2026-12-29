@@ -257,8 +257,126 @@ fn explicit_full_resolution_alpha_pairs_under_both_sample_entries() {
 }
 
 #[test]
+fn direct_channels_preserve_identity_and_cannot_stand_in_for_alpha() {
+    use mp4_adapter::{mux::Av2FileRemuxEntry, track::av2_unmapped_channels};
+    use mp4_formats::boxes::{Av2SourceEntry, PixelChannelId::*};
+
+    let channels = Av2PixelInformationBox::decode_exact(
+        &[
+            0, 0, 0, 1, 8, 8, 8, 8, 8, 8, 8, 8, 8, 0xe0, 0x20, 0x40, 0x60, 0x80, 0, 0xc0, 0xa0,
+        ][..],
+    )
+    .unwrap();
+    assert!(av2_unmapped_channels(Some(&channels)).eq([FourthColour, Unused, Depth, Alpha]));
+    assert!(av2_unmapped_channels(None).next().is_none());
+    for kind in [Av02, Au02] {
+        let alpha = entry(kind, true);
+        let source = Av2SourceEntry::decode_exact(alpha.clone()).unwrap();
+        assert!(matches!(
+            decode_sample_entry(source.entry()),
+            Err(Mp4AdapterError::UnsupportedCodec(_))
+        ));
+        assert!(Av2FileRemuxEntry::decode_exact(alpha.clone(), 1).is_err());
+        Av2AlphaEntry::decode_exact(alpha, 1).unwrap();
+
+        for channels in [[0x40, 0x60, 0xc0], [0xa0, 0xc0, 0x20], [0xc0, 0xe0, 0]] {
+            let pixels = [&[0, 0, 0, 1, 3, 8, 8, 8][..], &channels].concat();
+            let raw = entry_with_pixels(kind, false, &pixels);
+            assert!(Av2AlphaEntry::decode_exact(raw.clone(), 1).is_err());
+            assert!(Av2RemuxEntry::decode_exact(raw.clone(), 1).is_err());
+            assert!(Av2FileRemuxEntry::decode_exact(raw, 1).is_err());
+        }
+    }
+}
+
+#[test]
+fn direct_depth_is_file_only_even_without_a_layer_configuration_record() {
+    use super::remux::extents;
+    use mp4_adapter::{demux::Av2AnnexBExtractor, mux::Av2FileRemuxEntry};
+    use mp4_formats::boxes::Av2SourceEntry;
+
+    for kind in [Av02, Au02] {
+        let f = Fixture::new(kind, kind);
+        // §3.2.3.2 only constrains an LCR if one is signalled. Reuse
+        // the independent AVM monochrome raster, without any alpha link.
+        let raw = entry_with_pixels(kind, true, &[0, 0, 0, 1, 1, 8, 0xc2, 0]);
+        let source = Av2SourceEntry::decode_exact(raw.clone()).unwrap();
+        assert!(matches!(
+            decode_sample_entry(source.entry()),
+            Err(Mp4AdapterError::UnsupportedCodec(_))
+        ));
+        assert!(Av2AnnexBExtractor::decode_exact(raw.clone()).is_err());
+        assert!(Av2AlphaEntry::decode_exact(raw.clone(), 1).is_err());
+        assert!(Av2RemuxEntry::decode_exact(raw.clone(), 1).is_err());
+        let entry = Av2FileRemuxEntry::decode_exact(raw.clone(), 1).unwrap();
+        let mut out = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut out);
+        let sample = || f.sample(0, 40).alpha;
+        let config = configuration(&parse_gray(ALPHA));
+        assert!(
+            mux.write_av2_file_sample(&entry, Some(&config), 100, sample())
+                .is_err()
+        );
+        if kind == Au02 {
+            // An in-band switch cannot put a 4:2:0 picture in a single depth channel.
+            assert!(
+                mux.write_av2_file_sample(&entry, None, 100, f.sample(0, 40).colour)
+                    .is_err()
+            );
+        }
+        mux.write_av2_file_sample(&entry, None, 100, sample())
+            .unwrap();
+        mux.finish().unwrap();
+        assert_eq!(extents(out.get_ref()), [raw]);
+        let (_, data) = extract_top_level_boxes(out.get_ref())
+            .into_iter()
+            .find(|(kind, _)| *kind == FourCC::MDAT)
+            .unwrap();
+        assert_eq!(data.as_ref(), f.alpha);
+        assert!(Mp4Demuxer::open(Cursor::new(out.get_ref()), Default::default()).is_err());
+    }
+}
+
+#[test]
+fn depth_declaration_follows_only_the_direct_layer() {
+    use mp4_adapter::mux::{Av2FileRemuxEntry, Av2FileValidator};
+
+    // AVM 1.0.0 --num-streams=2 --rawvideo reproduces each original
+    // 64x64 raster (4096 and 6144 bytes), in either stream order.
+    let sample = |first: &'static [u8], second: &'static [u8]| {
+        let msdo = &include_bytes!("../../../../../codec/av2/tests/data/avm-x-restart.obu")[2..11];
+        let mut peer = Av2ObuStream::decode_exact(&second[2..]).unwrap();
+        for obu in &mut peer.obus {
+            let h = obu.header();
+            let header =
+                Av2ObuHeader::try_new(h.obu_type, h.tlayer_id(), Some((h.mlayer_id(), 1))).unwrap();
+            *obu = Av2Obu::try_new(header, obu.payload().clone()).unwrap();
+        }
+        let mut raw = Fixture::new(Au02, Au02).sample(0, 40).alpha;
+        raw.payload = [msdo, &first[2..], &peer.encode_to_vec().unwrap()]
+            .concat()
+            .into();
+        raw
+    };
+    let raw = entry_with_pixels(Au02, true, &[0, 0, 0, 1, 1, 8, 0xc0]);
+    let entry = Av2FileRemuxEntry::decode_exact(raw, 1).unwrap();
+    let mut state = Av2FileValidator::default();
+    let bad = sample(COLOUR, ALPHA);
+    assert!(matches!(
+        state.validate(&entry, None, 10, &bad),
+        Err(Mp4AdapterError::UnsupportedCodec(_))
+    ));
+    let good = sample(ALPHA, COLOUR);
+    state.validate(&entry, None, 10, &good).unwrap();
+    state.finish().unwrap();
+}
+
+#[test]
 fn auxiliary_selection_requires_the_declared_and_active_alpha_plane() {
-    use mp4_adapter::track::validate_av2_paired_plane;
+    use mp4_adapter::{
+        mux::{Av2FileRemuxEntry, Av2FileValidator},
+        track::validate_av2_paired_plane,
+    };
     use mp4_formats::boxes::Av2AlphaRole::Auxiliary;
     let f = Fixture::new(Av02, Au02);
     let pixi = Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, 0xa0][..]).unwrap();
@@ -267,10 +385,6 @@ fn auxiliary_selection_requires_the_declared_and_active_alpha_plane() {
     assert!(Av2AlphaEntry::decode_exact(entry(Au02, false), 1).is_err());
     assert!(Av2AlphaEntry::decode_exact(entry(Av02, true), 0).is_err());
     assert!(Av2RemuxEntry::decode_exact(entry(Av02, true), 1).is_err());
-    let mut depth = entry(Av02, true).to_vec();
-    let tag = depth.windows(4).position(|b| b == b"pixi").unwrap();
-    depth[tag + 10] = 0xc0;
-    assert!(Av2AlphaEntry::decode_exact(depth.into(), 1).is_err());
 
     // §3.2.3.2. The only supplied embedded-layer description must
     // identify an auxiliary alpha layer. A depth layer is not a mask.
@@ -279,12 +393,29 @@ fn auxiliary_selection_requires_the_declared_and_active_alpha_plane() {
     let alpha = &[10, 0x40, 4, 0, 0x10, 1, 0x10, 0x10, 0, 8, 0x40][..];
     let depth = &[10, 0x40, 4, 0, 0x10, 1, 0x10, 0x10, 0x10, 8, 0x40][..];
     let texture = &[9, 0x40, 4, 0, 0x10, 1, 0x10, 0, 8, 0x40][..];
-    for (lcr, valid) in [(alpha, true), (depth, false), (texture, false)] {
-        let mut pair = f.sample(0, 40);
-        pair.alpha.payload = [lcr, &header].concat().into();
-        let result = Av2PairValidator::default().validate(pair);
-        assert_eq!(result.is_ok(), valid, "{result:?}");
+    let depth_entry = Av2FileRemuxEntry::decode_exact(
+        entry_with_pixels(Au02, true, &[0, 0, 0, 1, 1, 8, 0xc0]),
+        1,
+    )
+    .unwrap();
+    let mut paired = Av2PairValidator::default();
+    let mut mux = Mp4Muxer::new(Cursor::new(Vec::new()));
+    // Rejected replacements must not consume the first sample on either track.
+    for lcr in [depth, texture, alpha] {
+        let pair = || {
+            let mut pair = f.sample(0, 40);
+            pair.alpha.payload = [lcr, &header].concat().into();
+            pair
+        };
+        let depth_result =
+            Av2FileValidator::default().validate(&depth_entry, None, 100, &pair().alpha);
+        assert_eq!(depth_result.is_ok(), lcr == depth, "{depth_result:?}");
+        let result = paired.validate(pair());
+        assert_eq!(result.is_ok(), lcr == alpha, "{result:?}");
+        assert_eq!(mux.write_av2_pair(pair()).is_ok(), lcr == alpha);
     }
+    paired.finish_with_presentation(None).unwrap();
+    assert_eq!(mux.finish().unwrap().video_frames, 1);
 }
 
 #[test]

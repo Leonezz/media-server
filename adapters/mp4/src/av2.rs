@@ -882,6 +882,33 @@ pub(crate) fn validate_pixels(
     Ok(())
 }
 
+/// AV2-ISOBMFF §§3.2.3.2 and 3.5, MPEG w25891 Table XX1. Direct pixel
+/// declarations that ordinary AV2 colour transport cannot preserve, in
+/// component order. Unspecified channels leave interpretation to the
+/// bitstream. File copies and paired alpha have their own role checks.
+pub fn av2_unmapped_channels(
+    pixi: Option<&Av2PixelInformationBox>,
+) -> impl Iterator<Item = PixelChannelId> + '_ {
+    use PixelChannelId::*;
+    pixi.into_iter()
+        .flat_map(Av2PixelInformationBox::channels)
+        .filter_map(|channel| match channel.channel_idc {
+            Unused | Alpha | Depth | FourthColour => Some(channel.channel_idc),
+            Unspecified | FirstColour | SecondColour | ThirdColour => None,
+        })
+}
+
+pub(crate) fn check_transport_channels(
+    pixi: Option<&Av2PixelInformationBox>,
+) -> Mp4AdapterResult<()> {
+    if let Some(id) = av2_unmapped_channels(pixi).next() {
+        return Err(Mp4AdapterError::UnsupportedCodec(format!(
+            "AV2 transport cannot preserve the {id:?} channel declaration"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_channels(
     pixi: Option<&Av2PixelInformationBox>,
     role: Av2AlphaRole,
@@ -899,9 +926,8 @@ pub(crate) fn check_channels(
             ))
         }
         Av2AlphaRole::Colour
-            if channels.iter().any(|c| {
-                matches!(c.channel_idc, PixelChannelId::Alpha | PixelChannelId::Depth)
-            }) =>
+            if av2_unmapped_channels(pixi)
+                .any(|id| matches!(id, PixelChannelId::Alpha | PixelChannelId::Depth)) =>
         {
             Err(Mp4AdapterError::UnsupportedCodec(
                 "AV2 auxiliary pixel channels".into(),

@@ -156,16 +156,13 @@ impl Av2RemuxEntry {
         description_index: u32,
         role: Av2AlphaRole,
     ) -> Mp4AdapterResult<Self> {
-        let entry = Self::decode_source(bytes, description_index, role)?;
+        let entry = Self::decode_source(bytes, description_index)?;
+        av2::check_channels(entry.pixels(), role)?;
         av2::validate_description(&entry.binding, role)?;
         Ok(entry)
     }
 
-    fn decode_source(
-        bytes: Bytes,
-        description_index: u32,
-        role: Av2AlphaRole,
-    ) -> Mp4AdapterResult<Self> {
+    fn decode_source(bytes: Bytes, description_index: u32) -> Mp4AdapterResult<Self> {
         let description_index = NonZeroU32::new(description_index).ok_or_else(|| {
             Mp4AdapterError::InvalidSampleTable("AV2 source description index is zero".into())
         })?;
@@ -197,8 +194,7 @@ impl Av2RemuxEntry {
         // §3.5.1.2 permits reading this av2C but the ninth edition cannot
         // write the required per-layer pixi and codec-agnostic association.
         // Keep this restriction on file output, away from raw extraction.
-        if role == Av2AlphaRole::Colour
-            && config.kind() == mp4_formats::boxes::Av2SampleEntryKind::Av02
+        if config.kind() == mp4_formats::boxes::Av2SampleEntryKind::Av02
             && av2::Av2EmbeddedAlpha::requires_association(config, pixi.as_ref())?
         {
             return Err(Mp4AdapterError::UnsupportedCodec(
@@ -207,7 +203,6 @@ impl Av2RemuxEntry {
         }
         let DecodedTrackConfig::Av2 {
             config,
-            pixi,
             content,
             has_nclx,
             ..
@@ -216,7 +211,6 @@ impl Av2RemuxEntry {
             unreachable!("AV2 source binding")
         };
         av2::validate_sequence_bank(&config)?;
-        av2::check_channels(pixi.as_ref(), role)?;
         // Validate the complete external bank before accepting a candidate
         // for preview, even if the first picture uses only a subset.
         av2::bind(&config, 0)?;

@@ -8,10 +8,11 @@ use bytes::Bytes;
 use codec_av2::{
     assembly::{Av2FrameConfig, Av2Output, Av2TemporalAssembler, Av2TemporalUnit},
     frame::{Av2FrameSources, Av2ReferenceSources},
+    seq::Av2ChromaFormat,
 };
 use codec_common::MediaFrameTimestamp;
 use media_core::{MediaFrame, sample::SampleClock};
-use mp4_formats::boxes::{Av2AlphaRole, Av2SampleEntryKind, SampleEntry};
+use mp4_formats::boxes::{Av2AlphaRole, Av2SampleEntryKind, PixelChannelId, SampleEntry};
 
 use super::{Av2RemuxClock, Av2RemuxEntry, projection};
 use crate::{
@@ -33,7 +34,19 @@ pub struct Av2FileRemuxEntry(Av2RemuxEntry);
 
 impl Av2FileRemuxEntry {
     pub fn decode_exact(bytes: Bytes, description_index: u32) -> Mp4AdapterResult<Self> {
-        Av2RemuxEntry::decode_source(bytes, description_index, Av2AlphaRole::Colour).map(Self)
+        let entry = Self(Av2RemuxEntry::decode_source(bytes, description_index)?);
+        if !entry.single_depth_channel() {
+            av2::check_channels(entry.0.pixels(), Av2AlphaRole::Colour)?;
+        }
+        Ok(entry)
+    }
+
+    // A standalone file can preserve an explicit depth channel without
+    // inventing a colour or alpha association. §3.2.3.2 makes LCR optional.
+    fn single_depth_channel(&self) -> bool {
+        self.0
+            .pixels()
+            .is_some_and(|p| matches!(p.channels(), [c] if c.channel_idc == PixelChannelId::Depth))
     }
 
     /// A supplied transport configuration must satisfy all the same
@@ -69,6 +82,19 @@ impl Av2FileRemuxEntry {
         let direct = Av2DirectLayer::for_file(previous, unit, has_properties)?;
         if let Some(layer) = direct {
             layer.validate_properties(unit, entry.pixels(), entry.content, entry.has_nclx)?;
+            // Table 3.1: this declaration describes one coded plane. Check
+            // only the direct layer, including after physical X-ID changes.
+            if self.single_depth_channel()
+                && unit.frames().iter().any(|frame| {
+                    layer.identity().matches(frame)
+                        && frame.config().syntax().prefix.chroma_format_idc
+                            != Av2ChromaFormat::Monochrome
+                })
+            {
+                return Err(Mp4AdapterError::UnsupportedCodec(
+                    "a single AV2 depth channel requires a monochrome raster".into(),
+                ));
+            }
         }
         Ok(direct)
     }

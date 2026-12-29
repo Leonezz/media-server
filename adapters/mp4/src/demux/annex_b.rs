@@ -19,8 +19,8 @@ use codec_av2::{
 use codec_common::video::VideoConfig;
 use media_core::{MediaFrame, sample::SampleClock};
 use mp4_formats::boxes::{
-    Av2AlphaRole, Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
-    Av2SourceEntry, ColourType, SampleEntry,
+    Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind, Av2SourceEntry,
+    ColourType, SampleEntry,
 };
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
 

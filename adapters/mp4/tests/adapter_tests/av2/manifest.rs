@@ -25,11 +25,16 @@ fn srgb(entry: &mut SampleEntry, full_range_flag: bool) {
 }
 
 #[test]
-fn fourth_colour_cannot_be_projected_to_ordinary_video() {
-    use mp4_adapter::{demux::SampleInterpreter, track::av2_has_fourth_colour};
+fn unmapped_channels_cannot_be_projected_to_ordinary_video() {
+    use mp4_adapter::{demux::SampleInterpreter, track::av2_unmapped_channels};
     use mp4_formats::boxes::PixelChannelId;
 
-    for (kind, codec, start) in [(Av02, "av02.0000M", 68), (Au02, "au02.0000M", 46)] {
+    for (kind, codec, start, channel) in [
+        (Av02, "av02.0000M", 68, PixelChannelId::FourthColour),
+        (Au02, "au02.0000M", 46, PixelChannelId::FourthColour),
+        (Av02, "av02.0000M", 68, PixelChannelId::Unused),
+        (Au02, "au02.0000M", 46, PixelChannelId::Unused),
+    ] {
         let wire = custom_stream(
             kind,
             |ftyp, movie| {
@@ -41,11 +46,11 @@ fn fourth_colour_cannot_be_projected_to_ordinary_video() {
                 else {
                     panic!()
                 };
-                assert!(!av2_has_fourth_colour(Some(pixi)));
+                assert!(av2_unmapped_channels(Some(pixi)).next().is_none());
                 let mut channels = pixi.channels().to_vec();
-                channels[2].channel_idc = PixelChannelId::FourthColour;
+                channels[2].channel_idc = channel;
                 *pixi = Av2PixelInformationBox::try_new(Av2BitDepth::Eight, channels).unwrap();
-                assert!(av2_has_fourth_colour(Some(pixi)));
+                assert!(av2_unmapped_channels(Some(pixi)).eq([channel]));
             },
             &[(1, &IVF[start..286])],
         );
