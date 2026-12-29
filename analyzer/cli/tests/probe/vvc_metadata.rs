@@ -1,6 +1,104 @@
 use super::*;
 
 #[test]
+fn vvc_temporal_frame_packing_pairs_output_neighbours_without_changing_the_signalled_phase() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("packing.vvc");
+    let path = file.to_str().unwrap();
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    // The frame-packing payload from VTM 24.0 (type 5, left then right).
+    // Keep the original shutter and source-picture timing in the same AU.
+    let packing = [0, 0, 0, 1, 0, 0xb9, 45, 4, 0x82, 0x81, 0, 2, 0x80];
+    let source = json!({"unit_id":3,"record":3,"rbsp_byte":2});
+    let coded = [&stream[..315], &packing, &stream[315..]].concat();
+    std::fs::write(&file, &coded).unwrap();
+    let pending = report(&["query", "pictures", path]);
+    let rows = pending["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["vvc_frame_packing_update"], source);
+    assert!(
+        rows.iter()
+            .all(|row| row.get("vvc_frame_packing").is_none())
+    );
+    let eob = [0, 0, 0, 1, 0, 0xb1];
+    std::fs::write(&file, [coded.as_slice(), &eob].concat()).unwrap();
+    let pictures = report(&["query", "pictures", path]);
+    let displays = report(&["query", "displays", path]);
+    let output = displays["data"]["rows"].as_array().unwrap();
+    assert_eq!(output.len(), 3);
+    for (index, (picture, phase)) in [(0usize, 1), (2, 0), (1, 1)].into_iter().enumerate() {
+        let row = &output[index];
+        let state = &row["vvc_frame_packing"];
+        assert_eq!(row["picture"], picture);
+        assert_eq!(
+            state,
+            &pictures["data"]["rows"][picture]["vvc_frame_packing"]
+        );
+        assert_eq!(state["source"], source);
+        assert_eq!(state["type"], 5);
+        assert_eq!(state["interpretation"], 1);
+        assert_eq!(state["signalled_constituent"], 1);
+        assert_eq!(state["constituent"], phase);
+        assert_eq!(state["persistent"], true);
+        assert_eq!(row.get("vvc_frame_packing_update").is_some(), index == 0);
+        assert!(row.get("vvc_source_picture_timing").is_some());
+        if index < 2 {
+            assert!(state["paired_with_previous"].is_null());
+        } else {
+            assert_eq!(
+                state["paired_with_previous"],
+                json!({
+                    "picture":2, "record":output[1]["origin_record"], "unit_id":11
+                })
+            );
+        }
+    }
+    // The cancellation belongs to POC 1, which is released before POC 2.
+    let cancel = [0, 0, 0, 1, 0, 0xbe, 45, 1, 0x54, 0x80];
+    std::fs::write(
+        &file,
+        [
+            &stream[..315],
+            &packing,
+            &stream[315..607],
+            &cancel,
+            &stream[607..],
+            &eob,
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let cancelled = report(&["query", "displays", path]);
+    let output = cancelled["data"]["rows"].as_array().unwrap();
+    assert_eq!(output.len(), 3);
+    assert_eq!(output[1]["vvc_frame_packing"]["state"], "cancelled");
+    assert_eq!(
+        output[1]["vvc_frame_packing"]["source"],
+        output[1]["vvc_frame_packing_update"]
+    );
+    assert!(output[2].get("vvc_frame_packing").is_none());
+    // VTM type 3 uses a zero grid on the wire. The effective sample
+    // positions are both [4, 8] and there is no temporal pairing.
+    let side_by_side = [0, 0, 0, 1, 0, 0xb9, 45, 6, 0x81, 0x81, 0, 0, 3, 0, 2, 0x80];
+    std::fs::write(
+        &file,
+        [&stream[..315], &side_by_side, &stream[315..], &eob].concat(),
+    )
+    .unwrap();
+    let spatial = report(&["query", "displays", path]);
+    let rows = spatial["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in rows {
+        let state = &row["vvc_frame_packing"];
+        assert_eq!(state["type"], 3);
+        assert_eq!(state["grid_position_16ths"], json!([[4, 8], [4, 8]]));
+        assert_eq!(state["source"], source);
+        assert!(state["constituent"].is_null());
+        assert!(state["paired_with_previous"].is_null());
+    }
+}
+
+#[test]
 fn vvc_colour_volume_applicability_uses_the_selected_transfer_and_carrier() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("selected-colour.vvc");

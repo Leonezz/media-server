@@ -28,14 +28,15 @@ mod av2_metadata;
 mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
+pub use codec_h26x::VvcConstituentFrame;
 pub use codec_vvc::access::VvcColourVolumeStatus;
 pub use codec_vvc::output::{
     VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFilmGrainState, VvcMaskState,
     VvcRegionsState,
 };
 pub use vvc_metadata::{
-    VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcDepth, VvcPictureMetadata,
-    VvcPresentation, VvcSeiSource, VvcSequenceMetadata, VvcVuiAspectRatio,
+    VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcDepth, VvcPacking,
+    VvcPictureMetadata, VvcPresentation, VvcSeiSource, VvcSequenceMetadata, VvcVuiAspectRatio,
 };
 pub use vvc_projection::VvcProjection;
 
@@ -823,6 +824,7 @@ impl AssemblyIndex {
                     regions: pu.annotated_regions_source().and_then(origin),
                     film_grain: pu.film_grain_update().and_then(origin),
                     alpha_channel: pu.alpha_channel_update().and_then(origin),
+                    frame_packing: pu.frame_packing_update().and_then(origin),
                     orientation: pu.display_orientation_update().and_then(origin),
                     aspect_ratio: pu.sample_aspect_ratio_update().and_then(origin),
                     content_colour_volume: pu.content_colour_volume_update().and_then(origin),
@@ -889,6 +891,16 @@ impl AssemblyIndex {
                     source: event.source.id.local.content_colour_volume,
                     state: event.state,
                 }));
+        }
+        for event in batch.frame_packing {
+            self.vvc_output_metadata(event.id).frame_packing = Some(Box::new(VvcPacking {
+                presentation: VvcPresentation {
+                    source: event.source.id.local.frame_packing,
+                    state: event.state,
+                },
+                constituent: event.constituent,
+                paired_with_previous: event.paired_with_previous.map(|mate| mate.unit),
+            }));
         }
         for event in batch.display_orientation {
             self.vvc_output_metadata(event.id).orientation = Some(VvcPresentation {

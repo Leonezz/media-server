@@ -8,8 +8,8 @@ use analyzer_core::{
 };
 use analyzer_inputs::ingest::elementary::{
     FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcColourVolumeStatus,
-    VvcDisplayState, VvcFilmGrainState, VvcMaskState, VvcOrigin, VvcPictureMetadata,
-    VvcPresentation, VvcProjection, VvcRegionsState, VvcSeiSource, assemblies,
+    VvcConstituentFrame, VvcDisplayState, VvcFilmGrainState, VvcMaskState, VvcOrigin,
+    VvcPictureMetadata, VvcPresentation, VvcProjection, VvcRegionsState, VvcSeiSource, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -570,6 +570,50 @@ fn vvc_colour_and_timing(
     }
 }
 
+fn vvc_packing_fields(
+    s: &AnalysisSession,
+    row: &mut Value,
+    metadata: &VvcPictureMetadata,
+    released: bool,
+) {
+    use VvcConstituentFrame::{Frame0, Frame1};
+
+    if let Some(origin) = metadata.local.frame_packing {
+        row["vvc_frame_packing_update"] = vvc_sei_source(s, origin);
+    }
+    let Some(event) = metadata.frame_packing.as_deref().filter(|_| released) else {
+        return;
+    };
+    let number = |frame| match frame {
+        Frame0 => 0,
+        Frame1 => 1,
+    };
+    row["vvc_frame_packing"] = vvc_output_state(s, &event.presentation, |v| {
+        let p = v
+            .arrangement
+            .expect("signalled frame packing has arrangement parameters");
+        let previous = event.paired_with_previous.and_then(|unit| {
+            let action = s.presentation().action_for_unit(unit)?;
+            let ActionKind::Reconstruct(picture) = action.kind else {
+                return None;
+            };
+            Some(json!({"record":action.record, "unit_id":unit, "picture":picture.0}))
+        });
+        json!({
+            "id":u32::from(v.fp_arrangement_id), "type":u8::from(p.fp_arrangement_type),
+            "interpretation":u8::from(p.fp_content_interpretation_type),
+            "quincunx":p.fp_quincunx_sampling_flag, "field_views":p.fp_field_views_flag,
+            "flipped_frame":p.flipped_frame().map(number),
+            "grid_position_16ths":[p.grid_position(Frame0),p.grid_position(Frame1)],
+            "self_contained":[p.fp_frame0_self_contained_flag,p.fp_frame1_self_contained_flag],
+            "upsampled_aspect_ratio":v.fp_upsampled_aspect_ratio_flag,
+            "persistent":p.fp_arrangement_persistence_flag,
+            "signalled_constituent":p.temporal_frame().map(number),
+            "constituent":event.constituent.map(number), "paired_with_previous":previous,
+        })
+    });
+}
+
 fn vvc_display_fields(
     s: &AnalysisSession,
     row: &mut Value,
@@ -628,6 +672,7 @@ fn vvc_metadata_fields(
     released: bool,
 ) {
     vvc_display_fields(s, row, metadata, released);
+    vvc_packing_fields(s, row, metadata, released);
     vvc_colour_and_timing(s, row, metadata, temporal, released);
     let source = |origin| vvc_sei_source(s, origin);
     if let Some((origin, _)) = metadata.scalability {

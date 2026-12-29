@@ -42,6 +42,7 @@ pub struct VvcAnnotationSources {
     pub regions: Option<VvcSeiSource>,
     pub film_grain: Option<VvcSeiSource>,
     pub alpha_channel: Option<VvcSeiSource>,
+    pub frame_packing: Option<VvcSeiSource>,
     pub orientation: Option<VvcSeiSource>,
     pub aspect_ratio: Option<VvcSeiSource>,
     pub content_colour_volume: Option<VvcSeiSource>,
@@ -54,6 +55,16 @@ pub struct VvcAnnotationSources {
 pub struct VvcPresentation<S> {
     pub source: Option<VvcSeiSource>,
     pub state: S,
+}
+
+/// Temporal packing is resolved at output. The source's signalled phase
+/// stays unchanged when a later picture inherits the arrangement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VvcPacking {
+    pub presentation: VvcPresentation<VvcDisplayState<codec_h26x::VvcFramePacking>>,
+    pub constituent: Option<codec_h26x::VvcConstituentFrame>,
+    /// First coded unit of the preceding constituent in the same layer.
+    pub paired_with_previous: Option<SubUnitId>,
 }
 
 /// SDI identifies the samples. Channel interpretation has its own lifetime.
@@ -91,6 +102,7 @@ pub struct VvcPictureMetadata {
     pub film_grain: Option<VvcPresentation<VvcFilmGrainState>>,
     pub alpha_channel: Option<VvcPresentation<VvcAlphaState>>,
     pub alpha_samples: Option<Box<VvcAlphaLifetime>>,
+    pub frame_packing: Option<Box<VvcPacking>>,
     pub orientation: Option<VvcPresentation<VvcDisplayState<VvcDisplayOrientation>>>,
     pub aspect_ratio: Option<VvcPresentation<VvcDisplayState<VvcSampleAspectRatio>>>,
     pub vui_aspect_ratio: Option<VvcVuiAspectRatio>,
@@ -361,6 +373,7 @@ impl History {
                         regions: au.annotated_regions_source(layer).map(origin),
                         film_grain: au.film_grain_update(layer).map(origin),
                         alpha_channel: au.alpha_channel_update(layer).map(origin),
+                        frame_packing: au.frame_packing_update(layer).map(origin),
                         orientation: au.display_orientation_update(layer).map(origin),
                         aspect_ratio: au.sample_aspect_ratio_update(layer).map(origin),
                         content_colour_volume: au.content_colour_volume_update(layer).map(origin),
@@ -393,6 +406,7 @@ impl VvcAnnotationSources {
             regions: au.annotated_regions_source().and_then(&origin),
             film_grain: au.film_grain_update().and_then(&origin),
             alpha_channel: au.alpha_channel_update().and_then(&origin),
+            frame_packing: au.frame_packing_update().and_then(&origin),
             orientation: au.display_orientation_update().and_then(&origin),
             aspect_ratio: au.sample_aspect_ratio_update().and_then(&origin),
             content_colour_volume: au.content_colour_volume_update().and_then(&origin),

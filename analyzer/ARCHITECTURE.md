@@ -1142,6 +1142,10 @@ and preserves a missing or unverifiable dependency at the requested depth.
   picture timing instead follow the order of pictures released for output.
   Source reference direction and temporal reversal are independent. Neither
   changes the presentation clock.
+  Bind frame packing to the producer when it leaves the DPB. For temporal
+  interleaving, keep the signalled phase and the effective constituent
+  separate. Pair the second constituent with the previous output unit in
+  that layer, even when both pictures are released by a later EOB.
   A constrained RASL encoding indication (H.266 §D.10.2) must cover the
   first picture of the CVSS AU and persists through the CVS. Picture
   assembly checks DMVR and reference wraparound. Reference binding checks
