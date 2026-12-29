@@ -5,7 +5,7 @@ mod prediction;
 mod quant;
 
 use super::{
-    CodedPlane, Layer, Plane,
+    CodedPlane, CodingType, Layer, Plane,
     picture::{Combined, Macroblock, Picture, Texture},
 };
 use crate::{
@@ -115,6 +115,13 @@ struct Draft<'a, F> {
 }
 
 impl<F: FnMut() -> bool> Texture for Draft<'_, F> {
+    fn begin(&mut self, kind: CodingType) -> VideoResult<()> {
+        if kind != CodingType::Intra {
+            return Err(unsupported("vop_coding_type", u8::from(kind)));
+        }
+        Ok(())
+    }
+
     fn macroblock(
         &mut self,
         coded: &CodedPlane,

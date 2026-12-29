@@ -1,6 +1,7 @@
 //! Signalled motion modes and vector components. Predictor updates and
 //! reference selection happen later in the picture reconstruction layer.
-use std::borrow::Cow;
+pub use crate::motion::MotionCode;
+use crate::motion::MotionTable;
 use wire_codec::{BitCursor, InspectLabel, WireSchema};
 
 use super::{NonScalable, tables};
@@ -98,21 +99,6 @@ impl MotionMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MotionCode(pub(super) i8);
-
-impl MotionCode {
-    pub fn value(self) -> i8 {
-        self.0
-    }
-}
-
-impl InspectLabel for MotionCode {
-    fn inspect_label(&self) -> Option<Cow<'static, str>> {
-        Some(self.0.to_string().into())
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum Differential {
     #[inspect(label = "-1")]
@@ -140,12 +126,8 @@ impl Axis {
     fn read(b: &mut impl BitCursor, f_code: FCode, shape: Shape) -> VideoResult<Self> {
         let f = Self::F;
         let width = f_code.residual_bits()?;
-        let motion_code = b.vlc(f.motion_code, &tables::MOTION)?;
-        let motion_residual = if width != 0 && motion_code.value() != 0 {
-            Some(b.u8_bits(f.motion_residual, width)?)
-        } else {
-            None
-        };
+        let (motion_code, motion_residual) =
+            MotionTable::H262.read(b, f.motion_code, f.motion_residual, width)?;
         let dmvector = if shape == Shape::DualPrime {
             Some(b.vlc(f.dmvector, &tables::DIFFERENTIAL)?)
         } else {

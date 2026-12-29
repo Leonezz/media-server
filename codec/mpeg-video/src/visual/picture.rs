@@ -2,6 +2,7 @@
 //! sample or configuration supplies the active VOL. Header-only consumers
 //! use the same VOP syntax without retaining any macroblocks.
 mod macroblock;
+mod motion;
 mod packet;
 
 use super::{
@@ -22,7 +23,9 @@ use wire_codec::{
     ByteCursor, ByteReader, StructSchema, WireDecodeWith, WireInspectWith, WireSchema,
 };
 
+pub use crate::motion::MotionCode;
 pub use macroblock::{Dquant, Macroblock, MacroblockType};
+pub use motion::{FieldReferences, ForwardMotion, MotionVector};
 pub use packet::{HeaderExtension, PacketHeader, VideoPacket};
 
 const MAX_DIMENSION: u16 = (1 << DIMENSION_BITS) - 1;
@@ -170,6 +173,9 @@ impl WireInspectWith<Combined> for Picture {
 /// A syntax inspection retains all packets. A pixel decoder consumes each
 /// macroblock immediately and commits only a complete, exact VOP.
 pub(super) trait Texture {
+    fn begin(&mut self, _kind: CodingType) -> VideoResult<()> {
+        Ok(())
+    }
     fn macroblock(
         &mut self,
         coded: &CodedPlane,
@@ -198,9 +204,10 @@ impl Picture {
         let end = (start::HEADER_BYTES + size) * 8;
         c.msb_bits(f.video_object_plane, size, |b| {
             Plane::read_with(b, ctx.layout, end, |b, prefix, coded| {
-                if prefix.coding != CodingType::Intra {
+                if prefix.coding == CodingType::Bidirectional {
                     return Err(unsupported("vop_coding_type", u8::from(prefix.coding)));
                 }
+                texture.begin(prefix.coding)?;
                 packet::read(b, ctx, prefix, coded, texture)
             })
         })

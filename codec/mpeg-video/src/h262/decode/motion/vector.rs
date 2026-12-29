@@ -74,15 +74,7 @@ fn component(
     let half = 16 * f;
     let low = -half;
     let high = half - 1;
-    let motion = i32::from(axis.motion_code.value());
-    let delta = if motion == 0 || f == 1 {
-        motion
-    } else {
-        let residual = axis.motion_residual.ok_or(VideoError::Missing {
-            syntax: "motion_residual",
-        })?;
-        motion.signum() * ((motion.abs() - 1) * f + i32::from(residual) + 1)
-    };
+    let delta = axis.motion_code.delta(width, axis.motion_residual)?;
     if !(low..=high).contains(&delta) {
         return Err(VideoError::MotionRange {
             value: delta,

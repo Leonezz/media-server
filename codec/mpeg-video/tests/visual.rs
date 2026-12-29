@@ -3,6 +3,8 @@
 mod intra;
 #[path = "visual/pictures.rs"]
 mod pictures;
+#[path = "visual/predictive.rs"]
+mod predictive;
 mod support;
 
 use bytes::Bytes;

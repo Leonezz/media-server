@@ -5,7 +5,7 @@ use super::macroblock::{
     MacroblockType::{self, *},
     Pattern,
 };
-use super::motion::{Differential, MotionCode};
+use super::motion::Differential;
 use crate::codepoint::codebook;
 use wire_codec::VlcTable;
 
@@ -146,43 +146,6 @@ pub(super) static PATTERN: VlcTable<Pattern, 64> = codebook(&[
     ("01010", Pattern(61)),
     ("01000", Pattern(62)),
     ("001100", Pattern(63)),
-]);
-
-// Table B.10. The sign is part of this codeword.
-pub(super) static MOTION: VlcTable<MotionCode, 34> = codebook(&[
-    ("00000011001", MotionCode(-16)),
-    ("00000011011", MotionCode(-15)),
-    ("00000011101", MotionCode(-14)),
-    ("00000011111", MotionCode(-13)),
-    ("00000100001", MotionCode(-12)),
-    ("00000100011", MotionCode(-11)),
-    ("0000010011", MotionCode(-10)),
-    ("0000010101", MotionCode(-9)),
-    ("0000010111", MotionCode(-8)),
-    ("00000111", MotionCode(-7)),
-    ("00001001", MotionCode(-6)),
-    ("00001011", MotionCode(-5)),
-    ("0000111", MotionCode(-4)),
-    ("00011", MotionCode(-3)),
-    ("0011", MotionCode(-2)),
-    ("011", MotionCode(-1)),
-    ("1", MotionCode(0)),
-    ("010", MotionCode(1)),
-    ("0010", MotionCode(2)),
-    ("00010", MotionCode(3)),
-    ("0000110", MotionCode(4)),
-    ("00001010", MotionCode(5)),
-    ("00001000", MotionCode(6)),
-    ("00000110", MotionCode(7)),
-    ("0000010110", MotionCode(8)),
-    ("0000010100", MotionCode(9)),
-    ("0000010010", MotionCode(10)),
-    ("00000100010", MotionCode(11)),
-    ("00000100000", MotionCode(12)),
-    ("00000011110", MotionCode(13)),
-    ("00000011100", MotionCode(14)),
-    ("00000011010", MotionCode(15)),
-    ("00000011000", MotionCode(16)),
 ]);
 
 // Table B.11.
