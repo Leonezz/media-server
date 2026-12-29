@@ -35,3 +35,6 @@ codec-av1 = { workspace = true, features = ["decode"] }
 codec-vp8 = { workspace = true, features = ["decode"] }
 codec-vp9 = { workspace = true, features = ["decode"] }
 codec-prores = { workspace = true, features = ["decode"] }
+
+[dev-dependencies]
+analyzer-inputs = { workspace = true, features = ["test-support"] }

@@ -43,7 +43,7 @@ fn audio_options_distinguish_unavailable_from_wrong_arguments() {
 }
 
 #[cfg(feature = "deep-analysis")]
-fn lossless_wave(file: &str, from: &str, to: &str, samples: usize) -> Vec<f32> {
+fn native_wave(file: &str, from: &str, to: &str, samples: usize) -> Vec<f32> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("decoded.wav");
     let response = report(&[
@@ -70,7 +70,7 @@ fn lossless_wave(file: &str, from: &str, to: &str, samples: usize) -> Vec<f32> {
 #[cfg(feature = "deep-analysis")]
 #[test]
 fn alac_wav_crosses_into_the_short_mixed_tail_without_rounding_the_packet_boundary() {
-    let values = lossless_wave(
+    let values = native_wave(
         "../decode/tests/alac-stereo-24.m4a",
         "85000us",
         "85750us",
@@ -243,7 +243,7 @@ fn flac_integer_and_wave_exports_follow_the_same_coded_sample() {
             assert_eq!(data["rows"][1]["channels"]["outputs"], json!([1]));
         }
     }
-    let values = lossless_wave(file, "1000us", "3000us", 96);
+    let values = native_wave(file, "1000us", "3000us", 96);
     let expected: Vec<_> = (48..144)
         .flat_map(|i| [i * 100_003 - 8_000_000, 7_500_001 - i * 97_003])
         .map(|v| v as f32 / 8_388_608.)
@@ -1104,4 +1104,178 @@ fn enhanced_audio_comparison_and_errors_respect_each_programme_request() {
         4,
     );
     assert!(!out.exists());
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn usac_wav_keeps_element_order_and_applies_the_edit_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("ordered.m4a");
+    // Every channel carries the same four spectral coefficients
+    // [-13, 5, 0, 2] with gain descending by 4 per channel. The first
+    // checkpoint is a direct cosine sum at coded sample 318.
+    for (asc, packet, channels, mask) in [
+        // C, L, R, LS, RS, LFE. Preserve this order without a WAVE mask.
+        (
+            [0xf9, 0x46, 0x03, 0x26, 0x30, 0x44, 0x80].as_slice(),
+            [
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x14, 0x00, 0x10, 0x49, 0xe3, 0x6d, 0x38, 0x01,
+                0x04, 0x9e, 0x36, 0xc1, 0x30, 0x01, 0x04, 0x9e, 0x36, 0xd2, 0x80, 0x10, 0x49, 0xe3,
+                0x6d, 0x20, 0x01, 0x04, 0x9e, 0x36, 0xc0,
+            ]
+            .as_slice(),
+            6,
+            0u32,
+        ),
+        // Explicit L, R, C. These positions are already in mask order.
+        (
+            &[0xf9, 0x46, 0x03, 0x20, 0x18, 0x02, 0x22, 0x00, 0x00],
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x50, 0x00, 0x41, 0x27, 0x8d, 0xb1, 0x38, 0x01,
+                0x04, 0x9e, 0x36, 0xc0,
+            ],
+            3,
+            7,
+        ),
+    ] {
+        std::fs::write(
+            &file,
+            analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[packet])], Some(78..558)),
+        )
+        .unwrap();
+        let output = dir.path().join(format!("ordered-{channels}.wav"));
+        // The first coded PTS is normalized to zero. The edit preserves
+        // [78, 558) on its sample clock, so an earlier interval has a gap.
+        let export = |from, to, status| {
+            probe(
+                &[
+                    "audio",
+                    "wav",
+                    file.to_str().unwrap(),
+                    "--track",
+                    "0",
+                    "--from",
+                    from,
+                    "--to",
+                    to,
+                    "-o",
+                    output.to_str().unwrap(),
+                    "--format",
+                    "json",
+                ],
+                status,
+            )
+        };
+        export("0s", "10ms", 4);
+        assert!(!output.exists());
+        let result: Value = serde_json::from_str(&export("1625us", "11625us", 0)).unwrap();
+        assert_eq!(result["data"]["samples_per_channel"], 480);
+        let wav = std::fs::read(output).unwrap();
+        assert_eq!(&wav[20..22], &0xfffeu16.to_le_bytes());
+        assert_eq!(&wav[22..24], &(channels as u16).to_le_bytes());
+        assert_eq!(&wav[24..28], &48_000u32.to_le_bytes());
+        assert_eq!(&wav[40..44], &mask.to_le_bytes());
+        assert_eq!(&wav[72..76], b"data");
+        assert_eq!(wav.len(), 80 + 480 * channels * 4);
+        for channel in 0..channels {
+            let offset = 80 + (240 * channels + channel) * 4;
+            let sample = f32::from_le_bytes(wav[offset..offset + 4].try_into().unwrap());
+            let expected = -0.016308485 / (1 << channel) as f32;
+            assert!(
+                (sample - expected).abs() < 1e-7,
+                "{channels} {channel} {sample}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn usac_doctor_keeps_a_damaged_target_separate_from_an_unsupported_predecessor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.m4a");
+    let asc = &[0xf9, 0x46, 0x23, 0x21, 0, 0];
+    let lpd = &[0xc6, 0x40, 0x00, 0x30, 0x0f, 0xdb, 0xfb, 0x00][..];
+    std::fs::write(
+        &path,
+        analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[lpd, &[0xc0]])], None),
+    )
+    .unwrap();
+    let doctor = report(&["doctor", path.to_str().unwrap(), "--decode"]);
+    let coverage = &doctor["coverage"]["decode"];
+    assert_eq!(coverage["unavailable"], 1, "{coverage}");
+    assert_eq!(coverage["failed"], 1);
+    assert_eq!(
+        coverage["exceptions"][0]["reason"],
+        "unsupported_configuration"
+    );
+    let target = &coverage["exceptions"][1];
+    assert_eq!(target["failed_record"], 2);
+    assert_eq!(target["stage"], "usac.decode");
+    assert_eq!(target["reason"], "audio.damaged");
+}
+
+#[test]
+fn usac_fd_support_follows_the_selected_description_and_the_built_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fd.m4a");
+    let file = path.to_str().unwrap();
+    let asc = &[0xf9, 0x46, 0x23, 0x21, 0, 0];
+    let first = &[0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c][..];
+    let next = &[0x14, 0x80, 0x17, 0xd1, 0x70][..];
+    std::fs::write(
+        file,
+        analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, next])], None),
+    )
+    .unwrap();
+    let caps = report(&["capabilities", file, "--record", "2"]);
+    let expected = if cfg!(feature = "deep-analysis") {
+        "available"
+    } else {
+        "not_built"
+    };
+    assert_eq!(caps["data"]["tracks"][0]["decode"], expected);
+    assert_eq!(caps["data"]["record"]["decode"], expected);
+    #[cfg(feature = "deep-analysis")]
+    {
+        let decode = &report(&["doctor", file, "--decode"])["coverage"]["decode"];
+        assert_eq!(decode["checked"], 2);
+        assert_eq!(decode["failed"], 0);
+        assert_eq!(decode["unavailable"], 0);
+        let sample = report(&["audio", "sample", file, "--record", "2", "--sample", "318"]);
+        let value = sample["data"]["value"].as_f64().unwrap() as f32;
+        assert!((value - 0.038582068).abs() < 1e-7);
+        let bytes = native_wave(file, "0s", "40000us", 1920);
+        assert_eq!(bytes.len(), 1920);
+        assert_eq!(bytes[1024 + 318], value);
+        // A usable description with no initial entropy model is a real
+        // decode failure. No implicit zero history and no WAV on failure.
+        std::fs::write(
+            file,
+            analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[next])], None),
+        )
+        .unwrap();
+        let decode = &report(&["doctor", file, "--decode"])["coverage"]["decode"];
+        assert_eq!(decode["checked"], 1);
+        assert_eq!(decode["failed"], 1);
+        assert_eq!(decode["unavailable"], 0);
+        let out = dir.path().join("missing.wav");
+        probe(
+            &[
+                "audio",
+                "wav",
+                file,
+                "--track",
+                "0",
+                "--from",
+                "0s",
+                "--to",
+                "10000us",
+                "-o",
+                out.to_str().unwrap(),
+            ],
+            4,
+        );
+        assert!(!out.exists());
+    }
 }

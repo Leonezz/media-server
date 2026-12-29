@@ -1402,7 +1402,16 @@ signalled side of M/S or complex stereo upmix. Each pair keeps its own
 last reconstructed L/R window and final group's prediction coefficients.
 Only short windows within a frame unconditionally reuse the preceding
 window for the imaginary downmix. Unsupported tools fail the whole AU.
-USAC has no GA AAC raw-block syntax or analyzer PCM provider.
+USAC has its own MP4 audio provider and never enters the GA AAC raw-block
+reader. The index keeps the compact FD context while parsing each run and
+marks complete, independent FD pre-roll points. The playback cursor owns
+the decoder. It replays up to 512 predecessors in coded order within the
+same source and sample description. When a reset is necessary, the cursor
+prefers a preceding pre-roll point over the target's own pre-roll so the
+target uses real overlap. Random access can still start a new noise
+sequence. Pre-roll children never emit extra samples. Verification, playback
+and float WAV export keep the original element order. WAVE uses a zero
+channel mask when the layout cannot be represented in speaker-bit order.
 An unsupported active codec constrains whole-track playback. Individual
 records use the provider and configuration of their own slot. A recognized
 unsupported coding tool blocks that packet. Missing or damaged media stays

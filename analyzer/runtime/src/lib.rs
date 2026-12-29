@@ -149,6 +149,10 @@ fn wave_mask(layout: &ChannelLayout) -> u32 {
             Speaker::Lfe2
             | Speaker::WideLeft
             | Speaker::WideRight
+            | Speaker::SurroundLeft
+            | Speaker::SurroundRight
+            | Speaker::TopSurroundLeft
+            | Speaker::TopSurroundRight
             | Speaker::SurroundDirectLeft
             | Speaker::SurroundDirectRight
             | Speaker::TopSideLeft
@@ -342,6 +346,14 @@ mod tests {
         assert_eq!((wide.label(6), wide.label(7)), ("FLC".into(), "FRC".into()));
         assert_eq!((rear.label(4), rear.label(5)), ("BL".into(), "BR".into()));
         assert_eq!(wave_mask(&ChannelLayout::surround_5_1()), 0x60f);
+        assert_eq!(
+            wave_mask(&ChannelLayout::new([SurroundLeft, SurroundRight])),
+            0
+        );
+        assert_eq!(
+            wave_mask(&ChannelLayout::new([TopSurroundLeft, TopSurroundRight])),
+            0
+        );
         assert_eq!(wave_mask(&ChannelLayout::new([BackRight, BackLeft])), 0);
     }
 

@@ -3,9 +3,9 @@
 use std::num::NonZeroU32;
 
 use analyzer_inputs::{
-    CodecKind, EntityAnchor, FrameKind, Movie, MovieInventory, TrackCapabilityReason, TrackId,
-    TrackKind, export_doctor_json, export_doctor_markdown, ingest::mp4::Mp4DescriptionStatus,
-    inspect_lineage_node,
+    CodecKind, EntityAnchor, FrameId, FrameKind, Movie, MovieInventory, TrackCapabilityReason,
+    TrackId, TrackKind, export_doctor_json, export_doctor_markdown,
+    ingest::mp4::Mp4DescriptionStatus, inspect_lineage_node,
 };
 use codec_h264::{
     avc_decoder_configuration_record::AvcDecoderConfigurationRecord,
@@ -2674,11 +2674,8 @@ fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
     assert_eq!(s.indexed_samples(t.id), 2);
     let caps = s.track_capabilities(t.id).unwrap();
     assert!(caps.indexed && caps.demux_supported && caps.syntax_inspectable);
-    assert!(!caps.preview_compatible);
-    assert_eq!(
-        caps.reason,
-        Some(TrackCapabilityReason::NoPreviewDecoder { codec: USAC })
-    );
+    assert!(caps.preview_compatible);
+    assert_eq!(caps.reason, None);
     let ids = s.track_frames(t.id);
     assert_eq!(ids.len(), 3);
     let config = s.frame(ids[0]).unwrap();
@@ -2744,7 +2741,8 @@ fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
             assert!(view.tree.find_by_path("coded_data").is_none());
             assert!(view.tree.find_by_path("byte_alignment").is_none());
         }
-        assert!(!analyzer_inputs::record_preview_compatible(&s, f));
+        assert!(analyzer_inputs::record_preview_compatible(&s, f));
+        assert!(!s.mp4_usac_pre_roll(id));
     }
 }
 
@@ -2770,6 +2768,22 @@ fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
     assert_eq!(ids.len(), 3);
     let f = s.frame(ids[2]).unwrap();
     assert_eq!(s.mp4_record(f.id).unwrap().clock().unwrap().dts, 1024);
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(
+        matches!(&caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
+        if limit.kind().as_str() == "unsupported_usac_sample")
+    );
+    assert!(!analyzer_inputs::record_preview_compatible(&s, f));
+    assert!(!s.mp4_usac_pre_roll(f.id));
+    let container = s.queries().container().unwrap();
+    assert_eq!(container.missing_audio_samples(f.id, 48_000), Some(0..1024));
+    assert_eq!(
+        s.diagnostics
+            .iter()
+            .filter(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+            .count(),
+        2
+    );
     for anchor in [
         EntityAnchor::SubUnit(f.sub_units[0]),
         EntityAnchor::Frame(f.id),
@@ -2826,6 +2840,34 @@ fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
 }
 
 #[test]
+fn usac_index_uses_continuous_entropy_but_discards_it_on_failure() {
+    let first = &[0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c][..];
+    let next = &[0x14, 0x80, 0x17, 0xd1, 0x70][..];
+    // The extra octet is only recognizable after decoding the spectrum.
+    let trailing = &[0x14, 0x80, 0x17, 0xd1, 0x70, 0][..];
+    let bytes = audio_file(
+        aac_entry(1, &[0xf9, 0x46, 0x23, 0x21, 0, 0]),
+        &[
+            (first, 1024),
+            (trailing, 1024),
+            (trailing, 1024),
+            (first, 1024),
+            (next, 1024),
+        ],
+        |_| {},
+    );
+    let s = analyzer_inputs::Inputs::from_bytes("entropy.m4a", bytes, None).unwrap();
+    let damaged: Vec<_> = s
+        .frames
+        .iter()
+        .filter(|f| f.is_corrupted)
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(damaged, [FrameId(2)]);
+    assert!(s.track_capabilities(TrackId(0)).unwrap().preview_compatible);
+}
+
+#[test]
 fn a_cold_dependent_usac_sample_retains_its_clock_and_undecoded_spectrum() {
     let raw = &[0x06, 0x40, 0x00, 0x0b, 0xe8, 0xb8];
     let bytes = audio_file(aac_entry(2, USAC_SURROUND), &[(raw, 1024)], |_| {});
@@ -2869,6 +2911,17 @@ fn usac_sbr_payload_keeps_sample_offsets_and_isolates_a_bad_pvc_mode() {
     invalid[3] = 0x1b; // Reserved mode 3 at bits 27..29.
     let bytes = audio_file(aac_entry(1, asc), &[(&invalid, 2048), (&raw, 2048)], |_| {});
     let s = analyzer_inputs::Inputs::from_bytes("esbr.m4a", bytes, None).unwrap();
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(!caps.preview_compatible && caps.syntax_inspectable);
+    assert!(
+        matches!(&caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
+        if limit.kind().as_str() == "unsupported_usac_configuration")
+    );
+    assert!(
+        !s.diagnostics
+            .iter()
+            .any(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+    );
     let ids = s.track_frames(TrackId(0));
     let damaged = s.frame(ids[1]).unwrap();
     assert!(damaged.is_corrupted);

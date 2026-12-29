@@ -25,6 +25,7 @@ mod prediction;
 mod prores;
 mod reconstruction;
 mod replay;
+mod usac;
 mod video;
 mod vp8;
 mod vp9;
@@ -54,12 +55,13 @@ pub use mp3::Mp3Decoder;
 pub use opus::OpusDecoder;
 pub use spectrum::Spectrum;
 pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
+pub use usac::UsacDecoder;
 
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
     use analyzer_inputs::codecs::{
         AAC_ID, AC3_ID, ALAC_ID, AV1_ID, AVC_ID, EAC3_ID, FLAC_ID, G711_PCMA_ID, G711_PCMU_ID,
-        G722_ID, HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
+        G722_ID, HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, USAC_ID, VP8_ID, VP9_ID,
     };
     use analyzer_playback::{AudioFactory, AudioProgram, AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
@@ -139,6 +141,11 @@ pub fn playback() -> analyzer_playback::Playback {
             inspect_unit: Some(aac::inspect_unit),
             codec: AAC_ID,
             factory: AudioFactory::Fixed(|| Box::<AacDecoder>::default()),
+        },
+        AudioProvider {
+            codec: USAC_ID,
+            inspect_unit: None,
+            factory: AudioFactory::Fixed(|| Box::<UsacDecoder>::default()),
         },
         AudioProvider {
             inspect_unit: Some(opus::inspect_unit),

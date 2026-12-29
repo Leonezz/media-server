@@ -513,6 +513,7 @@ fn wrong_input_slot_cannot_be_reported_as_a_pre_roll_tool() {
         assert!(
             matches!(frame.fd_priming(FrameContext::new(&input)),Err(SynthesisLimit::Unsupported {tool: actual, ..}) if actual == tool)
         );
+        assert!(!frame.has_fd_pre_roll(&input));
     }
 }
 
@@ -542,6 +543,8 @@ fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
             .len(),
         1
     );
+    assert!(unchanged.has_fd_pre_roll(&repeated));
+    assert!(!switched.has_fd_pre_roll(&input));
     for (frame, wrong) in [
         (&switched, &repeated),
         (&unchanged, &input),
@@ -554,6 +557,7 @@ fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
             &UsacConfig::decode_exact(&[0x1b, 8, 0xe6, 0, 0x55, 0x90][..]).unwrap(),
         ),
     ] {
+        assert!(!frame.has_fd_pre_roll(wrong));
         assert_eq!(
             frame.fd_priming(FrameContext::new(wrong)),
             Err(SynthesisLimit::Layout)
@@ -587,6 +591,8 @@ fn only_contributing_pre_roll_children_restrict_fd_synthesis() {
             0xc1, 0x20, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
         ],
     );
+    assert!(frame.has_fd_pre_roll(&config));
+    assert!(!first.has_fd_pre_roll(&config));
     assert_eq!(
         frame.fd_priming(cold).unwrap(),
         pre_roll(&frame).access_units

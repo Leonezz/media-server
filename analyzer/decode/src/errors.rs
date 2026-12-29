@@ -466,6 +466,9 @@ pub(crate) enum AudioIssue {
     #[context(from = codec_aac::decode::DecodeError, diagnostic)]
     #[error("{}", aac_failure(.0))]
     AacBackend,
+    #[context(from = codec_aac::decode::usac::DecodeError, diagnostic)]
+    #[error("{}", usac_failure(.0))]
+    Usac,
     #[context]
     #[error("Opus decoder failed")]
     OpusBackend,
@@ -532,6 +535,9 @@ impl AudioIssue {
                         | Ac3Error::ProgramChannels { .. }
                 )
             ),
+            Self::Usac(source) => {
+                find_source::<codec_aac::usac_frame::SynthesisLimit>(source).is_some()
+            }
             Self::AacBackend(source) => matches!(
                 find_source::<Aac>(source),
                 Some(
@@ -637,8 +643,18 @@ impl Diagnostic for AudioIssue {
             Self::OpusPacket(source) => source.diagnostic_or("opus.packet"),
             Self::OpusHeader(source) => source.diagnostic_or("opus.header"),
             Self::AacInit(source) | Self::AacBackend(source) => source.diagnostic_or("aac.decoder"),
+            Self::Usac(source) => source.diagnostic_or("aac.usac.decoder"),
             Self::OpusBackend(source) => source.diagnostic_or("opus.decoder"),
         })
+    }
+}
+
+fn usac_failure(source: &ContextError) -> String {
+    use codec_aac::decode::usac::DecodeError;
+    match find_source::<DecodeError>(source) {
+        Some(DecodeError::Syntax(_)) => "Invalid USAC access unit".into(),
+        Some(e) => e.to_string(),
+        None => "USAC decoder failed".into(),
     }
 }
 
