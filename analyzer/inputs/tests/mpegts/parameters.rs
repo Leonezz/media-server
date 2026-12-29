@@ -206,17 +206,93 @@ fn check_replacement(kind: u8) {
     }
 }
 
+// High profile with explicit 8-bit 4:2:0. The IDR from avc_cavlc.h264
+// decodes to the same pixels with either SPS.
+const HIGH_8_BIT: Bytes = Bytes::from_static(&[
+    0x67, 0x64, 0x00, 0x0a, 0xac, 0xb4, 0x21, 0x34, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00,
+    0x06, 0x41, 0xe2, 0x44, 0xd4,
+]);
+
+#[test]
+fn avc_unusable_repeat_preserves_suspended_pps_until_the_original_sps_returns() {
+    // libx264 High 10, 64x64, QP 11, CAVLC. pic_init_qp_minus26=-27
+    // is valid at 10 bits but not during the temporary 8-bit interval.
+    let nals = [
+        Bytes::from_static(&[
+            0x67, 0x6e, 0x00, 0x0a, 0xa6, 0xcb, 0x42, 0x13, 0x60, 0x22, 0x00, 0x00, 0x03, 0x00,
+            0x02, 0x00, 0x00, 0x03, 0x00, 0x04, 0x1e, 0x24, 0x4d, 0x40,
+        ]),
+        Bytes::from_static(&[0x68, 0xcf, 0x01, 0xbc, 0xb2, 0x2c]),
+        Bytes::from_static(&[
+            0x65, 0x88, 0x84, 0x3a, 0x11, 0x8a, 0x00, 0x02, 0x0d, 0x31, 0xc0, 0x00, 0x94, 0x70,
+            0x00, 0x25, 0x27, 0x27, 0x27, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7,
+            0x80,
+        ]),
+        Bytes::from_static(&[0x41, 0x9a, 0x26, 0x28, 0x23]),
+        Bytes::from_static(&[
+            0x65, 0x88, 0x82, 0x0e, 0x84, 0x62, 0x80, 0x00, 0x83, 0x4c, 0x70, 0x00, 0x25, 0x1c,
+            0x00, 0x09, 0x49, 0xc9, 0xc9, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75,
+            0xe0,
+        ]),
+    ];
+
+    let first = annex_b(&nals[..3]);
+    let delta = annex_b(&nals[3..4]);
+    let temporary = annex_b(&[HIGH_8_BIT]);
+    let repeated = annex_b(&nals[1..2]);
+    let last = annex_b(&[nals[0].clone(), nals[4].clone()]);
+    for repeat in [false, true] {
+        let mut parts = vec![
+            (first.as_slice(), Some(BASE), None),
+            (delta.as_slice(), Some(BASE + 3600), None),
+            (temporary.as_slice(), None, None),
+        ];
+        if repeat {
+            parts.push((repeated.as_slice(), None, None));
+        }
+        parts.push((last.as_slice(), Some(BASE + 7200), None));
+        let wire = transport(stream_type::AVC, &parts);
+        let session = Inputs::from_bytes("suspended.ts", wire.into(), None).unwrap();
+
+        let mut slices = Vec::new();
+        for frame in session
+            .frames
+            .iter()
+            .filter(|frame| matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        {
+            let (_, body) = session
+                .avc_decoder_parameters(frame.id)
+                .unwrap()
+                .decoder_ebsp(0)
+                .unwrap();
+            assert_eq!(body, &nals[1][NalUnit::HEADER_LEN..]);
+            let slice = session.picture_references(frame.id).unwrap().slices[0].sub_unit_id;
+            slices.push(slice);
+        }
+        assert_eq!(slices.len(), 3);
+        let pps = session
+            .parameter_activation(slices[0])
+            .unwrap()
+            .pps
+            .unwrap();
+        check_owner(&session, pps, &nals[1], &slices);
+        let repeated = session
+            .frames
+            .iter()
+            .flat_map(|f| session.parameter_changes(f.id))
+            .filter(|c| c.kind == ParameterKind::Pps && c.outcome == ParameterOutcome::Unchanged)
+            .count();
+        assert_eq!(repeated, usize::from(repeat));
+        assert!(session.parameter_coverage().is_complete());
+    }
+}
+
 #[test]
 fn avc_repeated_pps_restores_slice_context_without_moving_its_declaration() {
     use codec_h264::sps::chroma_format_idc::ChromaFormatIdc;
 
     let units = first_picture(stream_type::AVC);
-    // The same SPS 0 as avc_cavlc.h264 with High profile's explicit 8-bit
-    // 4:2:0 format. Both IDRs decode to the same pixels in FFmpeg.
-    let high = Bytes::from_static(&[
-        0x67, 0x64, 0x00, 0x0a, 0xac, 0xb4, 0x21, 0x34, 0x20, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00,
-        0x00, 0x06, 0x41, 0xe2, 0x44, 0xd4,
-    ]);
+    let high = HIGH_8_BIT;
     let first = annex_b(&units);
     let update = annex_b(std::slice::from_ref(&high));
     let repeat = annex_b(&units[1..2]);

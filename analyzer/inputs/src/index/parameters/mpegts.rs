@@ -190,17 +190,27 @@ impl TsParameters {
                 .cloned()
                 .unwrap_or_default();
             timeline.apply(&mut next, at, ParameterPhase::InBand, change.effect);
-            let key = match change.effect {
+            let bytes = || read_ranges(&unit.ranges, read);
+            let applied = match change.effect {
                 ParameterEffect::Installed(key) => {
                     track.pending.insert(key, unit.unit);
-                    key
+                    bytes().map(|bytes| {
+                        track.install(&mut next, frame.codec == codecs::AVC, key, bytes)
+                    })
                 }
-                ParameterEffect::Unchanged(key) if track.needs_reparse(&next.sets, key) => key,
+                ParameterEffect::Unchanged(key) => {
+                    let Some(sets) = track.retry_picture(&mut next.sets, key) else {
+                        continue;
+                    };
+                    // A repeat may become parseable under the current SPS.
+                    // Only an installation can displace the original declaration.
+                    bytes().map(|bytes| {
+                        sets.observe_bytes(bytes);
+                    })
+                }
                 _ => continue,
             };
-            if let Ok(bytes) = read_ranges(&unit.ranges, read) {
-                track.install(&mut next, frame.codec == codecs::AVC, key, bytes);
-            } else {
+            if applied.is_err() {
                 unobserved = true;
                 track.clear();
                 next = ParameterSnapshot::default();
@@ -293,16 +303,20 @@ impl Track {
         self.waiting.clear();
     }
 
-    // An SPS can evict a parsed AVC PPS without changing the demuxer's
-    // bytes. A retransmission can restore it under the current SPS without
-    // claiming a new declaration. Deferred PPSs already retry on SPS arrival.
-    fn needs_reparse(&self, current: &VideoParameters, key: ParameterKey) -> bool {
+    // A deferred PPS already retries on SPS arrival. An installed but
+    // suspended PPS may also be retransmitted under a new chroma format.
+    fn retry_picture<'a>(
+        &self,
+        current: &'a mut VideoParameters,
+        key: ParameterKey,
+    ) -> Option<&'a mut AvcParameterSets> {
         let VideoParameters::Avc(sets) = current else {
-            return false;
+            return None;
         };
-        key.kind == ParameterKind::Pps
+        (key.kind == ParameterKind::Pps
             && !self.waiting.contains_key(&key.id)
-            && sets.decoder_ebsp(key.id).is_none()
+            && sets.decoder_ebsp(key.id).is_none())
+        .then(|| Arc::make_mut(sets))
     }
 
     // The demuxer owns declarations. The codec separately decides if enough
