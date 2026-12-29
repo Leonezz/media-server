@@ -14,7 +14,8 @@ use codec_av2::{
 };
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcApsType, VvcAssemblyPosition, VvcConfig,
-    VvcNalUnit, VvcNaluType, VvcRandomAccess, VvcSyntax, output::VvcPictureOutput,
+    VvcNalUnit, VvcNaluType, VvcRandomAccess, VvcSyntax, access::VvcPictureTimingContext,
+    output::VvcPictureOutput,
 };
 use wire_codec::{
     WireDecode,
@@ -184,6 +185,7 @@ pub struct AssemblyIndex {
     // Only changed or excluded physical units need a selection decision.
     // Rewrites keep the recipe, never a second copy of the media.
     vvc_projection: imbl::HashMap<SubUnitId, VvcProjection>,
+    vvc_timing: imbl::HashMap<SubUnitId, VvcPictureTimingContext>,
     requested_vvc_operating_point: Option<crate::VvcOperatingPoint>,
     // A malformed AU start has no committed FrameAssembly to recover later.
     vvc_missing_zero: imbl::HashSet<FrameId>,
@@ -315,6 +317,24 @@ impl AssemblyIndex {
     /// inspection always use the original recording.
     pub fn vvc_projection(&self, unit: SubUnitId) -> VvcProjection {
         self.vvc_projection.get(&unit).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn vvc_picture_timing(&self, unit: SubUnitId) -> Option<&VvcPictureTimingContext> {
+        self.vvc_timing.get(&unit)
+    }
+
+    // Bind only the input NALs. OLS extraction may rewrite scalable nesting
+    // and move the payload within the RBSP, even if its value is unchanged.
+    pub(crate) fn bind_vvc_timing<'a>(
+        &mut self,
+        units: impl Iterator<Item = SubUnitId>,
+        context: impl Fn(usize) -> Option<&'a VvcPictureTimingContext>,
+    ) {
+        self.vvc_timing.extend(
+            units
+                .enumerate()
+                .filter_map(|(i, id)| context(i).map(|timing| (id, timing.clone()))),
+        );
     }
 
     pub(crate) fn vvc_discarded(&self, unit: SubUnitId) -> bool {
@@ -1668,6 +1688,10 @@ fn missing_vvc_zero(draft: &mut IngestDraft, id: SubUnitId) {
 fn commit_vvc(draft: &mut IngestDraft, au: VvcAccessUnit<SubUnitId>, origins: &mut VvcOrigins) {
     let units = au.units();
     let group = units[0].1.0 as usize..units[units.len() - 1].1.0 as usize + 1;
+    draft
+        .container_configs
+        .video_assembly
+        .bind_vvc_timing(units.iter().map(|u| u.1), |i| au.picture_timing(i));
     commit_vvc_group(draft, au, group, origins);
 }
 

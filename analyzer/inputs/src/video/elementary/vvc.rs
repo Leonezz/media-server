@@ -181,7 +181,19 @@ pub(super) fn trace_unresolved(raw: Bytes) -> Trace {
     ))
 }
 
+fn timing_context<'a>(session: &'a AnalysisSession, unit: &SubUnit) -> Option<VvcNalContext<'a>> {
+    if nal_type(unit) != Some(VvcNaluType::PrefixSeiNut) {
+        return None;
+    }
+    assemblies(session)?
+        .vvc_picture_timing(unit.id)
+        .map(VvcNalContext::PictureTiming)
+}
+
 pub(super) fn trace_indexed(raw: Bytes, ctx: IndexedUnit<'_>) -> Trace {
+    if let Some(context) = timing_context(ctx.session, ctx.unit) {
+        return trace(VvcInspectedNal::inspect_bytes_with(raw, context));
+    }
     if !needed(ctx.unit) {
         return trace_unresolved(raw);
     }
@@ -247,13 +259,11 @@ pub(crate) fn trace_vvc_annex_b(
                                 ..frame.byte_range.start + range.end)
                 }
             };
-            if matches
-                && unit.frame_id == frame.id
-                && let Some(picture) = picture
-            {
-                return picture.context(unit);
+            if !verified || !matches || unit.frame_id != frame.id {
+                return VvcNalContext::Unresolved;
             }
-            VvcNalContext::Unresolved
+            timing_context(session, unit)
+                .unwrap_or_else(|| picture.map_or(VvcNalContext::Unresolved, |p| p.context(unit)))
         },
     ));
     (tree, error.or_else(|| resolved.err()))

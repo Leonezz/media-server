@@ -125,6 +125,102 @@ fn explicit_ols_uses_the_same_file_and_memory_reader_and_keeps_nonzero_layer_ids
 }
 
 #[test]
+fn vvc_picture_timing_uses_the_buffering_period_of_its_own_au_or_predecessor() {
+    use wire_codec::{BitHit, BitPos};
+    // VTM 24.0 inserts an emulation-prevention byte inside each 9-bit delay.
+    const DU: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-du.vvc");
+    let path = "pic_timing.pt_dpb_output_delay";
+    for options in [InputOptions::default(), selected("0:0")] {
+        let s = options
+            .open_source(source(DU), formats::VVC_ANNEX_B)
+            .unwrap();
+        for i in [3, 10] {
+            let unit = view(&s, EntityAnchor::SubUnit(SubUnitId(i)));
+            let packet = view(&s, EntityAnchor::Packet(PacketId(i)));
+            assert_eq!(unit.raw_bytes.as_ref(), &DU[208..218]);
+            let direct = unit.tree.find_by_path(path).unwrap();
+            assert_eq!(direct.value, SyntaxValue::UInt(0));
+            assert_eq!(direct.span.start, BitPos::new(5, 1));
+            assert_eq!(direct.span.end, BitPos::new(7, 2));
+            assert_eq!(direct.span.effective_bits, 9);
+            assert_eq!(unit.tree.ebsp_escapes, [6]);
+            assert_eq!(
+                unit.tree.node_at_bit(BitPos::new(7, 1)),
+                BitHit::Node(direct.id)
+            );
+            let nested = packet.tree.find_by_path(path).unwrap();
+            assert_eq!(nested.span, direct.span.shifted_bytes(4));
+        }
+    }
+
+    // The same payload after an unreadable replacement BP cannot borrow the
+    // old layout. The first timing record must remain inspectable.
+    let broken_bp = [0, 0, 0, 1, 0, 0xb9, 0, 1, 0x58, 0x80];
+    let sample = [&DU[..336], &broken_bp, &DU[336..]].concat();
+    let s = Inputs::from_bytes("cut.vvc", sample.into(), None).unwrap();
+    // Both copies are byte-identical. The layout is only meaningful at the
+    // first copy's original position, for the owning record.
+    let original = &s.sub_units[3];
+    let later = &s.sub_units[11];
+    for (target, range) in [
+        (targets::VVC_NALU, later.byte_range.clone()),
+        (
+            targets::ANNEX_B,
+            s.frame(later.frame_id).unwrap().byte_range.clone(),
+        ),
+    ] {
+        let unbound = analyzer_inputs::inspect::inspect_target_bytes(
+            &s,
+            target,
+            "other copy",
+            analyzer_inputs::ByteBacking::StreamSlice {
+                outer_range: range.clone(),
+                layer_range: range,
+            },
+            Some(original.frame_id),
+        )
+        .unwrap();
+        assert!(unbound.tree.find_by_path(path).is_none());
+    }
+    for (i, known) in [(3, true), (11, false)] {
+        let raw = view(&s, EntityAnchor::SubUnit(SubUnitId(i)));
+        assert_eq!(raw.raw_bytes.as_ref(), &DU[208..218]);
+        assert_eq!(raw.tree.find_by_path(path).is_some(), known);
+    }
+}
+
+#[test]
+fn vvc_picture_timing_in_a_promoted_message_retains_the_source_offsets() {
+    use wire_codec::BitPos;
+    // VTM grouped stream with nested BP and PT targeting OLS 0.
+    let bp = [
+        0, 0, 0, 1, 0, 0xb9, 133, 7, 0xb8, 0, 4, 0x80, 0, 0, 0xc8, 0x80,
+    ];
+    let pt = [0, 0, 0, 1, 0, 0xb9, 133, 5, 0xb8, 1, 2, 0, 0x20, 0x80];
+    let raw = [&GROUPED[..196], &bp, &pt, &GROUPED[196..642]].concat();
+    let s = selected("0:0")
+        .open_source(
+            ByteSource::from_bytes("ols.vvc", raw.into()),
+            formats::VVC_ANNEX_B,
+        )
+        .unwrap();
+    assert!(matches!(
+        assemblies(&s).unwrap().vvc_projection(SubUnitId(7)),
+        VvcProjection::Rewritten(_)
+    ));
+    let unit = view(&s, EntityAnchor::SubUnit(SubUnitId(7)));
+    assert_eq!(unit.raw_bytes.as_ref(), &pt[4..]);
+    let path = "pic_timing.pt_cpb_removal_delay_minus1";
+    let delay = unit.tree.find_by_path(path).unwrap();
+    assert_eq!(delay.span.start, BitPos::new(7, 0));
+    let packet = view(&s, EntityAnchor::Packet(PacketId(7)));
+    assert_eq!(
+        packet.tree.find_by_path(path).unwrap().span,
+        delay.span.shifted_bytes(4)
+    );
+}
+
+#[test]
 fn temporal_selection_resolves_the_inferred_vps_and_rejects_missing_sublayers() {
     let s = selected("0:3")
         .open_source(source(TEMPORAL), formats::VVC_ANNEX_B)

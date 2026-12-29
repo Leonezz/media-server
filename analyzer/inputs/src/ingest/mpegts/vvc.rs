@@ -513,10 +513,9 @@ impl VvcIndex {
             }) && records.frames.get(id).is_some_and(|rec| rec.epoch == epoch)
                 && draft.frames[id.0 as usize].track_id == track
         });
-        draft
-            .container_configs
-            .video_assembly
-            .bind_vvc_origins(&mut self.origins, unit, |i| logical[i]);
+        let assembly = &mut draft.container_configs.video_assembly;
+        assembly.bind_vvc_timing(logical.iter().copied(), |i| unit.picture_timing(i));
+        assembly.bind_vvc_origins(&mut self.origins, unit, |i| logical[i]);
         register_track(draft, track);
         let caps = draft
             .container_configs

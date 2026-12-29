@@ -895,6 +895,38 @@ mod tests {
     }
 
     #[test]
+    fn rtsp_vvc_picture_timing_keeps_the_original_nal_layout_across_aggregations() {
+        use analyzer_inputs::{EntityAnchor, ingest::elementary::assemblies, inspect_lineage_node};
+
+        const DU: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-du.vvc");
+        let units = wire_codec::nalu::find_annexb_nalu_ranges(DU)
+            .map(|(_, payload)| &DU[payload])
+            .collect::<Vec<_>>();
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=vtm\r\nt=0 0\r\na=control:*\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H266/90000\r\n\
+                   a=fmtp:96 level-id=64;sprop-sps=AHkACwJAgABAIECCNQBfRG6IRohCZGYTZWMECCeANFxERES+IiJdRERLuIiJckRES5YiIlzRERLniIit+T8v+X9S/uX8kv5ZfzS/nl/ES+oiX3ES+SIl8sRL5oiXzxENf9a1rWta1rWta1rcf2uxiQANu6ABm/zA9iE24AMNQAYagAw1ABhqABhqADDUAGGoAMNQgA==;sprop-pps=AIEAACBAggfy5CAb7IWWWAg=\r\n\
+                   a=control:video\r\n";
+        let s = capture_vvc_aggregations(sdp, &[&units[2..10], &units[10..]]);
+        let index = assemblies(&s).unwrap();
+        assert_eq!(index.frames().len(), 2);
+        for (picture, offset) in index.frames().iter().zip([1, 0]) {
+            let frame = s.frame(picture.record).unwrap();
+            assert_eq!(s.packets_of(frame.id).len(), 1);
+            let id = frame.sub_units[offset];
+            let stack = s.resolve_lineage(EntityAnchor::SubUnit(id));
+            let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+            assert_eq!(view.raw_bytes.as_ref(), &DU[208..218]);
+            let node = view
+                .tree
+                .find_by_path("pic_timing.pt_dpb_output_delay")
+                .unwrap();
+            assert_eq!(node.span.byte_range(), 5..8);
+            assert_eq!(node.span.effective_bits, 9);
+            assert_eq!(view.tree.ebsp_escapes, [6]);
+        }
+    }
+
+    #[test]
     fn rtsp_vvc_sdp_and_aggregation_keep_declared_sets_separate_from_coded_nals() {
         use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
         use wire_codec::WireEncode;

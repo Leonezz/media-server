@@ -166,6 +166,10 @@ impl<'a> Projection<'a> {
             self.history.clear();
             return Ok(());
         }
+        draft
+            .container_configs
+            .video_assembly
+            .bind_vvc_timing(group.iter().map(|u| u.1), |i| physical.picture_timing(i));
         let id = group
             .iter()
             .find(|(n, _)| n.header().nal_unit_type.is_vcl())

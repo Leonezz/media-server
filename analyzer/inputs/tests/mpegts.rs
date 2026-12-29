@@ -910,6 +910,49 @@ fn vvc_temporal_subset_loss_discards_both_queues_and_rebinds_the_recovered_idr()
 }
 
 #[test]
+fn vvc_picture_timing_follows_the_logical_nal_across_pes_boundaries() {
+    use mpegts_formats::stream_type;
+    use vvc_fixture::{BASE, transport};
+
+    // Split the PT immediately before its emulation-prevention byte. The
+    // second PT uses the first AU's BP, with a fresh physical NAL range.
+    const DU: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-du.vvc");
+    // H.222.0 needs an AU delimiter. Reuse the VTM IDR and P delimiters.
+    let head = [&vvc_fixture::VTM[..7], &DU[..214]].concat();
+    let tail = [&vvc_fixture::VTM[364..371], &DU[336..]].concat();
+    let wire = transport(
+        stream_type::VVC,
+        &[
+            (&head[..], Some(BASE), None),
+            (&DU[214..336], None, None),
+            (&tail[..], Some(BASE + 3_000), None),
+        ],
+    );
+    let path = "pic_timing.pt_dpb_output_delay";
+    let s = Inputs::from_bytes("du.ts", wire.into(), None).unwrap();
+    let frames = s
+        .frames
+        .iter()
+        .filter(|f| f.kind != FrameKind::Config)
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 2);
+    for (frame, i, offset) in [(frames[0], 4, 215), (frames[1], 1, 11)] {
+        let stack = s.resolve_lineage(EntityAnchor::Frame(frame.id));
+        let whole = inspect_lineage_node(&s, stack.slots[2].active_node().unwrap()).unwrap();
+        let node = &stack.slots[3].siblings[i];
+        let raw = inspect_lineage_node(&s, node).unwrap();
+        assert_eq!(raw.raw_bytes.as_ref(), &DU[208..218]);
+        let pt = raw.tree.find_by_path(path).unwrap();
+        assert_eq!(pt.span.effective_bits, 9);
+        assert_eq!(pt.span.byte_range(), 5..8);
+        assert_eq!(
+            whole.tree.find_by_path(path).unwrap().span,
+            pt.span.shifted_bytes(offset)
+        );
+    }
+}
+
+#[test]
 fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
     use analyzer_inputs::{
         codecs,
