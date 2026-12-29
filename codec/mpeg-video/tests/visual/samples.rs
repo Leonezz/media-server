@@ -1,5 +1,5 @@
 use super::{
-    END, GOV, USER,
+    END, GOV, OBJECT, SEQUENCE, USER,
     b_frames::{EARLY, FUTURE, LATE, bar},
     bidirectional::prefix,
     check,
@@ -11,7 +11,11 @@ use codec_mpeg_video::{
     VideoError,
     visual::{
         Context,
-        decode::{ComponentPlane::Luma, Direction, SampleDecoder},
+        access::Timeline,
+        decode::{
+            ComponentPlane::{Cb, Cr, Luma},
+            Decoder, Direction, SampleDecoder,
+        },
     },
 };
 
@@ -21,6 +25,32 @@ fn sample(parts: &[&[u8]]) -> Bytes {
 
 fn vol() -> Vec<u8> {
     rectangular_vol(8, 32, 16, false, false)
+}
+
+#[test]
+fn a_sequence_end_preserves_the_last_pictures_signal() {
+    let visual = syntax(0xb5, &[(1, 0), (4, 1), (1, 1), (3, 5), (1, 1), (1, 0)]);
+    let mut d = SampleDecoder::from_timeline(Timeline::default()).unwrap();
+    let last = d
+        .decode(
+            sample(&[SEQUENCE, &visual, OBJECT, &vol(), FIRST, END]),
+            || false,
+        )
+        .unwrap();
+    assert!(d.configuration().is_none());
+    let config = last.configuration().unwrap();
+    assert!(config.signal().unwrap().video_range);
+    let bare = Decoder::try_from(config.layer())
+        .unwrap()
+        .decode(FIRST, || false)
+        .unwrap();
+    assert!(bare.configuration().is_none());
+    for component in [Luma, Cb, Cr] {
+        assert!(
+            last.visible_rows(component)
+                .eq(bare.visible_rows(component))
+        );
+    }
 }
 
 #[test]
@@ -157,6 +187,19 @@ fn leading_b_uses_the_new_group_second_including_at_midnight() {
             // A seek to the I can bypass a leading B even with no past.
             let mut cold = SampleDecoder::default();
             cold.advance_references(entry, || false).unwrap();
+            let mut late = bits.clone();
+            for tick in [2, 3] {
+                late[3] = (3, tick);
+                let error = cold
+                    .advance_references(sample(&[&syntax(0xb6, &late), END]), || false)
+                    .unwrap_err();
+                assert_eq!(
+                    yams_diagnostics::Diagnostic::diagnostic(&error)
+                        .unwrap()
+                        .code(),
+                    "mpeg_video.invalid"
+                );
+            }
             cold.advance_references(sample(&[&b]), || false).unwrap();
             bar(&cold.decode(sample(&[FUTURE]), || false).unwrap(), 2);
         }
@@ -303,7 +346,18 @@ fn group_only_restart_keeps_the_period_until_a_vol_is_sent() {
             d.advance_references(raw.clone(), || false).unwrap();
         }
         let gov = group(0, 0, 0, closed, broken);
+        assert!(
+            d.advance_references(sample(&[&gov, &i[..i.len() - 1]]), || false)
+                .is_err()
+        );
+        d.decode(first[2].clone(), || false).unwrap();
         d.advance_references(sample(&[&gov, &i]), || false).unwrap();
+        assert!(matches!(
+            d.decode(first[2].clone(), || false),
+            Err(VideoError::MissingReference {
+                direction: Direction::Forward
+            })
+        ));
         d.advance_references(syntax(0xb6, &p).into(), || false)
             .unwrap();
         // Recomputing Tframe at B7 would collapse B7 and P8 after rounding.
@@ -336,4 +390,71 @@ fn reconstruction_errors_keep_the_original_sample_unit_and_reason() {
             .contains(&format!("index=3 offset={}", prefix.len()))
     );
     assert_eq!(report.code(), "mpeg_video.invalid");
+}
+
+#[test]
+fn random_access_at_later_intra_uses_the_first_b_period_of_the_layer() {
+    // At 8 Hz the first pair has B at 1, the next has B at 6, two
+    // ticks after the new I. Both field directions depend on Tframe.
+    let vol = rectangular_vol(8, 32, 16, true, false);
+    let mut p = predictive::prefix(1, true);
+    p[3] = (3, 3);
+    p.extend([(4, 7), (1, 1), (2, 2), (5, 0b10011), (5, 0b10011), (1, 1)]);
+    let mut b = prefix(1, 1, true, 3);
+    b.push((1, 1));
+    let first = [
+        sample(&[FIELD_STEP]),
+        Bytes::from(syntax(0xb6, &p)),
+        Bytes::from(syntax(0xb6, &b)),
+    ];
+    let mut i = FIELD_STEP.to_vec();
+    i[4] |= 4 << 1;
+    p[3] = (3, 7);
+    b[3] = (3, 6);
+    let second = [
+        Bytes::from(i),
+        Bytes::from(syntax(0xb6, &p)),
+        Bytes::from(syntax(0xb6, &b)),
+    ];
+
+    let mut linear = SampleDecoder::from_config(vol.into()).unwrap();
+    let mut timeline = Timeline::from(linear.configuration().unwrap().clone());
+    for raw in &first {
+        let context = timeline.configuration().unwrap().context();
+        timeline.advance(&check(raw, context).0).unwrap();
+        linear.decode(raw.clone(), || false).unwrap();
+    }
+    let mut closed =
+        SampleDecoder::from_configuration(timeline.configuration().unwrap().clone()).unwrap();
+    for raw in &first {
+        closed.advance_references(raw.clone(), || false).unwrap();
+    }
+    let mut seek = SampleDecoder::from_timeline(timeline).unwrap();
+    assert!(matches!(
+        seek.decode(first[1].clone(), || false),
+        Err(VideoError::MissingReference {
+            direction: Direction::Forward
+        })
+    ));
+    assert!(matches!(
+        seek.advance_references(sample(&[&first[2], END]), || false),
+        Err(VideoError::MissingReference {
+            direction: Direction::Backward
+        })
+    ));
+    for (index, raw) in second.iter().enumerate() {
+        let a = linear.decode(raw.clone(), || false).unwrap();
+        // Closed GOV without a new VOL retires references, keeps Tframe.
+        let block = if index == 0 {
+            sample(&[&group(0, 0, 0, true, false), raw])
+        } else {
+            raw.clone()
+        };
+        let c = closed.decode(block, || false).unwrap();
+        let b = seek.decode(raw.clone(), || false).unwrap();
+        for component in [Luma, Cb, Cr] {
+            assert!(a.visible_rows(component).eq(c.visible_rows(component)));
+            assert!(a.visible_rows(component).eq(b.visible_rows(component)));
+        }
+    }
 }

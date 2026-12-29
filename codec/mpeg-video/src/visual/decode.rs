@@ -13,6 +13,7 @@ mod texture;
 use super::{
     CodedPlane, CodingType, Layer, Plane,
     access::Configuration,
+    clock::Origin,
     picture::{Combined, Macroblock, MacroblockType, Picture, Texture},
     plane::Prefix,
 };
@@ -24,7 +25,7 @@ use crate::{
 use bidirectional::Bidirectional;
 use bytes::Buf;
 use compensation::Prediction;
-use history::{Colocated, History, Origin, Update, Vectors};
+use history::{Colocated, History, Update, Vectors};
 use motion::LumaPrecision;
 use prediction::Predictors;
 use quant::Quantiser;
@@ -69,7 +70,7 @@ impl TryFrom<&Layer> for Decoder {
             } else {
                 LumaPrecision::Half
             },
-            history: History::new(rect.layer.timing.vop_time_increment_resolution),
+            history: History::new(context.resolution()),
         })
     }
 }

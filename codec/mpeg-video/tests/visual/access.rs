@@ -1,7 +1,7 @@
 use super::*;
 use codec_mpeg_video::{
     VideoError,
-    visual::access::{AccessUnit, Configuration},
+    visual::access::{AccessUnit, Configuration, Timeline},
 };
 
 fn configuration(raw: &[u8]) -> Configuration {
@@ -48,6 +48,7 @@ fn repeated_headers_preserve_the_open_group_but_closed_or_broken_groups_reset_it
             let gov = plan.group().unwrap();
             assert_eq!(gov.closed_gov, flags & 2 != 0);
             assert_eq!(gov.broken_link, flags & 1 != 0);
+            assert!(!plan.configuration_changed());
             assert_eq!(plan.resets_references(), flags != 0);
             assert_eq!(plan.starts_layer(), !leading.is_empty());
             assert_eq!(plan.next_configuration(), Some(&previous));
@@ -78,6 +79,7 @@ fn switching_object_or_layer_identity_resets_even_with_the_same_layout() {
         let headers = check(&[&prefix[..], I].concat(), previous.context()).0;
         let plan = AccessUnit::plan(&headers, Some(&previous)).unwrap();
         assert!(plan.resets_references());
+        assert!(plan.configuration_changed());
         assert_ne!(plan.configuration(), &previous);
         assert_eq!(plan.configuration().combined(), previous.combined());
     }
@@ -341,4 +343,42 @@ fn an_inherited_context_cannot_hide_out_of_order_configuration_headers() {
             })
         ));
     }
+}
+
+#[test]
+fn a_failed_sample_cannot_update_or_clear_the_indexed_clock() {
+    let mut state = Timeline::default();
+    let first = check(&[VOL, I].concat(), Context::default()).0;
+    let plan = state.advance(&first).unwrap();
+    assert!(plan.starts_layer());
+    let ctx = plan.configuration().context();
+    assert_eq!(state.configuration(), Some(plan.configuration()));
+    let future = check(P, ctx).0;
+    assert!(!state.advance(&future).unwrap().starts_layer());
+    let old = state.clone();
+    let mut late = B.to_vec();
+    late[4] = 0x93; // same tick as the P
+    let headers = check(&[&late, END].concat(), ctx).0;
+    assert!(matches!(
+        state.advance(&headers),
+        Err(VideoError::Invalid {
+            field: "b_vop_time",
+            value: 3
+        })
+    ));
+    assert_eq!(state, old);
+    let uncoded = syntax(0xb6, &[(2, 2), (1, 0), (1, 1), (4, 1), (1, 1), (1, 0)]);
+    let headers = check(&[&uncoded, END].concat(), ctx).0;
+    assert!(matches!(
+        state.advance(&headers),
+        Err(VideoError::Unsupported {
+            field: "vop_coded",
+            value: 0
+        })
+    ));
+    assert_eq!(state, old);
+    state.advance(&check(B, ctx).0).unwrap();
+    assert_ne!(state, old);
+    state.advance(&check(&[I, END].concat(), ctx).0).unwrap();
+    assert_eq!(state, Timeline::default());
 }

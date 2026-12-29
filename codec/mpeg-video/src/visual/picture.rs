@@ -110,6 +110,10 @@ impl Combined {
         )
     }
 
+    pub(super) fn resolution(self) -> super::Resolution {
+        self.layout.resolution
+    }
+
     pub fn dimensions(self) -> (u16, u16) {
         self.size
     }

@@ -1,13 +1,13 @@
 //! One externally bounded sample at a time. Bind the entire prefix and
 //! suffix before reconstruction. A failed sample cannot activate a VOL,
 //! discard the previous group, or end the sequence.
-use super::{DecodedFrame, Decoder, FrameSource, history::Origin};
+use super::{DecodedFrame, Decoder, FrameSource, History};
 use crate::{
     VideoError, VideoResult,
-    error::unsupported,
     visual::{
         CodingType, Context, Headers,
-        access::{AccessUnit, Configuration},
+        access::{AccessUnit, Configuration, Timeline},
+        clock::Origin,
     },
 };
 use bytes::Bytes;
@@ -44,9 +44,23 @@ impl SampleDecoder {
         Self::from_configuration(Configuration::from_headers(&headers)?)
     }
 
+    /// Initialize at the beginning of a layer, before any timing history.
     pub fn from_configuration(configuration: Configuration) -> VideoResult<Self> {
         Ok(Self {
             active: Some(Active::new(configuration)?),
+        })
+    }
+
+    /// Resume from an indexed boundary. Reference times are available for
+    /// field prediction, but reference pictures still require replay from I.
+    pub fn from_timeline(timeline: Timeline) -> VideoResult<Self> {
+        let Some((configuration, clock)) = timeline.0 else {
+            return Ok(Self::default());
+        };
+        let mut active = Active::new(configuration)?;
+        active.decoder.history = History::from_clock(clock);
+        Ok(Self {
+            active: Some(active),
         })
     }
 
@@ -100,10 +114,7 @@ impl SampleDecoder {
             .map(Configuration::context)
             .unwrap_or_default();
         let headers = Headers::decode_with_exact(raw.clone(), context)?;
-        let unit = AccessUnit::plan(&headers, self.configuration())?;
-        if unit.plane().coded.is_none() {
-            return Err(unsupported("vop_coded", 0u8));
-        }
+        let unit = AccessUnit::for_replay(&headers, self.configuration())?;
 
         let mut replacement = unit
             .configuration_changed()
