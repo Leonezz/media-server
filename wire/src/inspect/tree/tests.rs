@@ -331,3 +331,33 @@ fn opaque_ranges_preserve_physical_ownership_without_claiming_interpretation() {
         }
     }
 }
+
+#[test]
+fn an_empty_or_failed_opaque_read_owns_no_bits() {
+    #[derive(crate::WireSchema)]
+    #[wire(local, doc = "Record with an optional extension and required tail.")]
+    #[wire_transient(extension, local, domain = Opaque, doc = "Optional extension bytes.")]
+    #[wire_opaque(tail, local, doc = "Required tail bytes.")]
+    struct Record;
+    let mut reader = InspectByteReader::new_root(Record::SCHEMA.root, Bytes::new());
+    assert!(reader.bytes(Record::F.extension, 0).unwrap().is_empty());
+    let result = reader.bytes(Record::F.tail, 1);
+    let report = reader.finish(result);
+    assert!(matches!(
+        report.parsed,
+        Err(WireCodecError::UnexpectedEof { .. })
+    ));
+    for (path, status) in [
+        ("extension", NodeStatus::Ok),
+        ("tail", NodeStatus::Truncated),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.status, status);
+        assert_eq!(node.span.effective_bits, 0);
+        assert!(!node.is_opaque());
+    }
+    let coverage = report.tree.coverage();
+    assert!(!coverage.root_ok);
+    assert_eq!(coverage.opaque_ranges, 0);
+    assert!(!report.tree.is_partial());
+}

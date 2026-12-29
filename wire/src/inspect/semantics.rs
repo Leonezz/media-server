@@ -63,6 +63,24 @@
 //! }
 //! ```
 //!
+//! Even a valid code table cannot be attached to a numeric measurement.
+//!
+//! ```compile_fail
+//! # static EXAMPLE: wire_codec::Spec = wire_codec::Spec {
+//! #     publisher: wire_codec::Publisher::Other("Test"), id: "Codes", edition: "1",
+//! #     title: "Example codes", url: None, kind: wire_codec::DocumentKind::Specification,
+//! # };
+//! #[derive(wire_codec::InspectLabel)]
+//! #[inspect(table = "demo.code")]
+//! enum Code { First = 1 }
+//! #[derive(wire_codec::WireSchema)]
+//! #[wire(spec = EXAMPLE)]
+//! struct Header {
+//!     #[wire(domain = Numeric, values = Code, doc = "Clock ticks.")]
+//!     ticks: u32,
+//! }
+//! ```
+//!
 //! Overlapping ranges are invalid even if no consumer queries the table.
 //!
 //! ```compile_fail

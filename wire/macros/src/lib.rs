@@ -358,8 +358,9 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///     IDs default to the wire name. Disambiguate roots sharing a path in one crate
 ///     and fields sharing a display name in one definition with explicit `id` values.
 ///   - `#[wire(spec = path::SPEC, syntax = "5.1", semantics = "5.2")]`
-///   - Fields and roots may declare `clause`, `constraint`, `note` or `values = MyEnum`.
-///     A scalar field may declare a shared measure such as `quantity = PayloadBytes`.
+///   - Fields and roots may declare `clause`, `constraint` or `note`.
+///     Roots and structural scopes have no value domain. Scalar fields may bind
+///     either a code table (`values = MyEnum`) or a measure (`quantity = PayloadBytes`).
 ///     `values = T`, `quantity = Q` and `wire_opaque` imply Code, Numeric and Opaque.
 ///     Use `domain = Negotiated` for a session binding, even with a static table,
 ///     or declare `domain = Code`, `Numeric` or `Opaque` without a redundant table.
@@ -1023,8 +1024,22 @@ mod tests {
                 struct S;
             ),
             parse_quote!(
+                #[wire(spec = A, quantity = PayloadBytes)]
+                struct S;
+            ),
+            parse_quote!(
                 #[wire(spec = A)]
                 #[wire_scope(x, domain = Numeric, doc = "Group.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_scope(x, quantity = PayloadBytes, doc = "Group.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_computed(x, quantity = PayloadBytes, values = V, doc = "Derived size.")]
                 struct S;
             ),
             parse_quote!(

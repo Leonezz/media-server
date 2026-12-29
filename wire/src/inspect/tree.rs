@@ -151,11 +151,13 @@ impl SyntaxNode {
         self.desc.role
     }
 
-    /// Only a nonempty uninterpreted range makes coverage partial. An empty
-    /// extension or a field that failed before reading any data owns no bits.
+    /// Opaque content can be stored, transient or declared with `wire_opaque`.
+    /// An empty extension or a failed read with no available bits owns no range.
     #[inline]
     pub const fn is_opaque(&self) -> bool {
-        matches!(self.role(), FieldRole::Opaque) && self.span.effective_bits > 0
+        self.span.effective_bits > 0
+            && (matches!(self.role(), FieldRole::Opaque)
+                || matches!(self.desc.semantics.domain, Some(crate::ValueDomain::Opaque)))
     }
 
     #[inline]
@@ -682,7 +684,8 @@ impl fmt::Display for SyntaxTree {
             }
             if node.desc.role == FieldRole::Transient {
                 f.write_str(" [transient]")?;
-            } else if node.is_opaque() {
+            }
+            if node.is_opaque() {
                 f.write_str(" [opaque]")?;
             }
             if node.status != NodeStatus::Ok {

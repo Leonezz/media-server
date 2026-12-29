@@ -233,6 +233,48 @@ fn domains_follow_declarations_even_when_types_and_units_match() {
 }
 
 #[test]
+fn audit_and_derive_reject_tables_outside_code_and_negotiated_domains() {
+    let file: syn::File = syn::parse_quote! {
+        #[derive(WireSchema)]
+        #[wire(spec = A, values = Codes)]
+        struct Root;
+
+        #[derive(WireSchema)]
+        #[wire(spec = A)]
+        #[wire_scope(group, values = Codes, doc = "Field group.")]
+        struct Group;
+
+        #[derive(WireSchema)]
+        #[wire(spec = A, variant_scopes)]
+        enum Payload {
+            #[wire(values = Codes, doc = "Audio data.")]
+            Audio,
+        }
+
+        #[derive(WireSchema)]
+        #[wire(spec = A)]
+        struct Clock {
+            #[wire(domain = Numeric, values = Codes, doc = "Clock ticks.")]
+            ticks: u32,
+        }
+
+        #[derive(WireSchema)]
+        #[wire(spec = A)]
+        #[wire_transient(size, values = Codes, quantity = PayloadBytes, doc = "Payload size.")]
+        struct Count;
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert_eq!(audit.problems.len(), file.items.len());
+    assert!(audit.categories.is_empty());
+    for (item, problem) in file.items.iter().zip(audit.problems) {
+        let input: syn::DeriveInput = syn::parse2(quote!(#item)).unwrap();
+        let error = super::expand_wire_schema(&input).unwrap_err();
+        assert_eq!(problem, format!("example.rs::{}: {error}", input.ident));
+    }
+}
+
+#[test]
 fn audit_distinguishes_local_metadata_from_missing_evidence() {
     let file: syn::File = syn::parse_quote! {
         #[derive(WireSchema)]
