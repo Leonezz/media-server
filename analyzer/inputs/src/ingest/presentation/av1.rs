@@ -4,6 +4,7 @@ use std::sync::Arc;
 use super::*;
 use crate::{
     SubUnit, SubUnitKind,
+    ingest::av1::PictureSize,
     presentation::{PictureId, PictureLayer},
 };
 use codec_av1::{
@@ -80,6 +81,8 @@ fn group_end(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Av1 {
     sequences: HashMap<ConfigurationId, Arc<Av1SequenceHeader>>,
+    // Store changes only. A header-less picture ends the preceding run.
+    sizes: imbl::OrdMap<PictureId, Option<PictureSize>>,
     sequence: Option<Arc<Av1SequenceHeader>>,
     slots: [Option<Slot>; 8],
     previous_frame_id: Option<u16>,
@@ -144,6 +147,15 @@ impl Av1 {
 }
 
 impl Producers<Av1> {
+    pub(crate) fn picture_size(&self, track: TrackId, id: PictureId) -> Option<PictureSize> {
+        self.tracks
+            .get(&track)?
+            .algorithm
+            .sizes
+            .get_prev(&id)
+            .and_then(|(_, size)| *size)
+    }
+
     pub(crate) fn sequence(
         &self,
         track: TrackId,
@@ -511,6 +523,14 @@ impl RecordProducer<'_, Av1> {
         // incomplete tile group must not become the previous picture.
         self.state.previous_frame_id = picture.frame_id;
         let id = self.graph.complete(action, layer, picture.show).id;
+        let size = picture.header.as_ref().map(|h| PictureSize {
+            decoded: [h.upscaled_width, h.height],
+            render: [h.render_width, h.render_height],
+        });
+        let sizes = &mut self.state.sizes;
+        if sizes.get_max().and_then(|(_, previous)| *previous) != size {
+            sizes.insert(id, size);
+        }
         self.state.refresh_with_header(
             picture.refresh,
             Reference {
