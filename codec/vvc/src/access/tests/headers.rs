@@ -124,6 +124,81 @@ fn subpictures(in_pps: bool, multiple: bool, second_id: u64) -> Vec<VvcNalUnit> 
 }
 
 #[test]
+fn an_unhinted_irap_uses_the_complete_slice_grid() {
+    use wire_codec::WireEncode;
+    // VTM 24.0 vtm-slices-cra.vvc. Both changes preserve the original
+    // CABAC data and three-plane picture hashes. Allow inter in the IDR
+    // PH but write sh_slice_type = I in both SHs. The CRA infers I.
+    let stream =
+        VvcAnnexB::decode_exact(include_bytes!("../../../tests/vtm-slices-cra.vvc").as_slice())
+            .unwrap();
+    let mut nals: Vec<_> = stream.units()[..12].iter().map(|n| n.nal.clone()).collect();
+    nals[2] = nal(PhNut, &[0x38, 0, 0x40]);
+    for (slice, first) in nals[3..5].iter_mut().zip([0x18, 0x58]) {
+        *slice = edited(slice, |p| {
+            p[..5].copy_from_slice(&[first, 0x27, 0x16, 0x59, 0x78])
+        });
+    }
+    nals[8] = nal(PhNut, &[0x11, 2]);
+    let idr = VvcAccessUnit::try_new(None, nals[..6].to_vec()).unwrap();
+    let cra = VvcAccessUnit::try_new(None, nals[6..].to_vec()).unwrap();
+    for (au, key) in [(&idr, true), (&cra, false)] {
+        inspect(au);
+        assert_eq!(au.picture_header().prefix.ph_gdr_pic_flag, None);
+        assert_eq!(au.picture_header().prefix.ph_inter_slice_allowed_flag, key);
+        assert!(
+            au.slices()
+                .iter()
+                .all(|s| s.sh_slice_type == key.then_some(VvcSliceType::I))
+        );
+        assert_eq!(au.is_random_access(), key);
+        assert_eq!(au.can_start_stream(), key);
+        assert!(au.is_decoding_refresh());
+        let batch = crate::output::VvcOutputOrder::default()
+            .observe(au, ())
+            .unwrap();
+        assert!(batch.reset && !batch.skipped_rasl);
+        #[cfg(feature = "decode")]
+        {
+            use crate::decode::{Decoder, HashCheck, HashMethod};
+            let picture = Decoder::default().decode(au).unwrap().unwrap();
+            assert!(picture.hash_checks().eq([HashCheck::Compared {
+                method: HashMethod::Md5,
+                y: true,
+                chroma: Some([true, true]),
+            }]));
+        }
+    }
+
+    // Completing the grid with P or B fails at the actual second SH.
+    let ctx = VvcNalContext::Picture {
+        config: idr.config(),
+        picture_header: Some(idr.picture_header()),
+    };
+    let mut reader = VvcAccessUnitAssembler::default();
+    for (byte, width) in [(0x50, 3), (0x60, 1)] {
+        for (index, n) in nals[..4].iter().enumerate() {
+            assert!(reader.push(n.clone(), index).unwrap().is_none());
+        }
+        let bad = edited(&nals[4], |p| p[0] = byte);
+        let report = VvcInspectedNal::inspect_bytes_with(bad.encode_to_bytes().unwrap(), ctx);
+        let error = reader.push(bad, 4).unwrap_err();
+        assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+        let field = report.tree.find_by_path("sh_slice_type").unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(
+            (field.span.start.to_wire_bits(), field.span.effective_bits),
+            (18, width)
+        );
+        assert_eq!(
+            report.tree.node_at_bit(field.span.start),
+            BitHit::Node(field.id)
+        );
+        assert!(reader.finish().unwrap().is_none());
+    }
+}
+
+#[test]
 fn mixed_subpictures_never_promote_a_partial_idr_to_random_access() {
     let mut nals = subpictures(false, false, 1);
     nals[1] = edited(&nals[1], |b| b[1] |= 0x20);

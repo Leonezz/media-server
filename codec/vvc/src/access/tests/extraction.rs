@@ -853,6 +853,33 @@ fn a_partial_idr_becomes_a_refresh_au_only_in_the_selected_ols() {
             );
             assert_eq!(*tag.original(), 15);
             assert_eq!(matches!(tag, VvcExtractionSource::Rewritten(_)), refresh);
+            let last = &pictures[1];
+            assert_eq!(last.can_start_stream(), refresh);
+            assert_eq!(last.is_decoding_refresh(), refresh);
+            if refresh {
+                // The selected IDR carries no parameters of its own.
+                let units = last.clone().into_nals();
+                assert!(VvcAccessUnit::try_new(None, units.clone()).is_err());
+                let mut cold = VvcAccessUnitAssembler::with_config(pictures[0].config().clone())
+                    .with_operating_point(last.operating_point());
+                for unit in units {
+                    assert!(cold.push(unit, ()).unwrap().is_none());
+                }
+                let cold = cold.finish().unwrap().unwrap();
+                assert_eq!(cold, last.clone().without_sources());
+                let batch = crate::output::VvcOutputOrder::default()
+                    .observe(&cold, ())
+                    .unwrap();
+                assert!(batch.reset);
+                assert_eq!(batch.poc, 1);
+                #[cfg(feature = "decode")]
+                assert!(
+                    crate::decode::Decoder::default()
+                        .decode(&cold)
+                        .unwrap()
+                        .is_some()
+                );
+            }
             #[cfg(feature = "decode")]
             {
                 let mut decoder = crate::decode::Decoder::default();

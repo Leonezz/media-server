@@ -1176,6 +1176,22 @@ fn suffix_aps_is_available_only_to_later_pictures() {
     assert!(fresh.required_suffix_aps().next().is_none());
     assert!(fresh.can_start_stream());
     assert!(!dependent.can_start_stream());
+    // Same embedded IDR with ph_gdr_or_irap_pic_flag cleared, the
+    // inferred GDR flag omitted and SH byte alignment adjusted.
+    let mut bare = dependent.clone().into_nals();
+    bare[4] = edited(&bare[4], |p| {
+        p[..6].copy_from_slice(&[0x88, 4, 0xa9, 0xe0, 0x37, 0xc0])
+    });
+    let bare = VvcAccessUnit::try_new(Some(after.clone()), bare).unwrap();
+    assert!(bare.is_random_access() && bare.is_decoding_refresh());
+    assert!(bare.required_suffix_aps().eq([&suffix]));
+    assert!(!bare.can_start_stream());
+    assert!(!VvcSuffixHistory::default().advance(&bare));
+    #[cfg(feature = "decode")]
+    assert!(matches!(
+        crate::decode::Decoder::default().decode(&bare),
+        Err(crate::decode::DecodeError::MissingReference)
+    ));
     let mut history = VvcSuffixHistory::default();
     assert!(!history.advance(&dependent));
     assert!(history.advance(&first));

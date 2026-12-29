@@ -441,12 +441,11 @@ impl<T> VvcAccessUnit<T> {
     pub fn random_access(&self) -> VvcRandomAccess {
         self.picture.random_access()
     }
-    /// A complete, configuration-bound IDR explicitly signalled by the PH.
-    /// This is a structural classification, not proof of a successful pixel decode.
+    /// A complete, configuration-bound IDR with only I slices. Under
+    /// §§3.72 and 7.4.3.8 the PH may leave IRAP status unspecified and
+    /// allow inter slices even when all actual slices are intra.
     pub fn is_random_access(&self) -> bool {
         self.random_access() == VvcRandomAccess::Idr
-            && self.picture_header().prefix.ph_gdr_pic_flag == Some(false)
-            && !self.picture_header().prefix.ph_inter_slice_allowed_flag
             && self
                 .slices()
                 .iter()
@@ -466,7 +465,7 @@ impl<T> VvcAccessUnit<T> {
     pub fn is_decoding_refresh(&self) -> bool {
         match self.random_access() {
             VvcRandomAccess::Idr => self.is_random_access(),
-            VvcRandomAccess::Cra => self.picture_header().prefix.ph_gdr_pic_flag == Some(false),
+            VvcRandomAccess::Cra => true,
             VvcRandomAccess::Gdr => self.picture_header().ph_recovery_poc_cnt.is_some(),
             VvcRandomAccess::None => false,
         }
