@@ -286,21 +286,25 @@ fn each_slice_checks_its_own_last_cabac_byte_before_committing_any_region() {
     }
 }
 
-// VTM 24.0, CTU32 with WPP, two 64x64 pictures and two 32x32 pictures
-// in alternating order. POC 2 mixes the scaled POC 1 and native POC 0
-// in both lists. POC 3 predicts from POC 2 through both active slots.
-// The 4:2:0 stream splits one tile into strips. In 4:4:4 each slice
-// covers a complete tile column with its own pair of WPP subsets.
+// VTM 24.0, CTU32, alternating full and half dimensions. POC 2
+// mixes the scaled POC 1 and native POC 0 in both lists. POC 3
+// predicts from POC 2. In 4:2:0 the slices split a single tile
+// into strips. In 4:4:4 each slice covers a complete tile column.
+// With WPP the full pictures are 64x64. Without WPP the 112x112
+// pictures have 1+2+1 CTU rows or columns with partial edge CTUs.
 const RPR_STRIPS: &[u8] = include_bytes!("../vtm-rpr-wpp-strips.vvc");
 const RPR_COLUMNS: &[u8] = include_bytes!("../vtm-act-rpr-wpp-slices.vvc");
+const RPR_UNEVEN_STRIPS: &[u8] = include_bytes!("../vtm-rpr-strips.vvc");
+const RPR_UNEVEN_COLUMNS: &[u8] = include_bytes!("../vtm-act-rpr-columns.vvc");
 
 #[test]
-fn wavefront_slices_keep_their_reference_scales_and_cabac_origins() {
-    for (stream, offsets, act, trace, digests) in [
+fn slices_keep_their_reference_scales_and_cabac_origins() {
+    for (stream, wpp, offsets, act, trace, digests) in [
         (
             RPR_STRIPS,
-            [None, None],
-            false,
+            true,
+            &[None, None][..],
+            "0000",
             "1e754cd41b8a958d38cc14c23e1b3841f20d9888cb6cd62a574beb8fae7773f9",
             [
                 "500f4756f2d3bfceefa01dec6d4074d9adb4e48d83adaaf1faf71c7dbb158222",
@@ -311,8 +315,9 @@ fn wavefront_slices_keep_their_reference_scales_and_cabac_origins() {
         ),
         (
             RPR_COLUMNS,
-            [Some(15), Some(2)],
             true,
+            &[Some(15), Some(2)],
+            "1111",
             "c462b19c78dcbc9c3278f6d3f0f31edc64ee9c1111ae4f8516a162455d9ec683",
             [
                 "7c51de247f0943bcdb61765f04119ce5c176435256d2a7dda30ea505815c383e",
@@ -321,11 +326,44 @@ fn wavefront_slices_keep_their_reference_scales_and_cabac_origins() {
                 "313030c718f9bc2fe25e4a78a8910cbab71320047993376de60b20ff1d5c0753",
             ],
         ),
+        (
+            RPR_UNEVEN_STRIPS,
+            false,
+            &[None; 3],
+            "0000000000000000000000",
+            "46a9f1dd91fe9c6699d5610c7a539f310c4f018891bd73f01f7f861440486c8f",
+            [
+                "769a468309559ad121a63b29b3bed8216e9229dd2ffb89bc70019308f66585f0",
+                "5b4c89b438efee5b9450d7fc279e20c54f848752eae6cf32c9af9ed3379f1169",
+                "1cc0fc1a474f924e7c68bd8ee95c3018bd7cab4dc3d2831c7efb1210fd5e9e45",
+                "47d36f9372bd59836c8832f354c1a0c3e02271a0c46bc831e46685c335843ac5",
+            ],
+        ),
+        (
+            RPR_UNEVEN_COLUMNS,
+            false,
+            &[None; 3],
+            "1100011111100000000000",
+            "5c764eb9a907b13690a9dbe3d127a38969a3aaf7e2a48d32285220960d5cd321",
+            [
+                "aeadd3823744bcfb8e5db4c405c7ce8fd1e43be4014eb65c3f1afa85159cae58",
+                "f499888bce99922e0e34287783e32609820665024b1fcdb7470141e7eebe05dc",
+                "605204706d2a874835d762ca3d0c34a4724e5de3ccff8b716a835cfe5b3ca475",
+                "2a15af6e65841a0fcb62dd724cb5121ca9f44369434d746cb44a61ff3f917d5a",
+            ],
+        ),
     ] {
         let pictures = check_rows(stream, &[], trace, digests);
         let stripped = without_suffix_sei_from(stream, 0);
         let slices = stripped[2].slices();
-        assert_eq!(slices.len(), 2);
+        let format = stripped[2]
+            .config()
+            .sequence()
+            .prefix
+            .sample_format
+            .unwrap();
+        assert_eq!(format.sps_entropy_coding_sync_enabled_flag, wpp);
+        assert_eq!(slices.len(), offsets.len());
         for (slice, offset) in slices.iter().zip(offsets) {
             assert_eq!(
                 slice.controls.sh_entry_point_offset_minus1,
@@ -333,7 +371,12 @@ fn wavefront_slices_keep_their_reference_scales_and_cabac_origins() {
             );
         }
         let map = pictures[2].block_map().unwrap();
-        assert!(map.units().iter().all(|cu| cu.cu_act_enabled_flag == act));
+        assert!(
+            map.units()
+                .iter()
+                .map(|cu| b'0' + u8::from(cu.cu_act_enabled_flag))
+                .eq(act.bytes())
+        );
         let mut decoder = Decoder::with_block_maps(256 * 1024);
         for (i, au) in stripped.iter().enumerate() {
             let pic = if i == 3 {
@@ -363,15 +406,31 @@ fn a_bad_resampled_slice_cannot_supply_the_next_picture() {
             "byte_alignment_bit_equal_to_zero",
         );
     }
-    for (stream, edit, end) in [(RPR_COLUMNS, 322, 4), (RPR_STRIPS, 330, 12)] {
+    let zero = "rbsp_alignment_zero_bit";
+    let stop = "rbsp_stop_one_bit";
+    for (stream, edit, slice, end, field) in [
+        (RPR_COLUMNS, 322, 1, 4, zero),
+        (RPR_STRIPS, 330, 1, 12, zero),
+        (RPR_UNEVEN_COLUMNS, 352, 1, 6, zero),
+        (RPR_UNEVEN_COLUMNS, 364, 2, 2, stop),
+        (RPR_UNEVEN_STRIPS, 360, 1, 14, stop),
+    ] {
         check_termination(
             stream,
             2,
             edit,
-            &format!("VVC slice 1, CABAC end in slice data RBSP byte {end}"),
-            "rbsp_alignment_zero_bit",
+            &format!("VVC slice {slice}, CABAC end in slice data RBSP byte {end}"),
+            field,
         );
     }
+    // This edit fails earlier at VTM's DecSlice::decompressSlice.
+    check_termination(
+        RPR_UNEVEN_STRIPS,
+        2,
+        381,
+        "VVC slice 2, CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
+        "end_of_slice_one_bit",
+    );
 }
 
 #[test]

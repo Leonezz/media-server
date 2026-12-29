@@ -475,20 +475,22 @@ fn subset_layout(config: &VvcConfig) -> bool {
     let seq = config.sequence();
     match seq.prefix.sps_chroma_format_idc {
         VvcChromaFormat::Yuv420 => true,
-        VvcChromaFormat::Yuv444 => single_tree_wavefront(config),
+        VvcChromaFormat::Yuv444 => {
+            single_tree_tb32(config)
+                && seq
+                    .prefix
+                    .sample_format
+                    .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
+        }
         _ => false,
     }
 }
 
-fn single_tree_wavefront(config: &VvcConfig) -> bool {
+fn single_tree_tb32(config: &VvcConfig) -> bool {
     let seq = config.sequence();
     seq.prefix.sps_log2_ctu_size_minus5 <= 1
         && seq.sps_max_luma_transform_size_64_flag != Some(true)
         && seq.sps_qtbtt_dual_tree_intra_flag != Some(true)
-        && seq
-            .prefix
-            .sample_format
-            .is_some_and(|f| f.sps_entropy_coding_sync_enabled_flag)
 }
 
 fn use_subset_reader<S>(au: &CodedPicture<'_, S>) -> bool {
@@ -834,6 +836,7 @@ fn check_inter_traversal<S>(
 // §§6.5.1, 7.3.11.1 and 9.3.2.1. Each slice owns a complete tile
 // in tile order, or a full-width strip in a single tile. Even adjacent
 // rows of the same tile restart their contexts at a slice boundary.
+// Without WPP there is one arithmetic stream per slice (§7.4.8 (141)).
 fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>) -> bool {
     let config = au.config();
     let Some(grid) = &config.picture().grid else {
@@ -845,7 +848,7 @@ fn supports_slice_regions<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch
     if !matches!(
         config.sequence().prefix.sps_chroma_format_idc,
         VvcChromaFormat::Yuv420 | VvcChromaFormat::Yuv444
-    ) || !single_tree_wavefront(config)
+    ) || !single_tree_tb32(config)
         || walker_sequence(config).is_err()
         || !native_row_tools(config)
         || !supports_local_filters(au)
