@@ -660,7 +660,7 @@ fn cases() -> Vec<(&'static str, Vec<u8>, &'static str)> {
     result
 }
 
-fn assemble(bytes: &[u8]) -> Result<Vec<Av2TemporalUnit>, Av2CodecError> {
+pub(super) fn assemble(bytes: &[u8]) -> Result<Vec<Av2TemporalUnit>, Av2CodecError> {
     let mut parser = Av2TemporalAssembler::default();
     let mut offset = 0;
     let mut units = Vec::new();

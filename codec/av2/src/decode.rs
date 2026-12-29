@@ -228,8 +228,12 @@ fn check_frame(frame: &Av2CodedFrame, other: u64) -> Result<u64, DecodeError> {
             .as_ref()
             .is_some_and(|p| p.reference_map_bit.is_some());
         let supported = match frame.header().obu_type {
-            // Switch and RAS always select explicit slots (§5.18.2).
-            Av2ObuType::OpenLoopKey | Av2ObuType::Switch | Av2ObuType::RasFrame => true,
+            // A CLK clears the map only at FirstPictureInTU. Later embedded
+            // keys use their refresh mask. Switch and RAS use explicit slots (§5.18.2).
+            Av2ObuType::ClosedLoopKey
+            | Av2ObuType::OpenLoopKey
+            | Av2ObuType::Switch
+            | Av2ObuType::RasFrame => true,
             Av2ObuType::RegularTileGroup | Av2ObuType::LeadingTileGroup => {
                 info.frame_is_inter != Some(true) || mapped
             }

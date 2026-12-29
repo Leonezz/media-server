@@ -67,6 +67,29 @@ fn three_keys() -> Vec<u8> {
     bytes
 }
 
+fn key_after_bridge(overwrite: bool) -> Vec<u8> {
+    // Repack the AVM key as an implicit M0 CLK and an implicit M1 intra
+    // picture, retaining the original tile bytes in both. The first TU has hint 0.
+    let mut bytes = three_keys()[..59].to_vec();
+    bytes[29..38].copy_from_slice(&[0xe8, 0, 0x1a, 0x43, 0xc0, 0xbd, 0x79, 0xdf, 0xc0]);
+    bytes.extend([
+        5, 0xcc, 0x20, 0x8e, 0xdf, 0x84, // M1 bridge from slot 0 to slot 5 (48×49)
+        32, 0x9c, 0x20, 0xe4, 2, 0x46, 0x90, 0xf0, 0x2f, 0x5e, 0x77, 0xf0,
+    ]);
+    bytes.extend(&TIP[53..74]);
+    key(&mut bytes, 2, if overwrite { 5 } else { 6 });
+    bytes.extend([1, 8, 4, 0xb0, 0x20, 0xe8, 0x0c]); // SEF for slot 5
+    if !overwrite {
+        bytes.extend([
+            1, 8, 4, 0xb0, 0x40, 0xf0, 0x14, // M2 key
+            1, 8, 3, 0x30, 0xc0, 0x1c, // original M0 key
+            1, 8, 5, 0xcc, 0x20, 0xde, 0x41, 0x14, // rescale slot 5 into slot 4 (33×35)
+            4, 0xb0, 0x20, 0xe0, 0x24,
+        ]);
+    }
+    bytes
+}
+
 fn explicit_slot() -> Vec<u8> {
     // With both slots 0 and 5 populated, M1 explicitly selects M0.
     let mut bytes = [&TIP[..2], &TIP[17..74]].concat();
@@ -428,6 +451,76 @@ fn sparse_layers_and_repeated_keys_reset_once_per_stream() {
     let cleared = units(&no_refresh());
     assert_eq!(cleared[0].frames()[1].info().refresh_mask(), Some(0));
     assert_eq!(pixel_hash(&decode(&cleared)), FOUR);
+}
+
+#[test]
+fn upper_layer_key_releases_implicit_pictures_and_refreshes_only_its_slots() {
+    for (overwrite, shown, digest) in [
+        (
+            false,
+            &[0, 2, 3, 1, 3, 0, 7][..],
+            "e2015bc784549f995ad087daf5025bbc6d03e59d4707382de591f3910f035587",
+        ),
+        (
+            true,
+            &[0, 2, 3, 3],
+            "77f84f54024a555aa1291217f6b2c5fd54751da854f333dc997000463cdaf375",
+        ),
+    ] {
+        let stream = units(&key_after_bridge(overwrite));
+        let first = &stream[0];
+        check_unit(first).unwrap();
+        let bridge = &first.frames()[1];
+        assert_eq!(bridge.info().bridge_frame_ref_idx, Some(0));
+        assert_eq!(bridge.info().refresh_mask(), Some(1 << 5));
+        assert_eq!(bridge.display_size(), Some((48, 49)));
+        let mut order = Av2OutputOrder::default();
+        let releases = order.observe_unit(first, |i| i).unwrap();
+        assert_eq!(releases[3].before, [0, 2]);
+        assert!(order.finish().is_empty());
+        let slot = if overwrite { 5 } else { 6 };
+        assert_eq!(first.frames()[3].info().refresh_mask(), Some(1 << slot));
+        if !overwrite {
+            // Exercise an actual backend read of the saved bridge after the SEFs.
+            let scaled = &stream[4].frames()[0];
+            assert_eq!(scaled.info().bridge_frame_ref_idx, Some(5));
+            assert_eq!(scaled.display_size(), Some((33, 35)));
+        }
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let (ids, pixels) = rendered(&stream, mode);
+            assert_eq!(ids, shown);
+            assert_eq!(format!("{:x}", Sha256::digest(pixels)), digest);
+        }
+    }
+}
+
+#[test]
+fn upper_layer_key_still_requires_a_new_layer_and_live_sef_slots() {
+    let data = key_after_bridge(false);
+    let mut same_layer = data[..131].to_vec();
+    same_layer[100] = 0x20; // second CLK now follows the M1 intra picture in M1
+    assert!(matches!(
+        bridge::assemble(&same_layer),
+        Err(Av2CodecError::Assembly {
+            offset: 98,
+            problem: Av2AssemblyError::FrameOrder,
+        })
+    ));
+
+    // Overwriting slot 5 never created slot 6. Starting another TU with
+    // a fresh M0 CLK clears the whole map, including the old bridge.
+    let mut absent = key_after_bridge(true);
+    absent.extend(&data[138..145]);
+    let restart = [&data[..131], &data[..59], &[4, 0xb0, 0x20, 0xe8, 4]].concat();
+    for (input, expected, slot) in [(absent, 140, 6), (restart, 190, 5)] {
+        let Err(Av2CodecError::FrameHeader { offset, source }) = bridge::assemble(&input) else {
+            panic!("expected rejected SEF at {expected}")
+        };
+        assert_eq!(offset, expected);
+        assert!(matches!(*source, Av2CodecError::InvalidField {
+            field: "frame_to_show_map_idx", value,
+        } if value == slot));
+    }
 }
 
 #[test]
@@ -845,6 +938,8 @@ fn every_embedded_layer_matches_the_independent_decoder() {
         SWITCH_DELAYED.to_vec(),
         SWITCH_INTRA.to_vec(),
         three_keys(),
+        key_after_bridge(false),
+        key_after_bridge(true),
         explicit_slot(),
         dependencies(),
         full_refresh(),
