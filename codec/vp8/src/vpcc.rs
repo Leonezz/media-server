@@ -20,11 +20,19 @@ use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, FieldSpec, InspectLabel, InspectReport,
     InspectValues, RefRole, StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable,
     WireCodecError, WireCodecResult, WireDecode, WireDecodeWith, WireEncode, WireEncodeWith,
-    WireInspect, WireInspectWith, WireSchema,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    WireInspect, WireInspectWith, WireSchema, cicp::CicpColorPrimaries,
 };
 
 use crate::errors::{Vp8CodecError, Vp8CodecResult};
+
+// Both binding editions cite ISO/IEC 23001-8:2016 without Amendment 1.
+// Select the codebooks once for the binary record and the codecs string.
+// Primaries have identical assignments in H.273 but a different citation.
+pub use wire_codec::cicp::{
+    CicpColorPrimariesIso2016 as VpColorPrimariesTable,
+    CicpMatrixCoefficientsIso2016 as VpMatrixCoefficients,
+    CicpTransferCharacteristicsIso2016 as VpTransferCharacteristics,
+};
 
 /// Canonical ISO-BMFF `VPCodecConfigurationBox` (`vpcC`) `FullBox` version (`1`).
 pub const VPCC_FULLBOX_VERSION_1: u8 = 1;
@@ -324,7 +332,7 @@ impl From<VpChromaSubsampling> for u8 {
 
 /// 8-byte `VPCodecConfigurationRecord` payload inside a `vpcC` box or Enhanced FLV sequence header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(name = "vpcc_record", spec = media_standards::VP_ISOBMFF_1_1)]
+#[wire(name = "vpcc_record", version = 2, spec = media_standards::VP_ISOBMFF_1_1)]
 #[wire_scope(
     pixel_format,
     doc = "Packed pixel-format byte carrying 4-bit bitDepth, 3-bit chromaSubsampling, and 1-bit videoFullRangeFlag."
@@ -373,22 +381,22 @@ pub struct VpCodecConfigurationRecord {
     /// CICP colour primaries code point specifying source chromaticity coordinates.
     #[wire(
         rename = "colourPrimaries",
-        values = CicpColorPrimaries
+        values = VpColorPrimariesTable
     )]
     pub colour_primaries: CicpColorPrimaries,
     /// CICP opto-electronic transfer characteristics code point.
     #[wire(
         rename = "transferCharacteristics",
-        values = CicpTransferCharacteristics
+        values = VpTransferCharacteristics
     )]
-    pub transfer_characteristics: CicpTransferCharacteristics,
+    pub transfer_characteristics: VpTransferCharacteristics,
     /// CICP matrix coefficients code point for luma and chroma derivation.
     #[wire(
         rename = "matrixCoefficients",
-        values = CicpMatrixCoefficients,
+        values = VpMatrixCoefficients,
         note = "Identity matrix (0) requires 4:4:4 chroma subsampling."
     )]
-    pub matrix_coefficients: CicpMatrixCoefficients,
+    pub matrix_coefficients: VpMatrixCoefficients,
 }
 
 impl Default for VpCodecConfigurationRecord {
@@ -416,8 +424,8 @@ impl VpCodecConfigurationRecord {
             chroma_subsampling: VpChromaSubsampling::Yuv420Vertical,
             video_full_range_flag: false,
             colour_primaries: CicpColorPrimaries::Unspecified,
-            transfer_characteristics: CicpTransferCharacteristics::Unspecified,
-            matrix_coefficients: CicpMatrixCoefficients::Unspecified,
+            transfer_characteristics: VpTransferCharacteristics::Unspecified,
+            matrix_coefficients: VpMatrixCoefficients::Unspecified,
         }
     }
 
@@ -435,8 +443,8 @@ impl VpCodecConfigurationRecord {
             chroma_subsampling: VpChromaSubsampling::Yuv420Colocated,
             video_full_range_flag: false,
             colour_primaries: CicpColorPrimaries::Bt709,
-            transfer_characteristics: CicpTransferCharacteristics::Bt709,
-            matrix_coefficients: CicpMatrixCoefficients::Bt709,
+            transfer_characteristics: VpTransferCharacteristics::Bt709,
+            matrix_coefficients: VpMatrixCoefficients::Bt709,
         }
     }
 
@@ -596,7 +604,7 @@ impl WireInspectWith<VpLevelPolicy> for VpCodecConfigurationRecord {
         let colour_primaries = colour_with_zero_fallback(c, f.colour_primaries)?;
         let transfer_characteristics = colour_with_zero_fallback(c, f.transfer_characteristics)?;
         let matrix_coefficients =
-            c.try_map_u8(f.matrix_coefficients, CicpMatrixCoefficients::try_from_u8)?;
+            c.try_map_u8(f.matrix_coefficients, VpMatrixCoefficients::try_from_u8)?;
         let _init_data_size = c.try_map_u16_be(f.codec_initialization_data_size, |sz| {
             if sz != 0 {
                 return Err(Vp8CodecError::NonEmptyVpccCodecInitData(sz));

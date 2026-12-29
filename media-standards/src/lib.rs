@@ -49,6 +49,8 @@ mod tests {
             }
             assert_eq!(get(spec.publisher, spec.id, spec.edition), Some(spec));
         }
+        let iso = get(Publisher::IsoIec, "ISO/IEC 23001-8", "2016").unwrap();
+        assert!(std::ptr::eq(iso, &ISO_23001_8_2016));
         for spec in [&H273_V1, &H273_V4] {
             let indexed = get(Publisher::ItuT, "ITU-T H.273", spec.edition).unwrap();
             assert!(std::ptr::eq(indexed, spec));

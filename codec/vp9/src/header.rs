@@ -2,11 +2,12 @@
 
 use std::num::NonZeroU32;
 
-use codec_vp8::vpcc::{VpBitDepth, VpChromaSubsampling, VpProfile};
+use codec_vp8::vpcc::{
+    VpBitDepth, VpChromaSubsampling, VpMatrixCoefficients, VpProfile, VpTransferCharacteristics,
+};
 use wire_codec::{
     BitCursor, BitWrite, ByteCursor, ByteReader, InspectLabel, MsbBitReader, MsbBitWriter,
-    StructSchema, WireDecode, WireInspect, WireSchema,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+    StructSchema, WireDecode, WireInspect, WireSchema, cicp::CicpColorPrimaries,
 };
 
 use crate::errors::{Vp9CodecError, Vp9CodecResult};
@@ -200,44 +201,44 @@ impl Vp9ColorSpace {
         self as u8
     }
 
-    /// Map VP9 `color_space` to ISO/IEC 23091-2 CICP `(colour_primaries, transfer_characteristics, matrix_coefficients)`.
+    /// Map VP9 `color_space` to the ISO/IEC 23001-8:2016 code points used by `vpcC`.
     pub const fn to_cicp_triplet(
         self,
     ) -> (
         CicpColorPrimaries,
-        CicpTransferCharacteristics,
-        CicpMatrixCoefficients,
+        VpTransferCharacteristics,
+        VpMatrixCoefficients,
     ) {
         match self {
             Self::Bt601 | Self::Smpte170 => (
                 CicpColorPrimaries::Bt601,
-                CicpTransferCharacteristics::Bt601,
-                CicpMatrixCoefficients::Bt601,
+                VpTransferCharacteristics::Bt601,
+                VpMatrixCoefficients::Bt601,
             ),
             Self::Bt709 => (
                 CicpColorPrimaries::Bt709,
-                CicpTransferCharacteristics::Bt709,
-                CicpMatrixCoefficients::Bt709,
+                VpTransferCharacteristics::Bt709,
+                VpMatrixCoefficients::Bt709,
             ),
             Self::Smpte240 => (
                 CicpColorPrimaries::Smpte240,
-                CicpTransferCharacteristics::Smpte240,
-                CicpMatrixCoefficients::Smpte240,
+                VpTransferCharacteristics::Smpte240,
+                VpMatrixCoefficients::Smpte240,
             ),
             Self::Bt2020 => (
                 CicpColorPrimaries::Bt2020,
-                CicpTransferCharacteristics::Bt2020_10Bit,
-                CicpMatrixCoefficients::Bt2020Ncl,
+                VpTransferCharacteristics::Bt2020_10Bit,
+                VpMatrixCoefficients::Bt2020Ncl,
             ),
             Self::Srgb => (
                 CicpColorPrimaries::Bt709,
-                CicpTransferCharacteristics::Srgb,
-                CicpMatrixCoefficients::Identity,
+                VpTransferCharacteristics::Srgb,
+                VpMatrixCoefficients::Identity,
             ),
             Self::Unknown | Self::Reserved => (
                 CicpColorPrimaries::Unspecified,
-                CicpTransferCharacteristics::Unspecified,
-                CicpMatrixCoefficients::Unspecified,
+                VpTransferCharacteristics::Unspecified,
+                VpMatrixCoefficients::Unspecified,
             ),
         }
     }

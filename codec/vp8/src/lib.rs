@@ -16,10 +16,7 @@ pub mod vpcc;
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use wire_codec::{
-        WireDecode, WireEncode,
-        cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
-    };
+    use wire_codec::{WireDecode, WireEncode, cicp::CicpColorPrimaries};
 
     use crate::{
         errors::Vp8CodecError,
@@ -29,7 +26,7 @@ mod tests {
         },
         vpcc::{
             VpBitDepth, VpChromaSubsampling, VpCodec, VpCodecConfigurationRecord, VpLevel,
-            VpProfile, VpcCFullBox,
+            VpMatrixCoefficients, VpProfile, VpTransferCharacteristics, VpcCFullBox,
         },
     };
 
@@ -256,8 +253,8 @@ mod tests {
             chroma_subsampling: VpChromaSubsampling::Yuv420Vertical,
             video_full_range_flag: true,
             colour_primaries: CicpColorPrimaries::Bt709,
-            transfer_characteristics: CicpTransferCharacteristics::Bt709,
-            matrix_coefficients: CicpMatrixCoefficients::Bt709,
+            transfer_characteristics: VpTransferCharacteristics::Bt709,
+            matrix_coefficients: VpMatrixCoefficients::Bt709,
         };
         let bare = rec.encode_to_bytes().unwrap();
         assert_eq!(bare.len(), 8);
@@ -312,7 +309,7 @@ mod tests {
         assert_eq!(plain.colour_primaries, CicpColorPrimaries::Unspecified);
         assert_eq!(
             plain.transfer_characteristics,
-            CicpTransferCharacteristics::Unspecified
+            VpTransferCharacteristics::Unspecified
         );
         for (i, name) in [
             "colourPrimaries",
@@ -357,6 +354,40 @@ mod tests {
             let cut = report.tree.find_by_path(name).unwrap();
             assert_eq!(cut.status, NodeStatus::Truncated);
             assert!(cut.value_info().is_none());
+        }
+    }
+
+    #[test]
+    fn vp8_preserves_reserved_colour_codes_even_with_a_legacy_level() {
+        use crate::vpcc::VpLevelPolicy::{AllowV1_0Undefined, StrictV1_1};
+        use wire_codec::{
+            InspectLabel, ValueStatus, WireDecodeWith, WireEncodeWith, WireInspectWith,
+        };
+
+        for (policy, level) in [(StrictV1_1, 31), (AllowV1_0Undefined, 0)] {
+            for (tc, mc) in [(18, 12), (18, 13), (18, 14), (18, 15), (255, 255)] {
+                let input = Bytes::from(vec![0, level, 0x82, 22, tc, mc, 0, 0]);
+                let plain =
+                    VpCodecConfigurationRecord::decode_with_exact(input.clone(), policy).unwrap();
+                let report = VpCodecConfigurationRecord::inspect_bytes_with(input.clone(), policy);
+                assert_eq!(report.parsed.unwrap(), plain);
+                assert_eq!(plain.encode_with_to_bytes(policy).unwrap(), input);
+                assert_eq!(plain.colour_primaries, CicpColorPrimaries::Ebu3213);
+                let transfer = plain.transfer_characteristics;
+                let matrix = plain.matrix_coefficients;
+                assert!(
+                    matches!(transfer, VpTransferCharacteristics::FutureReserved(v) if v.get() == tc)
+                );
+                assert!(matches!(matrix, VpMatrixCoefficients::FutureReserved(v) if v.get() == mc));
+                for (name, value) in [
+                    ("transferCharacteristics", transfer.value_info().unwrap()),
+                    ("matrixCoefficients", matrix.value_info().unwrap()),
+                ] {
+                    let node = report.tree.find_by_path(name).unwrap();
+                    assert!(std::ptr::eq(node.value_info().unwrap(), value));
+                    assert_eq!(value.status, ValueStatus::Reserved);
+                }
+            }
         }
     }
 
@@ -747,8 +778,8 @@ mod tests {
             chroma_subsampling: VpChromaSubsampling::Yuv420Vertical,
             video_full_range_flag: true,
             colour_primaries: CicpColorPrimaries::Bt709,
-            transfer_characteristics: CicpTransferCharacteristics::Bt709,
-            matrix_coefficients: CicpMatrixCoefficients::Bt709,
+            transfer_characteristics: VpTransferCharacteristics::Bt709,
+            matrix_coefficients: VpMatrixCoefficients::Bt709,
         });
         let vpcc_report = VpcCFullBox::inspect_bytes(full_box.encode_to_bytes().unwrap());
         assert_eq!(vpcc_report.parsed.unwrap(), full_box);
@@ -795,7 +826,7 @@ mod tests {
             BitHit::Node(primaries.id)
         );
         let primaries_refs: Vec<_> = primaries.semantics().refs().map(|r| r.citation()).collect();
-        assert!(primaries_refs.iter().any(|c| c == "ITU-T H.273 §8.1"));
+        assert!(primaries_refs.iter().any(|c| c == "ISO/IEC 23001-8 §7.1"));
         assert!(primaries_refs.iter().any(|c| c == "VP-ISOBMFF"));
     }
 }

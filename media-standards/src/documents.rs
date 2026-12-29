@@ -1,4 +1,4 @@
-pub use wire_codec::cicp::{H273_V1, H273_V4};
+pub use wire_codec::cicp::{H273_V1, H273_V4, ISO_23001_8_2016};
 use wire_codec::{DocumentKind, Publisher, Spec};
 
 macro_rules! documents {
@@ -14,7 +14,7 @@ macro_rules! documents {
             };
         )*
         // The CICP definitions and their publications live below this crate.
-        pub const DOCUMENTS: &[&Spec] = &[$(&$name,)* &H273_V1, &H273_V4];
+        pub const DOCUMENTS: &[&Spec] = &[$(&$name,)* &ISO_23001_8_2016, &H273_V1, &H273_V4];
     };
 }
 
