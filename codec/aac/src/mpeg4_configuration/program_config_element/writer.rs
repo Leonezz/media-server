@@ -38,6 +38,9 @@ impl BitEncode for ProgramConfigElement {
     type Error = AACCodecError;
 
     fn encode_bits<W: BitWrite + ?Sized>(&self, writer: &mut W) -> Result<(), Self::Error> {
+        for cc in &self.valid_cc_elements {
+            self.object_type.check_coupling(cc.is_ind_sw)?;
+        }
         let obj: u8 = self.object_type.into();
         let sfi: u8 = self.sampling_frequency_index.into();
         writer.write_bits(4, self.element_instance_tag as u64)?;

@@ -1299,6 +1299,13 @@ track properties if one is indeterminate. A mono downmix does not imply
 mono output. Reject unsupported spatial rendering before exposing the
 downmix as playable audio.
 
+AAC LTP (AOT 4) raw blocks share the window and section reader. Preserve
+the distinction between an absent window predictor and a disabled channel.
+A shared window signals each channel's presence and optional LTP payload in
+turn before the stereo mask. Read at most 40 long-window flags. Reject
+dependent coupling in program declarations and actual elements. The bounded
+raw reader can expose these fields independently of playback support.
+
 AAC Main raw blocks use the same individual channel stream parser as LC.
 A long window can signal a reset group and a rate-limited prediction mask.
 A common window signals both once for the pair. Short windows have neither.

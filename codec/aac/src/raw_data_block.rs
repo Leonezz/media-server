@@ -13,6 +13,7 @@ use wire_codec::{
 };
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
+use crate::mpeg4_configuration::program_config_element::ObjectType;
 use crate::{
     errors::{AACCodecError, AACCodecResult},
     mpeg4_configuration::audio_specific_config::{
@@ -36,6 +37,7 @@ pub struct AacCoreConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoreProfile {
     Main,
+    Ltp,
     Lc {
         output_rate: Option<u32>,
         ps: Option<bool>,
@@ -45,6 +47,18 @@ enum CoreProfile {
         sbr: Option<low_delay::Replication>,
         spatial: Option<low_delay::Spatial>,
     },
+}
+
+impl CoreProfile {
+    /// Program configurations and MPEG-4 ADTS use the same two-bit code.
+    const fn program_type(self) -> Option<ObjectType> {
+        match self {
+            Self::Main => Some(ObjectType::AACMain),
+            Self::Lc { .. } => Some(ObjectType::AACLC),
+            Self::Ltp => Some(ObjectType::AACLTP),
+            Self::Ld | Self::Eld { .. } => None,
+        }
+    }
 }
 
 /// Low-delay streams have ordered elements and distinct syntax and synthesis.
@@ -95,6 +109,10 @@ impl TryFrom<&AudioSpecificConfig> for AacCoreConfig {
 
     fn try_from(asc: &AudioSpecificConfig) -> Result<Self, Self::Error> {
         let core = Self::grammar(asc)?;
+        // The raw syntax reader does not require synthesis history.
+        if core.is_ltp() {
+            return Err(AacCoreConfigError::Profile);
+        }
         if let Some(spatial) = core.spatial() {
             spatial.check_render(core)?;
         }
@@ -107,7 +125,7 @@ impl AacCoreConfig {
     pub(crate) fn grammar(asc: &AudioSpecificConfig) -> Result<Self, AacCoreConfigError> {
         if !matches!(
             asc.audio_object_type,
-            AudioObjectType::AACMain | AudioObjectType::AACLC
+            AudioObjectType::AACMain | AudioObjectType::AACLC | AudioObjectType::AACLTP
         ) {
             return Self::ordered(low_delay::layout(asc)?);
         }
@@ -119,13 +137,17 @@ impl AacCoreConfig {
         }
         let sample_rate = Self::indexed_core_rate(asc)?;
         let layout = asc.channel_configuration;
-        let profile = if asc.audio_object_type == AudioObjectType::AACMain {
+        let profile = if asc.audio_object_type == AudioObjectType::AACLC {
+            Self::lc_profile(asc, sample_rate)?
+        } else {
             if asc.signals_outer_extension() || asc.ep_config.is_some() {
                 return Err(AacCoreConfigError::Profile);
             }
-            CoreProfile::Main
-        } else {
-            Self::lc_profile(asc, sample_rate)?
+            if asc.audio_object_type == AudioObjectType::AACMain {
+                CoreProfile::Main
+            } else {
+                CoreProfile::Ltp
+            }
         };
         let routing = if layout == 0 {
             let pce = ga
@@ -177,6 +199,15 @@ impl AacCoreConfig {
     /// AAC Main updates its frequency predictors even when a mask is absent.
     pub const fn is_main(self) -> bool {
         matches!(self.profile, CoreProfile::Main)
+    }
+
+    pub(crate) const fn is_ltp(self) -> bool {
+        matches!(self.profile, CoreProfile::Ltp)
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) const fn program_type(self) -> Option<ObjectType> {
+        self.profile.program_type()
     }
 
     // Every accepted clock must identify a band table exactly.
@@ -231,7 +262,7 @@ impl AacCoreConfig {
         match self.profile {
             CoreProfile::Ld => Some(LowDelayProfile::Ld),
             CoreProfile::Eld { .. } => Some(LowDelayProfile::Eld),
-            CoreProfile::Main | CoreProfile::Lc { .. } => None,
+            CoreProfile::Main | CoreProfile::Ltp | CoreProfile::Lc { .. } => None,
         }
     }
 

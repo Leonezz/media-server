@@ -241,7 +241,7 @@ fn a_main_coupling_predictor_does_not_alias_the_output_with_the_same_tag() {
     assert_eq!(bit.span.start.to_wire_bits(), 78);
     assert_eq!(tree.node_at_bit(bit.span.start), BitHit::Node(bit.id));
     let cc = &traced.coupling[0].source;
-    assert_eq!(cc.prediction.as_ref().unwrap().prediction_used, [true]);
+    assert_eq!(cc.prediction.main().unwrap().prediction_used, [true]);
     assert_eq!(cc.spectrum[0], 647168.);
     assert_eq!(traced.channels[0].spectrum[0], cc.spectrum[0]);
     let next = decoder

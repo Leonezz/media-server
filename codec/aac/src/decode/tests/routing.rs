@@ -257,15 +257,21 @@ fn in_band_program_is_realigned_for_asc_and_routes_by_tag_across_blocks() {
 }
 
 #[test]
-fn main_requires_the_program_profile_in_the_asc_and_the_raw_block_to_agree() {
+fn predictive_profiles_require_matching_program_types_in_the_asc_and_raw_block() {
+    for profile in [ObjectType::AACMain, ObjectType::AACLTP] {
+        check_program_profile(profile);
+    }
+}
+
+fn check_program_profile(profile: ObjectType) {
     let block = |profile| {
         let mut b = program(profile, &[(false, 2)], &[]);
         element(&mut b, 0, 2, 0);
         finish(b)
     };
-    let data = block(ObjectType::AACMain);
+    let data = block(profile);
     let header = AdtsHeader {
-        profile: u8::from(ObjectType::AACMain),
+        profile: u8::from(profile),
         ..HEADER
     };
     let asc = header
@@ -353,8 +359,14 @@ fn reject_unroutable_or_repeated_program_channels() {
 }
 
 #[test]
-fn a_main_lfe_rejects_prediction_at_the_presence_bit() {
-    let config = AudioSpecificConfig::parse(&[0x09, 0xb0]).unwrap();
+fn an_lfe_rejects_main_and_long_term_prediction_at_the_presence_bit() {
+    for profile in [0x09, 0x21] {
+        check_lfe_prediction(profile);
+    }
+}
+
+fn check_lfe_prediction(profile: u8) {
+    let config = AudioSpecificConfig::parse(&[profile, 0xb0]).unwrap();
     let mut reader = RawInspector::try_new(&config).unwrap();
     for predicted in [false, true] {
         let mut b = MsbBitWriter::new();
@@ -395,4 +407,57 @@ fn a_main_lfe_rejects_prediction_at_the_presence_bit() {
             assert_eq!(report.parsed.unwrap().channels.len(), 6);
         }
     }
+}
+
+#[test]
+fn an_ltp_program_can_only_declare_an_independently_switched_cce() {
+    use wire_codec::BitEncode;
+    let header = AdtsHeader {
+        profile: u8::from(ObjectType::AACLTP),
+        ..HEADER
+    };
+    // Mono program, CCE tag 0. is_ind_sw is bit 42 of the raw block.
+    let mut data = [
+        0xa1, 0x98, 0x80, 0, 0x40, 0x20, 0, 0x01, 0x68, 0, 0x80, 0x21, 0x04, 0, 0x2d, 0, 0x10,
+        0x04, 0x70,
+    ];
+    let bytes = header
+        .audio_specific_config_with_pce(&data)
+        .unwrap()
+        .unwrap();
+    let mut config = AudioSpecificConfig::parse(&bytes).unwrap();
+    let reader = RawInspector::try_new(&config).unwrap();
+    let report = reader.inspect(Bytes::copy_from_slice(&data));
+    check_tree(&report.tree, data.len());
+    assert_eq!(
+        report.parsed.unwrap().coupling[0].point,
+        CouplingPoint::TimeDomain
+    );
+    data[5] = 0;
+    assert!(header.audio_specific_config_with_pce(&data).is_err());
+    let report = reader.inspect(Bytes::copy_from_slice(&data));
+    assert!(matches!(report.parsed, Err(DecodeError::Program(_))));
+    let node = report
+        .tree
+        .find_by_path("valid_cc_elements[0].is_ind_sw")
+        .unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(node.span.start.to_wire_bits(), 42);
+    assert_eq!(node.span.wire_bits(), 1);
+    assert_eq!(report.tree.diagnostics[0].span, node.span);
+    let crate::mpeg4_configuration::audio_specific_config::SpecificConfig::Ga(ga) =
+        &mut config.specific_config
+    else {
+        unreachable!()
+    };
+    let pce = ga.program_config_element.as_mut().unwrap();
+    pce.valid_cc_elements[0].is_ind_sw = false;
+    let mut writer = MsbBitWriter::new();
+    put(&mut writer, 3, 5);
+    assert!(pce.encode_bits(&mut writer).is_err());
+    assert_eq!(writer.bits_written(), 3);
+    assert!(matches!(
+        RawInspector::try_new(&config),
+        Err(AacCoreConfigError::Profile)
+    ));
 }

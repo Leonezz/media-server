@@ -3,9 +3,7 @@
 //! Indexed elements are positional. A PCE instead names each element by
 //! kind and tag, independently of its order in the access unit.
 
-use crate::mpeg4_configuration::program_config_element::{
-    ChannelElement, ObjectType, ProgramConfigElement,
-};
+use crate::mpeg4_configuration::program_config_element::{ChannelElement, ProgramConfigElement};
 
 use super::{AacCoreConfigError, CoreProfile, ElementKind, KnownFrequencyIndex};
 
@@ -147,10 +145,7 @@ impl Routing {
         sample_rate: u32,
         profile: CoreProfile,
     ) -> Result<Self, AacCoreConfigError> {
-        if !matches!(
-            (profile, pce.object_type),
-            (CoreProfile::Main, ObjectType::AACMain) | (CoreProfile::Lc { .. }, ObjectType::AACLC)
-        ) {
+        if profile.program_type() != Some(pce.object_type) {
             return Err(AacCoreConfigError::Profile);
         }
         if KnownFrequencyIndex::from_hz(sample_rate).map(KnownFrequencyIndex::index)
@@ -210,6 +205,9 @@ impl Routing {
             output.push(Bass(speaker), Some(tag))?;
         }
         for cc in &pce.valid_cc_elements {
+            if pce.object_type.check_coupling(cc.is_ind_sw).is_err() {
+                return Err(AacCoreConfigError::Profile);
+            }
             let slot = output
                 .coupling
                 .get_mut(usize::from(cc.tag_select))

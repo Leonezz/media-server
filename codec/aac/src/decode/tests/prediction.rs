@@ -1,4 +1,6 @@
 //! ISO/IEC 14496-3 §4.6.6. Raw controls, spectral prediction and seek recovery.
+mod ltp;
+
 use super::*;
 
 // SCE, gain 100, three zero bands. Reset group 30 and transmit 1,0,1.
@@ -26,7 +28,7 @@ fn controls_are_indexed_and_the_shared_header_consumes_only_one_mask() {
     check_tree(&report.tree, MONO.len());
     let traced = report.parsed.unwrap();
     assert_eq!(plain.channels, traced.channels);
-    let predictor = traced.channels[0].prediction.as_ref().unwrap();
+    let predictor = traced.channels[0].prediction.main().unwrap();
     assert_eq!(predictor.prediction_used, [true, false, true]);
     assert_eq!(predictor.predictor_reset_group_number.unwrap().number(), 30);
     for (path, start, width, value) in [
@@ -90,7 +92,7 @@ fn controls_are_indexed_and_the_shared_header_consumes_only_one_mask() {
     assert_eq!(parse(&pair, data).unwrap().channels, traced.channels);
     assert_eq!(traced.channels.len(), 2);
     for ch in traced.channels {
-        let prediction = ch.prediction.unwrap();
+        let prediction = ch.prediction.main().unwrap();
         assert_eq!(prediction.predictor_reset_group_number, None);
         assert_eq!(prediction.prediction_used, [true, false]);
         assert!(!ch.bands[0].ms_used && ch.bands[1].ms_used);
@@ -135,11 +137,7 @@ fn frequency_limits_bound_the_mask_independently_of_transform_size() {
             check_tree(&report.tree, data.len());
             let block = report.parsed.unwrap();
             assert_eq!(block.channels, parse(&inspector, data).unwrap().channels);
-            let usage = &block.channels[0]
-                .prediction
-                .as_ref()
-                .unwrap()
-                .prediction_used;
+            let usage = &block.channels[0].prediction.main().unwrap().prediction_used;
             assert_eq!(usage.len(), limit as usize);
             assert_eq!(usage.iter().position(|v| *v), Some(usage.len() - 1));
             assert_eq!(
@@ -170,7 +168,7 @@ fn forbidden_groups_and_truncation_match_the_ordinary_reader_and_preserve_the_pr
             assert_eq!(
                 report.parsed.unwrap().channels[0]
                     .prediction
-                    .as_ref()
+                    .main()
                     .unwrap()
                     .predictor_reset_group_number
                     .unwrap()
@@ -230,7 +228,10 @@ fn short_windows_and_other_profiles_do_not_consume_a_main_mask() {
     for data in [eight_short_windows(), Bytes::from_static(SINGLE)] {
         let report = inspector.inspect(data.clone());
         check_tree(&report.tree, data.len());
-        assert!(report.parsed.unwrap().channels[0].prediction.is_none());
+        assert_eq!(
+            report.parsed.unwrap().channels[0].prediction,
+            Prediction::Absent
+        );
         assert!(report.tree.find_by_path("predictor_data").is_none());
     }
     let lc = reader(&[0x11, 0x88]).inspect(Bytes::from_static(MONO));
@@ -243,17 +244,21 @@ fn short_windows_and_other_profiles_do_not_consume_a_main_mask() {
         })
     ));
     assert!(lc.tree.find_by_path("predictor_data").is_none());
-    for header in [[0x19, 0x88], [0x21, 0x88]] {
-        let asc = AudioSpecificConfig::parse(&header).unwrap();
-        assert!(matches!(
-            RawInspector::try_new(&asc),
-            Err(AacCoreConfigError::Profile)
-        ));
-    }
+    let ssr = AudioSpecificConfig::parse(&[0x19, 0x88]).unwrap();
+    assert!(matches!(
+        RawInspector::try_new(&ssr),
+        Err(AacCoreConfigError::Profile)
+    ));
+    let ltp = AudioSpecificConfig::parse(&[0x21, 0x88]).unwrap();
+    assert!(RawInspector::try_new(&ltp).is_ok());
+    assert!(matches!(
+        AacCoreConfig::try_from(&ltp),
+        Err(AacCoreConfigError::Profile)
+    ));
 }
 
 #[test]
-fn a_main_core_cannot_be_silently_upgraded_by_a_fill_element() {
+fn a_prediction_core_cannot_be_silently_upgraded_by_a_fill_element() {
     for extension in [ExtensionType::Sbr, ExtensionType::SbrCrc] {
         let mut b = MsbBitWriter::new();
         put(&mut b, 7, 0);
@@ -265,23 +270,25 @@ fn a_main_core_cannot_be_silently_upgraded_by_a_fill_element() {
         put(&mut b, 4, extension as u64);
         put(&mut b, 4, 0);
         let data = finish(b);
-        let inspector = reader(&[0x09, 0x88]);
-        let report = inspector.inspect(data.clone());
-        for err in [
-            report.parsed.unwrap_err(),
-            parse(&inspector, data).unwrap_err(),
-        ] {
-            assert!(matches!(
-                err,
-                DecodeError::Unsupported {
-                    tool: "SBR on AAC Main",
-                    bit: 36
-                }
-            ));
+        for (aot, rejected) in [(0x09, "SBR on AAC Main"), (0x21, "SBR on AAC LTP")] {
+            let inspector = reader(&[aot, 0x88]);
+            let report = inspector.inspect(data.clone());
+            for err in [
+                report.parsed.unwrap_err(),
+                parse(&inspector, data.clone()).unwrap_err(),
+            ] {
+                assert!(matches!(
+                    err,
+                    DecodeError::Unsupported {
+                        tool,
+                        bit: 36
+                    } if tool == rejected
+                ));
+            }
+            let node = report.tree.find_by_path("extension_type").unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.span.start.to_wire_bits(), 36);
         }
-        let node = report.tree.find_by_path("extension_type").unwrap();
-        assert_eq!(node.status, NodeStatus::Invalid);
-        assert_eq!(node.span.start.to_wire_bits(), 36);
     }
     // Explicitly absent SBR is common in MP4 and does not alter the grammar.
     let asc = AudioSpecificConfig::parse(&[0x09, 0x88, 0x56, 0xe5, 0]).unwrap();
@@ -290,6 +297,7 @@ fn a_main_core_cannot_be_silently_upgraded_by_a_fill_element() {
         &[0x2b, 0x09, 0x84, 0x00][..],   // hierarchical SBR
         &[0xeb, 0x09, 0x84, 0x00],       // hierarchical PS
         &[0x09, 0x88, 0x56, 0xe5, 0x80], // sync extension with SBR
+        &[0x21, 0x88, 0x56, 0xe5, 0x80], // AAC LTP with SBR
     ] {
         let asc = AudioSpecificConfig::parse(header).unwrap();
         assert!(matches!(
@@ -324,7 +332,7 @@ fn independent_transition_windows_keep_their_own_controls_even_without_coded_ban
         assert_eq!(block.channels.len(), 2);
         for (c, group, start) in [(&block.channels[0], 1, 28), (&block.channels[1], 27, 56)] {
             assert_eq!(c.window_sequence, sequence);
-            let p = c.prediction.as_ref().unwrap();
+            let p = c.prediction.main().unwrap();
             assert!(p.prediction_used.is_empty());
             assert_eq!(p.predictor_reset_group_number.unwrap().number(), group);
             let BitHit::Node(node) = report.tree.node_at_bit(BitPos::from_total_bits(0, start))
@@ -339,10 +347,10 @@ fn independent_transition_windows_keep_their_own_controls_even_without_coded_ban
 }
 
 #[test]
-fn tns_order_depends_on_profile_but_main_and_lc_share_the_48_khz_band_limit() {
+fn tns_order_depends_on_profile_but_predictive_cores_share_the_lc_band_limit() {
     // One filter spans all 49 bands. Tables 4.156 and 4.157 of
     // ISO/IEC 14496-3:2009 limit it to line swb_offset[40].
-    for (aot, max) in [(0x09, 20), (0x11, 12)] {
+    for (aot, max) in [(0x09, 20), (0x11, 12), (0x21, 12)] {
         let inspector = reader(&[aot, 0x88]);
         for order in [12, 13, 20, 21] {
             let mut b = MsbBitWriter::new();

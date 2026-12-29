@@ -247,7 +247,7 @@ impl<'a> Update<'a> {
             _ => Some(Line::default()),
         };
         let mut next = Vec::with_capacity(self.bands.offset(self.count));
-        let controls = channel.prediction.as_ref();
+        let controls = channel.prediction.main();
         for index in 0..self.count {
             let range = self.bands.offset(index)..self.bands.offset(index + 1);
             let band = channel.bands.get(index);

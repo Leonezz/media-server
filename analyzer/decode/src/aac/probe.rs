@@ -72,7 +72,7 @@ fn plot(label: &str, axis: &'static str, unit: &'static str, values: Vec<f32>) -
 }
 
 fn prediction_fields(ch: &ChannelEvidence, fields: &mut Vec<(&'static str, String)>) {
-    if let Some(p) = &ch.prediction {
+    if let Some(p) = ch.prediction.main() {
         fields.push((
             "Prediction mask length",
             p.prediction_used.len().to_string(),
@@ -101,7 +101,7 @@ fn spectra(ch: &ChannelEvidence) -> Vec<AudioSeries> {
         band("First spectral line", "line", |b| b.lines.start as f32),
         band("Spectral lines", "lines", |b| b.lines.len() as f32),
     ];
-    if let Some(p) = &ch.prediction
+    if let Some(p) = ch.prediction.main()
         && !p.prediction_used.is_empty()
     {
         // The transmitted flags are shared in a common window. Intensity

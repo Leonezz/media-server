@@ -13,9 +13,7 @@ use super::{
     DecodeError, DecodedFrame, Decoder, PayloadBlock, RawDataBlock, SynthesisMode,
     checksum::Checksum, sbr,
 };
-use crate::{
-    adts::AdtsFrame, errors::AACCodecError, mpeg4_configuration::program_config_element::ObjectType,
-};
+use crate::{adts::AdtsFrame, errors::AACCodecError};
 
 /// One independently timed raw_data_block() inside an ADTS frame.
 #[derive(Debug)]
@@ -71,12 +69,7 @@ impl WireInspectWith<&Decoder> for AccessUnit {
             other => DecodeError::Adts(other),
         })?;
         let header = frame.header;
-        let expected = if decoder.config.is_main() {
-            ObjectType::AACMain
-        } else {
-            ObjectType::AACLC
-        };
-        if header.profile != u8::from(expected)
+        if decoder.config.program_type().map(u8::from) != Some(header.profile)
             || header.sampling_frequency_index.hz() != decoder.config.sample_rate()
             || header.channel_configuration != decoder.config.layout()
             || decoder.config.samples_per_frame() != 1024

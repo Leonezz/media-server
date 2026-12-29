@@ -5,7 +5,7 @@ pub mod reader;
 pub mod writer;
 /// 2-bit AAC object type code in program_config_element() (audioObjectType minus 1).
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, wire_codec::InspectLabel)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
 #[inspect(
     table = "aac.pce_object_type",
     spec = media_standards::ISO_14496_3_2019,
@@ -20,6 +20,19 @@ pub enum ObjectType {
     AACSSR = 2,
     /// AAC Long Term Prediction profile (AOT 4 minus 1).
     AACLTP = 3,
+}
+
+impl ObjectType {
+    /// ISO/IEC 14496-3 §4.6.7.4.3. This constraint applies to the
+    /// profile even when a particular block does not signal prediction.
+    pub(crate) fn check_coupling(self, independent: bool) -> Result<(), AACCodecError> {
+        if self == Self::AACLTP && !independent {
+            return Err(AACCodecError::InvalidSyntax(
+                "dependent coupling in AAC LTP",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl From<ObjectType> for u8 {

@@ -178,6 +178,13 @@ pub(super) fn read(
         return Err(input.invalid(b, tag_field, start + 3, tag));
     }
     let independent = input.flag(b, f.ind_sw_cce_flag)?;
+    if input
+        .config
+        .program_type()
+        .is_some_and(|profile| profile.check_coupling(independent).is_err())
+    {
+        return Err(input.invalid(b, f.ind_sw_cce_flag, input.pos - 1, 0));
+    }
     if !input.config.accepts_coupling(tag, independent) {
         return Err(input.invalid(b, tag_field, start + 3, tag));
     }

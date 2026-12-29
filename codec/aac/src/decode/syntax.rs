@@ -1,5 +1,5 @@
 //! Raw data blocks, individual channel streams and their bit budgets.
-//! ISO/IEC 14496-3 Tables 4.3–4.11 and 4.44–4.53.
+//! ISO/IEC 14496-3 Tables 4.3–4.11 and 4.44–4.55.
 
 mod channel;
 mod coupling;
@@ -9,7 +9,9 @@ mod inspection;
 use inspection::BlockConfig;
 pub use inspection::RawInspector;
 
-pub use channel::{MainPrediction, PredictorResetGroup};
+pub use channel::{
+    LongTermPrediction, LtpCoefficient, LtpLag, MainPrediction, Prediction, PredictorResetGroup,
+};
 pub use coupling::{CouplingEvidence, CouplingPoint, CouplingTarget};
 pub use extensions::{ExtensionPayload, ExtensionType, spatial};
 
