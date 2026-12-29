@@ -108,7 +108,7 @@ impl Fixture {
         };
         Av2PairSample {
             colour_entry: &self.colour_entry,
-            colour_config: &self.header,
+            colour_config: Some(&self.header),
             colour: raw(self.colour, 1),
             alpha_entry: &self.alpha_entry,
             alpha: raw(self.alpha, 90),
@@ -154,6 +154,106 @@ fn fourth_colour_survives_source_file_typed_and_paired_copy() {
         mux.finish().unwrap();
         assert_eq!(extents(out.get_ref()), [raw]);
     }
+}
+
+#[test]
+fn paired_verbatim_copy_requires_an_unprojectable_but_valid_colour_declaration() {
+    use mp4_adapter::track::av2_allows_colour_preview;
+    use mp4_formats::boxes::Av2SourceEntry;
+
+    for kind in [Av02, Au02] {
+        let f = Fixture::new(kind, Au02);
+        let entry = |ids: [u8; 3]| {
+            let pixels = [&[0, 0, 0, 1, 3, 8, 8, 8][..], &ids].concat();
+            let raw = entry_with_pixels(kind, false, &pixels);
+            let source = Av2SourceEntry::decode_exact(raw.clone()).unwrap();
+            let SampleEntry::Av2 { pixi, .. } = source.entry() else {
+                unreachable!()
+            };
+            assert!(!av2_allows_colour_preview(pixi.as_ref()));
+            Av2RemuxEntry::decode_exact(raw, 6).unwrap()
+        };
+        let unused = entry([0; 3]);
+        let mut validator = Av2PairValidator::default();
+        let mut output = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut output);
+        let sample = |colour, config| Av2PairSample {
+            colour_entry: colour,
+            colour_config: config,
+            ..f.sample(0, 40)
+        };
+        // No generic raw fallback, even with an independently decodable sample.
+        assert!(matches!(
+            validator.validate(sample(&f.colour_entry, None)),
+            Err(Mp4AdapterError::Av2ConfigurationMismatch)
+        ));
+        for config in [None, Some(&f.header)] {
+            assert!(matches!(
+                validator.validate(sample(&unused, config)),
+                Err(Mp4AdapterError::UnsupportedCodec(reason)) if reason.contains("every channel unused")
+            ));
+            assert!(mux.write_av2_pair(sample(&unused, config)).is_err());
+        }
+        let colour = entry([0x40, 0x60, 0xe0]);
+        let bad = aac_config();
+        assert!(validator.validate(sample(&colour, Some(&bad))).is_err());
+        let swapped = || {
+            let mut pair = sample(&colour, None);
+            pair.alpha.payload = Bytes::from_static(&COLOUR[2..]);
+            pair
+        };
+        assert!(validator.validate(swapped()).is_err());
+        assert!(mux.write_av2_pair(swapped()).is_err());
+        validator.validate(sample(&colour, None)).unwrap();
+        mux.write_av2_pair(sample(&colour, None)).unwrap();
+        // A later transport header cannot silently move this pair to a
+        // named layer. Both validation and writing must allow a raw retry.
+        let other = f.header.clone().with_video_layer(Some("other".into()));
+        let next = |config| Av2PairSample {
+            colour_entry: &colour,
+            colour_config: config,
+            ..f.sample(40, 40)
+        };
+        assert!(matches!(
+            validator.validate(next(Some(&other))),
+            Err(Mp4AdapterError::Av2ConfigurationMismatch)
+        ));
+        assert!(mux.write_av2_pair(next(Some(&other))).is_err());
+        validator.validate(next(None)).unwrap();
+        mux.write_av2_pair(next(None)).unwrap();
+        mux.finish().unwrap();
+        assert_eq!(
+            super::remux::extents(output.get_ref()),
+            [entry_with_pixels(
+                kind,
+                false,
+                &[0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0xe0]
+            )]
+        );
+    }
+}
+
+#[test]
+fn a_single_fourth_colour_needs_a_matching_monochrome_raster() {
+    let f = Fixture::new(Au02, Au02);
+    let raw = entry_with_pixels(Au02, false, &[0, 0, 0, 1, 1, 8, 0xe0]);
+    let colour = Av2RemuxEntry::decode_exact(raw.clone(), 6).unwrap();
+    let sample = || Av2PairSample {
+        colour_entry: &colour,
+        colour_config: None,
+        ..f.sample(0, 40)
+    };
+    let mut output = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut output);
+    assert!(matches!(
+        mux.write_av2_pair(sample()),
+        Err(Mp4AdapterError::Av2ConfigurationMismatch)
+    ));
+    let mut mono = sample();
+    mono.colour.payload = Bytes::from_static(&ALPHA[2..]);
+    mux.write_av2_pair(mono).unwrap();
+    mux.finish().unwrap();
+    assert_eq!(super::remux::extents(output.get_ref()), [raw]);
 }
 
 #[test]
@@ -258,7 +358,10 @@ fn explicit_full_resolution_alpha_pairs_under_both_sample_entries() {
 
 #[test]
 fn direct_channels_preserve_identity_and_cannot_stand_in_for_alpha() {
-    use mp4_adapter::{mux::Av2FileRemuxEntry, track::av2_unmapped_channels};
+    use mp4_adapter::{
+        mux::Av2FileRemuxEntry,
+        track::{av2_allows_colour_preview, av2_unmapped_channels},
+    };
     use mp4_formats::boxes::{Av2SourceEntry, PixelChannelId::*};
 
     let channels = Av2PixelInformationBox::decode_exact(
@@ -269,6 +372,19 @@ fn direct_channels_preserve_identity_and_cannot_stand_in_for_alpha() {
     .unwrap();
     assert!(av2_unmapped_channels(Some(&channels)).eq([FourthColour, Unused, Depth, Alpha]));
     assert!(av2_unmapped_channels(None).next().is_none());
+    assert!(av2_allows_colour_preview(None));
+    for (id, allowed) in [
+        (Unused, false),
+        (Unspecified, true),
+        (FirstColour, true),
+        (Alpha, false),
+        (Depth, false),
+        (FourthColour, false),
+    ] {
+        let pixels = [0, 0, 0, 1, 1, 8, (id as u8) << 5];
+        let pixi = Av2PixelInformationBox::decode_exact(&pixels[..]).unwrap();
+        assert_eq!(av2_allows_colour_preview(Some(&pixi)), allowed);
+    }
     for kind in [Av02, Au02] {
         let alpha = entry(kind, true);
         let source = Av2SourceEntry::decode_exact(alpha.clone()).unwrap();
@@ -512,7 +628,7 @@ fn invalid_pairs_fail_preflight_and_do_not_open_the_file() {
     assert!(mux.write_av2_pair(pair).is_err());
     let mut pair = f.sample(50, 40);
     let audio = aac_config();
-    pair.colour_config = &audio;
+    pair.colour_config = Some(&audio);
     assert!(mux.write_av2_pair(pair).is_err());
     assert!(mux.finish().is_err());
     assert!(out.into_inner().is_empty());

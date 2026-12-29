@@ -898,6 +898,13 @@ pub fn av2_unmapped_channels(
         })
 }
 
+/// Whether the direct pixel declaration permits ordinary colour preview.
+/// Absence of a declaration is neutral. The caller must still resolve the
+/// actual layer and check its role, codec configuration and any alpha link.
+pub fn av2_allows_colour_preview(pixi: Option<&Av2PixelInformationBox>) -> bool {
+    av2_unmapped_channels(pixi).next().is_none()
+}
+
 pub(crate) fn check_transport_channels(
     pixi: Option<&Av2PixelInformationBox>,
 ) -> Mp4AdapterResult<()> {

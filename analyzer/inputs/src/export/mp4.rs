@@ -647,9 +647,15 @@ impl TrackIndex {
                     )
                 }
             };
-            entry
-                .validate_config(session.mp4_config(id).ok_or_else(missing)?)
-                .diagnose(AnalyzerError::Container)?;
+            // The pair validator checks every unprojected colour sample
+            // against the original entry and the independently decoded mask.
+            if let Some(config) = session.mp4_config(id) {
+                entry
+                    .validate_config(config)
+                    .diagnose(AnalyzerError::Container)?;
+            } else if !matches!(layout, Av2Layout::Pair) {
+                return Err(missing());
+            }
         }
         let plan = if matches!(layout, Av2Layout::Pair) {
             Av2Plan::Pair {

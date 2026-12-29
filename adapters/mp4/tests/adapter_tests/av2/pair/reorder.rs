@@ -113,7 +113,7 @@ impl Source {
         Av2PairSample {
             colour_entry: &self.colour_entry,
             alpha_entry: &self.alpha_entry,
-            colour_config: &self.header,
+            colour_config: Some(&self.header),
             colour: sample(c, composition, 40),
             alpha: sample(a, i, 3600),
             end_of_bitstream: false,

@@ -146,7 +146,7 @@ pub(super) fn pair<'a>(
     Ok(Av2PairSample {
         end_of_bitstream,
         colour_entry: colour.get(&slot).ok_or_else(missing)?,
-        colour_config: session.mp4_config(c).ok_or_else(missing)?,
+        colour_config: session.mp4_config(c),
         colour: video,
         alpha_entry: alpha.get(&aux).ok_or_else(missing)?,
         alpha: mask,

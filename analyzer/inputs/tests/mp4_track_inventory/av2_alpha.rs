@@ -588,6 +588,67 @@ pub(super) fn paired_movie() -> MovieBox {
 }
 
 #[test]
+fn paired_file_only_colour_preserves_both_entries_and_samples() {
+    use analyzer_inputs::{AnalysisSession, export_sample_bytes};
+    use mp4_formats::boxes::ColourInformationBox;
+
+    let pair = |s: &AnalysisSession| {
+        let c = s
+            .frames
+            .iter()
+            .find(|f| f.track_id == TrackId(0) && f.kind == FrameKind::VideoKey)
+            .unwrap();
+        let a = s
+            .mp4_av2_alpha(c.track_id)
+            .unwrap()
+            .auxiliary_sample(c.id)
+            .unwrap();
+        assert!(s.mp4_config(c.id).is_none());
+        [c.id, a]
+    };
+    for ids in [[0x40, 0x60, 0xe0], [0x40, 0, 0], [0; 3]] {
+        let mut movie = paired_movie();
+        let SampleEntry::Av2 {
+            pixi, visual_ext, ..
+        } = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries[0]
+        else {
+            unreachable!()
+        };
+        let pixels = [&[0, 0, 0, 1, 3, 8, 8, 8][..], &ids].concat();
+        *pixi = Some(Av2PixelInformationBox::decode_exact(Bytes::from(pixels)).unwrap());
+        visual_ext.colr =
+            Some(ColourInformationBox::decode_exact(&b"nclx\0\x02\0\x02\0\x02\0"[..]).unwrap());
+        let data = file_with_samples(&movie, &[&PAIRED[28..63], &PAIRED[63..89]]);
+        let original = Inputs::from_bytes("paired.mp4", data, None).unwrap();
+        let original_pair = pair(&original);
+        let range = ExportRange {
+            start_frame: original_pair[0].0 as usize,
+            end_frame: original_pair[0].0 as usize,
+            snap_to_gop_idr: false,
+        };
+        assert!(original.export_plan(range.av2_annex_b(TrackId(0))).is_err());
+        if ids == [0; 3] {
+            assert!(original.export_plan(range).is_err());
+            assert!(export_sample_bytes(&original, range).is_err());
+            continue;
+        }
+        assert_eq!(original.export_plan(range).unwrap().config_count, 2);
+        let data = export_sample_bytes(&original, range).unwrap();
+        let copy = Inputs::from_bytes("copy.mp4", data, None).unwrap();
+        let raw = |s: &AnalysisSession, id| {
+            let bytes = |range| s.source.slice_bytes(range).unwrap();
+            (
+                bytes(s.mp4_description(id).unwrap().range.clone()),
+                bytes(s.frame(id).unwrap().payload_range.clone()),
+            )
+        };
+        for (before, after) in original_pair.into_iter().zip(pair(&copy)) {
+            assert_eq!(raw(&original, before), raw(&copy, after));
+        }
+    }
+}
+
+#[test]
 fn alpha_pairing_compares_original_ticks_and_fixed_point_layout() {
     let mut movie = paired_movie();
     let scale = NonZeroU32::new(2_000_000_000).unwrap();

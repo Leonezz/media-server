@@ -242,6 +242,11 @@ impl Av2RemuxEntry {
         header: &'a MediaFrame,
     ) -> Mp4AdapterResult<(&'a Av2FrameConfig, Option<&'a str>)> {
         let (selected, layer_id) = configuration(header)?;
+        self.check_selected(selected)?;
+        Ok((selected, layer_id))
+    }
+
+    fn check_selected(&self, selected: &Av2FrameConfig) -> Mp4AdapterResult<()> {
         av2::single_layer(selected.sequence())?;
         av2::validate_pixels(self.pixels(), selected)?;
         if selected.multi_frame_is_external() || selected.content_obu().is_some() {
@@ -289,7 +294,7 @@ impl Av2RemuxEntry {
         if actual != self.content.unwrap_or_default() {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
         }
-        Ok((selected, layer_id))
+        Ok(())
     }
 
     pub(super) fn pixels(&self) -> Option<&Av2PixelInformationBox> {

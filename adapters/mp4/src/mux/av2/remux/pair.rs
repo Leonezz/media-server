@@ -11,10 +11,11 @@ use bytes::Bytes;
 use codec_av2::{
     assembly::{Av2Output, Av2OutputOrder, Av2TemporalAssembler, Av2TemporalUnit},
     frame::{Av2FrameSources, Av2ReferenceSources},
+    seq::Av2ChromaFormat,
 };
 use codec_common::MediaFrameTimestamp;
 use media_core::{MediaFrame, sample::SampleClock};
-use mp4_formats::boxes::{Av2AlphaRole, Av2SampleEntryKind, SampleEntry};
+use mp4_formats::boxes::{Av2AlphaRole, Av2SampleEntryKind, PixelChannelId, SampleEntry};
 
 use super::{Av2RemuxEntry, projection};
 use crate::{
@@ -46,7 +47,10 @@ impl Av2AlphaEntry {
 /// properties are matched independently, in actual output order.
 pub struct Av2PairSample<'a> {
     pub colour_entry: &'a Av2RemuxEntry,
-    pub colour_config: &'a MediaFrame,
+    /// Required whenever the colour declaration has a transport projection.
+    /// A direct fourth colour or unused component can instead be preserved
+    /// verbatim, with the configuration resolved from this source sample.
+    pub colour_config: Option<&'a MediaFrame>,
     pub colour: RemuxSample,
     pub alpha_entry: &'a Av2AlphaEntry,
     pub alpha: RemuxSample,
@@ -292,12 +296,56 @@ impl PreparedTrack {
     }
 }
 
+enum Plane<'a> {
+    Colour(Option<&'a MediaFrame>),
+    Auxiliary,
+}
+
+impl Av2RemuxEntry {
+    // §3.5.1.1: either way the direct layer is the sole X0/M0 colour
+    // picture. Validate it separately from the auxiliary track's pixi.
+    fn check_pair_colour(&self, unit: &Av2TemporalUnit, projected: bool) -> Mp4AdapterResult<()> {
+        let Some(pixi) = self.pixels().filter(|pixels| {
+            av2::av2_unmapped_channels(Some(pixels))
+                .any(|id| matches!(id, PixelChannelId::FourthColour | PixelChannelId::Unused))
+        }) else {
+            return projected
+                .then_some(())
+                .ok_or(Mp4AdapterError::Av2ConfigurationMismatch);
+        };
+        // decode_for has already excluded alpha and depth from this plane.
+        let channels = pixi.channels();
+        if channels
+            .iter()
+            .all(|c| c.channel_idc == PixelChannelId::Unused)
+        {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 paired colour track declares every channel unused".into(),
+            ));
+        }
+        // AV2-ISOBMFF Table 3.1 and MPEG w25891 §12.1.10.3. Even unused
+        // channels belong to the actual raster and count towards num_channels.
+        let selected = av2::active(unit)?;
+        let planes = match selected.syntax().prefix.chroma_format_idc {
+            Av2ChromaFormat::Monochrome => 1,
+            _ => 3,
+        };
+        if channels.len() != planes {
+            return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+        }
+        if !projected {
+            self.check_selected(selected)?;
+        }
+        Ok(())
+    }
+}
+
 impl Track {
     fn prepare(
         &self,
         source: &Av2RemuxEntry,
         sample: &RemuxSample,
-        colour: Option<&MediaFrame>,
+        plane: Plane<'_>,
         ticks: (u64, i64),
     ) -> Mp4AdapterResult<PreparedTrack> {
         let visual = self
@@ -319,10 +367,9 @@ impl Track {
             Some((last, state)) if *last == index => (state.clone(), false),
             _ => (av2::bind(&source.binding, 0)?, true),
         };
-        let role = if colour.is_some() {
-            Av2AlphaRole::Colour
-        } else {
-            Av2AlphaRole::Auxiliary
+        let (role, config) = match plane {
+            Plane::Colour(header) => (Av2AlphaRole::Colour, header),
+            Plane::Auxiliary => (Av2AlphaRole::Auxiliary, None),
         };
         let unit = av2::decode_for(
             &mut assembler,
@@ -332,7 +379,7 @@ impl Track {
             sample.payload.clone(),
             role,
         )?;
-        let (unit, layer) = match colour {
+        let (unit, layer) = match config {
             Some(config) => {
                 let (expected, layer) = source.checked(config)?;
                 let unit = source.apply(unit, expected, changed)?;
@@ -346,6 +393,9 @@ impl Track {
                 None,
             ),
         };
+        if role == Av2AlphaRole::Colour {
+            source.check_pair_colour(&unit, config.is_some())?;
+        }
         if source.binding.kind() == Av2SampleEntryKind::Au02 {
             projection::check_in_band_copy(&unit, av2::active(&unit)?)?;
         }
@@ -462,13 +512,13 @@ impl Av2PairValidator {
         let mut colour = self.colour.prepare(
             pair.colour_entry,
             &pair.colour,
-            Some(pair.colour_config),
+            Plane::Colour(pair.colour_config),
             (clock.dts, clock.pts),
         )?;
         let mut alpha = self.alpha.prepare(
             &pair.alpha_entry.0,
             &pair.alpha,
-            None,
+            Plane::Auxiliary,
             (clock.dts, clock.alpha_pts),
         )?;
         if pair.end_of_bitstream {
@@ -493,10 +543,8 @@ impl Av2PairValidator {
         if pair.end_of_bitstream {
             timeline.finish()?;
         }
-        let MediaFrame::VideoConfig { layer_id, .. } = pair.colour_config else {
-            unreachable!("checked colour configuration")
-        };
-        if self.clock.is_some() && self.layer != *layer_id {
+        let layer = pair.colour_config.and_then(MediaFrame::video_layer);
+        if self.clock.is_some() && self.layer.as_deref() != layer {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
         }
         Ok(PreparedPair {
@@ -504,7 +552,7 @@ impl Av2PairValidator {
             alpha,
             clock,
             timeline,
-            layer: layer_id.clone(),
+            layer: layer.map(str::to_owned),
         })
     }
 
