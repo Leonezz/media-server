@@ -338,6 +338,15 @@ fn payloads(
                 }
                 (DynamicRange, _) => b.scope(f.dynamic_range_info, |b| dynamic_range(b, input))?,
                 (Sbr | SbrCrc, Location::Fill(preceding)) => {
+                    if input.config.is_main() {
+                        return Err(b.field_error(
+                            field,
+                            DecodeError::Unsupported {
+                                tool: "SBR on AAC Main",
+                                bit: start,
+                            },
+                        ));
+                    }
                     let Some((channel, pair)) = preceding.filter(|_| index == 0) else {
                         return Err(input.invalid(b, field, start, kind as u8));
                     };

@@ -1299,6 +1299,13 @@ track properties if one is indeterminate. A mono downmix does not imply
 mono output. Reject unsupported spatial rendering before exposing the
 downmix as playable audio.
 
+AAC Main raw blocks use the same individual channel stream parser as LC.
+A long window can signal a reset group and a rate-limited prediction mask.
+A common window signals both once for the pair. Short windows have neither.
+These controls can be inspected without spectral history. Keep the synthesis
+gate closed until a decoder can restore that history. ADTS deep inspection
+still requires a supported decoder for CRC and multi-block boundaries.
+
 The raw AAC syntax reader keeps SBR predictors without allocating synthesis
 filters. On a seek, restore them in coded order inside the same configuration
 and continuity run. The raw reader and the synthesis decoder share the

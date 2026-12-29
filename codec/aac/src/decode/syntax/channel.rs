@@ -1,6 +1,9 @@
 //! ISO/IEC 14496-3 individual_channel_stream(), Tables 4.6 and 4.44–4.48.
 
+mod prediction;
 mod tools;
+
+pub use prediction::{MainPrediction, PredictorResetGroup};
 
 use std::ops::Range;
 
@@ -82,7 +85,12 @@ struct LowDelayWindow {
     predictor_data_present,
     constraint = "4.5.2",
     note = "Must be 0 for AAC-LC. AAC-LD long-term prediction is unsupported.",
-    doc = "1-bit flag indicating frequency-domain prediction data follows in non-LC profiles."
+    doc = "Presence of the long-window prediction controls for this profile."
+)]
+#[wire_scope(
+    predictor_data,
+    clause = "4.6.6",
+    doc = "AAC Main reset and prediction mask."
 )]
 #[wire_transient(
     ms_mask_present,
@@ -251,6 +259,7 @@ pub(super) struct WindowInfo {
     window_bits: Option<Range<usize>>,
     bands: Bands,
     max_sfb: usize,
+    prediction: Option<MainPrediction>,
     groups: Vec<u8>,
     ms_mode: MsMask,
     mask: Vec<bool>,
@@ -317,6 +326,7 @@ impl WindowInfo {
                 return Err(input.invalid(b, f.max_sfb, start, max_sfb));
             }
             let mut groups = vec![1];
+            let mut prediction = None;
             if short {
                 let mask = input.read(b, f.scale_factor_grouping, 7)?;
                 for shift in (0..7).rev() {
@@ -329,7 +339,11 @@ impl WindowInfo {
             } else if config.low_delay() != Some(LowDelayProfile::Eld)
                 && input.flag(b, f.predictor_data_present)?
             {
-                if config.low_delay() == Some(LowDelayProfile::Ld) {
+                if config.is_main() {
+                    prediction = Some(b.scope(f.predictor_data, |b| {
+                        MainPrediction::read(b, input, usize::from(max_sfb))
+                    })?);
+                } else if config.low_delay() == Some(LowDelayProfile::Ld) {
                     return Err(b.field_error(
                         f.predictor_data_present,
                         DecodeError::Unsupported {
@@ -337,8 +351,9 @@ impl WindowInfo {
                             bit: input.pos - 1,
                         },
                     ));
+                } else {
+                    return Err(input.invalid(b, f.predictor_data_present, input.pos - 1, 1));
                 }
-                return Err(input.invalid(b, f.predictor_data_present, input.pos - 1, 1));
             }
             Ok(Self {
                 sequence,
@@ -346,6 +361,7 @@ impl WindowInfo {
                 window_bits,
                 bands,
                 max_sfb: usize::from(max_sfb),
+                prediction,
                 groups,
                 ms_mode: MsMask::None,
                 mask: Vec::new(),
@@ -636,6 +652,7 @@ pub(super) fn decode(
         window_bits: info.window_bits.clone(),
         stereo_peer: None,
         max_sfb: info.max_sfb as u8,
+        prediction: info.prediction.clone(),
         window_groups: info.groups.clone(),
         tns_filters,
         pulses: pulses.len() as u8,

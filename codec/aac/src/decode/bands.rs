@@ -43,7 +43,7 @@ impl Bands {
             24000 | 22050 => (LONG_24, SHORT_24, 46, 14),
             16000 | 12000 | 11025 => (LONG_16, SHORT_16, 42, 14),
             8000 | 7350 => (LONG_8, SHORT_8, 39, 14),
-            _ => unreachable!("validated LC configuration"),
+            _ => unreachable!("validated general audio configuration"),
         };
         let (starts, lines, tns_limit) = if short {
             (short_starts, config.samples_per_frame() / 8, tns_short)
@@ -55,6 +55,20 @@ impl Bands {
             starts,
             lines,
             tns_limit,
+        }
+    }
+
+    /// ISO/IEC 14496-3 §4.6.6 and ISO/IEC 13818-7:2004 Table 62.
+    /// The 7350 Hz extension shares the 8 kHz band layout.
+    pub(in crate::decode) fn prediction_limit(config: AacCoreConfig) -> usize {
+        match config.sample_rate() {
+            96000 | 88200 => 33,
+            64000 => 38,
+            48000 | 44100 | 32000 => 40,
+            24000 | 22050 => 41,
+            16000 | 12000 | 11025 => 37,
+            8000 | 7350 => 34,
+            _ => unreachable!("validated AAC Main configuration"),
         }
     }
 

@@ -1,7 +1,10 @@
 use super::*;
 use crate::{
     adts::AdtsHeader,
-    mpeg4_configuration::audio_specific_config::sampling_frequency_index::KnownFrequencyIndex,
+    mpeg4_configuration::{
+        audio_specific_config::sampling_frequency_index::KnownFrequencyIndex,
+        program_config_element::ObjectType,
+    },
     raw_data_block::Speaker::*,
 };
 
@@ -162,12 +165,12 @@ fn indexed_layouts_follow_their_element_sequence_not_the_channel_count() {
     }
 }
 
-fn program(front: &[(bool, u8)], side: &[(bool, u8)]) -> MsbBitWriter {
+fn program(profile: ObjectType, front: &[(bool, u8)], side: &[(bool, u8)]) -> MsbBitWriter {
     let mut b = MsbBitWriter::new();
     put(&mut b, 3, 5); // ID_PCE
     for (width, value) in [
         (4, 0),
-        (2, 1),
+        (2, u64::from(u8::from(profile))),
         (4, 3),
         (4, front.len() as u64),
         (4, side.len() as u64),
@@ -207,7 +210,7 @@ const HEADER: AdtsHeader = AdtsHeader {
 
 #[test]
 fn in_band_program_is_realigned_for_asc_and_routes_by_tag_across_blocks() {
-    let mut b = program(&[(false, 2), (true, 5)], &[(true, 9)]);
+    let mut b = program(ObjectType::AACLC, &[(false, 2), (true, 5)], &[(true, 9)]);
     // Deliberately send the side CPE before the front CPE.
     element(&mut b, 1, 9, 3);
     element(&mut b, 0, 2, 2);
@@ -254,6 +257,51 @@ fn in_band_program_is_realigned_for_asc_and_routes_by_tag_across_blocks() {
 }
 
 #[test]
+fn main_requires_the_program_profile_in_the_asc_and_the_raw_block_to_agree() {
+    let block = |profile| {
+        let mut b = program(profile, &[(false, 2)], &[]);
+        element(&mut b, 0, 2, 0);
+        finish(b)
+    };
+    let data = block(ObjectType::AACMain);
+    let header = AdtsHeader {
+        profile: u8::from(ObjectType::AACMain),
+        ..HEADER
+    };
+    let asc = header
+        .audio_specific_config_with_pce(&data)
+        .unwrap()
+        .unwrap();
+    let mut config = AudioSpecificConfig::parse(&asc).unwrap();
+    let reader = RawInspector::try_new(&config).unwrap();
+    let report = reader.inspect(data.clone());
+    report.parsed.unwrap();
+    check_tree(&report.tree, data.len());
+    let mismatch = reader.inspect(block(ObjectType::AACLC));
+    assert!(matches!(
+        mismatch.parsed,
+        Err(DecodeError::Config(AacCoreConfigError::Profile))
+    ));
+    let node = mismatch
+        .tree
+        .find_by_path("program_config_element.object_type")
+        .unwrap();
+    assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(node.span.start.to_wire_bits(), 7);
+    assert_eq!(mismatch.tree.diagnostics[0].span, node.span);
+    let crate::mpeg4_configuration::audio_specific_config::SpecificConfig::Ga(ga) =
+        &mut config.specific_config
+    else {
+        unreachable!()
+    };
+    ga.program_config_element.as_mut().unwrap().object_type = ObjectType::AACLC;
+    assert!(matches!(
+        RawInspector::try_new(&config),
+        Err(AacCoreConfigError::Profile)
+    ));
+}
+
+#[test]
 fn reject_unroutable_or_repeated_program_channels() {
     for (front, side) in [
         (&[][..], &[][..]),
@@ -262,7 +310,7 @@ fn reject_unroutable_or_repeated_program_channels() {
         (&[(true, 0), (false, 1)], &[]),
         (&[(true, 0)], &[(false, 3)]),
     ] {
-        let data = finish(program(front, side));
+        let data = finish(program(ObjectType::AACLC, front, side));
         let asc = HEADER
             .audio_specific_config_with_pce(&data)
             .unwrap()
@@ -273,7 +321,7 @@ fn reject_unroutable_or_repeated_program_channels() {
             Err(AacCoreConfigError::Channels(0))
         );
     }
-    let expected = finish(program(&[(false, 7), (false, 6)], &[]));
+    let expected = finish(program(ObjectType::AACLC, &[(false, 7), (false, 6)], &[]));
     for len in 0..expected.len() - 1 {
         assert!(
             HEADER

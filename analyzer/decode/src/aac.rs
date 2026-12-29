@@ -1470,6 +1470,45 @@ mod tests {
     }
 
     #[test]
+    fn main_raw_inspection_keeps_the_reset_group_and_its_first_error_in_sample_coordinates() {
+        use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue};
+
+        // SCE with group 30 followed by three prediction flags.
+        let good = [0x00, 0xc8, 0x01, 0xfe, 0xa0, 0x31, 0xc0];
+        let mut bad = good;
+        bad[3] = 0xff; // forbidden group 31
+        let s = configured_flv(&[0x09, 0x88], [&good[..], &bad[..], &good[..]]);
+        for (id, group) in [(1, 30), (2, 31), (3, 30)] {
+            let frame = s.frame(FrameId(id)).unwrap();
+            let unit = s.sub_unit(frame.sub_units[0]).unwrap();
+            let view = inspect_unit(&s, unit, None, &mut || false).unwrap();
+            let field = view
+                .tree
+                .find_by_path("predictor_reset_group_number")
+                .unwrap();
+            assert_eq!(field.value, SyntaxValue::UInt(group));
+            assert_eq!(field.span.start.to_wire_bits(), 27);
+            assert_eq!(field.span.end.to_wire_bits(), 32);
+            assert_eq!(
+                view.tree.node_at_bit(BitPos::new(3, 3)),
+                BitHit::Node(field.id)
+            );
+            assert_eq!(view.error_message.is_some(), id == 2);
+            if id == 2 {
+                assert_eq!(field.status, NodeStatus::Invalid);
+                assert_eq!(view.tree.diagnostics[0].span, field.span);
+            } else {
+                assert_eq!(field.status, NodeStatus::Ok);
+                assert!(view.tree.find_by_path("band[2].prediction_used").is_some());
+            }
+        }
+        assert!(matches!(
+            AacDecoder::default().decode_audio(&s, FrameId(1)),
+            Err(DecodeError::UnsupportedTrack(_))
+        ));
+    }
+
+    #[test]
     fn ld_prediction_preserves_the_unsupported_tool_and_physical_bit() {
         use yams_diagnostics::{DiagnosticReport, find_source};
         // The predictor flag is bit 22. A forbidden short window instead

@@ -2,6 +2,7 @@ mod adts;
 mod coupling;
 mod extensions;
 mod ld_sbr;
+mod prediction;
 mod routing;
 mod spatial;
 

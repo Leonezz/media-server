@@ -38,8 +38,8 @@ pub use sbr::{
     SbrStartup,
 };
 pub use syntax::{
-    CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType, RawDataBlock,
-    RawInspector, spatial,
+    CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType,
+    MainPrediction, PredictorResetGroup, RawDataBlock, RawInspector, spatial,
 };
 
 /// Which extension state a cold parser could not recover from this block.
@@ -205,6 +205,8 @@ pub struct ChannelEvidence {
     /// Peer ICS actually read by a stereo transform for this output.
     stereo_peer: Option<Range<usize>>,
     pub max_sfb: u8,
+    /// AAC Main controls in this channel's own or shared ics_info().
+    pub prediction: Option<MainPrediction>,
     pub window_groups: Vec<u8>,
     pub tns_filters: Vec<TnsFilter>,
     pub pulses: u8,

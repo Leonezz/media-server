@@ -2,8 +2,8 @@
 //! without overlap, synthesis filters or a spatial renderer.
 use super::{AacCoreConfig, DecodeError, RawDataBlock, RawDataBlockUnit, sbr, spatial};
 use crate::{
-    mpeg4_configuration::audio_specific_config::{AudioSpecificConfig, SpecificConfig},
-    raw_data_block::{AacCoreConfigError, low_delay},
+    mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
+    raw_data_block::AacCoreConfigError,
 };
 use bytes::Bytes;
 use wire_codec::{ByteCursor, ByteReader, InspectReport, StructSchema, WireInspectWith};
@@ -35,11 +35,7 @@ pub struct RawInspector {
 
 impl RawInspector {
     pub fn try_new(asc: &AudioSpecificConfig) -> Result<Self, AacCoreConfigError> {
-        let core = if matches!(asc.specific_config, SpecificConfig::ELD(_)) {
-            AacCoreConfig::ordered(low_delay::layout(asc)?)?
-        } else {
-            AacCoreConfig::try_from(asc)?
-        };
+        let core = AacCoreConfig::grammar(asc)?;
         Ok(Self {
             core,
             spatial: None,

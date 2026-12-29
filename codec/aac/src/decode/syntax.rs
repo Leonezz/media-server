@@ -9,6 +9,7 @@ mod inspection;
 use inspection::BlockConfig;
 pub use inspection::RawInspector;
 
+pub use channel::{MainPrediction, PredictorResetGroup};
 pub use coupling::{CouplingEvidence, CouplingPoint, CouplingTarget};
 pub use extensions::{ExtensionPayload, ExtensionType, spatial};
 
@@ -22,7 +23,9 @@ use super::{ChannelEvidence, DecodeError, Decoder, checksum::Checksum, sbr};
 use crate::{
     errors::AACCodecError,
     mpeg4_configuration::program_config_element::ProgramConfigElement,
-    raw_data_block::{AacCoreConfig, ElementKind as Kind, LowDelayProfile, RawDataBlockUnit},
+    raw_data_block::{
+        AacCoreConfig, AacCoreConfigError, ElementKind as Kind, LowDelayProfile, RawDataBlockUnit,
+    },
 };
 use channel::WindowInfo;
 
@@ -415,10 +418,13 @@ impl RawDataBlock {
                                     }
                                 })?;
                             config.validate_program(&pce).map_err(|error| {
-                                b.field_error(
-                                    ProgramConfigElement::F.element_instance_tag,
-                                    DecodeError::Config(error),
-                                )
+                                let pce = &ProgramConfigElement::F;
+                                let field = match error {
+                                    AacCoreConfigError::Profile => pce.object_type,
+                                    AacCoreConfigError::SampleRate => pce.sampling_frequency_index,
+                                    _ => pce.element_instance_tag,
+                                };
+                                b.field_error(field, DecodeError::Config(error))
                             })?;
                             // PCE always ends byte-aligned. Resynchronize the
                             // non-consuming prefix-code lookahead with the
