@@ -649,6 +649,36 @@ pub fn mixed_temporal_ciip_upper(temporal: bool) -> Vec<u8> {
     data
 }
 
+// DecoderApp 24.0 -p 2. Native L1 ColPic, scaled L0 SbCol
+// after CIIP. At POC 1 only L0 is available at the centre.
+pub const MIXED_SBCOL_HASH: &str =
+    "ec8b68416bdd1bab9351e021317f8603c1daa3c9c1a170fafea3d02a48248dd6";
+
+pub fn mixed_sbcol_upper() -> Vec<u8> {
+    let mut data = mixed_spatial_ciip_upper();
+    data[885] |= 0x80; // Disable PROF.
+    SpatialProf::L1.enable_tmvp_header(&mut data[884..901]);
+    data
+}
+
+// VTM 24.0 BinEncoder_Std, QP 45. POC 2 has native L0, scaled
+// L1 and A1 displacement (−21, −2) from the preceding CIIP.
+pub const DISPLACED_SBCOL_HASH: &str =
+    "7994cd948af9c4833939552b444a8122618c87a0d292b854ba6b9d533b5f575e";
+
+pub fn displaced_sbcol_upper() -> Vec<u8> {
+    let mut data = SpatialProf::L0.exported_upper(false);
+    data.splice(
+        1205..1214,
+        [
+            0xfa, 0x08, 0x07, 0x1d, 0x6b, 0x5d, 0x5b, 0xde, 0x8a, 0x14, 0x42, 0x8f, 0xe5, 0xe1,
+            0xe8, 0xe7, 0x3d, 0xd9, 0x3c, 0xc1, 0x50, 0xcd, 0x74, 0x1c, 0x3b, 0x3f, 0xa9, 0x2e,
+            0x00, 0xdf, 0xa1, 0x6a, 0xa8, 0xd2, 0xb0, 0xd5, 0x80,
+        ],
+    );
+    data
+}
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();

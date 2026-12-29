@@ -124,7 +124,7 @@ impl Sampler<'_> {
         if merge.merge_subblock_flag {
             let tools = &walker.sps().tool_flags;
             let local = matches!(binding.target, VvcReferenceTarget::ShortTerm(_))
-                && !tools.affine_enabled_flag;
+                && (!tools.affine_enabled_flag || self.mixed_rpr_pair);
             if !tools.sbtmvp_enabled_flag
                 || (merge.merge_subblock_idx != 0 && !tools.affine_enabled_flag)
                 || !(local || inter_layer_col)
@@ -132,7 +132,7 @@ impl Sampler<'_> {
                 return Err(DecodeError::Unsupported(if inter_layer_col {
                     "non-SbCol candidate with inter-layer ColPic"
                 } else {
-                    "mixed inter-layer subblock merge"
+                    subblock::MIXED_MERGE
                 }));
             }
             return subblock::prepare(walker, refs, info, t.input, &self.projected_sbcol).map(Some);

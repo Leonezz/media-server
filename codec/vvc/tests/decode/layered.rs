@@ -4289,29 +4289,104 @@ fn mixed_temporal_amvp_rejects_a_substituted_or_resampled_colpic() {
 }
 
 #[test]
-fn mixed_temporal_ciip_still_rejects_the_following_subblock_merge() {
-    let mut data = gpm::mixed_spatial_ciip_upper();
-    data[885] |= 0x80; // Disable PROF. The CU after CIIP selects subblock merge.
-    let good = without_suffix_sei(&data);
-    gpm::SpatialProf::L1.enable_tmvp_header(&mut data[884..901]);
-    let bad = without_suffix_sei(&data);
-    let upper = bad[1].pictures().nth(2).unwrap();
+fn mixed_sbcol_uses_the_native_colpic_and_the_selected_scaled_list() {
+    let aus = without_suffix_sei(&gpm::mixed_sbcol_upper());
+    let upper = aus[1].pictures().nth(2).unwrap();
     assert_eq!(
         upper.slices()[0].collocated_reference(upper.picture_header()),
         Some((1, 0))
     );
-    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    decoder.decode(&bad[0]).unwrap();
-    assert!(matches!(
-        failure(decoder.decode_without_block_maps(&bad[1]), Some(2)),
-        DecodeError::Unsupported("mixed inter-layer subblock merge")
-    ));
-    assert!(matches!(
-        failure(decoder.decode(&good[1]), None),
-        DecodeError::MissingReference
-    ));
-    for au in &good {
-        decoder.decode(au).unwrap();
+    let middle = "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c";
+    check_resampled_outputs(&aus, [middle, gpm::MIXED_SBCOL_HASH], |i, _, top| {
+        if i == 1 {
+            let pair = [direct_vector(1)(0, 32), direct_vector(0)(0, 0)];
+            assert_eq!(
+                top.at(24, 0).unwrap().motion,
+                InterMotion::Translational(pair)
+            );
+            let sb = top.at(32, 0).unwrap();
+            assert!(sb.merge && !sb.skip);
+            assert_eq!(sb.motion, InterMotion::Subblock);
+            for y in (0..32).step_by(4) {
+                for x in (32..64).step_by(4) {
+                    assert_eq!(
+                        top.subblock_at(x, y),
+                        Some([direct_vector(1)(-24, 28), None])
+                    );
+                }
+            }
+        } else if i == 2 {
+            assert_eq!(top.at(0, 16).unwrap().motion, InterMotion::Geometric);
+        }
+    });
+}
+
+#[test]
+fn displaced_mixed_sbcol_preserves_both_lists_in_every_subblock() {
+    let aus = without_suffix_sei(&gpm::displaced_sbcol_upper());
+    let upper = aus[2].pictures().nth(2).unwrap();
+    assert_eq!(
+        upper.slices()[0].collocated_reference(upper.picture_header()),
+        Some((0, 0))
+    );
+    let middle = "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c";
+    check_resampled_outputs(&aus, [middle, gpm::DISPLACED_SBCOL_HASH], |i, _, top| {
+        if i != 2 {
+            return;
+        }
+        let left = [direct_vector(1)(-336, -32), direct_vector(2)(-24, 28)];
+        assert_eq!(
+            top.at(24, 28).unwrap().motion,
+            InterMotion::Translational(left)
+        );
+        assert_eq!(top.at(32, 0).unwrap().motion, InterMotion::Subblock);
+        // VTM MotionBuf. Three columns sample ColPic's affine CU.
+        // The fourth column samples the adjacent translational CU.
+        for y in (0..32).step_by(4) {
+            for x in (32..64).step_by(4) {
+                let (dx, dy) = if x >= 56 {
+                    (24, -28)
+                } else {
+                    ([-2, 6, 14, 22][y / 8], [-10, -18, -26][(x - 32) / 8])
+                };
+                assert_eq!(
+                    top.subblock_at(x as u32, y as u32),
+                    Some([direct_vector(1)(dx, dy), direct_vector(2)(-dx, -dy)])
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn mixed_sbcol_requires_an_available_centre_and_index_zero() {
+    let mut later = gpm::mixed_sbcol_upper();
+    // BinEncoder_Std, QP 45. Code merge_subblock_idx = 1.
+    later[915..937].copy_from_slice(&[
+        0xd1, 0xe9, 0xdd, 0x93, 0xcc, 0x15, 0x0c, 0xd7, 0x41, 0xc3, 0xb3, 0xfa, 0x92, 0xe0, 0x0d,
+        0xfa, 0x16, 0xaa, 0x8d, 0x2b, 0x0d, 0x58,
+    ]);
+    let mut absent = gpm::displaced_sbcol_upper();
+    // Swap ColPic's list markings. Neither matches at the centre.
+    absent[885..887].copy_from_slice(&[0x25, 0xa6]);
+    let good = without_suffix_sei(&gpm::mixed_sbcol_upper());
+    for (data, index) in [(later, 1), (absent, 2)] {
+        let bad = without_suffix_sei(&data);
+        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+        for au in &bad[..index] {
+            decoder.decode(au).unwrap();
+        }
+        assert!(matches!(
+            failure(decoder.decode_without_block_maps(&bad[index]), Some(2)),
+            DecodeError::Unsupported("mixed inter-layer subblock merge")
+        ));
+        assert!(matches!(
+            failure(decoder.decode(&good[1]), None),
+            DecodeError::MissingReference
+        ));
+        for au in &good {
+            decoder.decode(au).unwrap();
+        }
     }
 }
 

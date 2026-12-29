@@ -26,6 +26,7 @@ mod affine;
 pub(super) use affine::{Affine, ProjectedSbCol};
 
 const SIDE: u32 = SBTMVP_SUBBLOCK_SIZE as u32;
+pub(super) const MIXED_MERGE: &str = "mixed inter-layer subblock merge";
 const PROJECTION: &str = "mixed SbTMVP motion projection";
 const NONUNIFORM: &str = "mixed SbTMVP nonuniform motion projection";
 const PRECISION: &str = "mixed SbTMVP nonuniform motion precision";
@@ -331,8 +332,8 @@ pub(super) fn prepare<R: Copy>(
         walker.sps().tool_flags.log2_parallel_merge_level_minus2 + 2,
     );
     let pos = (centre.x_ctr_cb, centre.y_ctr_cb);
-    // Both direct lists were already marked long-term by the walker.
-    // Only a mixed list needs the second derivation with ILRP marking.
+    // A verified mixed RPR pair and the direct lists already carry
+    // the ILRP marking. Only unmarked lists need a second derivation.
     let project_ilrp = !i.current_ref_long_term && slots.iter().any(|slot| slot.long_term);
     let central = col.at(pos, shift, project_ilrp)?;
     // §8.5.5.2 (685). Only an available SbCol precedes every inherited
@@ -347,6 +348,11 @@ pub(super) fn prepare<R: Copy>(
         && (central.is_none() || info.inter.merge_data.merge_subblock_idx != 0)
     {
         if i.current_ref_long_term {
+            // A marked mixed pair supports only the available SbCol
+            // at index zero. Affine fallback here requires two ILRPs.
+            if slots.iter().any(|slot| !slot.long_term) {
+                return Err(DecodeError::Unsupported(MIXED_MERGE));
+            }
             // §§8.5.5.2, 8.5.5.6. The direct lists already have their
             // original LT marking. The bottom-right corner is independent
             // of the centre used for SbCol. Keep the coded merge index.

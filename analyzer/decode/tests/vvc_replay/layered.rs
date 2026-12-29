@@ -906,6 +906,50 @@ fn mixed_temporal_ciip_replays_the_selected_merge_sources() {
 }
 
 #[test]
+fn mixed_sbcol_replays_only_the_selected_layers_after_ciip() {
+    replay_weighted_upper(
+        &gpm::mixed_sbcol_upper(),
+        gpm::MIXED_SBCOL_HASH,
+        |i, [base, _], _, units| {
+            if i == 5 {
+                assert_eq!(units.at(32, 0).unwrap().motion, SpatialMotion::Subblock);
+                for (x, y) in [(32, 0), (60, 28)] {
+                    assert_eq!(
+                        units.subblock_at(x, y).unwrap().vectors,
+                        [spatial_vector(base, 1, 0, -24, 28), None]
+                    );
+                }
+            } else if i == 8 {
+                assert_eq!(units.at(0, 16).unwrap().motion, SpatialMotion::Geometric);
+            }
+        },
+    );
+    replay_weighted_upper(
+        &gpm::displaced_sbcol_upper(),
+        gpm::DISPLACED_SBCOL_HASH,
+        |i, [base, _], previous, units| {
+            if i == 8 {
+                assert_eq!(units.at(32, 0).unwrap().motion, SpatialMotion::Subblock);
+                for (x, y, dx, dy) in [
+                    (32, 0, -2, -10),
+                    (40, 8, 6, -18),
+                    (52, 28, 22, -26),
+                    (60, 28, 24, -28),
+                ] {
+                    assert_eq!(
+                        units.subblock_at(x, y).unwrap().vectors,
+                        [
+                            spatial_vector(previous.unwrap(), 1, 0, dx, dy),
+                            spatial_vector(base, 2, 0, -dx, -dy)
+                        ]
+                    );
+                }
+            }
+        },
+    );
+}
+
+#[test]
 fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
     for (data, gpm, hash) in [
         (
