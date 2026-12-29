@@ -563,6 +563,7 @@ mod tests {
         ]);
         let mut decoder = crate::playback().video();
         let original = decoder.decode_frame(&source, key.id);
+        assert!(decoder.supports_thumbnail(&capture, FrameId(0)));
         let decoded = decoder.decode_frame(&capture, FrameId(0));
         assert_eq!(capture.frames[0].packet_ids.len(), 3);
         assert_eq!(
@@ -584,6 +585,7 @@ mod tests {
                 .all(|id| crate::playback().unit_inspector(&capture, *id).is_none())
         );
         capture.frames[0].packet_ids.pop();
+        assert!(!decoder.supports_thumbnail(&capture, FrameId(0)));
         assert!(decoder.decode_frame(&capture, FrameId(0)).frame().is_none());
     }
 

@@ -7,9 +7,9 @@ mod observe;
 pub use blocks::{AvcBlock, AvcBlockMap};
 
 use analyzer_core::{
-    AnalysisSession, ByteBacking, FrameId, FrameKind, InspectView, MediaFrame, SubUnit, SubUnitKind,
+    AnalysisSession, FrameId, FrameKind, InspectView, MediaFrame, SubUnit, SubUnitKind,
 };
-use analyzer_inputs::{AvcUnit, DecoderParameters};
+use analyzer_inputs::AvcUnit;
 use analyzer_playback::{DecodedVideoFrame, FrameError, PlaneLayout, VideoPlanes};
 use codec_h264::{
     decode::{self, DecodedPicture, Decoder, Slice},
@@ -95,46 +95,51 @@ fn picture_records<'a>(
     Ok(Some(std::iter::once(frame).chain(second)))
 }
 
-/// Use the snapshot at each indexed NAL. Reassembled slices can lack a
-/// physical unit. Leave those to the decoder instead of assembling them twice.
+/// Preflight and decoding must use the same projected NAL bytes and the
+/// parameter snapshot immediately before each NAL. Only an unsupported
+/// partition or extension returns None. Damaged input keeps its diagnostic.
+fn picture_slices<'a>(
+    session: &'a AnalysisSession,
+    records: impl Iterator<Item = &'a MediaFrame>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> Result<Option<Vec<AvcUnit<'a>>>, VideoIssue> {
+    let mut slices = Vec::new();
+    for record in records {
+        let failed = |e| VideoIssue::from(e).in_record(record.id);
+        for unit in analyzer_inputs::avc_units(session, record.id).map_err(failed)? {
+            if cancelled() {
+                return Err(VideoIssue::Cancelled);
+            }
+            let unit = unit.map_err(failed)?;
+            let kind = NALUType::from_header_byte(*unit.bytes.first().ok_or("Empty AVC NAL")?);
+            if !kind.is_vcl() {
+                continue;
+            }
+            if !primary_slice(kind) {
+                return Ok(None);
+            }
+            if slices.len() == decode::MAX_SLICES {
+                return Err(decode::DecodeError::Limit("slice count").into());
+            }
+            slices.push(unit);
+        }
+    }
+    Ok(Some(slices))
+}
+
 fn check_indexed(session: &AnalysisSession, frame: &MediaFrame) -> Result<bool, VideoIssue> {
     use decode::DecodeError;
-    let mut count = 0;
     let Some(records) = picture_records(session, frame)? else {
         return Ok(false);
     };
-    for &id in records.flat_map(|f| &f.sub_units) {
-        let Some(unit) = session.sub_unit(id) else {
-            return Err("Missing indexed AVC unit".into());
-        };
-        let SubUnitKind::Tagged {
-            schema: analyzer_inputs::units::H264_NALU,
-            code,
-        } = unit.kind
-        else {
-            continue;
-        };
-        let kind = NALUType::from_header_byte(code);
-        if !kind.is_vcl() {
-            continue;
-        }
-        if !primary_slice(kind) {
-            return Ok(false);
-        }
-        count += 1;
-        if count > decode::MAX_SLICES {
-            return Err(DecodeError::Limit("slice count").into());
-        }
-        let parameters = session
-            .avc_parameter_sets(id)
-            .ok_or(DecodeError::Invalid("missing parameter sets"))?;
-        let bytes = session.source.slice_bytes(unit.byte_range.clone())?;
-        match (Slice {
-            nal: &bytes,
-            parameters,
-        })
-        .check_configuration()
-        {
+    let Some(coded) = picture_slices(session, records, &mut || false)? else {
+        return Ok(false);
+    };
+    if coded.is_empty() {
+        return Err(DecodeError::Invalid("missing AVC slices").into());
+    }
+    for unit in &coded {
+        match slice(unit).check_configuration() {
             Ok(Some(_))
                 if !session
                     .picture_references(frame.id)
@@ -160,34 +165,14 @@ impl Native {
         frame: &'a MediaFrame,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> Result<Vec<AvcUnit<'a>>, VideoIssue> {
-        let mut slices = Vec::new();
         if frame.kind == FrameKind::Signaling {
-            return Ok(slices);
+            return Ok(Vec::new());
         }
         let Some(records) = picture_records(session, frame)? else {
-            return Ok(slices);
+            return Ok(Vec::new());
         };
-        for record in records {
-            let failed = |e| VideoIssue::from(e).in_record(record.id);
-            for unit in analyzer_inputs::avc_units(session, record.id).map_err(failed)? {
-                if cancelled() {
-                    return Err(VideoIssue::Cancelled);
-                }
-                let unit = unit.map_err(failed)?;
-                let kind = NALUType::from_header_byte(*unit.bytes.first().ok_or("Empty AVC NAL")?);
-                if !kind.is_vcl() {
-                    continue;
-                }
-                if !primary_slice(kind) {
-                    return Err("Unsupported AVC slice partition or extension".into());
-                }
-                if slices.len() == decode::MAX_SLICES {
-                    return Err(decode::DecodeError::Limit("slice count").into());
-                }
-                slices.push(unit);
-            }
-        }
-        Ok(slices)
+        picture_slices(session, records, cancelled)?
+            .ok_or_else(|| "Unsupported AVC slice partition or extension".into())
     }
 
     fn push(
@@ -385,11 +370,14 @@ pub(super) fn inspect_unit(
                 cursor.push(session, frame, decode::Capture::default(), stop)?;
                 return Ok(true);
             }
-            let coded = Native::input(session, frame, stop)?;
+            let mut coded = Native::input(session, frame, stop)?;
             let index = coded
                 .iter()
                 .position(|s| s.unit == Some(unit.id))
                 .ok_or("Missing selected AVC slice")?;
+            if matches!(focus, Some(InspectFocus::Byte(b)) if b >= coded[index].bytes.len()) {
+                return Err("AVC focus outside the coded slice".into());
+            }
             let slices: Vec<_> = coded.iter().map(slice).collect();
             let options = InspectOptions::new()
                 .with_arithmetic_page(focus.unwrap_or(InspectFocus::Byte(0)), 2048);
@@ -407,17 +395,13 @@ pub(super) fn inspect_unit(
                     .summary()
                     .to_owned()
             });
-            let range = unit.byte_range.clone();
-            let backing = ByteBacking::StreamSlice {
-                outer_range: range.clone(),
-                layer_range: range,
-            };
+            let selected_slice = coded.swap_remove(index);
             selected = Some(InspectView::new(
                 session,
                 unit.inspect_target,
                 &unit.label,
-                backing,
-                coded[index].bytes.clone(),
+                selected_slice.backing,
+                selected_slice.bytes,
                 report.tree,
                 error,
             ));
