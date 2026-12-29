@@ -21,7 +21,7 @@ pub struct MotionVector {
 }
 
 impl MotionVector {
-    fn read(b: &mut impl BitCursor, fcode: NonZeroU8) -> VideoResult<Self> {
+    pub(super) fn read(b: &mut impl BitCursor, fcode: NonZeroU8) -> VideoResult<Self> {
         let f = Self::F;
         let width = u32::from(fcode.get() - 1);
         let (horizontal_mv_data, horizontal_mv_residual) =
@@ -44,6 +44,16 @@ pub struct FieldReferences {
     pub forward_top_field_reference: bool,
     /// Use the bottom reference field to predict the bottom field when set.
     pub forward_bottom_field_reference: bool,
+}
+
+impl FieldReferences {
+    pub(super) fn read(b: &mut impl BitCursor) -> VideoResult<Self> {
+        let f = Self::F;
+        Ok(Self {
+            forward_top_field_reference: b.bit(f.forward_top_field_reference)?,
+            forward_bottom_field_reference: b.bit(f.forward_bottom_field_reference)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -78,11 +88,7 @@ impl ForwardMotion {
         Ok(if four {
             Self::Four([vector(b, 0)?, vector(b, 1)?, vector(b, 2)?, vector(b, 3)?])
         } else if interlaced && b.bit(f.field_prediction)? {
-            let fields = FieldReferences::F;
-            let references = FieldReferences {
-                forward_top_field_reference: b.bit(fields.forward_top_field_reference)?,
-                forward_bottom_field_reference: b.bit(fields.forward_bottom_field_reference)?,
-            };
+            let references = FieldReferences::read(b)?;
             Self::Fields {
                 references,
                 vectors: [vector(b, 0)?, vector(b, 1)?],

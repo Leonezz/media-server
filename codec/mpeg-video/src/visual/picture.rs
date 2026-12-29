@@ -1,6 +1,7 @@
 //! Detailed, opt-in reading of a single MPEG-4 Visual VOP. The enclosing
 //! sample or configuration supplies the active VOL. Header-only consumers
 //! use the same VOP syntax without retaining any macroblocks.
+mod bidirectional;
 mod macroblock;
 mod motion;
 mod packet;
@@ -24,6 +25,10 @@ use wire_codec::{
 };
 
 pub use crate::motion::MotionCode;
+pub use bidirectional::{
+    BMotion, BackwardReferences, Bidirectional, Dbquant, Directions, FieldVectors,
+};
+use macroblock::Mode;
 pub use macroblock::{Dquant, Macroblock, MacroblockType};
 pub use motion::{FieldReferences, ForwardMotion, MotionVector};
 pub use packet::{HeaderExtension, PacketHeader, VideoPacket};
@@ -125,6 +130,8 @@ impl Combined {
 )]
 pub struct Picture {
     #[wire(skip)]
+    layer: Combined,
+    #[wire(skip)]
     header: Plane,
     #[wire(skip)]
     packets: Vec<VideoPacket>,
@@ -161,12 +168,83 @@ impl WireInspectWith<Combined> for Picture {
     type Error = VideoError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
     fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: Combined) -> VideoResult<Self> {
-        let mut collect = packet::Collector::default();
-        let header = Self::read_into(c, ctx, &mut collect)?;
+        Self::collect(c, ctx, None)
+    }
+}
+
+/// The future reference in display order has already arrived in decoding
+/// order. Only its active layout and P-VOP skip flags affect B-VOP syntax.
+/// Rebuild after a new coded I/P-VOP. Discard at a VOL change or seek.
+pub struct FutureReference {
+    layer: Combined,
+    flags: ReferenceFlags,
+}
+
+enum ReferenceFlags {
+    Intra,
+    Predictive(Box<[bool]>),
+}
+
+impl FutureReference {
+    fn skipped(&self, index: u32) -> VideoResult<bool> {
+        match &self.flags {
+            ReferenceFlags::Intra => Ok(false),
+            ReferenceFlags::Predictive(skip) => skip
+                .get(index as usize)
+                .copied()
+                .ok_or_else(|| invalid("macroblock_number", index)),
+        }
+    }
+}
+
+impl fmt::Debug for FutureReference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FutureReference")
+            .field("layer", &self.layer)
+            .finish()
+    }
+}
+
+impl TryFrom<&Picture> for FutureReference {
+    type Error = VideoError;
+    fn try_from(picture: &Picture) -> VideoResult<Self> {
+        if picture.header.coded.is_none() {
+            return Err(invalid("vop_coded", 0u8));
+        }
+        let flags = match picture.header.vop_coding_type {
+            CodingType::Intra => ReferenceFlags::Intra,
+            CodingType::Predictive => ReferenceFlags::Predictive(
+                picture
+                    .packets
+                    .iter()
+                    .flat_map(VideoPacket::macroblocks)
+                    .map(|mb| mb.kind() == MacroblockType::Skipped)
+                    .collect(),
+            ),
+            kind => return Err(invalid("reference_vop_coding_type", u8::from(kind))),
+        };
         Ok(Self {
-            header,
-            packets: collect.packets,
+            layer: picture.layer,
+            flags,
         })
+    }
+}
+
+impl WireDecodeWith<&FutureReference> for Picture {
+    type Error = VideoError;
+    fn decode_with<B: Buf + Clone>(
+        reader: &mut ByteReader<B>,
+        ctx: &FutureReference,
+    ) -> VideoResult<Self> {
+        Self::decode_wire_with(reader, ctx)
+    }
+}
+
+impl WireInspectWith<&FutureReference> for Picture {
+    type Error = VideoError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+    fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: &FutureReference) -> VideoResult<Self> {
+        Self::collect(c, ctx.layer, Some(ctx))
     }
 }
 
@@ -175,6 +253,11 @@ impl WireInspectWith<Combined> for Picture {
 pub(super) trait Texture {
     fn begin(&mut self, _kind: CodingType, _coded: &CodedPlane) -> VideoResult<()> {
         Ok(())
+    }
+    fn co_located_not_coded(&self, _index: u32) -> VideoResult<bool> {
+        Err(VideoError::Missing {
+            syntax: "co_located_not_coded",
+        })
     }
     fn macroblock(
         &mut self,
@@ -187,6 +270,20 @@ pub(super) trait Texture {
 }
 
 impl Picture {
+    fn collect(
+        c: &mut impl ByteCursor,
+        layer: Combined,
+        future: Option<&FutureReference>,
+    ) -> VideoResult<Self> {
+        let mut collect = packet::Collector::new(future);
+        let header = Self::read_into(c, layer, &mut collect)?;
+        Ok(Self {
+            layer,
+            header,
+            packets: collect.packets,
+        })
+    }
+
     pub(super) fn read_into(
         c: &mut impl ByteCursor,
         ctx: Combined,
@@ -204,9 +301,6 @@ impl Picture {
         let end = (start::HEADER_BYTES + size) * 8;
         c.msb_bits(f.video_object_plane, size, |b| {
             Plane::read_with(b, ctx.layout, end, |b, prefix, coded| {
-                if prefix.coding == CodingType::Bidirectional {
-                    return Err(unsupported("vop_coding_type", u8::from(prefix.coding)));
-                }
                 texture.begin(prefix.coding, coded)?;
                 packet::read(b, ctx, prefix, coded, texture)
             })

@@ -1,6 +1,6 @@
 //! ISO/IEC 14496-2 §§6.2.6, 6.3.6. A transmitted CBP bit selects
 //! texture. A separately coded DC still occurs in an unmarked block.
-use super::{BLOCKS, ForwardMotion, LUMA, QUANT_BITS};
+use super::{BLOCKS, Bidirectional, ForwardMotion, LUMA, QUANT_BITS};
 use crate::{
     VideoError, VideoResult,
     codepoint::codebook,
@@ -17,7 +17,12 @@ const MAX_QUANT: u8 = (1 << QUANT_BITS) - 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum MacroblockType {
+    /// P-VOP not_coded was set.
     Skipped,
+    /// A skipped macroblock of the future P-VOP suppresses all B-VOP bits.
+    CoLocatedSkip,
+    /// A B-VOP macroblock with its own MODB word, including direct mode.
+    Bidirectional,
     Inter,
     InterQuant,
     Inter4V,
@@ -140,19 +145,22 @@ impl From<Dquant> for u8 {
     }
 }
 impl Dquant {
-    fn apply(self, previous: NonZeroU8) -> NonZeroU8 {
-        let delta = match self {
+    fn delta(self) -> i8 {
+        match self {
             Self::MinusOne => -1,
             Self::MinusTwo => -2,
             Self::PlusOne => 1,
             Self::PlusTwo => 2,
-        };
-        let value = previous
-            .get()
-            .saturating_add_signed(delta)
-            .clamp(1, MAX_QUANT);
-        NonZeroU8::new(value).expect("quantiser clamped to at least one")
+        }
     }
+}
+
+fn update_quant(previous: NonZeroU8, delta: i8) -> NonZeroU8 {
+    let value = previous
+        .get()
+        .saturating_add_signed(delta)
+        .clamp(1, MAX_QUANT);
+    NonZeroU8::new(value).expect("quantiser clamped to at least one")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -240,11 +248,53 @@ impl Coded {
     }
 }
 
+pub(super) enum Mode {
+    Intra,
+    Predictive(NonZeroU8),
+    Bidirectional {
+        forward: NonZeroU8,
+        backward: NonZeroU8,
+    },
+    CoLocatedSkip,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacroblockHeader {
+    Skipped,
+    Reference(Coded),
+    Bidirectional(Bidirectional),
+    CoLocatedSkip,
+}
+
+impl MacroblockHeader {
+    fn quant(self, running: NonZeroU8) -> NonZeroU8 {
+        let delta = match self {
+            Self::Reference(c) => c.dquant.map(Dquant::delta),
+            Self::Bidirectional(b) => b.dbquant.map(super::Dbquant::delta),
+            Self::Skipped | Self::CoLocatedSkip => None,
+        };
+        delta.map_or(running, |d| update_quant(running, d))
+    }
+
+    fn pattern(self) -> u8 {
+        match self {
+            Self::Reference(c) => (c.cbpy.0 << (BLOCKS - LUMA)) | c.mcbpc.1,
+            Self::Bidirectional(b) => b.cbpb.unwrap_or(0),
+            Self::Skipped | Self::CoLocatedSkip => 0,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(id="visual_macroblock",spec=media_standards::ISO_14496_2_2004,syntax="6.2.6",semantics="6.3.6")]
 #[wire_transient(
     not_coded,
     doc = "Omit macroblock syntax and copy the co-located prediction."
+)]
+#[wire_computed(
+    co_located_not_coded,
+    semantics = "6.3.6",
+    doc = "The same address was skipped in the future P-VOP. No B-VOP bits are present."
 )]
 #[wire_computed(
     quant,
@@ -257,7 +307,7 @@ impl Coded {
 )]
 pub struct Macroblock {
     #[wire(skip)]
-    coding: Option<Coded>,
+    coding: MacroblockHeader,
     #[wire(skip)]
     quant: NonZeroU8,
     #[wire(skip)]
@@ -275,34 +325,59 @@ impl fmt::Debug for Macroblock {
 
 impl Macroblock {
     pub fn kind(&self) -> MacroblockType {
-        self.coding.map_or(MacroblockType::Skipped, |c| c.mcbpc.0)
+        match self.coding {
+            MacroblockHeader::Skipped => MacroblockType::Skipped,
+            MacroblockHeader::CoLocatedSkip => MacroblockType::CoLocatedSkip,
+            MacroblockHeader::Reference(c) => c.mcbpc.0,
+            MacroblockHeader::Bidirectional(_) => MacroblockType::Bidirectional,
+        }
     }
     pub fn cbpc(&self) -> u8 {
-        self.coding.map_or(0, |c| c.mcbpc.1)
+        self.coding.pattern() & ((1 << (BLOCKS - LUMA)) - 1)
     }
     pub fn cbpy(&self) -> u8 {
-        self.coding.map_or(0, |c| c.cbpy.0)
+        self.coding.pattern() >> (BLOCKS - LUMA)
     }
     pub fn ac_pred_flag(&self) -> bool {
         matches!(
-            self.coding.map(|c| c.prediction),
-            Some(Prediction::Intra(Intra { ac_pred_flag: true }))
+            self.coding,
+            MacroblockHeader::Reference(Coded {
+                prediction: Prediction::Intra(Intra { ac_pred_flag: true }),
+                ..
+            })
         )
     }
+    /// P-VOP motion. B-VOP directions are carried by `bidirectional`.
     pub fn forward(&self) -> Option<&ForwardMotion> {
-        match &self.coding.as_ref()?.prediction {
-            Prediction::Inter(motion) => Some(motion),
-            Prediction::Intra(_) => None,
+        match &self.coding {
+            MacroblockHeader::Reference(Coded {
+                prediction: Prediction::Inter(motion),
+                ..
+            }) => Some(motion),
+            _ => None,
         }
     }
     pub fn dquant(&self) -> Option<Dquant> {
-        self.coding.and_then(|c| c.dquant)
+        match self.coding {
+            MacroblockHeader::Reference(c) => c.dquant,
+            _ => None,
+        }
+    }
+    pub fn bidirectional(&self) -> Option<&Bidirectional> {
+        match &self.coding {
+            MacroblockHeader::Bidirectional(b) => Some(b),
+            _ => None,
+        }
     }
     pub fn quant(&self) -> NonZeroU8 {
         self.quant
     }
     pub fn dct_type(&self) -> Option<bool> {
-        self.coding.and_then(|c| c.dct_type)
+        match self.coding {
+            MacroblockHeader::Reference(c) => c.dct_type,
+            MacroblockHeader::Bidirectional(b) => b.dct_type,
+            MacroblockHeader::Skipped | MacroblockHeader::CoLocatedSkip => None,
+        }
     }
     /// Includes positions with no coded DC or texture.
     pub fn blocks(&self) -> &[Option<Block>; BLOCKS] {
@@ -314,21 +389,36 @@ impl Macroblock {
         running: NonZeroU8,
         threshold: DcThreshold,
         interlaced: bool,
-        forward: Option<NonZeroU8>,
+        mode: Mode,
     ) -> VideoResult<Self> {
         let f = Self::F;
-        let coding = if forward.is_some() && b.bit(f.not_coded)? {
-            None
-        } else {
-            Some(Coded::read(b, forward, interlaced)?)
+        if matches!(mode, Mode::Bidirectional { .. } | Mode::CoLocatedSkip) {
+            b.computed(f.co_located_not_coded, || {
+                (SyntaxValue::Bool(matches!(mode, Mode::CoLocatedSkip)), None)
+            });
+        }
+        let coding = match mode {
+            Mode::Intra => MacroblockHeader::Reference(Coded::read(b, None, interlaced)?),
+            Mode::Predictive(_) if b.bit(f.not_coded)? => MacroblockHeader::Skipped,
+            Mode::Predictive(code) => {
+                MacroblockHeader::Reference(Coded::read(b, Some(code), interlaced)?)
+            }
+            Mode::Bidirectional { forward, backward } => MacroblockHeader::Bidirectional(
+                Bidirectional::read(b, interlaced, forward, backward)?,
+            ),
+            Mode::CoLocatedSkip => MacroblockHeader::CoLocatedSkip,
         };
-        let quant = coding
-            .and_then(|c| c.dquant)
-            .map_or(running, |d| d.apply(running));
+        let quant = coding.quant(running);
         b.computed(f.quant, || (SyntaxValue::UInt(quant.get().into()), None));
-        let intra = coding.is_some_and(|c| matches!(c.prediction, Prediction::Intra(_)));
+        let intra = matches!(
+            coding,
+            MacroblockHeader::Reference(Coded {
+                prediction: Prediction::Intra(_),
+                ..
+            })
+        );
         let separate = intra && threshold.separate_dc(running);
-        let pattern = coding.map_or(0, |c| (c.cbpy.0 << (BLOCKS - LUMA)) | c.mcbpc.1);
+        let pattern = coding.pattern();
         let mut blocks = std::array::from_fn(|_| None);
         for (i, slot) in blocks.iter_mut().enumerate() {
             let coded = pattern & (1 << (BLOCKS - 1 - i)) != 0;
