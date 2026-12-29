@@ -483,6 +483,40 @@ fn independent_acelp_carries_the_last_pre_roll_window_through_another_acelp_fram
 }
 
 #[test]
+fn wrong_input_slot_cannot_be_reported_as_a_pre_roll_tool() {
+    let wrong = UsacConfig::decode_exact(MONO).unwrap();
+    for (config, bytes, tool) in [
+        (
+            ROLL_MONO,
+            &[
+                0xc1, 0x21, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
+            ][..],
+            UnsupportedTool::Crossfade,
+        ),
+        (
+            ROLL_MONO,
+            &[0xc0, 0xca, 0x30, 0x11, 0xcc, 0, 0, 0, 0, 0],
+            UnsupportedTool::ConfigurationChange,
+        ),
+        (
+            &[0x19, 8, 0xe6, 8, 0],
+            &[0xc0, 0x35, 0xb0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0],
+            UnsupportedTool::FragmentedPreRoll,
+        ),
+    ] {
+        let (frame, _) = checked(config, bytes);
+        let input = UsacConfig::decode_exact(config).unwrap();
+        assert_eq!(
+            frame.fd_priming(FrameContext::new(&wrong)),
+            Err(SynthesisLimit::Layout)
+        );
+        assert!(
+            matches!(frame.fd_priming(FrameContext::new(&input)),Err(SynthesisLimit::Unsupported {tool: actual, ..}) if actual == tool)
+        );
+    }
+}
+
+#[test]
 fn only_contributing_pre_roll_children_restrict_fd_synthesis() {
     let config = UsacConfig::decode_exact(ROLL_MONO).unwrap();
     let (first, _) = checked(ROLL_MONO, ROLL_FIRST);

@@ -375,16 +375,29 @@ impl FrameElement {
 }
 
 impl UsacFrame {
-    pub(super) fn compatible_with(&self, config: &UsacConfig) -> bool {
+    // The leading pre-roll slot belongs to the input configuration even
+    // when its payload replaces the layout for the rest of this AU.
+    pub(super) fn matches_context(&self, context: FrameContext<'_>) -> bool {
+        let first = self.elements.first();
+        first
+            .zip(context.config.elements().first())
+            .is_some_and(|(entry, slot)| entry.matches_slot(slot))
+            && self.matches_layout(context.after_first(first).config)
+    }
+
+    fn compatible_with(&self, config: &UsacConfig) -> bool {
+        match Extension::pre_roll(self.elements.first()) {
+            PreRoll::Fragment => false,
+            PreRoll::Complete(roll) if roll.config.as_ref().is_some_and(|c| &c.value != config) => {
+                false
+            }
+            _ => self.matches_layout(config),
+        }
+    }
+
+    fn matches_layout(&self, config: &UsacConfig) -> bool {
         if !self.layout.matches(config) {
             return false;
-        }
-        match Extension::pre_roll(self.elements.first()) {
-            PreRoll::Fragment => return false,
-            PreRoll::Complete(roll) if roll.config.as_ref().is_some_and(|c| &c.value != config) => {
-                return false;
-            }
-            _ => {}
         }
         // Frame elements are public. Verify the supplied prefix also
         // agrees with the private binding before indexing it.

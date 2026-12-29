@@ -92,6 +92,9 @@ impl UsacFrame {
     /// parsing. Return only the pre-roll AUs a decoder must synthesize.
     /// Unresolved spectra are not evidence of an unsupported coding tool.
     pub fn fd_priming(&self, context: FrameContext<'_>) -> Result<&[Self], SynthesisLimit> {
+        if !self.matches_context(context) {
+            return Err(SynthesisLimit::Layout);
+        }
         context.config.check_fd_synthesis()?;
         let children = match Extension::pre_roll(self.elements.first()) {
             PreRoll::Absent => &[][..],
@@ -123,9 +126,6 @@ impl UsacFrame {
                 }
             }
         };
-        if !self.compatible_with(context.config) {
-            return Err(SynthesisLimit::Layout);
-        }
         for child in children {
             child.check_fd_tools()?;
         }
@@ -163,16 +163,14 @@ impl UsacFrame {
             let ChannelPrefix::FrequencyDomain(fd) = first else {
                 return Err(lpd);
             };
-            check(&fd.fd_channel_stream)?;
             // Both modes precede the first spectrum. Even a reader stalled
             // on the left spectrum can identify a pending right LPD mode.
-            if let Some(second) = second {
-                if second.mode() == CoreMode::LinearPrediction {
-                    return Err(lpd);
-                }
-                if let SecondChannel::Stereo(channel) = second {
-                    check(channel)?;
-                }
+            if second.is_some_and(|s| s.mode() == CoreMode::LinearPrediction) {
+                return Err(lpd);
+            }
+            check(&fd.fd_channel_stream)?;
+            if let Some(SecondChannel::Stereo(channel)) = second {
+                check(channel)?;
             }
         }
         Ok(())
