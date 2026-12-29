@@ -1,6 +1,52 @@
 use super::*;
 
 #[test]
+fn vvc_colour_volume_applicability_uses_the_selected_transfer_and_carrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("selected-colour.vvc");
+    let path = file.to_str().unwrap();
+    let ols = include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc");
+    // Layer 0 carries nested ATC 2 and CCV, both addressing all layers.
+    // Extracting layer 3 removes both carriers and its VUI has no transfer.
+    let nested = [
+        0, 0, 0, 1, 0, 0xb9, 208, 6, 5, 0, 0, 48, 16, 0, 133, 4, 0x30, 147, 1, 2, 133, 4, 0x30,
+        149, 1, 0xc0, 0x80,
+    ];
+    let repeat = [0, 0, 0, 1, 3, 0xb9, 149, 1, 0xc0, 0x80];
+    let eob = [0, 0, 0, 1, 0, 0xb1];
+    for copy in [&repeat[..], &[]] {
+        std::fs::write(
+            &file,
+            [
+                &ols[..210],
+                &nested,
+                &ols[210..569],
+                copy,
+                &ols[569..],
+                &eob,
+            ]
+            .concat(),
+        )
+        .unwrap();
+        for point in ["0:0", "1:0"] {
+            let query = report(&["query", "pictures", path, "--vvc-operating-point", point]);
+            let row = &query["data"]["rows"][0];
+            assert_eq!(
+                row["vvc_content_colour_volume_update"],
+                json!({"unit_id":7,"record":7,"rbsp_byte":19})
+            );
+            if point == "0:0" {
+                assert_eq!(row["vvc_content_colour_volume_status"], "ignored");
+            } else if copy.is_empty() {
+                assert!(row.get("vvc_content_colour_volume_status").is_none());
+            } else {
+                assert_eq!(row["vvc_content_colour_volume_status"], "unknown");
+            }
+        }
+    }
+}
+
+#[test]
 fn vvc_transfer_survives_only_when_its_carrier_reaches_the_selected_layer() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("selected.vvc");

@@ -237,7 +237,12 @@ impl SequenceHistory {
         metadata: &mut Option<Arc<VvcPictureMetadata>>,
         transfer: Option<VvcPresentation<codec_h26x::VvcAlternativeTransfer>>,
         shutter: Option<VvcPresentation<codec_h26x::VvcShutterInterval>>,
+        volume_status: Option<codec_vvc::access::VvcColourVolumeStatus>,
     ) {
+        if let Some(status) = volume_status {
+            Arc::make_mut(metadata.get_or_insert_with(Default::default)).volume_status =
+                Some(status);
+        }
         if transfer.is_none() && shutter.is_none() {
             self.0.remove(&layer);
             return;
@@ -294,7 +299,6 @@ impl History {
         role: VvcLayerRole,
         local: VvcAnnotationSources,
         sequence: VvcSequenceMetadata,
-        volume_status: Option<codec_vvc::access::VvcColourVolumeStatus>,
     ) -> Option<Arc<VvcPictureMetadata>> {
         let scalability = self
             .sdi
@@ -312,7 +316,6 @@ impl History {
                 scalability,
                 depth,
                 sequence,
-                volume_status,
                 local,
                 ..Default::default()
             })
@@ -368,8 +371,6 @@ impl History {
                         shutter_update: au.shutter_interval_source(layer).map(origin),
                         ..Default::default()
                     },
-                    au.content_colour_volume_update(layer)
-                        .and_then(|_| au.content_colour_volume_status(layer)),
                 )
             {
                 records.insert(*unit, metadata);
@@ -485,13 +486,13 @@ impl Sources {
                     shutter_update: au.shutter_interval_source().map(origin),
                     ..Default::default()
                 };
-                let volume = local
-                    .content_colour_volume
-                    .map(|_| au.content_colour_volume_status());
-                physical.picture(layer, au.layer_role(), local, sequence, volume)
+                physical.picture(layer, au.layer_role(), local, sequence)
             }
         };
-        history.attach(layer, &mut picture, transfer, shutter);
+        let volume = au
+            .content_colour_volume_update()
+            .map(|_| au.content_colour_volume_status());
+        history.attach(layer, &mut picture, transfer, shutter, volume);
         (picture, local)
     }
 }

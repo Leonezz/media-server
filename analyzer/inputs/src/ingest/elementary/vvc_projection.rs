@@ -429,6 +429,8 @@ impl Layered {
                         state,
                         source: pu.shutter_interval_update().and_then(origin),
                     }),
+                pu.content_colour_volume_update()
+                    .map(|_| pu.content_colour_volume_status()),
             );
             origins.attach_vui(pu.config(), &mut metadata);
             snapshots.push((metadata, origins.selected(pu.config()).ok_or_else(invalid)?));
