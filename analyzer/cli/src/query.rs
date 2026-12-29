@@ -376,6 +376,9 @@ impl Plan<'_> {
                 if let Some(event) = s.queries().delivery_evidence(t.id) {
                     row["delivery"] = json!(event);
                 }
+                if let Some(decision) = s.queries().live_queue_decision(t.id) {
+                    row["live_queue"] = json!(decision);
+                }
                 row
             })),
             Entity::Signaling => page.collect(s.signaling.iter()

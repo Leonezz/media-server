@@ -84,6 +84,8 @@ pub struct ContainerConfigs {
     pub(crate) loc_packets: imbl::HashMap<crate::TransportId, crate::PacketId>,
     pub(crate) rtp_evidence: imbl::HashMap<crate::TransportId, crate::RtpEvidence>,
     pub(crate) deliveries: imbl::HashMap<crate::TransportId, crate::DeliveryEvidence>,
+    pub(crate) live_queue: imbl::HashMap<crate::TransportId, crate::LiveQueueDecision>,
+    pub(crate) live_queue_events: imbl::HashMap<u64, crate::SnapshotVec<crate::TransportId>>,
     pub(crate) delivery_events: imbl::HashMap<FrameId, crate::SnapshotVec<crate::TransportId>>,
     pub(crate) ogg: ogg::Records,
     pub(crate) ivf: ivf::IvfRecords,
@@ -118,6 +120,17 @@ impl RecordMetadata {
 }
 
 impl ContainerConfigs {
+    pub fn record_live_queue(
+        &mut self,
+        event: crate::TransportId,
+        decision: crate::LiveQueueDecision,
+    ) {
+        for seq in decision.related_frames() {
+            self.live_queue_events.entry(seq).or_default().push(event);
+        }
+        self.live_queue.insert(event, decision);
+    }
+
     pub fn record_delivery(
         &mut self,
         event: crate::TransportId,

@@ -1589,6 +1589,13 @@ impl LiveSessionAccumulator {
                 pending.source = source;
                 self.resolve_frame(frame_seq);
             }
+            TapEvent::Qos(TapQosEvent::LiveQueue(decision)) => {
+                let id = self.local_delivery_event(
+                    ts_us,
+                    format!("{:?} {:?}", decision.trigger, decision.effect),
+                );
+                self.draft.container_configs.record_live_queue(id, decision);
+            }
             TapEvent::Qos(TapQosEvent::FrameDelivery {
                 frame_seq,
                 submission,
@@ -1718,8 +1725,7 @@ impl LiveSessionAccumulator {
                 .take_if(|(seq, number, _)| *seq == frame_seq && Some(*number) == submission)
                 .map(|(_, _, frame)| frame),
         };
-        let index = self.draft.transport.len();
-        let id = TransportId(index as u32);
+        let id = self.local_delivery_event(timestamp_us, format!("Frame {frame_seq} {step:?}"));
         self.draft.container_configs.record_delivery(
             id,
             DeliveryEvidence {
@@ -1730,17 +1736,23 @@ impl LiveSessionAccumulator {
                 source,
             },
         );
+    }
+
+    fn local_delivery_event(&mut self, timestamp_us: i64, summary: String) -> TransportId {
+        let index = self.draft.transport.len();
+        let id = TransportId(index as u32);
         self.draft.transport.push(TransportEvent {
             id,
             index,
             timestamp_us,
             direction: "Local".to_owned(),
             protocol: "Delivery".to_owned(),
-            summary: format!("Frame {frame_seq} {step:?}"),
+            summary,
             byte_range: 0..0,
             inspect_target: InspectTarget::RawBytes,
             wire: None,
         });
+        id
     }
 
     fn record_rtp(&mut self, timestamp_us: i64, source: TapRtpSource, decision: RtpDecision) {

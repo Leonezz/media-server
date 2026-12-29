@@ -321,6 +321,14 @@ configuration. A citation alone says nothing about which checks ran.
   Each wrapper must forward this opt-in hook without waiting for a lock
   or capacity. A busy recorder can omit the receipt.
   Transport queries expose the step and records link back to its event IDs.
+  A live queue decision has its own transport event. Its trigger can be an
+  offer, a deadline or a track operation. The action can target an older
+  frame, including a cached header scheduled again after recovery.
+  `live_queue_events(frame_seq)` looks up both roles even for inputs that
+  never reached the sink. Admission charges the decision and each distinct
+  frame link together. The default capture policy stays ordered. Readers
+  leave missing decisions unknown and never infer eviction from a missing
+  submission.
 - **AVC and HEVC Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix

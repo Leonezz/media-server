@@ -9,6 +9,10 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+pub use stream_types::delivery::{
+    LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
+    VideoConfigChange,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionOrigin {
@@ -221,6 +225,15 @@ pub trait SessionQueries: Any + Debug + Send + Sync {
         None
     }
     fn delivery_evidence(&self, _event: TransportId) -> Option<&DeliveryEvidence> {
+        None
+    }
+    /// The policy owner recorded this decision independently of the sink.
+    fn live_queue_decision(&self, _event: TransportId) -> Option<&LiveQueueDecision> {
+        None
+    }
+    /// Session-local inputs can trigger a decision or be affected by it
+    /// without ever producing a delivered FrameId.
+    fn live_queue_events(&self, _frame_seq: u64) -> Option<&crate::SnapshotVec<TransportId>> {
         None
     }
     /// Includes the submission and its observed flush outcome, if present.

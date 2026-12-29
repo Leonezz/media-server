@@ -343,6 +343,9 @@ impl Input {
                 },
                 1,
             ),
+            Self::Tap(_, TapEvent::Qos(TapQosEvent::LiveQueue(decision))) => {
+                (0, 1 + decision.related_frames().count())
+            }
             // One runtime decision and its explicit input link, including
             // a link waiting for the datagram to arrive.
             Self::Tap(_, TapEvent::Qos(_)) => (0, 2),
@@ -585,6 +588,7 @@ impl WireTap for CaptureWriter {
                     qos,
                     TapQosEvent::FrameLineage { .. }
                         | TapQosEvent::FrameDelivery { .. }
+                        | TapQosEvent::LiveQueue(_)
                         | TapQosEvent::SequenceGap { .. }
                         | TapQosEvent::RtxRecovered { .. }
                         | TapQosEvent::RtxSkipped { .. }
@@ -1189,6 +1193,140 @@ mod tests {
             inbox.first_rejected.as_ref().unwrap().input,
             CaptureInput::Qos
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_slot_delivery_distinguishes_live_trimming_from_ordered_rejection() {
+        use analyzer_core::{
+            DeliveryStep, LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger,
+            RecoveryCause,
+        };
+        use client_utils::sink::DeliveryDriver;
+        use media_core::delivery::{DeliveryPolicy, QueueLimits};
+
+        let limit = QueueLimits::new(1, 1 << 20, Duration::from_secs(2)).unwrap();
+        for (policy, kept) in [
+            (
+                DeliveryPolicy::Live {
+                    limits: limit,
+                    recovery_timeout: Duration::from_secs(3),
+                },
+                22,
+            ),
+            (
+                DeliveryPolicy::Ordered {
+                    limits: limit,
+                    stall_timeout: Duration::from_secs(2),
+                },
+                11,
+            ),
+        ] {
+            let limits = CaptureLimits {
+                max_records: 100,
+                max_bytes: 1 << 20,
+            };
+            let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
+            let tap = Arc::new(Mutex::new(CaptureWriter(feed.clone())));
+            let mut driver =
+                DeliveryDriver::new_with_tap(CaptureWriter(feed.clone()), policy, true, &tap)
+                    .unwrap();
+            let mut acc = LiveSessionAccumulator::new("one slot", analyzer_inputs::formats::RTSP);
+            let apply = |acc: &mut LiveSessionAccumulator| {
+                for input in std::mem::take(&mut feed.inbox.lock().unwrap().pending) {
+                    input.apply(acc, None);
+                }
+            };
+            driver.offer(crate::tests::media(11)).unwrap();
+            apply(&mut acc);
+            let first = acc.snapshot().unwrap();
+            assert_eq!(driver.offer(crate::tests::media(22)).is_ok(), kept == 22);
+            driver.drain(true).await.unwrap();
+            apply(&mut acc);
+            let session = acc.snapshot().unwrap();
+            assert_eq!(session.frames.len(), 1);
+            assert!(first.queries().live_queue_events(11).is_none());
+            let receipts: Vec<_> = session
+                .transport
+                .iter()
+                .filter_map(|t| session.queries().delivery_evidence(t.id))
+                .map(|e| (e.frame_seq, e.step, e.record))
+                .collect();
+            let record = Some(analyzer_core::FrameId(0));
+            assert_eq!(
+                receipts,
+                [
+                    (11, DeliveryStep::Offered, None),
+                    (
+                        22,
+                        if kept == 22 {
+                            DeliveryStep::Offered
+                        } else {
+                            DeliveryStep::OfferRejected
+                        },
+                        None
+                    ),
+                    (kept, DeliveryStep::Submitted, record),
+                    (kept, DeliveryStep::Flushed, record),
+                ]
+            );
+            let query = session.queries();
+            if kept == 11 {
+                assert!(query.live_queue_events(11).is_none());
+                assert!(query.live_queue_events(22).is_none());
+                continue;
+            }
+            let removed = query.live_queue_events(11).unwrap();
+            let trigger = query.live_queue_events(22).unwrap();
+            assert_eq!(removed.len(), 1);
+            assert_eq!(trigger.len(), 2);
+            assert_eq!(removed[0], trigger[0]);
+            let cause = RecoveryCause::FrameLimit;
+            for (event, frame, action) in [
+                (trigger[0], 11, QueueFrameAction::Trimmed { cause }),
+                (trigger[1], 22, QueueFrameAction::RecoveryPoint { cause }),
+            ] {
+                assert_eq!(
+                    query.live_queue_decision(event),
+                    Some(&LiveQueueDecision {
+                        trigger: QueueTrigger::Offer { frame_seq: 22 },
+                        effect: QueueEffect::Frame { frame, action },
+                    })
+                );
+                assert!(query.delivery_evidence(event).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_live_queue_decision_is_charged_for_each_distinct_input_before_admission() {
+        use analyzer_core::{
+            LiveQueueDecision, QueueEffect, QueueFrameAction, QueueTrigger, RecoveryCause,
+        };
+        let decision = |frame| {
+            TapEvent::Qos(TapQosEvent::LiveQueue(LiveQueueDecision {
+                trigger: QueueTrigger::Offer { frame_seq: 22 },
+                effect: QueueEffect::Frame {
+                    frame,
+                    action: QueueFrameAction::Trimmed {
+                        cause: RecoveryCause::ByteLimit,
+                    },
+                },
+            }))
+        };
+        let now = Instant::now();
+        assert_eq!(Input::Tap(now, decision(22)).cost(), (0, 2));
+        let limits = CaptureLimits {
+            max_bytes: 0,
+            max_records: 2,
+        };
+        let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
+        CaptureWriter(feed.clone()).on_event(now, decision(11));
+        let inbox = feed.inbox.lock().unwrap();
+        assert!(inbox.pending.is_empty());
+        assert_eq!(inbox.records, 0);
+        let rejected = inbox.first_rejected.as_ref().unwrap();
+        assert_eq!(rejected.input, CaptureInput::Qos);
+        assert_eq!(rejected.records, Some(3));
     }
 
     #[test]

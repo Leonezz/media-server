@@ -1993,7 +1993,7 @@ mod tests {
         0x80,
     ];
 
-    fn media(seq: u64) -> SequencedMediaFrame {
+    pub(super) fn media(seq: u64) -> SequencedMediaFrame {
         use codec_common::{
             FrameType, MediaFrameTimestamp,
             video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
