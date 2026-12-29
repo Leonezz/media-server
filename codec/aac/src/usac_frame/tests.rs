@@ -1,5 +1,6 @@
 mod fd;
 mod lpd;
+mod spectral;
 
 use super::*;
 use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxTree, WireDecode};
@@ -10,8 +11,8 @@ const ROLL: &[u8] = &[0x19, 0x10, 0xe6, 0x02, 0x00];
 
 fn checked(config: &[u8], bytes: &[u8]) -> (UsacFramePrefix, SyntaxTree) {
     let config = UsacConfig::decode_exact(config).unwrap();
-    let frame = UsacFramePrefix::decode_with_exact(bytes, &config).unwrap();
-    let report = UsacFramePrefix::inspect_slice_with(bytes, &config);
+    let frame = UsacFramePrefix::decode_with_exact(bytes, FrameContext::new(&config)).unwrap();
+    let report = UsacFramePrefix::inspect_slice_with(bytes, FrameContext::new(&config));
     assert_eq!(report.parsed.unwrap(), frame);
     let tree = report.tree;
     assert!(tree.diagnostics.is_empty());
@@ -173,14 +174,14 @@ fn replacement_applies_to_children_and_current_core_but_does_not_mutate_the_desc
     span(&tree, "config.byte_alignment", 49, 55);
     span(&tree, "bits.core.channel[0].core_mode", 91, 92);
     let original = UsacConfig::decode_exact(ROLL).unwrap();
-    UsacFramePrefix::decode_with_exact(bytes.as_slice(), &original).unwrap();
+    UsacFramePrefix::decode_with_exact(bytes.as_slice(), FrameContext::new(&original)).unwrap();
     assert_eq!(original.core_channels(), 2);
 }
 
 fn rejected(config: &[u8], bytes: &[u8]) -> (AACCodecError, SyntaxTree) {
     let config = UsacConfig::decode_exact(config).unwrap();
-    let plain = UsacFramePrefix::decode_with_exact(bytes, &config).unwrap_err();
-    let report = UsacFramePrefix::inspect_slice_with(bytes, &config);
+    let plain = UsacFramePrefix::decode_with_exact(bytes, FrameContext::new(&config)).unwrap_err();
+    let report = UsacFramePrefix::inspect_slice_with(bytes, FrameContext::new(&config));
     let traced = report.parsed.unwrap_err();
     assert_eq!(format!("{plain:?}"), format!("{traced:?}"));
     assert!(!report.tree.diagnostics.is_empty());

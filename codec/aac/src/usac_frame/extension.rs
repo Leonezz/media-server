@@ -19,7 +19,7 @@ pub enum LengthCoding {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 25", semantics = "6.2.5")]
+#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 25", semantics = "6.2.4")]
 pub struct Fragment {
     /// First segment of the extension.
     pub usac_ext_element_start: bool,
@@ -35,7 +35,7 @@ pub enum Payload {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 25", semantics = "6.2.5")]
+#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 25", semantics = "6.2.4")]
 #[wire_transient(
     usac_ext_element_use_default_length,
     doc = "Use the configured length instead of an explicit length."
@@ -131,7 +131,7 @@ impl ExtensionData {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 25", semantics = "6.2.5")]
+#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 25", semantics = "6.2.4")]
 #[wire_transient(usac_ext_element_present, reference(spec = media_standards::ISO_23003_7_2022, clause = "4.3.12.1", role = constraint), doc = "Payload present for this configured extension.")]
 pub struct Extension {
     /// Extension type from the corresponding configuration element.
@@ -175,10 +175,26 @@ impl Extension {
         Ok(Self { kind, data })
     }
 
-    pub(super) fn replacement(&self) -> Option<&UsacConfig> {
-        match &self.data.as_ref()?.payload {
-            Payload::AudioPreRoll(roll) => roll.config.as_ref().map(|cfg| &cfg.value),
-            Payload::Segment(_) => None,
+    pub(super) fn pre_roll(extensions: &[Self]) -> PreRoll<'_> {
+        let Some(Self {
+            kind: ExtensionType::AudioPreRoll,
+            data: Some(data),
+        }) = extensions.first()
+        else {
+            return PreRoll::Absent;
+        };
+        match &data.payload {
+            Payload::AudioPreRoll(roll) => PreRoll::Complete(roll),
+            Payload::Segment(range) if !range.is_empty() => PreRoll::Fragment,
+            Payload::Segment(_) => PreRoll::Absent,
         }
     }
+}
+
+/// An unassembled pre-roll may change the configuration or seed new
+/// arithmetic models. A zero-length payload has neither effect.
+pub(super) enum PreRoll<'a> {
+    Absent,
+    Fragment,
+    Complete(&'a AudioPreRoll),
 }

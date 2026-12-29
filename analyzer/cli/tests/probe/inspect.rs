@@ -1014,7 +1014,7 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
     for (first, id) in [(true, "1"), (false, "4")] {
         let source = analyzer_inputs::demo::build_switching_audio_mp4(first);
         let prefix = [
-            0xc0, 0xa0, 0x20, 0x00, 0x54, 0x00, 0xc0, 0xc8, 0x00, 0x00, 0x94,
+            0xc0, 0xa0, 0x20, 0x00, 0x54, 0x00, 0xc0, 0xc8, 0x00, 0x01, 0x04, 0x9e, 0x36, 0xc0,
         ];
         let at = source
             .windows(prefix.len())
@@ -1058,6 +1058,18 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
         assert_eq!(gain["value"], 100);
         assert_eq!(gain["span"]["bits"], json!([55, 63]));
         assert_eq!(gain["span"]["media_bits"], json!([at + 55, at + 63]));
+        let finish = rows
+            .iter()
+            .find(|row| row["name"] == "arith_finish")
+            .unwrap();
+        assert_eq!(finish["span"]["bits"], json!([101, 103]));
+        assert_eq!(finish["span"]["media_bits"], json!([at + 101, at + 103]));
+        let coefficients: Vec<_> = rows
+            .iter()
+            .filter(|r| r["name"] == "x_ac_dec")
+            .map(|r| r["value"].as_i64().unwrap())
+            .collect();
+        assert_eq!(coefficients, [-13, 5, 2]);
         for (field, start, end) in [
             ("acelp_core_mode", 39, 42),
             ("lpd_mode", 42, 47),
@@ -1068,6 +1080,30 @@ fn usac_pre_roll_is_visible_without_a_decoder_and_the_coded_tail_stays_partial()
             assert_eq!(row["span"]["bits"], json!([start, end]));
             assert_eq!(row["span"]["media_bits"], json!([at + start, at + end]));
         }
+        // A dependent FD sample without a preceding model is inspectable.
+        // Keep the sample size and mdat coordinates fixed.
+        let mut cold = source.to_vec();
+        let sample = &mut cold[at / 8..at / 8 + prefix.len()];
+        sample.fill(0);
+        sample[..10].copy_from_slice(&[0x01, 0x90, 0x00, 0x02, 0xfa, 0x2e, 0x32, 0x80, 0x00, 0x00]);
+        std::fs::write(&file, cold).unwrap();
+        let result = read();
+        assert_eq!(result["data"]["trees"][0]["root_ok"], true);
+        assert_eq!(result["diagnostics"][0]["code"], "opaque_payload");
+        let rows = result["data"]["rows"].as_array().unwrap();
+        let missing = rows
+            .iter()
+            .find(|r| r["name"] == "previous_window_missing")
+            .unwrap();
+        assert_eq!(missing["value"], true);
+        assert!(!rows.iter().any(|r| r["name"] == "x_ac_dec"));
+        let tail = rows.iter().find(|r| r["name"] == "coded_data").unwrap();
+        assert_eq!(tail["span"]["bits"], json!([32, prefix.len() * 8]));
+        assert_eq!(
+            tail["span"]["media_bits"],
+            json!([at + 32, at + prefix.len() * 8])
+        );
+
         // Increase the payload length beyond the containing packet.
         let mut broken = source.to_vec();
         broken[at / 8] |= 1;

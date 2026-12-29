@@ -2740,7 +2740,9 @@ fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
     use analyzer_inputs::inspect::Expansion;
     use wire_codec::{BitHit, BitPos};
     // 5.1 starts with a single core channel. One two-octet child at bit 35.
-    let raw = &[0xc0, 0xa0, 0x20, 0x00, 0x54, 0x01, 0xc0, 0, 0, 0, 1];
+    let raw = &[
+        0xc0, 0xa0, 0x20, 0x00, 0x54, 0x01, 0xc3, 0x20, 0x00, 0x04, 0x12, 0x78, 0xdb, 0x00,
+    ];
     let bytes = audio_file(
         aac_entry(2, USAC_SURROUND),
         &[(raw, 1024), (raw, 1024)],
@@ -2782,11 +2784,49 @@ fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
             .filter(|n| n.name() == "core_mode")
             .collect();
         assert_eq!(modes.len(), 2);
+        let sign = view
+            .tree
+            .find_by_path("arith_data[0].coefficient[0].s")
+            .unwrap();
+        let first = BitPos::from_total_bits(0, start + 101);
+        assert_eq!(sign.span.start, first);
+        assert_eq!(view.tree.node_at_bit(first), BitHit::Node(sign.id));
         for (n, bit) in modes.iter().zip([37, 51]) {
             let pos = BitPos::from_total_bits(0, start + bit);
             assert_eq!(n.span.start, pos);
             assert_eq!(view.tree.node_at_bit(pos), BitHit::Node(n.id));
         }
+    }
+}
+
+#[test]
+fn a_cold_dependent_usac_sample_retains_its_clock_and_undecoded_spectrum() {
+    let raw = &[0x06, 0x40, 0x00, 0x0b, 0xe8, 0xb8];
+    let bytes = audio_file(aac_entry(2, USAC_SURROUND), &[(raw, 1024)], |_| {});
+    let session = analyzer_inputs::Inputs::from_bytes("dependent.m4a", bytes, None).unwrap();
+    let ids = session.track_frames(TrackId(0));
+    assert_eq!(ids.len(), 2);
+    let f = session.frame(ids[1]).unwrap();
+    assert_eq!(f.kind, FrameKind::Audio);
+    assert!(!f.is_corrupted);
+    assert_eq!(
+        session.mp4_record(f.id).unwrap().clock().unwrap().duration,
+        1024
+    );
+    for anchor in [
+        EntityAnchor::SubUnit(f.sub_units[0]),
+        EntityAnchor::Frame(f.id),
+    ] {
+        let stack = session.resolve_lineage(anchor);
+        let view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.error_message, None);
+        assert_eq!(view.raw_bytes.as_ref(), raw);
+        let missing = view.tree.find_by_path("previous_window_missing").unwrap();
+        assert_eq!(missing.value, wire_codec::SyntaxValue::Bool(true));
+        assert!(view.tree.find_by_path("arith_data[0]").is_none());
+        let tail = view.tree.find_by_path("core.coded_data").unwrap();
+        assert_eq!(tail.span.start.to_wire_bits(), 30);
+        assert_eq!(tail.span.end.to_wire_bits(), 48);
     }
 }
 
