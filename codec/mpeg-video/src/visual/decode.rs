@@ -12,6 +12,7 @@ mod texture;
 
 use super::{
     CodedPlane, CodingType, Layer, Plane,
+    access::Configuration,
     clock::Origin,
     picture::{Combined, Macroblock, MacroblockType, Picture, Texture},
     plane::Prefix,
@@ -74,11 +75,17 @@ impl TryFrom<&Layer> for Decoder {
     }
 }
 
+#[derive(Clone)]
+enum FrameSource {
+    Bare { dimensions: (u16, u16) },
+    Sample(Configuration),
+}
+
 /// A complete, display-cropped 8-bit Y/Cb/Cr 4:2:0 picture.
 #[derive(Clone)]
 pub struct DecodedFrame {
     header: Plane,
-    size: (u16, u16),
+    source: FrameSource,
     image: Arc<Image>,
 }
 
@@ -86,7 +93,7 @@ impl fmt::Debug for DecodedFrame {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DecodedFrame")
             .field("header", &self.header)
-            .field("size", &self.size)
+            .field("size", &self.dimensions())
             .finish_non_exhaustive()
     }
 }
@@ -96,7 +103,18 @@ impl DecodedFrame {
         &self.header
     }
     pub fn dimensions(&self) -> (u16, u16) {
-        self.size
+        match &self.source {
+            FrameSource::Bare { dimensions } => *dimensions,
+            FrameSource::Sample(config) => config.combined().dimensions(),
+        }
+    }
+    /// The effective configuration of this framed sample, including
+    /// when it ends the sequence. Bare VOP decoding has only a layer.
+    pub fn configuration(&self) -> Option<&Configuration> {
+        match &self.source {
+            FrameSource::Bare { .. } => None,
+            FrameSource::Sample(config) => Some(config),
+        }
     }
     pub fn visible_rows(&self, plane: ComponentPlane) -> impl ExactSizeIterator<Item = &[u8]> {
         self.image.visible_rows(plane)
@@ -389,7 +407,9 @@ impl<F: FnMut() -> bool> WireDecodeWith<Draft<'_, F>> for Prepared {
         Ok(Self {
             frame: DecodedFrame {
                 header,
-                size: context.dimensions(),
+                source: FrameSource::Bare {
+                    dimensions: context.dimensions(),
+                },
                 image,
             },
             update,

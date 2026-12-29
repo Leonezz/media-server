@@ -33,6 +33,7 @@ fn headers_keep_sample_coordinates_and_only_successful_sequence_end_deactivates(
     let headers = check(&raw, Context::default()).0;
     assert_eq!(first.header(), plane(&headers, 4).available().unwrap());
     let config = d.configuration().unwrap().clone();
+    assert_eq!(first.configuration(), Some(&config));
     let from_init = SampleDecoder::from_config(init).unwrap();
     assert_eq!(from_init.configuration(), Some(&config));
     assert!(SampleDecoder::from_config(raw).is_err());
@@ -49,7 +50,9 @@ fn headers_keep_sample_coordinates_and_only_successful_sequence_end_deactivates(
     );
     assert_eq!(d.configuration(), Some(&config));
     d.advance_references(sample(&[FUTURE]), || false).unwrap();
-    bar(&d.decode(sample(&[EARLY, USER, END]), || false).unwrap(), 6);
+    let last = d.decode(sample(&[EARLY, USER, END]), || false).unwrap();
+    bar(&last, 6);
+    assert_eq!(last.configuration(), Some(&config));
     assert_eq!(d.configuration(), None);
     assert!(matches!(
         d.decode(sample(&[FIRST]), || false),
@@ -236,6 +239,104 @@ fn replayed_b_header_establishes_the_same_field_period_as_a_decoded_b() {
             .collect::<Vec<_>>(),
         expected
     );
+}
+
+#[test]
+fn a_skipped_b_still_requires_the_future_reference_and_cannot_replace_the_layer() {
+    let mut d = SampleDecoder::default();
+    let missing = |result| {
+        assert!(matches!(
+            result,
+            Err(VideoError::MissingReference {
+                direction: Direction::Backward
+            })
+        ))
+    };
+    missing(d.advance_references(sample(&[&vol(), EARLY]), || false));
+    assert!(d.configuration().is_none());
+    d = SampleDecoder::from_config(vol().into()).unwrap();
+    let config = d.configuration().unwrap().clone();
+    missing(d.advance_references(sample(&[EARLY, END]), || false));
+    assert_eq!(d.configuration(), Some(&config));
+    d.advance_references(sample(&[FIRST]), || false).unwrap();
+    d.advance_references(sample(&[FUTURE]), || false).unwrap();
+    let mut changed = vol();
+    changed[3] += 1;
+    for suffix in [&[][..], END] {
+        missing(d.advance_references(sample(&[&changed, EARLY, suffix]), || false));
+        let mut too_late = EARLY.to_vec();
+        too_late[4] = 0x97;
+        let error = d
+            .advance_references(sample(&[&vol(), &too_late, suffix]), || false)
+            .unwrap_err();
+        assert_eq!(
+            yams_diagnostics::Diagnostic::diagnostic(&error)
+                .unwrap()
+                .code(),
+            "mpeg_video.invalid"
+        );
+        assert_eq!(d.configuration(), Some(&config));
+        bar(&d.decode(sample(&[LATE]), || false).unwrap(), 4);
+    }
+}
+
+#[test]
+fn group_only_restart_keeps_the_period_until_a_vol_is_sent() {
+    let layer = rectangular_vol(8, 32, 16, true, false);
+    let mut p = predictive::prefix(1, true);
+    p[3] = (3, 3);
+    p.extend([(4, 7), (1, 1), (2, 2), (5, 0b10011), (5, 0b10011), (1, 1)]);
+    let mut b = prefix(1, 1, true, 3);
+    b.push((1, 1));
+    let first = [
+        sample(&[FIELD_STEP]),
+        Bytes::from(syntax(0xb6, &p)),
+        Bytes::from(syntax(0xb6, &b)),
+    ];
+    let mut i = FIELD_STEP.to_vec();
+    i[4] |= 5 << 1;
+    p[1] = (2, 2);
+    p[3] = (3, 0);
+    b[3] = (3, 7);
+    for (closed, broken) in [(true, false), (false, true)] {
+        let mut d = SampleDecoder::from_config(layer.clone().into()).unwrap();
+        for raw in &first {
+            d.advance_references(raw.clone(), || false).unwrap();
+        }
+        let gov = group(0, 0, 0, closed, broken);
+        d.advance_references(sample(&[&gov, &i]), || false).unwrap();
+        d.advance_references(syntax(0xb6, &p).into(), || false)
+            .unwrap();
+        // Recomputing Tframe at B7 would collapse B7 and P8 after rounding.
+        d.decode(syntax(0xb6, &b).into(), || false).unwrap();
+        let err = d
+            .decode(sample(&[&layer, &syntax(0xb6, &b)]), || false)
+            .unwrap_err();
+        assert_eq!(
+            yams_diagnostics::Diagnostic::diagnostic(&err)
+                .unwrap()
+                .code(),
+            "mpeg_video.invalid"
+        );
+    }
+}
+
+#[test]
+fn reconstruction_errors_keep_the_original_sample_unit_and_reason() {
+    let prefix = sample(&[&vol(), USER, GOV]);
+    let bad = sample(&[&prefix, FIRST, &[0xff]]);
+    let e = SampleDecoder::default().decode(bad, || false).unwrap_err();
+    let report = yams_diagnostics::DiagnosticReport::capture(&e);
+    assert_eq!(
+        report.frames().first().map(|f| f.operation()),
+        Some("mpeg_video.unit")
+    );
+    assert!(
+        report
+            .to_string()
+            .contains(&format!("index=3 offset={}", prefix.len()))
+    );
+    assert_eq!(report.code(), "mpeg_video.invalid");
 }
 
 #[test]

@@ -84,10 +84,19 @@ impl History {
         })
     }
 
-    pub(super) fn between(&self, prefix: Prefix, origin: Origin) -> VideoResult<Between<'_>> {
-        let window = self.window.as_ref().ok_or(VideoError::MissingReference {
+    fn backward(&self) -> VideoResult<&Window> {
+        self.window.as_ref().ok_or(VideoError::MissingReference {
             direction: Direction::Backward,
-        })?;
+        })
+    }
+
+    pub(super) fn advance_b(&mut self, plane: &Plane, origin: Origin) -> VideoResult<()> {
+        self.backward()?;
+        self.clock.advance_b(plane, origin)
+    }
+
+    pub(super) fn between(&self, prefix: Prefix, origin: Origin) -> VideoResult<Between<'_>> {
+        let window = self.backward()?;
         let past = window.past.as_ref().ok_or(VideoError::MissingReference {
             direction: Direction::Forward,
         })?;
@@ -111,7 +120,11 @@ impl History {
             Update::Reference { clock, vectors } => {
                 self.clock = clock;
                 self.window = Some(Window {
-                    past: self.window.take().map(|w| w.latest),
+                    past: self
+                        .window
+                        .take()
+                        .filter(|_| clock.has_past())
+                        .map(|w| w.latest),
                     latest: Arc::clone(image),
                     vectors,
                 });

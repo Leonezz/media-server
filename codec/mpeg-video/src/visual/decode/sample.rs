@@ -1,17 +1,18 @@
 //! One externally bounded sample at a time. Bind the entire prefix and
 //! suffix before reconstruction. A failed sample cannot activate a VOL,
 //! discard the previous group, or end the sequence.
-use super::{DecodedFrame, Decoder};
+use super::{DecodedFrame, Decoder, FrameSource};
 use crate::{
     VideoError, VideoResult,
     visual::{
         CodingType, Context, Headers,
         access::{AccessUnit, Configuration, Timeline},
-        clock::{Clock, Origin},
+        clock::Origin,
     },
 };
 use bytes::Bytes;
 use wire_codec::WireDecodeWith;
+use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 #[derive(Debug)]
 struct Active {
@@ -20,9 +21,8 @@ struct Active {
 }
 
 impl Active {
-    fn new(configuration: Configuration, clock: Clock) -> VideoResult<Self> {
-        let mut decoder = Decoder::try_from(configuration.layer())?;
-        decoder.history.clock = clock;
+    fn new(configuration: Configuration) -> VideoResult<Self> {
+        let decoder = Decoder::try_from(configuration.layer())?;
         Ok(Self {
             configuration,
             decoder,
@@ -46,17 +46,22 @@ impl SampleDecoder {
 
     /// Initialize at the beginning of a layer, before any timing history.
     pub fn from_configuration(configuration: Configuration) -> VideoResult<Self> {
-        Self::from_timeline(configuration.into())
+        Ok(Self {
+            active: Some(Active::new(configuration)?),
+        })
     }
 
     /// Resume from an indexed boundary. Reference times are available for
     /// field prediction, but reference pictures still require replay from I.
     pub fn from_timeline(timeline: Timeline) -> VideoResult<Self> {
-        let active = timeline
-            .0
-            .map(|(config, clock)| Active::new(config, clock))
-            .transpose()?;
-        Ok(Self { active })
+        let Some((configuration, clock)) = timeline.0 else {
+            return Ok(Self::default());
+        };
+        let mut active = Active::new(configuration)?;
+        active.decoder.history.clock = clock;
+        Ok(Self {
+            active: Some(active),
+        })
     }
 
     /// The context for the next sample. Sequence end deactivates it.
@@ -91,10 +96,7 @@ impl SampleDecoder {
             if cancelled() {
                 return Err(VideoError::Cancelled);
             }
-            decoder
-                .history
-                .clock
-                .advance_b(unit.plane(), Origin::from(unit))
+            decoder.history.advance_b(unit.plane(), Origin::from(unit))
         })
     }
 
@@ -113,22 +115,27 @@ impl SampleDecoder {
             .unwrap_or_default();
         let headers = Headers::decode_with_exact(raw.clone(), context)?;
         let unit = AccessUnit::for_replay(&headers, self.configuration())?;
-        let mut replacement = if unit.resets_references() {
-            let previous = self.active.as_ref().map(|a| a.decoder.history.clock);
-            Some(Active::new(
-                unit.configuration().clone(),
-                Clock::restart(&unit, previous),
-            )?)
-        } else {
-            None
-        };
+
+        let mut replacement = unit
+            .configuration_changed()
+            .then(|| Active::new(unit.configuration().clone()))
+            .transpose()?;
         let active = replacement
             .as_mut()
             .or(self.active.as_mut())
             .ok_or(VideoError::Missing {
                 syntax: "video_object_layer",
             })?;
-        let result = apply(&mut active.decoder, &unit, cancelled)?;
+        let result = match apply(&mut active.decoder, &unit, cancelled) {
+            Err(error @ (VideoError::Cancelled | VideoError::MissingReference { .. })) => {
+                return Err(error);
+            }
+            result => result.ctx(VideoError::Unit, |error| {
+                let index = unit.plane_index();
+                let offset = unit.plane_range().start;
+                frame!("mpeg_video.unit", index, offset).with_reason(error.diagnostic())
+            })?,
+        };
         if unit.next_configuration().is_none() {
             self.active = None;
         } else if replacement.is_some() {
@@ -150,6 +157,7 @@ impl Decoder {
         // The bounded VOP decoder sees only the suffix. Return the header
         // from the same syntax reader positioned in the complete sample.
         frame.header = unit.plane().clone();
+        frame.source = FrameSource::Sample(unit.configuration().clone());
         Ok(frame)
     }
 }
