@@ -1324,7 +1324,7 @@ impl HlsPullEngine {
                 && track
                     .active_discontinuity_sequence
                     .is_some_and(|old| old != next_sequence)
-                && track.demux.has_pending_vvc()
+                && track.demux.has_pending_video()
             {
                 self.queue.push_front(step);
                 return HlsAction::FinishTimeline {

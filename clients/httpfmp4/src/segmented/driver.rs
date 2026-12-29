@@ -54,6 +54,8 @@ pub enum ManifestFetchOutcome {
 pub enum SegmentKind {
     Initialization,
     Media,
+    /// LL-HLS media part. Its HTTP response may end within a video PES.
+    Part,
     Subtitle,
 }
 
@@ -61,6 +63,9 @@ pub enum SegmentKind {
 pub enum SegmentStreamOutcome {
     Completed,
     Missing,
+    /// The demuxer has consumed transport packets, but the response provided
+    /// neither samples nor valid continuation state. Do not replay this body.
+    ConsumedWithoutMedia,
     /// Only a failed response has a cause. Superseded, missing or dependent
     /// probes need no warning. The owner must restore playback before reporting.
     ProbeRejected(Option<HttpFmp4ClientError>),
@@ -495,7 +500,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         if !self.running()? {
             return Ok(false);
         }
-        if input.track.demux.has_pending_vvc() {
+        if input.track.demux.has_pending_video() {
             input.track.continuation.resume_video_tail();
         }
         match self
@@ -517,6 +522,10 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
         kind: SegmentKind,
         input: &mut TrackInput<'_>,
     ) -> Result<SegmentStreamOutcome, SegmentFailure> {
+        let (kind, boundary) = match kind {
+            SegmentKind::Part => (SegmentKind::Media, MpegTsBoundary::Part),
+            _ => (kind, MpegTsBoundary::Segment),
+        };
         let TrackInput {
             track: input,
             sequencer,
@@ -673,7 +682,7 @@ impl<'a, 'ctrl, R: SegmentSource<T>, T: WireTap, S: FrameSink> SegmentedDriver<'
             && let Some(outcome) = self
                 .segment_output()
                 .1
-                .decode(input, sequencer, DemuxStep::End(MpegTsBoundary::Segment))
+                .decode(input, sequencer, DemuxStep::End(boundary))
                 .await?
         {
             return Ok(outcome);
@@ -811,7 +820,9 @@ impl SegmentEvidence {
             SegmentKind::Media if !input.continuation.active() => {
                 Ok(SegmentStreamOutcome::ProbeRejected(None))
             }
-            SegmentKind::Media if input.demux.pending_vvc_since(self.first_packet) => {
+            // Only decoder state advanced by this response counts. Replaying
+            // accepted TS packets would invalidate the continuity counters.
+            SegmentKind::Media if input.demux.ts_video_continues_since(self.first_packet) => {
                 input.continuation.remember_video_tail();
                 Ok(SegmentStreamOutcome::Completed)
             }
@@ -819,7 +830,11 @@ impl SegmentEvidence {
                 if input.demux.fragments_received() <= self.fragments
                     || input.demux.media_samples_received() <= self.samples =>
             {
-                Ok(SegmentStreamOutcome::Missing)
+                Ok(if input.demux.next_ts_packet() > self.first_packet {
+                    SegmentStreamOutcome::ConsumedWithoutMedia
+                } else {
+                    SegmentStreamOutcome::Missing
+                })
             }
             SegmentKind::Subtitle if input.demux.fragments_received() <= self.fragments => {
                 Ok(SegmentStreamOutcome::Missing)

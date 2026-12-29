@@ -343,6 +343,12 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
                         engine.reject_probe_response(kind, error)?;
                     }
                     (None, SegmentStreamOutcome::Completed) => engine.note_init_fetched(role, &url),
+                    (None, SegmentStreamOutcome::ConsumedWithoutMedia) => {
+                        return Err(mp4_adapter::errors::Mp4AdapterError::InvalidFragment(
+                            "initialization segment yielded no usable initialization".into(),
+                        )
+                        .into());
+                    }
                     (None, SegmentStreamOutcome::Missing) => {
                         return Err(DashClientError::UnexpectedHttpStatus { status: 404 });
                     }
@@ -380,6 +386,9 @@ fn settle_media(
         SegmentStreamOutcome::Stopped => return Ok(false),
         SegmentStreamOutcome::Completed => engine.note_segment_fetched(role, number)?,
         SegmentStreamOutcome::Missing => engine.schedule_missing_segment(role, number)?,
+        SegmentStreamOutcome::ConsumedWithoutMedia => {
+            return Err(DashClientError::MissingSegment { number });
+        }
         SegmentStreamOutcome::ProbeRejected(error) => {
             engine.reject_probe_response(SegmentKind::Media, error)?;
         }
@@ -417,7 +426,9 @@ async fn flush_dash_sidecars<R: SegmentSource<T>, T: WireTap, S: FrameSink>(
                     engine.note_subtitle_segment_fetched(num);
                 }
             }
-            SegmentStreamOutcome::Missing | SegmentStreamOutcome::ProbeRejected(_) => {
+            SegmentStreamOutcome::Missing
+            | SegmentStreamOutcome::ConsumedWithoutMedia
+            | SegmentStreamOutcome::ProbeRejected(_) => {
                 if !is_init {
                     engine.note_subtitle_segment_fetched(num);
                 }
