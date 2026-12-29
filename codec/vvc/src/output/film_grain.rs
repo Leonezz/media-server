@@ -26,54 +26,19 @@ pub struct VvcFilmGrainOutput<T> {
     pub state: VvcFilmGrainState,
 }
 
-pub(super) type History<T> = Option<(VvcSeiSource<T>, VvcFilmGrainState)>;
-
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Queued {
-    local: Option<(usize, u32, VvcFilmGrainState)>,
-}
-
-impl Queued {
-    pub(super) fn capture(input: OutputSignals<'_>) -> Self {
-        let local = input.grain.and_then(|(nal, offset, signal)| {
-            let state = match signal {
-                None => VvcFilmGrainState::Unknown,
-                Some(VvcFilmGrainSignal::Cancelled) => VvcFilmGrainState::Cancelled,
-                Some(VvcFilmGrainSignal::Model { persistent, .. }) => {
-                    VvcFilmGrainState::Signalled { persistent }
-                }
-                Some(VvcFilmGrainSignal::Ignored) => return None,
-            };
-            Some((nal, offset, state))
-        });
-        Self { local }
+impl VvcFilmGrainState {
+    pub(super) fn capture(input: OutputSignals<'_>) -> Option<(usize, u32, Self)> {
+        let (nal, offset, signal) = input.grain?;
+        let state = match signal {
+            None => Self::Unknown,
+            Some(VvcFilmGrainSignal::Cancelled) => Self::Cancelled,
+            Some(VvcFilmGrainSignal::Model { persistent, .. }) => Self::Signalled { persistent },
+            Some(VvcFilmGrainSignal::Ignored) => return None,
+        };
+        Some((nal, offset, state))
     }
 
-    pub(super) fn release<T: Copy>(
-        self,
-        id: T,
-        history: &mut History<T>,
-        events: &mut Vec<VvcFilmGrainOutput<T>>,
-    ) {
-        let (source, state) = if let Some((nal, rbsp_offset, state)) = self.local {
-            let source = VvcSeiSource {
-                id,
-                nal,
-                rbsp_offset,
-            };
-            // Even a one-picture model terminates the previous one.
-            // A partial declaration cannot prove a new whole-picture model.
-            *history = matches!(
-                state,
-                VvcFilmGrainState::Signalled { persistent: true } | VvcFilmGrainState::Unknown
-            )
-            .then_some((source, state));
-            (source, state)
-        } else if let Some(active) = *history {
-            active
-        } else {
-            return;
-        };
-        events.push(VvcFilmGrainOutput { id, source, state });
+    pub(super) fn persists(self) -> bool {
+        matches!(self, Self::Signalled { persistent: true } | Self::Unknown)
     }
 }

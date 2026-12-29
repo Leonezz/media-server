@@ -1,6 +1,7 @@
 //! Picture order and reference binding for committed VVC access units
 //! (H.266 V4 §§8.1, 8.3.1–8.3.4 and C.5.2). The output-order DPB
 //! assigns no clock or decoder timestamps.
+mod alpha;
 mod dpb;
 mod drap;
 mod fields;
@@ -15,6 +16,7 @@ mod sequence;
 use crate::{
     VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, access::VvcDirectReference,
 };
+pub use alpha::{VvcAlphaOutput, VvcAlphaState};
 use dpb::Dpb;
 pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
@@ -116,6 +118,10 @@ pub struct VvcOutputBatch<T> {
     pub after: Vec<T>,
     /// Earlier pending pictures suppressed by sh_no_output_of_prior_pics_flag.
     pub discarded: Vec<T>,
+    /// ACI declarations in release order, including inherited state.
+    /// Hidden and discarded pictures neither update nor report ACI.
+    /// These describe interpretation, not the availability of samples.
+    pub alpha_channel: Vec<VvcAlphaOutput<T>>,
     /// Implicit single-stage film grain declarations in release order.
     /// Includes inherited models, partial scope and explicit cancellations.
     /// Hidden and discarded pictures do not participate.
@@ -148,6 +154,7 @@ impl<T> VvcOutputBatch<T> {
             before: Vec::new(),
             after: Vec::new(),
             discarded: Vec::new(),
+            alpha_channel: Vec::new(),
             film_grain: Vec::new(),
             object_masks: Vec::new(),
             annotated_regions: Vec::new(),

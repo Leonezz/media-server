@@ -9,6 +9,7 @@ use codec_h26x::{
 /// A missing update differs from a present one of uncertain scope.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OutputSignals<'a> {
+    pub alpha: Option<(usize, u32, Option<VvcAlphaSignal>)>,
     pub grain: Option<(usize, u32, Option<VvcFilmGrainSignal>)>,
     pub masks: MaskInput<'a>,
     pub regions: Option<(usize, u32, Option<VvcAnnotatedRegionsRef<'a>>)>,
@@ -54,6 +55,7 @@ impl PictureTargets {
     ) -> OutputSignals<'a> {
         let layer = config.layer_id();
         OutputSignals {
+            alpha: self.alpha.local(layer),
             grain: self.grain.local(layer),
             masks: MaskInput {
                 layers: self.masks.layers,

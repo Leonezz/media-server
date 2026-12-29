@@ -1,6 +1,9 @@
-//! H.274 §§3.47, 8.5.2, 8.16.2 and 8.33.2. Field pairs, film grain
-//! declarations and object identities share a CLVS lifetime.
-use super::{OutputError, OutputResult, VvcOrderSignal, VvcOutputBatch, film_grain, masks};
+//! H.274 §§3.47, 8.5.2, 8.16.2, 8.23.2 and 8.33.2. Field pairs,
+//! grain and alpha declarations and object identities share a CLVS.
+use super::{
+    OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcFilmGrainOutput,
+    VvcFilmGrainState, VvcOrderSignal, VvcOutputBatch, VvcSeiSource, masks,
+};
 use crate::VvcLayerId;
 use codec_h26x::VvcFieldInfo;
 
@@ -71,13 +74,43 @@ impl<T: Copy> Previous<T> {
     }
 }
 
+/// ACI and FGC replace the old declaration when the target is output,
+/// even when the new value itself lasts for only one picture. A partial
+/// update precludes a whole-picture claim until a complete replacement.
+#[derive(Clone, Debug)]
+struct Persistent<T, S>(Option<(VvcSeiSource<T>, S)>);
+
+impl<T: Copy, S: Copy> Persistent<T, S> {
+    fn release(
+        &mut self,
+        id: T,
+        local: Option<(usize, u32, S)>,
+        persists: impl FnOnce(S) -> bool,
+    ) -> Option<(VvcSeiSource<T>, S)> {
+        let Some((nal, rbsp_offset, state)) = local else {
+            return self.0;
+        };
+        let value = (
+            VvcSeiSource {
+                id,
+                nal,
+                rbsp_offset,
+            },
+            state,
+        );
+        self.0 = persists(state).then_some(value);
+        Some(value)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Clvs<T> {
     layer: VvcLayerId,
     ended: bool,
     queued: usize,
     previous: Previous<T>,
-    grain: film_grain::History<T>,
+    grain: Persistent<T, VvcFilmGrainState>,
+    alpha: Persistent<T, VvcAlphaState>,
     masks: Option<Box<masks::History<T>>>,
 }
 
@@ -85,7 +118,8 @@ struct Clvs<T> {
 pub(super) struct Queued {
     slot: usize,
     signal: Signal,
-    grain: film_grain::Queued,
+    grain: Option<(usize, u32, VvcFilmGrainState)>,
+    alpha: Option<(usize, u32, VvcAlphaState)>,
     masks: masks::Queued,
 }
 
@@ -137,7 +171,8 @@ impl<T: Copy> Histories<T> {
                     ended: false,
                     queued: 0,
                     previous: Previous::Closed,
-                    grain: None,
+                    grain: Persistent(None),
+                    alpha: Persistent(None),
                     masks: None,
                 });
                 i
@@ -147,7 +182,8 @@ impl<T: Copy> Histories<T> {
         Queued {
             slot,
             signal,
-            grain: film_grain::Queued::capture(input),
+            grain: VvcFilmGrainState::capture(input),
+            alpha: VvcAlphaState::capture(input),
             masks: masks::Queued::capture(input.masks, layer, &mut self.budget),
         }
     }
@@ -159,6 +195,7 @@ impl<T: Copy> Histories<T> {
             slot,
             signal,
             grain,
+            alpha,
             masks,
         }: Queued,
         batch: &mut VvcOutputBatch<T>,
@@ -171,7 +208,16 @@ impl<T: Copy> Histories<T> {
             &mut self.budget,
             &mut batch.object_masks,
         )?;
-        grain.release(id, &mut clvs.grain, &mut batch.film_grain);
+        if let Some((source, state)) = clvs.grain.release(id, grain, VvcFilmGrainState::persists) {
+            batch
+                .film_grain
+                .push(VvcFilmGrainOutput { id, source, state });
+        }
+        if let Some((source, state)) = clvs.alpha.release(id, alpha, VvcAlphaState::persists) {
+            batch
+                .alpha_channel
+                .push(VvcAlphaOutput { id, source, state });
+        }
         clvs.queued -= 1;
         if clvs.ended && clvs.queued == 0 {
             self.close(slot)?;
