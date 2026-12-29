@@ -544,7 +544,7 @@ impl MpegPsRecordDemuxer {
                 }
                 let frame_info = AudioFrameInfo::new(
                     codec_id,
-                    FrameType::KeyFrame,
+                    FrameType::CodedFrames,
                     SampleRate::Hz8000,
                     SampleFormat::S16,
                     ChannelLayout::Mono,
@@ -677,7 +677,7 @@ impl AudioState {
             }
             let frame_info = AudioFrameInfo::new(
                 AudioCodecCommon::AAC,
-                FrameType::KeyFrame,
+                FrameType::CodedFrames,
                 block.format.sample_rate,
                 block.format.sample_format,
                 block.format.channels,

@@ -2696,6 +2696,70 @@ mod tests {
         assert!(head_split && tail_split);
     }
 
+    fn program_stream() -> AnalysisSession {
+        // One mapless PS pack, then a single audio PES at PTS 0 carrying
+        // the same delimited AAC frames as the independent ADTS fixture.
+        let mut ps = vec![
+            0, 0, 1, 0xba, 0x44, 0, 4, 0, 4, 1, 1, 0x86, 0xa3, 0xf8, 0, 0, 1, 0xc0,
+        ];
+        ps.extend_from_slice(
+            &u16::try_from(8 + DEMO_AAC_ADTS.len())
+                .unwrap()
+                .to_be_bytes(),
+        );
+        ps.extend_from_slice(&[0x80, 0x80, 5, 0x21, 0, 1, 0, 1]);
+        ps.extend_from_slice(DEMO_AAC_ADTS);
+        analyzer_inputs::Inputs::from_bytes("stereo.ps", ps.into(), None).unwrap()
+    }
+
+    #[test]
+    fn ps_preserves_the_container_tick_for_audio_clock_tolerance() {
+        let session = program_stream();
+        for frame in &session.frames {
+            assert_eq!(session.timestamp_resolution_us(frame.id), Some(12));
+        }
+    }
+
+    #[test]
+    fn ps_uses_its_effective_config_for_aac_playback_seeking_and_inspection() {
+        let session = program_stream();
+        let adts = adts();
+        assert_eq!(session.frames.len(), adts.frames.len() + 1);
+        let header = &session.frames[0];
+        assert_eq!(header.kind, FrameKind::Config);
+        assert!(header.payload_range.is_empty() && header.sub_units.is_empty());
+        let mut reference = AacDecoder::default();
+        let mut sequential = AacDecoder::default();
+        for (i, raw) in adts.frames.iter().enumerate() {
+            let frame = &session.frames[i + 1];
+            let ns = i as u64 * 1024 * 1_000_000_000 / 48_000;
+            assert_eq!(session.sample_binding(frame).configuration, Some(header.id));
+            assert_eq!(
+                session.frame_time(frame.id).unwrap().checked_nanos(),
+                Some(ns.into())
+            );
+            assert_eq!(session.decode_time_us(frame.id), Some((ns / 1000) as i64));
+            let original = reference.decode_audio(&adts, raw.id).unwrap();
+            let chunk = sequential.decode_audio(&session, frame.id).unwrap();
+            assert_eq!(chunk.samples, original.samples);
+            assert_eq!(decode(&session, frame.id).samples, original.samples);
+            let unit = session.sub_unit(frame.sub_units[0]).unwrap();
+            assert_eq!(unit.kind, units::AAC_RAW_DATA_BLOCK);
+            let expanded = audio::expanded_unit(&session, frame.id);
+            assert_eq!(
+                expanded.raw_bytes.as_ref(),
+                &DEMO_AAC_ADTS[raw.payload_range.clone()]
+            );
+            assert_eq!(
+                session
+                    .sample_bytes(frame, MAX_PACKET_BYTES)
+                    .unwrap()
+                    .as_ref(),
+                &DEMO_AAC_ADTS[raw.payload_range.clone()]
+            );
+        }
+    }
+
     #[test]
     fn real_stereo_aac_matches_across_adts_flv_and_seeks() {
         let adts = adts();

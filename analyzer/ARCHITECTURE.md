@@ -1242,6 +1242,11 @@ even when a validated sample refines the effective configuration. A header in a
 sample links to that sample. A [negotiated configuration](inputs/src/audio/demuxed.rs)
 can supply a clock and decoder state without creating a byte link. Track discovery,
 sample duration and header inspection remain available without a decoder.
+The [Program Stream reader](inputs/src/ingest/mpegps.rs) keeps this binding per
+audio stream ID until a map invalidates the stream or the program ends.
+Each sample uses the demuxer's clock and its own bytes inside the PES packet.
+A derived configuration has no physical payload. Playback and inspection
+resolve the configuration active when that sample arrived.
 
 For ER AAC-LD, the channel configuration supplies the order of elements. The
 shallow inspection reads the first tag and the optional pair window flag at

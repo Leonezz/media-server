@@ -158,6 +158,7 @@ impl crate::SessionQueries for SessionIndex {
         self.format == crate::formats::FLV
             || !self.container_configs.mp4.frames.is_empty()
             || !self.container_configs.mpegts.frames.is_empty()
+            || !self.container_configs.mpegps.is_empty()
     }
     fn frame_time(&self, session: &AnalysisSession, id: FrameId) -> Option<FrameTime> {
         if let Some(record) = self.container_configs.mp4.frames.get(&id) {
@@ -192,7 +193,9 @@ impl crate::SessionQueries for SessionIndex {
         })
     }
     fn sample_fragments(&self, id: FrameId) -> Option<&[std::ops::Range<usize>]> {
-        if let Some(record) = self.container_configs.mpegps.get(&id) {
+        if let Some(record) = self.container_configs.mpegps.get(&id)
+            && record.payload.len() > 1
+        {
             return Some(&record.payload);
         }
         if let Some(parts) = self.container_configs.ogg.fragments(id) {
@@ -210,6 +213,7 @@ impl crate::SessionQueries for SessionIndex {
         self.container_configs
             .mpegps
             .get(&id)
+            .filter(|r| !r.payload.is_empty())
             .map(|r| r.payload.as_slice())
             .or_else(|| self.container_configs.ogg.fragments(id))
             .or_else(|| {
@@ -313,6 +317,11 @@ impl crate::ContainerProjection for SessionIndex {
             .missing_audio_samples(id, output_rate)
     }
     fn timestamp_resolution_ns(&self, frame: &crate::MediaFrame) -> Option<u64> {
+        if self.container_configs.mpegps.contains_key(&frame.id) {
+            // The demuxer keeps intra-PES offsets in nanoseconds. The PES
+            // anchors themselves can still differ by a full 90 kHz tick.
+            return Some(1_000_000_000u64.div_ceil(mpegps_formats::TIMESCALE));
+        }
         self.container_configs
             .matroska
             .timestamp_resolution_ns(frame)
