@@ -1555,6 +1555,51 @@ fn leading_only_headers_are_unavailable_to_regular_frames_after_open_access() {
 }
 
 #[test]
+fn an_identical_leading_mfh_cannot_supply_the_next_regular_picture() {
+    let mfh = Av2Obu::decode_exact(&[2, 0x0c, 0xc2][..]).unwrap();
+    for external in [false, true] {
+        let mut a = Av2TemporalAssembler::default();
+        if external {
+            a.install_external_parameters(1000, &[seq(), mfh.clone()])
+                .unwrap();
+        }
+        a.assemble_external_unit(20, vec![seq(), clk()]).unwrap();
+        a.assemble_external_unit(300, vec![seq(), mfh.clone(), access::open_key_at(4)])
+            .unwrap();
+        let leading = picture_at(Kind::LeadingTileGroup, 1, Av2Output::Immediate, None, 2, 2);
+        let unit = a
+            .assemble_external_unit(400, vec![mfh.clone(), leading])
+            .unwrap();
+        assert_eq!(unit.config().unwrap().multi_frame_offset(), Some(400));
+
+        let regular = picture_at(Kind::RegularTileGroup, 1, Av2Output::Immediate, None, 5, 3);
+        let result = a.clone().assemble_external_unit(500, vec![regular.clone()]);
+        if external {
+            let unit = result.unwrap();
+            let config = unit.config().unwrap();
+            assert!(config.multi_frame_is_external());
+            assert_eq!(
+                config.multi_frame_offset(),
+                Some(1000 + seq().encoded_len())
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(Av2CodecError::Assembly {
+                    offset: 500,
+                    problem: Problem::MissingMultiFrame(1),
+                })
+            ));
+        }
+        let refreshed = a
+            .assemble_external_unit(500, vec![mfh.clone(), regular])
+            .unwrap();
+        assert_eq!(refreshed.config().unwrap().multi_frame_offset(), Some(500));
+        assert!(!a.parameter_offsets().any(|v| v == 322 || v == 400));
+    }
+}
+
+#[test]
 fn external_mfh_retirement_is_transactional_and_survives_new_closed_keys() {
     let mut a = Av2TemporalAssembler::default();
     a.install_external_parameters(400, &[seq(), mfh(64, 48)])

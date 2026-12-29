@@ -34,6 +34,99 @@ fn leading_headers_replay_the_right_slots_and_keep_later_predictions() {
     }
 }
 
+// An MFH with only the two IDs set. The first leading SEF selects it
+// (cur_mfh_id = 1) instead of signalling sequence header 0 directly.
+const MFH_ONE: &[u8] = &[2, 0x0c, 0xc2];
+
+fn leading_mfh(repeat: usize) -> Vec<u8> {
+    [
+        &LEADING[..25],
+        MFH_ONE,
+        &LEADING[25..repeat],
+        if repeat == 25 { &[] } else { MFH_ONE },
+        &LEADING[repeat..255],
+        &[2, 0x2c, 0x4f],
+        &LEADING[258..],
+    ]
+    .concat()
+}
+
+#[test]
+fn a_pre_open_multi_frame_header_is_visible_only_to_leading_frames() {
+    use codec_av2::{assembly::Av2AssemblyError, errors::Av2CodecError};
+
+    for (repeat, source) in [(25, 25), (101, 104), (208, 211)] {
+        let data = leading_mfh(repeat);
+        let mut parser = Av2TemporalAssembler::default();
+        let mut offset = 0;
+        let mut units = Vec::new();
+        for obu in Av2ObuStream::decode_exact(&data[..]).unwrap().obus {
+            let n = obu.encoded_len();
+            if let Some(unit) = parser.push(offset, obu).unwrap() {
+                let kind = unit.frames()[0].header().obu_type;
+                if kind == Av2ObuType::OpenLoopKey {
+                    assert_eq!(parser.parameter_offsets().any(|v| v == 25), repeat != 101);
+                }
+                units.push(unit);
+            }
+            offset += n;
+        }
+        units.extend(parser.finish().unwrap());
+        let config = units[3].frames()[0].config();
+        assert_eq!(config.multi_frame_offset(), Some(source));
+        assert!(!config.multi_frame_is_external());
+        assert_eq!(config.sequence_offset(), 81);
+        assert!(config.retained_heap_bytes() > units[1].frames()[0].config().retained_heap_bytes());
+        assert_eq!(
+            parser.parameter_offsets().any(|v| v == source),
+            repeat == 101
+        );
+        let (_, pixels) = mlayer::rendered(&units, OutputMode::Display);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(pixels)),
+            "25fc3177d9387f6317926611e3097c17d4d81846ecc5599df58733e542babfcb"
+        );
+    }
+
+    // The same MFH ID cannot be selected by the OLK itself or by
+    // the first regular frame. Keep both complete AVM tile payloads.
+    for (start, header) in [
+        (
+            101,
+            &[0x5e, 0x14, 0xa0, 0x40, 0x71, 0x68, 0xc4, 0x02, 0][..],
+        ),
+        (
+            327,
+            &[0x15, 0x1c, 0xaa, 0x16, 0x54, 0x20, 0xe2, 0x18, 0x06, 0][..],
+        ),
+    ] {
+        let bytes = [
+            &LEADING[..25],
+            MFH_ONE,
+            &LEADING[25..start],
+            header,
+            &LEADING[start + 9..],
+        ]
+        .concat();
+        let mut parser = Av2TemporalAssembler::default();
+        let mut offset = 0;
+        let result = Av2ObuStream::decode_exact(&bytes[..])
+            .unwrap()
+            .obus
+            .into_iter()
+            .try_for_each(|obu| {
+                let n = obu.encoded_len();
+                parser.push(offset, obu)?;
+                offset += n;
+                Ok(())
+            });
+        assert!(matches!(result, Err(Av2CodecError::Assembly {
+            offset, problem: Av2AssemblyError::MissingMultiFrame(1),
+        }) if offset == start + MFH_ONE.len()));
+        assert_eq!(parser.parameter_offsets().count(), 0);
+    }
+}
+
 // LEADING with explicit slot lists and a 32x32 bridge in slot 7.
 // Every leading tile addresses other slots until a later overwrite.
 const EXTRA_BRIDGE: &[u8] = include_bytes!("../data/avm-leading-bridge.obu");
@@ -191,6 +284,7 @@ fn leading_tip_and_redisplays_match_avm() {
     for input in [
         LEADING,
         EXTRA_BRIDGE,
+        &leading_mfh(25),
         &leading_bridge_tip(),
         &bridge_at_open_key_boundary(false),
         &bridge_at_open_key_boundary(true),

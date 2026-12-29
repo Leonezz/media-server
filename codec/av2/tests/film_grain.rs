@@ -958,6 +958,41 @@ fn a_pre_open_model_is_available_only_while_decoding_leading_units() {
 }
 
 #[test]
+fn an_identical_leading_fgm_cannot_supply_the_next_regular_picture() {
+    for external in [false, true] {
+        let mut a = Av2TemporalAssembler::default();
+        if external {
+            a.install_external_parameters(1000, &[sequence(), obu(ACTIVE)])
+                .unwrap();
+        }
+        a.assemble_external_unit(20, vec![sequence(), key(None)])
+            .unwrap();
+        let open = picture(Kind::OpenLoopKey, 4, None);
+        a.assemble_external_unit(300, vec![sequence(), obu(ACTIVE), open])
+            .unwrap();
+        let leading = picture(Kind::LeadingTileGroup, 2, Some(5));
+        let unit = a
+            .assemble_external_unit(400, vec![obu(ACTIVE), leading])
+            .unwrap();
+        assert_eq!(unit.frames()[0].film_grain_offset(), Some(400));
+        let regular = picture(Kind::RegularTileGroup, 5, Some(5));
+        let result = a.clone().assemble_external_unit(500, vec![regular.clone()]);
+        if external {
+            let unit = result.unwrap();
+            assert!(unit.frames()[0].film_grain_is_external());
+            assert_eq!(unit.frames()[0].film_grain_offset(), Some(1022));
+        } else {
+            rejected(result, 500, Problem::MissingFilmGrain(5));
+        }
+        let refreshed = a
+            .assemble_external_unit(500, vec![obu(ACTIVE), regular])
+            .unwrap();
+        assert_eq!(refreshed.frames()[0].film_grain_offset(), Some(500));
+        assert!(!a.parameter_offsets().any(|v| v == 322 || v == 400));
+    }
+}
+
+#[test]
 fn leading_updates_are_available_to_leading_frames_only() {
     let mut a = Av2TemporalAssembler::default();
     let access = || {

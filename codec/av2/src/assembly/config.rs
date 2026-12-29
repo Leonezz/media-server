@@ -444,6 +444,9 @@ pub(super) struct Layer {
     // conflict until activation, including conflicts in external parameters.
     conflicts: BTreeMap<u8, usize>,
     multi: BTreeMap<u8, Parameter>,
+    // Only between an OLK and the next TU of this X layer. The 15
+    // addressable MFH IDs share the existing physical definitions.
+    pre_open_multi: BTreeMap<u8, Parameter>,
     content: Content,
     pub(super) matrices: MatrixState,
     grain: [Option<Parameter>; MAX_FILM_GRAIN],
@@ -602,6 +605,7 @@ impl Parameters {
                     .sequences
                     .values()
                     .chain(layer.multi.values())
+                    .chain(layer.pre_open_multi.values())
                     .chain(
                         layer
                             .leading
@@ -796,21 +800,45 @@ impl Parameters {
         let mut ops = false;
         let mut layers = false;
         for r in unit.obus() {
-            match r.obu.header().obu_type {
+            let h = r.obu.header();
+            let x = h.xlayer_id();
+            match h.obu_type {
                 Av2ObuType::MultiFrameHeader => {
-                    let h = r.obu.header();
                     let id = r
                         .obu
                         .multi_frame_header()
                         .expect("multi-frame OBU")
                         .mfh_id_minus_1
                         + 1;
-                    if let Some(bank) = self.external.get_mut(&h.xlayer_id())
+                    if let Some(bank) = self.external.get_mut(&x)
                         && bank.multi.get(&id).is_some_and(|old| {
                             old.obu.header() != h || old.obu.payload() != r.obu.payload()
                         })
                     {
                         bank.multi.remove(&id);
+                    }
+                    // §§7.3.8.1, 7.4.4. A leading update takes ownership
+                    // of the slot even if its bytes repeat an earlier MFH.
+                    // Only a surviving external declaration is independent.
+                    if let Some(saved) = self.layers.get_mut(&x).and_then(|l| l.leading.as_mut()) {
+                        if let Some(source) = self.external.get(&x).and_then(|b| b.multi.get(&id)) {
+                            saved.multi.insert(id, source.clone());
+                        } else {
+                            saved.multi.remove(&id);
+                        }
+                    }
+                }
+                Av2ObuType::FilmGrain => {
+                    if let Some(layer) = self.layers.get_mut(&x)
+                        && layer.leading.is_some()
+                    {
+                        // commit_models already retired any superseded
+                        // external source. Apply the same rule per FGM slot.
+                        let external = self.external.get(&x);
+                        for (id, _) in r.obu.film_grain().expect("film grain OBU").models() {
+                            let i = usize::from(id);
+                            layer.grain[i] = external.and_then(|b| b.grain[i].clone());
+                        }
                     }
                 }
                 Av2ObuType::OperatingPointSet => ops = true,
@@ -980,6 +1008,20 @@ impl Parameters {
             // header. Never resurrect a stale external version at OLK/RAS.
             available.sequences = surviving_headers(available.sequences, &layer.sequences);
             available.multi = surviving_headers(available.multi, &layer.multi);
+            // §§7.3.8.7, 7.4.4. A sequential leading picture may still
+            // select an older MFH. The OLK itself cannot depend on it.
+            if kind == Av2ObuType::OpenLoopKey
+                && let Some(active) = &available.active
+            {
+                let seq = active.obu.sequence_header().expect("active sequence");
+                layer.multi.retain(|id, m| {
+                    !available.multi.contains_key(id)
+                        && m.obu
+                            .multi_frame_header()
+                            .is_some_and(|h| h.mfh_seq_header_id == seq.seq_header_id)
+                });
+                available.pre_open_multi = std::mem::take(&mut layer.multi);
+            }
         }
         self.layers.insert(x, available);
         Ok(())
@@ -1007,12 +1049,16 @@ impl Layer {
                     content: self.content.clone(),
                 })
             });
+            // Snapshot the regular view first. Any definitions repeated
+            // in the OLK TU already superseded these deferred entries.
+            self.multi.append(&mut self.pre_open_multi);
         } else if let Some(previous) = self.leading.take() {
             self.metadata = previous.metadata;
             self.sequences = surviving_headers(previous.sequences, &self.sequences);
             self.multi = surviving_headers(previous.multi, &self.multi);
         }
         if !leading {
+            self.pre_open_multi.clear();
             self.leading_grain.fill(None);
         }
     }
@@ -1034,7 +1080,7 @@ impl Layer {
                     *slot = None;
                 }
             }
-            // Keep a regular source across an identical leading repetition.
+            // Keep the regular binding for comparison until the TU commits.
             // A changed model invalidates it even if later restored.
             let leading = &mut self.leading_grain[usize::from(id)];
             if self.leading.is_some() {
@@ -1142,8 +1188,9 @@ impl Layer {
         {
             return Err(Problem::MultiFrameSize.at(record.offset));
         }
-        self.multi
-            .insert(mfh.mfh_id_minus_1 + 1, snapshot(record, origin));
+        let slot = mfh.mfh_id_minus_1 + 1;
+        self.pre_open_multi.remove(&slot);
+        self.multi.insert(slot, snapshot(record, origin));
         Ok(())
     }
 
