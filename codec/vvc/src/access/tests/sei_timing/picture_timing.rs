@@ -396,6 +396,46 @@ fn grouped_context() -> (assembler::TimingOls, assembler::BpLimits) {
 }
 
 #[test]
+fn sparse_au_keeps_the_single_subpicture_scope_of_absent_layers() {
+    // Both OLS 0 and OLS 1 use only single-subpicture layers. D.6.2
+    // therefore applies both IDs to the same pictures, even if layer 1
+    // has no PU in the second AU. A broken BP must retire both layouts.
+    let stream = first(GROUPED, 18);
+    for (keep_enhancement, replace) in [(true, true), (false, false), (false, true)] {
+        let mut first = stream[..13].to_vec();
+        first.insert(6, prefix(0, vec![133, 7, 0x97, 0, 4, 0x80, 0, 0, 0xc8]));
+        let mut next = stream[13..if keep_enhancement { 18 } else { 16 }].to_vec();
+        // This PT is too short for the old BP. Without any layout it
+        // remains opaque, never validated against an unrelated schedule.
+        let pt = if replace {
+            vec![133, 5, 0xd7, 0x4c, 1, 1, 0x60]
+        } else {
+            vec![133, 6, 0xd7, 0x4c, 1, 2, 0, 0x20]
+        };
+        next.insert(1, prefix(0, pt)); // ID 1
+        if replace {
+            next.insert(1, prefix(0, vec![133, 5, 0xd7, 0x44, 0, 1, 0x58])); // ID 0
+        }
+        let mut reader = VvcAccessUnitSplitter::default();
+        for (index, group) in [first, next].into_iter().enumerate() {
+            for (i, nal) in group.into_iter().enumerate() {
+                assert!(reader.push(nal, i).unwrap().is_none());
+            }
+            let au = reader
+                .finish_access_unit_tracked(|_| {}, Err)
+                .unwrap()
+                .unwrap();
+            if index == 1 {
+                assert_eq!(
+                    au.picture_timing(1 + usize::from(replace)).is_some(),
+                    !replace
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn common_pt_needs_one_unambiguous_layout_across_the_actual_olss() {
     let (map, limits) = grouped_context();
     let base = prefix(0, vec![133, 7, 0xb8, 0, 4, 0x80, 0, 0, 0xc8]);

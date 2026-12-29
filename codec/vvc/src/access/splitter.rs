@@ -158,6 +158,7 @@ struct SourceSequence {
     buffering: CvsBuffering,
     declarations: CvsDeclarations,
     layers: u64,
+    single_subpicture_layers: u64,
     require_clvss: u64,
     vps: Option<VvcNalUnit>,
 }
@@ -220,10 +221,18 @@ impl SourceSequence {
                 at(tag);
             }
         })?;
+        // D.6.2 applies a nested message to the entire picture of each
+        // single-subpicture layer. Absent layers of a sparse AU keep their
+        // last active SPS until they return or a new CVS starts.
+        let absent = if starts_cvs {
+            0
+        } else {
+            self.single_subpicture_layers & !layers
+        };
         let single = pictures
             .iter()
             .filter(|pu| pu.timing.sli.count == 1)
-            .fold(0, |m, pu| m | bit(pu.layer));
+            .fold(absent, |m, pu| m | bit(pu.layer));
         let mut timing = PtIndex::default();
         let mut contents = AuSei::new(
             if starts_cvs { layers } else { self.layers },
@@ -333,6 +342,7 @@ impl SourceSequence {
                 "dependent layer did not restart after EOS",
             ));
         }
+        self.single_subpicture_layers = single;
         self.require_clvss = (self.require_clvss & !layers) | (eos_dependents & self.layers);
         let mut excluded = 0;
         if let Some(index) = self.info.declared_ols()
