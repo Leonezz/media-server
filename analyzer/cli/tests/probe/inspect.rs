@@ -1002,6 +1002,38 @@ fn default_build_does_not_pretend_to_have_contextual_syntax() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn h262_damaged_config_and_header_only_records_keep_their_parse_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("headers.mkv");
+    let mut file = include_bytes!("../../../decode/tests/h262-slices.mkv").to_vec();
+    // Break the sequence marker in both CodecPrivate and the in-band header.
+    for start in [341, 383] {
+        assert_eq!(&file[start..start + 4], b"\0\0\x01\xb3");
+        file[start + 10] &= !0x20;
+    }
+    std::fs::write(&path, file).unwrap();
+    let file = path.to_str().unwrap();
+    for (id, kind) in [("0", "config"), ("1", "unit")] {
+        let caps = report(&["capabilities", file, "--record", id]);
+        let record = &caps["data"]["record"];
+        assert_eq!(record["kind"], kind);
+        assert_eq!(record["corrupted"], true);
+        assert_eq!(record["deep_syntax"], "not_applicable");
+        assert_eq!(record["contextual_candidates"], json!([]));
+        let view = report(&["inspect", file, "--record", id, "--layer", "unit"]);
+        assert_eq!(view["coverage"]["unit_reads"], 0);
+        assert!(
+            view["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["code"] == "syntax_diagnostic")
+        );
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn h262_slice_selection_is_local_to_the_sample_and_retains_opaque_siblings() {
     // FFmpeg mpeg2video, constant 32x48 YUV420P at q=3. Insert eight
     // user-data bytes including their start code before the GOP, then remux.

@@ -2,7 +2,7 @@
 //! effective sequence are sufficient, even if reference pixels are missing.
 use crate::{errors::VideoIssue, video::inspect_sample};
 use analyzer_core::{AnalysisSession, InspectView, SubUnit};
-use analyzer_inputs::indexed_h262_sample;
+use analyzer_inputs::H262Sample;
 use analyzer_playback::FrameError;
 use codec_mpeg_video::{
     VideoError,
@@ -29,7 +29,7 @@ pub(crate) fn inspect_unit(
         focus,
         cancelled,
         |bytes, offset, cancelled| {
-            let input = indexed_h262_sample(session, unit.frame_id)
+            let input = H262Sample::for_inspection(session, unit.frame_id)
                 .ok_or("Expected an indexed H.262 sample")?;
             let InspectReport { parsed, mut tree } = Headers::inspect_bytes(bytes.clone());
             if cancelled() {
@@ -55,7 +55,10 @@ fn expand(
     offset: Option<usize>,
     tree: &mut SyntaxTree,
 ) -> Result<Option<VideoError>, VideoIssue> {
-    let plan = AccessUnit::plan(headers, config)?;
+    let plan = match AccessUnit::plan(headers, config) {
+        Ok(plan) => plan,
+        Err(error) => return Ok(Some(error)),
+    };
     let selected = std::iter::once(plan.first_picture())
         .chain(plan.second_field())
         .find_map(|pic| {

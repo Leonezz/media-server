@@ -17,6 +17,32 @@ pub struct H262Sample {
 }
 
 impl H262Sample {
+    /// An indexed picture can still expose complete slices from the retained
+    /// prefix of a truncated record. Replay must use [`indexed_h262_sample`].
+    pub fn for_inspection(session: &crate::AnalysisSession, id: FrameId) -> Option<&Self> {
+        let frame = session.frame(id)?;
+        if frame.codec != codecs::MPEG2_VIDEO
+            || !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+        {
+            return None;
+        }
+        let [unit] = frame.sub_units.as_slice() else {
+            return None;
+        };
+        let u = session.sub_unit(*unit)?;
+        if u.frame_id != id
+            || u.kind != u::MPEG2_HEADERS
+            || u.inspect_target != t::MPEG2_HEADERS
+            || u.byte_range != frame.payload_range
+        {
+            return None;
+        }
+        match session.video_parameters(Some(id), frame.payload_range.start) {
+            VideoParameters::H262(input) => Some(input),
+            _ => None,
+        }
+    }
+
     /// State before the first start code. An in-band sequence can supply it.
     pub fn configuration(&self) -> Option<&Configuration> {
         self.before.as_ref()
@@ -32,28 +58,10 @@ impl H262Sample {
 
 /// Reject a missing or partially retained extent before selecting a decoder.
 pub fn indexed_h262_sample(session: &crate::AnalysisSession, id: FrameId) -> Option<&H262Sample> {
-    let frame = session.frame(id)?;
-    if frame.codec != codecs::MPEG2_VIDEO
-        || !matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
-        || frame.is_corrupted
-    {
+    if session.frame(id)?.is_corrupted {
         return None;
     }
-    let [unit] = frame.sub_units.as_slice() else {
-        return None;
-    };
-    let u = session.sub_unit(*unit)?;
-    if u.frame_id != id
-        || u.kind != u::MPEG2_HEADERS
-        || u.inspect_target != t::MPEG2_HEADERS
-        || u.byte_range != frame.payload_range
-    {
-        return None;
-    }
-    match session.video_parameters(Some(id), frame.payload_range.start) {
-        VideoParameters::H262(input) => Some(input),
-        _ => None,
-    }
+    H262Sample::for_inspection(session, id)
 }
 
 // Only the B pictures between an I and the next I/P in decoding order

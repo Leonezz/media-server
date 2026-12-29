@@ -294,6 +294,54 @@ fn a_skipped_mp4_sample_retires_warm_references_without_a_configuration_record()
 }
 
 #[test]
+fn damaged_headers_keep_the_original_diagnostic_without_a_slice_page() {
+    use analyzer_core::{EntityAnchor, inspect_lineage_node};
+    let raw = two_rows(32);
+    let s = h262_matroska(&raw[..8]);
+    let frame = &s.frames[0];
+    let id = frame.sub_units[0];
+    assert_eq!(frame.kind, FrameKind::Unit);
+    assert!(frame.is_corrupted);
+    let lineage = s.resolve_lineage(EntityAnchor::SubUnit(id));
+    let view = inspect_lineage_node(&s, lineage.active_node().unwrap()).unwrap();
+    assert!(view.error_message.is_some());
+    assert!(!view.tree.diagnostics.is_empty());
+    assert!(
+        view.tree
+            .find_by_path("unit[0].sequence_header.horizontal_size_value")
+            .is_some()
+    );
+    assert!(analyzer_decode::playback().unit_inspector(&s, id).is_none());
+}
+
+#[test]
+fn a_damaged_picture_can_expand_its_retained_slices_but_cannot_seed_replay() {
+    use wire_codec::InspectFocus;
+    let raw = two_rows(32);
+    let mut s = h262_matroska(&raw[..raw.len() - 9]);
+    // Model a container reporting a partial sample after a valid picture header.
+    let frame = &mut s.frames[0];
+    frame.is_corrupted = true;
+    frame.kind = FrameKind::VideoDelta;
+    let id = frame.sub_units[0];
+    let unit = s.sub_unit(id).unwrap();
+    assert!(indexed_h262_sample(&s, unit.frame_id).is_none());
+    let reader = analyzer_decode::playback().unit_inspector(&s, id).unwrap();
+    let first = reader(&s, unit, None, &mut || false).unwrap();
+    assert_eq!(first.error_message, None);
+    assert!(
+        first
+            .tree
+            .find_by_path("data.quantiser_scale_code")
+            .is_some()
+    );
+    let last = Some(InspectFocus::Byte(unit.byte_range.len() - 1));
+    let tail = reader(&s, unit, last, &mut || false).unwrap();
+    assert!(tail.error_message.is_some());
+    assert!(!tail.tree.diagnostics.is_empty());
+}
+
+#[test]
 fn slice_pages_preserve_frame_coordinates_and_never_read_the_next_slice() {
     use analyzer_core::{EntityAnchor, inspect_lineage_node};
     use wire_codec::{BitHit, BitPos, InspectFocus, NodeStatus, SyntaxValue};
