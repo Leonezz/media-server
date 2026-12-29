@@ -37,6 +37,8 @@ pub struct VvcLayeredAccessUnit<T = ()> {
     point: VvcOperatingPoint,
     dpb: VvcDpbParameters,
     starts_cvs: bool,
+    // Projected EOS targets and their dependent layers (§7.4.3.11).
+    pub(crate) ended_layers: u64,
     previous: Option<VvcAssemblyPosition>,
     position: VvcAssemblyPosition,
 }
@@ -88,6 +90,7 @@ impl<T> VvcLayeredAccessUnit<T> {
         geometry: &'a super::MaskGeometry,
     ) -> OutputSignals<'a> {
         let mut input = self.targets.signals(config, &self.units, &self.sdi);
+        input.alpha_primaries = self.sdi.alpha_primaries(config.layer_id());
         input.masks.geometry = Some(geometry);
         input
     }
@@ -518,6 +521,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
             units,
             entries,
             starts_cvs,
+            ended_layers: au.ended_layers,
             point: self.plan.operating_point(),
             dpb: self.plan.dpb_parameters().clone(),
             previous: self.reader.last.replace(position.clone()),

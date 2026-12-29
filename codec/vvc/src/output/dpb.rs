@@ -1,6 +1,7 @@
 //! Reference marking (§§8.3.2–4), storage and bumping (Annex C.5.2).
 use super::{
-    OutputResult, VvcOutputBatch, VvcPendingOutput, VvcPictureOutput, drap,
+    OutputResult, VvcAlphaSampleEvent, VvcOutputBatch, VvcPendingOutput, VvcPictureOutput, alpha,
+    drap,
     fields::{Histories, Queued},
     references::{Mark, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
     refresh::{Kind, Region, Role},
@@ -92,6 +93,7 @@ struct Entry<T> {
     // Some(PicLatencyCount) iff marked "needed for output".
     latency: Option<u64>,
     signals: Option<Queued>,
+    alpha: alpha::Queued,
     regions: regions::Queued,
     // No state for generated pictures or output left from an older CLVS.
     rap: Option<drap::Slot>,
@@ -117,6 +119,7 @@ impl<T: Copy> Entry<T> {
             marking,
             latency: (id.is_some() && picture.output).then_some(0),
             signals: None,
+            alpha: alpha::Queued::default(),
             regions: regions::Queued::default(),
             rap: None,
             origin: Origin::new(picture.role.kind),
@@ -219,6 +222,7 @@ pub(super) struct Dpb<T> {
     entries: Vec<Entry<T>>,
     last_output: Option<(i32, u8)>,
     histories: Histories<T>,
+    alpha: alpha::Samples<T>,
     regions: regions::Histories<T>,
 }
 
@@ -228,6 +232,7 @@ impl<T> Default for Dpb<T> {
             entries: Vec::new(),
             last_output: None,
             histories: Histories::default(),
+            alpha: alpha::Samples::default(),
             regions: regions::Histories::default(),
         }
     }
@@ -391,6 +396,18 @@ impl<T: Copy> Dpb<T> {
         Ok((slot.bind(picture, target, true, collocated)?, whole))
     }
 
+    /// Apply every affected layer boundary to the old AU population
+    /// together. A lower-numbered layer in the new AU can be output
+    /// before a higher-numbered primary's PU has been visited.
+    pub fn end_alpha_layers(&mut self, ends: u64, output: &mut Vec<VvcAlphaSampleEvent<T>>) {
+        self.alpha.close(ends, output);
+        for entry in &mut self.entries {
+            if entry.latency.is_some() {
+                entry.alpha.close(entry.layer, ends);
+            }
+        }
+    }
+
     /// A CLVSS alone does not begin a new CVS. Keep pending output and
     /// every other layer's reference state (§8.3.3).
     pub fn start_layer(&mut self, layer: VvcLayerId) -> OutputResult<T, ()> {
@@ -458,6 +475,7 @@ impl<T: Copy> Dpb<T> {
             }
         }
         self.histories.finish(discard)?;
+        self.alpha.close(u64::MAX, &mut batch.alpha_samples);
         self.regions.clear();
         self.entries.clear();
         self.last_output = None;
@@ -517,6 +535,7 @@ impl<T: Copy> Dpb<T> {
         entry.rap = Some(current);
         if entry.latency.is_some() {
             entry.signals = Some(self.histories.queue(picture.layer, picture.field, signals));
+            entry.alpha = alpha::Queued::capture(signals);
             // A later decoded declaration can precede this picture at output.
             entry.regions = regions::Queued::capture(signals);
         }
@@ -542,6 +561,7 @@ impl<T: Copy> Dpb<T> {
             self.release(layer, batch)?;
         }
         self.histories.finish(false)?;
+        self.alpha.finish(&mut batch.alpha_samples);
         self.regions.clear();
         self.entries.clear();
         Ok(())
@@ -601,6 +621,8 @@ impl<T: Copy> Dpb<T> {
                 std::mem::take(&mut entry.regions),
                 &mut batch.annotated_regions,
             )?;
+            self.alpha
+                .release(entry.layer, id, entry.alpha, &mut batch.alpha_samples);
             self.last_output = Some(key);
             entry.latency = None;
             output(batch, key, id);

@@ -90,6 +90,7 @@ pub struct VvcPhysicalAccessUnit<T> {
     pub(super) video: PhysicalVideo,
     pub(super) pictures: Vec<PhysicalPu>,
     pub(super) cvs_layers: u64,
+    pub(super) ended_layers: u64,
     starts_cvs: bool,
     pending_opi: Option<usize>,
     mask_sources: Vec<(u8, usize)>,
@@ -478,7 +479,8 @@ impl SourceSequence {
         }
         self.nesting = checked_sei.nesting;
         let depth = self.nesting.depth.clone();
-        self.nesting.end_clvs(eos_layers | eos_dependents);
+        let ended_layers = eos_layers | eos_dependents;
+        self.nesting.end_clvs(ended_layers);
         self.require_clvss = (self.require_clvss & !layers) | (eos_dependents & self.layers);
         let mut excluded = 0;
         if let Some(index) = self.info.declared_ols()
@@ -513,6 +515,7 @@ impl SourceSequence {
             video,
             pictures,
             cvs_layers: self.layers,
+            ended_layers: ended_layers & self.layers,
             starts_cvs,
             pending_opi,
             mask_sources: self.declarations.take_mask_sources(),

@@ -9,6 +9,7 @@ use codec_h26x::{
 /// A missing update differs from a present one of uncertain scope.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OutputSignals<'a> {
+    pub alpha_primaries: u64,
     pub alpha_conflicts: u8,
     pub alpha: Option<(usize, u32, Option<VvcAlphaSignal>)>,
     pub grain: Option<(usize, u32, Option<VvcFilmGrainSignal>)>,
@@ -56,6 +57,8 @@ impl PictureTargets {
     ) -> OutputSignals<'a> {
         let layer = config.layer_id();
         OutputSignals {
+            // Only a layered OLS can establish the primary CLVS boundaries.
+            alpha_primaries: 0,
             alpha_conflicts: sdi.alpha_conflicts(layer),
             alpha: self.alpha.local(layer),
             grain: self.grain.local(layer),

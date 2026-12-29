@@ -1,7 +1,46 @@
 //! H.274 §§8.19.2 and 8.23.2. The ACI target is a layer. An SDI
 //! association uses an index into the SDI table, not a layer identifier.
-use crate::access::{VvcConfig, splitter::PhysicalPu};
-use codec_h26x::{VvcAuxiliaryId, VvcLayerRole, VvcScalabilityDimensionInfo};
+use super::SdiBinding;
+use crate::{
+    VvcLayerId,
+    access::{VvcConfig, splitter::PhysicalPu},
+};
+use codec_h26x::{VvcAuxiliaryId, VvcLayerRole, VvcScalabilityDimensionInfo, VvcSdiLayer};
+
+fn primary_ids<'a>(
+    sdi: &'a VvcScalabilityDimensionInfo,
+    alpha: &'a VvcSdiLayer,
+) -> impl Iterator<Item = u8> + 'a {
+    alpha
+        .sdi_associated_primary_layer_idx
+        .iter()
+        .map(|&index| sdi.layers[usize::from(index)].sdi_layer_id)
+}
+
+impl SdiBinding {
+    /// Do not treat a repeated ID with conflicting roles or different
+    /// primary sets as identifying an alpha sample plane.
+    pub(in crate::access) fn alpha_primaries(&self, layer: VvcLayerId) -> u64 {
+        let Some(sdi) = &self.value else { return 0 };
+        let mut known = None;
+        for alpha in sdi.layers.iter().filter(|l| l.sdi_layer_id == layer.get()) {
+            if alpha.auxiliary_id() != VvcAuxiliaryId::Alpha {
+                return 0;
+            }
+            let links = primary_ids(sdi, alpha).fold(0u64, |bits, id| bits | (1 << id));
+            if *known.get_or_insert(links) != links {
+                return 0;
+            }
+        }
+        let Some(links) = known else { return 0 };
+        if sdi.layers.iter().any(|l| {
+            links & (1 << l.sdi_layer_id) != 0 && l.auxiliary_id() != VvcAuxiliaryId::Primary
+        }) {
+            return 0;
+        }
+        links
+    }
+}
 
 /// Evidence available while checking declarations. A standalone list of
 /// NALs supplied for projection does not establish the active SPS.
@@ -59,8 +98,7 @@ impl AlphaDepths {
             let a = alpha.sdi_layer_id;
             repeated |= alphas & (1 << a);
             alphas |= 1 << a;
-            for &index in &alpha.sdi_associated_primary_layer_idx {
-                let primary = sdi.layers[usize::from(index)].sdi_layer_id;
+            for primary in primary_ids(sdi, alpha) {
                 peers[usize::from(a)] |= 1 << primary;
                 peers[usize::from(primary)] |= 1 << a;
             }
@@ -115,7 +153,7 @@ impl AlphaDepths {
     }
 
     /// Retain only this picture's eight impossibility bits in the DPB.
-    pub(super) fn conflicts(&self, layer: crate::VvcLayerId) -> u8 {
+    pub(super) fn conflicts(&self, layer: VvcLayerId) -> u8 {
         let target = 1u64 << layer.get();
         self.0.iter().enumerate().fold(0, |bits, (i, mask)| {
             bits | (u8::from(mask & target != 0) << i)
@@ -130,7 +168,6 @@ impl AlphaDepths {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use codec_h26x::VvcSdiLayer;
 
     #[test]
     fn all_explicit_primaries_bind_an_alpha_even_if_only_one_disagrees() {

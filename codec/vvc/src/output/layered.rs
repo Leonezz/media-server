@@ -27,6 +27,7 @@ pub struct VvcPictureOutputBatch<T> {
 pub struct VvcLayeredOutputOrder<T> {
     position: Option<VvcAssemblyPosition>,
     layers: HashMap<VvcLayerId, Sequence>,
+    open_layers: u64,
     dpb: Dpb<T>,
     ended: bool,
 }
@@ -36,6 +37,7 @@ impl<T> Default for VvcLayeredOutputOrder<T> {
         Self {
             position: None,
             layers: HashMap::new(),
+            open_layers: 0,
             dpb: Dpb::default(),
             ended: false,
         }
@@ -121,11 +123,23 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
         {
             return Err(VvcCodecError::picture("expected a distinct ID for each PU").into());
         }
+        let starts = au
+            .pictures()
+            .filter(|p| p.starts_clvs())
+            .fold(0u64, |bits, pu| bits | (1 << pu.layer_id().get()));
+        let mut prior = Vec::new();
         if au.starts_cvs() {
+            // The first PU must drain or discard the old DPB before
+            // ending the old sample lifetimes.
             self.layers.clear();
+            self.open_layers = 0;
         } else if self.position.is_none() {
             return Err(VvcCodecError::picture("missing initial CVSS AU").into());
+        } else if starts != 0 {
+            self.dpb.end_alpha_layers(starts, &mut prior);
         }
+        self.open_layers |= starts;
+        let ends = au.ended_layers;
 
         let limits = Limits::from(au.dpb_parameters());
         let geometry = au.mask_geometry();
@@ -146,17 +160,29 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
             if (au.starts_cvs() && !pu.starts_clvs()) || (!au.starts_cvs() && state.is_none()) {
                 return Err(VvcCodecError::picture("layer missing from CVSS AU").into());
             }
-            let boundary = Boundary::of(pu.units());
-            if boundary == Boundary::EndOfBitstream {
+            // An EOS at the tail of this PU may refer to another
+            // layer. Use the projected splitter's complete AU mask.
+            let boundary = if Boundary::of(pu.units()) == Boundary::EndOfBitstream {
                 if i + 1 != ids.len() {
                     return Err(VvcCodecError::picture("picture after EOB").into());
                 }
                 self.ended = true;
-            }
+                Boundary::EndOfBitstream
+            } else if ends & bit != 0 {
+                Boundary::EndOfSequence
+            } else {
+                Boundary::Continue
+            };
             let raps = pu.coded_picture().dependent_raps();
+            let mut signals = au.output_signals(pu.config(), &geometry);
+            // The original SDI can also identify a primary outside this
+            // OLS. Its CLVS boundaries are not observable here.
+            if signals.alpha_primaries & !self.open_layers != 0 {
+                signals.alpha_primaries = 0;
+            }
             let input = Input {
                 layer,
-                signals: au.output_signals(pu.config(), &geometry),
+                signals,
                 constrained_rasl: pu.coded_picture().constrained_rasl(),
                 field: pu.coded_picture().field(),
                 raps,
@@ -180,7 +206,7 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
                     limits,
                 },
             };
-            let batch = advance(&mut state, &mut self.dpb, &input, id, |index| {
+            let mut batch = advance(&mut state, &mut self.dpb, &input, id, |index| {
                 if pu.is_independent_layer() {
                     return None;
                 }
@@ -189,6 +215,10 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
                 // missing lower layer in the current AU.
                 (seen & (1u64 << direct.layer_id.get()) != 0).then_some(direct)
             })?;
+            if !prior.is_empty() {
+                prior.append(&mut batch.alpha_samples);
+                batch.alpha_samples = std::mem::take(&mut prior);
+            }
             self.layers.insert(layer, state.expect("committed layer"));
             seen |= bit;
             batches.push(VvcPictureOutputBatch {
@@ -197,6 +227,13 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
                 batch,
                 retained_references: self.dpb.retained_references().collect(),
             });
+        }
+        if ends != 0 {
+            // EOS closes this CLVS without draining the DPB (§7.4.3.11).
+            self.open_layers &= !ends;
+            let last = batches.last_mut().expect("nonempty AU");
+            self.dpb
+                .end_alpha_layers(ends, &mut last.batch.alpha_samples);
         }
         Ok(batches)
     }

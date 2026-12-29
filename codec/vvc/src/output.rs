@@ -16,7 +16,9 @@ mod sequence;
 use crate::{
     VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, access::VvcDirectReference,
 };
-pub use alpha::{VvcAlphaOutput, VvcAlphaState};
+pub use alpha::{
+    VvcAlphaOutput, VvcAlphaSampleEnd, VvcAlphaSampleEvent, VvcAlphaSamples, VvcAlphaState,
+};
 use dpb::Dpb;
 pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
@@ -124,6 +126,10 @@ pub struct VvcOutputBatch<T> {
     /// Hidden and discarded pictures neither update nor report ACI.
     /// These describe interpretation, not the availability of samples.
     pub alpha_channel: Vec<VvcAlphaOutput<T>>,
+    /// H.274 §8.23.2. Sample transitions in actual DPB release order.
+    /// May include CLVS endings before or after a group of releases.
+    /// No pairings of pictures sharing an output time are implied.
+    pub alpha_samples: Vec<VvcAlphaSampleEvent<T>>,
     /// Implicit single-stage film grain declarations in release order.
     /// Includes inherited models, partial scope and explicit cancellations.
     /// Hidden and discarded pictures do not participate.
@@ -157,6 +163,7 @@ impl<T> VvcOutputBatch<T> {
             after: Vec::new(),
             discarded: Vec::new(),
             alpha_channel: Vec::new(),
+            alpha_samples: Vec::new(),
             film_grain: Vec::new(),
             object_masks: Vec::new(),
             annotated_regions: Vec::new(),
