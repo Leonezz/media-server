@@ -520,6 +520,60 @@ fn replay_resampled_colpic(data: &[u8]) {
 }
 
 #[test]
+fn a_resampled_gpm_colpic_replays_the_middle_record_and_both_sbcol_lists() {
+    // Recode only the hidden base PPS scaling window to 62×64.
+    let mut data = CHAIN_COL.to_vec();
+    data.splice(
+        152..160,
+        [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
+    );
+    let clean = without_hashes(&data);
+    let s = open("gpm.vvc", ended(&clean));
+    let frames = assemblies(&s).unwrap().frames();
+    let mut cursor = playback().video();
+    let last = ready(&mut cursor, &s, 8);
+    let DecodeState::Ready(middle) = select(&mut cursor, &s, 4) else {
+        panic!("missing middle PU after rewind")
+    };
+    let units = middle.blocks.as_ref().unwrap().coding_units().unwrap();
+    assert_eq!(units.at(0, 32).unwrap().motion, SpatialMotion::Geometric);
+    let DecodeState::Ready(upper) = select(&mut cursor, &s, 5) else {
+        panic!("missing dependent PU")
+    };
+    assert!(middle.picture_hash.is_none() && upper.picture_hash.is_none());
+    let units = upper.blocks.as_ref().unwrap().coding_units().unwrap();
+    for (x, dx_16) in [(0, -16), (32, 16)] {
+        assert_eq!(
+            units.subblock_at(x, 32).unwrap().vectors,
+            [Some(SpatialTranslation {
+                source: ReferenceSource::Coded(frames[4].record),
+                poc: 1,
+                slot: 0,
+                dx_16,
+                dy_16: 0,
+            }); 2]
+        );
+    }
+    assert_eq!(ready(&mut cursor, &s, 8), last);
+
+    data.remove(815); // Last CABAC byte of layer 2 at POC 1.
+    let broken = open(
+        "damaged-gpm.vvc",
+        ended(&[without_hashes(&data), clean].concat()),
+    );
+    let frames = assemblies(&broken).unwrap().frames();
+    for i in [5, 4, 8] {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &broken, i)
+        else {
+            panic!("PU {i} accepted a damaged ColPic")
+        };
+        assert_eq!(missing_prereq.frame_id(), frames[4].record);
+        assert_eq!(missing_prereq.stage(), "picture.decode");
+    }
+    assert_eq!(ready(&mut cursor, &broken, 17), last);
+}
+
+#[test]
 fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let baseline = open("clean.vvc", ended(CHAIN));
     let mut cursor = playback().video();

@@ -1,9 +1,10 @@
 //! H.266 V4 §§8.5.4.2 and 8.5.7. An LT/LT Col candidate may shift a
 //! partition's merge index. Keep native prediction only when each exact
 //! list, slot and vector can be selected together in the walker's list.
+//! Without TMVP, resample each original partition before blending.
 use super::{
-    CtuWalker, DecodeError, LeafCuInfo, MotionVector, MvField, Projection, Result, Temporal, mmvd,
-    temporal_merge,
+    CtuWalker, DecodeError, LeafCuInfo, MotionVector, MvField, Projection, Result, Temporal,
+    VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences, mmvd, temporal_merge,
 };
 use crate::decode::rpr::Expected;
 use oxideav_h266::gpm::{
@@ -13,7 +14,7 @@ use oxideav_h266::gpm::{
 type Partition = (u8, MotionVector, i32);
 
 pub(in crate::decode) struct Geometric {
-    parts: [Partition; 2],
+    pub(in crate::decode::rpr) parts: [Partition; 2],
     history: Vec<MvField>,
 }
 
@@ -34,19 +35,9 @@ impl<R: Copy> Temporal<'_, R> {
         let candidates = native
             .get(..count)
             .ok_or(DecodeError::InconsistentPicture)?;
-        let actual = corrected
-            .as_deref()
-            .unwrap_or(&native)
-            .get(..count)
-            .ok_or(DecodeError::InconsistentPicture)?;
-        let mut view = *info;
-        let merge = &mut view.inter.merge_data;
-        let (m, n) = derive_gpm_mn(merge.gpm_idx0, merge.gpm_idx1);
-        let select = |index: u32| {
-            let candidate = actual
-                .get(index as usize)
-                .ok_or(DecodeError::InconsistentPicture)?;
-            let part @ (list, _, slot) = derive_gpm_partition_motion(index, candidate);
+        let actual = corrected.as_deref().unwrap_or(&native);
+        let geometry = Geometric::select(walker, info, actual)?;
+        for (list, _, slot) in geometry.parts {
             let binding = mmvd::active(self.refs, list as usize, slot)
                 .ok_or(DecodeError::MissingReference)?;
             if binding
@@ -56,23 +47,17 @@ impl<R: Copy> Temporal<'_, R> {
             {
                 return Err(DecodeError::Unsupported("scaled geometric partition"));
             }
-            Ok(part)
-        };
-        let parts = [select(m)?, select(n)?];
-        let (a, b) = indices(candidates, parts).ok_or(DecodeError::Unsupported(
+        }
+        let (a, b) = indices(candidates, geometry.parts).ok_or(DecodeError::Unsupported(
             "geometric partition with unavailable inter-layer merge candidate",
         ))?;
+        let mut view = *info;
+        let merge = &mut view.inter.merge_data;
         // Invert (646–647) for the reconstruction view only. Preserve
         // both coded indices and the original partition angle in the CU.
         merge.gpm_idx0 = a;
         merge.gpm_idx1 = b - u32::from(b > a);
-        Ok(Projection::Leaf(
-            view,
-            Expected::Geometric(Geometric {
-                parts,
-                history: walker.hmvp_table().entries.clone(),
-            }),
-        ))
+        Ok(Projection::Leaf(view, Expected::Geometric(geometry)))
     }
 }
 
@@ -85,7 +70,65 @@ fn indices(candidates: &[MvField], parts: [Partition; 2]) -> Option<(u32, u32)> 
     matching(parts[0]).find_map(|a| matching(parts[1]).find(|&b| b != a).map(|b| (a, b)))
 }
 
+// The layered plan checks each binding's physical PU and geometry.
+pub(super) fn resampled_ilrp<R>(refs: &VvcSliceReferences<R>) -> bool {
+    let Some(first) = refs.lists[0].first() else {
+        return false;
+    };
+    let VvcReferenceTarget::InterLayer { poc, .. } = first.target else {
+        return false;
+    };
+    refs.collocated.is_none()
+        && refs.lists.iter().all(|list| {
+            list.first().is_some_and(|r| r.active) && list.iter().filter(|r| r.active).all(|r| {
+                r.target == first.target
+                    && matches!(r.source, VvcReferenceSource::Picture { poc: p, .. } if p == poc)
+                    && r.scale.is_some_and(|s| s.constraints_active)
+            })
+        })
+}
+
 impl Geometric {
+    // No temporal candidate, so both coded indices address the walker's
+    // original list. Save the partitions before motion storage combines
+    // or discards them in the blend region (§8.5.7.3).
+    pub(super) fn resampled<R>(
+        walker: &CtuWalker<'_, '_>,
+        info: &LeafCuInfo,
+        refs: &VvcSliceReferences<R>,
+    ) -> Result<Projection> {
+        let spatial = mmvd::spatial(walker, info);
+        let candidates = mmvd::merge_candidates(walker, refs, &spatial, None);
+        let geometry = Self::select(walker, info, &candidates)?;
+        Ok(Projection::Leaf(
+            *info,
+            Expected::ResampledGeometric(geometry),
+        ))
+    }
+
+    fn select(
+        walker: &CtuWalker<'_, '_>,
+        info: &LeafCuInfo,
+        candidates: &[MvField],
+    ) -> Result<Self> {
+        let count = walker.cu_tool_flags().max_num_gpm_merge_cand as usize;
+        let actual = candidates
+            .get(..count)
+            .ok_or(DecodeError::InconsistentPicture)?;
+        let merge = &info.inter.merge_data;
+        let (m, n) = derive_gpm_mn(merge.gpm_idx0, merge.gpm_idx1);
+        let select = |index: u32| -> Result<Partition> {
+            let candidate = actual
+                .get(index as usize)
+                .ok_or(DecodeError::InconsistentPicture)?;
+            Ok(derive_gpm_partition_motion(index, candidate))
+        };
+        Ok(Self {
+            parts: [select(m)?, select(n)?],
+            history: walker.hmvp_table().entries.clone(),
+        })
+    }
+
     // §8.5.7.3. Each 4×4 cell stores A, B, or both. In the blend region
     // two partitions using the same list store B. GPM never updates HMVP.
     pub(in crate::decode::rpr) fn verify(
@@ -147,6 +190,50 @@ fn stored([a, b]: [Partition; 2], kind: u8, cu_skip_flag: bool) -> MvField {
         put(b);
     }
     expected
+}
+
+#[test]
+fn resampled_gpm_needs_a_single_direct_picture_and_no_temporal_candidate() {
+    use crate::{VvcLayerId, access::VvcReferenceScale, output::VvcReferenceBinding};
+    let direct = VvcReferenceBinding {
+        target: VvcReferenceTarget::InterLayer {
+            layer_id: VvcLayerId::BASE,
+            poc: 1,
+        },
+        source: VvcReferenceSource::Picture { id: (), poc: 1 },
+        active: true,
+        scale: Some(VvcReferenceScale {
+            x: 62 << 8,
+            y: 1 << 14,
+            constraints_active: true,
+            translation: None,
+        }),
+    };
+    let mut refs = VvcSliceReferences {
+        lists: [vec![direct], vec![direct]],
+        collocated: None,
+    };
+    assert!(resampled_ilrp(&refs));
+    refs.collocated = Some(direct.source);
+    assert!(!resampled_ilrp(&refs));
+    refs.collocated = None;
+    for target in [
+        VvcReferenceTarget::ShortTerm(0),
+        VvcReferenceTarget::InterLayer {
+            layer_id: VvcLayerId::try_from(2).unwrap(),
+            poc: 1,
+        },
+    ] {
+        refs.lists[1].push(VvcReferenceBinding { target, ..direct });
+        assert!(!resampled_ilrp(&refs));
+        refs.lists[1][1].active = false;
+        assert!(resampled_ilrp(&refs));
+        refs.lists[1].pop();
+    }
+    refs.lists[1][0].scale = None;
+    assert!(!resampled_ilrp(&refs));
+    refs.lists[1].clear();
+    assert!(!resampled_ilrp(&refs));
 }
 
 #[test]

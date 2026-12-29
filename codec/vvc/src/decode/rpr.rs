@@ -53,6 +53,7 @@ pub(in crate::decode) enum Expected {
     Subblocks(subblock::Grid),
     Affine(subblock::Affine),
     Geometric(temporal::Geometric),
+    ResampledGeometric(temporal::Geometric),
 }
 
 pub(in crate::decode) enum Projection {
@@ -75,6 +76,7 @@ pub(super) struct Sampler<'a> {
     collocated: [bool; 2],
     mmvd_fullpel: bool,
     col_slot: Option<(usize, usize)>,
+    single_region: bool,
     chroma_qps: Vec<Vec<i32>>,
     lmcs: Option<Mapping>,
     projected_sbcol: subblock::ProjectedSbCol,
@@ -119,6 +121,9 @@ impl<'a> Sampler<'a> {
             ],
             mmvd_fullpel: ph.ph_mmvd_fullpel_only_flag,
             col_slot: slice.collocated_reference(au.picture_header()),
+            single_region: au.slices().len() == 1
+                && config.picture().tile_count() == 1
+                && seq.subpictures.is_none(),
             chroma_qps,
             lmcs,
             projected_sbcol: subblock::ProjectedSbCol::default(),
@@ -141,44 +146,53 @@ impl<'a> Sampler<'a> {
         }
     }
 
+    fn reference<R: Copy>(
+        &self,
+        refs: &VvcSliceReferences<R>,
+        list: usize,
+        index: i32,
+        motion: MotionVector,
+        filter: LumaFilter,
+    ) -> Result<Reference<'a>> {
+        let (sw, sh) = self.chroma.units();
+        let entry = refs.lists[list]
+            .get(usize::try_from(index).map_err(|_| DecodeError::MissingReference)?)
+            .filter(|r| r.active)
+            .ok_or(DecodeError::MissingReference)?;
+        let scale = entry.scale.ok_or(DecodeError::MissingReference)?;
+        let (source, reference) = match entry.source {
+            VvcReferenceSource::Picture { poc, .. } => {
+                let picture = self.pictures.get(entry.target, poc)?;
+                (picture.picture.frame.as_ref(), picture.origin)
+            }
+            VvcReferenceSource::Generated { .. } if !scale.constraints_active => (
+                self.unavailable.ok_or(DecodeError::MissingReference)?,
+                self.current,
+            ),
+            _ => return Err(DecodeError::MissingReference),
+        };
+        Ok(Reference {
+            index,
+            source,
+            prediction: Prediction {
+                current: self.current,
+                reference,
+                scale,
+                collocated: self.collocated,
+                subsampling: [sw, sh],
+                motion,
+                filter,
+            },
+        })
+    }
+
     fn selected<R: Copy>(
         &self,
         refs: &VvcSliceReferences<R>,
         mv: MvField,
         filter: LumaFilter,
     ) -> Result<[Option<Reference<'a>>; 2]> {
-        let (sw, sh) = self.chroma.units();
-        let resolve = |list: usize, index: i32, motion: MotionVector| -> Result<Reference<'a>> {
-            let entry = refs.lists[list]
-                .get(usize::try_from(index).map_err(|_| DecodeError::MissingReference)?)
-                .filter(|r| r.active)
-                .ok_or(DecodeError::MissingReference)?;
-            let scale = entry.scale.ok_or(DecodeError::MissingReference)?;
-            let (source, reference) = match entry.source {
-                VvcReferenceSource::Picture { poc, .. } => {
-                    let picture = self.pictures.get(entry.target, poc)?;
-                    (picture.picture.frame.as_ref(), picture.origin)
-                }
-                VvcReferenceSource::Generated { .. } if !scale.constraints_active => (
-                    self.unavailable.ok_or(DecodeError::MissingReference)?,
-                    self.current,
-                ),
-                _ => return Err(DecodeError::MissingReference),
-            };
-            Ok(Reference {
-                index,
-                source,
-                prediction: Prediction {
-                    current: self.current,
-                    reference,
-                    scale,
-                    collocated: self.collocated,
-                    subsampling: [sw, sh],
-                    motion,
-                    filter,
-                },
-            })
-        };
+        let resolve = |list, index, motion| self.reference(refs, list, index, motion, filter);
         Ok([
             mv.pred_flag_l0
                 .then(|| resolve(0, mv.ref_idx_l0, mv.mv_l0))
@@ -221,6 +235,24 @@ impl<'a> Sampler<'a> {
         let inter = &info.inter;
         let expected = match expected {
             Some(Expected::Geometric(geometry)) => return geometry.verify(walker, info),
+            Some(Expected::ResampledGeometric(geometry)) => {
+                geometry.verify(walker, info)?;
+                // §8.5.7.1. The two partitions can use the same list and
+                // slot with different vectors. Neither uses hpelIfIdx.
+                let [a, b] = geometry.parts.map(|(list, mv, slot)| {
+                    self.reference(refs, usize::from(list), slot, mv, LumaFilter::Normal)
+                });
+                let parts = [a?, b?];
+                return self.reconstruct_samples(walker, leaf, frame, rect, |component, dst| {
+                    predict::write_geometric(
+                        &parts,
+                        inter.merge_data.gpm_partition_idx,
+                        rect,
+                        component,
+                        dst,
+                    )
+                });
+            }
             Some(Expected::Affine(affine)) => return affine.verify(walker, rect),
             Some(Expected::Subblocks(grid)) => {
                 grid.verify(walker.motion_field(), &walker.hmvp_table().entries, rect)?;

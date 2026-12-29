@@ -2351,6 +2351,18 @@ fn a_translated_base_preserves_the_colpic_grid_for_sbcol_and_affine_merge() {
 }
 
 fn check_resampled_colpic(aus: &[VvcLayeredAccessUnit], expected: [&str; 2]) {
+    check_resampled_outputs(aus, expected, |i, _, top| {
+        if i == 0 {
+            check_sbcol_before_affine(top);
+        }
+    });
+}
+
+fn check_resampled_outputs(
+    aus: &[VvcLayeredAccessUnit],
+    expected: [&str; 2],
+    check: impl Fn(usize, &Picture, &BlockMap),
+) {
     for budget in [0, 1 << 20] {
         let mut decoder = LayeredDecoder::with_block_maps(budget);
         let mut hashes = [Sha256::new(), Sha256::new()];
@@ -2361,8 +2373,10 @@ fn check_resampled_colpic(aus: &[VvcLayeredAccessUnit], expected: [&str; 2]) {
                 assert!(pic.hash_checks().next().is_none());
                 hash_samples(hash, pic);
             }
-            if i == 0 && budget != 0 {
-                check_sbcol_before_affine(pictures[2].as_ref().unwrap().block_map().unwrap());
+            if budget != 0 {
+                let middle = pictures[1].as_ref().unwrap();
+                let top = pictures[2].as_ref().unwrap().block_map().unwrap();
+                check(i, middle, top);
             }
         }
         assert_eq!(hashes.map(|h| format!("{:x}", h.finalize())), expected);
@@ -2423,6 +2437,77 @@ fn a_scaled_base_preserves_the_colpic_grid_and_the_filtered_sbcol_edge() {
             .unwrap();
         let top = pictures[2].as_ref().unwrap();
         assert_eq!([47, 48].map(|y| top.rows(0).nth(y).unwrap()[x]), pair);
+    }
+}
+
+fn scaled_gpm_chain() -> Vec<u8> {
+    // Change only the base PPS left scaling offset to +1 (62×64).
+    let mut data = CHAIN_COL.to_vec();
+    data.splice(
+        152..160,
+        [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88],
+    );
+    data
+}
+
+#[test]
+fn a_resampled_gpm_colpic_preserves_the_filtered_edge_and_both_sbcol_lists() {
+    let mut shifted = CHAIN_COL.to_vec();
+    shifted.splice(152..=152, [0x0a, 0x9e]);
+    // VTM 24.0, all three POCs of layers 2 and 3, Y/Cb/Cr. At POC 1
+    // both partitions use L0[0] with opposite horizontal vectors and
+    // coded Cb/Cr. The luma pair at x=16 was 846/818 or 844/816 before DBF.
+    for (data, edge, expected) in [
+        (
+            scaled_gpm_chain(),
+            [833, 830],
+            [
+                "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c",
+                "944d74fdea18a0af63f92088066fbdf14a1b787da15b41e93761d4db1410562a",
+            ],
+        ),
+        (
+            shifted,
+            [831, 828],
+            [
+                "3c7d4d5515d2bea6d3b2841dec4900a3eaad4893c6d28686003e8b11f47e34c7",
+                "ecdecd00bd50348a7b373d01068ad36e84252c780f8f9660bf17d853bb204a42",
+            ],
+        ),
+    ] {
+        let aus = without_suffix_sei(&data);
+        check_resampled_outputs(&aus, expected, |i, middle, top| {
+            if i == 1 {
+                let map = middle.block_map().unwrap();
+                let cu = map.at(0, 32).unwrap();
+                assert_eq!(cu.motion, InterMotion::Geometric);
+                assert_eq!((cu.rect.width, cu.rect.height), (32, 8));
+                assert!(cu.merge && !cu.skip);
+                assert_eq!([31, 32].map(|y| middle.rows(0).nth(y).unwrap()[16]), edge);
+            }
+            check_sbcol(top, i, false);
+        });
+    }
+}
+
+#[test]
+fn a_truncated_gpm_colpic_discards_the_au_and_allows_a_clean_restart() {
+    let mut data = scaled_gpm_chain();
+    let clean = without_suffix_sei(&data);
+    data.remove(815); // Last CABAC byte of layer 2 at POC 1.
+    let bad = without_suffix_sei(&data);
+    let mut decoder = LayeredDecoder::default();
+    decoder.decode_without_block_maps(&bad[0]).unwrap();
+    assert!(matches!(
+        failure(decoder.decode_without_block_maps(&bad[1]), Some(1)),
+        DecodeError::Backend(_)
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&clean[2]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &clean {
+        decoder.decode(au).unwrap();
     }
 }
 

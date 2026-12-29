@@ -6,6 +6,7 @@ use super::{DecodeError, Result, backend};
 use crate::{access::VvcReferenceScale, decode::Rect};
 use oxideav_h266::{
     affine::AffineLumaFilterSet,
+    gpm::{GpmContext, blend_gpm_into_plane_hp, derive_gpm_partition},
     inter::{
         BCW_W_LUT, ExplicitWpTables, MotionVector, blend_bi_hp_into, explicit_weighted_sample_pred,
     },
@@ -22,6 +23,55 @@ pub(super) struct Reference<'a> {
     pub prediction: Prediction,
 }
 
+impl Reference<'_> {
+    fn plane(&self, rect: Rect, component: u32, depth: u32) -> Result<Vec<i32>> {
+        let src = match component {
+            0 => &self.source.luma,
+            1 => &self.source.cb,
+            _ => &self.source.cr,
+        };
+        if src.bit_depth != depth || src.width == 0 || src.height == 0 {
+            return Err(DecodeError::InconsistentPicture);
+        }
+        Ok(self.prediction.plane(src, rect, component != 0))
+    }
+}
+
+// §§8.5.7.1–2. Interpolate both complete CU rectangles. Blend the
+// signed predictions once, before LMCS and the coded residual.
+pub(super) fn write_geometric(
+    parts: &[Reference<'_>; 2],
+    partition: u32,
+    rect: Rect,
+    component: u32,
+    dst: &mut PicturePlane,
+) -> Result<()> {
+    let [sx, sy] = if component == 0 {
+        [1; 2]
+    } else {
+        parts[0].prediction.subsampling
+    };
+    let (w, h) = (rect.width / sx, rect.height / sy);
+    let (angle, distance) = derive_gpm_partition(partition);
+    let depth = dst.bit_depth;
+    let context = GpmContext::new(w, h, angle, distance, component, depth, sx, sy);
+    let a = parts[0].plane(rect, component, depth)?;
+    let b = parts[1].plane(rect, component, depth)?;
+    blend_gpm_into_plane_hp(
+        dst,
+        rect.x / sx,
+        rect.y / sy,
+        w,
+        h,
+        &a,
+        &b,
+        &context,
+        component,
+        depth,
+    );
+    Ok(())
+}
+
 // §8.5.6.6. The two references can have different windows, step sizes
 // and interpolation phases. Preserve signed precision until their blend.
 pub(super) fn write(
@@ -33,18 +83,7 @@ pub(super) fn write(
     dst: &mut PicturePlane,
 ) -> Result<()> {
     let chroma = component != 0;
-    let predict = |input: &Reference<'_>| {
-        let frame = input.source;
-        let src = match component {
-            0 => &frame.luma,
-            1 => &frame.cb,
-            _ => &frame.cr,
-        };
-        if src.bit_depth != dst.bit_depth || src.width == 0 || src.height == 0 {
-            return Err(DecodeError::InconsistentPicture);
-        }
-        Ok(input.prediction.plane(src, rect, chroma))
-    };
+    let predict = |input: &Reference<'_>| input.plane(rect, component, dst.bit_depth);
     let first = lists
         .iter()
         .flatten()

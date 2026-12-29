@@ -1,8 +1,8 @@
 //! H.266 V4 §§8.5.2.9–12. Resolve the selected collocated picture and
 //! preserve its reference POCs for long-term inter-layer marking.
 use super::{
-    DecodeError, Projection, Result, Sampler, VvcReferenceSource, VvcReferenceTarget,
-    VvcSliceReferences, mmvd, subblock,
+    DecodeError, Projection, Result, Sampler, SliceType, VvcChromaFormat, VvcReferenceSource,
+    VvcReferenceTarget, VvcSliceReferences, mmvd, subblock,
 };
 use oxideav_h266::{
     amvp::{
@@ -32,6 +32,17 @@ impl Sampler<'_> {
         refs: &VvcSliceReferences<R>,
     ) -> Result<Option<Projection>> {
         let Some((list, index)) = self.col_slot else {
+            if info.pred_mode == CuPredMode::Inter
+                && info.inter.merge_data.gpm_flag
+                && info.tree == TreeType::SingleTree
+                && self.single_region
+                && self.chroma == VvcChromaFormat::Yuv420
+                && walker.slice_header().sh_slice_type == SliceType::B
+                && self.weights.is_none()
+                && geometric::resampled_ilrp(refs)
+            {
+                return Geometric::resampled(walker, info, refs).map(Some);
+            }
             return Ok(self
                 .mmvd_input(walker, info, refs)?
                 .map(Projection::translation));
