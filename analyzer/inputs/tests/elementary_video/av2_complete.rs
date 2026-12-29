@@ -227,6 +227,43 @@ fn explicit_end_rejects_unchecked_or_incomplete_records_and_never_recovers_acros
 }
 
 #[test]
+fn a_late_logical_stream_must_start_its_own_coded_sequence() {
+    // AVM 1.0.0 --num-streams=2. The first TU starts only X1.
+    // SVT's open key uses no preceding slots, but cannot start X0.
+    let pair = include_bytes!("../../../../codec/av2/tests/data/avm-x-restart.obu");
+    let upper = [&pair[..11], &pair[251..291]].concat();
+    let open_key = [
+        &pair[..33],
+        &[0xd9, 1, 0x14, 0xe0, 0x88, 0x21, 8, 0x44, 0, 0],
+        &IVF[77..286],
+    ]
+    .concat();
+    for (initial, next, count) in [
+        (&upper[..], &pair[..251], 2),
+        (&pair[..291], &open_key[..], 3),
+    ] {
+        let session = open([initial, next].concat().into(), formats::AV2_OBU).unwrap();
+        assert_eq!(session.presentation().displays().len(), count);
+    }
+    for data in [
+        [&upper[..], &open_key].concat(),
+        // No MSDO or global LCR, although both Xs have a CLK.
+        [&pair[..2], &pair[11..251], &pair[..2], &pair[11..291]].concat(),
+    ] {
+        let partial = Inputs::from_source(
+            ByteSource::from_bytes("partial", data.clone().into()),
+            formats::AV2_OBU,
+        )
+        .unwrap();
+        assert!(partial.presentation().pictures().len() >= 2);
+        assert!(matches!(
+            open(data.into(), formats::AV2_OBU),
+            Err(AnalyzerError::InvalidRange(_))
+        ));
+    }
+}
+
+#[test]
 fn terminal_clock_regression_is_rejected_only_when_output_is_required() {
     // The second TU carries a pending picture at 01:15:19. Its comparison
     // with the key at 01:15:20 becomes mandatory at the declared end.

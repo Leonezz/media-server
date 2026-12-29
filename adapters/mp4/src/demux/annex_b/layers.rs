@@ -169,15 +169,7 @@ impl Av2DirectLayer {
     ) -> Mp4AdapterResult<Option<Self>> {
         // §7.3.1. Assembly can retain evidence from a partial join,
         // but a complete multistream TU needs a common declaration.
-        // Distinct Xs appear in increasing order (§7.3.7).
-        let first = &unit.frames()[0];
-        let selection = first.layer_selection();
-        if selection.is_none_or(|s| s.msdo().is_none() && s.global().is_none())
-            && unit
-                .frames()
-                .last()
-                .is_some_and(|last| last.header().xlayer_id() != first.header().xlayer_id())
-        {
+        if unit.extended_layers().nth(1).is_some() && !unit.has_multistream_declaration() {
             return Err(Mp4AdapterError::UnsupportedCodec(
                 "AV2 multistream output requires an active MSDO or global LCR".into(),
             ));

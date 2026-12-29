@@ -288,6 +288,24 @@ impl Av2TemporalUnit {
     pub fn frames(&self) -> &[Av2CodedFrame] {
         &self.frames
     }
+    /// Coded extended layer units in wire order (§§7.3.6–7.3.7). Each
+    /// non-empty group addresses one logical stream, even after an MSDO
+    /// changes its X identifier. An absent stream has no group here.
+    pub fn extended_layers(&self) -> impl Iterator<Item = &[Av2CodedFrame]> {
+        self.frames
+            .chunk_by(|a, b| a.header.xlayer_id() == b.header.xlayer_id())
+    }
+
+    /// §7.3.1. Partial recordings can preserve multiple X layers without
+    /// the common declaration required to deliver a complete multistream.
+    pub fn has_multistream_declaration(&self) -> bool {
+        self.frames.iter().all(|frame| {
+            frame
+                .layer_selection()
+                .is_some_and(|s| s.msdo().is_some() || s.global().is_some())
+        })
+    }
+
     /// Active OPS colours after all declarations in this TU, for points
     /// targeting at least one of its extended layers. Sorted by declaring
     /// extended layer, OPS ID and point index. Use [`Av2OperatingPointColor::applies_to`]

@@ -81,13 +81,8 @@ pub struct ReconstructionHistory {
     reservations: [u64; GLOBAL_XLAYER_ID as usize],
 }
 
-fn streams(unit: &Av2TemporalUnit) -> impl Iterator<Item = &[Av2CodedFrame]> {
-    unit.frames()
-        .chunk_by(|a, b| a.header().xlayer_id() == b.header().xlayer_id())
-}
-
 fn restarting_layers(unit: &Av2TemporalUnit) -> u32 {
-    streams(unit)
+    unit.extended_layers()
         .map(|layer| &layer[0])
         .filter(|f| f.header().obu_type == Av2ObuType::ClosedLoopKey)
         .fold(0, |mask, f| mask | (1 << f.stream_id()))
@@ -129,7 +124,7 @@ impl ReconstructionHistory {
                 *reservation = 0;
             }
         }
-        for layer in streams(unit) {
+        for layer in unit.extended_layers() {
             let first = &layer[0];
             let x = usize::from(first.stream_id());
             if require_start
@@ -149,10 +144,7 @@ impl ReconstructionHistory {
             }
         }
         if reservations.iter().filter(|&&n| n != 0).count() > 1
-            && unit.frames().iter().any(|f| {
-                f.layer_selection()
-                    .is_none_or(|s| s.msdo().is_none() && s.global().is_none())
-            })
+            && !unit.has_multistream_declaration()
         {
             return Err(DecodeError::Unsupported("undeclared multistream"));
         }

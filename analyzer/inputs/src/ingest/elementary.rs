@@ -1772,8 +1772,21 @@ fn commit_av2(
             tu.obus()[0].offset
         ))
     };
-    if end == Av2End::Bitstream && order.last.is_none() && !tu.is_closed_random_access() {
-        return Err(incomplete());
+    if end == Av2End::Bitstream {
+        // §§7.3.1–7.3.2, 7.3.6 and 7.4.6. A later stream needs its own
+        // initial CLK. A key on an already active stream may be open.
+        // Match logical streams, not X IDs reassigned by an MSDO.
+        if order.last.is_none() || tu.ends_previous_multistream() {
+            if !tu.is_closed_random_access() {
+                return Err(incomplete());
+            }
+        } else if tu.extended_layers().any(|layer| {
+            let first = &layer[0];
+            first.header().obu_type != Av2ObuType::ClosedLoopKey
+                && !order.sources.contains_key(&first.stream_id())
+        }) {
+            return Err(incomplete());
+        }
     }
     let last = units[first.0 as usize + tu.obus().len() - 1].frame_id;
     if draft.frames[last.0 as usize].is_corrupted {
@@ -1794,6 +1807,9 @@ fn commit_av2(
         }
         return Ok(());
     };
+    if end == Av2End::Bitstream && order.sources.len() > 1 && !tu.has_multistream_declaration() {
+        return Err(incomplete());
+    }
     for (i, (frame, index)) in tu.frames().iter().zip(added).enumerate() {
         let assembled = &draft.container_configs.video_assembly.frames[index];
         let row = &mut draft.frames[assembled.record.0 as usize];

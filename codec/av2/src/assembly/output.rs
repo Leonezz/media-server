@@ -220,10 +220,7 @@ impl<T> Av2OutputOrder<T> {
     ) -> Option<Vec<Av2ImplicitOutputs<T>>> {
         let mut result = Vec::with_capacity(unit.frames().len());
         let mut tracked = false;
-        for frames in unit
-            .frames()
-            .chunk_by(|a, b| a.header().xlayer_id() == b.header().xlayer_id())
-        {
+        for frames in unit.extended_layers() {
             let first = frames.first()?;
             let stream = first.stream_id();
             let start = result.len();
