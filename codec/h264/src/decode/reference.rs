@@ -289,15 +289,14 @@ impl Store {
         plane: Option<usize>,
     ) {
         let mut retained = Vec::new();
-        for (key, slot) in tracker.retained_references() {
-            let long_term = matches!(slot, ReferenceSlot::Long(_));
+        for entry in tracker.retained_references() {
+            let key = entry.id;
+            let long_term = matches!(entry.slot, ReferenceSlot::Long(_));
             if key == id {
                 retained.push(Reference {
                     id,
                     poc: picture.poc,
-                    fields: picture
-                        .prediction_fields
-                        .map(|v| v - picture.prediction_poc + picture.poc),
+                    fields: picture.marked_fields(),
                     long_term,
                     surface: Surface::Complete {
                         pixels: Arc::clone(pixels),

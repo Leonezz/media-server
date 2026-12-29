@@ -292,26 +292,64 @@ fn a_failed_second_field_discards_the_first_and_cancellation_is_retryable() {
     }
 }
 
+// Main profile, 16x32 CAVLC. The first pair carries two distinct
+// I_PCM fields. The first field of pair 1 drops only the old top field.
+// Both P-skip fields in pair 2 explicitly select the surviving bottom
+// field. These are the native plane values from FFmpeg's H.264 decoder.
 #[test]
-fn field_marking_only_combines_complete_pairs_of_short_term_evictions() {
+fn single_field_eviction_preserves_the_other_field_and_its_samples() {
+    for (data, expected) in [
+        (
+            include_bytes!("../../../tests/fixtures/paff-forget-top-tff.264"),
+            [[40, 180], [40, 180], [180, 180]],
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/paff-forget-top-bff.264"),
+            [[180, 40], [40, 40], [40, 40]],
+        ),
+    ] {
+        let units = stream(Bytes::from_static(data));
+        let mut decoder = Decoder::default();
+        let mut ready = Vec::new();
+        for (id, slices) in display_slices(&units).enumerate() {
+            let picture = decoder
+                .decode(id as u32, &slices, Capture::default(), || false)
+                .unwrap();
+            ready.extend(picture.ready);
+            assert_eq!(picture.pixels.planes.len(), 3);
+            for (c, plane) in picture.pixels.planes.iter().enumerate() {
+                let edge = if c == 0 { 16 } else { 8 };
+                assert_eq!(plane.visible_rows().len(), 2 * edge);
+                for (y, row) in plane.visible_rows().enumerate() {
+                    assert_eq!(row.len(), edge);
+                    let value = expected[id][y % 2] + 10 * c as u16;
+                    assert!(
+                        row.iter().all(|&x| x == value),
+                        "pair {id} plane {c} row {y}, expected {value}, got {row:?}"
+                    );
+                }
+            }
+        }
+        ready.extend(decoder.drain());
+        assert_eq!(ready, [0, 1, 2]);
+    }
+}
+
+#[test]
+fn field_marking_keeps_unsupported_long_term_and_reset_operations_explicit() {
     use crate::slice::{Mmco::*, RefMarking::*};
-    assert_eq!(
-        Adaptive(vec![
-            ForgetShort(5),
-            ForgetShort(2),
-            ForgetShort(3),
-            ForgetShort(4)
-        ])
-        .paired(),
-        Some(Adaptive(vec![ForgetShort(1), ForgetShort(2)]))
-    );
+    for supported in [
+        Adaptive(vec![ForgetShort(3), ForgetShort(4)]),
+        Adaptive(vec![ForgetShort(1)]),
+    ] {
+        assert!(supported.supported_field_marking());
+    }
     for unsupported in [
         Idr { long_term: true },
-        Adaptive(vec![ForgetShort(3), ForgetShort(4)]),
-        Adaptive(vec![ForgetShort(2)]),
         Adaptive(vec![Reset]),
         Adaptive(vec![MarkLong(0)]),
+        Adaptive(vec![ForgetShort(2), ForgetLong(0)]),
     ] {
-        assert!(unsupported.paired().is_none());
+        assert!(!unsupported.supported_field_marking());
     }
 }

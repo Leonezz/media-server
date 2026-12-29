@@ -23,24 +23,35 @@ pub enum Mmco {
     MarkLong(u64),
 }
 
-use crate::FrameId;
+use crate::{FrameId, model::SampleRows};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DpbSlot {
     /// Numbered slots include a reset of FrameNum after MMCO 5.
-    NumberedShort(u16),
-    NumberedLong(u8),
+    NumberedShort(u16, SampleRows),
+    NumberedLong(u8, SampleRows),
     ShortTerm,
     LongTerm,
 }
 
 impl fmt::Display for DpbSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NumberedShort(n) => write!(f, "ST {n}"),
-            Self::NumberedLong(n) => write!(f, "LT {n}"),
-            Self::ShortTerm => f.write_str("ST"),
-            Self::LongTerm => f.write_str("LT"),
+        let rows = match self {
+            Self::NumberedShort(n, rows) => {
+                write!(f, "ST {n}")?;
+                rows
+            }
+            Self::NumberedLong(n, rows) => {
+                write!(f, "LT {n}")?;
+                rows
+            }
+            Self::ShortTerm => return f.write_str("ST"),
+            Self::LongTerm => return f.write_str("LT"),
+        };
+        match rows {
+            SampleRows::Frame => Ok(()),
+            SampleRows::TopField => f.write_str(" top"),
+            SampleRows::BottomField => f.write_str(" bottom"),
         }
     }
 }
@@ -54,24 +65,33 @@ pub struct DpbEntry {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DpbMarking {
     MemoryManagement(RefMarking),
+    /// Two complete sets of field operations in decoding order.
+    TopFirst([RefMarking; 2]),
+    BottomFirst([RefMarking; 2]),
     RandomAccessReset,
     ReferenceSet,
     SkippedRasl,
 }
 
 impl DpbMarking {
+    fn initial_marking(&self) -> Option<&RefMarking> {
+        match self {
+            Self::MemoryManagement(marking) => Some(marking),
+            Self::TopFirst(pair) | Self::BottomFirst(pair) => Some(&pair[0]),
+            Self::RandomAccessReset | Self::ReferenceSet | Self::SkippedRasl => None,
+        }
+    }
+
     /// Starts a new independently decodable sequence. An in-stream CRA
     /// retains the preceding pictures for its leading RASLs.
     pub fn is_random_access_reset(&self) -> bool {
-        matches!(
-            self,
-            Self::RandomAccessReset | Self::MemoryManagement(RefMarking::Idr { .. })
-        )
+        matches!(self, Self::RandomAccessReset)
+            || matches!(self.initial_marking(), Some(RefMarking::Idr { .. }))
     }
 
     pub fn resets_poc(&self) -> bool {
         self.is_random_access_reset()
-            || matches!(self, Self::MemoryManagement(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::Reset))
+            || matches!(self.initial_marking(), Some(RefMarking::Adaptive(ops)) if ops.contains(&Mmco::Reset))
     }
 }
 
@@ -81,13 +101,13 @@ impl Default for DpbMarking {
     }
 }
 
-impl fmt::Display for DpbMarking {
+impl fmt::Display for RefMarking {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MemoryManagement(RefMarking::None) => f.write_str("No marking"),
-            Self::MemoryManagement(RefMarking::Idr { .. }) => f.write_str("IDR reset"),
-            Self::MemoryManagement(RefMarking::Sliding) => f.write_str("Sliding window"),
-            Self::MemoryManagement(RefMarking::Adaptive(ops)) => {
+            Self::None => f.write_str("No marking"),
+            Self::Idr { .. } => f.write_str("IDR reset"),
+            Self::Sliding => f.write_str("Sliding window"),
+            Self::Adaptive(ops) => {
                 f.write_str("Adaptive")?;
                 for op in ops {
                     f.write_str(" · MMCO ")?;
@@ -104,6 +124,16 @@ impl fmt::Display for DpbMarking {
                 }
                 Ok(())
             }
+        }
+    }
+}
+
+impl fmt::Display for DpbMarking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MemoryManagement(marking) => marking.fmt(f),
+            Self::TopFirst([top, bottom]) => write!(f, "Top · {top} / Bottom · {bottom}"),
+            Self::BottomFirst([bottom, top]) => write!(f, "Bottom · {bottom} / Top · {top}"),
             Self::RandomAccessReset => f.write_str("Random access reset"),
             Self::ReferenceSet => f.write_str("RPS marking"),
             Self::SkippedRasl => f.write_str("Skipped RASL · Decoded buffer unchanged"),
@@ -125,13 +155,15 @@ impl DpbTransition {
         entries: impl Iterator<Item = DpbEntry>,
     ) -> Self {
         let before = previous.clone();
-        if matches!(
-            marking,
-            DpbMarking::MemoryManagement(RefMarking::None) | DpbMarking::SkippedRasl
-        ) {
-            debug_assert!(entries.eq(previous.iter().copied()));
-        } else {
-            *previous = entries.collect();
+        // Inferred pictures can evict references even before a non-reference
+        // picture. Reuse the snapshot only when the actual entries agree.
+        let mut entries = entries.peekable();
+        let prefix = before
+            .iter()
+            .take_while(|entry| entries.next_if_eq(*entry).is_some())
+            .count();
+        if prefix != before.len() || entries.peek().is_some() {
+            *previous = before[..prefix].iter().copied().chain(entries).collect();
         }
         Self {
             before,
@@ -217,18 +249,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_gap_can_evict_a_reference_before_a_picture_without_marking() {
+        let old = DpbEntry {
+            frame: FrameId(3),
+            slot: DpbSlot::NumberedShort(0, SampleRows::BottomField),
+        };
+        for marking in [
+            DpbMarking::MemoryManagement(RefMarking::None),
+            DpbMarking::TopFirst([RefMarking::None, RefMarking::None]),
+            DpbMarking::BottomFirst([RefMarking::None, RefMarking::None]),
+        ] {
+            let mut previous = Arc::from([old]);
+            let delta = DpbTransition::capture(&mut previous, marking, std::iter::empty());
+            assert!(delta.after.is_empty());
+            assert!(previous.is_empty());
+            assert_eq!(delta.changes().next().unwrap().kind, DpbAction::Released);
+        }
+    }
+
+    #[test]
     fn promotion_matches_picture_identity_after_the_dpb_is_reordered() {
         let old = DpbEntry {
             frame: FrameId(10),
-            slot: DpbSlot::NumberedShort(0),
+            slot: DpbSlot::NumberedShort(0, SampleRows::Frame),
         };
         let promoted = DpbEntry {
-            slot: DpbSlot::NumberedLong(1),
+            slot: DpbSlot::NumberedLong(1, SampleRows::Frame),
             ..old
         };
         let current = DpbEntry {
             frame: FrameId(11),
-            slot: DpbSlot::NumberedShort(1),
+            slot: DpbSlot::NumberedShort(1, SampleRows::Frame),
         };
         let mut previous = Arc::from([old]);
         let delta = DpbTransition::capture(
@@ -245,7 +296,7 @@ mod tests {
         assert_eq!(
             delta.changes().map(|c| c.kind).collect::<Vec<_>>(),
             [
-                DpbAction::Remarked(DpbSlot::NumberedLong(1)),
+                DpbAction::Remarked(DpbSlot::NumberedLong(1, SampleRows::Frame)),
                 DpbAction::Added,
             ]
         );

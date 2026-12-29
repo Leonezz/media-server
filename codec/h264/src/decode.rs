@@ -143,10 +143,8 @@ fn resolve<'a>(input: Slice<'a>, syntax: SliceHeader, sps: &'a Sps) -> Result<He
         .parameters
         .picture(syntax.pic_parameter_set_id)
         .ok_or(DecodeError::Invalid("missing PPS"))?;
-    if syntax.field_pic_flag == Some(true) && syntax.marking.paired().is_none() {
-        return Err(DecodeError::Unsupported(
-            "unpaired or long-term field marking",
-        ));
+    if syntax.field_pic_flag == Some(true) && !syntax.marking.supported_field_marking() {
+        return Err(DecodeError::Unsupported("long-term or reset field marking"));
     }
     if pps.num_slice_groups_minus1 != 0
         && (pps.entropy_coding_mode_flag || !matches!(sps.profile_idc, 66 | 88))

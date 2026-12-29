@@ -2290,6 +2290,121 @@ fn mbaff_field_probes_follow_alternating_display_lines() {
     }
 }
 
+// Same TFF sequence as the Annex B check below. FFmpeg 9.1 with
+// -r 50 -i paff-forget-top-tff.264 -vcodec copy -movflags +faststart
+// stores one field per physical MP4 sample.
+#[test]
+fn paff_released_fields_share_a_single_display_per_pair_of_samples() {
+    let bytes = include_bytes!("paff-forget-top.mp4");
+    let session =
+        analyzer_inputs::Inputs::from_bytes("fields.mp4", Bytes::from_static(bytes), None).unwrap();
+    let video: Vec<_> = session
+        .frames
+        .iter()
+        .filter(|f| matches!(f.kind, FrameKind::VideoKey | FrameKind::VideoDelta))
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(video.len(), 6);
+    let graph = session.presentation();
+    assert_eq!(graph.displays().len(), 3);
+    let playback = analyzer_decode::playback();
+    let mut cursor = playback.video();
+    for (pair, ids) in video.as_chunks::<2>().0.iter().enumerate().rev() {
+        let event = graph.displays_for_record(ids[0]).next().unwrap();
+        assert_eq!(event.id.0 as usize, pair);
+        assert_eq!(graph.has_display(ids[1]), Some(false));
+        assert_eq!(session.action_spans(event.trigger).count(), 2);
+        let frame = ready(cursor.decode_frame(&session, ids[0]));
+        assert_eq!(
+            frame.component_at(Component::Y, 5, 0),
+            Some(if pair == 2 { 180 } else { 40 })
+        );
+        assert_eq!(frame.component_at(Component::Y, 5, 1), Some(180));
+        if pair == 2 {
+            let refs = session.picture_references(ids[0]).unwrap();
+            assert!(refs.slices.iter().all(|s| s.lists[0][0] == Some(video[0])));
+        }
+    }
+}
+
+#[test]
+fn paff_released_fields_stay_excluded_after_seeks_and_sample_probes() {
+    use SampleRows::{BottomField, Frame, TopField};
+    use analyzer_core::{DpbAction, DpbMarking, DpbSlot, Mmco, RefMarking, model::SampleRows};
+    for (data, first_rows, first_value) in [
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/paff-forget-top-tff.264"),
+            TopField,
+            180,
+        ),
+        (
+            include_bytes!("../../../codec/h264/tests/fixtures/paff-forget-top-bff.264"),
+            BottomField,
+            40,
+        ),
+    ] {
+        let (session, [a, b, c]) = stream(data);
+        let key = session.picture_references(a).unwrap();
+        assert!(key.dpb.marking.is_random_access_reset());
+        assert_eq!(key.dpb.after[0].slot, DpbSlot::NumberedShort(0, Frame));
+        let middle = session.picture_references(b).unwrap();
+        let marks = match &middle.dpb.marking {
+            DpbMarking::TopFirst(marks) if first_rows == TopField => marks,
+            DpbMarking::BottomFirst(marks) if first_rows == BottomField => marks,
+            other => panic!("wrong order {other:?}"),
+        };
+        let diff = if first_rows == TopField { 2 } else { 3 };
+        assert_eq!(
+            marks,
+            &[
+                RefMarking::Adaptive(vec![Mmco::ForgetShort(diff)]),
+                RefMarking::Sliding
+            ]
+        );
+        assert!(middle.dpb.changes().any(|change| change.entry.frame == a
+            && change.kind == DpbAction::Remarked(DpbSlot::NumberedShort(0, BottomField))));
+        assert!(middle.dpb.to_string().contains("ST 0 bottom"));
+        let last = session.picture_references(c).unwrap();
+        assert_eq!(last.dpb.before, middle.dpb.after);
+        assert!(session.reference_dependents(a).iter().any(|&id| id == c));
+        let playback = analyzer_decode::playback();
+        let mut cursor = playback.video();
+        for id in [c, a, b, c] {
+            let frame = ready(cursor.decode_frame(&session, id));
+            assert_eq!(
+                ready(cursor.decode_thumbnail(&session, id, || false)).planes,
+                frame.planes
+            );
+            if id != c {
+                continue;
+            }
+            for (y, rows) in [(0, TopField), (1, BottomField)] {
+                let point = (7, y);
+                let trace = cursor
+                    .trace_prediction(&session, id, &frame, point, || false)
+                    .unwrap();
+                let slice = last
+                    .slices
+                    .iter()
+                    .find(|s| s.sub_unit_id == trace.slice)
+                    .unwrap();
+                let mv = trace.unit.motion[0].unwrap();
+                assert_eq!(slice.lists[0][mv.slot()], Some(a));
+                let field = mv.field.unwrap();
+                assert_eq!((field.source, field.target), (rows, BottomField));
+                assert_eq!(
+                    slice.field.as_ref().unwrap().targets[0][mv.slot()],
+                    Some(BottomField)
+                );
+                assert_eq!(
+                    frame.component_at(Component::Y, point.0, point.1),
+                    Some(first_value)
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn independent_fields_keep_parity_and_slice_identity_across_seeks_and_probes() {
     use analyzer_core::model::SampleRows;
