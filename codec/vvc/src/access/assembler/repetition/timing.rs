@@ -11,7 +11,8 @@ use operation::VpsHrd;
 
 use super::{Content, MAX_IDENTICAL, Scope, payload, rbsp};
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluHeader, access::VvcVideoParameters,
+    VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluHeader,
+    access::{VvcPictureTimingContext, VvcVideoParameters, inspection::PtBindings},
     params::MAX_TEMPORAL_ID,
 };
 use bytes::Bytes;
@@ -257,7 +258,8 @@ impl<'a> AuTiming<'a> {
         same_timing: bool,
         content: &mut Content,
         bytes: &mut Option<Bytes>,
-    ) -> VvcCodecResult<()> {
+    ) -> VvcCodecResult<Option<VvcPictureTimingContext>> {
+        let mut bindings = PtBindings::default();
         messages.validate_ols_count(self.map.count())?;
         for group in messages.timing_groups() {
             let ids = if let Some(ids) = group.ols_indices {
@@ -337,6 +339,11 @@ impl<'a> AuTiming<'a> {
                     && source.rbsp_offset() == offset
                 {
                     pt = Some((source, value));
+                }
+                // Interned keys include payloadType and the complete logical
+                // bytes. Include every matching copy in this wrapper.
+                if self.cvs.is_some() && pt.is_some_and(|(_, v)| v == value) {
+                    bindings.record(offset);
                 }
                 for &id in ids {
                     let class = self.map.class(id);
@@ -427,6 +434,7 @@ impl<'a> AuTiming<'a> {
                     }
                     if let Some((source, value)) = pt {
                         cvs.pt.visit(id, subpics, content, |current| {
+                            bindings.consider(current);
                             if let Some(layout) = current {
                                 self.pt.check(nal, source, value, layout, limits)?;
                             }
@@ -435,7 +443,8 @@ impl<'a> AuTiming<'a> {
                     }
                 }
             }
+            bindings.end_group();
         }
-        Ok(())
+        Ok(bindings.finish())
     }
 }

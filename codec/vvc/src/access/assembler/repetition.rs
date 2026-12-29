@@ -6,7 +6,9 @@ mod timing;
 pub(in crate::access) use declarations::CvsDeclarations;
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, TimingOls};
 
-use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax};
+use crate::{
+    VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax, access::VvcPictureTimingContext,
+};
 use bytes::Bytes;
 use codec_h26x::{SeiPayload, VvcSeiMessages};
 use std::{borrow::Cow, collections::HashMap};
@@ -286,13 +288,16 @@ impl<'a> AuSei<'a> {
         self.timing.vcl(h, delayed_gdr);
     }
 
-    pub(in crate::access) fn observe(&mut self, nal: &'a VvcNalUnit) -> VvcCodecResult<()> {
+    pub(in crate::access) fn observe(
+        &mut self,
+        nal: &'a VvcNalUnit,
+    ) -> VvcCodecResult<Option<VvcPictureTimingContext>> {
         let VvcSyntax::Sei(messages) = nal.syntax() else {
-            return Ok(());
+            return Ok(None);
         };
         messages.validate_composition(self.same_timing)?;
         let mut bytes = None;
-        self.timing.observe(
+        let timing = self.timing.observe(
             nal,
             messages,
             self.same_timing,
@@ -331,7 +336,7 @@ impl<'a> AuSei<'a> {
             self.content
                 .add(header.kind, data, layers, self.single, ids)?;
         }
-        Ok(())
+        Ok(timing)
     }
 }
 

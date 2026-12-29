@@ -3,6 +3,7 @@
 use super::{
     VvcConfig, VvcOperatingPoint, VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType,
     config::{ParameterSets, allocation, nal_bytes, same_vps_content},
+    inspection::{PtIndex, VvcPictureTimingContext},
     operating_point::{ExternalSelection, OperatingState},
 };
 use crate::{
@@ -341,6 +342,7 @@ pub struct VvcAssemblyPosition(Arc<()>);
 /// source tags. Only the assembler can construct an access unit.
 #[derive(Clone, Debug)]
 pub struct VvcAccessUnit<T = ()> {
+    timing: PtIndex,
     units: Vec<(VvcNalUnit, T)>,
     picture: Picture,
     operating_point: VvcOperatingPoint,
@@ -353,6 +355,7 @@ pub struct VvcAccessUnit<T = ()> {
 impl<T: PartialEq> PartialEq for VvcAccessUnit<T> {
     fn eq(&self, other: &Self) -> bool {
         self.units == other.units
+            && self.timing == other.timing
             && self.picture == other.picture
             && self.operating_point == other.operating_point
     }
@@ -389,8 +392,14 @@ impl<T> VvcAccessUnit<T> {
     pub fn into_nals(self) -> Vec<VvcNalUnit> {
         self.units.into_iter().map(|(nal, _)| nal).collect()
     }
+    /// Use the index in this AU's units(), not a source tag or a PU index.
+    pub fn picture_timing(&self, index: usize) -> Option<&VvcPictureTimingContext> {
+        self.timing.get(index)
+    }
+
     pub fn without_sources(self) -> VvcAccessUnit<()> {
         VvcAccessUnit {
+            timing: self.timing,
             units: self.units.into_iter().map(|(n, _)| (n, ())).collect(),
             picture: self.picture,
             operating_point: self.operating_point,
@@ -529,6 +538,7 @@ impl<T> VvcAccessUnit<T> {
         // in full, as for the immutable configuration snapshot.
         (1 + usize::from(self.previous.is_some())) * 2 * size_of::<usize>()
             + allocation(&self.units)
+            + self.timing.retained_heap_bytes()
             + self
                 .units
                 .iter()
@@ -841,6 +851,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         let kind = picture.header.nal_unit_type;
         let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
             || (!picture.mixed() && kind.is_idr());
+        let mut timing = PtIndex::default();
         if !self.layered {
             let layer = super::layers::bit(picture.header.nuh_layer_id);
             let multi = picture
@@ -871,15 +882,20 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .picture_header()
                 .ph_recovery_poc_cnt
                 .is_some_and(|n| n > 0);
-            for (nal, tag) in &self.units {
+            for (index, (nal, tag)) in self.units.iter().enumerate() {
                 if nal.must_discard() {
                     continue;
                 }
                 if nal.header().nal_unit_type.is_vcl() {
                     contents.observe_vcl(nal.header(), delayed_gdr);
-                } else if let Err(error) = contents.observe(nal) {
-                    at(tag);
-                    return Err(error);
+                } else {
+                    match contents.observe(nal) {
+                        Ok(context) => timing.push(index, context),
+                        Err(error) => {
+                            at(tag);
+                            return Err(error);
+                        }
+                    }
                 }
             }
             if let Err((i, error)) = self.declarations.check(&self.units, start) {
@@ -921,6 +937,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         let units = self.commit_picture(&picture);
         let position = VvcAssemblyPosition(Arc::new(()));
         Ok(Some(VvcAccessUnit {
+            timing,
             units,
             picture,
             operating_point,

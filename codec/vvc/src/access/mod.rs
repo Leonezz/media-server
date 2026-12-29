@@ -10,7 +10,9 @@ pub use assembler::{
 mod picture;
 pub use picture::{VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType};
 mod inspection;
-pub use inspection::{VvcInspectedNal, VvcInspectedSyntax, VvcMissingContext, VvcNalContext};
+pub use inspection::{
+    VvcInspectedNal, VvcInspectedSyntax, VvcMissingContext, VvcNalContext, VvcPictureTimingContext,
+};
 mod config;
 pub use config::VvcConfig;
 mod operating_point;

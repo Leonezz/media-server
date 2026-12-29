@@ -8,6 +8,7 @@ use super::{
 use crate::access::{
     VvcAccessUnitSplitter, VvcDirectReference, VvcDpbParameters, VvcExtractionSource, VvcOlsPlan,
     VvcPhysicalAccessUnit,
+    inspection::{PtIndex, VvcPictureTimingContext},
 };
 use std::ops::Range;
 
@@ -26,6 +27,7 @@ struct Entry {
 /// and each PU has a half-open range within the ordered NAL array.
 #[derive(Clone, Debug)]
 pub struct VvcLayeredAccessUnit<T = ()> {
+    timing: PtIndex,
     units: Vec<(VvcNalUnit, T)>,
     entries: Vec<Entry>,
     point: VvcOperatingPoint,
@@ -39,6 +41,11 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn units(&self) -> &[(VvcNalUnit, T)] {
         &self.units
     }
+    /// Timing for a projected NAL in this AU's units() array.
+    pub fn picture_timing(&self, index: usize) -> Option<&VvcPictureTimingContext> {
+        self.timing.get(index)
+    }
+
     pub fn into_units(self) -> Vec<(VvcNalUnit, T)> {
         self.units
     }
@@ -301,7 +308,8 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         let mut prior = None;
         let mut units = Vec::with_capacity(au.units.len());
         let mut entries = Vec::with_capacity(au.pictures.len());
-        let mut input = au.units.into_iter();
+        let mut timing = PtIndex::default();
+        let mut input = au.units.into_iter().enumerate();
         for (i, pu) in au.pictures.iter().enumerate() {
             if self.ended || !self.plan.keep_picture(pu) {
                 return Err(VvcCodecError::picture("picture outside projected OLS"));
@@ -312,10 +320,16 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 .pictures
                 .get(i + 1)
                 .map_or(input.len(), |next| next.start - pu.start);
-            for (nal, tag) in input.by_ref().take(count) {
+            for (raw, (nal, tag)) in input.by_ref().take(count) {
                 at(&tag);
                 if !nal.must_discard() {
                     self.plan.check_nal(&nal)?;
+                    // The PU reader drops must_discard NALs. Re-index using
+                    // the actual projected order, even for later PUs.
+                    timing.push(
+                        units.len() + self.reader.units.len(),
+                        au.timing.get(raw).cloned(),
+                    );
                 }
                 if self.reader.push_inner(nal, tag)?.is_some() {
                     return Err(VvcCodecError::picture("extra picture within projected PU"));
@@ -377,6 +391,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
         }
         let position = VvcAssemblyPosition(Arc::new(()));
         Ok(VvcLayeredAccessUnit {
+            timing,
             units,
             entries,
             starts_cvs,

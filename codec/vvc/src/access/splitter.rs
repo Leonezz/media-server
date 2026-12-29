@@ -8,6 +8,7 @@ use super::{
         pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
+    inspection::{PtIndex, VvcPictureTimingContext},
     layers::{LayerRules, bit},
     operating_point::{OperatingInfo, opi_unit},
     picture::OrderSyntax,
@@ -73,6 +74,7 @@ pub(super) struct PhysicalPu {
 /// one actually referenced by its first picture, even if the following
 /// picture has already replaced a slot in the splitter.
 pub struct VvcPhysicalAccessUnit<T> {
+    pub(super) timing: PtIndex,
     pub(super) units: Vec<(VvcNalUnit, T)>,
     pub(super) video: PhysicalVideo,
     pub(super) pictures: Vec<PhysicalPu>,
@@ -88,6 +90,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
 
     pub fn into_units(self) -> Vec<(VvcNalUnit, T)> {
         self.units
+    }
+
+    /// Timing evidence for an original NAL before OLS extraction or rewriting.
+    pub fn picture_timing(&self, index: usize) -> Option<&VvcPictureTimingContext> {
+        self.timing.get(index)
     }
 
     pub fn starts_cvs(&self) -> bool {
@@ -219,6 +226,7 @@ impl SourceSequence {
             .iter()
             .filter(|pu| pu.single_subpicture)
             .fold(0, |m, pu| m | bit(pu.layer));
+        let mut timing = PtIndex::default();
         let mut contents = AuSei::new(
             if starts_cvs { layers } else { self.layers },
             single,
@@ -260,7 +268,10 @@ impl SourceSequence {
                 } else {
                     check_non_vcl_header(n, pu.layer, pu.temporal_id).inspect_err(|_| at(tag))?;
                     sei.observe(group, index).inspect_err(|_| at(tag))?;
-                    contents.observe(n).inspect_err(|_| at(tag))?;
+                    timing.push(
+                        pu.start + index,
+                        contents.observe(n).inspect_err(|_| at(tag))?,
+                    );
                 }
             }
         }
@@ -344,6 +355,7 @@ impl SourceSequence {
             index(pu.unwrap_or(&pictures[0]).layer)
         });
         Ok(VvcPhysicalAccessUnit {
+            timing,
             units,
             video,
             pictures,

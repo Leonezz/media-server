@@ -8,6 +8,8 @@ use crate::{
     VvcApsPrefix, VvcApsType, VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluHeader,
     VvcNaluType, VvcSyntax,
 };
+use codec_h26x::VvcPictureTimingLayout;
+use std::sync::Arc;
 use wire_codec::{BitCursor, ByteCursor, StructSchema, SyntaxValue, WireInspect, WireInspectWith};
 
 /// Supply only prerequisites known to belong to this NAL. In a committed
@@ -17,6 +19,8 @@ pub enum VvcNalContext<'a> {
     #[default]
     Unresolved,
     Sequence(&'a VvcSequenceHeader),
+    /// Layouts proven for this exact SEI NAL in its committed AU.
+    PictureTiming(&'a VvcPictureTimingContext),
     Picture {
         config: &'a VvcConfig,
         picture_header: Option<&'a VvcPictureHeader>,
@@ -104,7 +108,7 @@ impl VvcInspectedSyntax {
                 _ => (),
             }
             let sequence = match ctx {
-                VvcNalContext::Unresolved => None,
+                VvcNalContext::Unresolved | VvcNalContext::PictureTiming(_) => None,
                 VvcNalContext::Sequence(sequence) => Some(sequence),
                 VvcNalContext::Picture {
                     config,
@@ -138,7 +142,11 @@ impl VvcInspectedSyntax {
                     .map(Self::Pps);
             }
         }
-        let (syntax, unparsed_rbsp_bits) = VvcNalUnit::payload_syntax(c, header)?;
+        let (syntax, unparsed_rbsp_bits) =
+            VvcNalUnit::payload_syntax(c, header, |offset| match ctx {
+                VvcNalContext::PictureTiming(timing) => timing.resolve(offset),
+                _ => None,
+            })?;
         let missing = match &syntax {
             VvcSyntax::Pps(p) => Some(VvcMissingContext::SequenceParameterSet(
                 p.pps_seq_parameter_set_id,
@@ -178,5 +186,120 @@ impl WireInspectWith<VvcNalContext<'_>> for VvcInspectedNal {
         let (_, syntax) =
             VvcNalUnit::bounded_payload(c, |sub| VvcInspectedSyntax::decode(sub, header, context))?;
         Ok(Self { header, syntax })
+    }
+}
+
+/// Only the scalar BP syntax selectors and exact logical offsets are
+/// retained, never an OLS list, a DU table or an original media buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VvcPictureTimingContext(Arc<[Binding]>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Binding {
+    first: u32,
+    last: u32,
+    stride: u32,
+    layout: VvcPictureTimingLayout,
+}
+
+impl VvcPictureTimingContext {
+    /// Shared context storage, charged in full for a retained clone.
+    pub fn retained_heap_bytes(&self) -> usize {
+        size_of_val(&*self.0) + 2 * size_of::<usize>()
+    }
+
+    fn resolve(&self, offset: u32) -> Option<VvcPictureTimingLayout> {
+        let i = self.0.partition_point(|b| b.last < offset);
+        let b = self.0.get(i)?;
+        (offset >= b.first && (offset - b.first).is_multiple_of(b.stride)).then_some(b.layout)
+    }
+}
+
+#[derive(Default)]
+enum Resolution {
+    #[default]
+    Unseen,
+    Known(VvcPictureTimingLayout),
+    Unknown,
+}
+
+/// One per physical SEI NAL. A common PT can have different bindings in
+/// different OLSs, so expose syntax only when they all use the same layout.
+#[derive(Default)]
+pub(super) struct PtBindings {
+    offsets: Vec<u32>,
+    resolution: Resolution,
+    entries: Vec<Binding>,
+}
+
+impl PtBindings {
+    // Each offset is already charged to both the PU message limit and
+    // the AU association limit. Store each physical copy once, not per OLS.
+    pub(super) fn record(&mut self, offset: u32) {
+        self.offsets.push(offset);
+    }
+
+    pub(super) fn consider(&mut self, layout: Option<VvcPictureTimingLayout>) {
+        self.resolution = match (&self.resolution, layout) {
+            (Resolution::Unseen, Some(value)) => Resolution::Known(value),
+            (Resolution::Known(old), Some(value)) if *old == value => Resolution::Known(value),
+            _ => Resolution::Unknown,
+        };
+    }
+
+    pub(super) fn end_group(&mut self) {
+        let Resolution::Known(layout) = std::mem::take(&mut self.resolution) else {
+            self.offsets.clear();
+            return;
+        };
+        for offset in self.offsets.drain(..) {
+            // Compress only observed arithmetic runs. A gap or a target
+            // switch cannot turn a missing layout into a known one.
+            if let Some(b) = self.entries.last_mut()
+                && b.layout == layout
+                && b.last < offset
+                && (b.first == b.last || offset - b.last == b.stride)
+            {
+                b.stride = offset - b.last;
+                b.last = offset;
+            } else {
+                self.entries.push(Binding {
+                    first: offset,
+                    last: offset,
+                    stride: 1,
+                    layout,
+                });
+            }
+        }
+    }
+
+    pub(super) fn finish(self) -> Option<VvcPictureTimingContext> {
+        (!self.entries.is_empty()).then(|| VvcPictureTimingContext(self.entries.into()))
+    }
+}
+
+/// Sparse map, keyed by index within the same AU's units() array.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PtIndex(Vec<(usize, VvcPictureTimingContext)>);
+
+impl PtIndex {
+    pub(super) fn push(&mut self, index: usize, context: Option<VvcPictureTimingContext>) {
+        if let Some(context) = context {
+            self.0.push((index, context));
+        }
+    }
+
+    pub(super) fn get(&self, index: usize) -> Option<&VvcPictureTimingContext> {
+        let i = self.0.binary_search_by_key(&index, |entry| entry.0).ok()?;
+        Some(&self.0[i].1)
+    }
+
+    pub(super) fn retained_heap_bytes(&self) -> usize {
+        super::config::allocation(&self.0)
+            + self
+                .0
+                .iter()
+                .map(|(_, c)| c.retained_heap_bytes())
+                .sum::<usize>()
     }
 }

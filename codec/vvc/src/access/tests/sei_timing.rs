@@ -104,7 +104,7 @@ fn compare(
     let layers = (1 << 0) | (1 << 3) | (1 << 5);
     let mut au = assembler::AuSei::new(layers, layers, common, map);
     au.observe(first)?;
-    au.observe(second)
+    au.observe(second).map(drop)
 }
 
 #[test]
