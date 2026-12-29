@@ -1,4 +1,4 @@
-//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.15, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.32.2 and 8.33.2.
+//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.15, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.31.2, 8.32.2 and 8.33.2.
 //! Field pairs, display metadata and object identities share a CLVS.
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
@@ -124,6 +124,45 @@ impl<T: Copy, S: Copy> Persistent<T, VvcDisplayState<S>> {
     }
 }
 
+impl<T: Copy> Persistent<T, VvcDisplayState<codec_h26x::VvcEncoderOptimizationInfo>> {
+    fn release_optimization(
+        &mut self,
+        id: T,
+        target: crate::access::OptimizationInput,
+        output: &mut Vec<super::VvcEncoderOptimizationOutput<T>>,
+    ) -> OutputResult<T, ()> {
+        // Partial updates without persistent history or a persistent
+        // declaration cannot create a lasting unknown value on their own.
+        let uncertain = self.0.is_some() || target.partial_persistent;
+        let Some((source, state)) = self.release(
+            id,
+            target.local.map(VvcDisplayState::capture),
+            |state| match state {
+                VvcDisplayState::Signalled(info) => info.eoi_persistence_flag,
+                VvcDisplayState::Cancelled => false,
+                VvcDisplayState::Unknown => uncertain,
+            },
+        ) else {
+            return Ok(());
+        };
+        if let VvcDisplayState::Signalled(info) = state {
+            target.check(&info).map_err(|reason| OutputError::Signal {
+                id: source.id,
+                signal: VvcOrderSignal::EncoderOptimization(source.nal),
+                reason,
+            })?;
+        }
+        output.push(super::VvcEncoderOptimizationOutput {
+            id,
+            source,
+            state,
+            pic_quant: target.pic_quant,
+            source_picture_indicated: target.source_picture_indicated,
+        });
+        Ok(())
+    }
+}
+
 // H.274 §8.6.2. Output order within one CLVS defines temporal
 // interleaving. Neither POC parity nor the carrier's TemporalId does.
 #[derive(Clone, Copy, Debug)]
@@ -235,6 +274,7 @@ struct Clvs<T> {
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
     orientation: Persistent<T, VvcDisplayState<VvcDisplayOrientation>>,
     phase: Option<phase::History<T>>,
+    optimization: Persistent<T, VvcDisplayState<codec_h26x::VvcEncoderOptimizationInfo>>,
     aspect_ratio: Persistent<T, VvcDisplayState<VvcSampleAspectRatio>>,
     alpha: Persistent<T, VvcAlphaState>,
     masks: Option<Box<masks::History<T>>>,
@@ -254,6 +294,7 @@ pub(super) struct Queued {
     source_timing_excluded: bool,
     orientation: Option<(usize, u32, VvcDisplayState<VvcDisplayOrientation>)>,
     phase: phase::Queued,
+    optimization: Option<crate::access::OptimizationInput>,
     aspect_ratio: Option<(usize, u32, VvcDisplayState<VvcSampleAspectRatio>)>,
     alpha: Option<(usize, u32, VvcAlphaState)>,
     alpha_conflicts: u8,
@@ -323,6 +364,7 @@ impl<T: Copy> Histories<T> {
                     source_timing: Persistent(None),
                     orientation: Persistent(None),
                     phase: None,
+                    optimization: Persistent(None),
                     aspect_ratio: Persistent(None),
                     alpha: Persistent(None),
                     masks: None,
@@ -344,6 +386,7 @@ impl<T: Copy> Histories<T> {
             source_timing_excluded: input.source_timing_excluded,
             orientation: input.orientation.map(VvcDisplayState::capture),
             phase: phase::Queued::capture(input),
+            optimization: input.optimization,
             aspect_ratio: input.aspect_ratio.map(VvcDisplayState::capture),
             alpha: VvcAlphaState::capture(input),
             alpha_conflicts: input.alpha_conflicts,
@@ -367,6 +410,7 @@ impl<T: Copy> Histories<T> {
             source_timing_excluded,
             orientation,
             phase,
+            optimization,
             aspect_ratio,
             alpha,
             alpha_conflicts,
@@ -462,6 +506,10 @@ impl<T: Copy> Histories<T> {
             &mut self.phase_entries,
             &mut batch.phase_indication,
         )?;
+        if let Some(target) = optimization {
+            clvs.optimization
+                .release_optimization(id, target, &mut batch.encoder_optimization)?;
+        }
         clvs.orientation.display(
             id,
             orientation,

@@ -22,7 +22,7 @@ pub(super) use repetition::{
     TimingOls,
 };
 pub(crate) use repetition::{
-    MaskGeometry, MaskInput, OmniGrid, OmniInput, OutputSignals, TransformGroup,
+    MaskGeometry, MaskInput, OmniGrid, OmniInput, OptimizationInput, OutputSignals, TransformGroup,
 };
 pub use repetition::{VvcColourTransformState, VvcColourTransformUpdate};
 pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};
@@ -578,6 +578,13 @@ impl<T> VvcAccessUnit<T> {
             .phase
             .source(self.picture.header.nuh_layer_id, false)
     }
+    /// Local encoder optimization update, including cancellation and partial coverage.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn encoder_optimization_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .optimization
+            .source(self.picture.header.nuh_layer_id, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self) -> Option<(usize, u32)> {
@@ -593,7 +600,7 @@ impl<T> VvcAccessUnit<T> {
             .source(self.picture.header.nuh_layer_id, false)
     }
     pub(crate) fn output_signals(&self) -> OutputSignals<'_> {
-        self.targets.signals(self.config(), &self.units, &self.sdi)
+        self.targets.signals(&self.picture, &self.units, &self.sdi)
     }
     /// Effective whole-picture H.274 §8.22.2 declaration, possibly
     /// inherited from a previous AU in the same CLVS.
@@ -1171,6 +1178,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                     if let Err((i, error)) = checked
                         .targets
                         .check_omni_single(&picture.config, &self.units)
+                        .and_then(|()| checked.targets.check_optimization(&picture))
                     {
                         at(&self.units[i].1);
                         return Err(error);

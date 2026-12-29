@@ -235,3 +235,51 @@ fn invalid_optimization_does_not_consume_the_next_message() {
         malformed_field(215, &COMBINED[2..2 + len], path, true);
     }
 }
+
+#[test]
+fn omission_keeps_optimization_signals_at_nested_and_suffix_offsets() {
+    let mut raw = [42, 1, 0x55].repeat(MAX_SEI_MESSAGES);
+    let at = raw.len() as u32 + 5;
+    raw.extend([133, 17, 0x30]);
+    raw.extend(&COMBINED[..16]);
+    raw.extend(CANCEL);
+    let sei = plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw)).unwrap();
+    let updates: Vec<_> = sei
+        .layer_payloads(0)
+        .filter_map(|(h, o, ..)| Some((o, sei.encoder_optimization_at(h, o)?)))
+        .collect();
+    assert_eq!(
+        updates,
+        [
+            (
+                at,
+                VvcDisplayUpdate::Signalled(value(&plain(Prefix, COMBINED).unwrap()).unwrap())
+            ),
+            (at + 16, VvcDisplayUpdate::Cancelled)
+        ]
+    );
+    assert_eq!(sei.omitted_arrays.len(), 2);
+    assert_eq!(
+        sei.retained_heap_bytes(),
+        buffer_bytes(&sei.messages)
+            + buffer_bytes(&sei.omitted_arrays)
+            + buffer_bytes(&sei.omitted_pu_payloads)
+            + sei.omitted_targets.as_ref().unwrap().heap_bytes()
+    );
+
+    let limit = VvcSeiMessages::MAX_PU_PAYLOADS;
+    let mut raw = CANCEL[..3].repeat(limit);
+    raw.push(0x80);
+    let sei = plain(Suffix, &raw).unwrap();
+    assert_eq!(sei.omitted_arrays.len(), limit - MAX_SEI_MESSAGES);
+    let (h, o, ..) = sei.layer_payloads(0).last().unwrap();
+    assert_eq!(
+        sei.encoder_optimization_at(h, o),
+        Some(VvcDisplayUpdate::Cancelled)
+    );
+    raw.pop();
+    raw.extend(CANCEL);
+    assert!(
+        matches!(plain(Suffix,&raw),Err(SeiError::Framing(WireCodecError::LengthOverflow{value,max})) if value==limit+1&&max==limit)
+    );
+}

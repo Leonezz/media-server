@@ -441,7 +441,7 @@ fn persisted_mask_checks_the_current_au_geometry_and_ignores_missing_auxiliary_p
     let base = VvcLayerId::BASE;
     let geo = aus[0].mask_geometry();
     let input = aus[0]
-        .output_signals(aus[0].pictures().next().unwrap().config(), &geo)
+        .output_signals(aus[0].pictures().next().unwrap(), &geo)
         .masks;
     Queued::capture(input, base, &mut budget)
         .release(7, &mut state, &mut budget, &mut events)
@@ -452,7 +452,7 @@ fn persisted_mask_checks_the_current_au_geometry_and_ignores_missing_auxiliary_p
     // and auxiliary roles reversed the auxiliary picture is larger.
     let larger = spatial[0].mask_geometry();
     let mut following = aus[1]
-        .output_signals(aus[1].pictures().next().unwrap().config(), &larger)
+        .output_signals(aus[1].pictures().next().unwrap(), &larger)
         .masks;
     following.layers = 1;
     Queued::capture(following, base, &mut budget)
@@ -461,7 +461,7 @@ fn persisted_mask_checks_the_current_au_geometry_and_ignores_missing_auxiliary_p
     assert_eq!(events[1].state, VvcMaskState::Ignored);
     assert_eq!(events[1].source, source);
     let restored = aus[2]
-        .output_signals(aus[2].pictures().next().unwrap().config(), &geo)
+        .output_signals(aus[2].pictures().next().unwrap(), &geo)
         .masks;
     Queued::capture(restored, base, &mut budget)
         .release(9, &mut state, &mut budget, &mut events)

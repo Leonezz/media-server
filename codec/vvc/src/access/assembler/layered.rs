@@ -172,6 +172,11 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn phase_indication_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.phase.source(layer, false)
     }
+    /// Local encoder optimization update, including cancellation and partial coverage.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn encoder_optimization_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.optimization.source(layer, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -187,11 +192,13 @@ impl<T> VvcLayeredAccessUnit<T> {
     }
     pub(crate) fn output_signals<'a>(
         &'a self,
-        config: &VvcConfig,
+        pu: VvcPictureUnit<'a, T>,
         geometry: &'a super::MaskGeometry,
     ) -> OutputSignals<'a> {
-        let mut input = self.targets.signals(config, &self.units, &self.sdi);
-        input.alpha_primaries = self.sdi.alpha_primaries(config.layer_id());
+        let mut input = self
+            .targets
+            .signals(&pu.entry.picture, &self.units, &self.sdi);
+        input.alpha_primaries = self.sdi.alpha_primaries(pu.layer_id());
         input.masks.geometry = Some(geometry);
         input
     }
@@ -426,6 +433,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn phase_indication_update(&self) -> Option<(usize, u32)> {
         self.targets.phase.source(self.layer_id(), false)
+    }
+    /// Local encoder optimization update, including cancellation and partial coverage.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn encoder_optimization_update(&self) -> Option<(usize, u32)> {
+        self.targets.optimization.source(self.layer_id(), false)
     }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
@@ -699,6 +711,10 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
             });
         }
         for entry in &mut entries {
+            if let Err((index, error)) = au.targets.check_optimization(&entry.picture) {
+                at(&units[index].1);
+                return Err(error);
+            }
             if let Err((index, error)) = au.drap.bind(&mut entry.picture) {
                 at(&units[index].1);
                 return Err(error);

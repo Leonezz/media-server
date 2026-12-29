@@ -1,11 +1,12 @@
 //! Local bindings for picture metadata, including display-order updates.
 //! A record is always relative to the target picture's entire AU.
-use super::{MaskInput, SdiBinding, Source, bit};
+use super::{MaskInput, OptimizationInput, SdiBinding, Source, bit};
 use crate::{VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcConfig};
 use codec_h26x::{
     SeiPayload, VvcAlphaSignal, VvcAlternativeTransfer, VvcAnnotatedRegionsRef,
-    VvcDisplayOrientation, VvcDisplayUpdate, VvcFilmGrainSignal, VvcSampleAspectRatio,
-    VvcSeiMessages, VvcSeiPayload, VvcShutterInterval, VvcSourcePictureTiming,
+    VvcDisplayOrientation, VvcDisplayUpdate, VvcEncoderOptimizationInfo, VvcFilmGrainSignal,
+    VvcSampleAspectRatio, VvcSeiMessages, VvcSeiPayload, VvcShutterInterval,
+    VvcSourcePictureTiming,
 };
 
 /// A missing update differs from a present one of uncertain scope.
@@ -37,6 +38,7 @@ pub(crate) struct OutputSignals<'a> {
     pub grain: Local<VvcFilmGrainSignal>,
     pub orientation: Local<VvcDisplayUpdate<VvcDisplayOrientation>>,
     pub phase: Local<codec_h26x::VvcPhaseIndication>,
+    pub optimization: Option<OptimizationInput>,
     pub aspect_ratio: Local<VvcDisplayUpdate<VvcSampleAspectRatio>>,
     pub masks: MaskInput<'a>,
     pub regions: Local<VvcAnnotatedRegionsRef<'a>>,
@@ -69,6 +71,9 @@ pub(in crate::access) struct PictureTargets {
     pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
     pub(in crate::access) orientation: Targets<VvcDisplayUpdate<VvcDisplayOrientation>>,
     pub(in crate::access) phase: Targets<codec_h26x::VvcPhaseIndication>,
+    pub(in crate::access) optimization: Targets<VvcDisplayUpdate<VvcEncoderOptimizationInfo>>,
+    pub(super) source_pictures: u64,
+    pub(super) partial_persistent: u64,
     pub(in crate::access) aspect_ratio: Targets<VvcDisplayUpdate<VvcSampleAspectRatio>>,
     pub(in crate::access) masks: Targets,
     pub(in crate::access) regions: Targets,
@@ -99,6 +104,9 @@ impl PictureTargets {
             grain: Targets::new(present),
             orientation: Targets::new(present),
             phase: Targets::new(present),
+            optimization: Targets::new(present),
+            source_pictures: 0,
+            partial_persistent: 0,
             aspect_ratio: Targets::new(present),
             masks: Targets::new(present),
             regions: Targets::new(present),
@@ -130,6 +138,7 @@ impl PictureTargets {
             + self.grain.retained_heap_bytes()
             + self.orientation.retained_heap_bytes()
             + self.phase.retained_heap_bytes()
+            + self.optimization.retained_heap_bytes()
             + self.aspect_ratio.retained_heap_bytes()
             + self.masks.retained_heap_bytes()
             + self.regions.retained_heap_bytes()
@@ -145,12 +154,49 @@ impl PictureTargets {
         )
     }
 
-    pub(in crate::access) fn signals<'a, T>(
+    pub(super) fn add_optimization(
+        &mut self,
+        layers: u64,
+        whole: u64,
+        carrier: VvcLayerId,
+        source: Source,
+        update: VvcDisplayUpdate<VvcEncoderOptimizationInfo>,
+    ) {
+        let mut prefer = 0;
+        if let VvcDisplayUpdate::Signalled(info) = update {
+            if info.effective_type().is_none() {
+                return;
+            }
+            // Distinct subpictures can carry different updates. A
+            // persistent one can also explain uncertainty on later pictures.
+            if info.eoi_persistence_flag {
+                prefer = layers
+                    & self.optimization.layers
+                    & !whole
+                    & !self.optimization.whole
+                    & !self.partial_persistent;
+                self.partial_persistent |= prefer;
+            }
+            // §8.31.2. Only the carrier's own PU is identified as a
+            // source picture. A matching declaration nested in an earlier
+            // layer can cover this PU without providing that evidence.
+            let own = whole & self.optimization.layers & bit(carrier);
+            if info.eoi_src_pic_flag == Some(true) && own & !self.source_pictures != 0 {
+                prefer |= own;
+                self.source_pictures |= own;
+            }
+        }
+        self.optimization
+            .insert_preferred(layers, whole, source, update, prefer);
+    }
+
+    pub(in crate::access::assembler) fn signals<'a, T>(
         &'a self,
-        config: &VvcConfig,
+        picture: &super::super::Picture,
         units: &'a [(VvcNalUnit, T)],
         sdi: &'a SdiBinding,
     ) -> OutputSignals<'a> {
+        let config = &picture.config;
         let layer = config.layer_id();
         let mut omni = OmniInput {
             grid: Some(super::OmniGrid::from(config)),
@@ -179,6 +225,7 @@ impl PictureTargets {
             grain: self.grain.local(layer),
             orientation: self.orientation.local(layer),
             phase: self.phase.local(layer),
+            optimization: Some(self.optimization_input(picture)),
             aspect_ratio: self.aspect_ratio.local(layer),
             masks: MaskInput {
                 layers: self.masks.layers,
@@ -216,13 +263,18 @@ impl<S: Copy> Targets<S> {
     }
 
     pub(super) fn insert(&mut self, layers: u64, whole: u64, source: Source, value: S) {
+        self.insert_preferred(layers, whole, source, value, 0);
+    }
+
+    fn insert_preferred(&mut self, layers: u64, whole: u64, source: Source, value: S, prefer: u64) {
         let layers = layers & self.layers;
         let whole = whole & self.layers;
-        let fresh = (whole & !self.whole) | (layers & !self.seen);
+        let fresh = (whole & !self.whole) | (layers & (!self.seen | prefer));
         self.whole |= whole;
         self.seen |= layers;
         // D.2.2 also checks agreement. A first whole-picture declaration
-        // supersedes partial coverage. At most two records per VCL layer.
+        // supersedes partial coverage. At most two records per VCL layer,
+        // plus at most two more for the two EOI preferences above.
         if fresh != 0 {
             self.records.push((fresh, source, value));
         }
@@ -249,7 +301,7 @@ impl<S: Copy> Targets<S> {
         ))
     }
 
-    fn local(&self, layer: VvcLayerId) -> Local<S> {
+    pub(super) fn local(&self, layer: VvcLayerId) -> Local<S> {
         let (source, value) = self.record(layer)?;
         Some((
             source.kept,

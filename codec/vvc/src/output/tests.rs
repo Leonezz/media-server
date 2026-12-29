@@ -9,6 +9,7 @@ use wire_codec::WireDecode;
 mod alpha;
 mod display;
 mod drap;
+mod encoder_optimization;
 mod fields;
 mod film_grain;
 mod layered;

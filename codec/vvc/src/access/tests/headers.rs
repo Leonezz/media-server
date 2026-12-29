@@ -853,6 +853,11 @@ fn picture_level_filters_qp_lists_and_extensions_keep_their_signalling_site() {
     let ph = unit.picture_header();
     assert_eq!(ph.ph_alf_aps_id_luma, [7]);
     assert_eq!(ph.ph_qp_delta, Some(-4));
+    // H.266 D.12.14. Both slices inherit the PH delta.
+    assert_eq!(
+        unit.output_signals().optimization.unwrap().pic_quant,
+        26 + pps.pps_init_qp_minus26 - 4
+    );
     assert_eq!(ph.ph_cu_chroma_qp_offset_subdiv_intra_slice, Some(8));
     assert_eq!(ph.ph_log2_diff_max_tt_min_qt_intra_slice_luma, Some(3));
     assert_eq!(ph.ph_max_mtt_hierarchy_depth_intra_slice_chroma, Some(0));

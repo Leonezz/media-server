@@ -1,4 +1,4 @@
-//! H.274 §§8.6.2, 8.14.2, 8.17.2, 8.25.2 and 8.32.2. Independent declarations
+//! H.274 §§8.6.2, 8.14.2, 8.17.2, 8.25.2, 8.31.2 and 8.32.2. Independent declarations
 //! for pictures released in output order.
 use super::VvcSeiSource;
 use codec_h26x::VvcDisplayUpdate;
@@ -43,6 +43,22 @@ pub struct VvcDisplayOutput<T, S> {
     /// Original target picture and local syntax in its complete AU.
     pub source: VvcSeiSource<T>,
     pub state: VvcDisplayState<S>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcEncoderOptimizationOutput<T> {
+    /// Released target picture.
+    pub id: T,
+    /// The declaring picture's AU, including a nested message carried
+    /// in another PU. Partial coverage provides provenance only.
+    pub source: VvcSeiSource<T>,
+    /// Original syntax. A carried eoi_src_pic_flag concerns its own PU.
+    pub state: VvcDisplayState<codec_h26x::VvcEncoderOptimizationInfo>,
+    /// H.266 D.12.14, derived from the released picture's first slice or PH.
+    pub pic_quant: i32,
+    /// True only for positive evidence in this very PU. False makes no
+    /// claim about whether the picture is interpolated.
+    pub source_picture_indicated: bool,
 }
 
 /// H.274 §8.6.2. The original declaration and its effective temporal

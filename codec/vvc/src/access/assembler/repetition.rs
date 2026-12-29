@@ -7,6 +7,7 @@ mod depth;
 mod lighting;
 mod masks;
 mod omni;
+mod optimization;
 pub use omni::VvcOmnidirectionalSources;
 mod regions;
 mod targets;
@@ -21,6 +22,7 @@ pub use lighting::{VvcLighting, VvcLightingSignal};
 pub(in crate::access) use masks::MaskPicture;
 pub(crate) use masks::{MaskGeometry, MaskInput};
 pub(crate) use omni::Grid as OmniGrid;
+pub(crate) use optimization::OptimizationInput;
 pub(in crate::access) use targets::PictureTargets;
 pub(crate) use targets::{OmniInput, OutputSignals};
 pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
@@ -920,6 +922,15 @@ impl<'a> AuSei<'a> {
             }
             if let Some(update) = messages.phase_indication_at(header, offset) {
                 self.targets.phase.insert(layers, whole, source, update);
+            }
+            if let Some(update) = messages.encoder_optimization_at(header, offset) {
+                self.targets.add_optimization(
+                    layers,
+                    whole,
+                    nal.header().nuh_layer_id,
+                    source,
+                    update,
+                );
             }
             if let Some(update) = messages.display_orientation_at(header, offset) {
                 self.targets

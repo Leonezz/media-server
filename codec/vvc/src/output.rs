@@ -22,7 +22,9 @@ use crate::{
 pub use alpha::{
     VvcAlphaOutput, VvcAlphaSampleEnd, VvcAlphaSampleEvent, VvcAlphaSamples, VvcAlphaState,
 };
-pub use display::{VvcDisplayOutput, VvcDisplayState, VvcFramePackingOutput};
+pub use display::{
+    VvcDisplayOutput, VvcDisplayState, VvcEncoderOptimizationOutput, VvcFramePackingOutput,
+};
 use dpb::Dpb;
 pub use fields::VvcColourTransformsOutput;
 pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
@@ -66,6 +68,8 @@ pub enum VvcOrderSignal {
     AlphaChannel(usize),
     /// A projection or region whose active layout conflicts at release.
     Omnidirectional(usize, codec_h26x::VvcOmnidirectionalKind),
+    /// An inherited EOI conflicts with the target's cropped grid or PicQuant.
+    EncoderOptimization(usize),
 }
 
 /// A bump can diagnose an earlier AU. Carry its exact identity only as
@@ -159,6 +163,9 @@ pub struct VvcOutputBatch<T> {
     /// H.274 §8.29.2. Luma phase declarations for released pictures of
     /// the same layer, CLVS and cropped luma dimensions as the source.
     pub phase_indication: Vec<VvcDisplayOutput<T, codec_h26x::VvcPhaseIndication>>,
+    /// H.274 §8.31.2. Optimization metadata in release order with each
+    /// target's PicQuant and only the carrying PU's source indication.
+    pub encoder_optimization: Vec<VvcEncoderOptimizationOutput<T>>,
     /// H.274 §8.17.2. SARI in release order, with the same scope rules
     /// as orientation. In the absence of an override or after cancellation
     /// the applicable VUI remains the baseline.
@@ -208,6 +215,7 @@ impl<T> VvcOutputBatch<T> {
             omnidirectional: Vec::new(),
             display_orientation: Vec::new(),
             phase_indication: Vec::new(),
+            encoder_optimization: Vec::new(),
             sample_aspect_ratio: Vec::new(),
             content_colour_volume: Vec::new(),
             source_picture_timing: Vec::new(),

@@ -174,7 +174,7 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
                 Boundary::Continue
             };
             let raps = pu.coded_picture().dependent_raps();
-            let mut signals = au.output_signals(pu.config(), &geometry);
+            let mut signals = au.output_signals(pu, &geometry);
             // The original SDI can also identify a primary outside this
             // OLS. Its CLVS boundaries are not observable here.
             if signals.alpha_primaries & !self.open_layers != 0 {

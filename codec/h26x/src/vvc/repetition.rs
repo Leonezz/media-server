@@ -71,7 +71,7 @@ pub enum VvcDependentRap {
     Extended(VvcExtendedDrap),
 }
 
-/// A complete H.274 §8.14, §8.17, §8.25 or §8.32 prefix message. A missing or
+/// A complete H.274 §8.14, §8.17, §8.25, §8.31 or §8.32 message. A missing or
 /// malformed message cannot cancel an earlier display declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcDisplayUpdate<S> {
@@ -90,6 +90,7 @@ pub(super) enum ArraySignal {
     MasteringDisplay(crate::MasteringDisplay),
     Packing(super::VvcFramePacking),
     Volume(VvcDisplayUpdate<super::VvcContentColourVolume>),
+    Optimization(VvcDisplayUpdate<super::VvcEncoderOptimizationInfo>),
     Shutter(super::VvcShutterInterval),
     SourceTiming(VvcDisplayUpdate<super::VvcSourcePictureTiming>),
 }
@@ -103,6 +104,9 @@ impl ArraySignal {
                 Some(Self::Volume(VvcDisplayUpdate::decoded(*value)))
             }
             SeiData::Codec(VvcSeiPayload::ShutterInterval(value)) => Some(Self::Shutter(*value)),
+            SeiData::Codec(VvcSeiPayload::EncoderOptimizationInfo(value)) => {
+                Some(Self::Optimization(VvcDisplayUpdate::decoded(*value)))
+            }
             SeiData::Codec(VvcSeiPayload::SourcePictureTimingInfo(value)) => {
                 Some(Self::SourceTiming(VvcDisplayUpdate::decoded(*value)))
             }
@@ -388,6 +392,25 @@ impl VvcSeiMessages {
         }
         match self.array_signal_at(offset)? {
             ArraySignal::SourceTiming(update) => Some(update),
+            _ => None,
+        }
+    }
+
+    /// Complete H.274 §8.31 prefix or suffix, including cancellation
+    /// and reserved codes. Nested offsets are relative to the full RBSP.
+    pub fn encoder_optimization_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<VvcDisplayUpdate<super::VvcEncoderOptimizationInfo>> {
+        if !matches!(
+            VvcSei::Prefix.syntax(header.kind),
+            VvcPayloadSyntax::EncoderOptimizationInfo
+        ) {
+            return None;
+        }
+        match self.array_signal_at(offset)? {
+            ArraySignal::Optimization(update) => Some(update),
             _ => None,
         }
     }

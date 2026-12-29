@@ -242,6 +242,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn phase_indication_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.phase.source(layer, true)
     }
+    /// Local encoder optimization update, including cancellation and partial coverage.
+    /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
+    pub fn encoder_optimization_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.optimization.source(layer, true)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -517,6 +522,11 @@ impl SourceSequence {
         if let Err((i, error)) = checked_sei
             .targets
             .check_omni_physical(&mut pictures, &units)
+            .and_then(|()| {
+                checked_sei
+                    .targets
+                    .check_optimization_physical(&mut pictures)
+            })
         {
             at(&units[i].1);
             return Err(error);
