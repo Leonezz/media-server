@@ -148,13 +148,15 @@ fn source(input: &Replay<'_>) -> Result<Vec<String>> {
         .as_deref()
         .ok_or("No local recording path")?;
     let mut args = vec![local_path(path)?];
-    if let Some(point) = analyzer_inputs::ingest::elementary::assemblies(&tab.session)
-        .and_then(|index| index.requested_vvc_operating_point())
-    {
-        args.extend([
-            "--vvc-operating-point".into(),
-            format!("{}:{}", point.ols_index(), point.highest_tid()),
-        ]);
+    if let Some(index) = analyzer_inputs::ingest::elementary::assemblies(&tab.session) {
+        if let Some(point) = index.requested_vvc_operating_point() {
+            args.extend([
+                "--vvc-operating-point".into(),
+                format!("{}:{}", point.ols_index(), point.highest_tid()),
+            ]);
+        } else if index.av2_complete_stream() {
+            args.push("--av2-complete-stream".into());
+        }
     }
     if let Some(init) = input.init {
         args.extend(["--init".into(), local_path(init)?]);

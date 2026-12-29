@@ -293,6 +293,73 @@ fn reordered_vvenc_emits_delayed_b_pictures_only_at_observed_output_points() {
 }
 
 #[test]
+fn complete_av2_replays_the_last_displays_in_avm_order() {
+    // AVM 1.0.0 --rawvideo (retain native monochrome), including the drain. The resize
+    // stream's last instruction releases two pictures before end of input.
+    for (name, count, expected) in [
+        (
+            "avm-order-resize.obu",
+            4,
+            "147f97910cdb69dc349e72482fcb85d8bcfc11ccb0d2199882453885aacf57d9",
+        ),
+        (
+            "avm-order-projection.obu",
+            8,
+            "06989f7683adcf4d8e03cefc42ed79cca4ed1a88f0e67cf54164db4d60e4cf5b",
+        ),
+        (
+            "avm-leading-m1.obu",
+            12,
+            "7f35b1b216a97aa77becf94d1359bfa952e1aa5b9d295494b0c492e5e5cec14b",
+        ),
+    ] {
+        let session = analyzer_inputs::InputOptions::default()
+            .with_av2_complete_stream()
+            .open_file(Path::new("../../codec/av2/tests/data").join(name))
+            .unwrap();
+        let graph = session.presentation();
+        assert_eq!(graph.displays().len(), count);
+        let mut cursor = playback().video();
+        let mut hash = Sha256::new();
+        for event in graph.displays() {
+            let record = graph.action(event.trigger).unwrap().record;
+            let selection = VideoSelection::Display(event.id);
+            let hot = ready(cursor.decode_selection(&session, record, selection, || false));
+            let cold = ready(playback().video().decode_selection(
+                &session,
+                record,
+                selection,
+                || false,
+            ));
+            assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
+            for plane in hot.planes.as_u8().unwrap() {
+                hash.update(plane);
+            }
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), expected, "{name}");
+    }
+
+    // A single implicit display on its producer's record still needs an
+    // explicit occurrence when opening the same bytes as a whole stream.
+    let session = analyzer_inputs::InputOptions::default()
+        .with_av2_complete_stream()
+        .open_source(
+            analyzer_inputs::ByteSource::from_bytes(
+                "sole.av2",
+                [&IVF[44..286], &IVF[298..530]].concat().into(),
+            ),
+            analyzer_inputs::formats::AV2_OBU,
+        )
+        .unwrap();
+    verify(
+        &session,
+        2,
+        8,
+        "b601bb8d8540f2fbd80285319b924dedcdc394f58a141b6f6a9cccda3e3f59da",
+    );
+}
+
+#[test]
 fn av2_ivf_and_obu_select_two_distinct_displays_from_one_record() {
     for session in [
         open("video.ivf", IVF),

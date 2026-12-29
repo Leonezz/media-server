@@ -109,6 +109,12 @@ struct Inputs {
     #[arg(long, value_name = "OLS:HTID", requires = "right", conflicts_with = "right_init",
         value_parser = analyzer_inputs::InputOptions::parse_vvc_operating_point)]
     right_vvc_operating_point: Option<analyzer_inputs::VvcOperatingPoint>,
+    /// Declare LEFT a complete AV2 Annex B or AV02 IVF stream.
+    #[arg(long, conflicts_with_all = ["left_init", "left_vvc_operating_point"])]
+    left_av2_complete_stream: bool,
+    /// Declare RIGHT a complete AV2 Annex B or AV02 IVF stream.
+    #[arg(long, requires = "right", conflicts_with_all = ["right_init", "right_vvc_operating_point"])]
+    right_av2_complete_stream: bool,
     #[arg(long, visible_alias = "track")]
     left_track: Option<u32>,
     #[arg(long)]
@@ -203,23 +209,33 @@ impl Compare {
                 "supply RIGHT or select both records or both tracks",
             ));
         }
-        let open = |path: &PathBuf, init: &Option<PathBuf>, vvc_operating_point| {
-            load_session(&InputArgs {
-                file: Some(path.clone()),
-                init: init.clone(),
-                vvc_operating_point,
-                demo: false,
-            })
-        };
+        let open =
+            |path: &PathBuf, init: &Option<PathBuf>, vvc_operating_point, av2_complete_stream| {
+                load_session(&InputArgs {
+                    file: Some(path.clone()),
+                    init: init.clone(),
+                    vvc_operating_point,
+                    av2_complete_stream,
+                    demo: false,
+                })
+            };
         let left = open(
             &inputs.left,
             &inputs.left_init,
             inputs.left_vvc_operating_point,
+            inputs.left_av2_complete_stream,
         )?;
         let other = inputs
             .right
             .as_ref()
-            .map(|p| open(p, &inputs.right_init, inputs.right_vvc_operating_point))
+            .map(|p| {
+                open(
+                    p,
+                    &inputs.right_init,
+                    inputs.right_vvc_operating_point,
+                    inputs.right_av2_complete_stream,
+                )
+            })
             .transpose()?;
         let right = other.as_ref().unwrap_or(&left);
         selection::require_track(&left, inputs.left_track)?;

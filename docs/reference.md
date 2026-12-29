@@ -679,6 +679,8 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 **AV2 的参考与输出。** [帧头解析](../codec/av2/src/frame/info.rs)跟踪预测和全局运动、量化与分段、变换和滤波参数、分块布局及后续分块组。一个时间单元可包含多幅编码画面，一幅画面可同时刷新多个参考槽。[输出跟踪](../codec/av2/src/assembly/output.rs)从闭环关键帧开始，对每个独立扩展层分别维护参考槽和待显示队列。时间层依赖决定可见参考槽，展开后的顺序提示值和嵌入层编号共同决定层内输出次序。层配置、操作点和图集声明均保留原始位置。
 
 - 一条指令可触发多幅画面显示。显示已有帧（SEF）可再次显示参考槽中的画面，无需生成第二幅重建图像。遇到历史中断、顺序冲突或不支持的层依赖时停止推导。仅到达文件末尾不会强行输出等待中的画面。
+- [完整码流的最后一批显示](../analyzer/inputs/tests/elementary_video/av2_complete.rs)需要由调用者确认输入完整。对本地 AV2 裸流或 `AV02` IVF，给 `yams-probe` 或 `yams-analyzer` 加上 `--av2-complete-stream`。比较两个文件时用 `--left-av2-complete-stream`、`--right-av2-complete-stream` 分别声明。索引检查记录边界、引用历史和输出顺序，遇到截断或无法解析的依赖会中止。要校验实际像素，仍需运行解码检查。
+- 声明成功时 JSON 来源包含 `av2_complete_stream: true`。结尾追加的显示在 `query displays` 中标为 `release: "end_of_bitstream"`。`record`、`action` 指向最后一条真实画面指令，供跳转使用。`origin_record` 指向生产该画面的记录。文件尾没有独立的 DTS 或到达时间，也不会从 IVF 记录借用画面 PTS。默认打开、直播、MP4 和 VVC 不采用这条结束规则。
 - [原生像素重建](../codec/av2/src/decode.rs)使用[单独维护的 rav2d](https://github.com/Leonezz/rav2d/tree/yams/av2-conformance)，由工作区 [Cargo.toml](../Cargo.toml) 固定到完整提交号。支持 8 位和 10 位单色、4:2:0、4:2:2 和 4:4:4。独立扩展层按 MSDO 逻辑流分别解码，同一流的嵌入层可共享参考槽并进行跨尺寸预测。4:2:2、4:4:4 及跨尺寸嵌入层画面的原始样本 MD5 可省略。若有声明，解码器会在应用颗粒前校验全部分量。首份声明也可以出现在显式重显指令上，校验失败时不交付该次显示。
 - 重建使用实际选中的参考列表、全局运动和量化矩阵，包括自定义权重。也支持 CCSO 和 Wiener 滤波。Switch 和 RAS 按原生语法选择参考槽和刷新范围。开环关键帧可在不同时间层和嵌入层保留前导画面的参考。层数按同一编码视频序列内实际出现的嵌入层标识统计，序列头占用第 0 层。多个分块组在送入解码器时合并，原始位置仍可检查。多帧头可覆盖尺寸、分段表和分块网格。[桥接帧](../codec/av2/src/decode/bridge.rs)可从已验证的参考槽重建，结果可供普通预测和后续桥接使用。支持向后参考更新（BRU）的整帧复用、分块激活和局部更新。解码器先还原完整显示顺序，计算相对距离时才按规范限幅到 ±127。无法保留分块边界或同一逻辑流缺少闭环重启点时停止重建。
 - 用 `--picture` 检查合成胶片颗粒前的重建样本。用 `--display` 查看显示事件时，Analyzer 先裁剪，再按显示指令选用的模型和种子在副本上合成颗粒。SEF 可添加、替换或移除颗粒，参考图像保持原样。
@@ -686,10 +688,11 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 
 **验证像素。** 桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 使用[原生 Rust 解码器](../analyzer/decode/src/elementary.rs)。两种编码都可预览、导出 PNG、读取原位深分量和直方图。VVC 可用 `video blocks` 检查受支持画面的亮度叶编码单元，用 `video motion` 查看平移预测的 L0/L1 参考槽和运动矢量。仿射和 SbTMVP 进一步列出各 4×4 格点，保留所属编码单元和裁剪后的可见区域。矢量以 1/16 亮度样本为单位，取自重采样和解码端细化前的运动场。几何分区只标出模式。某些画面可重建像素但无法生成块图，具体原因见 `block_error`。AV2 的 `video blocks` 和 `video motion` 按原始生产帧返回亮度叶块，重显沿用生产帧的块图。可查看裁剪前后的范围、超级块、瓦片及其所在 OBU、分段、量化索引和预测模式。参考项保留排名、刷新前的槽号和来源单元。平移量以缩放前的 1/8 亮度样本为单位。无法用单一平移表示时，`translation` 为 `null`，不等同于零运动。整图 TIP 等没有编码叶块的画面仍可预览。两种编码均支持 `video refs --mode used`。VVC 用可见亮度区域统计每张参考图的覆盖面积，指向同一张图的重叠区域只计一次。AV2 用 `picture` 和 `reference_picture` 区分同一记录中的不同画面，不报告面积。无法核实引用时，`--require-complete` 会让命令失败。序列声明的最大宽高每边不得超过 16,888，亮度样本数不得超过 35,651,584，参考缓存另有总量限制。轻量构建仍可查索引、语法和 VVC 候选参考。
 
-以下示例在仓库根目录执行。前三条只读取索引和参考列表，其余命令需要启用解码器。
+以下示例在仓库根目录执行。前四条只读取索引和参考列表，其余命令需要启用解码器。
 
 ```bash
 ./target/release/yams-probe query displays analyzer/inputs/tests/svt-av2.ivf --record 1 --format json
+./target/release/yams-probe query displays codec/av2/tests/data/avm-order-resize.obu --av2-complete-stream --format json
 ./target/release/yams-probe query pictures codec/vvc/tests/vtm-ols.vvc --vvc-operating-point 1:0 --format json
 ./target/release/yams-probe video refs codec/vvc/tests/vvenc-b.vvc --display 0 --mode candidates
 ./target/release/yams-probe video refs codec/vvc/tests/vvenc-cu.vvc --picture 2 --mode used --require-complete --format json

@@ -1,6 +1,62 @@
 use super::*;
 
 #[test]
+fn av2_complete_stream_keeps_the_release_separate_from_the_anchor_record() {
+    let file = "../../codec/av2/tests/data/avm-order-resize.obu";
+    let flag = "--av2-complete-stream";
+    let cut = report(&["query", "displays", file]);
+    assert!(cut["source"].get("av2_complete_stream").is_none());
+    let whole = report(&["query", "displays", file, flag]);
+    assert_eq!(whole["source"]["av2_complete_stream"], true);
+    let rows = whole["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[..3], *cut["data"]["rows"].as_array().unwrap());
+    assert_eq!(rows[3]["release"], "end_of_bitstream");
+    assert_eq!(rows[3]["picture"], 2);
+    assert_eq!(rows[3]["record"], 9);
+    assert_ne!(rows[3]["origin_record"], rows[3]["record"]);
+    assert_eq!(rows[3]["explicit_redisplay"], false);
+    assert!(rows[3]["pts_us"].is_null());
+    let inspect = report(&["inspect", file, flag, "--display", "3"]);
+    assert_eq!(inspect["selection"]["release"], "end_of_bitstream");
+    let text = probe(&["inspect", file, flag, "--display", "3"], 0);
+    assert!(
+        text.contains("Display #3 · end of bitstream · anchor record #9"),
+        "{text}"
+    );
+    #[cfg(feature = "deep-analysis")]
+    {
+        let pixel =
+            |pick, value| report(&["video", "pixel", file, flag, pick, value, "--xy", "1,1"]);
+        let tail = pixel("--display", "3");
+        assert_eq!(tail["selection"]["release"], "end_of_bitstream");
+        assert_eq!(
+            tail["data"]["samples"],
+            pixel("--picture", "2")["data"]["samples"]
+        );
+    }
+    let sides = report(&[
+        "compare",
+        "streams",
+        file,
+        file,
+        "--right-av2-complete-stream",
+    ]);
+    assert!(sides["source"]["left"].get("av2_complete_stream").is_none());
+    assert_eq!(sides["source"]["right"]["av2_complete_stream"], true);
+    for args in [
+        &["info", file, flag, flag][..],
+        &["info", "--demo", flag],
+        &["info", file, flag, "--vvc-operating-point", "0:0"],
+        &["info", file, flag, "--init", file],
+        &["compare", "streams", file, "--right-av2-complete-stream"],
+    ] {
+        probe(args, 2);
+    }
+    probe(&["info", VP9, flag], 1);
+}
+
+#[test]
 fn av2_pictures_retain_independent_extended_layers_with_the_same_embedded_id() {
     let file = "../../codec/av2/tests/data/avm-x-restart.obu";
     let pictures = report(&["query", "pictures", file]);

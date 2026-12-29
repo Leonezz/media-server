@@ -117,6 +117,24 @@ fn vvc_operating_point_survives_direct_and_plan_replay() {
 }
 
 #[test]
+fn complete_av2_survives_direct_and_plan_replay() {
+    let file = Path::new("../../codec/av2/tests/data/avm-order-resize.obu").to_owned();
+    let session = analyzer_inputs::InputOptions::default()
+        .with_av2_complete_stream()
+        .open_file(&file)
+        .unwrap();
+    let mut engine = WorkspaceEngine::new(vec![("resize.obu".into(), Some(file), session)]).0;
+    engine.reduce(AppCommand::OpenInView {
+        view: AnalysisView::Timing,
+        anchor: analyzer_core::EntityAnchor::Frame(FrameId(9)),
+    });
+    let (recipe, direct) = check(replay(engine.active_tab()));
+    assert!(recipe.command.contains("--av2-complete-stream"));
+    assert!(recipe.run.unwrap().contains("--av2-complete-stream"));
+    assert_eq!(direct["source"]["av2_complete_stream"], true);
+}
+
+#[test]
 fn an_av2_implicit_picture_and_a_display_in_the_same_record_replay_the_exact_selection() {
     let file = Path::new("../inputs/tests/svt-av2.ivf").to_owned();
     let session = Inputs::open_file(&file).unwrap();

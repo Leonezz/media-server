@@ -172,6 +172,9 @@ struct InputArgs {
         value_parser = InputOptions::parse_vvc_operating_point
     )]
     vvc_operating_point: Option<VvcOperatingPoint>,
+    /// Release pending pictures at the declared end of a complete AV2 Annex B or AV02 IVF stream.
+    #[arg(long, requires = "file", conflicts_with_all = ["demo", "init", "vvc_operating_point"])]
+    av2_complete_stream: bool,
     /// Load built-in self-contained demo FLV stream with intentional anomalies.
     #[arg(long, default_value_t = false)]
     demo: bool,
@@ -187,6 +190,9 @@ enum ReportFormat {
 impl InputArgs {
     fn options(&self) -> InputOptions {
         let options = InputOptions::default();
+        if self.av2_complete_stream {
+            return options.with_av2_complete_stream();
+        }
         self.vvc_operating_point
             .map_or(options, |point| options.with_vvc_operating_point(point))
     }
@@ -860,7 +866,7 @@ fn append_presentation(
 ) {
     use analyzer_core::{
         AnalysisEntity,
-        presentation::{ActionKind, DecodeAction, DisplayEvent, PictureOutput},
+        presentation::{ActionKind, DecodeAction, DisplayEvent, DisplayRelease, PictureOutput},
     };
 
     let graph = session.presentation();
@@ -868,8 +874,12 @@ fn append_presentation(
         let trigger = graph
             .action(display.trigger)
             .expect("indexed display trigger");
+        let anchor = match display.release {
+            DisplayRelease::Instruction => "trigger",
+            DisplayRelease::EndOfBitstream => "end of bitstream · anchor",
+        };
         out.push_str(&format!(
-            "Display #{} · trigger record #{} · ",
+            "Display #{} · {anchor} record #{} · ",
             display.id.0, trigger.record.0
         ));
         match display.target {

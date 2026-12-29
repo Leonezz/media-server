@@ -54,6 +54,13 @@ impl Launch {
                 launch.paths.extend(args.map(PathBuf::from));
                 break;
             }
+            if arg == "--av2-complete-stream" {
+                if launch.options.av2_complete_stream() {
+                    return Err("--av2-complete-stream may only be specified once".into());
+                }
+                launch.options = launch.options.with_av2_complete_stream();
+                continue;
+            }
             let value = if arg == "--vvc-operating-point" {
                 args.next()
                     .ok_or("expected --vvc-operating-point OLS:HTID")?
@@ -83,6 +90,16 @@ impl Launch {
         if launch.options.vvc_operating_point().is_some() && launch.paths.is_empty() {
             return Err("--vvc-operating-point requires an Annex B VVC file".into());
         }
+        if launch.options.av2_complete_stream() {
+            if launch.options.vvc_operating_point().is_some() {
+                return Err("--av2-complete-stream conflicts with --vvc-operating-point".into());
+            }
+            if launch.paths.is_empty() {
+                return Err(
+                    "--av2-complete-stream requires an AV2 Annex B or AV02 IVF file".into(),
+                );
+            }
+        }
         Ok(launch)
     }
 }
@@ -100,7 +117,7 @@ fn main() -> ExitCode {
         } else {
             writeln!(
                 io::stdout().lock(),
-                "Usage: yams-analyzer [--vvc-operating-point OLS:HTID] [--] [FILE ...]\n\nSelect the output layer set and highest TemporalId for Annex B VVC files."
+                "Usage: yams-analyzer [--vvc-operating-point OLS:HTID | --av2-complete-stream] [--] [FILE ...]\n\nSelect the output layer set and highest TemporalId for Annex B VVC files.\nUse --av2-complete-stream to release pending pictures at the end of complete AV2 Annex B or AV02 IVF files."
             )
         };
         if let Err(error) = result {

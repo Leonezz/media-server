@@ -39,6 +39,11 @@ impl<'a> Output<'a> {
         }
         if let Some(id) = request.display {
             selection["display"] = id.into();
+            crate::output::display_release(
+                &mut selection,
+                s,
+                analyzer_core::presentation::DisplayEventId(id),
+            );
         }
         Self {
             request,

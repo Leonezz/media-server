@@ -161,13 +161,15 @@ impl Workspace {
             };
             header.push(Span::styled(format!(" {phase} "), ACCENT));
         }
-        if let Some(point) = analyzer_inputs::ingest::elementary::assemblies(&tab.session)
-            .and_then(|index| index.requested_vvc_operating_point())
-        {
-            header.push(Span::styled(
-                format!(" OLS {} / HTID {} ", point.ols_index(), point.highest_tid()),
-                ACCENT,
-            ));
+        if let Some(index) = analyzer_inputs::ingest::elementary::assemblies(&tab.session) {
+            if let Some(point) = index.requested_vvc_operating_point() {
+                header.push(Span::styled(
+                    format!(" OLS {} / HTID {} ", point.ols_index(), point.highest_tid()),
+                    ACCENT,
+                ));
+            } else if index.av2_complete_stream() {
+                header.push(Span::styled(" AV2 COMPLETE STREAM ", ACCENT));
+            }
         }
         header.push(Span::styled(format!("{tabs}{}", clean(&tab.title)), DIM));
         frame.render_widget(Line::from(header), heading);

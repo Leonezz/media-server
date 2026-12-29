@@ -2,7 +2,7 @@
 //! of the event they represent, including a display of an earlier picture.
 use analyzer_core::{
     AnalysisEntity, AnalysisKey, AnalysisSession, FrameId, ViewKind,
-    presentation::{ActionKind, DisplayEvent, PictureId, PictureOutput},
+    presentation::{ActionKind, DisplayEvent, DisplayRelease, PictureId, PictureOutput},
 };
 use rust_i18n::t;
 
@@ -129,11 +129,18 @@ pub fn project_presentation(
     };
     let display = |event: &DisplayEvent| {
         let trigger = graph.action(event.trigger)?;
-        let mut label = t!(
-            "presentation_display",
-            id = event.id.0,
-            record = trigger.record.0
-        )
+        let mut label = match event.release {
+            DisplayRelease::Instruction => t!(
+                "presentation_display",
+                id = event.id.0,
+                record = trigger.record.0
+            ),
+            DisplayRelease::EndOfBitstream => t!(
+                "presentation_end_of_bitstream",
+                id = event.id.0,
+                record = trigger.record.0
+            ),
+        }
         .into_owned();
         if graph.is_auxiliary_display(event.id) {
             label.push_str(&t!("presentation_alpha"));
@@ -364,6 +371,33 @@ mod tests {
             engine.active_tab().decode_selection,
             VideoSelection::Picture(PictureId(0))
         );
+    }
+
+    #[test]
+    fn terminal_display_in_its_own_record_keeps_an_explicit_selection() {
+        let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+        let raw = [&ivf[44..286], &ivf[298..530]].concat();
+        let session = analyzer_inputs::InputOptions::default()
+            .with_av2_complete_stream()
+            .open_source(
+                analyzer_inputs::ByteSource::from_bytes("stream.av2", raw.into()),
+                analyzer_inputs::formats::AV2_OBU,
+            )
+            .unwrap();
+        let record = FrameId(4);
+        let panel = project_presentation(&session, record).unwrap();
+        assert_eq!(panel.rows.len(), 1);
+        let link = panel.rows[0].display.as_ref().unwrap();
+        assert_eq!(
+            link.label,
+            t!("presentation_end_of_bitstream", id = 1, record = 4)
+        );
+        let selection = VideoSelection::Display(DisplayEventId(1));
+        assert_eq!(VideoSelection::for_record(&session, record), selection);
+        assert!(!selection.is_record_preview(&session, record));
+        let (mut engine, _) = WorkspaceEngine::new(vec![("stream.av2".into(), None, session)]);
+        engine.reduce(AppCommand::SelectAnalysis(link.key));
+        assert_eq!(engine.active_tab().decode_selection, selection);
     }
 
     #[test]

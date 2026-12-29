@@ -62,13 +62,7 @@ impl VideoSelection {
                 .sole_reconstruction(record)
                 .map_or(Self::Default, Self::Picture),
             (_, Some(second)) => Self::Display(displays.last().unwrap_or(second).id),
-            (Some(only), None)
-                if graph
-                    .action(only.trigger)
-                    .is_some_and(|a| a.display != Some(only.id)) =>
-            {
-                Self::Display(only.id)
-            }
+            (Some(only), None) if !graph.is_direct_display(only.id) => Self::Display(only.id),
             _ => Self::Default,
         }
     }
@@ -137,9 +131,7 @@ impl VideoSelection {
         (self == Self::Default || self == Self::Display(event.id))
             && event.target.is_ok()
             && events.next().is_none()
-            && graph
-                .action(event.trigger)
-                .is_some_and(|a| a.display == Some(event.id))
+            && graph.is_direct_display(event.id)
     }
 
     fn purpose(self, s: &AnalysisSession, id: FrameId) -> Result<DecodePurpose, SelectionError> {

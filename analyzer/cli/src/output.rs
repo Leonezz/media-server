@@ -42,16 +42,36 @@ pub(super) fn vvc_operating_point(point: analyzer_inputs::VvcOperatingPoint) -> 
 
 pub fn source(s: &AnalysisSession) -> Value {
     let mut value = json!({"name":s.name,"revision":s.revision,"format":s.format});
-    if let Some(point) = analyzer_inputs::ingest::elementary::assemblies(s)
-        .and_then(|index| index.requested_vvc_operating_point())
-    {
-        value["vvc_operating_point"] = vvc_operating_point(point);
+    if let Some(index) = analyzer_inputs::ingest::elementary::assemblies(s) {
+        if let Some(point) = index.requested_vvc_operating_point() {
+            value["vvc_operating_point"] = vvc_operating_point(point);
+        }
+        if index.av2_complete_stream() {
+            value["av2_complete_stream"] = true.into();
+        }
     }
     value
 }
 
+/// Ordinary display rows keep their original schema. An end-of-stream
+/// anchor is only a navigation target, not a coded release instruction.
+pub(super) fn display_release(
+    value: &mut Value,
+    s: &AnalysisSession,
+    id: analyzer_core::presentation::DisplayEventId,
+) {
+    if let Some(event) = s.presentation().display(id)
+        && event.release == analyzer_core::presentation::DisplayRelease::EndOfBitstream
+    {
+        value["release"] = json!(event.release);
+    }
+}
+
 fn source_label(value: &Value) -> Option<String> {
     let name = value["name"].as_str()?.escape_default();
+    if value["av2_complete_stream"] == true {
+        return Some(format!("{name} [AV2 complete stream]"));
+    }
     let point = &value["vvc_operating_point"];
     Some(
         match (point["ols_index"].as_u64(), point["highest_tid"].as_u64()) {

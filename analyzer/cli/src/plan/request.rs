@@ -119,6 +119,7 @@ impl Spec {
                 "demo"
                     | "init"
                     | "vvc-operating-point"
+                    | "av2-complete-stream"
                     | "output"
                     | "format"
                     | "require-complete"

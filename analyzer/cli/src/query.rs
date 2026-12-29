@@ -3,7 +3,7 @@
 use analyzer_core::{
     AnalysisSession, FieldRegistry, FieldValue, FilterExpr, FrameId, FrameKind, MediaFrame,
     TrackKind,
-    presentation::ActionKind,
+    presentation::{ActionKind, DisplayRelease},
     schema::{SyntaxLookup, lookup_syntax},
 };
 use analyzer_inputs::ingest::elementary::{FrameSyntax, VvcProjection, assemblies};
@@ -348,6 +348,7 @@ impl Plan<'_> {
                 let pts_us = s.display_time(d.id).and_then(|t| t.checked_micros());
                 if !filter.matches_row(trigger, |clock| match clock {
                     Clock::Pts => pts_us,
+                    Clock::Dts | Clock::Arrival if d.release == DisplayRelease::EndOfBitstream => None,
                     Clock::Dts | Clock::Arrival => clock.read(s, trigger),
                 }) {
                     return None;
@@ -358,6 +359,7 @@ impl Plan<'_> {
                     "track":a.track,"picture":target.map(|v|v.0),"origin_record":producer.map(|p|p.record),
                     "pts_us":pts_us,"explicit_redisplay":graph.is_explicit_redisplay(d.id),
                     "missing":d.target.err().map(|e|e.to_string())});
+                crate::output::display_release(&mut row, s, d.id);
                 match s.mp4_av2_plane(d.id) {
                     Mp4Av2Plane::Independent => (),
                     Mp4Av2Plane::Opacity => row["auxiliary"] = json!("alpha"),

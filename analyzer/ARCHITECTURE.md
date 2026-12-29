@@ -365,6 +365,15 @@ configuration. A citation alone says nothing about which checks ran.
   Missing history, conflicting order or an unsupported dependency breaks
   inference. Only a proven sequence boundary can release outstanding pictures
   at a transition. End of input alone does not flush the queue.
+- **Complete AV2 recordings.** For a complete Annex B or AV02 IVF file,
+  `--av2-complete-stream` selects [explicit finalization](inputs/src/ingest/elementary.rs).
+  Validate the last temporal unit, reference history and pending timecodes
+  before draining all logical streams in output order. Mark each appended
+  display with [`DisplayRelease::EndOfBitstream`](core/src/presentation.rs).
+  Navigation uses the last coded instruction as an anchor. Playback selects
+  the display even when the anchor also produced that picture. This preserves
+  the original clock association without inventing a record or a timestamp.
+  A successful index still requires a separate pixel decode for verification.
 - **AV2 metadata.** The [frame index](inputs/src/ingest/elementary/av2_metadata.rs)
   links active metadata, updates and cancellations to the actual OBU and
   group index. A partially specified timecode can inherit hours, minutes

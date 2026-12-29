@@ -54,6 +54,8 @@ fn open_failure(
                     point.ols_index(),
                     point.highest_tid()
                 )
+            } else if options.av2_complete_stream() {
+                format!("{file} · {}", t!("av2_complete_stream", locale = language))
             } else {
                 file.into_owned()
             }
@@ -61,7 +63,7 @@ fn open_failure(
         OpenTarget::Pair => t!("mp4_pair_failed", locale = language).into_owned(),
         OpenTarget::Example => t!("example_file", locale = language).into_owned(),
     };
-    if options.vvc_operating_point().is_some()
+    if (options.vvc_operating_point().is_some() || options.av2_complete_stream())
         && matches!(error, analyzer_core::AnalyzerError::UnsupportedFormat(_))
     {
         let report = DiagnosticReport::capture(&error);
@@ -69,7 +71,11 @@ fn open_failure(
             format!(
                 "{} · {} ({report})",
                 subject(language),
-                t!("failure_vvc_operating_point_format", locale = language)
+                if options.av2_complete_stream() {
+                    t!("failure_av2_complete_stream_format", locale = language)
+                } else {
+                    t!("failure_vvc_operating_point_format", locale = language)
+                }
             )
         });
     }
@@ -94,6 +100,10 @@ fn load_recordings(
                 point.ols_index(),
                 point.highest_tid()
             );
+        }
+    } else if options.av2_complete_stream() {
+        for (title, _, _) in &mut batch.sessions {
+            *title = format!("{title} · {}", t!("av2_complete_stream"));
         }
     }
     batch
@@ -180,6 +190,39 @@ impl EngineStore {
             }
         })
         .detach();
+    }
+}
+
+#[test]
+fn av2_launch_preserves_the_explicit_end_and_rejects_other_inputs() {
+    let parse = |args: &[&str]| crate::Launch::parse(args.iter().map(std::ffi::OsString::from));
+    let file = "../../codec/av2/tests/data/avm-order-resize.obu";
+    let other = "../../codec/vvc/tests/vtm-ols.vvc";
+    let flag = "--av2-complete-stream";
+    for args in [
+        &[flag][..],
+        &[flag, flag, file],
+        &[file, flag, "--vvc-operating-point=0:0"],
+        &["--vvc-operating-point", "0:0", flag, other],
+    ] {
+        assert!(parse(args).is_err());
+    }
+    assert_eq!(parse(&["--", flag]).unwrap().paths, [PathBuf::from(flag)]);
+    let launch = parse(&[file, flag, "--", other]).unwrap();
+    let mut batch = load_recordings(&FileRequest::default(), launch.paths, launch.options);
+    assert_eq!(batch.sessions.len(), 1);
+    let store = EngineStore::new(batch.sessions);
+    let tab = store.active_tab();
+    assert!(tab.title.contains("AV2"));
+    assert_eq!(tab.session.presentation().displays().len(), 4);
+    assert_eq!(batch.errors.len(), 1);
+    let (target, error) = batch.errors.pop().unwrap();
+    assert!(matches!(target, OpenTarget::File(1)));
+    let message = open_failure(TaskId(9), target, error, launch.options);
+    for locale in ["en", "zh-CN"] {
+        let text = message.text(locale);
+        assert!(text.contains("AV02 IVF"), "{text}");
+        assert!(!text.contains(other));
     }
 }
 

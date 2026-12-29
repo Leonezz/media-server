@@ -287,16 +287,15 @@ impl Target {
     }
 
     pub fn report(self, s: &AnalysisSession, command: &str) -> Report {
-        Report::new(
-            command,
-            Some(s),
-            json!({
-                "record":self.record, "track":s.frame(self.record).map(|f|f.track_id),
-                "picture":self.picture.map(|v|v.0),"display":self.display.map(|v|v.0),
-                "action":self.action.map(|v|v.0)
-            }),
-            json!({}),
-        )
+        let mut selection = json!({
+            "record":self.record, "track":s.frame(self.record).map(|f|f.track_id),
+            "picture":self.picture.map(|v|v.0),"display":self.display.map(|v|v.0),
+            "action":self.action.map(|v|v.0)
+        });
+        if let Some(id) = self.display {
+            crate::output::display_release(&mut selection, s, id);
+        }
+        Report::new(command, Some(s), selection, json!({}))
     }
 }
 
