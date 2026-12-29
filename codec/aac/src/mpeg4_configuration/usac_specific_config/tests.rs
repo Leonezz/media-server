@@ -1,3 +1,5 @@
+mod asc;
+
 use super::*;
 use wire_codec::{BitHit, BitPos, MsbBitReader, NodeStatus, SyntaxTree, SyntaxValue};
 
@@ -21,6 +23,11 @@ fn checked(bytes: &[u8]) -> (UsacConfig, SyntaxTree) {
     assert_eq!(UsacConfig::decode_exact(bytes).unwrap(), config);
     assert_eq!(config.encode_to_bytes().unwrap().as_ref(), bytes);
     let tree = report.tree;
+    coverage(&tree);
+    (config, tree)
+}
+
+fn coverage(tree: &SyntaxTree) {
     assert!(!tree.is_partial());
     assert!(tree.diagnostics.is_empty());
     let mut ends = vec![None; tree.nodes.len()];
@@ -43,7 +50,6 @@ fn checked(bytes: &[u8]) -> (UsacConfig, SyntaxTree) {
             assert_eq!(node.span.end, end, "{}", tree.node_path(node.id));
         }
     }
-    (config, tree)
 }
 
 fn field(tree: &SyntaxTree, path: &str, start: usize, end: usize, value: u64) {

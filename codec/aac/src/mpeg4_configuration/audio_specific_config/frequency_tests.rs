@@ -1,6 +1,6 @@
 use wire_codec::{
-    BitHit, BitPos, BitWrite, InspectLabel, InspectValues, NodeStatus, SyntaxTree, SyntaxValue,
-    ValueStatus, WireCodecError,
+    BitDecode, BitHit, BitPos, BitWrite, InspectLabel, InspectValues, NodeStatus, SyntaxTree,
+    SyntaxValue, ValueStatus, WireCodecError,
 };
 
 use crate::{adts::AdtsHeader, raw_data_block::AacCoreConfig};

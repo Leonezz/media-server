@@ -58,12 +58,12 @@ impl RtpMediaParameters {
     pub fn from_audio_config(config: &AudioConfig) -> RtpAdapterResult<Self> {
         let (codec, clock_rate, channels, params) = match config {
             AudioConfig::AAC(asc) => {
+                let mut params = RtpMpeg4Fmtp::try_from(asc.as_ref())?;
                 let format = config.audio_format()?;
                 let hz = format.sample_rate.as_hz();
                 if hz == 0 {
                     return Err(RtpAdapterError::InvalidAacRate);
                 }
-                let mut params = RtpMpeg4Fmtp::try_from(asc.as_ref())?;
                 // Signal non-default steps so peers can time aggregated AUs.
                 params.constant_duration = asc
                     .output_samples_per_frame()
@@ -713,6 +713,11 @@ impl PreparedPayload {
                         let params = f.params.parse::<RtpMpeg4Fmtp>()?;
                         RtpMpeg4GenericSequencer::validate_parameters(&params)?;
                         let asc = AudioSpecificConfig::try_from(&params)?;
+                        // RFC 3640 also supports CELP. This media track and its
+                        // configuration snapshots belong only to AAC.
+                        if !asc.audio_object_type.is_aac_core() {
+                            return Err(invalid("audio_object_type"));
+                        }
                         let format = AudioFormat::try_from(&asc)?;
                         if u64::from(format.sample_rate.as_hz()) != map.clock_rate {
                             return Err(invalid("clock_rate"));

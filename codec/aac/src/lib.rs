@@ -215,7 +215,7 @@ mod tests {
             assert_eq!(u8::from(aot), 32 + offset as u8);
         }
         assert!(table.lookup(64).is_none());
-        for code in 42..=46 {
+        for code in 43..=46 {
             let raw = [0xf9, 0x46 + ((code - 42) << 5), 0x40];
             let report = AudioSpecificConfig::inspect_slice(&raw);
             assert!(

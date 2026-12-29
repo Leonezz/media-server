@@ -28,7 +28,7 @@ use mp4_formats::{
     },
     descriptors::{EsdsBox, ObjectTypeIndication, StreamType},
 };
-use wire_codec::{WireDecode, WireEncode};
+use wire_codec::{BitDecode, MsbBitReader, WireDecode, WireEncode};
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
@@ -634,17 +634,19 @@ pub fn encode_audio_sample_entry(
 pub(crate) fn encode_audio_entry_with_layout(
     config: &AudioConfig,
 ) -> Mp4AdapterResult<(SampleEntry, NonZeroU32, Option<NonZeroU8>)> {
+    if let AudioConfig::AAC(asc) = config
+        && !asc.audio_object_type.is_aac_core()
+    {
+        return Err(Mp4AdapterError::UnsupportedAudioObjectType {
+            aot: asc.audio_object_type.into(),
+        });
+    }
     let fmt = config.audio_format()?;
     let channels = u16::from(fmt.channels.count());
     let sample_rate_hz = fmt.sample_rate.as_hz();
 
     match config {
         AudioConfig::AAC(asc) => {
-            if !asc.audio_object_type.is_aac_core() {
-                return Err(Mp4AdapterError::UnsupportedAudioObjectType {
-                    aot: asc.audio_object_type.into(),
-                });
-            }
             let timescale = NonZeroU32::new(sample_rate_hz).ok_or_else(|| {
                 Mp4AdapterError::UnsupportedCodec("AAC sample rate must be non-zero".into())
             })?;
@@ -804,20 +806,13 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
         SampleEntry::Mp4a { esds, .. } => {
             let dc = esds.es_descriptor.decoder_config.as_ref()?;
             let oti = u8::from(dc.object_type_indication);
-            if oti == 0x40 {
-                let aot = dc
-                    .decoder_specific_info
-                    .as_ref()
-                    .and_then(|dsi| match dsi.first().copied() {
-                        Some(b) if (b >> 3) == 31 && dsi.len() >= 2 => {
-                            Some(32 + (((b & 0x07) << 3) | (dsi[1] >> 5)))
-                        }
-                        Some(b) => Some(b >> 3),
-                        None => None,
-                    })
-                    .filter(|&v| v > 0)
-                    .unwrap_or(2);
-                Some(format!("mp4a.40.{aot}"))
+            if dc.object_type_indication == ObjectTypeIndication::Mpeg4Audio {
+                // The outer AOT remains useful when the specific configuration
+                // is unsupported or truncated. An incomplete escape has no AOT.
+                let dsi = dc.decoder_specific_info.as_deref()?;
+                let object = AudioObjectType::decode_bits(&mut MsbBitReader::new(dsi)).ok()?;
+                let aot = u8::from(object);
+                (aot != 0).then(|| format!("mp4a.40.{aot}"))
             } else {
                 Some(format!("mp4a.{oti:02x}"))
             }
