@@ -348,18 +348,10 @@ pub(super) fn prepare<R: Copy>(
         && (central.is_none() || info.inter.merge_data.merge_subblock_idx != 0)
     {
         if i.current_ref_long_term {
-            // §§8.5.5.2, 8.5.5.6. A native STRP and a scaled ILRP
-            // can use the original affine list when the bottom-right
-            // temporal corner is outside the picture or CTB row.
-            // Its availability is independent of the SbCol centre.
-            let fourth = if slots.iter().any(|slot| !slot.long_term) {
-                if super::temporal::bottom_right(&i).is_some() {
-                    return Err(DecodeError::Unsupported(MIXED_MERGE));
-                }
-                None
-            } else {
-                super::temporal::affine_corners(&i)[1]
-            };
+            // §8.5.5.6. The native STRP and the marked ILRP have
+            // different POCs and LT status even when both use index 0.
+            let zero = slots.map(|s| (s.poc, field.is_long_term(s.poc)));
+            let [_, fourth] = super::temporal::affine_corners(&i, zero);
             let prediction =
                 affine::resampled(walker, info, refs, projected, central.is_some(), fourth)?;
             return Ok(Projection::Leaf(

@@ -4443,21 +4443,98 @@ fn mixed_affine_inheritance_after_sbcol_refines_only_native_luma() {
 }
 
 #[test]
-fn mixed_affine_rejects_an_in_bounds_temporal_corner_before_selecting_padding() {
-    // VTM 24.0, QP 45. The first 32×32 CU has a usable bottom-right
-    // location (32,32). Index 1 follows an available SbCol.
+fn mixed_affine_padding_keeps_zero_motion_with_an_in_bounds_corner() {
+    // VTM 24.0, QP 45. At (32,32), both collocated slots are LT.
+    // Only L1 matches. There are no spatial corners at (0,0), so
+    // index 1 after SbCol is still the zero candidate.
     let mut data = gpm::SpatialProf::L0.local_temporal_upper(false);
     data.splice(901..910, [0xf9, 0x65, 0xf1, 0x56, 0x51, 0xc2, 0x28]);
+    let aus = without_suffix_sei(&data);
+    let expected = [
+        "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c",
+        "8c745d2090357d5155446848d7cb1b61728bec3216868212701ff0309c1fc940",
+    ];
+    check_resampled_outputs(&aus, expected, |i, _, top| {
+        if i == 0 {
+            let other = Translation {
+                ref_idx: 1,
+                ..direct_vector(0)(0, 0).unwrap()
+            };
+            assert_eq!(
+                top.at(32, 32).unwrap().motion,
+                InterMotion::Translational([direct_vector(0)(-24, 28), Some(other)])
+            );
+        } else if i == 1 {
+            let first = top.at(0, 0).unwrap();
+            assert!(first.merge && first.skip);
+            assert_eq!(first.motion, InterMotion::Subblock);
+            for (x, y) in [(0, 0), (28, 28)] {
+                assert_eq!(
+                    top.subblock_at(x, y),
+                    Some([direct_vector(0)(0, 0), direct_vector(1)(0, 0)])
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn mixed_const4_uses_each_zero_slot_with_its_own_colpic_marking() {
+    let pictures = check_prof_pair(
+        gpm::mixed_const4_upper,
+        2,
+        gpm::MIXED_CONST4_HASHES,
+        [0, 0, 96],
+        true,
+        Some(true),
+    );
+    let col = pictures[1].block_map().unwrap();
+    assert_eq!(
+        col.at(32, 32).unwrap().motion,
+        InterMotion::Translational([direct_vector(0)(24, -28), direct_vector(1)(-24, 28)])
+    );
+    let map = pictures[2].block_map().unwrap();
+    let cu = map.at(16, 16).unwrap();
+    assert!(cu.merge && cu.skip);
+    assert_eq!(cu.motion, InterMotion::Subblock);
+    // VTM MotionBuf in 1/16 luma units. The gradient on each list
+    // is nonzero, but only the native STRP contributes PROF.
+    for row in 0..4 {
+        for column in 0..4 {
+            let dx = 3 * (row + column + 1);
+            let dy = -dx - 4;
+            assert_eq!(
+                map.subblock_at(16 + 4 * column as u32, 16 + 4 * row as u32),
+                Some([direct_vector(1)(dx, dy), direct_vector(2)(-dx, -dy)])
+            );
+        }
+    }
+    assert_eq!(
+        map.at(32, 32).unwrap().motion,
+        InterMotion::Translational([direct_vector(1)(20, -24), direct_vector(2)(-20, 24)])
+    );
+}
+
+#[test]
+fn mixed_const4_rejects_an_unverified_temporal_colpic_and_resets() {
+    let mut data = gpm::mixed_const4_upper(false);
+    let good = without_suffix_sei(&data);
+    // Only POC 1's header changes. Both lists are now native STRPs
+    // with TMVP enabled, outside the verified shared STRP export.
+    data[884..901].copy_from_slice(&[
+        0xd4, 0x24, 0xd3, 0x5b, 0xd8, 0x49, 0x01, 0x99, 0x81, 0x77, 0x20, 0x7d, 0x81, 0x95, 0x01,
+        0xc8, 0xde,
+    ]);
     let bad = without_suffix_sei(&data);
-    let good = without_suffix_sei(&gpm::inherited_mixed_upper(false));
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    decoder.decode(&bad[0]).unwrap();
+    decoder.decode_without_block_maps(&bad[0]).unwrap();
+    decoder.decode_without_block_maps(&bad[1]).unwrap();
     assert!(matches!(
-        failure(decoder.decode_without_block_maps(&bad[1]), Some(2)),
+        failure(decoder.decode(&bad[2]), Some(2)),
         DecodeError::Unsupported("mixed inter-layer subblock merge")
     ));
     assert!(matches!(
-        failure(decoder.decode(&good[1]), None),
+        failure(decoder.decode(&good[2]), None),
         DecodeError::MissingReference
     ));
     for au in &good {

@@ -978,6 +978,30 @@ fn mixed_affine_replay_keeps_both_sources_when_prof_changes() {
 }
 
 #[test]
+fn mixed_const4_replays_the_native_and_scaled_sources_after_temporal_selection() {
+    replay_weighted_upper(
+        &gpm::mixed_const4_upper(false),
+        gpm::MIXED_CONST4_HASHES[1],
+        |i, [base, _], previous, units| {
+            if i == 8 {
+                let cu = units.at(16, 16).unwrap();
+                assert!(cu.skip && cu.merge);
+                assert_eq!(cu.motion, SpatialMotion::Subblock);
+                for (x, y, dx, dy) in [(16, 16, 3, -7), (20, 24, 12, -16), (28, 28, 21, -25)] {
+                    assert_eq!(
+                        units.subblock_at(x, y).unwrap().vectors,
+                        [
+                            spatial_vector(previous.unwrap(), 1, 0, dx, dy),
+                            spatial_vector(base, 2, 0, -dx, -dy)
+                        ]
+                    );
+                }
+            }
+        },
+    );
+}
+
+#[test]
 fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
     for (data, gpm, hash) in [
         (

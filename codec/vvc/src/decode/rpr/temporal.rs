@@ -407,7 +407,7 @@ fn long_term(i: &TemporalMergeInputs<'_>) -> Option<MotionVector> {
         .or_else(|| long_term_at(i, i.xcb + i.cb_w / 2, i.ycb + i.cb_h / 2))
 }
 
-pub(super) fn bottom_right(i: &TemporalMergeInputs<'_>) -> Option<(i32, i32)> {
+fn bottom_right(i: &TemporalMergeInputs<'_>) -> Option<(i32, i32)> {
     let (x, y) = (i.xcb + i.cb_w, i.ycb + i.cb_h);
     (y >> i.ctb_log2_size_y == i.ycb >> i.ctb_log2_size_y && x < i.pic_w && y < i.pic_h)
         .then_some((x & !7, y & !7))
@@ -440,25 +440,34 @@ fn long_term_at(i: &TemporalMergeInputs<'_>, x: i32, y: i32) -> Option<MotionVec
     Some(mmvd::clip(compress_temporal_mv(mv)))
 }
 
-// §8.5.5.6 (770–780). Both active zero slots are bound to the current
-// AU's direct ILRP. Only the bottom-right location contributes here,
-// with neither a centre retry nor AMVR rounding. Return the specified
-// corner and the walker's corner in that order.
-pub(super) fn affine_corners(i: &TemporalMergeInputs<'_>) -> [Option<MvField>; 2] {
+// §8.5.5.6 (770–780). Use slot zero of each current list and the
+// selected cell's own reference in ColPic. Only the bottom-right
+// position contributes, with neither a centre retry nor AMVR rounding.
+// Return the specified corner and the walker's corner in that order.
+pub(super) fn affine_corners(
+    i: &TemporalMergeInputs<'_>,
+    [l0, l1]: [(i32, bool); 2],
+) -> [Option<MvField>; 2] {
     let Some((x, y)) = bottom_right(i) else {
         return [None; 2];
     };
-    let one = |list| {
+    let one = |list, (current_ref_poc, current_ref_long_term)| {
         let input = TemporalMergeInputs {
             x: list,
+            current_ref_poc,
+            current_ref_long_term,
             ..i.clone()
         };
-        [
-            long_term_at(&input, x, y),
-            derive_temporal_collocated_at(&input, x, y).map(|m| m.mv_l0),
-        ]
+        let native = derive_temporal_collocated_at(&input, x, y).map(|m| m.mv_l0);
+        // Only an unmarked direct ILRP needs a separate projection.
+        let actual = if current_ref_poc == i.current_poc && !current_ref_long_term {
+            long_term_at(&input, x, y)
+        } else {
+            native
+        };
+        [actual, native]
     };
-    let (l0, l1) = (one(0), one(1));
+    let (l0, l1) = (one(0, l0), one(1, l1));
     std::array::from_fn(|n| temporal_merge(l0[n], l1[n]))
 }
 
@@ -537,8 +546,9 @@ fn long_term_selection_checks_the_selected_list_before_trying_the_centre() {
         ycb: 4,
         ..i.clone()
     };
+    let slots = [(corner.current_ref_poc, corner.current_ref_long_term); 2];
     assert_eq!(
-        affine_corners(&corner),
+        affine_corners(&corner, slots),
         [
             temporal_merge(None, Some(mv(131071))),
             temporal_merge(Some(mv(0)), None)
@@ -548,17 +558,17 @@ fn long_term_selection_checks_the_selected_list_before_trying_the_centre() {
     // list for both requested slots. No other corner is substituted.
     corner.no_backward_pred = false;
     let zero = temporal_merge(Some(mv(0)), Some(mv(0)));
-    assert_eq!(affine_corners(&corner), [None, zero]);
+    assert_eq!(affine_corners(&corner, slots), [None, zero]);
     corner.collocated_from_l0 = true;
     let long = temporal_merge(Some(mv(131071)), Some(mv(131071)));
-    assert_eq!(affine_corners(&corner), [long, None]);
+    assert_eq!(affine_corners(&corner, slots), [long, None]);
     corner.ycb = 16; // The bottom-right sample lies in the next CTU row.
     assert_eq!(long_term_at(&corner, 16, 32), Some(mv(20)));
-    assert_eq!(affine_corners(&corner), [None; 2]);
+    assert_eq!(affine_corners(&corner, slots), [None; 2]);
     corner.ycb = 0;
     // Test the right boundary before snapping (20,16) to (16,16).
     corner.pic_w = 20;
-    assert_eq!(affine_corners(&corner), [None; 2]);
+    assert_eq!(affine_corners(&corner, slots), [None; 2]);
     i.x = 1;
     assert_eq!(long_term(&i), Some(mv(131071)));
     i.no_backward_pred = false;

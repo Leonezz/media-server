@@ -699,6 +699,25 @@ pub fn inherited_mixed_upper(disable_prof: bool) -> Vec<u8> {
     data
 }
 
+// VTM 24.0, OLS 2. Recode just the final B slice data at QP 45.
+// (16,16) selects Const4 after SbCol and Const1–3. Its bottom-right
+// corner uses both of ColPic's opposite vectors at (32,32).
+pub const MIXED_CONST4_HASHES: [&str; 2] = [
+    "8763462f1b46957c85cc85aff5ea062191503ff86940c32df0a9bad3f15bef2c",
+    "be27c4f69faad4189907418823fdc4511d16dd4b46b2ead121de259d202ffa32",
+];
+
+pub fn mixed_const4_upper(disable_prof: bool) -> Vec<u8> {
+    let mut data = SpatialProf::L0.exported_upper(disable_prof);
+    data.splice(
+        1205..1214,
+        [
+            0xfa, 0xe9, 0x56, 0xcf, 0xaf, 0x45, 0xf0, 0xc3, 0x29, 0xd4, 0x80,
+        ],
+    );
+    data
+}
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();

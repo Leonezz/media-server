@@ -209,7 +209,8 @@ pub(super) fn prepare<R>(
     }
     let spatial = Spatial::read(walker, info, prior)?;
     let temporal = if tools.six_param_affine_enabled_flag {
-        super::super::temporal::affine_corners(input)
+        let zero = [(input.current_ref_poc, input.current_ref_long_term); 2];
+        super::super::temporal::affine_corners(input, zero)
     } else {
         [None; 2]
     };
