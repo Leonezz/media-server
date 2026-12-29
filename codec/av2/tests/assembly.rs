@@ -514,7 +514,8 @@ fn source_and_assembly_limits_precede_allocation_and_do_not_synthesize_a_frame()
     let mut raw = seq().payload().to_vec();
     raw.resize(Av2TemporalAssembler::MAX_PARAMETER_BYTES, 0);
     let padded = Av2Obu::try_new(Av2ObuHeader::new(Kind::SequenceHeader), raw.into()).unwrap();
-    rejected(vec![td(), padded], Problem::ParameterLimit);
+    rejected(vec![td(), padded.clone()], Problem::ParameterLimit);
+    rejected(vec![td(), seq(), padded, clk()], Problem::ParameterLimit);
     let padding = Av2Obu::try_new(Av2ObuHeader::new(Kind::Padding), Bytes::new()).unwrap();
     a.push(0, td()).unwrap();
     for i in 1..Av2TemporalAssembler::MAX_UNIT_OBUS {
@@ -1404,6 +1405,69 @@ fn identical_parameter_bytes_and_offsets_preserve_the_selected_source() {
             .unwrap()
             .sequence_is_external()
     );
+}
+
+#[test]
+fn repeated_sequence_padding_preserves_sources_and_external_dependencies() {
+    let pad = |obu: &Av2Obu| {
+        let mut payload = obu.payload().to_vec();
+        payload.extend([0, 0]);
+        Av2Obu::try_new(obu.header(), payload.into()).unwrap()
+    };
+    let mfh = mfh(64, 48);
+    let inactive = with_sequence_id(1);
+    let key = picture(Kind::ClosedLoopKey, 1, Av2Output::Immediate, None);
+    for (external, inline) in [(seq(), pad(&seq())), (pad(&seq()), seq())] {
+        let mut a = Av2TemporalAssembler::default();
+        a.install_external_parameters(9000, &[external.clone(), mfh.clone(), inactive.clone()])
+            .unwrap();
+        let first = a.assemble_external_unit(100, vec![key.clone()]).unwrap();
+        let next = picture_at(Kind::RegularTileGroup, 1, Av2Output::Immediate, None, 5, 2);
+        let repeated = a
+            .assemble_external_unit(500, vec![inline.clone(), next])
+            .unwrap();
+        let selected = repeated.config().unwrap();
+        assert!(first.config().unwrap().same_decoder_config(selected));
+        assert!(!selected.sequence_is_external());
+        assert_eq!(selected.sequence_offset(), 500);
+        assert_eq!(selected.sequence(), &inline);
+        assert_eq!(repeated.obus()[0].range(), 500..500 + inline.encoded_len());
+        let mfh_offset = 9000 + external.encoded_len();
+        assert_eq!(selected.multi_frame_offset(), Some(mfh_offset));
+        assert!(selected.multi_frame_is_external());
+        assert!(selected.external_parameters().eq([
+            (9000, &external),
+            (mfh_offset + mfh.encoded_len(), &inactive)
+        ]));
+
+        for frame in [
+            key.clone(),
+            access::open_key_at(8),
+            open_or_switch(Kind::RasFrame, 1),
+        ] {
+            let restart = a.clone().assemble_external_unit(900, vec![frame]).unwrap();
+            let restored = restart.config().unwrap();
+            assert!(restored.sequence_is_external());
+            assert_eq!(restored.sequence_offset(), 9000);
+            assert_eq!(restored.sequence(), &external);
+        }
+
+        // A separate replay snapshot has different offsets and SH padding.
+        // Equality must still compare the other declarations byte for byte.
+        for (multi, other, coding, extras) in [
+            (mfh.clone(), inactive.clone(), true, true),
+            (pad(&mfh), inactive.clone(), false, true),
+            (mfh.clone(), pad(&inactive), true, false),
+        ] {
+            a.install_external_parameters(2000, &[inline.clone(), multi, other])
+                .unwrap();
+            let replay = a.assemble_external_unit(100, vec![key.clone()]).unwrap();
+            let replay = replay.config().unwrap();
+            assert_eq!(selected.same_external_parameters(replay), extras);
+            assert_eq!(selected.same_coding_parameters(replay), coding);
+            assert_eq!(selected.same_decoder_config(replay), coding && extras);
+        }
+    }
 }
 
 #[test]

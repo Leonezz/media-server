@@ -302,6 +302,43 @@ fn declarations_are_applied_at_activation_not_in_transmission_order() {
 }
 
 #[test]
+fn repeated_sequence_padding_does_not_restart_dependent_frames() {
+    use wire_codec::WireEncode;
+
+    let original = &IVF[46..68];
+    let mut padded = original.to_vec();
+    padded[0] += 2;
+    padded.extend([0, 0]);
+    for (first, second) in [(original, &padded[..]), (&padded[..], original)] {
+        let td = &IVF[44..46];
+        let key = &IVF[68..286];
+        let bytes = [td, first, second, key, td, first, &IVF[300..]].concat();
+        let stream = assemble(&bytes, &[(0, bytes.len())]);
+        let offset = td.len() + first.len();
+        let next = offset + second.len() + key.len() + td.len();
+        for (unit, at, raw) in [
+            (&stream[0], offset, second),
+            (&stream[1], next, first),
+            (&stream[2], next, first),
+        ] {
+            let selected = unit.config().unwrap();
+            assert_eq!(selected.sequence_offset(), at);
+            assert_eq!(selected.sequence().encode_to_vec().unwrap(), raw);
+            assert!(selected.same_decoder_config(stream[0].config().unwrap()));
+        }
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let (ids, samples) = mlayer::rendered(&stream, mode);
+            assert_eq!(ids, [0, 2, 1]);
+            // AVM v1.0.0 --all-layers --rawvideo
+            assert_eq!(
+                format!("{:x}", Sha256::digest(samples)),
+                "690eb0e77a4fa7811711cec21bac9980a44bec70eb4724a131598876d8055ba0"
+            );
+        }
+    }
+}
+
+#[test]
 fn external_multi_frame_header_can_first_be_used_on_a_later_delta() {
     let mut parser = Av2TemporalAssembler::default();
     parser

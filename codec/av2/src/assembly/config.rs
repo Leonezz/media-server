@@ -141,8 +141,23 @@ impl super::Av2TemporalUnit {
     }
 }
 
+// §§5.2.3, 6.2.1, 7.3.6 compare sequence_header_obu(), excluding
+// trailing_bits(). The validated stop bit fixes the last nonzero byte,
+// so only whole zero bytes can differ after otherwise identical syntax.
+fn parameter_payload(obu: &Av2Obu) -> &[u8] {
+    let mut bytes: &[u8] = obu.payload();
+    if obu.sequence_header().is_some() {
+        while let Some(shorter) = bytes.strip_suffix(&[0]) {
+            bytes = shorter;
+        }
+    }
+    bytes
+}
+
 pub(crate) fn same_parameter(a: &Parameter, b: &Parameter) -> bool {
-    Arc::ptr_eq(a, b) || (a.obu.header() == b.obu.header() && a.obu.payload() == b.obu.payload())
+    Arc::ptr_eq(a, b)
+        || (a.obu.header() == b.obu.header()
+            && parameter_payload(&a.obu) == parameter_payload(&b.obu))
 }
 
 /// Ordered external declarations from §§7.3.6–7.3.7. The per-frame
@@ -301,11 +316,12 @@ impl Av2FrameConfig {
     /// same stream using a different X identifier. Retain both originals.
     pub(crate) fn same_stream_sequence(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.sequence, &other.sequence)
-            || self.sequence.obu.payload() == other.sequence.obu.payload()
+            || parameter_payload(&self.sequence.obu) == parameter_payload(&other.sequence.obu)
     }
 
     /// Changes to the signalled interpretation also change the media
-    /// configuration. Repetition in another TU or extra zero padding does not.
+    /// configuration. Repetition in another TU or additional trailing zero
+    /// bytes on the active sequence header do not.
     pub fn same_decoder_config(&self, other: &Self) -> bool {
         self.same_multi_frame(other) && self.same_base_config(other)
     }
@@ -1065,16 +1081,17 @@ impl Layer {
     fn define_sequence(&mut self, record: &Av2LocatedObu, origin: Origin) -> Av2CodecResult<()> {
         let header = record.obu.sequence_header().expect("sequence OBU");
         let id = header.seq_header_id;
+        let payload = parameter_payload(&record.obu);
         if self.active.as_ref().is_some_and(|a| {
             a.obu
                 .sequence_header()
                 .is_some_and(|s| s.seq_header_id == id)
-                && a.obu.payload() != record.obu.payload()
+                && parameter_payload(&a.obu) != payload
         }) {
             return Err(Problem::SequenceChange.at(record.offset));
         }
         if let Some(old) = self.sequences.get(&id)
-            && old.obu.payload() != record.obu.payload()
+            && parameter_payload(&old.obu) != payload
         {
             self.conflicts.entry(id).or_insert(record.offset);
             // An MFH validated against the prior definition must not silently

@@ -416,6 +416,45 @@ fn a_single_cross_layer_reference_does_not_require_an_image_in_slot_zero() {
 }
 
 #[test]
+fn a_second_layer_key_cannot_activate_another_sequence_in_the_same_tu() {
+    let keys = three_keys();
+    let mut padded = keys[2..27].to_vec();
+    padded[0] += 1;
+    padded.push(0);
+    // The same declaration with seq_header_id 1, including a zero byte
+    // after the stop bit. It may be present without being activated.
+    let other = [
+        0x19, 4, 0x42, 2, 0x80, 0x51, 0x57, 0xff, 0xc0, 0xf3, 0, 0, 0, 0x7b, 0x77, 0x34, 4, 0xd5,
+        0xf9, 0xdd, 0xfa, 0x93, 0x73, 0x2b, 0x48, 0,
+    ];
+    for (second, selected) in [(&padded[..], 27), (&other[..], 2)] {
+        let bytes = [&keys[..27], second, &keys[27..92]].concat();
+        let stream = units(&bytes);
+        assert_eq!(stream[0].config().unwrap().sequence_offset(), selected);
+        for mode in [OutputMode::Reconstruction, OutputMode::Display] {
+            let (ids, samples) = rendered(&stream, mode);
+            assert_eq!(ids, [0, 1]);
+            assert_eq!(
+                format!("{:x}", Sha256::digest(samples)),
+                "c897f679ffc32c49ae05fca7fb6fb1c9fadf6ee8e90d48f4067edf9a555bd562"
+            );
+        }
+    }
+    // Repack the M1 CLK to select ID 1. Both keys belong to one CVS (§7.3.6).
+    let mut switched = [&keys[..27], &other, &keys[27..92]].concat();
+    let offset = 59 + other.len();
+    switched[offset + 3..offset + 12]
+        .copy_from_slice(&[0xd4, 2, 0x8d, 0x21, 0xe0, 0x5e, 0xbc, 0xef, 0xe0]);
+    assert!(matches!(
+        bridge::assemble(&switched),
+        Err(Av2CodecError::Assembly {
+            offset: 85,
+            problem: Av2AssemblyError::SequenceChange,
+        })
+    ));
+}
+
+#[test]
 fn sparse_layers_and_repeated_keys_reset_once_per_stream() {
     let single = [&TIP[..74], &TIP[86..100], &TIP[113..122]].concat();
     let stream = units(&single);
