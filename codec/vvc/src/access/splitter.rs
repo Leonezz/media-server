@@ -2,10 +2,10 @@
 //! OLS projection. A dependent layer can inherit the complete AU POC.
 use super::{
     VvcSequenceHeader, VvcVideoParameters,
-    assembler::{check_after_ph, check_au_size},
+    assembler::{check_after_ph, check_au_size, check_pu_order},
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     layers::{LayerRules, bit},
-    operating_point::OperatingInfo,
+    operating_point::{OperatingInfo, opi_unit},
     picture::OrderSyntax,
 };
 use crate::{
@@ -151,17 +151,15 @@ impl SourceSequence {
             units
                 .iter()
                 .position(|(n, _)| {
-                    n.header().nal_unit_type.is_vcl() && n.header().nuh_layer_id == layer
+                    !n.must_discard()
+                        && n.header().nal_unit_type.is_vcl()
+                        && n.header().nuh_layer_id == layer
                 })
                 .expect("physical PU has a VCL")
         };
         let vcl = |layer| &units[index(layer)].1;
         at(vcl(pictures[0].layer));
-        let opi = units
-            .get(usize::from(
-                units[0].0.header().nal_unit_type == VvcNaluType::AudNut,
-            ))
-            .filter(|(n, _)| n.header().nal_unit_type == VvcNaluType::OpiNut);
+        let opi = opi_unit(&units);
         // §§3.36, 3.56 and 3.71. Starting every individual layer is
         // insufficient: the AU must be entirely IRAP or entirely GDR.
         let gdr = pictures[0].kind == VvcNaluType::GdrNut;
@@ -220,7 +218,8 @@ impl SourceSequence {
         // they skipped several AUs. Do not apply it to this AU's later PUs.
         if eos_layers & !self.layers != 0 {
             if let Some((_, tag)) = units.iter().find(|(n, _)| {
-                n.header().nal_unit_type == VvcNaluType::EosNut
+                !n.must_discard()
+                    && n.header().nal_unit_type == VvcNaluType::EosNut
                     && bit(n.header().nuh_layer_id) & self.layers == 0
             }) {
                 at(tag);
@@ -493,12 +492,15 @@ impl<T> VvcAccessUnitSplitter<T> {
             at(&tag);
         }
         if !nal.must_discard() {
-            if (kind == AudNut && !self.pending.is_empty())
-                || (kind == OpiNut
-                    && !(self.pending.is_empty()
-                        || matches!(self.pending.as_slice(), [(n, _)] if n.header().nal_unit_type == AudNut)))
-            {
-                return Err(VvcCodecError::picture("misplaced AUD or OPI"));
+            // Delimiters have already closed the previous AU. Suffixes
+            // cannot start a PU, so their predecessor is also known now.
+            if matches!(kind, AudNut | OpiNut) || kind.requires_preceding_vcl() {
+                let last = self
+                    .pending
+                    .iter()
+                    .rfind(|(n, _)| !n.must_discard())
+                    .map(|(n, _)| n.header().nal_unit_type);
+                check_pu_order(last, kind)?;
             }
             if kind.is_au_prefix(true) && self.previous.is_some() {
                 self.candidate

@@ -483,6 +483,20 @@ pub(super) fn aud_nal(
     VvcNalUnit::try_new(header, writer.into_ebsp_bytes())
 }
 
+// §§7.4.2.4.3–4. The preceding NAL belongs to the same PU. Discarded
+// units do not count towards adjacency or the start of an AU.
+pub(super) fn check_pu_order(last: Option<VvcNaluType>, kind: VvcNaluType) -> VvcCodecResult<()> {
+    use VvcNaluType::*;
+    let reason = match kind {
+        AudNut if last.is_some() => "AUD must be first",
+        OpiNut if last.is_some() && last != Some(AudNut) => "OPI must be first after optional AUD",
+        EosNut | EobNut => return Ok(()),
+        _ if last == Some(EosNut) => "NAL after end of sequence in the same PU",
+        _ => return Ok(()),
+    };
+    Err(VvcCodecError::picture(reason))
+}
+
 // §7.4.2.4.4. A standalone PH references the preceding parameter slots.
 pub(super) fn check_after_ph(kind: VvcNaluType) -> VvcCodecResult<()> {
     use VvcNaluType::*;
@@ -840,25 +854,13 @@ impl<T> VvcAccessUnitAssembler<T> {
         if matches!(self.sequence, Sequence::AfterEob) || last == Some(EobNut) {
             return Err(VvcCodecError::picture("NAL after end of bitstream"));
         }
-        if last == Some(EosNut) && !matches!(kind, EosNut | EobNut) {
-            return Err(VvcCodecError::picture(
-                "NAL after end of sequence in the same AU",
-            ));
-        }
+        check_pu_order(last, kind)?;
         self.bytes += nal.encoded_len();
         check_au_size(self.units.len() + 1, self.bytes)?;
         if self.standalone.is_some() {
             check_after_ph(kind)?;
         }
         match kind {
-            AudNut if !self.units.is_empty() => {
-                return Err(VvcCodecError::picture("AUD must be first"));
-            }
-            OpiNut if !self.units.is_empty() && last != Some(AudNut) => {
-                return Err(VvcCodecError::picture(
-                    "OPI must be first after optional AUD",
-                ));
-            }
             PhNut => {
                 if self.standalone.replace(self.units.len()).is_some() {
                     return Err(VvcCodecError::picture("duplicate PH"));

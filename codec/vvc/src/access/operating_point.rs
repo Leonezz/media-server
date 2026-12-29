@@ -267,6 +267,15 @@ struct CvsOpi {
     htid_plus1: Option<u8>,
 }
 
+// §§7.4.2.2, 7.4.2.4.3. The physical AU still contains discarded NALs.
+// Keep the OPI and its original tag together for deferred validation.
+pub(super) fn opi_unit<T>(units: &[(VvcNalUnit, T)]) -> Option<&(VvcNalUnit, T)> {
+    units
+        .iter()
+        .find(|(n, _)| !n.must_discard() && n.header().nal_unit_type != VvcNaluType::AudNut)
+        .filter(|(n, _)| n.header().nal_unit_type == VvcNaluType::OpiNut)
+}
+
 impl OperatingInfo {
     pub(super) fn observe<T>(
         &mut self,
@@ -292,13 +301,12 @@ impl OperatingInfo {
             self.inherited_ols_error = None;
             self.required_htid_plus1 = 0;
         }
-        let aud = units[0].0.header().nal_unit_type == VvcNaluType::AudNut;
-        if let Some((nal, _)) = units.get(usize::from(aud))
+        if let Some((nal, _)) = opi_unit(units)
             && let VvcSyntax::Opi(opi) = nal.syntax()
         {
             if !units.iter().any(|(n, _)| {
                 let kind = n.header().nal_unit_type;
-                kind.is_irap() || kind == VvcNaluType::GdrNut
+                !n.must_discard() && (kind.is_irap() || kind == VvcNaluType::GdrNut)
             }) {
                 return Err(VvcCodecError::picture("OPI outside an IRAP or GDR picture"));
             }

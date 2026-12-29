@@ -190,6 +190,99 @@ fn all_layers_share_sps_ids_until_an_entire_au_starts_a_cvs() {
 }
 
 #[test]
+fn eos_closes_its_pu_even_when_a_following_suffix_would_be_filtered() {
+    use VvcNaluType::*;
+    let nals = vtm();
+    let mut header = VvcNaluHeader::new(SuffixApsNut);
+    header.nuh_temporal_id_plus1 = VvcTemporalIdPlus1::try_from(2).unwrap();
+    let mut splitter = VvcAccessUnitSplitter::default();
+    let mut group = nals[..7].to_vec();
+    group.extend([nal(EosNut, &[]), nal(RsvNvcl26, &[0x80])]);
+    for suffix in [
+        VvcNalUnit::try_new(header, nals[3].payload().clone()).unwrap(),
+        nal(SuffixSeiNut, &[4, 2, 181, 1, 0x80]),
+        nal(FdNut, &[0xff, 0x80]),
+        nal(Unspec30, &[0x80]),
+        nal(Unspec31, &[0x80]),
+    ] {
+        for (tag, n) in group.iter().enumerate() {
+            assert!(splitter.push(n.clone(), tag).unwrap().is_none());
+        }
+        let mut at = None;
+        let result = splitter.push_tracked(suffix, 9, |&t| at = Some(t), Err, |_| {});
+        assert!(matches!(
+            result,
+            Err(VvcCodecError::InvalidPicture {
+                reason: "NAL after end of sequence in the same PU"
+            })
+        ));
+        assert_eq!(at, Some(9));
+    }
+    // The next PU may begin immediately after EOS. Multiple EOS and
+    // a final EOB remain legal, even with a discarded NAL between them.
+    group.extend([nal(EosNut, &[]), nal(EobNut, &[])]);
+    for (tag, n) in group[..9].iter().enumerate() {
+        splitter.push(n.clone(), tag).unwrap();
+    }
+    let mut lengths = Vec::new();
+    for (tag, n) in group.into_iter().enumerate() {
+        if let Some(au) = splitter.push(n, tag).unwrap() {
+            lengths.push(au.units().len());
+        }
+    }
+    assert_eq!(lengths, [9, 11]);
+    assert!(splitter.has_ended());
+    assert!(splitter.push(nal(EobNut, &[]), 11).is_err());
+}
+
+#[test]
+fn discarded_headers_neither_hide_an_opi_nor_supply_its_refresh_picture() {
+    use VvcNaluType::*;
+    let source = vtm();
+    let ignored = nal(RsvNvcl26, &[0x80]);
+    let opi = nal(OpiNut, &[0x4a]);
+    let mut units = vec![
+        ignored.clone(),
+        source[0].clone(),
+        ignored.clone(),
+        opi.clone(),
+    ];
+    units.extend_from_slice(&source[1..7]);
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for (tag, n) in units.iter().enumerate() {
+        assert!(splitter.push(n.clone(), tag).unwrap().is_none());
+    }
+    let mut header = source[5].header();
+    header.nuh_reserved_zero_bit = true;
+    let discarded_idr = VvcNalUnit::try_new(header, source[5].payload().clone()).unwrap();
+    let first = splitter.push(source[7].clone(), 10).unwrap().unwrap();
+    assert!(
+        first
+            .units()
+            .iter()
+            .map(|(n, tag)| (*tag, n))
+            .eq(units.iter().enumerate())
+    );
+    for (tag, n) in [
+        (11, ignored),
+        (12, opi),
+        (13, discarded_idr),
+        (14, source[8].clone()),
+    ] {
+        assert!(splitter.push(n, tag).unwrap().is_none());
+    }
+    let mut at = None;
+    let result = splitter.finish_tracked(|&t| at = Some(t), Err, |_| {});
+    assert!(matches!(
+        result,
+        Err(VvcCodecError::InvalidPicture {
+            reason: "OPI outside an IRAP or GDR picture"
+        })
+    ));
+    assert_eq!(at, Some(12));
+}
+
+#[test]
 fn physical_eob_commits_the_complete_au_and_rejects_every_trailing_nal() {
     let nals = vtm();
     let mut splitter = VvcAccessUnitSplitter::default();
