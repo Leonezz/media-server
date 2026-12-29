@@ -260,6 +260,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn modality_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.modality.source(layer, true)
     }
+    /// Local image metadata group, including cancellation and partial scope.
+    /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
+    pub fn image_format_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.image_format.source(layer, true)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {

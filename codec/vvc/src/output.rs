@@ -172,6 +172,10 @@ pub struct VvcOutputBatch<T> {
     /// H.274 §8.34.2. Per-layer modality in output order. A signalled
     /// infrared or ultraviolet picture suppresses four VUI colour fields.
     pub modality: Vec<VvcDisplayOutput<T, codec_h26x::VvcModalityInfo>>,
+    /// H.274 §8.40.2. Image metadata groups in output order. Follow the
+    /// source to inspect individual items, including reserved type codes.
+    /// No external resources are accessed or profiles applied.
+    pub image_format_metadata: Vec<VvcDisplayOutput<T, codec_h26x::VvcImageFormatSummary>>,
     /// Preview corrections only. Apply in arrival order, initially allowing
     /// the VUI. These changes neither issue a display nor commit metadata.
     pub vui_colour_changes: Vec<VvcVuiColourChange<T>>,
@@ -234,6 +238,7 @@ impl<T> VvcOutputBatch<T> {
             frame_packing: Vec::new(),
             omnidirectional: Vec::new(),
             modality: Vec::new(),
+            image_format_metadata: Vec::new(),
             vui_colour_changes: Vec::new(),
             display_orientation: Vec::new(),
             phase_indication: Vec::new(),

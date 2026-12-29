@@ -974,6 +974,10 @@ impl<'a> AuSei<'a> {
                     update,
                 );
             }
+            if let Some(group) = messages.image_format_at(header, offset) {
+                self.targets
+                    .add_image_format(layers, whole, source, group.update());
+            }
             if let Some(update) = messages.modality_at(header, offset) {
                 self.targets.add_modality(layers, whole, source, update);
             }

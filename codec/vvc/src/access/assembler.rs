@@ -601,6 +601,13 @@ impl<T> VvcAccessUnit<T> {
             .modality
             .source(self.picture.header.nuh_layer_id, false)
     }
+    /// Local image metadata group, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn image_format_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .image_format
+            .source(self.picture.header.nuh_layer_id, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self) -> Option<(usize, u32)> {

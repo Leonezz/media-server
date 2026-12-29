@@ -5,8 +5,8 @@ use crate::{VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcConfig};
 use codec_h26x::{
     SeiPayload, VvcAlphaSignal, VvcAlternativeTransfer, VvcAnnotatedRegionsRef,
     VvcDisplayOrientation, VvcDisplayUpdate, VvcEncoderOptimizationInfo, VvcFilmGrainSignal,
-    VvcModalityInfo, VvcSampleAspectRatio, VvcSeiMessages, VvcSeiPayload, VvcShutterInterval,
-    VvcSourcePictureTiming,
+    VvcImageFormatSummary, VvcModalityInfo, VvcSampleAspectRatio, VvcSeiMessages, VvcSeiPayload,
+    VvcShutterInterval, VvcSourcePictureTiming,
 };
 
 /// A missing update differs from a present one of uncertain scope.
@@ -38,7 +38,9 @@ pub(crate) struct OutputSignals<'a> {
     pub alpha: Local<VvcAlphaSignal>,
     pub grain: Local<VvcFilmGrainSignal>,
     pub modality: Local<VvcDisplayUpdate<VvcModalityInfo>>,
+    pub image_format: Local<VvcDisplayUpdate<VvcImageFormatSummary>>,
     pub partial_modality_persistent: bool,
+    pub partial_image_format_persistent: bool,
     pub orientation: Local<VvcDisplayUpdate<VvcDisplayOrientation>>,
     pub phase: Local<codec_h26x::VvcPhaseIndication>,
     pub optimization: Option<OptimizationInput>,
@@ -74,7 +76,9 @@ pub(in crate::access) struct PictureTargets {
     pub(in crate::access) alpha: Targets<VvcAlphaSignal>,
     pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
     pub(in crate::access) modality: Targets<VvcDisplayUpdate<VvcModalityInfo>>,
+    pub(in crate::access) image_format: Targets<VvcDisplayUpdate<VvcImageFormatSummary>>,
     partial_modality_persistent: u64,
+    partial_image_format_persistent: u64,
     pub(in crate::access) orientation: Targets<VvcDisplayUpdate<VvcDisplayOrientation>>,
     pub(in crate::access) phase: Targets<codec_h26x::VvcPhaseIndication>,
     pub(in crate::access) optimization: Targets<VvcDisplayUpdate<VvcEncoderOptimizationInfo>>,
@@ -110,7 +114,9 @@ impl PictureTargets {
             alpha: Targets::new(present),
             grain: Targets::new(present),
             modality: Targets::new(present),
+            image_format: Targets::new(present),
             partial_modality_persistent: 0,
+            partial_image_format_persistent: 0,
             orientation: Targets::new(present),
             phase: Targets::new(present),
             optimization: Targets::new(present),
@@ -147,6 +153,7 @@ impl PictureTargets {
             + self.alpha.retained_heap_bytes()
             + self.grain.retained_heap_bytes()
             + self.modality.retained_heap_bytes()
+            + self.image_format.retained_heap_bytes()
             + self.orientation.retained_heap_bytes()
             + self.phase.retained_heap_bytes()
             + self.optimization.retained_heap_bytes()
@@ -172,15 +179,36 @@ impl PictureTargets {
         source: Source,
         update: VvcDisplayUpdate<VvcModalityInfo>,
     ) {
-        let prefer = match update {
-            VvcDisplayUpdate::Signalled(info) if info.ignored() => return,
-            VvcDisplayUpdate::Signalled(info) if info.mi_modality_info_persistence_flag => self
-                .modality
-                .first_persistent_partial(layers, whole, &mut self.partial_modality_persistent),
-            _ => 0,
-        };
-        self.modality
-            .insert_preferred(layers, whole, source, update, prefer);
+        if matches!(update, VvcDisplayUpdate::Signalled(info) if info.ignored()) {
+            return;
+        }
+        self.modality.insert_scoped(
+            layers,
+            whole,
+            source,
+            update,
+            &mut self.partial_modality_persistent,
+            |info| info.mi_modality_info_persistence_flag,
+        );
+    }
+
+    pub(super) fn add_image_format(
+        &mut self,
+        layers: u64,
+        whole: u64,
+        source: Source,
+        update: VvcDisplayUpdate<VvcImageFormatSummary>,
+    ) {
+        // §8.40.2 ignores individual reserved items. The containing
+        // message still replaces the previous image metadata group.
+        self.image_format.insert_scoped(
+            layers,
+            whole,
+            source,
+            update,
+            &mut self.partial_image_format_persistent,
+            |info| info.persistent,
+        );
     }
 
     pub(super) fn add_optimization(
@@ -251,7 +279,9 @@ impl PictureTargets {
             alpha: self.alpha.local(layer),
             grain: self.grain.local(layer),
             modality: self.modality.local(layer),
+            image_format: self.image_format.local(layer),
             partial_modality_persistent: self.partial_modality_persistent & bit(layer) != 0,
+            partial_image_format_persistent: self.partial_image_format_persistent & bit(layer) != 0,
             orientation: self.orientation.local(layer),
             phase: self.phase.local(layer),
             optimization: Some(self.optimization_input(picture)),
@@ -279,6 +309,26 @@ pub(in crate::access) struct Targets<S = SeiPayload> {
     seen: u64,
     pub(super) whole: u64,
     records: Vec<(u64, Source, S)>,
+}
+
+impl<S: Copy> Targets<VvcDisplayUpdate<S>> {
+    fn insert_scoped(
+        &mut self,
+        layers: u64,
+        whole: u64,
+        source: Source,
+        update: VvcDisplayUpdate<S>,
+        partial_persistent: &mut u64,
+        persistent: impl FnOnce(S) -> bool,
+    ) {
+        let prefer = match update {
+            VvcDisplayUpdate::Signalled(info) if persistent(info) => {
+                self.first_persistent_partial(layers, whole, partial_persistent)
+            }
+            _ => 0,
+        };
+        self.insert_preferred(layers, whole, source, update, prefer);
+    }
 }
 
 impl<S: Copy> Targets<S> {

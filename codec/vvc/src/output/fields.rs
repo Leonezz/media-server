@@ -11,8 +11,8 @@ use crate::{
 };
 use codec_h26x::{
     VvcConstituentFrame, VvcContentColourVolume, VvcDisplayOrientation, VvcFieldInfo,
-    VvcFramePacking, VvcModalityInfo, VvcPackingId, VvcSampleAspectRatio, VvcSourcePictureTiming,
-    VvcStereoViews,
+    VvcFramePacking, VvcImageFormatSummary, VvcModalityInfo, VvcPackingId, VvcSampleAspectRatio,
+    VvcSourcePictureTiming, VvcStereoViews,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -286,6 +286,7 @@ struct Clvs<T> {
     volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
     modality: Persistent<T, VvcDisplayState<VvcModalityInfo>>,
+    image_format: Persistent<T, VvcDisplayState<VvcImageFormatSummary>>,
     orientation: Persistent<T, VvcDisplayState<VvcDisplayOrientation>>,
     phase: Option<phase::History<T>>,
     optimization: Persistent<T, VvcDisplayState<codec_h26x::VvcEncoderOptimizationInfo>>,
@@ -308,7 +309,9 @@ pub(super) struct Queued {
     source_timing: Option<(usize, u32, VvcDisplayState<VvcSourcePictureTiming>)>,
     source_timing_excluded: bool,
     modality: Option<(usize, u32, VvcDisplayState<VvcModalityInfo>)>,
+    image_format: Option<(usize, u32, VvcDisplayState<VvcImageFormatSummary>)>,
     partial_modality_persistent: bool,
+    partial_image_format_persistent: bool,
     orientation: Option<(usize, u32, VvcDisplayState<VvcDisplayOrientation>)>,
     phase: phase::Queued,
     optimization: Option<crate::access::OptimizationInput>,
@@ -426,6 +429,7 @@ impl<T: Copy> Histories<T> {
                     volume: Persistent(None),
                     source_timing: Persistent(None),
                     modality: Persistent(None),
+                    image_format: Persistent(None),
                     orientation: Persistent(None),
                     phase: None,
                     optimization: Persistent(None),
@@ -450,7 +454,9 @@ impl<T: Copy> Histories<T> {
             source_timing: input.source_timing.map(VvcDisplayState::capture),
             source_timing_excluded: input.source_timing_excluded,
             modality: input.modality.map(VvcDisplayState::capture),
+            image_format: input.image_format.map(VvcDisplayState::capture),
             partial_modality_persistent: input.partial_modality_persistent,
+            partial_image_format_persistent: input.partial_image_format_persistent,
             orientation: input.orientation.map(VvcDisplayState::capture),
             phase: phase::Queued::capture(input),
             optimization: input.optimization,
@@ -477,7 +483,9 @@ impl<T: Copy> Histories<T> {
             source_timing,
             source_timing_excluded,
             modality,
+            image_format,
             partial_modality_persistent,
+            partial_image_format_persistent,
             orientation,
             phase,
             optimization,
@@ -529,6 +537,17 @@ impl<T: Copy> Histories<T> {
             batch
                 .alpha_channel
                 .push(VvcAlphaOutput { id, source, state });
+        }
+
+        if let Some((source, state)) = clvs.image_format.release_scoped(
+            id,
+            image_format,
+            partial_image_format_persistent,
+            |info| info.persistent,
+        ) {
+            batch
+                .image_format_metadata
+                .push(VvcDisplayOutput { id, source, state });
         }
 
         let volume_status = if let Some((source, state)) =

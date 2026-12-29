@@ -190,6 +190,11 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn modality_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.modality.source(layer, false)
     }
+    /// Local image metadata group, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn image_format_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.image_format.source(layer, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -464,6 +469,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn modality_update(&self) -> Option<(usize, u32)> {
         self.targets.modality.source(self.layer_id(), false)
+    }
+    /// Local image metadata group, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn image_format_update(&self) -> Option<(usize, u32)> {
+        self.targets.image_format.source(self.layer_id(), false)
     }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.

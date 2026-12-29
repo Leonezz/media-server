@@ -12,6 +12,7 @@ mod drap;
 mod encoder_optimization;
 mod fields;
 mod film_grain;
+mod image_format;
 mod layered;
 mod masks;
 mod modality;
