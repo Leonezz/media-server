@@ -7,12 +7,12 @@ use bytes::Bytes;
 
 pub use codec_vp8::vpcc::{
     VPCC_FULLBOX_VERSION_1, VpBitDepth, VpChromaSubsampling, VpCodec, VpCodecConfigurationRecord,
-    VpLevel, VpLevelPolicy, VpProfile, VpcCFlags, VpcCFullBox,
+    VpColorPrimariesTable, VpLevel, VpLevelPolicy, VpMatrixCoefficients, VpProfile,
+    VpTransferCharacteristics, VpcCFlags, VpcCFullBox,
 };
-use wire_codec::cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics};
 use wire_codec::{
     DelimitedFields, FieldSpec, InspectLabel, StructSchema, TextCursor, TextFieldError,
-    TextInspect, TextInspectWith, WireDecode, WireSchema,
+    TextInspect, TextInspectWith, WireDecode, WireSchema, cicp::CicpColorPrimaries,
 };
 
 use crate::{
@@ -126,6 +126,7 @@ pub fn visit_vp9_sample(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(
     name = "vp09_codec_string",
+    version = 2,
     spec = media_standards::VP_ISOBMFF_1_1,
     reference(spec = media_standards::RFC6381, role = informative)
 )]
@@ -151,6 +152,7 @@ pub struct Vp09CodecStringParams {
     pub profile: Vp9Profile,
     /// Two-digit decimal VP9 level code from the VP codec level table.
     #[wire(
+        values = VpLevel,
         reference(spec = media_standards::VP_ISOBMFF_1_0, role = value_table),
         note = "00 denotes Undefined only in the v1.0 binding."
     )]
@@ -162,17 +164,17 @@ pub struct Vp09CodecStringParams {
     #[wire(values = VpChromaSubsampling)]
     pub chroma_subsampling: VpChromaSubsampling,
     /// Two-digit decimal CICP colour primaries code point (defaults to 01 = BT.709 when omitted).
-    #[wire(reference(spec = media_standards::H273_V4, clause = "8.1", role = value_table))]
+    #[wire(values = VpColorPrimariesTable)]
     pub colour_primaries: CicpColorPrimaries,
     /// Two-digit decimal CICP transfer characteristics code point (defaults to 01 = BT.709 when omitted).
-    #[wire(reference(spec = media_standards::H273_V4, clause = "8.2", role = value_table))]
-    pub transfer_characteristics: CicpTransferCharacteristics,
+    #[wire(values = VpTransferCharacteristics)]
+    pub transfer_characteristics: VpTransferCharacteristics,
     /// Two-digit decimal CICP matrix coefficients code point (defaults to 01 = BT.709 when omitted).
     #[wire(
-        reference(spec = media_standards::H273_V4, clause = "8.3", role = value_table),
+        values = VpMatrixCoefficients,
         note = "Identity matrix (00) requires 4:4:4 chroma subsampling (03)."
     )]
-    pub matrix_coefficients: CicpMatrixCoefficients,
+    pub matrix_coefficients: VpMatrixCoefficients,
     /// Two-digit decimal range flag (00 = studio swing, 01 = full range; defaults to 00 when omitted).
     #[wire(note = "Must be 00 (studio swing) or 01 (full range).")]
     pub video_full_range_flag: bool,

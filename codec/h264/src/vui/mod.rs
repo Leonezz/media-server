@@ -33,11 +33,24 @@ pub struct AspectRatioInfo {
 #[wire(spec = media_standards::H264_V15, syntax = "Annex E.1.1", semantics = "Annex E.2.1")]
 pub struct ColourDescription {
     /// Chromaticity coordinates code identifying the source colour primaries (for example, 1 for BT.709, 2 unspecified).
-    pub colour_primaries: u8, // u(8), see: Table E-3 – Colour primaries interpretation using colour_primaries syntax element
+    #[wire(
+        values = wire_codec::cicp::CicpColorPrimariesV4,
+        reference(spec = media_standards::H264_V15, clause = "Table E-3", role = value_table),
+    )]
+    pub colour_primaries: u8,
     /// Opto-electronic transfer function code for the source signal (for example, 1 for BT.709, 2 unspecified).
-    pub transfer_characteristics: u8, // u(8), see: Table E-4 – Transfer characteristics interpretation using transfer_characteristics syntax element
+    #[wire(
+        values = wire_codec::cicp::CicpTransferCharacteristicsV4,
+        reference(spec = media_standards::H264_V15, clause = "Table E-4", role = value_table),
+    )]
+    pub transfer_characteristics: u8,
     /// Matrix coefficients code used to derive luma and chroma signals from RGB primaries (for example, 1 for BT.709, 2 unspecified).
-    pub matrix_coefficients: u8, // u(8), see: Table E-5 – Matrix coefficients interpretation using the matrix_coefficients syntax element
+    #[wire(
+        values = wire_codec::cicp::CicpMatrixCoefficientsV4,
+        reference(spec = media_standards::H264_V15, clause = "Table E-5", role = value_table),
+        note = "Codes 0, 16 and 17 require equal luma and chroma bit depths and 4:4:4 chroma.",
+    )]
+    pub matrix_coefficients: u8,
 }
 
 #[derive(Debug, Clone, WireSchema)]

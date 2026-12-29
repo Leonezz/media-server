@@ -357,10 +357,13 @@ pub struct Av1ColorConfig {
     /// Flag indicating that explicit CICP color primaries, transfer characteristics, and matrix coefficients are signaled.
     pub color_description_present: bool,
     /// Eight-bit CICP color primaries code identifying the chromaticity coordinates of the source primaries.
+    #[wire(values = CicpColorPrimaries)]
     pub color_primaries: CicpColorPrimaries,
     /// Eight-bit CICP transfer characteristics code specifying the opto-electronic transfer function.
+    #[wire(values = CicpTransferCharacteristics)]
     pub transfer_characteristics: CicpTransferCharacteristics,
     /// Eight-bit CICP matrix coefficients code defining luma and chroma derivation from RGB (Identity requires 4:4:4).
+    #[wire(values = CicpMatrixCoefficients)]
     pub matrix_coefficients: CicpMatrixCoefficients,
     /// Flag selecting full sample swing (1) over studio swing (0), omitted and inferred true for non-monochrome sRGB identity.
     pub color_range: bool,

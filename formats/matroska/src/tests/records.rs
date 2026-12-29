@@ -115,6 +115,42 @@ fn track_fields_have_nested_locations_and_private_bytes_stay_in_the_parent() {
 }
 
 #[test]
+fn colour_uses_only_the_codes_listed_in_the_matroska_tables() {
+    let body = b"\xd7\x81\x05\x73\xc5\x81\x07\x83\x81\x01\x86\x85V_VP9";
+    let mut video = b"\xb0\x82\x02\xd0\xba\x82\x01\xe0".to_vec();
+    let colour = b"\x55\xb1\x81\x0e\x55\xba\x81\x10\x55\xbb\x81\x16";
+    video.extend(element(&[0x55, 0xb0], colour));
+    let raw = Bytes::from(element(
+        &[0xae],
+        &[body.as_slice(), &element(&[0xe0], &video)].concat(),
+    ));
+    let report = Record::inspect_bytes_with(raw.clone(), SizeLimit::default());
+    assert_eq!(report.parsed.unwrap(), check(&raw));
+    for (name, count, code, next, table) in [
+        ("matrix_coefficients", 15, 14, 15, "Table 12"),
+        ("transfer_characteristics", 19, 16, 19, "Table 16"),
+        ("primaries", 14, 22, 13, "Table 17"),
+    ] {
+        let node = report.tree.nodes.iter().find(|n| n.name() == name).unwrap();
+        let values = node.desc.semantics.values.unwrap();
+        assert_eq!(values.entries().len(), count);
+        assert_eq!(values.refs[0].spec, &media_standards::RFC9559);
+        assert_eq!(values.refs[0].clause, Some(table));
+        assert_eq!(node.value, SyntaxValue::UInt(code));
+        assert_eq!(
+            node.value_info().unwrap().status,
+            wire_codec::ValueStatus::Assigned
+        );
+        assert!(values.lookup(next).is_none());
+        assert!(values.lookup(256 + code).is_none());
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+}
+
+#[test]
 fn header_versions_and_nondefault_scale_do_not_change_track_ticks() {
     let doc = element(
         &[0x1a, 0x45, 0xdf, 0xa3],
