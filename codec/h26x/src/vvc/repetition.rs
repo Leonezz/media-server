@@ -123,6 +123,7 @@ pub(super) enum PictureSignal {
     Transfer(VvcAlternativeTransfer),
     Field(VvcFrameFieldInfo),
     Grain(VvcFilmGrainSignal),
+    Modality(VvcDisplayUpdate<super::VvcModalityInfo>),
     Orientation(VvcDisplayUpdate<VvcDisplayOrientation>),
     Phase(super::VvcPhaseIndication),
     AspectRatio(VvcDisplayUpdate<VvcSampleAspectRatio>),
@@ -149,6 +150,9 @@ impl PictureSignal {
             SeiData::ContentLight(value) => Some(Self::ContentLight(*value)),
             SeiData::Codec(VvcSeiPayload::AlternativeTransfer(info)) => Some(Self::Transfer(*info)),
             SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
+            SeiData::Codec(VvcSeiPayload::ModalityInfo(info)) => {
+                Some(Self::Modality(VvcDisplayUpdate::decoded(*info)))
+            }
             SeiData::Codec(VvcSeiPayload::DisplayOrientation(info)) => {
                 Some(Self::Orientation(VvcDisplayUpdate::decoded(*info)))
             }
@@ -444,6 +448,24 @@ impl VvcSeiMessages {
         }
         match self.picture_signal_at(offset)? {
             PictureSignal::Phase(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    /// H.274 §8.34 update at a logical offset returned by [`Self::layer_payloads`].
+    pub fn modality_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<VvcDisplayUpdate<super::VvcModalityInfo>> {
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::ModalityInfo)
+        ) {
+            return None;
+        }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::Modality(update) => Some(update),
             _ => None,
         }
     }

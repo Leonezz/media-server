@@ -14,6 +14,7 @@ mod fields;
 mod film_grain;
 mod layered;
 mod masks;
+mod modality;
 mod omni;
 mod packing;
 mod phase;

@@ -156,6 +156,9 @@ pub struct VvcOutputBatch<T> {
     /// H.274 §8.15. Includes inherited declarations, partial coverage
     /// and cancellations. Empty when no released picture carries any.
     pub omnidirectional: Vec<VvcOmnidirectionalOutput<T>>,
+    /// H.274 §8.34.2. Per-layer modality in output order. A signalled
+    /// infrared or ultraviolet picture suppresses four VUI colour fields.
+    pub modality: Vec<VvcDisplayOutput<T, codec_h26x::VvcModalityInfo>>,
     /// H.274 §8.25.2. Orientation of the cropped picture, in release
     /// order. Rotation precedes horizontal mirroring. Includes inherited
     /// declarations, partial coverage and cancellations.
@@ -213,6 +216,7 @@ impl<T> VvcOutputBatch<T> {
             colour_transforms: Vec::new(),
             frame_packing: Vec::new(),
             omnidirectional: Vec::new(),
+            modality: Vec::new(),
             display_orientation: Vec::new(),
             phase_indication: Vec::new(),
             encoder_optimization: Vec::new(),

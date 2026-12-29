@@ -247,6 +247,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn encoder_optimization_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.optimization.source(layer, true)
     }
+    /// Local modality update, including cancellation and partial scope.
+    /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
+    pub fn modality_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.modality.source(layer, true)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {

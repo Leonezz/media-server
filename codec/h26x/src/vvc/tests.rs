@@ -6,6 +6,7 @@ mod encoder_optimization;
 mod film_grain;
 mod indications;
 mod luminance;
+mod modality;
 mod multiview;
 mod object_mask;
 mod omni;

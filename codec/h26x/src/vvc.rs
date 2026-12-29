@@ -22,6 +22,8 @@ pub(super) mod depth;
 use depth::{VvcDepthRepresentationInfo, VvcDepthRepresentationType};
 pub(super) mod encoder_optimization;
 use encoder_optimization::VvcEncoderOptimizationInfo;
+pub(super) mod modality;
+use modality::VvcModalityInfo;
 mod subpicture;
 pub use subpicture::{
     VvcLevelIdc, VvcSubpictureLevel, VvcSubpictureLevelInfo, VvcSubpictureLevelSummary,
@@ -398,6 +400,8 @@ pub enum VvcSeiPayload {
     EncoderOptimizationInfo(Option<VvcEncoderOptimizationInfo>),
     /// None cancels previously persistent source picture timing.
     SourcePictureTimingInfo(Option<VvcSourcePictureTiming>),
+    /// None cancels the previously persistent modality information.
+    ModalityInfo(Option<VvcModalityInfo>),
     ExtendedDrap(VvcExtendedDrap),
     ScalabilityDimensionInfo(VvcScalabilityDimensionInfo),
     PhaseIndication(VvcPhaseIndication),
@@ -622,7 +626,6 @@ impl VvcSei {
             (_, 215) => return VvcPayloadSyntax::EncoderOptimizationInfo,
             (Prefix, 216) => return VvcPayloadSyntax::SourcePictureTimingInfo,
             (_, 217) => return VvcPayloadSyntax::ObjectMaskInfo,
-            (Prefix, 218) => "modality_info",
             (Prefix, 219) => "text_description",
             (Prefix, 220) => "digitally_signed_content_initialization",
             (_, 221) => "digitally_signed_content_selection",
@@ -916,6 +919,7 @@ prefix_syntax! {
     ExtendedDrap = 206 => VvcExtendedDrap;
     ScalabilityDimensionInfo = 208 => VvcScalabilityDimensionInfo;
     PhaseIndication = 212 => VvcPhaseIndication;
+    ModalityInfo = 218 => VvcModalityInfo;
 }
 
 #[cfg(test)]

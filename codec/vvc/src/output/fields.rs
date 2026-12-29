@@ -1,4 +1,4 @@
-//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.15, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.31.2, 8.32.2 and 8.33.2.
+//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.15, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.31.2, 8.32.2, 8.33.2 and 8.34.2.
 //! Field pairs, display metadata and object identities share a CLVS.
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
@@ -11,7 +11,8 @@ use crate::{
 };
 use codec_h26x::{
     VvcConstituentFrame, VvcContentColourVolume, VvcDisplayOrientation, VvcFieldInfo,
-    VvcFramePacking, VvcPackingId, VvcSampleAspectRatio, VvcSourcePictureTiming, VvcStereoViews,
+    VvcFramePacking, VvcModalityInfo, VvcPackingId, VvcSampleAspectRatio, VvcSourcePictureTiming,
+    VvcStereoViews,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -111,6 +112,23 @@ impl<T: Copy, S: Clone> Persistent<T, S> {
 }
 
 impl<T: Copy, S: Copy> Persistent<T, VvcDisplayState<S>> {
+    fn release_scoped(
+        &mut self,
+        id: T,
+        local: Option<(usize, u32, VvcDisplayState<S>)>,
+        partial_persistent: bool,
+        flag: impl FnOnce(S) -> bool,
+    ) -> Option<(VvcSeiSource<T>, VvcDisplayState<S>)> {
+        // A partial update can leave uncertainty on subsequent pictures
+        // only when this or a preceding declaration could still apply.
+        let uncertain = self.0.is_some() || partial_persistent;
+        self.release(id, local, |state| match state {
+            VvcDisplayState::Signalled(info) => flag(*info),
+            VvcDisplayState::Cancelled => false,
+            VvcDisplayState::Unknown => uncertain,
+        })
+    }
+
     fn display(
         &mut self,
         id: T,
@@ -131,17 +149,11 @@ impl<T: Copy> Persistent<T, VvcDisplayState<codec_h26x::VvcEncoderOptimizationIn
         target: crate::access::OptimizationInput,
         output: &mut Vec<super::VvcEncoderOptimizationOutput<T>>,
     ) -> OutputResult<T, ()> {
-        // Partial updates without persistent history or a persistent
-        // declaration cannot create a lasting unknown value on their own.
-        let uncertain = self.0.is_some() || target.partial_persistent;
-        let Some((source, state)) = self.release(
+        let Some((source, state)) = self.release_scoped(
             id,
             target.local.map(VvcDisplayState::capture),
-            |state| match state {
-                VvcDisplayState::Signalled(info) => info.eoi_persistence_flag,
-                VvcDisplayState::Cancelled => false,
-                VvcDisplayState::Unknown => uncertain,
-            },
+            target.partial_persistent,
+            |info| info.eoi_persistence_flag,
         ) else {
             return Ok(());
         };
@@ -272,6 +284,7 @@ struct Clvs<T> {
     grain: Persistent<T, VvcFilmGrainState>,
     volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
+    modality: Persistent<T, VvcDisplayState<VvcModalityInfo>>,
     orientation: Persistent<T, VvcDisplayState<VvcDisplayOrientation>>,
     phase: Option<phase::History<T>>,
     optimization: Persistent<T, VvcDisplayState<codec_h26x::VvcEncoderOptimizationInfo>>,
@@ -292,6 +305,8 @@ pub(super) struct Queued {
     volume: Option<(usize, u32, VvcDisplayState<VvcContentColourVolume>)>,
     source_timing: Option<(usize, u32, VvcDisplayState<VvcSourcePictureTiming>)>,
     source_timing_excluded: bool,
+    modality: Option<(usize, u32, VvcDisplayState<VvcModalityInfo>)>,
+    partial_modality_persistent: bool,
     orientation: Option<(usize, u32, VvcDisplayState<VvcDisplayOrientation>)>,
     phase: phase::Queued,
     optimization: Option<crate::access::OptimizationInput>,
@@ -362,6 +377,7 @@ impl<T: Copy> Histories<T> {
                     grain: Persistent(None),
                     volume: Persistent(None),
                     source_timing: Persistent(None),
+                    modality: Persistent(None),
                     orientation: Persistent(None),
                     phase: None,
                     optimization: Persistent(None),
@@ -384,6 +400,8 @@ impl<T: Copy> Histories<T> {
             volume: input.volume.map(VvcDisplayState::capture),
             source_timing: input.source_timing.map(VvcDisplayState::capture),
             source_timing_excluded: input.source_timing_excluded,
+            modality: input.modality.map(VvcDisplayState::capture),
+            partial_modality_persistent: input.partial_modality_persistent,
             orientation: input.orientation.map(VvcDisplayState::capture),
             phase: phase::Queued::capture(input),
             optimization: input.optimization,
@@ -408,6 +426,8 @@ impl<T: Copy> Histories<T> {
             volume,
             source_timing,
             source_timing_excluded,
+            modality,
+            partial_modality_persistent,
             orientation,
             phase,
             optimization,
@@ -509,6 +529,14 @@ impl<T: Copy> Histories<T> {
         if let Some(target) = optimization {
             clvs.optimization
                 .release_optimization(id, target, &mut batch.encoder_optimization)?;
+        }
+        if let Some((source, state)) =
+            clvs.modality
+                .release_scoped(id, modality, partial_modality_persistent, |info| {
+                    info.mi_modality_info_persistence_flag
+                })
+        {
+            batch.modality.push(VvcDisplayOutput { id, source, state });
         }
         clvs.orientation.display(
             id,

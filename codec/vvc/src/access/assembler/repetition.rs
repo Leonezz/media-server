@@ -932,6 +932,9 @@ impl<'a> AuSei<'a> {
                     update,
                 );
             }
+            if let Some(update) = messages.modality_at(header, offset) {
+                self.targets.add_modality(layers, whole, source, update);
+            }
             if let Some(update) = messages.display_orientation_at(header, offset) {
                 self.targets
                     .orientation

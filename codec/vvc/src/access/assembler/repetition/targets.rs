@@ -5,7 +5,7 @@ use crate::{VvcLayerId, VvcNalUnit, VvcSyntax, access::VvcConfig};
 use codec_h26x::{
     SeiPayload, VvcAlphaSignal, VvcAlternativeTransfer, VvcAnnotatedRegionsRef,
     VvcDisplayOrientation, VvcDisplayUpdate, VvcEncoderOptimizationInfo, VvcFilmGrainSignal,
-    VvcSampleAspectRatio, VvcSeiMessages, VvcSeiPayload, VvcShutterInterval,
+    VvcModalityInfo, VvcSampleAspectRatio, VvcSeiMessages, VvcSeiPayload, VvcShutterInterval,
     VvcSourcePictureTiming,
 };
 
@@ -36,6 +36,8 @@ pub(crate) struct OutputSignals<'a> {
     pub alpha_conflicts: u8,
     pub alpha: Local<VvcAlphaSignal>,
     pub grain: Local<VvcFilmGrainSignal>,
+    pub modality: Local<VvcDisplayUpdate<VvcModalityInfo>>,
+    pub partial_modality_persistent: bool,
     pub orientation: Local<VvcDisplayUpdate<VvcDisplayOrientation>>,
     pub phase: Local<codec_h26x::VvcPhaseIndication>,
     pub optimization: Option<OptimizationInput>,
@@ -69,6 +71,8 @@ pub(in crate::access) struct PictureTargets {
     pub(in crate::access) exposure: super::transfer::Active<VvcShutterInterval>,
     pub(in crate::access) alpha: Targets<VvcAlphaSignal>,
     pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
+    pub(in crate::access) modality: Targets<VvcDisplayUpdate<VvcModalityInfo>>,
+    partial_modality_persistent: u64,
     pub(in crate::access) orientation: Targets<VvcDisplayUpdate<VvcDisplayOrientation>>,
     pub(in crate::access) phase: Targets<codec_h26x::VvcPhaseIndication>,
     pub(in crate::access) optimization: Targets<VvcDisplayUpdate<VvcEncoderOptimizationInfo>>,
@@ -102,6 +106,8 @@ impl PictureTargets {
             exposure: super::transfer::Active::default(),
             alpha: Targets::new(present),
             grain: Targets::new(present),
+            modality: Targets::new(present),
+            partial_modality_persistent: 0,
             orientation: Targets::new(present),
             phase: Targets::new(present),
             optimization: Targets::new(present),
@@ -136,6 +142,7 @@ impl PictureTargets {
             + self.exposure.heap_bytes()
             + self.alpha.retained_heap_bytes()
             + self.grain.retained_heap_bytes()
+            + self.modality.retained_heap_bytes()
             + self.orientation.retained_heap_bytes()
             + self.phase.retained_heap_bytes()
             + self.optimization.retained_heap_bytes()
@@ -154,6 +161,24 @@ impl PictureTargets {
         )
     }
 
+    pub(super) fn add_modality(
+        &mut self,
+        layers: u64,
+        whole: u64,
+        source: Source,
+        update: VvcDisplayUpdate<VvcModalityInfo>,
+    ) {
+        let prefer = match update {
+            VvcDisplayUpdate::Signalled(info) if info.ignored() => return,
+            VvcDisplayUpdate::Signalled(info) if info.mi_modality_info_persistence_flag => self
+                .modality
+                .first_persistent_partial(layers, whole, &mut self.partial_modality_persistent),
+            _ => 0,
+        };
+        self.modality
+            .insert_preferred(layers, whole, source, update, prefer);
+    }
+
     pub(super) fn add_optimization(
         &mut self,
         layers: u64,
@@ -167,15 +192,12 @@ impl PictureTargets {
             if info.effective_type().is_none() {
                 return;
             }
-            // Distinct subpictures can carry different updates. A
-            // persistent one can also explain uncertainty on later pictures.
             if info.eoi_persistence_flag {
-                prefer = layers
-                    & self.optimization.layers
-                    & !whole
-                    & !self.optimization.whole
-                    & !self.partial_persistent;
-                self.partial_persistent |= prefer;
+                prefer = self.optimization.first_persistent_partial(
+                    layers,
+                    whole,
+                    &mut self.partial_persistent,
+                );
             }
             // §8.31.2. Only the carrier's own PU is identified as a
             // source picture. A matching declaration nested in an earlier
@@ -223,6 +245,8 @@ impl PictureTargets {
             alpha_conflicts: sdi.alpha_conflicts(layer),
             alpha: self.alpha.local(layer),
             grain: self.grain.local(layer),
+            modality: self.modality.local(layer),
+            partial_modality_persistent: self.partial_modality_persistent & bit(layer) != 0,
             orientation: self.orientation.local(layer),
             phase: self.phase.local(layer),
             optimization: Some(self.optimization_input(picture)),
@@ -266,6 +290,14 @@ impl<S: Copy> Targets<S> {
         self.insert_preferred(layers, whole, source, value, 0);
     }
 
+    // Distinct subpictures can carry different updates. Prefer the first
+    // persistent one as the source of uncertainty on subsequent pictures.
+    fn first_persistent_partial(&self, layers: u64, whole: u64, seen: &mut u64) -> u64 {
+        let first = layers & self.layers & !whole & !self.whole & !*seen;
+        *seen |= first;
+        first
+    }
+
     fn insert_preferred(&mut self, layers: u64, whole: u64, source: Source, value: S, prefer: u64) {
         let layers = layers & self.layers;
         let whole = whole & self.layers;
@@ -274,7 +306,7 @@ impl<S: Copy> Targets<S> {
         self.seen |= layers;
         // D.2.2 also checks agreement. A first whole-picture declaration
         // supersedes partial coverage. At most two records per VCL layer,
-        // plus at most two more for the two EOI preferences above.
+        // plus one for persistent partials and one for an EOI source PU.
         if fresh != 0 {
             self.records.push((fresh, source, value));
         }
