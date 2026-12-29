@@ -1065,14 +1065,14 @@ and preserves a missing or unverifiable dependency at the requested depth.
   selects the region. When that region is treated as a picture, sample
   tracing clips each interpolation tap to its component bounds before
   reading the reference. The trace retains the requested coordinate as
-  `extended_from`. Filtering obeys separate boundary flags. In an independent
-  layer with one rectangular slice per subpicture, each slice can select
-  its own deblocking offsets, SAO settings and ALF enable flag. ALF and
-  cross-component ALF follow the owner of each coding tree block. Each slice
-  selects its own ordered ALF parameter sets and component flags for both
-  CABAC and filtering. Projected and tiled passes still require shared bindings.
-  The decoder keeps picture coordinates for prediction and applies the
-  slice settings during filtering.
+  `extended_from`. Filtering obeys separate boundary flags. For independent layers, the full-picture walker
+  uses the owning slice's deblocking offsets, SAO settings, ALF and
+  cross-component ALF flags. With ALF enabled in the SPS, ordinary
+  [multi-slice pictures](../codec/vvc/tests/decode/slices.rs) can use
+  different APS orders and component flags per slice. CABAC and filtering
+  resolve each CTB against the same slice, including at WPP row starts.
+  Multiple subpictures still require one rectangular slice per region.
+  Projected and independently filtered passes require shared ALF bindings.
   [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
   checks the reconstructed motion field against the selected collocated
   picture and inter-layer slots before a picture can become a reference.

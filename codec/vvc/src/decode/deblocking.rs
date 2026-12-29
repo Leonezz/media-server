@@ -514,24 +514,28 @@ fn supports_strips<S, T>(au: &CodedPicture<'_, S>, batch: &VvcOutputBatch<T>) ->
         && u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) <= MAX_CUS as u64 / 3
 }
 
-// §§6.5.1, 8.8.3–5. One native walker owns every CTB in picture
-// coordinates. Each subpicture has exactly one rectangular slice.
-// Projected or tiled passes still require identical ALF bindings.
-pub(super) fn subpicture_filters<S>(au: &CodedPicture<'_, S>) -> bool {
+// §§6.5.1, 7.4.3.6, 8.8.3–5. In the full-picture traversal the
+// walker owns each CTB's slice and its ALF choices, including WPP
+// restarts. With multiple subpictures keep one rectangle per region.
+// Select by SPS so disabling ALF in every SH of an intervening picture
+// does not change how its slice-local SAO and DBF settings are resolved.
+pub(super) fn native_slice_filters<S>(au: &CodedPicture<'_, S>) -> bool {
     let config = au.config();
     let count = au.slices().len();
-    count > 1
-        && config.is_independent_layer()
-        && config
-            .sequence()
-            .subpictures
-            .as_ref()
-            .is_some_and(|layout| layout.regions.len() == count)
-        && config
-            .picture()
-            .grid
-            .as_ref()
-            .is_some_and(|grid| grid.rectangular_slices().len() == count)
+    if count < 2 || !config.is_independent_layer() {
+        return false;
+    }
+    match &config.sequence().subpictures {
+        Some(layout) if layout.regions.len() > 1 => {
+            layout.regions.len() == count
+                && config
+                    .picture()
+                    .grid
+                    .as_ref()
+                    .is_some_and(|grid| grid.rectangular_slices().len() == count)
+        }
+        _ => config.sequence().sps_alf_enabled_flag,
+    }
 }
 
 pub(super) fn plan<S, T>(
@@ -546,7 +550,7 @@ pub(super) fn plan<S, T>(
     let first = &au.slices()[0];
     let common = effective(au, first);
     let local_aps = tiles.is_some_and(|plan| plan.local_aps(au));
-    let native = tiles.is_none() && subpicture_filters(au);
+    let native = tiles.is_none() && native_slice_filters(au);
     let mut reason = None;
     for slice in &au.slices()[1..] {
         if (!native && !same_alf(first, slice)) || !same_picture_tools(first, slice, local_aps) {

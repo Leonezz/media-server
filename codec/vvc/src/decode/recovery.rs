@@ -447,11 +447,11 @@ impl Recovery {
                 motion_field: source.motion_field.clone(),
             });
         }
-        // §7.4.3.6. Native subpicture CTUs use their owning slice's
+        // §7.4.3.6. Native CTUs use their owning slice's
         // ordered APS IDs for both CABAC and filtering. The activated
         // snapshot already excludes the current picture's suffix sets.
         let luma;
-        let filters = if !separate && deblocking::subpicture_filters(au) {
+        let filters = if !separate && deblocking::native_slice_filters(au) {
             walker.set_slice_alf_aps(&aps).map_err(backend)?;
             None
         } else {

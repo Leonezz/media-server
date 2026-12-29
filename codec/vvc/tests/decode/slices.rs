@@ -92,6 +92,10 @@ fn independent_slices_apply_their_own_sao_and_deblocking_before_tmvp() {
 // SliceLevelDblk/Sao and one rectangle per 64x64 subpicture. Compare
 // DecoderApp's 8-bit planes and DPH, then replay without any hash SEI.
 fn check_subpicture_filters(bytes: &[u8], count: usize, expected: &str) {
+    check_picture_filters(bytes, count, expected, |ctu| ctu);
+}
+
+fn check_picture_filters(bytes: &[u8], count: usize, expected: &str, owner: fn(usize) -> usize) {
     let pictures = super::reference_output(bytes, count, expected);
     let stripped = without_suffix_sei_from(bytes, 0);
     assert_eq!(stripped.len(), count);
@@ -107,7 +111,7 @@ fn check_subpicture_filters(bytes: &[u8], count: usize, expected: &str) {
         assert!(
             map.units()
                 .iter()
-                .all(|cu| cu.slice_index == cu.ctu_address as usize)
+                .all(|cu| cu.slice_index == owner(cu.ctu_address as usize))
         );
         let bare = decoder.decode(au).unwrap().unwrap();
         assert_eq!(bare.block_map(), Err(BlockMapError::BudgetExceeded));
@@ -346,6 +350,120 @@ fn subpicture_alf_uses_distinct_coefficients_independent_of_prefix_order() {
             "676d6e701f3180fab21cda6b47a92a7b276e82638b817929455aa05784ebe18e",
         );
     }
+}
+
+// VTM 24.0, encoder_lowdelay_P, CTU64, QP 28, 8-bit 4:2:0 moving
+// gradients. Two one-column tiles with both crossing permissions.
+// Clone APS 7 as 6 with opposite coefficient signs. Insert only the
+// alf_luma_prev_filter_idx bypass bin after each alf_use_aps_flag.
+// DecoderApp verified the otherwise unchanged CABAC decisions, all
+// three reconstructed pictures and their recomputed per-plane DPH.
+const ORDERED_ALF: &[u8] = include_bytes!("../vtm-alf-order.vvc");
+const ORDERED_ALF_WPP: &[u8] = include_bytes!("../vtm-alf-order-wpp.vvc");
+
+#[test]
+fn picture_alf_preserves_slice_slot_order_across_wpp_restarts() {
+    for (stream, subpictures, wpp, chroma_ids, expected) in [
+        // A single explicit subpicture. Both CTBs choose slot zero.
+        // Only the luma list order changes between the ALF controls.
+        (
+            ORDERED_ALF,
+            Some(1),
+            false,
+            [7, 7],
+            "c13f438587588f984f680f113430cb3837328a1730d4e1654d325cfe179e6314",
+        ),
+        // No subpicture syntax. Both slices choose slot zero and then
+        // slot one after the WPP restart. Chroma and CC also change APS.
+        (
+            ORDERED_ALF_WPP,
+            None,
+            true,
+            [7, 6],
+            "6d2cdaa8c1e6bf2c8fb425457e515b646661e562e7019f65e1dd03dd48da6431",
+        ),
+    ] {
+        let first = &assemble(stream)[0];
+        let seq = first.config().sequence();
+        assert_eq!(
+            seq.subpictures.as_ref().map(|s| s.regions.len()),
+            subpictures
+        );
+        assert_eq!(
+            seq.prefix
+                .sample_format
+                .unwrap()
+                .sps_entropy_coding_sync_enabled_flag,
+            wpp
+        );
+        assert_eq!(first.slices().len(), 2);
+        for ((sh, ids), chroma_id) in first.slices().iter().zip([[7, 6], [6, 7]]).zip(chroma_ids) {
+            assert_eq!(sh.sh_alf_aps_id_luma, ids);
+            let chroma = Some(chroma_id);
+            assert_eq!(sh.sh_alf_aps_id_chroma, chroma);
+            assert_eq!(sh.sh_alf_cc_cb_aps_id, chroma);
+            assert_eq!(sh.sh_alf_cc_cr_aps_id, chroma);
+            assert_eq!(
+                sh.controls.sh_entry_point_offset_minus1.len(),
+                usize::from(wpp)
+            );
+        }
+        check_picture_filters(stream, 3, expected, |address| address % 2);
+    }
+}
+
+#[test]
+fn picture_alf_rejects_conflicting_prefixes_before_binding_either_slice() {
+    for stream in [ORDERED_ALF, ORDERED_ALF_WPP] {
+        let first = &assemble(stream)[0];
+        let mut nals: Vec<_> = first.units().iter().map(|(n, ())| n.clone()).collect();
+        let [a, b] = first.config().aps() else {
+            panic!("expected two ALF APSs")
+        };
+        let at = nals.iter().position(|n| n == a).unwrap();
+        nals.insert(at, a.clone());
+        let repeated = VvcAccessUnit::try_new(None, nals.clone()).unwrap();
+        assert_eq!(repeated.config(), first.config());
+
+        // §7.4.3.6. Repeat the same prefix ID with the other APS's
+        // coefficients. The following valid copy must not mask it.
+        let mut payload = b.payload().to_vec();
+        payload[0] = a.payload()[0];
+        nals[at] = codec_vvc::VvcNalUnit::try_new(a.header(), payload.into()).unwrap();
+        assert!(matches!(
+            VvcAccessUnit::try_new(None, nals),
+            Err(super::VvcCodecError::InvalidPicture {
+                reason: "conflicting parameter sets in one picture"
+            })
+        ));
+    }
+}
+
+#[test]
+fn picture_alf_keeps_slice_filters_when_both_p_slices_disable_alf() {
+    // Unmodified VTM 24.0 lowdelay_P + lossless_mixed, 128x64, CTU64,
+    // QP 28, SliceLosslessArray=1. DBF and SAO stay active on the left.
+    let stream = include_bytes!("../vtm-alf-switch.vvc");
+    for (i, au) in assemble(stream).iter().enumerate() {
+        let [a, b] = au.slices() else {
+            panic!("expected two slices")
+        };
+        assert_eq!(a.sh_alf_enabled_flag, Some(i == 0));
+        assert_eq!(b.sh_alf_enabled_flag, Some(false));
+        for (slice, active) in [(a, true), (b, false)] {
+            assert_eq!(slice.controls.sh_sao_luma_used_flag, Some(active));
+            assert_eq!(
+                slice.controls.sh_deblocking_filter_disabled_flag,
+                Some(!active)
+            );
+        }
+    }
+    check_picture_filters(
+        stream,
+        3,
+        "5e525a837aa3a13c244864bebab79d9a70db2398486a44fe0118095fa2026cda",
+        |ctu| ctu,
+    );
 }
 
 #[test]
