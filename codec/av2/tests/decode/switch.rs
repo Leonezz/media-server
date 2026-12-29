@@ -8,6 +8,85 @@ use wire_codec::{BitHit, BitPos, SyntaxValue, WireEncode, WireInspectWith};
 
 const TD: &[u8] = &[0x01, 0x08];
 
+// 64x64 I420, two switch modes and an optional retained LT0. The VCL
+// payloads are identical across modes. Skip the initial closed key to
+// model random access; AVM's file reader itself expects a leading key.
+const RAS_START: &[u8] = include_bytes!("../data/avm-ras-start.obu");
+const RAS_RETAINED: &[u8] = include_bytes!("../data/avm-ras-retained.obu");
+const RAS_IMPORT: &[u8] = include_bytes!("../data/avm-ras-import.obu");
+const RAS_CUT: usize = 115;
+
+fn ras_modes() -> [Vec<u8>; 2] {
+    let mut unrestricted = RAS_START.to_vec();
+    unrestricted[143] ^= 0x10; // restricted_prediction_switch
+    [RAS_START.to_vec(), unrestricted]
+}
+
+#[test]
+fn ras_entry_without_retained_keys_reconstructs_both_switch_modes() {
+    use codec_av2::assembly::{Av2DecodeStep, Av2RandomAccess};
+
+    for bytes in ras_modes() {
+        let warm = assemble(&bytes, &[(0, bytes.len())]);
+        assert_eq!(warm.len(), 3);
+        assert_eq!(warm[1].decode_step(), Av2DecodeStep::Continue);
+        let cold = assemble(&bytes, &[(RAS_CUT, bytes.len())]);
+        assert_eq!(cold.len(), 2);
+        assert_eq!(cold[0].random_access(), Av2RandomAccess::OpenOrSwitch);
+        assert!(!cold[0].is_closed_random_access());
+        assert!(cold[0].frames()[0].info().ref_long_term_id.is_empty());
+        assert_eq!(cold[0].decode_step(), Av2DecodeStep::Restart);
+        assert_eq!(cold[1].decode_step(), Av2DecodeStep::Continue);
+        let pictures = decode(&cold);
+        assert_eq!(pictures.len(), 2);
+        assert_eq!(
+            pixel_hash(&pictures),
+            "96cd91f45f2a5aaee7624926f6dd506e307fd80a9bd6d72e186797c906457087"
+        );
+        assert_eq!(pixel_hash(&pictures), pixel_hash(&decode(&warm)[1..]));
+    }
+}
+
+#[test]
+fn ras_entry_requires_the_declared_key_even_when_only_the_following_picture_uses_it() {
+    use codec_av2::assembly::Av2DecodeStep;
+
+    let cut = assemble(RAS_RETAINED, &[(RAS_CUT, RAS_RETAINED.len())]);
+    assert_eq!(cut[0].frames()[0].info().ref_long_term_id, [0]);
+    assert_eq!(cut[0].decode_step(), Av2DecodeStep::Continue);
+    assert!(matches!(
+        Decoder::default().decode_frame(&cut[0], 0),
+        Err(DecodeError::MissingReference)
+    ));
+    let imported = assemble(RAS_IMPORT, &[(0, RAS_IMPORT.len())]);
+    assert_eq!(imported[0].frames().len(), 2);
+    assert_eq!(imported[0].decode_step(), Av2DecodeStep::Restart);
+    let pixels = mlayer::rendered(&imported, OutputMode::Reconstruction).1;
+    assert_eq!(
+        format!("{:x}", Sha256::digest(&pixels)),
+        "ab6e78cd177704df531b048899ff4e93e9836c72e7d4d6d836b1d6c629ba2fd1"
+    );
+}
+
+#[test]
+#[ignore = "requires the AVM v1.0.0 avmdec reference decoder on PATH"]
+fn ras_entry_matches_the_reference_after_a_warm_key_or_explicit_import() {
+    let mode = OutputMode::Reconstruction;
+    for bytes in ras_modes() {
+        let reference = grain::avm_output(&assemble(&bytes, &[(0, bytes.len())]), mode);
+        let cold = assemble(&bytes, &[(RAS_CUT, bytes.len())]);
+        assert_eq!(
+            mlayer::rendered(&cold, mode).1,
+            &reference[64 * 64 * 3 / 2..]
+        );
+    }
+    let reference = grain::avm_output(&assemble(RAS_RETAINED, &[(0, RAS_RETAINED.len())]), mode);
+    let imported = assemble(RAS_IMPORT, &[(0, RAS_IMPORT.len())]);
+    let pixels = mlayer::rendered(&imported, mode).1;
+    assert_eq!(pixels, &reference[64 * 64 * 3 / 2..]);
+    assert_eq!(pixels, grain::avm_output(&imported, mode));
+}
+
 fn sequence(kind: Av2ObuType, motion: bool) -> [u8; 24] {
     let mut seq = [
         0x17, 0x04, 0x80, 0x0a, 0x00, 0x15, 0x7f, 0xfc, 0x1e, 0x60, 0x00, 0x00, 0x0e, 0x6e, 0xe6,

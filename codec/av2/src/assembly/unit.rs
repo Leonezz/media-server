@@ -712,7 +712,7 @@ fn classify(
             }
         }
     }
-    let mut opened = 0u32;
+    let mut non_closed = 0u32;
     let mut complete = signalled;
     for group in frames.chunk_by_mut(|a, b| a.header.xlayer_id() == b.header.xlayer_id()) {
         let first = &group[0];
@@ -742,13 +742,18 @@ fn classify(
             && group
                 .iter()
                 .all(|f| f.info.header_bits().is_some() && !f.info.missing_reference_history());
-        let open = ready
-            && first.header.obu_type == Kind::OpenLoopKey
+        // §§7.4.4–5. Even an intra-only payload may retain a key for a
+        // later picture. Only the signalled list proves independence.
+        let cold = ready
+            && matches!(first.header.obu_type, Kind::OpenLoopKey | Kind::RasFrame)
             && layer.entry == Entry::Fresh
             && group.iter().all(|f| f.info.ref_long_term_id.is_empty());
-        let restart = open || first.header.obu_type == Kind::ClosedLoopKey;
-        layer.entry = if open {
-            opened |= bit;
+        let restart = cold || first.header.obu_type == Kind::ClosedLoopKey;
+        if cold {
+            non_closed |= bit;
+        }
+        // Only an OLK can introduce leading pictures.
+        layer.entry = if cold && first.header.obu_type == Kind::OpenLoopKey {
             Entry::OpenStart
         } else {
             Entry::Sequential
@@ -758,8 +763,8 @@ fn classify(
         }
         complete &= ready && restart;
     }
-    if complete && parameters.routing.all_active_streams_restart(opened) {
-        let access = if opened == 0 {
+    if complete && parameters.routing.all_active_streams_restart(non_closed) {
+        let access = if non_closed == 0 {
             Av2RandomAccess::Closed
         } else {
             Av2RandomAccess::OpenOrSwitch

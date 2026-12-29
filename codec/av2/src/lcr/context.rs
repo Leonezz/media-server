@@ -515,8 +515,8 @@ impl Av2LayerContext {
 
     /// §7.4.6. A stream absent from this TU keeps its references. A
     /// declared stream which has not started yet has no history to lose.
-    pub(crate) fn all_active_streams_restart(&self, opened: u32) -> bool {
-        let restart = self.unit.closed | opened;
+    pub(crate) fn all_active_streams_restart(&self, non_closed: u32) -> bool {
+        let restart = self.unit.closed | non_closed;
         self.unit.present == restart
             && self
                 .unit

@@ -260,6 +260,64 @@ fn discarded_leading_samples_still_require_matching_planes_and_decode_times() {
 }
 
 #[test]
+fn ras_entry_in_a_non_sync_mp4_sample_uses_local_or_external_headers() {
+    use sha2::{Digest, Sha256};
+    const DATA: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-ras-start.obu");
+    for external in [false, true] {
+        let s = open_gop(external, false, |movie, runs| {
+            movie.mvhd.duration = 80;
+            let track = &mut movie.tracks[0];
+            track.tkhd.duration = 80;
+            track.mdia.mdhd.duration = 80;
+            let table = &mut track.mdia.minf.stbl;
+            table.stts.entries[0].sample_count = 2;
+            table.ctts = None;
+            // The initial key stays outside this file. Strip both TDs.
+            runs[0] = vec![&DATA[117..164], &DATA[166..]];
+            if external {
+                let SampleEntry::Av2 { config, .. } = &mut table.stsd.entries[0] else {
+                    unreachable!()
+                };
+                *config = Av2CodecConfiguration::decode_with_exact(
+                    Bytes::from([&[0, 0][..], &DATA[117..141]].concat()),
+                    Av2SampleEntryKind::Av02,
+                )
+                .unwrap();
+                runs[0][0] = &DATA[141..164];
+            }
+        });
+        let graph = s.presentation();
+        assert_eq!(
+            graph.displays().len(),
+            2,
+            "external={external} {:?}",
+            s.diagnostics
+        );
+        let first = graph.action(graph.pictures()[0].producer).unwrap().record;
+        let mut hash = Sha256::new();
+        for (display, pts) in graph.displays().iter().zip([0, 40]) {
+            let trigger = graph.action(display.trigger).unwrap().record;
+            assert_eq!(s.nearest_keyframe_before(trigger), None);
+            assert_eq!(s.nearest_restart_before(trigger), Some(first));
+            let pic = ready(playback().video().decode_selection(
+                &s,
+                trigger,
+                VideoSelection::Display(display.id),
+                || false,
+            ));
+            assert_eq!(pic.pts_ms, pts);
+            for plane in pic.planes.as_u8().unwrap() {
+                hash.update(plane);
+            }
+        }
+        assert_eq!(
+            format!("{:x}", hash.finalize()),
+            "96cd91f45f2a5aaee7624926f6dd506e307fd80a9bd6d72e186797c906457087"
+        );
+    }
+}
+
+#[test]
 fn open_key_with_leading_samples_replays_with_both_parameter_sources() {
     use analyzer_inputs::{MovieInventory, TrackId};
     use sha2::{Digest, Sha256};

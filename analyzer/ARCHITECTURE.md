@@ -1102,8 +1102,12 @@ and preserves a missing or unverifiable dependency at the requested depth.
   reference-distance rules. Open-loop keys retain leading references for
   tile groups, TIP and explicit redisplays across temporal and embedded
   layers. The first regular unit retires references not refreshed or
-  imported by the open key. Each stream can enter at an open key
-  with all required headers and no earlier long-term references (§7.4.4).
+  imported by the open key. A fresh stream can start reconstruction at
+  an open key or a [random access switch](../codec/av2/tests/decode/switch.rs)
+  with all required headers and an empty long-term reference list (§§7.4.4–5).
+  A declared key must be available even if only a later picture uses it.
+  Only the open key starts leading-picture suppression. Neither entry
+  promotes the sample to a closed key.
   The assembler tracks entry per logical stream across X identifier changes.
   A new stream can skip its leading pictures while an existing stream uses
   its references. A shared restart requires every active stream to restart

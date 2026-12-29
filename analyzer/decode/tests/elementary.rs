@@ -293,6 +293,59 @@ fn reordered_vvenc_emits_delayed_b_pictures_only_at_observed_output_points() {
 }
 
 #[test]
+fn av2_ras_entry_replays_without_turning_a_switch_into_a_closed_key() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+    let bare = &include_bytes!("../../../codec/av2/tests/data/avm-ras-start.obu")[115..];
+    let raw = Bytes::from_static(bare);
+    let s = open("switch.obu", raw.clone());
+    let graph = s.presentation();
+    assert_eq!(graph.pictures().len(), 2);
+    assert_eq!(graph.displays().len(), 2);
+    let first = graph.action(graph.pictures()[0].producer).unwrap().record;
+    let mut cursor = playback().video();
+    let mut hash = Sha256::new();
+    for (i, event) in graph.displays().iter().enumerate() {
+        let trigger = graph.action(event.trigger).unwrap().record;
+        assert_eq!(s.nearest_keyframe_before(trigger), None);
+        assert_eq!(s.nearest_restart_before(trigger), Some(first));
+        let selection = VideoSelection::Display(event.id);
+        let hot = ready(cursor.decode_selection(&s, trigger, selection, || false));
+        let cold = ready(
+            playback()
+                .video()
+                .decode_selection(&s, trigger, selection, || false),
+        );
+        assert_eq!(hot.planes.as_u8(), cold.planes.as_u8());
+        for plane in hot.planes.as_u8().unwrap() {
+            hash.update(plane);
+        }
+        let record = graph.action(graph.pictures()[i].producer).unwrap().record;
+        let uses = cursor.scan_pictures(&s, record, || false).unwrap().unwrap();
+        assert_eq!(uses.len(), 1);
+        assert_eq!(uses[0].picture, graph.pictures()[i].id);
+        let expected = graph.pictures().iter().take(i).map(|p| p.id);
+        assert!(uses[0].references.iter().copied().eq(expected));
+    }
+    assert_eq!(
+        format!("{:x}", hash.finalize()),
+        "96cd91f45f2a5aaee7624926f6dd506e307fd80a9bd6d72e186797c906457087"
+    );
+    assert!(
+        InputOptions::default()
+            .with_av2_complete_stream()
+            .open_source(ByteSource::from_bytes("switch.obu", raw), formats::AV2_OBU)
+            .is_err()
+    );
+    let retained = &include_bytes!("../../../codec/av2/tests/data/avm-ras-retained.obu")[115..];
+    let incomplete = open("missing.obu", Bytes::from_static(retained));
+    let view = incomplete.presentation();
+    for picture in view.pictures() {
+        let record = view.action(picture.producer).unwrap().record;
+        assert_eq!(incomplete.nearest_restart_before(record), None);
+    }
+}
+
+#[test]
 fn av2_an_open_start_is_a_replay_candidate_without_becoming_a_closed_key() {
     use analyzer_inputs::{ByteSource, InputOptions, formats};
     let data = &include_bytes!("../../../codec/av2/tests/data/avm-fwd.obu")[300..];
