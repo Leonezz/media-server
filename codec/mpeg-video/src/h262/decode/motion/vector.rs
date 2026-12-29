@@ -1,5 +1,5 @@
 //! Motion vector decoding in half-sample units (H.262 §7.6.3).
-use super::super::grid::Parity;
+use crate::raster::Parity;
 use crate::{
     VideoError, VideoResult,
     h262::{

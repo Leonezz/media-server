@@ -5,7 +5,10 @@ mod codepoint;
 mod dc;
 mod error;
 pub mod h262;
+mod raster;
 mod start;
+#[cfg(feature = "decode")]
+mod transform;
 pub mod visual;
 
 pub use error::{VideoError, VideoResult};

@@ -8,8 +8,8 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::{
     Plane, Quantisers, ResidualSlice,
-    grid::{Address, Image},
     motion::Predictors,
+    prediction,
     references::{History, References},
 };
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
         access::{AccessUnit, Configuration, Parameters, Picture},
         codes::PictureType,
     },
+    raster::{Address, Image},
 };
 
 /// One picture's coding flags and display-order reference. Low-delay
@@ -268,7 +269,9 @@ impl Picture<'_> {
                     };
                     predictors
                         .skipped(self.header.picture_coding_type)
-                        .and_then(|motion| image.predict(at, refs, motion))
+                        .and_then(|motion| {
+                            prediction::predict(&mut image.macroblock(at)?, refs, motion)
+                        })
                         .ctx(VideoError::Macroblock, |e| {
                             frame!("mpeg_video.prediction", row, column = col)
                                 .with_reason(e.diagnostic())
@@ -279,13 +282,22 @@ impl Picture<'_> {
                     row,
                     column,
                 };
+                let mut target = image.macroblock(address)?;
                 predictors
                     .coded(mb)
-                    .and_then(|motion| image.predict(address, refs, motion))
+                    .and_then(|motion| prediction::predict(&mut target, refs, motion))
                     .ctx(VideoError::Macroblock, |e| {
                         frame!("mpeg_video.prediction", row, column).with_reason(e.diagnostic())
                     })?;
-                image.write(address, mb.dct_type.unwrap_or(false), blocks);
+                for block in blocks {
+                    let index = block.index();
+                    target
+                        .add_block(mb.dct_type.unwrap_or(false), index, block.samples())
+                        .ctx(VideoError::Block, |e| {
+                            frame!("mpeg_video.block", row, column, index)
+                                .with_reason(e.diagnostic())
+                        })?;
+                }
                 next = current + 1;
             }
         }

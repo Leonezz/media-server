@@ -4,7 +4,7 @@ mod vector;
 
 use std::fmt;
 
-use super::grid::{Parity, Scan};
+use crate::raster::{Parity, Scan};
 use crate::{
     VideoError, VideoResult,
     error::invalid,
