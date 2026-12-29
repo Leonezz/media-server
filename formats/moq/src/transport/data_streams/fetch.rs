@@ -714,11 +714,11 @@ impl ObjectFlags {
     const PROPERTIES: u8 = 0x20;
     const DATAGRAM: u8 = 0x40;
 
-    fn read<C: ByteCursor>(cursor: &mut C, width: usize) -> MoqFormatResult<Self> {
+    fn read<C: ByteCursor>(cursor: &mut C, code: (u64, usize)) -> MoqFormatResult<Self> {
         let f = &Self::F;
         read_flags(
             cursor,
-            width,
+            code,
             ObjectWire::F.serialization_flags,
             f.vi64_prefix,
             |b| {
@@ -793,8 +793,7 @@ impl ObjectHeader {
 impl FetchStreamState {
     fn read_header<C: ByteCursor>(&self, cursor: &mut C) -> MoqFormatResult<Header> {
         let f = &ObjectWire::F;
-        let Some((_, width)) = super::peek_type(cursor).filter(|(value, _)| *value < END_OF_GROUP)
-        else {
+        let Some(code) = super::peek_type(cursor).filter(|(value, _)| *value < END_OF_GROUP) else {
             // Includes incomplete vi64s: the cursor retains their exact diagnostic span.
             let indicator = cursor
                 .try_map_vi64(f.serialization_flags, |code| {
@@ -822,7 +821,7 @@ impl FetchStreamState {
             return Ok(Header::Indicator(record));
         };
 
-        let flags = ObjectFlags::read(cursor, width)?;
+        let flags = ObjectFlags::read(cursor, code)?;
         let invalid_flags = |e| cursor.field_error(f.serialization_flags, e);
         self.validate_flags(&flags).map_err(invalid_flags)?;
         let previous = self.previous.location();

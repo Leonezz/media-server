@@ -348,18 +348,7 @@ impl WireInspect for ElementHeader {
 impl ElementHeader {
     pub(crate) fn read<C: ByteCursor>(c: &mut C, max_size_width: u8) -> Result<Self> {
         let f = Self::F;
-        let id = vint::read(c, f.id, 4, |integer| {
-            let bits = integer.data_bits();
-            let v = integer.data;
-            let marker = 1u64 << bits;
-            let id = marker | v;
-            // One-byte ID 0x80 is legal. All-ones data is reserved at
-            // every width, so 0x407f is the shortest encoding of 127.
-            if v == marker - 1 || (bits > 7 && v < (marker >> 7) - 1) {
-                return Err(MatroskaError::ElementId { id: id as u32 });
-            }
-            Ok(id)
-        })? as u32;
+        let id = vint::read_id(c, f.id)?;
         let mut unknown = false;
         let size = vint::read(c, f.size, max_size_width, |integer| {
             let v = integer.data;

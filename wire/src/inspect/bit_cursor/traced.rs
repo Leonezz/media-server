@@ -546,6 +546,12 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
     }
 
+    fn record_scope_uint(&mut self, field: FieldSpec, value: u64) {
+        if !self.silent {
+            self.builder.record_scope_uint(field, value);
+        }
+    }
+
     fn computed<F>(&mut self, spec: ComputedSpec, f: F)
     where
         F: FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),

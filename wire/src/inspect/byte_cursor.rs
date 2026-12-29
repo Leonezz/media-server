@@ -1270,6 +1270,54 @@ mod tests {
     }
 
     #[test]
+    fn split_codes_keep_their_children_and_cannot_label_another_scope() {
+        use crate::{BitCoding, BitHit};
+
+        fn parse(c: &mut impl ByteCursor) -> WireCodecResult<u64> {
+            let f = Packet::F;
+            c.msb_fields::<1, _, _, WireCodecError, _>(f.byte, |b| {
+                b.record_scope_uint(f.byte, 0xff); // No children yet.
+                let hi = b.bits(f.other, 3)?;
+                let lo = b.scope(f.group, |nested| {
+                    let lo = nested.bits(f.byte, 5)?;
+                    nested.record_scope_uint(f.byte, lo); // An ancestor is not the active scope.
+                    Ok::<_, WireCodecError>(lo)
+                })?;
+                let value = (hi << 5) | lo;
+                b.record_scope_uint(f.other, hi); // The same descriptor as a child.
+                b.record_scope_uint(f.byte, value);
+                Ok(value)
+            })
+        }
+
+        let input = Bytes::from_static(&[0xa6, 0x3f]);
+        let mut plain = ByteReader::from_bytes(input.clone());
+        let mut traced = InspectByteReader::new_root(Packet::SCHEMA.root, input);
+        let result = parse(&mut traced);
+        let (report, rest) = traced.finish_prefix(result);
+        assert_eq!(report.parsed.unwrap(), parse(&mut plain).unwrap());
+        assert_eq!(rest, plain.into_inner());
+        let tree = report.tree;
+        assert_eq!(tree.nodes.len(), 5);
+        let code = tree.find_by_path("byte").unwrap();
+        assert_eq!(code.coding, BitCoding::Group);
+        assert_eq!(code.value, SyntaxValue::UInt(0xa6));
+        assert_eq!(code.span.byte_range(), 0..1);
+        assert_eq!(
+            tree.find_by_path("byte.group").unwrap().value,
+            SyntaxValue::Group
+        );
+        for (name, start, raw) in [("byte.other", 0, 5), ("byte.group.byte", 3, 6)] {
+            let part = tree.find_by_path(name).unwrap();
+            assert_eq!(part.value, SyntaxValue::UInt(raw));
+            assert_eq!(
+                tree.node_at_bit(BitPos::new(0, start)),
+                BitHit::Node(part.id)
+            );
+        }
+    }
+
+    #[test]
     fn annotations_are_lazy_and_scoped_to_a_successful_read() {
         let f = Packet::F;
         let mut plain = ByteReader::from_slice(&[1]);
