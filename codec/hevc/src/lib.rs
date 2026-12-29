@@ -190,7 +190,13 @@ mod tests {
             (0x7c, 9, 0x19, false),
             (0x7e, 1, 0x19, false),
         ] {
-            let data = [ty, second, prefix, 8, 9, 8, 0x40, 0, 0, 3, 1, 0x80];
+            // Independent profile 8.1 mapping-only RPU, including two escapes.
+            let data = [
+                ty, second, prefix, 0x08, 0x09, 0x08, 0x40, 0x61, 0x36, 0x50, 0x4f, 0x00, 0x3f,
+                0xf8, 0x01, 0xff, 0xc0, 0x0f, 0xff, 0xd0, 0x00, 0x00, 0x08, 0x00, 0x00, 0x06, 0x80,
+                0x00, 0x00, 0x40, 0x00, 0x00, 0x34, 0x00, 0x00, 0x03, 0x02, 0x00, 0x00, 0x03, 0x00,
+                0xa6, 0x20, 0x6a, 0x4a, 0x80,
+            ];
             let report = HevcNalUnit::inspect_slice(&data);
             assert_eq!(
                 report.parsed.unwrap(),
@@ -212,17 +218,29 @@ mod tests {
             if let Some(kind) = kind {
                 assert_eq!(kind.value, SyntaxValue::UInt(2));
                 assert_eq!(kind.span.start, BitPos::from_byte(3));
-                assert_eq!(tree.ebsp_escapes, vec![9]);
+                assert_eq!(tree.ebsp_escapes, vec![35, 39]);
                 assert!(matches!(
-                    tree.node_at_bit(BitPos::new(9, 0)),
-                    BitHit::EmulationPreventionByte { byte: 9, .. }
+                    tree.node_at_bit(BitPos::new(35, 0)),
+                    BitHit::EmulationPreventionByte { byte: 35, .. }
                 ));
-                let rest = tree.find_by_path("rpu_payload_and_trailer").unwrap();
-                assert_eq!(rest.span.start, BitPos::new(6, 2));
-                assert_eq!(rest.span.end, BitPos::from_byte(data.len()));
-                assert_eq!(rest.span.effective_bits, 38);
+                let crc = tree.find_by_path("rpu_data_crc32").unwrap();
+                assert_eq!(crc.span.start, BitPos::new(41, 0));
+                assert_eq!(crc.span.end, BitPos::from_byte(data.len() - 1));
+                assert_eq!(crc.value, SyntaxValue::UInt(0xa6206a4a));
+                assert_eq!(tree.node_at_bit(crc.span.start), BitHit::Node(crc.id));
+
+                let padded = [&data[..], &[0, 0, 3]].concat();
+                let report = HevcNalUnit::inspect_slice(&padded);
+                assert_eq!(
+                    report.parsed.unwrap(),
+                    HevcNalUnit::decode_exact(&padded[..]).unwrap()
+                );
+                let outer = report.tree.find_by_path("ebsp_payload").unwrap();
+                assert_eq!(outer.span.end, BitPos::from_byte(padded.len()));
+                assert_eq!(outer.span.effective_bits, 352);
+                assert_eq!(report.tree.ebsp_escapes, [35, 39, 48]);
                 assert!(
-                    matches!(tree.node_at_bit(BitPos::new(6,2)),BitHit::Node(id) if id==rest.id)
+                    matches!(report.tree.node_at_bit(BitPos::from_byte(48)), BitHit::EmulationPreventionByte { byte: found,.. } if found == 48)
                 );
             }
         }
