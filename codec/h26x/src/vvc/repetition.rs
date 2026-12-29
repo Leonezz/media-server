@@ -121,6 +121,14 @@ impl VvcSeiMessages {
                 Period::Kept(self.messages.len())
             });
         }
+        // An invalid first SLI must not borrow the next message's fields.
+        if header.kind == nesting::SUBPICTURE_LEVEL_INFO && self.first_sli.is_none() {
+            let summary = match data {
+                SeiData::Codec(VvcSeiPayload::SubpictureLevelInfo(v)) => Some(v.summary()),
+                _ => None,
+            };
+            self.first_sli = Some((offset, summary));
+        }
         let duis = self.duis.record(header, offset, data, omitted);
         // The only container, scalable nesting (133), is itself in the list.
         if !constrained(header.kind) {
@@ -219,6 +227,7 @@ struct Selection {
 struct OlsSelection {
     bp: Option<Arc<VvcBufferingPeriod>>,
     pt: Option<super::VvcPictureTimingPayload>,
+    sli: Option<(u32, Option<super::VvcSubpictureLevelSummary>)>,
     duis: Range<u32>,
     children: Range<u32>,
     timing: nesting::Timing,
@@ -259,6 +268,7 @@ impl Selections {
             self.ols.push(OlsSelection {
                 bp,
                 pt: sn.nested.first_pt,
+                sli: sn.nested.first_sli,
                 duis,
                 children,
                 timing: sn.nested.timing,
@@ -303,6 +313,9 @@ pub struct VvcSeiTimingGroup<'a> {
     /// First PT payload, including details past the retention budget.
     /// Check D.2.2 byte agreement before interpreting it for the group.
     pub picture_timing: Option<super::VvcPictureTimingPayload>,
+    /// First SLI's logical RBSP offset and its summary, even past the detail
+    /// budget. An invalid payload has an offset but no usable summary.
+    pub subpicture_level: Option<(u32, Option<super::VvcSubpictureLevelSummary>)>,
     /// None for direct timing associated with the CVS by D.2.2.
     pub ols_indices: Option<&'a [u16]>,
     /// Empty indicates all subpictures of the targeted OLSs.
@@ -343,6 +356,7 @@ impl VvcSeiMessages {
         let direct = self.timing.any().then_some(VvcSeiTimingGroup {
             buffering_period: self.buffering_period(),
             picture_timing: self.first_pt,
+            subpicture_level: self.first_sli,
             timing: self.timing,
             ols_indices: None,
             subpicture_ids: &[],
@@ -357,6 +371,7 @@ impl VvcSeiMessages {
             Some(VvcSeiTimingGroup {
                 buffering_period: sn.nested.buffering_period(),
                 picture_timing: sn.nested.first_pt,
+                subpicture_level: sn.nested.first_sli,
                 timing: sn.nested.timing,
                 ols_indices: Some(sn.ols_indices()?),
                 subpicture_ids: sn.subpicture_ids().unwrap_or_default(),
@@ -391,6 +406,7 @@ impl VvcSeiMessages {
                 VvcSeiTimingGroup {
                     buffering_period: s.bp.as_deref(),
                     picture_timing: s.pt,
+                    subpicture_level: s.sli,
                     timing: s.timing,
                     ols_indices: Some(ids),
                     subpicture_ids: &all[s.subpictures.start as usize..s.subpictures.end as usize],

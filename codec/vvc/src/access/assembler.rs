@@ -16,7 +16,7 @@ mod layered;
 mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 pub(super) use repetition::{
-    AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, PuSei, TimingOls,
+    AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, PuSei, SliLayer, TimingOls,
 };
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
@@ -897,6 +897,15 @@ impl<T> VvcAccessUnitAssembler<T> {
                         }
                     }
                 }
+            }
+            if let Err((_, error)) = contents.finish() {
+                let (_, tag) = self
+                    .units
+                    .iter()
+                    .find(|(n, _)| !n.must_discard() && n.header().nal_unit_type.is_vcl())
+                    .expect("picture has VCL");
+                at(tag);
+                return Err(error);
             }
             if let Err((i, error)) = self.declarations.check(&self.units, start) {
                 at(&self.units[i].1);

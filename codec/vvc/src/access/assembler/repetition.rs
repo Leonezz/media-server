@@ -4,7 +4,7 @@
 mod declarations;
 mod timing;
 pub(in crate::access) use declarations::CvsDeclarations;
-pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, TimingOls};
+pub(in crate::access) use timing::{BpLimits, BpPictures, CvsBuffering, SliLayer, TimingOls};
 
 use crate::{
     VvcCodecError, VvcCodecResult, VvcNalUnit, VvcSyntax, access::VvcPictureTimingContext,
@@ -282,6 +282,10 @@ impl<'a> AuSei<'a> {
     pub(in crate::access) fn with_max_ctbs(mut self, max_ctbs: u64) -> Self {
         self.timing.max_ctbs = max_ctbs;
         self
+    }
+
+    pub(in crate::access) fn finish(self) -> Result<(), (crate::VvcLayerId, VvcCodecError)> {
+        self.timing.finish()
     }
 
     pub(in crate::access) fn observe_vcl(&mut self, h: crate::VvcNaluHeader, delayed_gdr: bool) {

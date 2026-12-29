@@ -5,9 +5,11 @@ mod buffering;
 mod du;
 mod operation;
 mod picture;
+mod subpicture;
 pub(in crate::access) use buffering::{BpLimits, CvsBuffering};
 pub(in crate::access) use operation::BpPictures;
 use operation::VpsHrd;
+pub(in crate::access) use subpicture::SliLayer;
 
 use super::{Content, MAX_IDENTICAL, Scope, payload, rbsp};
 use crate::{
@@ -22,6 +24,8 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ols {
     layers: u64,
+    outputs: u64,
+    level: Option<u8>,
     ordinary: [u64; MAX_TEMPORAL_ID as usize + 1],
     class: u16,
     hrd_index: Option<u8>,
@@ -58,11 +62,15 @@ impl TimingOls {
                     .entry(ols.sublayers.as_slice())
                     .or_insert(index as u16);
                 let mut layers = 0;
+                let mut outputs = 0;
                 let mut ordinary = [0; MAX_TEMPORAL_ID as usize + 1];
                 for (i, need) in ols.sublayers.iter().enumerate() {
                     if let Some(need) = need {
                         let layer = 1u64 << video.layer_id(i).expect("VPS layer index").get();
                         layers |= layer;
+                        if ols.vps_ols_output_layer_flag[i] {
+                            outputs |= layer;
+                        }
                         for mask in &mut ordinary[..usize::from(*need)] {
                             *mask |= layer;
                         }
@@ -70,6 +78,8 @@ impl TimingOls {
                 }
                 Ols {
                     layers,
+                    outputs,
+                    level: video.profile_for_ols(index).map(|p| p.general_level_idc),
                     ordinary,
                     class,
                     hrd_index: ols.vps_ols_timing_hrd_idx,
@@ -237,7 +247,10 @@ impl<'a> AuTiming<'a> {
 
     pub(super) fn bind(&mut self, cvs: &'a mut CvsBuffering, start: bool, sps: BpLimits) {
         if start {
-            *cvs = CvsBuffering::default();
+            cvs.restart();
+        }
+        if let Some(layers) = self.layers {
+            cvs.sli.begin(self.map, layers, start);
         }
         self.cvs = Some(cvs);
         if let Some(video) = &mut self.limits {
@@ -245,6 +258,18 @@ impl<'a> AuTiming<'a> {
         } else {
             self.limits = Some(sps);
         }
+    }
+
+    pub(super) fn finish(mut self) -> Result<(), (crate::VvcLayerId, VvcCodecError)> {
+        if let (Some(cvs), Some(layers), Some(limits)) = (self.cvs, self.layers, self.limits) {
+            cvs.sli.finish(&mut subpicture::Scope {
+                map: self.map,
+                layers,
+                limits,
+                pictures: self.pictures.as_mut(),
+            })?;
+        }
+        Ok(())
     }
 
     pub(super) fn vcl(&mut self, h: VvcNaluHeader, delayed_gdr: bool) {
@@ -328,12 +353,18 @@ impl<'a> AuTiming<'a> {
                 .decoding_units()
                 .map(|r| r.map(|(h, offset, info)| (h, offset, Some(info.dui_decoding_unit_idx))));
             let mut pt = None;
+            let mut sli = None;
             for (i, record) in regular.chain(duis).enumerate() {
                 let (header, offset, index) = record?;
                 if i != 0 {
                     content.charge(work)?;
                 }
                 let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
+                if let Some((start, summary)) = group.subpicture_level
+                    && start == offset
+                {
+                    sli = Some((data.clone(), summary));
+                }
                 let value = content.intern(header.kind, data);
                 if let Some(source) = group.picture_timing
                     && source.rbsp_offset() == offset
@@ -380,6 +411,33 @@ impl<'a> AuTiming<'a> {
             }
             // D.2.2 has established byte agreement within this group.
             // Invalid optional payloads keep their local diagnostic.
+            if let (Some((data, summary)), Some(limits)) = (sli, self.limits) {
+                if let (Some(cvs), Some(layers)) = (self.cvs.as_deref_mut(), self.layers) {
+                    cvs.sli.observe(
+                        &mut subpicture::Scope {
+                            map: self.map,
+                            layers,
+                            limits,
+                            pictures: self.pictures.as_mut(),
+                        },
+                        ids,
+                        self.single,
+                        data,
+                        summary,
+                    )?;
+                } else if let Some(summary) = summary {
+                    // Raw extraction has the VPS, but no trustworthy SPS
+                    // activation or cross-AU presence history.
+                    for &id in ids {
+                        let ols = self
+                            .map
+                            .entries
+                            .as_ref()
+                            .and_then(|v| v.get(usize::from(id)));
+                        subpicture::check_parameters(limits, ols, summary)?;
+                    }
+                }
+            }
             if let Some(bp) = group.buffering_period {
                 if let Some(limits) = self.limits {
                     limits.check(bp)?;

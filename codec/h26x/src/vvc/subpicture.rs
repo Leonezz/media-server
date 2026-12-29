@@ -145,7 +145,35 @@ pub struct VvcSubpictureLevelInfo {
     pub sublayers: Vec<Vec<VvcSubpictureLevel>>,
 }
 
+/// D.7.2 facts needed after optional SEI details have been discarded.
+/// The rows and per-subpicture fraction vectors stay in the original message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcSubpictureLevelSummary {
+    pub sli_max_sublayers_minus1: u8,
+    /// Number of fractions per row, absent for an implicit layout.
+    pub explicit_subpictures: Option<u16>,
+    /// The first reference level is identical across all signalled rows.
+    pub general_level_idc: VvcLevelIdc,
+    /// At least one signalled level allocates capacity to single-subpicture layers.
+    pub nonzero_single_layer_fraction: bool,
+}
+
 impl VvcSubpictureLevelInfo {
+    pub(super) fn summary(&self) -> VvcSubpictureLevelSummary {
+        let first = &self.sublayers[0][0];
+        let count = first.sli_ref_level_fraction_minus1.len() as u16;
+        VvcSubpictureLevelSummary {
+            sli_max_sublayers_minus1: self.sli_max_sublayers_minus1,
+            explicit_subpictures: (count != 0).then_some(count),
+            general_level_idc: first.sli_ref_level_idc,
+            nonzero_single_layer_fraction: self
+                .sublayers
+                .iter()
+                .flatten()
+                .any(|r| r.sli_non_subpic_layers_fraction != 0),
+        }
+    }
+
     /// D.7.2 copies a missing lower sublayer from its nearest higher row.
     pub fn levels_for(&self, tid: u8) -> Option<&[VvcSubpictureLevel]> {
         if tid > self.sli_max_sublayers_minus1 {

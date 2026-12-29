@@ -3,8 +3,8 @@
 use super::{
     VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
-        AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, PuSei, TimingOls, aud_unit,
-        check_after_ph, check_au_size, check_aud, check_non_vcl_header, check_pu_order,
+        AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, PuSei, SliLayer, TimingOls,
+        aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header, check_pu_order,
         pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
@@ -29,7 +29,6 @@ struct LayerOrder {
 #[derive(Clone, Copy)]
 struct Picture {
     ctbs: u64,
-    single_subpicture: bool,
     layer: VvcLayerId,
     lsb: u16,
     poc: i32,
@@ -41,6 +40,7 @@ struct Picture {
 
 #[derive(Clone)]
 pub(super) struct SpsTiming {
+    pub sli: SliLayer,
     pub hrd: Option<Arc<VvcTimingHrd>>,
     pub field_seq: bool,
     pub zero_dpb: bool,
@@ -48,7 +48,6 @@ pub(super) struct SpsTiming {
 
 struct SpsSyntax {
     order: OrderSyntax,
-    single_subpicture: bool,
     limits: BpLimits,
     timing: SpsTiming,
 }
@@ -58,7 +57,6 @@ pub(super) struct PhysicalPu {
     pub max_tid: u8,
     pub not_discardable: bool,
     pub ctbs: u64,
-    single_subpicture: bool,
     pub start: usize,
     sps_updates: SpsUpdates,
     pub layer: VvcLayerId,
@@ -224,7 +222,7 @@ impl SourceSequence {
         })?;
         let single = pictures
             .iter()
-            .filter(|pu| pu.single_subpicture)
+            .filter(|pu| pu.timing.sli.count == 1)
             .fold(0, |m, pu| m | bit(pu.layer));
         let mut timing = PtIndex::default();
         let mut contents = AuSei::new(
@@ -274,6 +272,10 @@ impl SourceSequence {
                     );
                 }
             }
+        }
+        if let Err((layer, error)) = contents.finish() {
+            at(vcl(layer));
+            return Err(error);
         }
         if let Err((i, error)) = self.declarations.check(&units, starts_cvs) {
             at(&units[i].1);
@@ -671,7 +673,6 @@ impl<T> VvcAccessUnitSplitter<T> {
                         max_tid: video.max_tid,
                         not_discardable: false,
                         ctbs: picture.ctbs,
-                        single_subpicture: picture.single_subpicture,
                         sps_updates: self.sets.sps_updates,
                         start: if self.pictures.is_some() {
                             self.candidate
@@ -847,12 +848,9 @@ impl<T> VvcAccessUnitSplitter<T> {
                 self.same_timing |= sequence.common_picture_timing();
                 slot.insert(SpsSyntax {
                     order: OrderSyntax::new(&sequence),
-                    single_subpicture: sequence
-                        .subpictures
-                        .as_ref()
-                        .is_none_or(|layout| layout.regions.len() == 1),
                     limits: BpLimits::sequence(&sequence),
                     timing: SpsTiming {
+                        sli: SliLayer::sequence(&sequence),
                         field_seq: sequence.sps_field_seq_flag,
                         zero_dpb: sequence
                             .dpb_parameters
@@ -912,7 +910,6 @@ impl<T> VvcAccessUnitSplitter<T> {
         Ok((
             Picture {
                 ctbs: pic_size_in_ctbs(prefix, pps),
-                single_subpicture: bound.single_subpicture,
                 layer,
                 lsb,
                 poc,

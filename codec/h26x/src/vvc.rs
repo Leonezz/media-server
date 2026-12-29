@@ -6,7 +6,9 @@ const MAX_SUBLAYERS: usize = 7; // §7.4.3.3 vps_max_sublayers_minus1
 const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
 
 mod subpicture;
-pub use subpicture::{VvcLevelIdc, VvcSubpictureLevel, VvcSubpictureLevelInfo};
+pub use subpicture::{
+    VvcLevelIdc, VvcSubpictureLevel, VvcSubpictureLevelInfo, VvcSubpictureLevelSummary,
+};
 mod buffering;
 pub use buffering::{VvcBufferingPeriod, VvcDuHrd, VvcInitialCpb};
 mod dui;
@@ -70,6 +72,7 @@ pub struct VvcSeiMessages {
     duis: dui::Index,
     first_bp: Option<repetition::Period>,
     first_pt: Option<VvcPictureTimingPayload>,
+    first_sli: Option<(u32, Option<VvcSubpictureLevelSummary>)>,
     targeted_ids: usize,
     omitted_targets: Option<Box<repetition::Selections>>,
     fillers: [Option<(SeiPayload, u32)>; 2],

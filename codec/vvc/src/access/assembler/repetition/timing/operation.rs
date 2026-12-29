@@ -1,9 +1,9 @@
 //! H.266 V4 D.3.2 checks that need a specific operation point. A BP
 //! carried by one layer can describe a different set of pictures.
 
-use super::{Ols, TimingOls, picture::Limits};
+use super::{Ols, SliLayer, TimingOls, picture::Limits};
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcNaluType,
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNaluType,
     access::{
         VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdSublayer, VvcSequenceHeader, VvcVideoParameters,
         VvcVpsTiming, assembler::Picture, layers::bit, splitter::PhysicalPu,
@@ -190,13 +190,44 @@ enum Source<'a> {
 pub(in crate::access) struct BpPictures<'a> {
     source: Source<'a>,
     projection: Option<Projection>,
+    single_level: Option<SliLayer>,
 }
 
 impl<'a> BpPictures<'a> {
+    pub(super) fn check_levels(
+        &mut self,
+        layers: u64,
+        ols: Option<&Ols>,
+        mut check: impl FnMut(VvcLayerId, SliLayer) -> VvcCodecResult<()>,
+    ) -> Result<(), (VvcLayerId, VvcCodecError)> {
+        let kept = self
+            .projection
+            .get_or_insert_with(|| self.source.project())
+            .kept(layers, ols);
+        match &self.source {
+            Source::Single(pic) => {
+                let layer = pic.header.nuh_layer_id;
+                if kept & bit(layer) != 0 {
+                    let sps = *self
+                        .single_level
+                        .get_or_insert_with(|| SliLayer::sequence(pic.config.sequence()));
+                    check(layer, sps).map_err(|e| (layer, e))?;
+                }
+            }
+            Source::Physical(pus) => {
+                for pu in pus.iter().filter(|p| bit(p.layer) & kept != 0) {
+                    check(pu.layer, pu.timing.sli).map_err(|e| (pu.layer, e))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::access::assembler) fn single(picture: &'a Picture) -> Self {
         Self {
             source: Source::Single(picture),
             projection: None,
+            single_level: None,
         }
     }
 
@@ -204,6 +235,7 @@ impl<'a> BpPictures<'a> {
         Self {
             source: Source::Physical(pictures),
             projection: None,
+            single_level: None,
         }
     }
 }

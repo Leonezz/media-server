@@ -23,6 +23,14 @@ fn subpicture_level_rows_keep_wire_order_and_physical_fraction_coordinates() {
     assert!(info.sli_cbr_constraint_flag && info.sli_sublayer_info_present_flag);
     assert_eq!(info.sli_max_sublayers_minus1, 1);
     assert_eq!(info.sublayers.len(), 2);
+    let group = sei.timing_groups().next().unwrap();
+    let (offset, summary) = group.subpicture_level.unwrap();
+    assert_eq!(offset, 2);
+    let summary = summary.unwrap();
+    assert!(summary.nonzero_single_layer_fraction);
+    assert_eq!(summary.general_level_idc, VvcLevelIdc::L4);
+    assert_eq!(summary.explicit_subpictures, Some(2));
+    assert_eq!(summary.sli_max_sublayers_minus1, 1);
     for (tid, level) in [(0, VvcLevelIdc::L2), (1, VvcLevelIdc::L2_1)] {
         let row = info.levels_for(tid).unwrap();
         assert_eq!(row.len(), 2);
@@ -129,11 +137,42 @@ fn subpicture_level_errors_remain_inside_their_own_message() {
             "{data:?}"
         );
         assert_eq!(messages.messages[1].interpreted_bits, 32);
+        assert_eq!(
+            messages.timing_groups().next().unwrap().subpicture_level,
+            Some((2, None))
+        );
         assert!(
             tree.diagnostics
                 .iter()
                 .any(|d| tree.node_path(d.node_id).contains(name)),
             "{tree}"
         );
+    }
+}
+
+#[test]
+fn sli_binding_survives_omitted_message_and_wrapper_detail() {
+    for nested in [false, true] {
+        let mut body = if nested {
+            [133, 4, 0xb8, 130, 1, 0xc0].repeat(MAX_SEI_MESSAGES)
+        } else {
+            [130, 1, 0xc0].repeat(MAX_SEI_MESSAGES)
+        };
+        if nested {
+            body.extend([133, 7, 0xb8]);
+        }
+        let offset = body.len() as u32 + 2;
+        body.extend([203, 4, 1, 0, 0, 64, 0x80]);
+        let messages = plain(Prefix, &rbsp_vec_to_ebsp_bytes(body)).unwrap();
+        assert!(messages.omitted_messages > 0);
+        let group = messages.timing_groups().last().unwrap();
+        let (actual, summary) = group.subpicture_level.unwrap();
+        assert_eq!(actual, offset);
+        assert_eq!(group.ols_indices.is_some(), nested);
+        let summary = summary.unwrap();
+        assert_eq!(summary.explicit_subpictures, None);
+        assert_eq!(summary.sli_max_sublayers_minus1, 1);
+        assert_eq!(summary.general_level_idc, VvcLevelIdc::L4);
+        assert!(!summary.nonzero_single_layer_fraction);
     }
 }

@@ -23,7 +23,7 @@ pub use vvc::{
     VvcPtAlternative, VvcPtAlternativeCpb, VvcPtDecodingUnit, VvcPtDuCpb, VvcPtSublayer,
     VvcScalableNesting, VvcSei, VvcSeiDeclaration, VvcSeiIssue, VvcSeiManifest, VvcSeiMessages,
     VvcSeiPayload, VvcSeiPrefix, VvcSeiPrefixIndication, VvcSeiTiming, VvcSeiTimingGroup,
-    VvcSubpictureLevel, VvcSubpictureLevelInfo,
+    VvcSubpictureLevel, VvcSubpictureLevelInfo, VvcSubpictureLevelSummary,
 };
 
 use std::{borrow::Cow, ops::Range};

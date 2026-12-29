@@ -47,7 +47,8 @@ impl Layout {
 /// received for the following PU may already replace the same slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::access) struct BpLimits {
-    max_tid: u8,
+    pub(super) max_tid: u8,
+    pub(super) single_layer: bool,
     layout: Option<Layout>,
     conflicting: bool,
 }
@@ -57,6 +58,7 @@ impl BpLimits {
         Self {
             // §7.4.3.4 infers the VPS bound from the SPS for VPS ID zero.
             max_tid: sps.prefix.sps_max_sublayers_minus1,
+            single_layer: true,
             layout: sps
                 .timing_hrd
                 .as_ref()
@@ -68,6 +70,7 @@ impl BpLimits {
     pub(super) fn video(vps: &VvcVideoParameters) -> Self {
         Self {
             max_tid: vps.prefix.vps_max_sublayers_minus1,
+            single_layer: vps.prefix.vps_max_layers_minus1 == 0,
             layout: vps
                 .general_timing_hrd
                 .as_ref()
@@ -207,9 +210,17 @@ pub(in crate::access) struct CvsBuffering {
     widths: Option<[u8; 5]>,
     schedules: Option<Arc<Sums>>,
     pub(super) pt: super::picture::History,
+    pub(super) sli: super::subpicture::History,
 }
 
 impl CvsBuffering {
+    pub(super) fn restart(&mut self) {
+        *self = Self {
+            sli: std::mem::take(&mut self.sli),
+            ..Self::default()
+        };
+    }
+
     pub(super) fn observe(
         &mut self,
         bp: &VvcBufferingPeriod,
