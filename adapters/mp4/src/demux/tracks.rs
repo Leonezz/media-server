@@ -73,6 +73,14 @@ struct SampleContext<'a> {
     inspection: Option<&'a mut SampleEvidence>,
 }
 
+// A decoder can be replaced after loss or a change of description.
+// The transport binding belongs to the whole initialized track.
+#[derive(Clone, Copy, Default)]
+struct Av2TrackBinding {
+    constraint: crate::av2::SequenceConstraint,
+    xlayer_id: Option<u8>,
+}
+
 // Description tables are shared with a pending fragment. Confirming the first
 // self-describing audio sample uses copy-on-write so rejection can roll back.
 #[derive(Clone)]
@@ -93,7 +101,7 @@ struct SelectedTrack {
     effective_video: Option<Arc<VideoConfig>>,
     parameters: Option<InbandParameterSets>,
     av2: Option<Box<crate::av2::TransportDecoder>>,
-    av2_constraint: crate::av2::SequenceConstraint,
+    av2_binding: Av2TrackBinding,
     edit: Result<Option<PresentationEdit>, crate::timeline::MediaEditError>,
     frag: TrackFragmentDefaults,
 }
@@ -201,7 +209,7 @@ impl SelectedTrack {
                 trak.tkhd.track_id
             )));
         }
-        state.av2_constraint = av2_constraint;
+        state.av2_binding.constraint = av2_constraint;
         Ok(state)
     }
 
@@ -282,7 +290,7 @@ impl SelectedTrack {
             effective_video: None,
             parameters: None,
             av2: None,
-            av2_constraint: Default::default(),
+            av2_binding: Default::default(),
             edit,
             frag,
         }
@@ -578,6 +586,7 @@ impl SelectedTrack {
             MediaFrameTimestamp::new(pts_ns, dts_ns).with_decode_duration_ns(duration)
         };
         let mut emit_config = changed && !matches!(desc, DecodedTrackConfig::Subtitle { .. });
+        let mut binding = self.av2_binding;
         let frames = match desc {
             DecodedTrackConfig::Av2 {
                 config,
@@ -621,6 +630,10 @@ impl SelectedTrack {
                     // same validation as file-only descriptions in the analyzer.
                     if context.inspection.is_none() {
                         crate::av2::validate_av2_sample_clock(&unit, sample.clock)?;
+                        let x = unit.frames()[0].header().xlayer_id();
+                        if binding.xlayer_id.replace(x).is_some_and(|old| old != x) {
+                            return Err(Mp4AdapterError::VideoConfigurationChanged);
+                        }
                     }
                     if let Err(error) =
                         crate::track::validate_av2_sample_dimensions(&unit, *width, *height)
@@ -631,17 +644,17 @@ impl SelectedTrack {
                         evidence.visual_error = Some(Box::new(error));
                     }
                     let unit = crate::av2::apply_content(unit, *content, *has_nclx)?;
-                    let mut constraint = self.av2_constraint;
                     // §3.3.5 also covers a zero trex default with no trun
                     // override. The non-sync bit is clear in that case.
-                    if matches!(constraint, crate::av2::SequenceConstraint::Cmaf(_))
+                    if matches!(binding.constraint, crate::av2::SequenceConstraint::Cmaf(_))
                         && ((changed && !unit.is_closed_random_access())
                             || sample.is_sync != unit.is_closed_random_access())
                     {
                         return Err(Mp4AdapterError::Av2SyncMismatch);
                     }
-                    constraint.observe(unit.obus().iter().map(|record| &record.obu))?;
-                    self.av2_constraint = constraint;
+                    binding
+                        .constraint
+                        .observe(unit.obus().iter().map(|record| &record.obu))?;
                     Ok(unit)
                 };
                 let unit = decode().ctx(Mp4AdapterError::DecodeVideoSample, |e| {
@@ -843,7 +856,9 @@ impl SelectedTrack {
                 }],
             },
         };
-        Ok((self.finish_description(slot, emit_config, dts_ns)?, frames))
+        let config = self.finish_description(slot, emit_config, dts_ns)?;
+        self.av2_binding = binding;
+        Ok((config, frames))
     }
 
     fn activate_av2(&mut self, unit: &Av2TemporalUnit, changed: bool) -> Mp4AdapterResult<bool> {

@@ -166,7 +166,9 @@ impl SequenceConstraint {
 }
 
 /// Return the common decoder configuration of a complete transport sample.
-/// All temporal and embedded layers travel together. A single MediaFrame
+/// All temporal and embedded layers of one fixed X travel together.
+/// AV2-ISOBMFF §2.1 counts distinct non-global identifiers. The sole
+/// extended layer need not be X0 (AV2 §6.2.2). A single MediaFrame
 /// cannot carry different configurations or colours for its pictures.
 pub fn av2_transport_config(unit: &Av2TemporalUnit) -> Mp4AdapterResult<&Av2FrameConfig> {
     if unit.waiting_xlayers() != 0 {
@@ -175,16 +177,17 @@ pub fn av2_transport_config(unit: &Av2TemporalUnit) -> Mp4AdapterResult<&Av2Fram
         ));
     }
     let config = active(unit)?;
-    transport_obu(config.sequence())?;
+    let x = config.sequence().header().xlayer_id();
+    transport_obu(config.sequence(), x)?;
     for record in unit.obus() {
-        transport_obu(&record.obu)?;
+        transport_obu(&record.obu, x)?;
     }
     // A sparse sample may inherit parameter records from a previous TU
     // or the file's decoder configuration. Validate the effective sources.
     for frame in unit.frames() {
-        if frame.stream_id() != 0 || frame.header().xlayer_id() != 0 {
+        if frame.stream_id() != x || frame.header().xlayer_id() != x {
             return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 transport requires a single extended layer at X0".into(),
+                "AV2 transport requires one fixed extended layer".into(),
             ));
         }
         if let Some(s) = frame.layer_selection() {
@@ -198,7 +201,7 @@ pub fn av2_transport_config(unit: &Av2TemporalUnit) -> Mp4AdapterResult<&Av2Fram
             .into_iter()
             .flatten()
             {
-                transport_obu(source.obu())?;
+                transport_obu(source.obu(), x)?;
             }
         }
     }
@@ -218,14 +221,14 @@ fn check_embedded_presentation(content: Option<&Av2ContentInterpretation>) -> Mp
     Ok(())
 }
 
-pub(crate) fn transport_obu(obu: &Av2Obu) -> Mp4AdapterResult<()> {
-    check_layers(obu, LayerScope::TextureStream)
+pub(crate) fn transport_obu(obu: &Av2Obu, x: u8) -> Mp4AdapterResult<()> {
+    check_layers(obu, LayerScope::TextureStream(x))
 }
 
 #[derive(Clone, Copy)]
 enum LayerScope {
     Single(Av2AlphaRole),
-    TextureStream,
+    TextureStream(u8),
 }
 
 pub(crate) fn single_layer(obu: &Av2Obu) -> Mp4AdapterResult<()> {
@@ -238,9 +241,13 @@ fn single_layer_for(obu: &Av2Obu, role: Av2AlphaRole) -> Mp4AdapterResult<()> {
 
 fn check_layers(obu: &Av2Obu, scope: LayerScope) -> Mp4AdapterResult<()> {
     let single = matches!(scope, LayerScope::Single(_));
+    let x = match scope {
+        LayerScope::Single(_) => 0,
+        LayerScope::TextureStream(x) => x,
+    };
     let header = obu.header();
     let unsupported = || Mp4AdapterError::UnsupportedCodec("multilayer AV2 file track".into());
-    if !matches!(header.xlayer_id(), 0 | GLOBAL_XLAYER_ID)
+    if (header.xlayer_id() != x && header.xlayer_id() != GLOBAL_XLAYER_ID)
         || single && header.mlayer_id() != 0
         || header.obu_type == Av2ObuType::Msdo
         || single && obu.sequence_header().is_some_and(|s| s.max_mlayer_id != 0)
@@ -248,11 +255,11 @@ fn check_layers(obu: &Av2Obu, scope: LayerScope) -> Mp4AdapterResult<()> {
         return Err(unsupported());
     }
     if let Some(lcr) = obu.layer_configuration_record() {
-        if matches!(lcr, Av2LayerConfigurationRecord::Global(g) if g.lcr_xlayer_map != 1) {
+        if matches!(lcr, Av2LayerConfigurationRecord::Global(g) if g.lcr_xlayer_map != 1 << x) {
             return Err(unsupported());
         }
         if let Some(info) = lcr
-            .xlayer(0)
+            .xlayer(x)
             .and_then(|x| x.lcr_embedded_layer_info.as_ref())
         {
             if single && info.lcr_mlayer_map != 1 {
@@ -260,7 +267,7 @@ fn check_layers(obu: &Av2Obu, scope: LayerScope) -> Mp4AdapterResult<()> {
             }
 
             let required = match scope {
-                LayerScope::TextureStream | LayerScope::Single(Av2AlphaRole::Colour) => {
+                LayerScope::TextureStream(_) | LayerScope::Single(Av2AlphaRole::Colour) => {
                     (Av2LcrLayerType::Texture, None)
                 }
                 LayerScope::Single(Av2AlphaRole::Auxiliary) => {
@@ -285,9 +292,9 @@ fn check_layers(obu: &Av2Obu, scope: LayerScope) -> Mp4AdapterResult<()> {
             Av2AtlasLayout::Basic(b) => b
                 .segments
                 .iter()
-                .any(|s| s.ats_input_stream_id.is_some_and(|x| x != 0)),
+                .any(|s| s.ats_input_stream_id.is_some_and(|input| input != x)),
             Av2AtlasLayout::Multistream(m) => m.segments.iter().any(|s| {
-                s.ats_msi_input_stream_id != 0 || s.ats_msi_alpha_segment_flag == Some(true)
+                s.ats_msi_input_stream_id != x || s.ats_msi_alpha_segment_flag == Some(true)
             }),
         };
         if other_inputs {
@@ -305,7 +312,7 @@ fn check_layers(obu: &Av2Obu, scope: LayerScope) -> Mp4AdapterResult<()> {
             let more = match &op.layers {
                 Av2OperatingPointLayers::Local(l) => single && l.ops_mlayer_info.ops_mlayer_map > 1,
                 Av2OperatingPointLayers::Global(g) => {
-                    g.ops_xlayer_map != 1
+                    g.ops_xlayer_map != 1 << x
                         || single
                             && g.layers.iter().any(|l| {
                                 matches!(l.ops_mlayer_info,
@@ -586,10 +593,15 @@ pub(crate) fn external_content(
 pub(crate) fn validate_transport_description(
     config: &Av2CodecConfiguration,
 ) -> Mp4AdapterResult<()> {
-    for obu in config.obus() {
-        transport_obu(obu)?;
+    validate_sequence_bank(config)?;
+    // au2C has limits only. In av2C the SH comes after declarations
+    // such as global OPS, so resolve X before checking the whole bank.
+    if let Some(sequence) = config.obus().iter().find(|o| o.sequence_header().is_some()) {
+        for obu in config.obus() {
+            transport_obu(obu, sequence.header().xlayer_id())?;
+        }
     }
-    validate_sequence_bank(config)
+    Ok(())
 }
 
 pub(crate) fn validate_description(
@@ -897,7 +909,7 @@ fn assemble_for(
     Ok(unit)
 }
 
-/// The transport mapping admits only X0/M0. File inspection uses this
+/// The paired-plane mapping admits only X0/M0. File inspection uses this
 /// same check when projecting an already assembled single-layer unit.
 pub(crate) fn single_layer_config<'a>(
     unit: &'a Av2TemporalUnit,

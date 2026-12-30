@@ -449,6 +449,12 @@ impl Pictures {
                 ));
             }
             Some(old) if old.same_decoder_config(config) => false,
+            Some(old)
+                if old.sequence().header().xlayer_id()
+                    != config.sequence().header().xlayer_id() =>
+            {
+                return Err(invalid("AV2 IVF requires a stable extended layer"));
+            }
             Some(old) if is_layered(old) || is_layered(config) => {
                 return Err(invalid("layered AV2 IVF requires a stable configuration"));
             }
@@ -663,6 +669,27 @@ mod tests {
             let err = read_records(size, &sparse[..1], false).unwrap_err();
             assert!(err.public_message().contains("dimensions"), "{err}");
         }
+    }
+
+    #[test]
+    fn ivf_preserves_a_fixed_nonzero_x_and_rejects_a_change_at_a_closed_key() {
+        use codec_av2::obu::{Av2ObuHeader, Av2ObuStream, GLOBAL_XLAYER_ID};
+        use wire_codec::WireEncode;
+        let gray = include_bytes!("../../../../codec/av2/tests/data/gray.obu");
+        let mut key = Av2ObuStream::decode_exact(gray.as_slice()).unwrap();
+        for obu in &mut key.obus {
+            let h = obu.header();
+            if h.xlayer_id() != GLOBAL_XLAYER_ID {
+                let header =
+                    Av2ObuHeader::try_new(h.obu_type, h.tlayer_id(), Some((h.mlayer_id(), 5)))
+                        .unwrap();
+                *obu = Av2Obu::try_new(header, obu.payload().clone()).unwrap();
+            }
+        }
+        let first = key.encode_to_vec().unwrap();
+        read_records(64, &[(0, &first)], false).unwrap();
+        let e = read_records(64, &[(0, &first), (1, gray)], false).unwrap_err();
+        assert!(e.public_message().contains("extended layer"), "{e}");
     }
 
     #[test]

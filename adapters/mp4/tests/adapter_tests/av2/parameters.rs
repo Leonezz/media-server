@@ -992,6 +992,120 @@ pub(super) fn texture_stream(raw: &[u8]) -> Vec<MediaFrame> {
     frames
 }
 
+// Keep the original M/T and payload of every local OBU. A sole
+// extended layer need not be X0 (AV2 §6.2.2, AV2-ISOBMFF §2.1).
+fn at_x(raw: &[u8], x: u8) -> Vec<u8> {
+    let mut source = Av2ObuStream::decode_exact(raw).unwrap();
+    for obu in &mut source.obus {
+        let h = obu.header();
+        if h.xlayer_id() != codec_av2::obu::GLOBAL_XLAYER_ID {
+            let header =
+                Av2ObuHeader::try_new(h.obu_type, h.tlayer_id(), Some((h.mlayer_id(), x))).unwrap();
+            *obu = Av2Obu::try_new(header, obu.payload().clone()).unwrap();
+        }
+    }
+    source.encode_to_vec().unwrap()
+}
+
+#[test]
+fn fixed_x_rejects_a_different_declaration_and_retries_the_original_stream() {
+    use mp4_adapter::mux::Av2VideoValidator;
+    let left = texture_stream(&at_x(TIP, 5));
+    let right = texture_stream(&at_x(TIP, 6));
+    let start = unit(&left[1]).config().unwrap();
+    let other = unit(&right[1]).config().unwrap();
+    for kind in [Av02, Au02] {
+        let mut validator = Av2VideoValidator::new(kind);
+        let submit = |v: &mut Av2VideoValidator, f: &MediaFrame| {
+            let MediaFrame::Video { frame_info, .. } = f else {
+                panic!()
+            };
+            v.sample(frame_info, unit(f))
+        };
+        validator.configure(start).unwrap();
+        submit(&mut validator, &left[1]).unwrap();
+        assert!(matches!(
+            validator.configure(other),
+            Err(Mp4AdapterError::VideoConfigurationChanged)
+        ));
+        assert!(submit(&mut validator, &right[2]).is_err());
+        submit(&mut validator, &left[2]).unwrap();
+        submit(&mut validator, &left[3]).unwrap();
+        validator.finish().unwrap();
+    }
+
+    // Even an unused external LCR must agree with the av2C's SH.
+    let (_, mut movie) = init(&encoded(Av02, true, &left));
+    let entry = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries[0];
+    let SampleEntry::Av2 { config, .. } = entry else {
+        panic!()
+    };
+    *config = OutOfBandAv2CodecConfigurationBox::try_new(vec![
+        obu(&at_x(LOCAL, 4)),
+        start.sequence().clone(),
+    ])
+    .unwrap()
+    .try_into()
+    .unwrap();
+    assert!(matches!(
+        decode_sample_entry(entry),
+        Err(Mp4AdapterError::UnsupportedCodec(_))
+    ));
+}
+
+#[test]
+fn delivery_binds_x_only_after_success_and_resets_it_on_reinitialization() {
+    let a = at_x(&IVF[46..286], 5);
+    let b = at_x(&IVF[46..286], 6);
+    let mut wire = custom_stream(
+        Au02,
+        |_, movie| {
+            let entries = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries;
+            let SampleEntry::Av2 {
+                pixi, visual_ext, ..
+            } = &mut entries[0]
+            else {
+                panic!()
+            };
+            *pixi = None;
+            visual_ext.colr = None;
+            entries.push(entries[0].clone());
+            entries.push(entries[0].clone());
+            let SampleEntry::Av2 { visual, .. } = &mut entries[1] else {
+                panic!()
+            };
+            visual.width = 1;
+        },
+        &[(2, &b), (1, &a), (3, &b), (1, &b), (3, &a)],
+    );
+    // A fresh init has a new binding, even with the same track ID.
+    wire.extend(custom_stream(Au02, |_, _| {}, &[(1, &b)]));
+    let mut reader = Mp4Demuxer::open(Cursor::new(&wire), Default::default()).unwrap();
+    let mut next = || {
+        while let Some(f) = reader.next_frame()? {
+            if matches!(f, MediaFrame::Video { .. }) {
+                return Ok::<_, Mp4AdapterError>(unit(&f).frames()[0].header().xlayer_id());
+            }
+        }
+        panic!("missing sample")
+    };
+    assert!(
+        yams_diagnostics::typed_causes::<Mp4AdapterError>(&next().unwrap_err())
+            .any(|e| matches!(e, Mp4AdapterError::Av2SampleDimensions { .. }))
+    );
+    assert_eq!(next().unwrap(), 5);
+    for _ in 0..2 {
+        let e = next().unwrap_err();
+        assert!(
+            yams_diagnostics::typed_causes::<Mp4AdapterError>(&e)
+                .any(|cause| matches!(cause, Mp4AdapterError::VideoConfigurationChanged)),
+            "{e:?}"
+        );
+    }
+    assert_eq!(next().unwrap(), 5);
+    assert_eq!(next().unwrap(), 6);
+}
+
 // Two independent closed keys encoded with the same SH. The first
 // description can start at M1, provided M0 never appears under that entry.
 fn texture_keys() -> (Vec<u8>, Vec<u8>) {
@@ -1075,7 +1189,9 @@ fn layered_texture_tracks_keep_each_tu_together_and_use_the_sequence_canvas() {
     let mut upper = SCALED[85..168].to_vec();
     upper[4] |= 8;
     let alternating = [&SCALED[..85], &SCALED[..2], &upper, &SCALED[168..204]].concat();
-    for raw in [TIP, SCALED, &alternating] {
+    let tip_x5 = at_x(TIP, 5);
+    let sparse_x30 = at_x(&alternating, 30);
+    for raw in [TIP, SCALED, &alternating, &tip_x5, &sparse_x30] {
         let frames = texture_stream(raw);
         assert_eq!(frames.len(), 4);
         for kind in [Av02, Au02] {

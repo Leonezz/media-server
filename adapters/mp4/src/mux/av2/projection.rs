@@ -61,7 +61,7 @@ fn headers<'a>(
         external.push(config.sequence());
     }
     for obu in &external {
-        av2::transport_obu(obu)?;
+        av2::transport_obu(obu, config.sequence().header().xlayer_id())?;
     }
     external.sort_by_key(|o| Av2Sample::configuration_order(o));
     Ok(external)
@@ -183,7 +183,7 @@ pub(super) fn project(
         match obu.header().obu_type {
             Kind::TemporalDelimiter | Kind::Padding => continue,
             Kind::ContentInterpretation => {
-                av2::transport_obu(obu)?;
+                av2::transport_obu(obu, activated.sequence().header().xlayer_id())?;
                 if obu.content_interpretation() != activated.content_interpretation() {
                     return Err(Mp4AdapterError::Av2ConfigurationMismatch);
                 }

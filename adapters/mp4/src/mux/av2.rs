@@ -283,7 +283,9 @@ impl Av2Track {
         if let Some(plan) = self.selected() {
             plan.target.projected()?;
             if !matches!(self.clock, display::Clock::Empty)
-                && display::timing(&plan.expected) != display::timing(config)
+                && (display::timing(&plan.expected) != display::timing(config)
+                    || plan.expected.sequence().header().xlayer_id()
+                        != config.sequence().header().xlayer_id())
             {
                 return Err(Mp4AdapterError::VideoConfigurationChanged);
             }
@@ -307,9 +309,10 @@ impl Av2Track {
                 self.selection.as_ref().map(|s| &s.base.binding),
             )?,
             Av2SampleEntryKind::Au02 => {
-                av2::transport_obu(config.sequence())?;
+                let x = config.sequence().header().xlayer_id();
+                av2::transport_obu(config.sequence(), x)?;
                 for (_, obu) in config.external_parameters() {
-                    av2::transport_obu(obu)?;
+                    av2::transport_obu(obu, x)?;
                 }
                 Arc::new(
                     InBandAv2CodecConfigurationBox {

@@ -120,7 +120,7 @@ impl Av2AnnexBExtractor {
             unreachable!("checked AV2 binding")
         };
         layers::check_entry(&config, pixi.as_ref())?;
-        let transport = if config.obus().iter().all(|o| av2::transport_obu(o).is_ok()) {
+        let transport = if av2::validate_transport_description(&config).is_ok() {
             Transport::TextureStream
         } else {
             Transport::FileOnly
