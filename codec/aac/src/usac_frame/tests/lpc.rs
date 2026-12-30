@@ -246,7 +246,77 @@ fn available(spectra: &LpcSpectra, set: LpcSet) -> LineSpectrum {
 fn assert_ordered(spectrum: LineSpectrum) {
     let lines = spectrum.hz();
     assert!(lines[0] >= 50.0 && lines[15] <= 6350.0);
-    assert!(lines.windows(2).all(|pair| pair[1] >= pair[0] + 50.0));
+    assert!(lines.windows(2).all(|pair| pair[1] - pair[0] >= 50.0));
+}
+
+#[test]
+fn reordering_preserves_the_gap_across_a_float_exponent_change() {
+    let mut w = MsbBitWriter::new();
+    w.write_bits(28, 0xc650003).unwrap(); // long TCX
+    w.write_bits(8, 0).unwrap();
+    w.write_bits(7, 0b1110_110).unwrap(); // Q0 followed by Q4
+    w.write_bits(16, 0x5712).unwrap();
+    let (frame, _) = checked(MONO, &w.into_vec());
+    let lines = available(&data(&frame).line_spectra(None), LpcSet::Lpc4);
+    // Adding 50 crosses 4096 Hz and rounds down. Check the actual
+    // distance rather than repeating the rounded addition in the test.
+    assert!(lines.hz()[10] < 4096.0 && lines.hz()[11] > 4096.0);
+    assert_eq!(lines.hz()[11] - lines.hz()[10], 50.0);
+}
+
+#[test]
+fn interpolation_orders_the_rounded_mean_as_well_as_each_endpoint() {
+    let mut w = MsbBitWriter::new();
+    w.write_bits(13, 0x1800).unwrap();
+    acelp_blocks(&mut w);
+    w.write_bits(18, ZERO_PAIR).unwrap(); // LPC4
+    for rank in [0xfcc0, 0xf691] {
+        w.write_bits(9, 0).unwrap(); // absolute LPC0 and LPC2, address 0
+        w.write_bits(7, 0b1110_110).unwrap(); // Q0/Q4
+        w.write_bits(16, rank).unwrap();
+    }
+    w.write_bits(5, 0b11000).unwrap();
+    let (frame, _) = checked(MONO, &w.into_vec());
+    let spectra = data(&frame).line_spectra(None);
+    let a = available(&spectra, LpcSet::Lpc0);
+    let b = available(&spectra, LpcSet::Lpc2);
+    let mean = |i: usize| (a.hz()[i] + b.hz()[i]) * 0.5;
+    assert!(mean(10) - mean(9) < 50.0);
+    let lines = available(&spectra, LpcSet::Lpc1);
+    assert_eq!(lines.hz()[10] - lines.hz()[9], 50.0);
+}
+
+#[test]
+fn extreme_refinements_bind_both_endpoints_and_reserve_all_remaining_lines() {
+    for rank in [0xfff0, 0xfff8] {
+        let mut w = MsbBitWriter::new();
+        w.write_bits(28, 0xc650003).unwrap();
+        w.write_bits(8, 0).unwrap();
+        w.write_bits(4, 0b1111).unwrap(); // both extensions
+        w.write_bits(32, u32::MAX.into()).unwrap();
+        w.write_bits(4, 0b0110).unwrap(); // Q36 stop and Q0
+        w.write_bits(16, rank).unwrap(); // first component ±20 before scaling
+        for _ in 0..8 {
+            w.write_bits(16, 0).unwrap();
+        }
+        let (frame, tree) = checked(MONO, &w.into_vec());
+        let lines = available(&data(&frame).line_spectra(None), LpcSet::Lpc4);
+        assert_ordered(lines);
+        if rank == 0xfff0 {
+            assert_eq!(
+                *lines.hz(),
+                std::array::from_fn(|i| 5600.0 + 50.0 * i as f32)
+            );
+        } else {
+            assert_eq!(lines.hz()[0], 50.0);
+        }
+        assert_eq!(
+            tree.find_by_path("lpc_set[4].line[0].lsf_hz")
+                .unwrap()
+                .value,
+            SyntaxValue::Float(lines.hz()[0].into())
+        );
+    }
 }
 
 #[test]

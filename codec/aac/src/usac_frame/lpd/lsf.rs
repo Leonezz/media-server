@@ -29,19 +29,30 @@ impl LineSpectrum {
         let [left, right] = indices;
         let residual = left.coefficients().into_iter().chain(right.coefficients());
         let mut result = [0.0; ORDER];
-        let mut lower = MIN_GAP_HZ;
         for (i, component) in residual.enumerate() {
             let before = if i == 0 { 0.0 } else { self.0[i - 1] };
             let after = self.0.get(i + 1).copied().unwrap_or(NYQUIST_HZ);
             let gap = ((self.0[i] - before) * (after - self.0[i])).sqrt();
             let delta = component as f32 * (factor * gap / WEIGHT_DIVISOR);
-            // Reserve enough room for the remaining lines and the upper
-            // endpoint. This folds the backward spacing pass into the first.
-            let upper = NYQUIST_HZ - MIN_GAP_HZ * (ORDER - i) as f32;
-            result[i] = (self.0[i] + delta).clamp(lower, upper);
-            lower = result[i] + MIN_GAP_HZ;
+            result[i] = self.0[i] + delta;
         }
-        Self(result)
+        Self(result).ordered()
+    }
+
+    fn ordered(mut self) -> Self {
+        let mut lower = MIN_GAP_HZ;
+        for hz in &mut self.0 {
+            *hz = hz.max(lower);
+            lower = *hz + MIN_GAP_HZ;
+        }
+        // The reverse pass also repairs a forward addition rounded down
+        // across a power of two, even if the final line is below Nyquist.
+        let mut upper = NYQUIST_HZ - MIN_GAP_HZ;
+        for hz in self.0.iter_mut().rev() {
+            *hz = hz.min(upper);
+            upper = *hz - MIN_GAP_HZ;
+        }
+        self
     }
 
     pub(super) fn absolute(filter: &LpcFilter) -> Option<Self> {
@@ -95,7 +106,7 @@ impl LpcSpectra {
         let (first, factor) = match (filter.set, filter.mode) {
             (_, Absolute) => return LineSpectrum::absolute(filter),
             (Lpc0 | Lpc2, Relative1) => (at(Lpc4)?, 63.0),
-            (Lpc1, Relative1) => return Some(at(Lpc0)?.mean(at(Lpc2)?)),
+            (Lpc1, Relative1) => return Some(at(Lpc0)?.mean(at(Lpc2)?).ordered()),
             (Lpc1 | Lpc3, Relative2) => (at(Lpc2)?, 64.0),
             (Lpc3, Relative1) => (at(Lpc2)?.mean(at(Lpc4)?), 65.0),
             (Lpc3, Relative3) => (at(Lpc4)?, 64.0),
