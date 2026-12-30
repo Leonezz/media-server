@@ -6196,54 +6196,81 @@ fn a_future_strp_in_the_lower_colpic_reverses_the_upper_temporal_merge() {
 
 #[test]
 fn a_bidirectional_colpic_supplies_both_symmetric_mvps_and_the_next_picture() {
-    for (n, (data, [dx, dy], _)) in gpm::BIDIRECTIONAL_STRPS.into_iter().enumerate() {
-        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-        let mut support = LayeredDecodeSupport::default();
-        for (i, au) in projected(data).iter().enumerate() {
-            let steps = preflight(&mut support, au, &[2 * i, 2 * i + 1]);
-            let pics = decoder.decode(au).unwrap();
-            let refs = &steps[1].batch.references[0];
-            let map = pics[1].as_ref().unwrap().block_map().unwrap();
-            assert_eq!(steps[1].batch.poc, [0, 2, 1, 3][i]);
-            if i == 2 {
-                let upper = au.pictures().nth(1).unwrap();
-                assert_eq!(
-                    upper.slices()[0].collocated_reference(upper.picture_header()),
-                    Some((1 - n, 0))
-                );
-                assert_eq!(refs.collocated.unwrap().id(), Some(4));
-                assert_eq!(refs.lists[0][n].source.id(), Some(1));
-                assert_eq!(refs.lists[1][1 - n].source.id(), Some(3));
-                // N=0 reads (32,0) on L0. N=1 reads (-32,32) on L1,
-                // then adds symmetric differences (32,0) and (-32,0).
-                let mv = |slot: usize, poc, x, y| {
-                    Some(Translation {
-                        ref_idx: slot as u8,
-                        ..direct_vector(poc)(x, y).unwrap()
-                    })
-                };
-                assert_eq!(
-                    map.at(0, 0).unwrap().motion,
-                    InterMotion::Translational([mv(n, 0, dx, dy), mv(1 - n, 2, -dx, -dy)])
-                );
-            } else if i == 3 {
-                assert_eq!(refs.collocated.unwrap().id(), Some(5));
-                assert_eq!(
-                    map.at(0, 0).unwrap().motion,
-                    InterMotion::Translational([direct_vector(1)(2 * dx, 2 * dy), None])
-                );
-            }
-            verified(pics);
+    let cases = [
+        (false, gpm::BIDIRECTIONAL_STRPS),
+        (true, gpm::RESAMPLED_STRPS),
+    ];
+    for (scaled, pairs) in cases {
+        for (n, (data, [dx, dy], _)) in pairs.into_iter().enumerate() {
+            check_bidirectional_strps(n, data, [dx, dy], scaled);
         }
     }
 }
 
-#[test]
-fn a_bidirectional_colpic_keeps_the_other_scaled_layer_and_its_original_slots() {
+fn check_bidirectional_strps(n: usize, data: &[u8], [dx, dy]: [i32; 2], scaled: bool) {
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     let mut support = LayeredDecodeSupport::default();
-    let ids = [[91, 42, 5], [26, 23, 71], [7, 111, 13], [32, 6, 8]];
-    let bad = without_suffix_sei(&gpm::scaled_colpic_instead_of_native());
+    for (i, au) in projected(data).iter().enumerate() {
+        let steps = preflight(&mut support, au, &[2 * i, 2 * i + 1]);
+        let pics = decoder.decode(au).unwrap();
+        let refs = &steps[1].batch.references[0];
+        let map = pics[1].as_ref().unwrap().block_map().unwrap();
+        assert_eq!(steps[1].batch.poc, [0, 2, 1, 3][i]);
+        if i == 2 {
+            let upper = au.pictures().nth(1).unwrap();
+            assert_eq!(
+                upper.slices()[0].collocated_reference(upper.picture_header()),
+                Some((1 - n, 0))
+            );
+            assert_eq!(refs.collocated.unwrap().id(), Some(4));
+            assert_eq!(refs.lists[0][n].source.id(), Some(1));
+            assert_eq!(refs.lists[1][1 - n].source.id(), Some(3));
+            let base = &steps[0].batch.references[0];
+            let source = &base.lists[n][0];
+            assert_eq!(source.source.id(), Some(2 * n));
+            assert_eq!(source.scale.unwrap().constraints_active, scaled);
+            if scaled {
+                let producer = au.pictures().next().unwrap();
+                assert_eq!(
+                    producer.slices()[0].collocated_reference(producer.picture_header()),
+                    Some((1, n))
+                );
+                assert_eq!(base.collocated.unwrap().id(), Some(2 * (1 - n)));
+                assert!(!base.lists[1][n].scale.unwrap().constraints_active);
+                let scale = source.scale.unwrap();
+                assert_eq!((scale.x, scale.y), (13312, 13312));
+            }
+            // With a resized future STRP, N=1 reads (-68,32)
+            // from the producer at (32,32). Temporal reversal and
+            // symmetric differences give (64,-32) on the consumer.
+            let mv = |slot: usize, poc, x, y| {
+                Some(Translation {
+                    ref_idx: slot as u8,
+                    ..direct_vector(poc)(x, y).unwrap()
+                })
+            };
+            assert_eq!(
+                map.at(0, 0).unwrap().motion,
+                InterMotion::Translational([mv(n, 0, dx, dy), mv(1 - n, 2, -dx, -dy)])
+            );
+        } else if i == 3 {
+            assert_eq!(refs.collocated.unwrap().id(), Some(5));
+            assert_eq!(
+                map.at(0, 0).unwrap().motion,
+                InterMotion::Translational([direct_vector(1)(2 * dx, 2 * dy), None])
+            );
+        }
+        verified(pics);
+    }
+}
+
+fn reject_scaled_colpic<const N: usize>(
+    data: &[u8],
+    ids: &[[usize; N]; 4],
+) -> (LayeredDecoder, LayeredDecodeSupport<usize>) {
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    let mut support = LayeredDecodeSupport::default();
+    let bad = without_suffix_sei(data);
     for (i, au) in bad[..2].iter().enumerate() {
         preflight(&mut support, au, &ids[i]);
         decoder.decode_without_block_maps(au).unwrap();
@@ -6260,6 +6287,34 @@ fn a_bidirectional_colpic_keeps_the_other_scaled_layer_and_its_original_slots() 
             reason: "incompatible collocated reference geometry"
         })
     ));
+    assert!(matches!(
+        support.advance(&bad[3], &ids[3], |_, _| unreachable!()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "missing initial CVSS AU"
+        })
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&bad[3]), None),
+        DecodeError::MissingReference
+    ));
+    (decoder, support)
+}
+
+#[test]
+fn the_producer_cannot_use_a_resized_strp_as_its_own_colpic() {
+    let ids = [[91, 5], [26, 71], [7, 13], [32, 8]];
+    let (mut decoder, mut support) = reject_scaled_colpic(&gpm::wrong_producer_colpic(), &ids);
+    for (i, au) in projected(gpm::RESAMPLED_STRPS[1].0).iter().enumerate() {
+        preflight(&mut support, au, &ids[i]);
+        verified(decoder.decode(au).unwrap());
+    }
+}
+
+#[test]
+fn a_bidirectional_colpic_keeps_the_other_scaled_layer_and_its_original_slots() {
+    let ids = [[91, 42, 5], [26, 23, 71], [7, 111, 13], [32, 6, 8]];
+    let (mut decoder, mut support) =
+        reject_scaled_colpic(&gpm::scaled_colpic_instead_of_native(), &ids);
 
     for (n, (data, [dx, dy], _)) in gpm::BIDIRECTIONAL_RPR.into_iter().enumerate() {
         for (i, au) in projected(data).iter().enumerate() {

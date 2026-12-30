@@ -30,6 +30,31 @@ pub const BIDIRECTIONAL_STRPS: [(&[u8], [i32; 2], &str); 2] = [
     ),
 ];
 
+// Same prediction as above, but the independent producer switches
+// to a coded 56×56 (visible 52×52) picture at POC 0 or 2. At POC 1
+// its collocated slot is native and the upper layer reads motion
+// pointing to that resized picture on L0 or L1 respectively.
+pub const RESAMPLED_STRPS: [(&[u8], [i32; 2], &str); 2] = [
+    (
+        include_bytes!("../vtm-ilrp-colpic-rpr-l0.vvc"),
+        [32, 0],
+        "b55a121ae8742a35d33bea7592b59f772fc1e14c8e436dd4896c63e39a32a6b2",
+    ),
+    (
+        include_bytes!("../vtm-ilrp-colpic-rpr-l1.vvc"),
+        [64, -32],
+        "f780e813912cd017a1fb306a1237f1d3bef3d45c3b9cb2277b1fbf422d0247b4",
+    ),
+];
+
+pub fn wrong_producer_colpic() -> Vec<u8> {
+    let mut data = RESAMPLED_STRPS[1].0.to_vec();
+    // Lower POC 1 sh_collocated_from_l0_flag. Select the resized
+    // POC 2 at L0[1] instead of native POC 0 at L1[1].
+    data[728] |= 1;
+    data
+}
+
 // Original VTM 24.0, OLS 2. Layer N is a native 64×64 ColPic.
 // The other independent layer is 48×48. At POC 1 its two repeated
 // slots precede ColPic on the list opposite to the producing list N.

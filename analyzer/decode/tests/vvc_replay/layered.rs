@@ -1930,7 +1930,11 @@ fn mixed_ilrp_replay_recovers_with_the_independent_colpic() {
 
 #[test]
 fn bidirectional_colpic_replays_both_lists_and_the_reordered_successor() {
-    for (n, (data, [dx, dy], digest)) in gpm::BIDIRECTIONAL_STRPS.into_iter().enumerate() {
+    let cases = gpm::BIDIRECTIONAL_STRPS
+        .into_iter()
+        .enumerate()
+        .chain(gpm::RESAMPLED_STRPS.into_iter().enumerate());
+    for (n, (data, [dx, dy], digest)) in cases {
         let clean = open("original.vvc", ended(data));
         let s = open("reordered.vvc", ended(&without_hashes(data)));
         let frames = assemblies(&s).unwrap().frames();
@@ -1956,24 +1960,23 @@ fn bidirectional_colpic_replays_both_lists_and_the_reordered_successor() {
     }
 }
 
-#[test]
-fn a_scaled_ilrp_cannot_replace_the_native_bidirectional_colpic_on_replay() {
+fn replay_after_scaled_colpic(layers: usize, bad: &[u8], original: &[u8]) {
     use codec_vvc::VvcCodecError;
-    let bad = without_hashes(&gpm::scaled_colpic_instead_of_native());
-    let original = gpm::BIDIRECTIONAL_RPR[0].0;
     let session = open(
         "restart.vvc",
-        ended(&[bad, without_hashes(original)].concat()),
+        ended(&[without_hashes(bad), without_hashes(original)].concat()),
     );
+    let clean = open("original.vvc", ended(original));
     let frames = assemblies(&session).unwrap().frames();
     let mut cursor = playback().video();
-    let _ = ready(&mut cursor, &session, 5);
-    for i in [8, 11] {
+    let upper = |au: usize| (au + 1) * layers - 1;
+    let _ = ready(&mut cursor, &session, upper(1));
+    for i in [upper(2), upper(3)] {
         let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &session, i)
         else {
             panic!("published PU {i}")
         };
-        assert_eq!(missing_prereq.frame_id(), frames[6].record);
+        assert_eq!(missing_prereq.frame_id(), frames[2 * layers].record);
         assert_eq!(missing_prereq.stage(), "picture.decode");
         assert!(matches!(
             yams_diagnostics::find_source::<VvcCodecError>(&missing_prereq),
@@ -1982,14 +1985,26 @@ fn a_scaled_ilrp_cannot_replace_the_native_bidirectional_colpic_on_replay() {
             })
         ));
     }
-    let clean = open("original.vvc", ended(original));
-    for i in [23, 14, 20, 17, 23] {
+    for i in [3, 0, 2, 1, 3].map(upper) {
         assert_eq!(
-            ready(&mut cursor, &session, i),
-            ready(&mut playback().video(), &clean, i - 12)
+            ready(&mut cursor, &session, i + 4 * layers),
+            ready(&mut playback().video(), &clean, i)
         );
     }
+}
 
+#[test]
+fn a_resized_producer_colpic_fails_before_replaying_the_next_sequence() {
+    replay_after_scaled_colpic(2, &gpm::wrong_producer_colpic(), gpm::RESAMPLED_STRPS[1].0);
+}
+
+#[test]
+fn a_scaled_ilrp_cannot_replace_the_native_bidirectional_colpic_on_replay() {
+    replay_after_scaled_colpic(
+        3,
+        &gpm::scaled_colpic_instead_of_native(),
+        gpm::BIDIRECTIONAL_RPR[0].0,
+    );
     for (n, (data, [dx, dy], digest)) in gpm::BIDIRECTIONAL_RPR.into_iter().enumerate() {
         let control = open("original.vvc", ended(data));
         let s = open("reordered.vvc", ended(&without_hashes(data)));

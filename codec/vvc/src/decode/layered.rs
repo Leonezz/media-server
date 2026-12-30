@@ -473,7 +473,13 @@ pub(super) fn native_strps<T, R: Copy + Eq>(
     // block's ref_idx_lX. Check the selected slot with its source ID.
     let collocated = match slice.collocated_reference(au.picture_header()) {
         None => None,
-        Some((list, index)) => Some(active[list].get(index)?.source),
+        Some((list, index)) => {
+            let col = active[list].get(index)?;
+            if col.scale?.constraints_active {
+                return None;
+            }
+            Some(col.source)
+        }
     };
     if refs.collocated != collocated || !consistent_sources(refs) {
         return None;
@@ -482,8 +488,13 @@ pub(super) fn native_strps<T, R: Copy + Eq>(
         // §8.5.2.12 (598)–(605). A decoded STRP can follow
         // ColPic in output order. Keep its signed temporal distance.
         super::same_layer_poc(au.config(), batch.poc, r).ok()?;
+        // Only an independent producer can lend a field built
+        // from resampled STRPs. §8.5.2.12 uses its original vectors
+        // and POCs, without another spatial scaling step.
+        let scale = r.scale?;
         if !matches!(r.target, VvcReferenceTarget::ShortTerm(_))
-            || r.scale.is_none_or(|s| s.constraints_active)
+            || (scale.constraints_active
+                && (!au.config().is_independent_layer() || scale.translation.is_some()))
         {
             return None;
         }
@@ -655,21 +666,21 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         && !multiple
                         && decode.mixed_prediction_lists
                         && decode.sampling.unshifted();
-                    // §§8.3.3 and 8.5.2.12. An independent ColPic can
-                    // supply the current STRP even though ColPic itself is
-                    // an ILRP. Use the slot selected by §8.3.6, which can
-                    // name the only direct layer or either of two. Check
-                    // the producer's own STRPs before borrowing its grid.
-                    // Each walker derives its own symmetric indices and
-                    // NoBackwardPredFlag from its active slots (§§8.3.5–6).
-                    // Borrow the final field. The consumer selects a list
-                    // and scales with both signed distances (§8.5.2.12).
-                    // §7.4.8 requires matching geometry for ColPic only.
-                    // With two direct layers the per-sample walker can
-                    // resample the other ILRP independently (§8.5.6.3.1).
+                    // §§7.4.8 and 8.5.2.12. ColPic must match the
+                    // consumer. Its own STRPs can be resampled by
+                    // the producer's walker when this is the sole ILRP.
+                    // With two direct layers only the other ILRP may
+                    // need resampling. Borrow the final field, keeping
+                    // each picture's own §8.3.5–6 list choices.
+                    let producer = &plans[source.index].0.sampling;
+                    let sampled_strps = sole
+                        && matches!(
+                            producer,
+                            super::Sampling::PerSample(super::RowSyntax::Walker)
+                        );
                     if (sole || mixed)
                         && picture.is_independent_layer()
-                        && plans[source.index].0.sampling.unshifted()
+                        && (producer.unshifted() || sampled_strps)
                         && direct_tools(&picture.coded_picture())
                         && let Some(pocs) =
                             native_strps(&picture.coded_picture(), &earlier[source.index].batch)
