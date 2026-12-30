@@ -104,6 +104,14 @@ impl<T> VvcLayeredAccessUnit<T> {
     ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
         self.targets.text_description_updates(layer, false)
     }
+    /// H.274 §8.30 local declarations and containers in this entire AU.
+    /// These sources do not imply that a chain was selected or applied.
+    pub fn processing_updates(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl Iterator<Item = crate::access::VvcProcessingUpdate> + '_ {
+        self.targets.processing_updates(layer, false)
+    }
     /// Local CTI declarations by ID for this layer in the selected AU.
     pub fn colour_transforms(
         &self,
@@ -414,6 +422,13 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
         self.targets
             .text_description_updates(self.layer_id(), false)
+    }
+    /// H.274 §8.30 local declarations and containers in this entire AU.
+    /// These sources do not imply that a chain was selected or applied.
+    pub fn processing_updates(
+        &self,
+    ) -> impl Iterator<Item = crate::access::VvcProcessingUpdate> + '_ {
+        self.targets.processing_updates(self.layer_id(), false)
     }
     /// Local CTI sources by ID, relative to the complete AU containing this PU.
     pub fn colour_transforms(

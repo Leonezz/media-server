@@ -25,6 +25,30 @@ fn nested(data: &SeiData<VvcSeiPayload>) -> Option<&VvcSeiMessages> {
     }
 }
 
+// D.12.13 also uses sei_message(). Keep this iterator separate from
+// layer-targeted effects: PON children only participate in the PU limit.
+fn pon_children(data: &SeiData<VvcSeiPayload>) -> impl Iterator<Item = (SeiPayload, u32)> + '_ {
+    let children = match data {
+        SeiData::Codec(VvcSeiPayload::ProcessingOrderNesting(pon)) => pon.entries.as_ref(),
+        _ => &[],
+    };
+    children
+        .iter()
+        .map(|e| &e.message)
+        .filter(|m| constrained(m.header.kind))
+        .map(|m| (m.header, m.rbsp_offset))
+}
+
+fn pon_records(data: &SeiData<VvcSeiPayload>) -> impl Iterator<Item = (SeiPayload, u32)> + '_ {
+    pon_children(data).chain(nested(data).into_iter().flat_map(|inner| {
+        inner
+            .messages
+            .iter()
+            .flat_map(|m| pon_children(&m.data))
+            .chain(inner.omitted_pon_payloads.iter().copied())
+    }))
+}
+
 // D.6.1 calls sei_message() for the children. D.2.2 counts the outer 133
 // and each constrained child. Recursive scalable nesting is forbidden.
 fn records(
@@ -789,6 +813,8 @@ impl VvcSeiMessages {
             .iter()
             .flat_map(|m| records(m.header, m.rbsp_offset, &m.data))
             .chain(self.omitted_pu_payloads.iter().copied())
+            .chain(self.messages.iter().flat_map(|m| pon_records(&m.data)))
+            .chain(self.omitted_pon_payloads.iter().copied())
     }
 
     fn keep_picture_signal(&mut self, offset: u32, data: &SeiData<VvcSeiPayload>) {
@@ -853,16 +879,23 @@ impl VvcSeiMessages {
             self.first_sli = Some((offset, summary));
         }
         let duis = self.duis.record(header, offset, data, omitted);
-        // The only container, scalable nesting (133), is itself in the list.
+        // Both supported containers (133 and 214) are themselves in the list.
         if !constrained(header.kind) {
             return;
         }
-        self.pu_payload_count += 1 + nested(data).map_or(0, Self::pu_payload_count);
+        self.pu_payload_count +=
+            1 + nested(data).map_or(0, Self::pu_payload_count) + pon_children(data).count();
         if self.pu_payload_count > Self::MAX_PU_PAYLOADS {
             return;
         }
         // Charge shared tables once, regardless of optional detail retention.
         self.targeted_ids += match data {
+            // Include unknown children in the same hard work limit, even
+            // when detailed payloads were dropped or this PON is nested.
+            SeiData::Codec(VvcSeiPayload::ProcessingOrderNesting(pon)) => {
+                pon.entries.len() + pon.pon_target_po_id.len()
+            }
+            SeiData::Codec(VvcSeiPayload::ProcessingOrder(spo)) => spo.entries.len(),
             SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
                 sn.ols_indices().map_or(0, <[u16]>::len)
                     + sn.subpicture_ids().map_or(0, <[u16]>::len)
@@ -887,10 +920,12 @@ impl VvcSeiMessages {
                 .get_or_insert_with(Default::default)
                 .push(sn, duis);
         }
+        self.index_processing(header, offset, data, omitted);
         self.keep_regions(offset, data, omitted);
         self.keep_omni(offset, data, omitted);
         if omitted {
             self.keep_declarations(header, offset, data);
+            self.omitted_pon_payloads.extend(pon_records(data));
             // Keep the parsed fields only when dropping their owning
             // message. Every entry is charged to MAX_PU_PAYLOADS above.
             if let Some(inner) = nested(data) {
@@ -1259,6 +1294,21 @@ impl VvcSeiMessages {
         &self,
         nal_layer_id: u8,
     ) -> impl Iterator<Item = (SeiPayload, u32, u64, &[u16])> + '_ {
+        let base = layer_mask(nal_layer_id, 0);
+        let fillers = self
+            .fillers
+            .iter()
+            .flatten()
+            .map(move |&(header, offset)| (header, offset, base, &[][..]));
+        self.layer_records(nal_layer_id, layer_content)
+            .chain(fillers)
+    }
+
+    pub(super) fn layer_records(
+        &self,
+        nal_layer_id: u8,
+        include: fn(u32) -> bool,
+    ) -> impl Iterator<Item = (SeiPayload, u32, u64, &[u16])> + '_ {
         let layers = move |more| layer_mask(nal_layer_id, more);
         let base = layers(0);
         let retained = self.messages.iter().flat_map(move |m| {
@@ -1270,7 +1320,7 @@ impl VvcSeiMessages {
                 _ => (base, &[][..]),
             };
             records(m.header, m.rbsp_offset, &m.data)
-                .filter(|(header, _)| layer_content(header.kind))
+                .filter(move |(header, _)| include(header.kind))
                 .map(move |(header, offset)| (header, offset, mask, ids))
         });
         let mut selections = self
@@ -1281,7 +1331,7 @@ impl VvcSeiMessages {
         let omitted = self
             .omitted_pu_payloads
             .iter()
-            .filter(|(header, _)| layer_content(header.kind))
+            .filter(move |(header, _)| include(header.kind))
             .map(move |&(header, offset)| {
                 while selections
                     .peek()
@@ -1299,11 +1349,6 @@ impl VvcSeiMessages {
                     (header, offset, base, &[][..])
                 }
             });
-        let fillers = self
-            .fillers
-            .iter()
-            .flatten()
-            .map(move |&(header, offset)| (header, offset, base, &[][..]));
-        retained.chain(omitted).chain(fillers)
+        retained.chain(omitted)
     }
 }

@@ -13,6 +13,7 @@ mod multiview;
 mod object_mask;
 mod omni;
 mod packed_regions;
+mod processing;
 mod source_timing;
 mod text_description;
 

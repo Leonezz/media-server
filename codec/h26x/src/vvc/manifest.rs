@@ -337,7 +337,7 @@ fn nesting_prefix(b: &mut PrefixReader<'_>, data: &[u8]) -> WireCodecResult<()> 
     Ok(())
 }
 
-fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
+pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
     let mut b = PrefixReader {
         source: MsbBitReader::new(data),
         end: bits as usize,

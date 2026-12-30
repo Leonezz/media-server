@@ -169,6 +169,14 @@ impl<T> VvcPhysicalAccessUnit<T> {
     ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
         self.targets.text_description_updates(layer, true)
     }
+    /// H.274 §8.30 local declarations and containers in this entire AU.
+    /// These sources do not imply that a chain was selected or applied.
+    pub fn processing_updates(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl Iterator<Item = crate::access::VvcProcessingUpdate> + '_ {
+        self.targets.processing_updates(layer, true)
+    }
     /// Local CTI declarations by ID for this target in the physical AU,
     /// including partial coverage. Resolve the original payload before OLS
     /// extraction or any rewriting of its scalable nesting carrier.
@@ -465,6 +473,7 @@ impl SourceSequence {
                 at(tag);
             }
         })?;
+        let selected = video.vps.as_ref().filter(|_| self.selected.is_some());
         let mut timing = TimingIndex::default();
         let mut contents = self
             .nesting
@@ -478,7 +487,11 @@ impl SourceSequence {
                 &video.timing_ols,
             )
             .with_buffering(&mut self.buffering, starts_cvs, video.limits)
-            .with_pictures(BpPictures::physical(&pictures), self.selected)
+            .with_pictures(
+                BpPictures::physical(&pictures),
+                self.selected,
+                selected.is_some(),
+            )
             // A DUI applies to an operation point, not the layer carrying
             // the SEI NAL. Use a safe upper bound if picture sizes differ.
             .with_max_ctbs(pictures.iter().map(|p| p.ctbs).max().expect("physical PU"));
@@ -579,7 +592,6 @@ impl SourceSequence {
             }
         }
         let previous_error = starts_cvs.then(|| self.finish_cvs().err()).flatten();
-        let selected = video.vps.as_ref().filter(|_| self.selected.is_some());
         if let Err((i, error)) = self.declarations.check(
             &units,
             starts_cvs,

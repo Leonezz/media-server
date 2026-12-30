@@ -581,6 +581,9 @@ impl VvcIndependentSubBitstream {
         }
         contents.drap.check_whole().map_err(|(_, error)| error)?;
         contents.check_packed(units).map_err(|(_, error)| error)?;
+        contents
+            .check_processing(actual_layers)
+            .map_err(|(_, error)| error)?;
         // This stand-alone entry has one source AU. Check its declarations
         // before dropping any NAL. The splitter owns the cross-AU history.
         CvsDeclarations::from_au(

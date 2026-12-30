@@ -64,6 +64,14 @@ pub use vvc::prefix::{
     VvcPhaseIndication, VvcPictureStructure, VvcSampleAspectRatio, VvcShutterDuration,
     VvcShutterInterval, VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
 };
+pub use vvc::processing::{
+    VvcProcessingComplexity, VvcProcessingEntry, VvcProcessingParameterType, VvcProcessingPrefix,
+    VvcProcessingSuitability, VvcProcessingType, VvcSeiProcessingOrder,
+};
+pub use vvc::processing_nesting::{
+    VvcProcessingChild, VvcProcessingDetail, VvcProcessingMessage, VvcProcessingOrderNesting,
+    VvcProcessingSignal,
+};
 pub use vvc::text_description::{
     VvcDescriptionString, VvcTextContent, VvcTextDescriptionInfo, VvcTextDescriptionRef,
     VvcTextDescriptionSignal, VvcTextOperation, VvcTextPurpose, VvcTextStrings,

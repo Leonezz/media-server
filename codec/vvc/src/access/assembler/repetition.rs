@@ -9,7 +9,9 @@ mod masks;
 mod omni;
 mod optimization;
 mod packed;
+mod processing;
 pub use omni::VvcOmnidirectionalSources;
+pub use processing::{VvcProcessingUpdate, VvcProcessingUpdateKind};
 mod regions;
 mod targets;
 mod text;
@@ -286,6 +288,7 @@ struct Pending<'a> {
 pub(in crate::access) struct CvsNesting {
     pub(in crate::access) depth: DepthBindings,
     transfer: transfer::History,
+    processing: processing::History,
     region_format: Option<codec_h26x::VvcRegionFormat>,
     packed_formats: packed::Formats,
     ended_layers: u64,
@@ -298,6 +301,7 @@ impl CvsNesting {
         self.ended_layers |= layers;
         self.depth.end(layers);
         self.transfer.end(layers);
+        self.processing.end(layers);
     }
 
     pub(in crate::access) fn begin<'a>(
@@ -332,6 +336,7 @@ impl CvsNesting {
         current.ended_layers &= !starts;
         current.depth.end(starts);
         current.transfer.end(starts);
+        current.processing.end(starts);
         let mut single = layers;
         if let Some(counts) = current.counts.as_ref() {
             for (i, &count) in counts.iter().enumerate() {
@@ -547,6 +552,7 @@ pub(in crate::access) struct AuSei<'a> {
     pending: Option<Pending<'a>>,
     text: text::Pending,
     transforms: transforms::Pending,
+    processing: processing::Pending,
     content: Content,
     pub(in crate::access) drap: DrapTargets,
 }
@@ -622,6 +628,7 @@ impl<'a> AuSei<'a> {
             pending: None,
             text: text::Pending::default(),
             transforms: transforms::Pending::default(),
+            processing: processing::Pending::default(),
             content: Content::default(),
             drap: DrapTargets::default(),
         }
@@ -641,7 +648,9 @@ impl<'a> AuSei<'a> {
         mut self,
         mut pictures: BpPictures<'a>,
         point: Option<crate::access::VvcOperatingPoint>,
+        projected: bool,
     ) -> Self {
+        self.processing.projected = projected;
         pictures.select(self.timing.map, self.layers, point);
         self.timing.pictures = Some(pictures);
         self
@@ -679,6 +688,8 @@ impl<'a> AuSei<'a> {
         }
         let packed = self
             .check_packed(units)
+            .map_err(|(raw, e)| (&units[raw].1, e))?;
+        self.check_processing(self.targets.packing.layers)
             .map_err(|(raw, e)| (&units[raw].1, e))?;
         self.timing.finish().map_err(|(layer, error)| {
             let (_, tag) = units
@@ -751,6 +762,7 @@ impl<'a> AuSei<'a> {
             &mut self.content,
             &mut bytes,
         )?;
+        self.observe_processing(nal, messages, raw, index, &mut bytes)?;
         for (header, offset, mask, ids) in messages.layer_payloads(nal.header().nuh_layer_id.get())
         {
             let mut layers = mask & self.layers;
@@ -848,7 +860,7 @@ impl<'a> AuSei<'a> {
                 if std::ptr::eq(first.nal, nal) {
                     bytes = Some(first_rbsp);
                 }
-            } else if self.content.targets.is_empty() && !needs_identity {
+            } else if bytes.is_none() && self.content.targets.is_empty() && !needs_identity {
                 self.pending = Some(Pending {
                     nal,
                     header,

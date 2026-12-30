@@ -25,7 +25,10 @@ pub(crate) use repetition::{
     MaskGeometry, MaskInput, OmniGrid, OmniInput, OptimizationInput, OutputSignals, PackedGrid,
     PackedList, TextGroup, TextRecord, TransformGroup,
 };
-pub use repetition::{VvcColourTransformState, VvcColourTransformUpdate, VvcTextDescriptionUpdate};
+pub use repetition::{
+    VvcColourTransformState, VvcColourTransformUpdate, VvcProcessingUpdate,
+    VvcProcessingUpdateKind, VvcTextDescriptionUpdate,
+};
 pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
@@ -500,6 +503,14 @@ impl<T> VvcAccessUnit<T> {
     ) -> impl ExactSizeIterator<Item = VvcTextDescriptionUpdate> + '_ {
         self.targets
             .text_description_updates(self.picture.header.nuh_layer_id, false)
+    }
+    /// H.274 §8.30 local declarations and containers in this entire AU.
+    /// These sources do not imply that a chain was selected or applied.
+    pub fn processing_updates(
+        &self,
+    ) -> impl Iterator<Item = crate::access::VvcProcessingUpdate> + '_ {
+        self.targets
+            .processing_updates(self.picture.header.nuh_layer_id, false)
     }
     /// Local CTI declarations by ID in this entire AU. A partial source
     /// is returned for tracing even when its whole-picture effect is unknown.
@@ -1153,6 +1164,9 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .map_or(1, |layout| layout.regions.len() as u16);
             // §7.4.6.1 makes signalled timing common to the bitstream.
             self.same_timing |= picture.config.common_picture_timing();
+            // A selected OLS may have dropped the SEI carrier layer.
+            let projected = matches!(self.operating.external, ExternalSelection::Exact(_))
+                && picture.config.vps().is_some();
             let mut contents = self
                 .nesting
                 .begin(
@@ -1178,7 +1192,11 @@ impl<T> VvcAccessUnitAssembler<T> {
                     start,
                     BpLimits::sequence(picture.config.sequence()),
                 )
-                .with_pictures(BpPictures::single(&picture), Some(operating_point))
+                .with_pictures(
+                    BpPictures::single(&picture),
+                    Some(operating_point),
+                    projected,
+                )
                 .with_max_ctbs(pic_size_in_ctbs(
                     &picture.config.sequence().prefix,
                     &picture.config.picture().prefix,
@@ -1245,16 +1263,11 @@ impl<T> VvcAccessUnitAssembler<T> {
                 }
             };
             picture.field = field;
-            // A selected OLS may have dropped the SDI carrier layer.
-            let selected = picture
-                .config
-                .vps()
-                .filter(|_| matches!(self.operating.external, ExternalSelection::Exact(_)));
             if let Err((i, error)) = self.declarations.check(
                 &self.units,
                 start,
                 layer,
-                selected,
+                picture.config.vps().filter(|_| projected),
                 ActivePictures::Single(&picture.config),
             ) {
                 at(&self.units[i].1);
