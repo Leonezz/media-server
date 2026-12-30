@@ -150,15 +150,15 @@ fn append_element(
         )?;
         packets.push(packet);
     }
-    Packet::dequantize_element(&mut packets[first..]);
-    if info.bs_pvc_mode.is_some() {
-        for packet in &mut packets[first..] {
-            let prior = previous
-                .get(usize::from(packet.channel))
-                .and_then(|c| c.last.as_ref());
-            packet.envelope_memory = Some(EnvelopeMemory::after(packet, prior));
-            packet.levels.clear();
-        }
+    let element = &mut packets[first..];
+    Packet::dequantize_element(element);
+    // Only the single-channel syntax can switch to PVC (Table 47).
+    if let [packet] = element
+        && info.bs_pvc_mode.is_some()
+    {
+        let prior = previous.get(first).and_then(|c| c.last.as_ref());
+        packet.envelope_memory = Some(EnvelopeMemory::after(packet, prior));
+        packet.levels.clear();
     }
     Ok(())
 }

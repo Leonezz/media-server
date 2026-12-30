@@ -118,6 +118,8 @@ fn a_model_change_preserves_the_same_crossover_history() {
     assert_ne!(start.energy[4], start.energy[0]);
 }
 
+const PVC: &[u8] = &[0, 0, 0x02, 0x81, 0, 0, 0x05, 0xce, 0];
+
 #[test]
 fn time_deltas_after_pvc_use_the_last_transmitted_levels() {
     // FDK AAC 2.0.3 also produces identical PCM for each pair. Both
@@ -150,6 +152,25 @@ fn time_deltas_after_pvc_use_the_last_transmitted_levels() {
             &[0, 0, 0x02, 0x08, 0x06, 0, 0, 0, 0],
             &[0, 0, 0x02, 0x08, 0x02, 0, 0xa9, 0xbb, 0xbb, 0xba, 0],
         ),
+        // A single FIXFIX row uses 1.5 dB, FIXVAR uses 3 dB. Both FDK
+        // and libxaac carry index 20 unchanged across the PVC interval
+        // in either direction. The returning grid supplies the new step.
+        (
+            &[
+                [0x80, 0, 0x04, 0x04, 0, 0x05, 0, 0, 0x30, 0].as_slice(),
+                PVC,
+            ],
+            &[0, 0, 0x02, 0x80, 0x40, 0x80, 0, 0x06, 0x30, 0, 0],
+            &[0, 0, 0x02, 0x80, 0x40, 0, 0x14, 0, 0x31, 0x80, 0],
+        ),
+        (
+            &[
+                [0x80, 0, 0x04, 0x05, 0, 0x01, 0x40, 0x06, 0].as_slice(),
+                PVC,
+            ],
+            &[0, 0, 0x02, 0x80, 0x04, 0, 0, 0, 0x31, 0x80, 0],
+            &[0, 0, 0x02, 0x80, 0, 0, 0x50, 0, 0x01, 0x8c, 0, 0],
+        ),
         // A temporary 15-band row must not overwrite the 16th predictor.
         (
             &[
@@ -180,6 +201,34 @@ fn time_deltas_after_pvc_use_the_last_transmitted_levels() {
             ));
         }
     }
+}
+
+#[test]
+fn returning_from_pvc_checks_the_new_index_range_before_commit() {
+    // 70 fits a 1.5 dB row. Returning with zero delta at 3 dB
+    // would exceed 63, even though the previous index was legal.
+    let mut d = decoder(TWO);
+    let mut reference = decoder(TWO);
+    for au in [
+        [0x80, 0, 0x04, 0x04, 0, 0x11, 0x80, 0, 0x30, 0].as_slice(),
+        PVC,
+    ] {
+        assert_eq!(decode(&mut d, au), decode(&mut reference, au));
+    }
+    let delta = Bytes::from_static(&[0, 0, 0x02, 0x80, 0x40, 0x80, 0, 0x06, 0x30, 0, 0]);
+    assert!(matches!(
+        d.decode_pcm(delta),
+        Err(DecodeError::SbrScale {
+            channel: 0,
+            kind: SbrScaleKind::Envelope,
+            row: 0,
+            band: 0,
+            value: 70,
+            ..
+        })
+    ));
+    let absolute = &[0, 0, 0x02, 0x80, 0x40, 0, 0x14, 0, 0x31, 0x80, 0];
+    assert_eq!(decode(&mut d, absolute), decode(&mut reference, absolute));
 }
 
 #[test]
