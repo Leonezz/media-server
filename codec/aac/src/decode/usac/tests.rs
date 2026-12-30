@@ -1,6 +1,7 @@
 //! Packed AU fixtures. Window/noise checkpoints use FDK AAC 2.0.3,
 //! limiter and DRC disabled. Compare in signed 16-bit units. Synthesis
 //! itself retains floating-point precision and returns the untrimmed frame.
+mod sbr;
 mod stereo;
 
 use super::*;
@@ -527,11 +528,11 @@ fn unsupported_transitions_and_configurations_do_not_return_partial_pcm() {
             ExtensionType::UniDrc
         )))
     ));
-    let cfg = UsacConfig::decode_exact(&[0x1b, 8, 5, 0x59, 0][..]).unwrap();
+    let cfg = UsacConfig::decode_exact(&[0x1a, 8, 5, 0x59, 0][..]).unwrap();
     assert!(matches!(
         Decoder::try_new(&cfg),
         Err(DecodeError::Limit(SynthesisLimit::Sbr(
-            FrameLength::Sbr2To1
+            FrameLength::Sbr8To3
         )))
     ));
     let cfg = UsacConfig::decode_exact(&[0x19, 8, 0x18][..]).unwrap();

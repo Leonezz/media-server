@@ -3,13 +3,14 @@
 
 use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
+use super::scale::{Coding, PredictionError};
 use super::{
     DecodeError, Grid, Input, Packet, Payload, PendingSbr, SbrHeader, SbrHeaderSource, SbrStartup,
 };
 use crate::{
     decode::SbrReference,
     sbr::{
-        BandCoding, DifferentialCoding, DifferentialLayout, Harmonics, InverseFiltering,
+        DifferentialCoding, DifferentialLayout, DifferentialStart, Harmonics, InverseFiltering,
         SbrScaleFactors, ScaleKind, scale_order,
     },
 };
@@ -227,7 +228,7 @@ fn read_payload(
                     h.bs_start_freq,
                 ));
             };
-            Ok((h, bands, SbrHeaderSource::InBand))
+            Ok((h.into(), bands, SbrHeaderSource::InBand))
         })?
     } else if let Some(prev) = previous(0) {
         let source = match prev.header {
@@ -241,7 +242,7 @@ fn read_payload(
         let bands = h
             .frequency_bands(r.config.sample_rate())
             .ok_or(crate::raw_data_block::AacCoreConfigError::LowDelaySbr)?;
-        (h, bands, SbrHeaderSource::Configuration)
+        (h.into(), bands, SbrHeaderSource::Configuration)
     } else {
         return Err(b.field_error(
             f.bs_header_flag,
@@ -263,33 +264,36 @@ fn read_payload(
         let grid = if coupled && i == 1 {
             channels[0].grid.clone()
         } else {
-            b.scope_indexed(f.sbr_grid, i as u32, |b| Grid::read(b, r, h.bs_amp_res))?
+            b.scope_indexed(f.sbr_grid, i as u32, |b| Grid::read(b, r, h.coarse))?
         };
-        channels.push(Packet {
-            channel: channel + i as u8,
-            bits: start..r.limit,
+        channels.push(Packet::new(
+            channel + i as u8,
+            start..r.limit,
             header,
             coupled,
-            settings: h,
+            h,
+            bands.clone(),
             grid,
-            bands: bands.clone(),
-            invf: Vec::new(),
-            harmonics: Vec::new(),
-            levels: Vec::new(),
-            floors: Vec::new(),
-            energy: Vec::new(),
-            noise: Vec::new(),
-            ps: None,
-        });
+        ));
     }
     let mut flags = Vec::with_capacity(count);
     for (i, ch) in channels.iter().enumerate() {
+        // Keep the cold missing-header diagnosis. With a reference,
+        // a new SBR header starts frequency prediction anew. LD grids
+        // explicitly signal the step and retain the quantized index
+        // across changes (see the paired ELD vectors).
+        let prior = previous(i);
+        let start = DifferentialStart::explicit(
+            header == SbrHeaderSource::InBand && prior.is_some(),
+            prior.map(|p| p.grid.coarse),
+            ch.grid.ld.is_none().then_some(ch.grid.coarse),
+        );
         flags.push(b.scope_indexed(f.sbr_dtdf, i as u32, |b| {
             DifferentialCoding::read(
                 b,
                 r,
                 DifferentialLayout::Envelopes(ch.grid.high.len()),
-                false,
+                start,
             )
         })?);
     }
@@ -340,15 +344,7 @@ fn read_payload(
     for ch in &mut channels {
         ch.bits.end = r.pos;
     }
-    if coupled {
-        let (level, balance) = channels.split_at_mut(1);
-        level[0].dequantize();
-        level[0].uncouple(&mut balance[0]);
-    } else {
-        for ch in &mut channels {
-            ch.dequantize();
-        }
-    }
+    Packet::dequantize_element(&mut channels);
     Ok(Payload::Decoded(channels))
 }
 
@@ -414,29 +410,7 @@ fn extension(
     Ok(ps)
 }
 
-struct Coding {
-    syntax: BandCoding,
-    multiplier: i16,
-    max: i16,
-    noise: bool,
-}
-
 impl Coding {
-    fn new(coarse: bool, balance: bool, kind: ScaleKind) -> Self {
-        let noise = kind == ScaleKind::Noise;
-        Self {
-            syntax: BandCoding::new(kind, balance, coarse),
-            multiplier: if balance { 2 } else { 1 },
-            max: match kind {
-                ScaleKind::Noise if balance => 24,
-                ScaleKind::Noise => 30,
-                ScaleKind::Envelope if coarse => 63,
-                ScaleKind::Envelope => 127,
-            },
-            noise,
-        }
-    }
-
     fn read(
         &self,
         b: &mut impl BitCursor,
@@ -448,51 +422,34 @@ impl Coding {
         let f = &Fields::F;
         let mut rows: Vec<Vec<i16>> = Vec::with_capacity(flags.len());
         let sf = &SbrScaleFactors::F;
-        let scope = if self.noise { f.noise } else { f.envelope };
+        let scope = match self.kind() {
+            ScaleKind::Noise => f.noise,
+            ScaleKind::Envelope => f.envelope,
+        };
         for (i, &time) in flags.iter().enumerate() {
-            let grid = if self.noise {
-                current.bands.frequencies().noise_borders()
-            } else {
-                current.bands.frequencies().grid(current.grid.high[i])
-            };
+            let grid = self.borders(current, i);
             let row = b.scope_indexed(scope, i as u32, |b| {
                 let mut row = Vec::with_capacity(grid.len() - 1);
                 for (k, &edge) in grid[..grid.len() - 1].iter().enumerate() {
                     let value = b.scope_indexed(sf.band, k as u32, |b| {
                         let start = r.pos;
                         let value = if k == 0 && !time {
-                            i16::from(self.syntax.read_start(b, r)?.value()) * self.multiplier
+                            self.resolve(0, i16::from(self.syntax.read_start(b, r)?.value()))
                         } else {
                             let predictor = if time {
-                                let (prior, values, j) = if i != 0 {
-                                    (current, &rows[i - 1], i - 1)
-                                } else {
-                                    let Some(packet) = previous else {
-                                        return Err(b.field_error(
+                                self.predict(current, previous, &rows, edge)
+                                    .map_err(|err| match err {
+                                        PredictionError::Missing => b.field_error(
                                             sf.bs_codeword,
                                             DecodeError::MissingHeader {
                                                 bit: start,
                                                 reference: SbrReference::Envelope,
                                             },
-                                        ));
-                                    };
-                                    let prior = if self.noise {
-                                        &packet.floors
-                                    } else {
-                                        &packet.levels
-                                    };
-                                    (packet, &prior[prior.len() - 1], prior.len() - 1)
-                                };
-                                let borders = if self.noise {
-                                    prior.bands.frequencies().noise_borders()
-                                } else {
-                                    prior.bands.frequencies().grid(prior.grid.high[j])
-                                };
-                                let index = borders.partition_point(|&x| x <= edge);
-                                if index == 0 || index > values.len() {
-                                    return Err(r.invalid(b, sf.bs_codeword, start, edge));
-                                }
-                                values[index - 1]
+                                        ),
+                                        PredictionError::OutsideGrid(edge) => {
+                                            r.invalid(b, sf.bs_codeword, start, edge)
+                                        }
+                                    })?
                             } else {
                                 row[k - 1]
                             };
@@ -500,18 +457,18 @@ impl Coding {
                             let (delta, width) = book.centered(r.lookahead());
                             r.bits(b, sf.bs_codeword, width)?;
                             SbrScaleFactors::record_delta(b, delta);
-                            predictor + self.multiplier * delta
+                            self.resolve(predictor, delta)
                         };
-                        if !(0..=self.max).contains(&value) || value % self.multiplier != 0 {
+                        let value = value.map_err(|value| {
                             let field = if k == 0 && !time {
                                 self.syntax.start_field()
                             } else {
                                 sf.bs_codeword
                             };
-                            return Err(r.invalid(b, field, start, value));
-                        }
+                            r.invalid(b, field, start, value)
+                        })?;
                         b.computed(f.scalefactor, || (SyntaxValue::Int(value.into()), None));
-                        Ok(value)
+                        Ok::<_, DecodeError>(value)
                     })?;
                     row.push(value);
                 }

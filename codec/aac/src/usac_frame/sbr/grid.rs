@@ -1,7 +1,11 @@
 //! The number of grids and the number of differential flag sets differ
 //! in a coupled pair. Do not duplicate its shared grid in the syntax tree.
-use super::{AACCodecError, AACCodecResult, PvcMode, SbrChannels, SbrContext, SbrUpdate, Usac};
-use crate::sbr::{DifferentialCoding, DifferentialLayout, EnvelopeGrid, GridFormat, USAC_SLOTS};
+use super::{
+    AACCodecError, AACCodecResult, LastEnvelope, PvcMode, SbrChannels, SbrContext, SbrUpdate, Usac,
+};
+use crate::sbr::{
+    DifferentialCoding, DifferentialLayout, DifferentialStart, EnvelopeGrid, GridFormat, USAC_SLOTS,
+};
 use wire_codec::{InspectLabel, MsbBitCursor, SyntaxValue, WireSchema};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
@@ -113,6 +117,15 @@ impl SbrGrid {
         }
     }
 
+    pub(super) fn coarse(&self, update: SbrUpdate) -> Option<bool> {
+        match self {
+            Self::Envelope(grid) => {
+                Some(grid.coarse_amplitude(update.parameters()?.info.bs_amp_res))
+            }
+            Self::Pvc(_) => None,
+        }
+    }
+
     fn layout(&self) -> DifferentialLayout {
         match self {
             Self::Envelope(g) => DifferentialLayout::Envelopes(g.high_resolution().len()),
@@ -190,11 +203,25 @@ impl SbrTiming {
                 }
             })?);
         }
+        let old_bands = previous
+            .and_then(|p| p.parameters)
+            .and_then(|p| p.bands(slot.config()));
+        let bands = update.parameters().and_then(|p| p.bands(slot.config()));
+        let reset = old_bands.zip(bands).is_some_and(|(old, new)| old != new);
         let mut coding = Vec::with_capacity(n_channels);
         for i in 0..n_channels {
-            let layout = grids[if n_grids == 1 { 0 } else { i }].layout();
+            let grid = &grids[if n_grids == 1 { 0 } else { i }];
+            let start = if independent {
+                DifferentialStart::Independent
+            } else {
+                let prior = previous.and_then(|p| match p.grid?.envelope {
+                    LastEnvelope::Standard(coarse) => coarse[i],
+                    LastEnvelope::Pvc(_) => None,
+                });
+                DifferentialStart::explicit(reset, prior, grid.coarse(update))
+            };
             coding.push(b.scope_indexed(f.coding, i as u32, |b| {
-                DifferentialCoding::read(b, &mut Usac, layout, independent)
+                DifferentialCoding::read(b, &mut Usac, grid.layout(), start)
             })?);
         }
         Ok(Some(Self { grids, coding }))

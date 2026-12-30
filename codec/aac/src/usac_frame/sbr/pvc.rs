@@ -125,7 +125,7 @@ impl PvcEnvelope {
 
     fn previous_id(previous: Option<&SbrHistory>) -> AACCodecResult<Option<u8>> {
         match previous.and_then(|p| p.grid).map(|g| g.envelope) {
-            Some(LastEnvelope::Standard) => Err(AACCodecError::InvalidSyntax(
+            Some(LastEnvelope::Standard(_)) => Err(AACCodecError::InvalidSyntax(
                 "PVC ID reuse after a non-PVC frame",
             )),
             Some(LastEnvelope::Pvc(id)) => Ok(id),

@@ -129,20 +129,23 @@ impl Grid {
                 slots: (slots / 2) as u8,
             },
         )?;
-        // Ordinary AAC uses two analysis QMF slots per envelope slot.
+        Ok(Self::from_envelope(&raw, coarse))
+    }
+
+    /// Both regular AAC and 2:1 eSBR use two QMF slots per envelope slot.
+    pub(super) fn from_envelope(raw: &EnvelopeGrid, coarse: bool) -> Self {
         let mut borders = raw.borders();
         for point in &mut borders {
             *point *= 2;
         }
-        let high = raw.high_resolution().to_vec();
-        Ok(Self {
+        Self {
             ld: None,
             borders,
             coarse: raw.coarse_amplitude(coarse),
-            high,
+            high: raw.high_resolution().to_vec(),
             attack: raw.attack(),
             middle: raw.middle(),
-        })
+        }
     }
 
     fn read_low_delay(

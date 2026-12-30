@@ -1410,11 +1410,22 @@ per-channel noise seeds, synthesis tails and per-pair prediction state
 together. The compact FD history preserves each slot and channel without
 retaining a parsed frame, pre-roll children or their spectral pairs. A cold
 start uses embedded pre-roll without emitting child audio. The FD path handles 768 or 1024
-samples per core channel with no SBR or time warping. TNS runs on the
+samples per core channel without time warping. TNS runs on the
 signalled side of M/S or complex stereo upmix. Each pair keeps its own
 last reconstructed L/R window and final group's prediction coefficients.
 Only short windows within a frame unconditionally reuse the preceding
 window for the imaginary downmix. Unsupported tools fail the whole AU.
+Conventional 2:1 eSBR uses a 1024-sample core and produces 2048 samples
+per output channel. The USAC reader owns the header selection, frequency
+tables, grid and differential symbols. The decoder reuses the AAC level
+predictor, patch construction, high-band adjustment and QMF banks. Coupled
+channels share timing and inverse filtering while retaining separate
+predictors. Embedded pre-roll primes the entire signal path. Publish the
+new history only after all elements have rendered successfully.
+Reject other ratios, LFE with SBR, MPEG Surround and harmonic SBR
+configurations at binding. HBE changes the analysis delay even on frames
+using conventional patching. Check PVC mode, pre-processing and nonzero
+inter-TES on the actual frame, including any required pre-roll children.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
 reader. The index marks complete, independent FD pre-roll points. Ingestion
 requires increasing presentation timestamps at the same microsecond
@@ -1435,8 +1446,11 @@ with each channel's tail, even across a PCM-only request. Its element
 range refers to the preceding physical sample during continuous playback
 or to the last embedded child on cold entry. Short tails end at the
 synthesis ramp. The AAC and USAC providers project the same WindowSpan
-contract through the sample index. The reported sum is measured at the
-selected sample, with attribution at coded element granularity.
+contract through the sample index for direct overlap-add output. After
+QMF synthesis, the providers share a projection from QMF slots to output
+sample intervals. Keep core measurements separate from final PCM. Map
+the latter to its current core and SBR sources without claiming that a
+pair of transform terms sums to the selected output sample.
 An unsupported active codec constrains whole-track playback. Individual
 records use the provider and configuration of their own slot. A recognized
 unsupported coding tool blocks that packet. Missing or damaged media stays

@@ -2,13 +2,14 @@
 //!
 //! A decoder owns one continuous stream. Output is unclipped, interleaved
 //! in configured element order, before loudness normalization, edit lists
-//! or container trimming. One outer access unit yields one core frame.
+//! or container trimming. One outer access unit yields one output frame.
 mod evidence;
 mod spectrum;
 mod stereo;
 
-use super::filterbank;
 pub use super::filterbank::Windowing;
+use super::{filterbank, sbr};
+pub use crate::sbr::ScaleKind as SbrScaleKind;
 use crate::{
     errors::AACCodecError,
     mpeg4_configuration::usac_specific_config::UsacConfig,
@@ -37,6 +38,21 @@ pub enum DecodeError {
     MissingHistory { bit: usize },
     #[error("USAC prediction coefficient overflow at bit {bit}, group {group}, band {band}")]
     PredictionOverflow { bit: usize, group: usize, band: u8 },
+    #[error("USAC SBR at bit {bit} has no valid patch layout")]
+    SbrPatches { bit: usize },
+    #[error("USAC SBR at bit {bit}, channel {channel} cannot predict band edge {edge}")]
+    SbrPrediction { bit: usize, channel: u8, edge: u8 },
+    #[error(
+        "USAC SBR at bit {bit}, channel {channel}, {kind:?} row {row}, band {band} has invalid scale {value}"
+    )]
+    SbrScale {
+        bit: usize,
+        channel: u8,
+        kind: SbrScaleKind,
+        row: usize,
+        band: usize,
+        value: i16,
+    },
     #[error("USAC channel {channel} produced a non-finite signal")]
     NonFinite { channel: usize },
 }
@@ -51,6 +67,32 @@ impl Diagnostic for DecodeError {
             Self::PredictionOverflow { bit, group, band } => {
                 reason!("aac.usac.prediction_overflow", bit, group, band)
             }
+            Self::SbrPatches { bit } => reason!("aac.usac.sbr_patches", bit),
+            Self::SbrPrediction { bit, channel, edge } => {
+                reason!("aac.usac.sbr_prediction", bit, channel, edge)
+            }
+            Self::SbrScale {
+                bit,
+                channel,
+                kind,
+                row,
+                band,
+                value,
+            } => {
+                let name = match kind {
+                    SbrScaleKind::Envelope => "envelope",
+                    SbrScaleKind::Noise => "noise",
+                };
+                reason!(
+                    "aac.usac.sbr_scale",
+                    bit,
+                    channel,
+                    kind = name,
+                    row,
+                    band,
+                    value
+                )
+            }
             Self::NonFinite { channel } => reason!("aac.usac.non_finite", channel),
         })
     }
@@ -63,7 +105,13 @@ pub struct Decoder {
 
 struct History {
     syntax: FdHistory,
+    signal: Signal,
+}
+
+#[derive(Default)]
+struct Signal {
     elements: Vec<ElementHistory>,
+    sbr: Vec<sbr::Channel>,
 }
 
 enum ElementHistory {
@@ -102,7 +150,7 @@ impl Decoder {
         &self.config
     }
 
-    /// Drop arithmetic, prediction, overlap and noise history together on a discontinuity.
+    /// Drop arithmetic, prediction, overlap, noise and QMF state together on a discontinuity.
     pub fn reset(&mut self) {
         self.history = None;
     }
@@ -125,20 +173,17 @@ impl Decoder {
             .as_ref()
             .map_or(ctx, |h| ctx.with_fd_history(&h.syntax));
         let frame = UsacFrame::decode_with_exact(bytes, ctx)?;
-        let mut primed = Vec::new();
+        let mut primed = Signal::default();
         for child in frame.fd_priming(ctx)? {
-            primed = self.synthesize(child, &primed, None)?.elements;
+            primed = self.synthesize(child, &primed, None)?.signal;
         }
-        let previous = self
-            .history
-            .as_ref()
-            .map_or(primed.as_slice(), |h| h.elements.as_slice());
+        let previous = self.history.as_ref().map_or(&primed, |h| &h.signal);
         let output = self.synthesize(&frame, previous, capture)?;
         // Publish both syntax and synthesis state only after the last
         // channel and every contributing child have succeeded.
         self.history = Some(History {
             syntax: frame.fd_history(&self.config).ok_or(DecodeError::Layout)?,
-            elements: output.elements,
+            signal: output.signal,
         });
         Ok(output.pcm)
     }
@@ -146,16 +191,19 @@ impl Decoder {
     fn synthesize(
         &self,
         frame: &UsacFrame,
-        previous: &[ElementHistory],
+        previous: &Signal,
         mut capture: Option<&mut Capture>,
     ) -> Result<Output, DecodeError> {
-        if let Some(bit) = frame.missing_fd_history(!previous.is_empty()) {
+        if let Some(bit) = frame.missing_fd_history(!previous.elements.is_empty()) {
             return Err(DecodeError::MissingHistory { bit });
         }
         let table = BandTable::new(&self.config);
         let count = self.config.core_channels();
         let mut output = Output {
-            elements: Vec::with_capacity(frame.elements.len()),
+            signal: Signal {
+                elements: Vec::with_capacity(frame.elements.len()),
+                sbr: Vec::new(),
+            },
             next: 0,
             pcm: vec![0.; count * table.core_samples()],
         };
@@ -164,7 +212,7 @@ impl Decoder {
                 continue;
             };
             let bit = core.bits.start;
-            let prior = previous.get(output.elements.len());
+            let prior = previous.elements.get(output.signal.elements.len());
             let mut emit = |channel: &Channel<'_>, prior: Option<&Overlap>| {
                 output.push(channel, prior, count, &core.bits, capture.as_deref_mut())
             };
@@ -208,7 +256,7 @@ impl Decoder {
                         prediction,
                         last_window: [a.into_last_window(), b.into_last_window()],
                     };
-                    output.elements.push(ElementHistory::Pair(pair));
+                    output.signal.elements.push(ElementHistory::Pair(pair));
                     continue;
                 }
                 _ => return Err(DecodeError::Layout),
@@ -222,17 +270,31 @@ impl Decoder {
                 Channel::new(table, single, None, Side::First, left.map(|p| p.noise), bit)?;
             channel.filter();
             let overlap = emit(&channel, left)?;
-            output.elements.push(ElementHistory::Single(overlap));
+            output.signal.elements.push(ElementHistory::Single(overlap));
         }
         if output.next != count {
             return Err(DecodeError::Layout);
+        }
+        if self.config.frame_length().has_sbr() {
+            let rendered = sbr::render_usac(
+                &self.config,
+                frame,
+                &previous.sbr,
+                &output.pcm,
+                capture.is_some(),
+            )?;
+            if let Some(capture) = capture {
+                capture.sbr = rendered.evidence;
+            }
+            output.signal.sbr = rendered.channels;
+            output.pcm = rendered.pcm;
         }
         Ok(output)
     }
 }
 
 struct Output {
-    elements: Vec<ElementHistory>,
+    signal: Signal,
     next: usize,
     pcm: Vec<f32>,
 }

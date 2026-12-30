@@ -82,9 +82,9 @@ impl AudioDecoder for UsacDecoder {
             AudioPurpose::Analysis => {
                 let decoded = decoder.decode(bytes).map_err(failure)?;
                 check(cancelled).map_err(|e| e.at(frame, "usac.probe"))?;
-                let probe = probe::build(&access, &layout, decoded.channels)
+                let (pcm, probe) = probe::build(&access, &layout, config.frequency().hz(), decoded)
                     .map_err(|e| e.at(frame, "usac.probe"))?;
-                (decoded.pcm, Some(probe.into()))
+                (pcm, Some(probe.into()))
             }
             AudioPurpose::Pcm | AudioPurpose::Verify => {
                 (decoder.decode_pcm(bytes).map_err(failure)?, None)

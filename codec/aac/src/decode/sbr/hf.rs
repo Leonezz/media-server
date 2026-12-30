@@ -79,13 +79,7 @@ impl Adjustment {
         previous: Option<&Packet>,
         frame_index: u64,
     ) {
-        let reset = previous.is_none_or(|prev| {
-            let (a, b) = (packet.settings, prev.settings);
-            a.bs_start_freq != b.bs_start_freq
-                || a.bs_stop_freq != b.bs_stop_freq
-                || a.bs_xover_band != b.bs_xover_band
-                || a.extra1 != b.extra1
-        });
+        let reset = previous.is_none_or(|prev| packet.settings.bands != prev.settings.bands);
         if reset {
             self.noise_index = 0;
             self.curves.clear();

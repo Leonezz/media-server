@@ -1,9 +1,9 @@
 //! SBR frequency grids and patch construction. ISO/IEC 14496-3
 //! §§4.6.18.3.2, 4.6.18.6.3 and ISO/IEC 23003-3 §§7.5.1.2, 7.5.5.2.
 //! Envelope and noise syntax need the frequency tables even in the
-//! absence of a synthesis path. Only the AAC renderer needs patches.
+//! absence of a synthesis path. Conventional transposition also needs patches.
 
-use super::{BsHeaderExtra1, SbrHeader};
+use super::{BsHeaderExtra1, BsHeaderExtra2, SbrHeader};
 
 const QMF_BANDS: u8 = 64;
 const STOP_INTERVALS: usize = 13;
@@ -52,25 +52,36 @@ impl SbrHeader {
     pub fn frequency_bands(&self, core_rate: u32) -> Option<SbrBands> {
         self.validate().ok()?;
         let rate = core_rate.checked_mul(2)?;
-        let frequencies = BandMode::Aac
-            .derive(
-                rate,
-                BandParameters {
-                    start: self.bs_start_freq,
-                    stop: self.bs_stop_freq,
-                    crossover: self.bs_xover_band,
-                    extra1: self.extra1,
-                },
-            )
-            .ok()?;
-        let patches = patches(frequencies.master(), frequencies.grid(true)[0], rate)?;
+        let frequencies = BandMode::Aac.derive(rate, self.band_parameters()).ok()?;
+        frequencies.synthesis_bands(rate, self.extra2)
+    }
+
+    pub(crate) fn band_parameters(&self) -> BandParameters {
+        BandParameters {
+            start: self.bs_start_freq,
+            stop: self.bs_stop_freq,
+            crossover: self.bs_xover_band,
+            extra1: self.extra1.unwrap_or_default(),
+        }
+    }
+}
+
+impl SbrFrequencies {
+    /// Build conventional patches and limiter bands on the same grid
+    /// that delimited the envelope and noise data.
+    pub(crate) fn synthesis_bands(
+        self,
+        rate: u32,
+        extra2: Option<BsHeaderExtra2>,
+    ) -> Option<SbrBands> {
+        let patches = patches(self.master(), self.grid(true)[0], rate)?;
         let limiter = limiter(
-            frequencies.grid(false),
+            self.grid(false),
             &patches,
-            self.extra2.map_or(2, |s| s.bs_limiter_bands),
+            extra2.map_or(2, |s| s.bs_limiter_bands),
         );
         Some(SbrBands {
-            frequencies,
+            frequencies: self,
             limiter,
             patches,
         })
@@ -98,11 +109,12 @@ impl SbrBands {
 
 /// The two header grammars give the crossover different widths and
 /// locations. Only their decoded parameters are common.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BandParameters {
     pub start: u8,
     pub stop: u8,
     pub crossover: u8,
-    pub extra1: Option<BsHeaderExtra1>,
+    pub extra1: BsHeaderExtra1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,11 +232,11 @@ impl BandMode {
         if k0 > self.max_crossover() {
             return Err(BandError::Start);
         }
-        let scale = p.extra1.map_or(2, |s| s.bs_freq_scale);
+        let scale = p.extra1.bs_freq_scale;
         if scale > 3 {
             return Err(BandError::Master);
         }
-        let alter = p.extra1.is_none_or(|s| s.bs_alter_scale);
+        let alter = p.extra1.bs_alter_scale;
         let quad = self == Self::Usac4To1;
         let steps = if scale == 0 {
             linear(k2 - k0, alter)
@@ -260,7 +272,7 @@ impl BandMode {
         }
         let mut low = vec![kx];
         low.extend(high.iter().skip(1 + high.len() % 2).step_by(2));
-        let density = p.extra1.map_or(2, |s| s.bs_noise_bands);
+        let density = p.extra1.bs_noise_bands;
         if density > 3 {
             return Err(BandError::Noise);
         }
@@ -346,7 +358,7 @@ fn logarithmic(k0: u8, k2: u8, per_octave: u8, alter: bool) -> Option<Vec<u8>> {
 fn patches(master: &[u8], kx: u8, rate: u32) -> Option<Vec<std::ops::Range<usize>>> {
     let k0 = master[0];
     let end = *master.last()?;
-    let goal = (((2_048_000 + rate / 2) / rate) as u8).min(end);
+    let goal = ((2_048_000 + rate / 2) / rate).min(u32::from(end)) as u8;
     let mut target = master.partition_point(|&b| b < goal);
     let mut output = Vec::new();
     let mut dest = kx;
@@ -416,7 +428,7 @@ mod tests {
             start,
             stop,
             crossover: 0,
-            extra1: None,
+            extra1: BsHeaderExtra1::default(),
         }
     }
 
@@ -449,20 +461,20 @@ mod tests {
         let quad = BandMode::Usac4To1;
         assert_eq!(quad.derive(48_000, params(15, 14)), Err(BandError::Start));
         let mut p = params(10, 11);
-        p.extra1 = Some(BsHeaderExtra1 {
+        p.extra1 = BsHeaderExtra1 {
             bs_freq_scale: 3,
             bs_alter_scale: true,
             bs_noise_bands: 1,
-        });
+        };
         p.crossover = 3; // Master borders start at 14, 15, 16, 18.
         assert_eq!(quad.derive(48_000, p), Err(BandError::Crossover));
         // A valid k0=3 with linear two-bin steps violates step <= k0 - 2.
         let mut p = params(0, 14);
-        p.extra1 = Some(BsHeaderExtra1 {
+        p.extra1 = BsHeaderExtra1 {
             bs_freq_scale: 0,
             bs_alter_scale: true,
             bs_noise_bands: 1,
-        });
+        };
         assert_eq!(quad.range(48_000, &p), Ok((3, 6)));
         assert_eq!(quad.derive(48_000, p), Err(BandError::Master));
         assert_eq!(quad.range(48_000, &params(0, 13)), Err(BandError::Range));

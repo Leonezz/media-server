@@ -59,6 +59,18 @@ pub struct BsHeaderExtra1 {
     pub bs_noise_bands: u8, // 2 bits
 }
 
+// ISO/IEC 14496-3:2019 §4.6.18.3.2. Absence is preserved on the
+// wire. Derive the effective values before comparing frequency settings.
+impl Default for BsHeaderExtra1 {
+    fn default() -> Self {
+        Self {
+            bs_freq_scale: 2,
+            bs_alter_scale: true,
+            bs_noise_bands: 2,
+        }
+    }
+}
+
 /// Optional second extension block of sbr_header() overriding gain limiter and envelope smoothing parameters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(

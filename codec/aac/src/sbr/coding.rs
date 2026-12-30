@@ -1,12 +1,13 @@
 //! MPEG-4 SBR spectral symbols. The layout, codebooks and transmitted
-//! bits are shared. Only the AAC decoder reconstructs predictor values.
+//! bits are shared. Predictor reconstruction belongs to synthesis.
 
 use super::{SbrInput, books::DELTAS};
 use crate::codebook::Book;
 use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
 
+/// Scale domain of a reconstructed SBR value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScaleKind {
+pub enum ScaleKind {
     Envelope,
     Noise,
 }

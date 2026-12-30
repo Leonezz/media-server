@@ -95,9 +95,10 @@ impl UsacFrame {
         })
     }
 
-    /// Publish a decoder checkpoint only if every FD channel has a model.
+    /// Each FD channel needs a model. A complete eSBR frame also carries its
+    /// syntax state. The caller checks tool support and owns the QMF history.
     pub fn fd_history(&self, config: &UsacConfig) -> Option<FdHistory> {
-        if self.end != FrameEnd::Aligned || config.frame_length().has_sbr() {
+        if self.end != FrameEnd::Aligned {
             return None;
         }
         let saved = self.syntax_history(config)?;

@@ -154,6 +154,12 @@ impl SbrUpdate {
     }
 }
 
+impl SbrParameters {
+    pub(super) fn bands(self, config: SbrConfig) -> Option<BandParameters> {
+        Some(self.header?.resolve(config).band_parameters(self.info))
+    }
+}
+
 impl HeaderSource {
     fn resolve(self, config: SbrConfig) -> SbrHeader {
         match self {
@@ -182,16 +188,17 @@ impl SbrHeader {
             FrameLength::Sbr4To1 => BandMode::Usac4To1,
             FrameLength::Core768 | FrameLength::Core1024 => return Err(BandError::Range),
         };
-        mode.derive(
-            config.frequency().hz(),
-            BandParameters {
-                start: self.bs_start_freq,
-                stop: self.bs_stop_freq,
-                crossover: info.bs_xover_band,
-                extra1: self.extra1,
-            },
-        )
-        .map(Arc::new)
+        mode.derive(config.frequency().hz(), self.band_parameters(info))
+            .map(Arc::new)
+    }
+
+    pub(crate) fn band_parameters(self, info: SbrInfo) -> BandParameters {
+        BandParameters {
+            start: self.bs_start_freq,
+            stop: self.bs_stop_freq,
+            crossover: info.bs_xover_band,
+            extra1: self.extra1.unwrap_or_default(),
+        }
     }
 }
 

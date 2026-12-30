@@ -369,6 +369,33 @@ fn usac_eight_envelope_extension_does_not_relax_he_aac_grids() {
 }
 
 #[test]
+fn new_sbr_header_requires_absolute_first_envelope_and_noise() {
+    let mut decoder = high_efficiency();
+    let packet = Bytes::from_static(HE[0]);
+    decoder.decode_pcm(packet.clone()).unwrap();
+    for (bit, field, path) in [
+        (78, "bs_df_env", "sbr_dtdf[0].envelope[0].bs_df_env"),
+        (79, "bs_df_noise", "sbr_dtdf[0].noise[0].bs_df_noise"),
+    ] {
+        let mut bad = packet.to_vec();
+        bad[bit / 8] |= 0x80 >> (bit % 8);
+        let bytes = Bytes::from(bad);
+        let error = decoder.decode_pcm(bytes.clone()).unwrap_err();
+        assert!(
+            matches!(error, DecodeError::Invalid { bit:b, field:f, value:1 } if b == bit && f == field),
+            "{error:?}"
+        );
+        let report = decoder.inspect(bytes);
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        assert_eq!(decoder.frame_index, 1);
+    }
+    decoder.decode_pcm(packet).unwrap();
+}
+
+#[test]
 fn declared_sbr_still_requires_differential_history_and_complete_input() {
     let mut decoder = Decoder::try_new(&explicit(5, 2, 7, 4)).unwrap();
     let mut differential = HE[0].to_vec();

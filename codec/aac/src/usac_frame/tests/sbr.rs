@@ -457,6 +457,69 @@ fn envelope(frame: &UsacFrame) -> &EnvelopeGrid {
 }
 
 #[test]
+fn differential_resets_belong_to_the_first_affected_direction_flag() {
+    // bs_amp_res = 1. A single FIXFIX envelope uses 1.5 dB and two use 3 dB.
+    let (one, _) = checked(
+        ENVELOPE,
+        &[
+            0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
+        ],
+    );
+    let (two, _) = checked(
+        ENVELOPE,
+        &[
+            0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0x58, 0, 0xc0, 0, 0x16, 0,
+        ],
+    );
+    let env = "sbr_dtdf[0].envelope[0].bs_df_env";
+    let noise = "sbr_dtdf[0].noise[0].bs_df_noise";
+    for (previous, data, path, bit) in [
+        (
+            &one,
+            [0x14, 0x80, 0x17, 0xd1, 0x70, 0x2f, 0, 0, 0, 0, 0].as_slice(),
+            env,
+            44,
+        ),
+        (
+            &two,
+            &[0x14, 0x80, 0x17, 0xd1, 0x70, 0x1c, 0, 0, 0, 0, 0, 0],
+            env,
+            44,
+        ),
+        // Changing only bs_xover_band invalidates both sets of predictors
+        // even if the new frequency borders all fit the old table.
+        (
+            &one,
+            &[0x14, 0x80, 0x17, 0xd1, 0x72, 0x90, 0x10, 0, 0, 0x2c, 0],
+            env,
+            51,
+        ),
+        (
+            &one,
+            &[0x14, 0x80, 0x17, 0xd1, 0x72, 0x90, 0x08, 0x03, 0, 0, 0],
+            noise,
+            52,
+        ),
+    ] {
+        let tree = rejected_after(ENVELOPE, previous, data);
+        let node = tree.find_by_path(path).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(tree.diagnostics[0].node_id, node.id);
+        span(&tree, path, bit, bit + 1);
+    }
+    // Amplitude steps have no bearing on noise. A second envelope
+    // can already reference this frame's first in the new units.
+    let (frame, _) = after(
+        ENVELOPE,
+        &one,
+        &[0x14, 0x80, 0x17, 0xd1, 0x70, 0x27, 0, 0x18, 0, 0, 0],
+    );
+    let flags = &timing(&frame).coding[0];
+    assert_eq!(flags.envelope(), &[false, true]);
+    assert!(flags.noise()[0]);
+}
+
+#[test]
 fn eight_fixed_envelopes_share_one_resolution_and_infer_the_first_flags() {
     // Independent FD core, default SBR header, then FIXFIX 11 1 and 1010101 1.
     let (frame, t) = checked(
