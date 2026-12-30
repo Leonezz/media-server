@@ -5332,6 +5332,9 @@ fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
                         Some([2, 0]) => 292,
                         Some([0, 2]) => 345,
                         Some([2, 2]) => 301,
+                        Some([-2, 0]) => 361,
+                        Some([0, -2]) => 336,
+                        Some([-2, -2]) => 359,
                         _ => unreachable!(),
                     }
                 );
@@ -5383,10 +5386,19 @@ fn a_sole_dependent_colpic_can_use_zero_padding_after_the_last_affine_candidate(
 }
 
 #[test]
-fn a_shifted_colpic_surface_still_requires_the_projection_path() {
+fn smvd_on_the_shifted_colpic_keeps_affine_merge_on_the_projection_path() {
     use gpm::SpatialProf;
-    let bad = without_suffix_sei(&SpatialProf::L0.translated_dependent_merge_chain([-2, 0], true));
+    let bad = without_suffix_sei(&SpatialProf::L0.shifted_merge_with_middle_smvd(true));
     let good = without_suffix_sei(&SpatialProf::L1.translated_dependent_merge_chain([-2, 0], true));
+    assert!(
+        bad[3]
+            .pictures()
+            .nth(1)
+            .unwrap()
+            .config()
+            .sequence()
+            .sps_smvd_enabled_flag
+    );
     let steps = preflight_three_layers(&bad);
     let base = &steps[3][1].batch.references[0].lists[0][0];
     assert_eq!(base.source, VvcReferenceSource::Picture { id: 9, poc: 3 });
@@ -6064,9 +6076,9 @@ fn dependent_amvp_refines_both_native_lists_with_either_base_window() {
 }
 
 #[test]
-fn a_shifted_colpic_surface_still_declines_prof_and_recovers_at_a_fresh_cvss() {
+fn smvd_on_the_shifted_colpic_declines_prof_and_recovers_at_a_fresh_cvss() {
     for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_suffix_sei(&case.translated_dependent_merge_chain([-2, 0], false));
+        let bad = without_suffix_sei(&case.shifted_merge_with_middle_smvd(false));
         let good = without_suffix_sei(&case.native_mixed_chain(true));
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
         let mut support = LayeredDecodeSupport::default();

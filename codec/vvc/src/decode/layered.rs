@@ -694,15 +694,19 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                             });
                         // §8.5.6.3.1 scales positions inside the producer's
                         // base picture. The exported grid stays in ColPic
-                        // coordinates (§8.5.2.12). The per-sample walker
-                        // also handles offset windows at unit ratios.
-                        // Keep shifted surfaces on the projection path.
+                        // coordinates (§8.5.2.12). At unit ratios the
+                        // walker can instead prefix edge samples on a
+                        // single base surface at the current POC. The
+                        // shift changes neither the grid nor its LT marks.
                         let allow_scaled = if sole {
                             base_ilrp
-                                && matches!(
-                                    plans[source.index].0.sampling,
-                                    super::Sampling::PerSample(super::RowSyntax::Walker)
-                                )
+                                && match &plans[source.index].0.sampling {
+                                    super::Sampling::PerSample(super::RowSyntax::Walker) => true,
+                                    super::Sampling::Uniform(shifts) => {
+                                        matches!(shifts.as_slice(), [s] if s.poc == batch.poc)
+                                    }
+                                    _ => false,
+                                }
                         } else {
                             !multiple || resampled || base_ilrp
                         };

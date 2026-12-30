@@ -706,7 +706,7 @@ impl SpatialProf {
 
     // VTM 24.0, OLS 2. Luma translation and ph_prof_disabled_flag
     // at POC 3, followed by the middle and upper output digests.
-    pub const TRANSLATED_MERGE_VTM: [(Self, [i32; 2], bool, [&str; 2]); 4] = [
+    pub const TRANSLATED_MERGE_VTM: [(Self, [i32; 2], bool, [&str; 2]); 9] = [
         (
             Self::L0,
             [2, 0],
@@ -743,6 +743,51 @@ impl SpatialProf {
                 "89b85c056db9addbc0519ec38c12bc5e195c4b8d2f0b4f2f751583c78de8bb38",
             ],
         ),
+        (
+            Self::L0,
+            [-2, 0],
+            true,
+            [
+                "2b30d0152608a33dac0adfa01265b7580be34ae834ba792119b62612b564a43c",
+                "a7d7e78d5ec070060cd292276710a0e0ef1c8cc184da663c20d45d435bfb7d1c",
+            ],
+        ),
+        (
+            Self::L0,
+            [-2, 0],
+            false,
+            [
+                "2b30d0152608a33dac0adfa01265b7580be34ae834ba792119b62612b564a43c",
+                "97b4fe4d23bd5bff533b5aa1b9cbdde07e031cc9cb3fce4208dbf8f9af1a6c23",
+            ],
+        ),
+        (
+            Self::L1,
+            [-2, 0],
+            false,
+            [
+                "2b30d0152608a33dac0adfa01265b7580be34ae834ba792119b62612b564a43c",
+                "c514158c6fd0cdc1e6b4e3fe3fa95753095eff389f2533f4a70ace51647bae22",
+            ],
+        ),
+        (
+            Self::L0,
+            [0, -2],
+            false,
+            [
+                "e15338763402663216e016e547fdbbd5a2f1bbcdd3dbb31f27f1c951e5345485",
+                "a3cfe358bec8e4eb4cb7bf0d3f43a6fa2e1037ad59f86a0e3188cb9d247fcb80",
+            ],
+        ),
+        (
+            Self::L0,
+            [-2, -2],
+            false,
+            [
+                "f1065436d5958126691d6a89d75a6cf3b3607e2735b5ffed079958a0edb1a50c",
+                "34e8feddb411cd64137f13af1d4c06a4be69b8b8187304167a4d14cdd873ce8a",
+            ],
+        ),
     ];
 
     pub fn translated_dependent_merge_chain(
@@ -772,9 +817,17 @@ impl SpatialProf {
             [0, 2] => &[0x0b, 0xa6, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62],
             [2, 2] => &[0x0a, 0x9a, 0x6b, 0x80, 0x20, 0x7b, 0x21, 0x65, 0x96, 0x20],
             [-2, 0] => &[0x0a, 0xd6, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62],
+            [0, -2] => &[0x0b, 0xb4, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62],
+            [-2, -2] => &[0x0a, 0xd3, 0x4b, 0x80, 0x20, 0x7b, 0x21, 0x65, 0x96, 0x20],
             _ => panic!("unavailable base window"),
         };
         data.splice(152..161, pps.iter().copied());
+        data
+    }
+
+    pub fn shifted_merge_with_middle_smvd(self, disable_prof: bool) -> Vec<u8> {
+        let mut data = self.translated_dependent_merge_chain([-2, 0], disable_prof);
+        data[345] |= 0x80; // sps_smvd_enabled_flag on layer 2
         data
     }
 
