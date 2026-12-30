@@ -704,6 +704,9 @@ impl SpatialProf {
         data
     }
 
+    const TRANSLATED_MIDDLE_X: &str =
+        "5e160750452b7bd1357223a368046c3ae1e36ec634ff701f1e157e1f7b0ff73d";
+
     // VTM 24.0, OLS 2. Luma translation and ph_prof_disabled_flag
     // at POC 3, followed by the middle and upper output digests.
     pub const TRANSLATED_MERGE_VTM: [(Self, [i32; 2], bool, [&str; 2]); 9] = [
@@ -712,7 +715,7 @@ impl SpatialProf {
             [2, 0],
             true,
             [
-                "5e160750452b7bd1357223a368046c3ae1e36ec634ff701f1e157e1f7b0ff73d",
+                Self::TRANSLATED_MIDDLE_X,
                 "bf196e328aae9325910fb7ef6c5e2e1389629be934d10c5ad0db791f5a142e0d",
             ],
         ),
@@ -721,7 +724,7 @@ impl SpatialProf {
             [2, 0],
             true,
             [
-                "5e160750452b7bd1357223a368046c3ae1e36ec634ff701f1e157e1f7b0ff73d",
+                Self::TRANSLATED_MIDDLE_X,
                 "7b97f5443d2822b1039222336f2204489bf271cca5ed2bf66284b6e4f99173ff",
             ],
         ),
@@ -822,6 +825,70 @@ impl SpatialProf {
             _ => panic!("unavailable base window"),
         };
         data.splice(152..161, pps.iter().copied());
+        data
+    }
+
+    // VTM 24.0, OLS 2. The upper PU at POC 3 shares the middle
+    // ColPic's translated base at one active slot. Slot 2 is unused.
+    pub const SHARED_BASE_VTM: [(Self, usize, [&str; 2]); 5] = [
+        (
+            Self::L0,
+            14,
+            [
+                Self::TRANSLATED_MIDDLE_X,
+                "d1ac7984a0a37f62abaf3301608b3258f95c74c8385e4cb005efda0c4589c6b5",
+            ],
+        ),
+        (
+            Self::L1,
+            14,
+            [
+                Self::TRANSLATED_MIDDLE_X,
+                "384389218a7a2d73e99c31b99903b124ffa32a986cea9033f0cb45955cd3a3c4",
+            ],
+        ),
+        (
+            Self::L0,
+            0,
+            [
+                Self::TRANSLATED_MIDDLE_X,
+                "deafa95e0791aebb31612e1701587c561cab4101f70992850076b988f346edf8",
+            ],
+        ),
+        (
+            Self::L1,
+            0,
+            [
+                Self::TRANSLATED_MIDDLE_X,
+                "9643f5a83ffd5f714600f9eaab68664deec550c4bcfbaaf1fa98869b51f28f01",
+            ],
+        ),
+        (
+            Self::L0,
+            2,
+            [
+                Self::TRANSLATED_MIDDLE_X,
+                "bf196e328aae9325910fb7ef6c5e2e1389629be934d10c5ad0db791f5a142e0d",
+            ],
+        ),
+    ];
+
+    pub fn shared_translated_base(self, left: i32, slot: usize) -> Vec<u8> {
+        // Enable PROF for the leading-slot cases. Recode only the
+        // chosen ilrp_idx from ue(1) to ue(0) and realign the weighted
+        // slice header. Its 15+15 active slots and CABAC stay intact.
+        assert!(slot < 15);
+        let mut data = self.translated_dependent_merge_chain([left, 0], slot != 0);
+        let header = &mut data[1480..1530];
+        let bit = self.pair(38, 106)[0] + 4 * slot;
+        let start = bit / 8;
+        let one = 0x80 >> (bit % 8);
+        let prefix = (header[start] & !(one - 1)) | one;
+        for i in start..header.len() - 1 {
+            header[i] = header[i] << 2 | header[i + 1] >> 6;
+        }
+        header[start] = prefix | (header[start] & (one - 1));
+        header[49] <<= 2;
         data
     }
 

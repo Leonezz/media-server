@@ -368,6 +368,7 @@ pub(super) fn active_with_strp_tails<'a, S, T>(
 pub(super) fn mixed_prediction_lists<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
     refs: &crate::output::VvcSliceReferences<T>,
+    sampling: &super::Sampling,
 ) -> bool {
     let Some(active @ [[a, ..], [b, ..]]) = active_with_strp_tails(picture, refs) else {
         return false;
@@ -381,7 +382,19 @@ pub(super) fn mixed_prediction_lists<S, T>(
     let Some(leading_scale) = direct.scale else {
         return false;
     };
-    if leading_scale.constraints_active && leading_scale.translation.is_some() {
+    // §8.5.6.3.1. A translated base and ColPic share a POC.
+    // The per-sample walker resolves each layer independently.
+    // The plan checks the native ILRP ColPic and requires its
+    // base binding to match the consumer's.
+    let translated_base = matches!(
+        sampling,
+        super::Sampling::PerSample(super::RowSyntax::Walker)
+    ) && slot.is_some_and(|(list, index)| {
+        active[list]
+            .get(index)
+            .is_some_and(|col| matches!(col.target, VvcReferenceTarget::InterLayer { .. }))
+    });
+    if leading_scale.constraints_active && leading_scale.translation.is_some() && !translated_base {
         return false;
     }
     // §§8.3.6 and 8.5.2.12. Every active STRP contributes to
@@ -395,13 +408,13 @@ pub(super) fn mixed_prediction_lists<S, T>(
             actual == poc && r.scale == direct.scale
         } else if let VvcReferenceTarget::InterLayer { poc: lower, .. } = r.target {
             // §§8.3.2 and 8.5.6.3.1. At most one direct source may
-            // require resampling. It need not occupy slot zero. Keep
-            // translated unit-ratio windows out of both paths.
+            // require resampling. It need not occupy slot zero.
             actual == poc
                 && lower == poc
                 && r.scale.is_some_and(|s| {
                     !s.constraints_active
-                        || (!leading_scale.constraints_active && s.translation.is_none())
+                        || (!leading_scale.constraints_active
+                            && (s.translation.is_none() || translated_base))
                 })
         } else {
             matches!(r.target, VvcReferenceTarget::ShortTerm(_))

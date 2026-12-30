@@ -577,7 +577,7 @@ impl DecodePlan {
         }
         let mixed_prediction_lists = !batch.skipped_rasl
             && !au.config().is_independent_layer()
-            && matches!(batch.references.as_slice(), [refs] if layered::mixed_prediction_lists(au, refs));
+            && matches!(batch.references.as_slice(), [refs] if layered::mixed_prediction_lists(au, refs, &sampling));
         if !sampling.unshifted() {
             // The walker's wraparound and optical-flow gates apply to
             // all active references. Never suppress a native entry's tools.

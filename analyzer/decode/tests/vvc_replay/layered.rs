@@ -1337,6 +1337,35 @@ fn dependent_colpic_replay_attributes_const6_and_sbcol_to_their_actual_layers() 
 }
 
 #[test]
+fn mixed_translation_keeps_the_base_and_colpic_distinct_at_the_same_poc() {
+    use gpm::SpatialProf;
+    for (case, slot, [_, hash]) in SpatialProf::SHARED_BASE_VTM {
+        let data = case.shared_translated_base(2, slot);
+        let s = open("shared.vvc", ended(&without_hashes(&data)));
+        let frames = assemblies(&s).unwrap().frames();
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
+            if i != 11 {
+                return;
+            }
+            let [direct, other] = case.pair(0, 1);
+            let mv = |id: usize, j, x, y| spatial_vector(frames[id].record, 3, j, x, y);
+            let source = |index| if slot == index { 9 } else { 10 };
+            let SpatialMotion::Translational(vectors) = units.at(16, 0).unwrap().motion else {
+                panic!("expected weighted prediction")
+            };
+            assert_eq!(vectors[direct], mv(source(14), 14, 16, 0));
+            let [x, y] = case.pair([20, 4], [12, -4])[0];
+            assert_eq!(vectors[other], mv(10, 14, x, y));
+            let dx = case.pair(20, 16)[0];
+            assert_eq!(
+                units.subblock_at(16, 16).unwrap().vectors[direct],
+                mv(source(0), 0, dx, 0)
+            );
+        });
+    }
+}
+
+#[test]
 fn dependent_colpic_zero_padding_keeps_the_upper_and_middle_reference_identities() {
     for (case, hash) in gpm::SpatialProf::DEPENDENT_ZERO_VTM {
         let s = open(

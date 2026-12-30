@@ -5369,6 +5369,84 @@ fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
 }
 
 #[test]
+fn a_translated_base_can_be_active_on_both_colpic_and_consumer() {
+    use gpm::SpatialProf;
+    for (case, slot, hashes) in SpatialProf::SHARED_BASE_VTM {
+        let aus = without_suffix_sei(&case.shared_translated_base(2, slot));
+        let steps = preflight_three_layers(&aus);
+        let refs = &steps[3][2].batch.references[0];
+        let [direct, local] = case.pair(0, 1);
+        let base = &steps[3][1].batch.references[0].lists[0][0];
+        assert!(base.active);
+        assert_eq!(base.source, VvcReferenceSource::Picture { id: 9, poc: 3 });
+        assert_eq!(base.scale.unwrap().translation, Some([2, 0]));
+        assert_eq!(refs.lists[direct][slot], *base);
+        let col = &refs.lists[direct][5];
+        assert_eq!(col.source, VvcReferenceSource::Picture { id: 10, poc: 3 });
+        assert_eq!(refs.collocated, Some(col.source));
+        assert!(!col.scale.unwrap().constraints_active);
+        assert_eq!(refs.lists[local][0].source.id(), Some(8));
+        assert_eq!(
+            steps[4][2].batch.references[0].collocated,
+            Some(VvcReferenceSource::Picture { id: 11, poc: 3 })
+        );
+        check_resampled_outputs(&aus, hashes, |i, _, top| {
+            if i == 3 {
+                // L0 selects Const6 and L1 selects SbCol. Both keep
+                // the leading slot while the next block selects 14.
+                let vectors = match case {
+                    SpatialProf::L0 => [direct_vector(3)(20, 0), direct_vector(2)(-32, -36)],
+                    SpatialProf::L1 => [None, direct_vector(3)(16, 0)],
+                };
+                assert_eq!(top.subblock_at(16, 16), Some(vectors));
+                let InterMotion::Translational(mv) = top.at(16, 0).unwrap().motion else {
+                    panic!("expected weighted prediction")
+                };
+                assert_eq!(mv.map(|m| m.unwrap().ref_idx), [14, 14]);
+                assert_eq!(
+                    (mv[direct].unwrap().dx_16, mv[direct].unwrap().dy_16),
+                    (16, 0)
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn a_shifted_base_cannot_replace_colpic_or_share_a_poc_adjusted_surface() {
+    use gpm::SpatialProf;
+    let good = without_suffix_sei(&SpatialProf::L0.shared_translated_base(2, 14));
+    let mut decoder = LayeredDecoder::default();
+    for (left, slot) in [(-2, 14), (2, 5)] {
+        let bad = without_suffix_sei(&SpatialProf::L0.shared_translated_base(left, slot));
+        for au in &bad[..3] {
+            decoder.decode_without_block_maps(au).unwrap();
+        }
+        let result = decoder.decode(&bad[3]);
+        if slot == 5 {
+            assert!(matches!(
+                failure(result, None),
+                DecodeError::Syntax(VvcCodecError::InvalidPicture {
+                    reason: "incompatible collocated reference geometry"
+                })
+            ));
+        } else {
+            assert!(matches!(
+                failure(result, Some(2)),
+                DecodeError::Unsupported("multiple inter-layer prediction tools")
+            ));
+        }
+        assert!(matches!(
+            failure(decoder.decode(&bad[4]), None),
+            DecodeError::MissingReference
+        ));
+        for au in &good {
+            decoder.decode(au).unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_sole_dependent_colpic_can_use_zero_padding_after_the_last_affine_candidate() {
     for (case, hash) in gpm::SpatialProf::DEPENDENT_ZERO_VTM {
         let aus = without_suffix_sei(&case.dependent_zero_chain());
