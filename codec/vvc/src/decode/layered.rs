@@ -324,10 +324,10 @@ pub(super) fn mixed_prediction_lists<S, T>(
     } else if !slot.is_some_and(|(list, index)| {
         active[list]
             .get(index)
-            .is_some_and(|r| matches!(r.target, VvcReferenceTarget::ShortTerm(_)))
+            .is_some_and(|r| r.target != direct.target)
     }) {
-        // With only native references, require a same-layer ColPic.
-        // A scaled ILRP in a later slot is excluded below.
+        // A native mixed ColPic is either a same-layer STRP or a
+        // distinct direct layer predicted from the leading ILRP.
         return false;
     }
     // §§8.3.6 and 8.5.2.12. Every active STRP contributes to
@@ -508,7 +508,22 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         && lower.len() == 1
                         && picture.config().picture().tile_count() == 1
                     {
-                        let unshifted = !mixed
+                        // §§8.3.3 and 8.5.2.12. A mixed direct ColPic must
+                        // use the current slice's leading ILRP in every active
+                        // slot. Match the binding, including the source PU and
+                        // geometry. Scaling that base leaves ColPic's own grid
+                        // in native coordinates.
+                        let single = plans[source.index].1.len() == 1;
+                        let shared_base = mixed
+                            && single
+                            && direct_tools(&picture.coded_picture())
+                            && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
+                            && active().next().is_some_and(|base| {
+                                matches!(base.target, VvcReferenceTarget::InterLayer { .. })
+                                    && refs.lists.iter().any(|list| list.first() == Some(base))
+                                    && active().all(|r| r == base)
+                            });
+                        let unshifted = (!mixed || shared_base)
                             && plans[source.index].0.sampling.unshifted()
                             && active().all(|r| {
                                 (r.target.long_term()
@@ -516,19 +531,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                                     && r.source.id().is_some()
                                     && r.scale.is_some_and(|s| !s.constraints_active)
                             });
-                        // Scaling ColPic's reference leaves its motion grid
-                        // native. With mixed lists require the same scaled
-                        // base in both pictures, including layer, PU and scale.
-                        // The single-source check below makes all active
-                        // ILRP bindings in ColPic equivalent.
-                        let shared_base = mixed
-                            && direct_tools(&picture.coded_picture())
-                            && active().next().is_some_and(|base| {
-                                refs.lists.iter().any(|list| list.first() == Some(base))
-                            });
                         if unshifted
                             || ((!multiple || resampled || shared_base)
-                                && plans[source.index].1.len() == 1
+                                && single
                                 && resampled_ilrp_field(&picture.coded_picture(), lower))
                         {
                             source.temporal = ColMotion::Native;

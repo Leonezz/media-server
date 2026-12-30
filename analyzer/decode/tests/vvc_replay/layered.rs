@@ -1300,8 +1300,8 @@ fn mixed_history_replays_the_two_layers_and_the_following_colpic() {
 
 #[test]
 fn mixed_replay_resolves_the_direct_colpic_and_both_same_poc_references() {
-    for (case, hash) in gpm::RepeatedIlrp::DIRECT_COLPIC_VTM {
-        let shifted = matches!(case, gpm::RepeatedIlrp::DirectSbCol);
+    for (case, [_, hash]) in gpm::RepeatedIlrp::DIRECT_COLPIC_VTM {
+        let shifted = !matches!(case, gpm::RepeatedIlrp::DirectColPic);
         let s = open("direct-col.vvc", ended(&without_hashes(&case.chain())));
         let frames = assemblies(&s).unwrap().frames();
         let mv = |id: usize, poc, slot, x, y| spatial_vector(frames[id].record, poc, slot, x, y);
@@ -1336,12 +1336,15 @@ fn mixed_replay_resolves_the_direct_colpic_and_both_same_poc_references() {
 #[test]
 fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
     for (case, [_, hash]) in gpm::MixedGpm::VTM {
-        let native = matches!(case, gpm::MixedGpm::Native);
+        let (dx, dy, x, y) = match case {
+            gpm::MixedGpm::Native => (16, 0, 16, -10),
+            gpm::MixedGpm::UnscaledDirectColPic => (16, -4, 9, -7),
+            _ => (12, -4, 19, -7),
+        };
         let s = open("mixed-gpm.vvc", ended(&without_hashes(&case.chain())));
         let frames = assemblies(&s).unwrap().frames();
         let mv = |id: usize, poc, slot, x, y| spatial_vector(frames[id].record, poc, slot, x, y);
         check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
-            let (dx, dy) = if native { (16, 0) } else { (12, -4) };
             let expected = match i {
                 11 => {
                     assert_eq!(units.at(16, 16).unwrap().motion, SpatialMotion::Geometric);
@@ -1356,7 +1359,6 @@ fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
                     [mv(9, 3, 14, dx - 4, dy), mv(10, 3, 14, dx, dy + 4)]
                 }
                 14 => {
-                    let (x, y) = if native { (16, -10) } else { (19, -7) };
                     assert_eq!(
                         units.subblock_at(16, 16).unwrap().vectors,
                         [None, mv(12, 4, 0, x, y)]
@@ -1429,7 +1431,7 @@ fn mixed_gpm_replay_keeps_the_local_colpic_and_both_slot_14_bindings() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_direct_colpic() {
+fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_base_colpic() {
     use codec_vvc::decode::DecodeError;
     let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
         .into_iter()
@@ -1441,8 +1443,8 @@ fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_direct_colpic
             )
         });
     for (bad, good, reason) in cases.chain([(
+        gpm::MixedGpm::UnscaledBaseColPic.chain(),
         gpm::MixedGpm::UnscaledDirectColPic.chain(),
-        gpm::MixedGpm::UnscaledDual.chain(),
         "multiple inter-layer prediction tools",
     )]) {
         let bad = without_hashes(&bad);

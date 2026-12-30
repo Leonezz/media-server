@@ -839,6 +839,14 @@ fn mixed_const4_chain(current: &[u8], col_from_l1: bool) -> Vec<u8> {
     data
 }
 
+const UNSCALED_MIDDLE: &str = "ba579d737884b9595ab368c189fbe556cba2ef8783906bb00d541d811d4f8ded";
+
+fn unscale_base(data: &mut [u8]) {
+    // All four base PPS scaling offsets are zero.
+    assert_eq!(data[152..161], LEFT_WINDOW);
+    data[152..161].copy_from_slice(&[0x0b, 0xeb, 0x80, 0x20, 0x7b, 0x21, 0x65, 0x96, 0x20]);
+}
+
 // VTM 24.0, OLS 2. L0[0] is the previous upper picture. The two
 // weight controls repeat the scaled base in all 29 remaining slots.
 // OtherLayer instead picks the native middle layer at L1[14].
@@ -850,6 +858,7 @@ pub enum RepeatedIlrp {
     NativeFirst,
     DirectColPic,
     DirectSbCol,
+    UnscaledSbCol,
 }
 
 impl RepeatedIlrp {
@@ -869,21 +878,38 @@ impl RepeatedIlrp {
         ),
     ];
 
-    // VTM 24.0. The second stream displaces SbCol's centre from
+    // VTM 24.0. Both SbCol cases displace the centre from
     // intra (24,24) to (24,8) with non-zero long-term motion.
-    pub const DIRECT_COLPIC_VTM: [(Self, &str); 2] = [
+    pub const DIRECT_COLPIC_VTM: [(Self, [&str; 2]); 3] = [
         (
             Self::DirectColPic,
-            "a2ed14395856fb8f825c22586c884c12c6f9ab030ce89f65ed96783a1d7be942",
+            [
+                RETAINED_TMVP_HASHES[0],
+                "a2ed14395856fb8f825c22586c884c12c6f9ab030ce89f65ed96783a1d7be942",
+            ],
         ),
         (
             Self::DirectSbCol,
-            "5510d0726faccbb99c34f33a2361a58eda51f8256d825d5f03e94053f8b4c14a",
+            [
+                RETAINED_TMVP_HASHES[0],
+                "5510d0726faccbb99c34f33a2361a58eda51f8256d825d5f03e94053f8b4c14a",
+            ],
+        ),
+        (
+            Self::UnscaledSbCol,
+            [
+                UNSCALED_MIDDLE,
+                "1850f5cdabe4bbbe8614894874a0dbb7920172b700ce11f5d7d670a230116ef0",
+            ],
         ),
     ];
 
     pub fn chain(self) -> Vec<u8> {
-        mixed_const4_chain(&self.payload(), false)
+        let mut data = mixed_const4_chain(&self.payload(), false);
+        if matches!(self, Self::UnscaledSbCol) {
+            unscale_base(&mut data);
+        }
+        data
     }
 
     fn payload(self) -> Vec<u8> {
@@ -899,7 +925,11 @@ impl RepeatedIlrp {
             Self::WeightLast => current[29..33].copy_from_slice(&[0x80, 0x01, 0x00, 0x02]),
             // Change ilrp_idx of L1[14] to layer 2 and realign the
             // header. The other slots and the CABAC payload are intact.
-            Self::OtherLayer | Self::NativeFirst | Self::DirectColPic | Self::DirectSbCol => {
+            Self::OtherLayer
+            | Self::NativeFirst
+            | Self::DirectColPic
+            | Self::DirectSbCol
+            | Self::UnscaledSbCol => {
                 current[11..40].copy_from_slice(&[
                     0xd4, 0x78, 0xf6, 0xdc, 0x00, 0x18, 0x00, 0x2c, 0x24, 0x80, 0xcc, 0xc0, 0xba,
                     0xc2, 0x48, 0x0c, 0xcc, 0x0b, 0xb0, 0x00, 0x20, 0x00, 0x10, 0x3e, 0xc0, 0xca,
@@ -909,7 +939,10 @@ impl RepeatedIlrp {
                     // Exchange L1[0] and L1[14] while keeping L0[0] as ColPic.
                     current[7..9].copy_from_slice(&[0x85, 0x7f]);
                     current[11] = 0xfc;
-                } else if matches!(self, Self::DirectColPic | Self::DirectSbCol) {
+                } else if matches!(
+                    self,
+                    Self::DirectColPic | Self::DirectSbCol | Self::UnscaledSbCol
+                ) {
                     // Keep both lists intact and choose L1[14] as ColPic.
                     current.splice(
                         13..40,
@@ -919,7 +952,7 @@ impl RepeatedIlrp {
                             0x2a, 0x03, 0x91, 0xbc,
                         ],
                     );
-                    if matches!(self, Self::DirectSbCol) {
+                    if matches!(self, Self::DirectSbCol | Self::UnscaledSbCol) {
                         // Recode the A1 displacement and select SbCol (index 0).
                         current.splice(
                             52..,
@@ -938,8 +971,9 @@ impl RepeatedIlrp {
 
 // VTM 24.0, OLS 2. POC 3 has a 16x16 GPM merge with luma and
 // joint CbCr residuals. With a local ColPic the same coded pair
-// (0, 1) yields different spatial vectors. Pair (3, 0) selects the
-// temporal vector and a base-layer vector, both from L0.
+// (0, 1) yields different spatial vectors. For pair (3, 0) the local ColPic
+// supplies a temporal vector. With the direct ColPic both probes
+// are intra and candidate 3 comes from the history table.
 #[derive(Clone, Copy)]
 pub enum MixedGpm {
     Horizontal,
@@ -950,10 +984,11 @@ pub enum MixedGpm {
     UnscaledTemporal,
     UnscaledDual,
     UnscaledDirectColPic,
+    UnscaledBaseColPic,
 }
 
 impl MixedGpm {
-    pub const VTM: [(Self, [&str; 2]); 3] = [
+    pub const VTM: [(Self, [&str; 2]); 4] = [
         (
             Self::Horizontal,
             [
@@ -975,10 +1010,14 @@ impl MixedGpm {
                 "084868631fd7760513ce830a0e2ad4b8b6ad0efcdd10e8819e449f56c118c5da",
             ],
         ),
+        (
+            Self::UnscaledDirectColPic,
+            [
+                UNSCALED_MIDDLE,
+                "8347466f83b06d7a5ed7ca05fa29614f6c9f4643cfdddd1d3b8d4b60d0283d8f",
+            ],
+        ),
     ];
-
-    const UNSCALED_MIDDLE: &str =
-        "ba579d737884b9595ab368c189fbe556cba2ef8783906bb00d541d811d4f8ded";
 
     pub const LOCAL_COLPIC_VTM: [(Self, [&str; 2]); 4] = [
         (
@@ -998,14 +1037,14 @@ impl MixedGpm {
         (
             Self::UnscaledTemporal,
             [
-                Self::UNSCALED_MIDDLE,
+                UNSCALED_MIDDLE,
                 "478c130323d9b96af46830a6a1428386b1da2cac3c6ef4f1668db0ddb4972934",
             ],
         ),
         (
             Self::UnscaledDual,
             [
-                Self::UNSCALED_MIDDLE,
+                UNSCALED_MIDDLE,
                 "9d5ea6fa7910a0d81bc812adc03bde8d08d1a0969a410b84bc414e3035e66bb0",
             ],
         ),
@@ -1030,7 +1069,8 @@ impl MixedGpm {
             Self::LocalTemporal
             | Self::UnscaledTemporal
             | Self::UnscaledDual
-            | Self::UnscaledDirectColPic => &[
+            | Self::UnscaledDirectColPic
+            | Self::UnscaledBaseColPic => &[
                 0xf4, 0x00, 0x6e, 0xdb, 0x06, 0x7d, 0xf3, 0xd9, 0x7d, 0xdf, 0x6d, 0xd0, 0x41, 0xf4,
                 0xa8, 0xfd, 0xae, 0xe0,
             ],
@@ -1042,6 +1082,11 @@ impl MixedGpm {
         if matches!(self, Self::UnscaledTemporal) {
             // The single-source control disables PROF in POC 3.
             current[1] |= 0x80;
+        } else if matches!(self, Self::UnscaledBaseColPic) {
+            // Change only sh_collocated_ref_idx from L1[14] (layer 2)
+            // to L1[13] (layer 0). Keep both active lists and all MVDs.
+            assert_eq!(current[14], 0x7b);
+            current[14] = 0x73;
         }
         let mut data = mixed_const4_chain(&current, false);
         if matches!(self, Self::Vertical) {
@@ -1050,11 +1095,12 @@ impl MixedGpm {
             data[152] = 0x0b;
         } else if matches!(
             self,
-            Self::UnscaledTemporal | Self::UnscaledDual | Self::UnscaledDirectColPic
+            Self::UnscaledTemporal
+                | Self::UnscaledDual
+                | Self::UnscaledDirectColPic
+                | Self::UnscaledBaseColPic
         ) {
-            // All four base PPS scaling offsets are zero.
-            assert_eq!(data[152..161], LEFT_WINDOW);
-            data[152..161].copy_from_slice(&[0x0b, 0xeb, 0x80, 0x20, 0x7b, 0x21, 0x65, 0x96, 0x20]);
+            unscale_base(&mut data);
         }
         data
     }

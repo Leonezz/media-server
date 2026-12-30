@@ -5192,74 +5192,73 @@ fn mixed_ilrps_keep_distinct_picture_identity_in_history_and_deblocking() {
 }
 
 #[test]
-fn mixed_lists_use_the_middle_layers_native_field_over_the_scaled_base() {
-    for (case, hash) in gpm::RepeatedIlrp::DIRECT_COLPIC_VTM {
-        let shifted = matches!(case, gpm::RepeatedIlrp::DirectSbCol);
+fn mixed_lists_use_the_middle_layers_native_field_with_either_base_geometry() {
+    for (case, hashes) in gpm::RepeatedIlrp::DIRECT_COLPIC_VTM {
+        let shifted = !matches!(case, gpm::RepeatedIlrp::DirectColPic);
         let aus = without_suffix_sei(&case.chain());
         let upper = aus[3].pictures().nth(2).unwrap();
         assert_eq!(
             upper.slices()[0].collocated_reference(upper.picture_header()),
             Some((1, 14))
         );
-        check_resampled_outputs(
-            &aus,
-            [gpm::RETAINED_TMVP_HASHES[0], hash],
-            |i, middle, top| {
-                if i == 3 {
-                    let col = middle.block_map().unwrap();
-                    assert_eq!(col.at(24, 24).unwrap().motion, InterMotion::NotInter);
-                    assert_eq!(
-                        col.at(24, 8).unwrap().motion,
-                        InterMotion::Translational([direct_vector(3)(16, 0), None])
-                    );
-                    // Only L1's ILRP matches the LT marking of ColPic's L0[0].
-                    // Without a centre the original stream chooses zero affine.
-                    let expected = if shifted {
-                        [None, direct_vector(3)(16, 0)]
-                    } else {
-                        [direct_vector(2)(0, 0), direct_vector(3)(0, 0)]
-                    };
-                    assert_eq!(
-                        top.at(0, 0).unwrap().motion,
-                        InterMotion::Translational([
-                            direct_vector(2)(4, 0),
-                            direct_vector(3)(16, -4)
-                        ])
-                    );
-                    for y in (16..32).step_by(4) {
-                        for x in (16..32).step_by(4) {
-                            assert_eq!(top.subblock_at(x, y), Some(expected));
-                        }
+        check_resampled_outputs(&aus, hashes, |i, middle, top| {
+            if i == 3 {
+                let col = middle.block_map().unwrap();
+                assert_eq!(col.at(24, 24).unwrap().motion, InterMotion::NotInter);
+                assert_eq!(
+                    col.at(24, 8).unwrap().motion,
+                    InterMotion::Translational([direct_vector(3)(16, 0), None])
+                );
+                // Only L1's ILRP matches the LT marking of ColPic's L0[0].
+                // Without a centre the original stream chooses zero affine.
+                let expected = if shifted {
+                    [None, direct_vector(3)(16, 0)]
+                } else {
+                    [direct_vector(2)(0, 0), direct_vector(3)(0, 0)]
+                };
+                assert_eq!(
+                    top.at(0, 0).unwrap().motion,
+                    InterMotion::Translational([direct_vector(2)(4, 0), direct_vector(3)(16, -4)])
+                );
+                for y in (16..32).step_by(4) {
+                    for x in (16..32).step_by(4) {
+                        assert_eq!(top.subblock_at(x, y), Some(expected));
                     }
-                    let last = |x, y| {
-                        Some(Translation {
-                            ref_idx: 14,
-                            ..direct_vector(3)(x, y).unwrap()
-                        })
-                    };
-                    let dx = if shifted { 16 } else { 0 };
-                    assert_eq!(
-                        top.at(32, 32).unwrap().motion,
-                        InterMotion::Translational([last(dx - 4, 0), last(dx, 4)])
-                    );
-                } else if i == 4 {
-                    let (dx0, dx1) = if shifted { (4, 16) } else { (0, 0) };
-                    assert_eq!(
-                        top.at(32, 32).unwrap().motion,
-                        InterMotion::Translational([
-                            direct_vector(3)(dx0, 0),
-                            direct_vector(4)(dx1, 4)
-                        ])
-                    );
                 }
-            },
-        );
+                let last = |x, y| {
+                    Some(Translation {
+                        ref_idx: 14,
+                        ..direct_vector(3)(x, y).unwrap()
+                    })
+                };
+                let dx = if shifted { 16 } else { 0 };
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([last(dx - 4, 0), last(dx, 4)])
+                );
+            } else if i == 4 {
+                let (dx0, dx1) = if shifted { (4, 16) } else { (0, 0) };
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([
+                        direct_vector(3)(dx0, 0),
+                        direct_vector(4)(dx1, 4)
+                    ])
+                );
+            }
+        });
     }
 }
 
 #[test]
-fn a_direct_colpic_and_its_scaled_source_must_bind_their_own_pus() {
-    let aus = without_suffix_sei(&gpm::RepeatedIlrp::DirectSbCol.chain());
+fn a_direct_colpic_and_its_source_must_bind_their_own_pus() {
+    check_direct_colpic_bindings(gpm::RepeatedIlrp::DirectSbCol);
+    check_direct_colpic_bindings(gpm::RepeatedIlrp::UnscaledSbCol);
+}
+
+fn check_direct_colpic_bindings(case: gpm::RepeatedIlrp) {
+    let scaled = matches!(case, gpm::RepeatedIlrp::DirectSbCol);
+    let aus = without_suffix_sei(&case.chain());
     let mut order = VvcLayeredOutputOrder::default();
     let steps: Vec<_> = aus
         .iter()
@@ -5276,7 +5275,9 @@ fn a_direct_colpic_and_its_scaled_source_must_bind_their_own_pus() {
     assert_eq!(upper.collocated, Some(col.source));
     assert_eq!(col.source, VvcReferenceSource::Picture { id: 10, poc: 3 });
     assert_eq!(base.source, VvcReferenceSource::Picture { id: 9, poc: 3 });
-    assert!(!col.scale.unwrap().constraints_active && base.scale.unwrap().constraints_active);
+    assert_eq!(upper.lists[0][14], base);
+    assert!(!col.scale.unwrap().constraints_active);
+    assert_eq!(base.scale.unwrap().constraints_active, scaled);
     for list in &steps[3][1].batch.references[0].lists {
         assert_eq!(list, [base].as_slice());
     }
@@ -5284,6 +5285,7 @@ fn a_direct_colpic_and_its_scaled_source_must_bind_their_own_pus() {
     let mut support = LayeredDecodeSupport::default();
     for (pu, list, slot, wrong) in [
         (2, 1, 14, base.source),
+        (2, 0, 14, col.source),
         (2, 1, 0, col.source),
         (1, 0, 0, col.source),
         (1, 1, 0, col.source),
@@ -5293,8 +5295,14 @@ fn a_direct_colpic_and_its_scaled_source_must_bind_their_own_pus() {
         }
         let mut bad = steps[3].clone();
         let refs = &mut bad[pu].batch.references[0];
-        refs.lists[list][slot].source = wrong;
-        if slot == 14 {
+        if slot == 14 && !scaled {
+            // Even a complete binding from the opposite list has the
+            // wrong layer despite identical POC, slot and geometry.
+            refs.lists[list][slot] = upper.lists[1 - list][slot];
+        } else {
+            refs.lists[list][slot].source = wrong;
+        }
+        if list == 1 && slot == 14 {
             // The selected slot and its collocated ID agree with each
             // other, but the layer signalled by ilrp_idx still differs.
             refs.collocated = Some(wrong);
@@ -5316,10 +5324,13 @@ fn a_direct_colpic_and_its_scaled_source_must_bind_their_own_pus() {
 #[test]
 fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
     for (case, hashes) in gpm::MixedGpm::VTM {
-        let native = matches!(case, gpm::MixedGpm::Native);
+        let (dx, dy, x, y) = match case {
+            gpm::MixedGpm::Native => (16, 0, 16, -10),
+            gpm::MixedGpm::UnscaledDirectColPic => (16, -4, 9, -7),
+            _ => (12, -4, 19, -7),
+        };
         let aus = without_suffix_sei(&case.chain());
         check_resampled_outputs(&aus, hashes, |i, _, top| {
-            let (dx, dy) = if native { (16, 0) } else { (12, -4) };
             if i == 3 {
                 let geo = top.at(16, 16).unwrap();
                 assert!(geo.merge && !geo.skip);
@@ -5347,7 +5358,6 @@ fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
                 }
             } else if i == 4 {
                 // The collocated lookup at (24,24) reads partition A.
-                let (x, y) = if native { (16, -10) } else { (19, -7) };
                 assert_eq!(
                     top.subblock_at(16, 16),
                     Some([None, direct_vector(4)(x, y)])
@@ -5428,7 +5438,7 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
 }
 
 #[test]
-fn mixed_ilrps_reject_a_nonleading_scaled_reference_or_an_unscaled_direct_colpic() {
+fn mixed_ilrps_reject_a_nonleading_scaled_reference_or_the_base_as_colpic() {
     let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
         .into_iter()
         .map(|(case, _)| {
@@ -5439,8 +5449,8 @@ fn mixed_ilrps_reject_a_nonleading_scaled_reference_or_an_unscaled_direct_colpic
             )
         });
     for (bad, good, reason) in cases.chain([(
+        gpm::MixedGpm::UnscaledBaseColPic.chain(),
         gpm::MixedGpm::UnscaledDirectColPic.chain(),
-        gpm::MixedGpm::UnscaledDual.chain(),
         "multiple inter-layer prediction tools",
     )]) {
         let bad = without_suffix_sei(&bad);
