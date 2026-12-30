@@ -43,6 +43,22 @@ impl Av2DifferenceMask {
     pub const DENOMINATOR: u8 = 64;
 }
 
+/// AV2 §§7.13.3.27, 7.13.3.30. The decoder selects a fixed mask with
+/// WedgeIndex and wedge_sign. The weight is per component and reference
+/// after subsampling. No sample values are used to derive this mask.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Av2WedgeMask {
+    pub index: u8,
+    pub inverted: bool,
+    pub weight: u8,
+    pub denominator: u8,
+}
+
+impl Av2WedgeMask {
+    pub const DENOMINATOR: u8 = 64;
+    const WEDGE_TYPES: u8 = 68;
+}
+
 /// A skip candidate supplies an already resolved weight. It does not
 /// imply that the transform was skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -70,6 +86,7 @@ impl Av2Cwp {
 pub enum Av2CompoundWeight {
     ImplicitMask(Av2ImplicitMask),
     DifferenceMask(Av2DifferenceMask),
+    WedgeMask(Av2WedgeMask),
     Cwp(Av2Cwp),
 }
 
@@ -328,7 +345,7 @@ impl Av2SamplePrediction {
         {
             return None;
         }
-        use Av2CompoundWeight::{Cwp, DifferenceMask, ImplicitMask};
+        use Av2CompoundWeight::{Cwp, DifferenceMask, ImplicitMask, WedgeMask};
         let (blend, weights, denominator) = match [first, second] {
             [None, None] => (Blend::EqualAverage, [1, 1], 2),
             [Some(ImplicitMask(a)), Some(ImplicitMask(b))]
@@ -354,6 +371,21 @@ impl Av2SamplePrediction {
                     Blend::ImplicitMask,
                     weights.map(i64::from),
                     Av2ImplicitMask::DENOMINATOR,
+                )
+            }
+            [Some(WedgeMask(a)), Some(WedgeMask(b))]
+                if chroma_mask.is_none()
+                    && a.index == b.index
+                    && a.index < Av2WedgeMask::WEDGE_TYPES
+                    && a.inverted == b.inverted
+                    && a.denominator == Av2WedgeMask::DENOMINATOR
+                    && b.denominator == Av2WedgeMask::DENOMINATOR
+                    && a.weight.checked_add(b.weight) == Some(Av2WedgeMask::DENOMINATOR) =>
+            {
+                (
+                    Blend::WedgeMask,
+                    [a.weight, b.weight].map(i64::from),
+                    Av2WedgeMask::DENOMINATOR,
                 )
             }
             [Some(DifferenceMask(a)), Some(DifferenceMask(b))]

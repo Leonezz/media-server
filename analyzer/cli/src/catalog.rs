@@ -315,7 +315,8 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                         "equal_average",
                         "implicit_mask",
                         "cwp",
-                        "difference_mask"
+                        "difference_mask",
+                        "wedge_mask"
                     ]);
                     probes["trace_difference_mask_components"] = json!(["y", "cb", "cr"]);
                     probes["trace_compound_max_luma_leaf_side"] =
@@ -329,7 +330,8 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                         "single_reference",
                         "equal_average",
                         "cwp",
-                        "difference_mask"
+                        "difference_mask",
+                        "wedge_mask"
                     ]);
                     probes["trace_translation_components"] = json!(["y", "cb", "cr"]);
                     probes["trace_translation_bit_depths"] = json!([8, 10]);

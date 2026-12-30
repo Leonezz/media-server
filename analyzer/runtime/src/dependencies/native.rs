@@ -1245,6 +1245,73 @@ mod tests {
     }
 
     #[test]
+    fn wedge_weights_bind_both_legs_without_additional_luma_probes() {
+        use analyzer_playback::dependencies::native::{Av2WedgeMask, Blend};
+        let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-wedge-420-10.obu");
+        let (s, request, frame) = av2_probe(bytes.to_vec(), PictureId(2), (24, 14));
+        let request = Request {
+            component: Component::Cb,
+            ..request
+        };
+        let limits = Limits {
+            probes: 1,
+            ..Limits::default()
+        };
+        let graph = trace_native(&s, request, &frame, limits, native_samples, || false).unwrap();
+        let node = &graph.nodes[0];
+        assert!(matches!(node.blend, Some(Blend::WedgeMask)));
+        assert_eq!(node.value, 245);
+        assert_eq!(node.operations.len(), 2);
+        assert!(
+            node.operations[0]
+                .edges
+                .iter()
+                .all(|e| e.link == Link::LoadedOnly)
+        );
+        assert!(
+            node.operations[1]
+                .edges
+                .iter()
+                .any(|e| e.link == Link::DepthLimit)
+        );
+
+        let sample = native_samples(&s, request, &mut 0, &mut || false)
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        assert_eq!(sample.auxiliary_probes(), 0);
+        let reject = |edit: fn(usize, &mut Av2WedgeMask)| {
+            let mut bad = sample.clone();
+            let Sources::Average(pair) = &mut bad.sources else {
+                panic!()
+            };
+            for (i, leg) in pair.iter_mut().enumerate() {
+                let Operation::Av2CompoundTranslation {
+                    weighting: Some(Av2CompoundWeight::WedgeMask(mask)),
+                    ..
+                } = &mut leg.operation
+                else {
+                    panic!()
+                };
+                edit(i, mask);
+            }
+            assert!(matches!(
+                Graph::from_native(&s, request, &frame, bad, limits),
+                Err(DependencyError::Region {
+                    reason: Link::InputMismatch,
+                    ..
+                })
+            ));
+        };
+        reject(|i, m| m.index += i as u8);
+        reject(|_, m| m.index = 68);
+        reject(|i, m| m.inverted ^= i == 0);
+        reject(|_, m| m.denominator = 63);
+        reject(|i, m| m.weight = [1, 64][i]);
+        reject(|i, m| m.weight = [64, 0][i]);
+    }
+
+    #[test]
     fn saturated_difference_mask_keeps_the_zero_weight_source() {
         use analyzer_playback::dependencies::ReadRole;
         let bytes = include_bytes!("../../../../codec/av2/tests/data/avm-difference-420-10.obu");

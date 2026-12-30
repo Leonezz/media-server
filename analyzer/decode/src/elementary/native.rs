@@ -12,8 +12,8 @@ use analyzer_playback::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
         native::{
             Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2DifferenceMask, Av2Filter, Av2ImplicitMask,
-            Av2SamplePrediction, Av2ScaledGrid, Contribution, MAX_INPUT_READS, MaskSample,
-            Operation, Positions, Request, Sample, Samples, Sources,
+            Av2SamplePrediction, Av2ScaledGrid, Av2WedgeMask, Contribution, MAX_INPUT_READS,
+            MaskSample, Operation, Positions, Request, Sample, Samples, Sources,
         },
     },
     model::{Av2Translation, BlockRect},
@@ -421,6 +421,16 @@ fn combine_av2(
                     inverted,
                 }))
             }
+            CompoundBlend::WedgeMask {
+                weight,
+                index,
+                inverted,
+            } => Some(Av2CompoundWeight::WedgeMask(Av2WedgeMask {
+                index,
+                inverted,
+                weight,
+                denominator: Av2WedgeMask::DENOMINATOR,
+            })),
             CompoundBlend::Cwp { weight, inherited } => Some(Av2CompoundWeight::Cwp(Av2Cwp {
                 weight,
                 denominator: Av2Cwp::DENOMINATOR,

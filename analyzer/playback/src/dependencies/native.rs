@@ -9,7 +9,7 @@ use serde::Serialize;
 mod av2;
 pub use av2::{
     Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2DifferenceMask, Av2Filter, Av2ImplicitMask,
-    Av2SamplePrediction, Av2ScaledGrid,
+    Av2SamplePrediction, Av2ScaledGrid, Av2WedgeMask,
 };
 
 /// Maximum logical samples in one separable prediction kernel.
@@ -226,6 +226,8 @@ pub enum Blend {
     DifferenceMask,
     /// AV2 §7.13.3.14, unequal signed weights in sixteenths.
     Cwp,
+    /// AV2 §§7.13.3.27, 7.13.3.30. A fixed per-component wedge mask.
+    WedgeMask,
     /// H.266 §8.5.6.6.2 (980), applied before rounding and clipping.
     BidirectionalAverage,
 }
@@ -378,8 +380,9 @@ impl Node {
                     _ => return Err(Link::InputMismatch),
                 }
             }
-            // Both luma predictions determine the difference mask. A
-            // zero-weight color prediction only supplied a kernel read.
+            // Only difference masks depend on both luma predictions
+            // regardless of their weights. A fixed zero weight excludes
+            // its prediction on every plane while preserving each read.
             let excluded = match leg.operation {
                 Operation::Av2CompoundTranslation {
                     weighting: Some(weighting),
@@ -389,6 +392,7 @@ impl Node {
                     Av2CompoundWeight::DifferenceMask(mask) => {
                         component != Component::Y && mask.weight == 0
                     }
+                    Av2CompoundWeight::WedgeMask(mask) => mask.weight == 0,
                     Av2CompoundWeight::Cwp(_) => false,
                 },
                 _ => false,

@@ -44,14 +44,16 @@ pub enum Operation {
     /// Follow verified prediction inputs at --xy. AV2 supports whole-picture
     /// inactive BRU copies and translation with one or two references.
     /// Single prediction, plain average, signed CWP (explicit or inherited
-    /// from a skip candidate) and difference masks allow resampling on
-    /// any input. A difference mask needs both luma predictors even for
+    /// from a skip candidate), wedge and difference masks allow resampling
+    /// on any input. Wedge masks report the index, sign and component
+    /// weights. A zero-weight input retains its reads without recursion.
+    /// A difference mask needs both luma predictors even for
     /// zero weights. Chroma lists the two color inputs first, then the
     /// luma pairs at mask_at. Each such pair costs one extra probe.
     /// A zero-weight chroma input retains its reads without recursion.
     /// Negative CWP weights contribute. An implicit border mask requires two
     /// unscaled references. Its zero-weight input keeps its reads and ends
-    /// the chain. Excludes wedge, refinement, residuals and loop filters
+    /// the chain. Excludes refinement, residuals and loop filters
     /// (8- or 10-bit Y and 4:2:0, 4:2:2 or 4:4:4
     /// Cb/Cr). Chroma needs a single owning luma block. Fractional and scaled
     /// translation use regular, smooth, sharp or bilinear filters. Scaling

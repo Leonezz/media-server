@@ -1062,6 +1062,86 @@ fn scaled_average_retains_the_full_zero_phase_read_window() {
 }
 
 #[test]
+fn wedge_masks_report_the_selected_sign_and_component_weights() {
+    // AVM 1.0.0, five frames A,A,W,B,B. At component coordinate (x,y)
+    // with plane p = 0,1,2, multiply by 2^(depth-8) and round to nearest:
+    // A = 128+38*sin(.41x+.23y+p)+29*cos(.27x-.11y+p)+17*sin(.46x-.27y+p)
+    // B = 128-45*sin(.23x+.29y+p)+36*cos(.34x-.27y+p)+14*sin(.39x+.16y+p)
+    // W blends A and B before rounding with AVM's 32x32 mask numbered
+    // (seed+79*tile_col+19*tile_row)%136, sign in the upper half. Use
+    // luma coordinates for tile and mask, then subsample the mask.
+    // Same avmenc options as AVERAGE with cpu-used=2, interinter-wedge,
+    // masked-comp and onesided-comp enabled. Also disable warped-motion,
+    // warp-extend, warp-delta, warp-causal, six-param-warp-delta and
+    // interintra-wedge. Square size/qp/seed, native subsampling and profile:
+    // 420 56/160/38 (resize-mode=2), 422 32/118/44, 444 60/119/38.
+    // avmdec --rawvideo --skip-film-grain SHA-256 in the same order:
+    // cbef4ed79261b51595dc3d34b31a7cc698932ec8a68bca381650af26dc1d32ee
+    // 73625ee3ece6e9278e5df9cc40a5729d410346daafb22078725907484fa8e60d
+    // 64f172b9ada2c709b6c3851670535201d74f44e91555d5123c6bf42c7b1f5a97
+    let scaled = "../../codec/av2/tests/data/avm-wedge-420-10.obu";
+    let half = "../../codec/av2/tests/data/avm-wedge-422-10.obu";
+    let full = "../../codec/av2/tests/data/avm-wedge-444-8.obu";
+    for (file, xy, plane, index, inverted, first, raw, value) in [
+        (scaled, "32,21", "y", 47, true, 0, [5420, 11143], 696),
+        (scaled, "30,11", "y", 47, true, 64, [9200, 3829], 575),
+        (scaled, "20,35", "y", 58, false, 4, [6344, 2662], 181),
+        // The raw AVM mask at these positions is [48,56,32,48],
+        // [16,32,8,16] and [64,60] before component subsampling.
+        (scaled, "30,14", "cb", 47, true, 46, [8669, 6218], 499),
+        (scaled, "24,10", "cr", 47, true, 18, [8865, 6912], 466),
+        (half, "10,21", "cb", 9, true, 62, [11776, 3312], 719),
+        // The visible bottom-right block still uses the full 32x16 table.
+        (full, "50,59", "cr", 0, false, 12, [1104, 1888], 109),
+        (full, "59,59", "cr", 0, false, 64, [2928, 1968], 183),
+    ] {
+        let r = report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            "2",
+            "--xy",
+            xy,
+            "--component",
+            plane,
+            "--require-complete",
+        ]);
+        let root = &r["data"]["graph"]["nodes"][0];
+        assert_eq!(root["blend"], "wedge_mask");
+        assert_eq!(root["value"], value);
+        assert_eq!(root["value"], r["data"]["samples"]["value"]);
+        let ops = root["operations"].as_array().unwrap();
+        assert_eq!(ops.len(), 2);
+        for (i, op) in ops.iter().enumerate() {
+            assert_eq!(op["operation"], "av2_compound_translation");
+            for field in ["ref_list", "ref_idx", "slot", "picture"] {
+                assert_eq!(op[field], i);
+            }
+            assert_eq!(op["interpolated"], raw[i]);
+            assert_eq!(op.get("scale").is_some(), file == scaled);
+            assert!(op.get("mask_at").is_none() && op.get("difference_mask").is_none());
+            let weight = [first, 64 - first][i];
+            assert_eq!(
+                op["wedge_mask"],
+                json!({"weight":weight,"denominator":64,"index":index,"inverted":inverted}),
+            );
+            let reads = op["edges"].as_array().unwrap();
+            assert_eq!(reads.len(), if file == scaled { 64 } else { 1 });
+            assert_eq!(
+                reads.iter().all(|e| e["link"] == "loaded_only"),
+                weight == 0
+            );
+        }
+    }
+    // Neighboring 8x16 wedge leaf with a residual.
+    probe(
+        &["video", "trace", scaled, "--picture", "2", "--xy", "8,0"],
+        4,
+    );
+}
+
+#[test]
 fn difference_masks_use_unrounded_luma_with_independent_reference_grids() {
     // AVM 1.0.0. Use the signed CWP signal above with t=[-4,-1,0,1,4].
     // Same avmenc flags as SCALED_PAIR except --enable-cwp=0,

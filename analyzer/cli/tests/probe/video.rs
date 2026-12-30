@@ -789,7 +789,8 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
                     "equal_average",
                     "implicit_mask",
                     "cwp",
-                    "difference_mask"
+                    "difference_mask",
+                    "wedge_mask"
                 ])
             );
             assert_eq!(
@@ -809,7 +810,8 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
                     "single_reference",
                     "equal_average",
                     "cwp",
-                    "difference_mask"
+                    "difference_mask",
+                    "wedge_mask"
                 ])
             );
             assert_eq!(
