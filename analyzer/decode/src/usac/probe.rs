@@ -1,14 +1,14 @@
 //! Selected-sample evidence. Clock edits and speaker order stay with the
 //! playback layer. Each region covers one output of its coded element.
 use analyzer_playback::{
-    AudioChannels, AudioProbe, AudioRegion, AudioSynthesis, ChannelLayout, Speaker,
+    AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioSynthesis, ChannelLayout, Speaker,
 };
 use codec_aac::{
     decode::{
-        LowBandInput, SbrEvidence, WindowInput,
+        LowBandInput, SbrEvidence, WindowInput, WindowSpan,
         usac::{
-            ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence, FdInput, LpdBlockEvidence,
-            LpdEvidence, LpdInput, LpdKind, Windowing,
+            ChannelEvidence, CoreEvidence, DecodedFrame, FadeIn, FdEvidence, FdInput,
+            LpdBlockEvidence, LpdEvidence, LpdInput, LpdKind, Windowing,
         },
     },
     mpeg4_configuration::{sbr_header::SbrPatches, usac_specific_config::UsacConfig},
@@ -371,13 +371,72 @@ impl CoreUsage {
     }
 }
 
+// Treat the first output samples as one measured gain stage. The raw
+// overlap-add terms remain useful only beyond this prefix.
+fn after_fade_in(
+    spans: &mut Vec<WindowSpan>,
+    region: &mut AudioRegion,
+    access: &Access<'_>,
+) -> Result<(), AudioIssue> {
+    if let Some(first) = spans.first() {
+        for previous in &first.previous {
+            region
+                .sources
+                .extend(input_origins(access, previous.clone())?);
+        }
+    }
+    for span in spans.iter_mut() {
+        span.samples.start = span.samples.start.max(FadeIn::SAMPLES);
+    }
+    spans.retain(|span| !span.samples.is_empty());
+    Ok(())
+}
+
+// Keep the control and any contributing pre-roll overlap local to the
+// affected interval, including when an FD join has a zero-padded tail.
+fn fade_in_regions(
+    fade: FadeIn,
+    layout: &ChannelLayout,
+    control: &[AudioOrigin],
+) -> Result<Vec<AudioRegion>, AudioIssue> {
+    let channels = layout.len();
+    if channels == 0 || fade.input.len() != FadeIn::SAMPLES * channels {
+        return Err(AudioIssue::InvalidUnit);
+    }
+    let mut regions = Vec::with_capacity(channels);
+    for channel in 0..channels {
+        let prefix = fade
+            .input
+            .iter()
+            .skip(channel)
+            .step_by(channels)
+            .copied()
+            .collect();
+        regions.push(AudioRegion {
+            sample_codes: None,
+            channels: AudioChannels::Output(channel),
+            label: format!("Output fade-in · {}", layout.label(channel)),
+            samples: 0..FadeIn::SAMPLES,
+            sources: control.to_vec(),
+            fields: Vec::new(),
+            series: vec![plot("Output before fade-in", "Output sample", "FS", prefix)],
+        });
+    }
+    Ok(regions)
+}
+
 pub(super) fn build(
     access: &Access<'_>,
     layout: &ChannelLayout,
     config: &UsacConfig,
     decoded: DecodedFrame,
 ) -> Result<(Vec<f32>, AudioProbe), AudioIssue> {
-    let DecodedFrame { channels, sbr, pcm } = decoded;
+    let DecodedFrame {
+        channels,
+        sbr,
+        pcm,
+        fade_in,
+    } = decoded;
     let clock = config.frame_length();
     let rate = config.frequency().hz();
     let extended = clock.has_sbr();
@@ -386,6 +445,17 @@ pub(super) fn build(
     let core_samples = clock.core_samples() as usize;
     if channels.len() != layout.len() || n != clock.output_samples() as usize {
         return Err(AudioIssue::InvalidUnit);
+    }
+    let mut sources = access.origins(0..1)?; // outer independence flag
+    let mut fades = Vec::new();
+    if let Some(fade) = fade_in {
+        let end = fade
+            .flag_bit
+            .checked_add(1)
+            .ok_or(AudioIssue::InvalidUnit)?;
+        let control = access.origins(fade.flag_bit..end)?;
+        fades = fade_in_regions(fade, layout, &control)?;
+        sources.extend(control);
     }
     let mut usage = CoreUsage::default();
     let mut packets = sbr.iter();
@@ -444,6 +514,9 @@ pub(super) fn build(
                         prior,
                         windows: spans,
                     } if !extended => {
+                        if let Some(prefix) = fades.get_mut(channel) {
+                            after_fade_in(spans, prefix, access)?;
+                        }
                         append_windows(
                             &mut windows,
                             access,
@@ -493,26 +566,43 @@ pub(super) fn build(
         return Err(AudioIssue::InvalidUnit);
     }
     let mut fields = vec![("Core channels", layout.len().to_string())];
-    let synthesis = if extended {
+    let (synthesis, outputs) = if extended {
         let has_packets = !sbr.is_empty();
         let origins = |input| input_origins(access, input);
         rendered.append_sbr(&mut regions, sbr, origins, AudioChannels::Output)?;
+        let output_start = regions.len();
         rendered.append_pcm(&mut regions, &inputs, origins)?;
         fields.push(("Core samples", core_samples.to_string()));
         fields.push(("Output samples", n.to_string()));
         fields.push(("Sampling rate", format!("{rate} Hz")));
-        usage.extended(layout.len(), has_packets)
+        (
+            usage.extended(layout.len(), has_packets),
+            &regions[output_start..],
+        )
     } else {
-        usage.native(layout.len())
+        (usage.native(layout.len()), regions.as_slice())
     };
+    if !fades.is_empty() {
+        // eSBR fades the rendered PCM, not the lower-rate core.
+        if outputs.len() != fades.len() {
+            return Err(AudioIssue::InvalidUnit);
+        }
+        for (prefix, output) in fades.iter_mut().zip(outputs) {
+            prefix.sources.extend_from_slice(&output.sources);
+        }
+        regions.extend(fades);
+        fields.push((
+            "Output fade-in",
+            format!("{} samples per channel", FadeIn::SAMPLES),
+        ));
+    }
     Ok((
         pcm,
         AudioProbe {
             integer_pcm: None,
             title: "USAC",
             fields,
-            // The leading independence flag belongs to the outer AU.
-            sources: access.origins(0..1)?,
+            sources,
             synthesis: Some(synthesis),
             truncated: false,
             regions,

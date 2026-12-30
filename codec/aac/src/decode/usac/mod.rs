@@ -23,8 +23,8 @@ use crate::{
 use bytes::Bytes;
 use evidence::Capture;
 pub use evidence::{
-    ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence, FdInput, FdOverlap, LpdBlockEvidence,
-    LpdEvidence, LpdInput, LpdKind,
+    ChannelEvidence, CoreEvidence, DecodedFrame, FadeIn, FdEvidence, FdInput, FdOverlap,
+    LpdBlockEvidence, LpdEvidence, LpdInput, LpdKind,
 };
 use spectrum::{Channel, Noise};
 use thiserror::Error;
@@ -239,7 +239,7 @@ impl Decoder {
     fn decode_inner(
         &mut self,
         bytes: Bytes,
-        capture: Option<&mut Capture>,
+        mut capture: Option<&mut Capture>,
     ) -> Result<Vec<f32>, DecodeError> {
         let ctx = FrameContext::new(&self.config);
         let ctx = self
@@ -247,12 +247,17 @@ impl Decoder {
             .as_ref()
             .map_or(ctx, |h| ctx.with_synthesis_history(&h.syntax));
         let frame = UsacFrame::decode_with_exact(bytes, ctx)?;
+        let priming = frame.synthesis_priming(ctx)?;
         let mut primed = Signal::default();
-        for child in frame.synthesis_priming(ctx)? {
+        for child in priming.access_units {
             primed = self.synthesize(child, &primed, None)?.signal;
         }
         let previous = self.history.as_ref().map_or(&primed, |h| &h.signal);
-        let output = self.synthesize(&frame, previous, capture)?;
+        let mut output = self.synthesize(&frame, previous, capture.as_deref_mut())?;
+        if let Some(bit) = priming.fade_in_bit {
+            let channels = self.config.output_channels().ok_or(DecodeError::Layout)?;
+            output.fade_in(channels, bit, capture)?;
+        }
         // Publish both syntax and synthesis state only after the last
         // channel and every contributing child have succeeded.
         self.history = Some(History {
@@ -319,7 +324,41 @@ struct Output {
     pcm: Vec<f32>,
 }
 
+impl FadeIn {
+    /// FDK AAC 2.0.3 startup convention, in samples per output channel.
+    pub const SAMPLES: usize = 128;
+}
+
 impl Output {
+    // ISO/IEC 23003-3:2020 §§4.4.1, 7.18.3.3. At startup the previous
+    // output is silence. Fade only the delivered samples, never the
+    // overlap, LP history, QMF memory or any embedded AU.
+    fn fade_in(
+        &mut self,
+        channels: u8,
+        flag_bit: usize,
+        capture: Option<&mut Capture>,
+    ) -> Result<(), DecodeError> {
+        let channels = usize::from(channels);
+        let prefix = self
+            .pcm
+            .get_mut(..FadeIn::SAMPLES * channels)
+            .ok_or(DecodeError::Layout)?;
+        if let Some(capture) = capture {
+            capture.fade_in = Some(FadeIn {
+                flag_bit,
+                input: prefix.to_vec(),
+            });
+        }
+        for (i, sample) in prefix.chunks_exact_mut(channels).enumerate() {
+            let gain = i as f32 / FadeIn::SAMPLES as f32;
+            for value in sample {
+                *value *= gain;
+            }
+        }
+        Ok(())
+    }
+
     fn push_element(
         &mut self,
         config: &UsacConfig,

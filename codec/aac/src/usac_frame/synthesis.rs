@@ -23,8 +23,6 @@ pub enum UnsupportedTool {
     FragmentedPreRoll,
     #[error("pre-roll configuration change")]
     ConfigurationChange,
-    #[error("pre-roll crossfade")]
-    Crossfade,
     #[error("a harmonic SBR grid beyond the supported transposition range")]
     HarmonicSbr,
     #[error("more than {limit} conventional SBR patches")]
@@ -61,7 +59,6 @@ impl Diagnostic for SynthesisLimit {
                     UnsupportedTool::Fac => "fac",
                     UnsupportedTool::FragmentedPreRoll => "fragmented_pre_roll",
                     UnsupportedTool::ConfigurationChange => "configuration_change",
-                    UnsupportedTool::Crossfade => "crossfade",
                     UnsupportedTool::HarmonicSbr => "harmonic_sbr",
                     UnsupportedTool::SbrPatchCount { limit } => {
                         return Some(reason!("aac.usac.sbr_patch_limit", bit, limit));
@@ -105,6 +102,16 @@ impl UsacConfig {
     }
 }
 
+/// Decoder actions selected for one outer AU. An empty child list can
+/// still require a fade-in. Continuous playback uses neither action.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SynthesisPriming<'a> {
+    /// Synthesize these access units in order without delivering their PCM.
+    pub access_units: &'a [UsacFrame],
+    /// Physical offset of an active applyCrossfade flag in the outer AU.
+    pub fade_in_bit: Option<usize>,
+}
+
 /// How a decoder can enter an access unit. Tool support is reported
 /// separately because a dependent AU may still be valid in sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,15 +145,20 @@ impl SbrPrefix {
 
 impl UsacFrame {
     /// Check the visible coding tools against the same context used for
-    /// parsing. Return only the pre-roll AUs a decoder must synthesize.
+    /// parsing. Return the active pre-roll, including a possible startup
+    /// fade even when it contains no children. A continuous run with an
+    /// unchanged binding ignores the entire pre-roll for synthesis.
     /// Unresolved spectra are not evidence of an unsupported coding tool.
-    pub fn synthesis_priming(&self, context: FrameContext<'_>) -> Result<&[Self], SynthesisLimit> {
+    pub fn synthesis_priming(
+        &self,
+        context: FrameContext<'_>,
+    ) -> Result<SynthesisPriming<'_>, SynthesisLimit> {
         if !self.matches_context(context) {
             return Err(SynthesisLimit::Layout);
         }
         context.config.check_synthesis()?;
-        let children = match Extension::pre_roll(self.elements.first()) {
-            PreRoll::Absent => &[][..],
+        let priming = match Extension::pre_roll(self.elements.first()) {
+            PreRoll::Absent => SynthesisPriming::default(),
             PreRoll::Fragment => {
                 return Err(SynthesisLimit::Unsupported {
                     bit: self.elements[0].bits().start,
@@ -160,19 +172,17 @@ impl UsacFrame {
                         tool: UnsupportedTool::ConfigurationChange,
                     });
                 }
-                if roll.apply_crossfade {
-                    return Err(SynthesisLimit::Unsupported {
-                        bit: roll.bits.start,
-                        tool: UnsupportedTool::Crossfade,
-                    });
-                }
                 if context.has_complete_history() {
-                    &[]
+                    SynthesisPriming::default()
                 } else {
-                    roll.access_units.as_slice()
+                    SynthesisPriming {
+                        access_units: &roll.access_units,
+                        fade_in_bit: roll.apply_crossfade.then_some(roll.apply_crossfade_bit),
+                    }
                 }
             }
         };
+        let children = priming.access_units;
         // Embedded children always begin a fresh run, even when a partial
         // syntax predecessor retains the mode of one or more channels.
         let mut previous = if children.is_empty() {
@@ -188,7 +198,7 @@ impl UsacFrame {
             previous = context.with_previous(child);
         }
         self.check_tools(previous)?;
-        Ok(children)
+        Ok(priming)
     }
 
     /// Only an independent AU with embedded children can also be a seek
@@ -205,7 +215,9 @@ impl UsacFrame {
     /// independent AU resets entropy, but only real pre-roll can restore
     /// the overlap lost when a continuous run is interrupted.
     pub fn synthesis_entry(&self, config: &UsacConfig) -> Result<SynthesisEntry, SynthesisLimit> {
-        let children = self.synthesis_priming(FrameContext::new(config))?;
+        let children = self
+            .synthesis_priming(FrameContext::new(config))?
+            .access_units;
         for (index, frame) in children.iter().chain(std::iter::once(self)).enumerate() {
             if frame.missing_synthesis_history(index != 0).is_some() {
                 return Ok(SynthesisEntry::Dependent);

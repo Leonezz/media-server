@@ -224,13 +224,14 @@ impl<'a> FrameContext<'a> {
                 // With an uninterrupted stream and unchanged configuration,
                 // the embedded children prime random access only (§7.18).
                 // They are still parsed on their own cold history.
-                if self.has_complete_history()
-                    && !roll.apply_crossfade
-                    && roll.replacement_for(self.config).is_none()
-                {
-                    return self;
-                }
-                let active = roll.config.as_ref().map_or(self, |c| Self::new(&c.value));
+                // A crossfade request only acts on a decoder transition.
+                let active = match roll.replacement_for(self.config) {
+                    Some(config) => Self::new(&config.value),
+                    None if self.has_complete_history() => return self,
+                    // Without a child the known predecessor mode still
+                    // constrains FAC, even if its spectrum was incomplete.
+                    None => self,
+                };
                 // Children have already been parsed with this configuration.
                 // A child cannot carry a second, recursive pre-roll.
                 match roll.access_units.last() {

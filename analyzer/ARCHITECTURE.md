@@ -1451,6 +1451,18 @@ range, even if a later fallback would also decode. If only the cold
 syntax is valid and an unsupported tool prevents synthesis, inspection
 inherits the children without adding a playback entry. Ordinary
 continuous frames use a single parse.
+The shared synthesis plan identifies the contributing children and
+the active `applyCrossfade` bit independently. On startup the old signal
+is silent. Following FDK AAC 2.0.3, output sample `i` of each channel
+uses gain `i / 128` for `0 <= i < 128`, after any eSBR synthesis.
+The ramp never enters prediction, overlap or QMF history. The probe
+keeps the control bit and the measured prefix before fading in a
+separate region per output channel covering samples 0 through 127.
+Raw FD overlap-add terms resume at sample 128. Neither the control
+bit nor the pre-roll overlap is attributed to the zero-padded tail.
+A continuous decoder skips the entire pre-roll for an unchanged
+binding, including a repeated config.
+A different configuration and fragmented pre-roll still prevent synthesis.
 The FD path handles 768 or 1024
 samples per core channel without time warping. TNS runs on the
 signalled side of M/S or complex stereo upmix. Each pair keeps its own
