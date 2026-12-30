@@ -149,6 +149,50 @@ fn ts_header_controls_preserve_all_assigned_and_user_defined_codes() {
 }
 
 #[test]
+fn transport_pid_and_bluray_copy_codes_use_the_encoded_bits() {
+    for (pid, label, status) in [
+        (0x0000_u16, "PAT", ValueStatus::Assigned),
+        (0x0004, "Adaptive streaming", ValueStatus::Assigned),
+        (0x0005, "Reserved", ValueStatus::Reserved),
+        (0x000f, "Reserved", ValueStatus::Reserved),
+        (0x0010, "Assignable PID", ValueStatus::Dynamic),
+        (0x1ffe, "Assignable PID", ValueStatus::Dynamic),
+        (0x1fff, "Null packet", ValueStatus::Assigned),
+    ] {
+        let [hi, lo] = pid.to_be_bytes();
+        let mut raw = [0xff; 188];
+        raw[..4].copy_from_slice(&[0x47, hi, lo, 0x10]);
+        let report = TsPacket::inspect_slice(&raw);
+        assert_eq!(report.parsed.unwrap().pid.get(), pid);
+        let node = report.tree.find_by_path("header.header_bits.pid").unwrap();
+        let info = node.value_info().unwrap();
+        assert_eq!((info.label, info.status), (label, status));
+        assert_eq!(Some(info), Pid::TABLE.lookup(u64::from(pid)));
+    }
+    assert!(Pid::TABLE.lookup(0x2000).is_none());
+
+    for (bits, expected) in [
+        (0, "Unencrypted"),
+        (0x40, "Reserved"),
+        (0x80, "Reserved"),
+        (0xc0, "Encrypted"),
+    ] {
+        let mut raw = [0xff; 192];
+        raw[..8].copy_from_slice(&[bits | 0x3f, 0xff, 0xff, 0xff, 0x47, 0, 0, 0x10]);
+        let report = M2tsPacket::inspect_slice(&raw);
+        assert_eq!(report.parsed.unwrap().copy_permission_indicator, bits >> 6);
+        let node = report
+            .tree
+            .find_by_path("tp_extra_header.copy_permission_indicator")
+            .unwrap();
+        assert_eq!(node.value_info().unwrap().label, expected);
+        assert!(node.semantics().refs().any(|r| {
+            r.spec == &media_standards::AACS_BD_PRERECORDED_0953 && r.clause == Some("Table 7-1")
+        }));
+    }
+}
+
+#[test]
 fn truncated_ts_header_cannot_supply_scrambling_or_adaptation_codes() {
     let prefix = [0x47, 0x01, 0x00];
     let report = TsPacket::inspect_slice(&prefix);
@@ -407,6 +451,22 @@ fn pes_header_and_opus_control_header_inspect_and_prefix_equivalence() {
         .find_by_path("header.optional_fields.pts")
         .unwrap();
     assert_eq!(pts_node.span.byte_range().len(), 5);
+    for (path, label) in [
+        ("header.optional_fields.pts.guard", "PtsWithDts"),
+        ("header.optional_fields.dts.guard", "Dts"),
+        ("header.flags_byte_2.pts_dts_flags", "PtsAndDts"),
+    ] {
+        assert_eq!(
+            report
+                .tree
+                .find_by_path(path)
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            label
+        );
+    }
     let dts_node = report
         .tree
         .find_by_path("header.optional_fields.dts")
@@ -525,6 +585,20 @@ fn forbidden_values_and_writer_rollback_preserve_existing_prefix() {
         .find_by_path("flags_byte_2.pts_dts_flags")
         .unwrap();
     assert_eq!(flag_node.status, NodeStatus::Invalid);
+    assert_eq!(
+        flag_node.value_info().unwrap().status,
+        ValueStatus::Forbidden
+    );
+    assert_eq!(
+        pes_rep
+            .tree
+            .find_by_path("stream_id")
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "Video stream"
+    );
 
     // ByteWriter::transaction rollback on encode error
     let bad_pkt = TsPacket {

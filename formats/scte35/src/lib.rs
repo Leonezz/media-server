@@ -4,8 +4,8 @@ pub mod errors;
 
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
-    WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectValues, StructSchema, ValueTable,
+    WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 pub use errors::{Scte35Error, Scte35Result};
@@ -16,6 +16,8 @@ pub const MAX_SCTE35_DESCRIPTORS: usize = 64;
 const CUEI_IDENTIFIER: u32 = u32::from_be_bytes(*b"CUEI");
 /// The all-ones authorization tier is ignored by receivers (§9.6.1).
 const LEGACY_TIER: u16 = 0x0FFF;
+const SAP_UNSPECIFIED: u8 = 0x03;
+const NO_ENCRYPTION: u8 = 0;
 
 use wire_codec::crc::{crc32_mpeg2, crc32_mpeg2_chunks};
 
@@ -64,19 +66,21 @@ fn hex_nibble(b: u8) -> Scte35Result<u8> {
 
 /// Optional 33-bit 90 kHz PTS splice time (`splice_time()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_time", spec = media_standards::SCTE_35_2023, syntax = "9.8.1")]
+#[wire(name = "scte35_splice_time", spec = media_standards::SCTE_35_2023, syntax = "9.8.1", semantics = "9.8.1.1")]
 #[wire_scope(bits, doc = "Bit-aligned splice_time syntax fields.")]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Reserved bits padded with ones before pts_time or end of splice_time."
 )]
 #[wire_transient(
     time_specified_flag,
+    domain = Flag,
     doc = "Flag indicating whether the 33-bit pts_time field follows."
 )]
 pub struct SpliceTime {
     /// Optional 33-bit splice presentation timestamp on a 90 kHz clock.
-    #[wire(unit = "90kHz")]
+    #[wire(domain = Numeric, unit = "90kHz")]
     pub pts_time: Option<u64>,
 }
 
@@ -129,14 +133,15 @@ impl SpliceTime {
 
 /// Optional 33-bit 90 kHz break duration (`break_duration()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_break_duration", spec = media_standards::SCTE_35_2023, syntax = "9.8.2")]
+#[wire(name = "scte35_break_duration", spec = media_standards::SCTE_35_2023, syntax = "9.8.2", semantics = "9.8.2.1")]
 #[wire_scope(bits, doc = "Bit-aligned break_duration syntax fields.")]
-#[wire_transient(reserved, doc = "Six reserved bits between auto_return and duration.")]
+#[wire_transient(reserved, domain = Reserved, doc = "Six reserved bits between auto_return and duration.")]
 pub struct BreakDuration {
     /// Indicates whether receivers automatically return to the network after duration elapses.
+    #[wire(domain = Flag)]
     pub auto_return: bool,
     /// Duration of the commercial break in 90 kHz clock ticks.
-    #[wire(unit = "90kHz")]
+    #[wire(domain = Numeric, unit = "90kHz")]
     pub duration: u64,
 }
 
@@ -171,17 +176,19 @@ impl BreakDuration {
 
 /// Component-level splice entry inside [`SpliceInsert`] when `program_splice_flag == false`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_insert_component", spec = media_standards::SCTE_35_2023, syntax = "9.7.3")]
+#[wire(name = "scte35_splice_insert_component", spec = media_standards::SCTE_35_2023, syntax = "9.7.3", semantics = "9.7.3.1")]
 pub struct SpliceInsertComponent {
     /// Elementary stream component tag targeted by this splice point.
+    #[wire(domain = Identifier)]
     pub component_tag: u8,
     /// Optional component-specific splice time when splice_immediate_flag is false.
+    #[wire(domain = Structure)]
     pub splice_time: Option<SpliceTime>,
 }
 
 /// SCTE-35 `splice_insert()` command (command type `0x05`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_insert", spec = media_standards::SCTE_35_2023, syntax = "9.7.3")]
+#[wire(name = "scte35_splice_insert", spec = media_standards::SCTE_35_2023, syntax = "9.7.3", semantics = "9.7.3.1")]
 #[wire_scope(
     cancel_byte,
     doc = "Byte carrying splice_event_cancel_indicator and trailing reserved bits."
@@ -192,45 +199,58 @@ pub struct SpliceInsertComponent {
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Seven reserved bits in cancel_byte or three reserved bits in flags_byte."
 )]
 #[wire_transient(
     component_count,
+    domain = Numeric,
     doc = "Number of component splice entries present when program_splice_flag is false."
 )]
 #[wire_transient(
     splice_event_cancel_indicator,
+    domain = Flag,
     doc = "Cancels the identified splice event and omits its control flags and payload."
 )]
 #[wire_transient(
     duration_flag,
+    domain = Flag,
     doc = "Indicates whether a break_duration structure follows."
 )]
 pub struct SpliceInsert {
     /// Unique identifier for the splice event.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub splice_event_id: u32,
     /// Absent for cancellation. Zero asserts that splice_event_id meets the event ID constraints.
     /// One makes no assertion about compliance.
-    #[wire(semantics = "9.7.3.1", constraint = "9.9.3")]
+    #[wire(domain = Flag, semantics = "9.7.3.1", constraint = "9.9.3")]
     pub event_id_compliance_flag: Option<bool>,
     /// Indicates whether the splice event exits (true) or re-enters (false) the network feed.
+    #[wire(domain = Flag)]
     pub out_of_network_indicator: bool,
     /// Indicates that the splice applies to all program components together.
+    #[wire(domain = Flag)]
     pub program_splice_flag: bool,
     /// Indicates that the splice executes at the earliest possible opportunity without a splice_time.
+    #[wire(domain = Flag)]
     pub splice_immediate_flag: bool,
     /// Optional program-level splice time when program_splice_flag is true and splice_immediate_flag is false.
+    #[wire(domain = Structure)]
     pub splice_time: Option<SpliceTime>,
     /// Per-component splice entries present when program_splice_flag is false.
+    #[wire(domain = Structure)]
     pub components: Vec<SpliceInsertComponent>,
     /// Optional break duration present when duration_flag is true.
+    #[wire(domain = Structure)]
     pub break_duration: Option<BreakDuration>,
     /// Unique identifier for a viewing event within the service.
+    #[wire(domain = Identifier)]
     pub unique_program_id: u16,
     /// Index of the specific avail within the current viewing event.
+    #[wire(domain = Numeric)]
     pub avail_num: u8,
     /// Total number of expected avails within the current viewing event.
+    #[wire(domain = Numeric)]
     pub avails_expected: u8,
 }
 
@@ -384,20 +404,37 @@ impl SpliceInsert {
     }
 }
 
+wire_codec::value_table! {
+    CommandType, "scte35.splice_command_type", media_standards::SCTE_35_2023, "Table 7",
+    [
+        (Exact(SpliceCommand::NULL as u64), Assigned, "splice_null", "Carries no splice event or command payload."),
+        (Range(0x01, 0x03), Reserved, "Reserved", "Reserved for future splice commands."),
+        (Exact(0x04), Assigned, "splice_schedule", "Schedules one or more splice events."),
+        (Exact(SpliceCommand::INSERT as u64), Assigned, "splice_insert", "Inserts or cancels a splice event."),
+        (Exact(SpliceCommand::TIME_SIGNAL as u64), Assigned, "time_signal", "Signals a splice time for associated descriptors."),
+        (Exact(SpliceCommand::BANDWIDTH_RESERVATION as u64), Assigned, "bandwidth_reservation", "Reserves message bandwidth without a splice event."),
+        (Range(0x08, 0xFE), Reserved, "Reserved", "Reserved for future splice commands."),
+        (Exact(SpliceCommand::PRIVATE as u64), Assigned, "private_command", "A registered identifier selects the private command syntax."),
+    ]
+}
+
 /// SCTE-35 `splice_command_type` discriminated payload.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_command", spec = media_standards::SCTE_35_2023, syntax = "9.7", variant_scopes)]
+#[wire(name = "scte35_splice_command", spec = media_standards::SCTE_35_2023, syntax = "9.7", semantics = "9.7", variant_scopes)]
 #[wire_transient(
     command_identifier,
+    domain = Identifier,
     hex,
     doc = "32-bit private_command registration identifier."
 )]
 #[wire_transient(
     private_payload,
+    domain = Opaque,
     doc = "Opaque bytes belonging to a private_command payload."
 )]
 #[wire_transient(
     unknown_payload,
+    domain = Opaque,
     doc = "Opaque bytes belonging to an unrecognized splice command type."
 )]
 pub enum SpliceCommand {
@@ -424,13 +461,19 @@ pub enum SpliceCommand {
 }
 
 impl SpliceCommand {
+    const NULL: u8 = 0x00;
+    const INSERT: u8 = 0x05;
+    const TIME_SIGNAL: u8 = 0x06;
+    const BANDWIDTH_RESERVATION: u8 = 0x07;
+    const PRIVATE: u8 = 0xFF;
+
     pub fn command_type(&self) -> u8 {
         match self {
-            Self::SpliceNull => 0x00,
-            Self::SpliceInsert(_) => 0x05,
-            Self::TimeSignal(_) => 0x06,
-            Self::BandwidthReservation => 0x07,
-            Self::PrivateCommand { .. } => 0xFF,
+            Self::SpliceNull => Self::NULL,
+            Self::SpliceInsert(_) => Self::INSERT,
+            Self::TimeSignal(_) => Self::TIME_SIGNAL,
+            Self::BandwidthReservation => Self::BANDWIDTH_RESERVATION,
+            Self::PrivateCommand { .. } => Self::PRIVATE,
             Self::Unknown { command_type, .. } => *command_type,
         }
     }
@@ -457,15 +500,15 @@ impl SpliceCommand {
     fn decode_with_type<C: ByteCursor>(c: &mut C, cmd_type: u8) -> Scte35Result<Self> {
         let f = &Self::F;
         match cmd_type {
-            0x00 => Ok(Self::SpliceNull),
-            0x05 => Ok(Self::SpliceInsert(
+            Self::NULL => Ok(Self::SpliceNull),
+            Self::INSERT => Ok(Self::SpliceInsert(
                 c.scope(f.splice_insert, SpliceInsert::decode_wire)?,
             )),
-            0x06 => Ok(Self::TimeSignal(
+            Self::TIME_SIGNAL => Ok(Self::TimeSignal(
                 c.scope(f.time_signal, SpliceTime::decode_wire)?,
             )),
-            0x07 => Ok(Self::BandwidthReservation),
-            0xFF => {
+            Self::BANDWIDTH_RESERVATION => Ok(Self::BandwidthReservation),
+            Self::PRIVATE => {
                 let identifier = c.u32_be(f.command_identifier)?;
                 let private_bytes = c.remaining_bytes(f.private_payload);
                 Ok(Self::PrivateCommand {
@@ -486,23 +529,118 @@ impl SpliceCommand {
 
 /// Component-level segmentation entry inside [`SegmentationDescriptor`] when `program_segmentation_flag == false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_segmentation_component", spec = media_standards::SCTE_35_2023, syntax = "10.3.3")]
+#[wire(name = "scte35_segmentation_component", spec = media_standards::SCTE_35_2023, syntax = "10.3.3", semantics = "10.3.3.1")]
 #[wire_scope(
     pts_offset_bits,
     doc = "Five-byte field holding seven reserved bits and the 33-bit pts_offset."
 )]
-#[wire_transient(reserved, doc = "Seven reserved bits preceding pts_offset.")]
+#[wire_transient(reserved, domain = Reserved, doc = "Seven reserved bits preceding pts_offset.")]
 pub struct SegmentationComponent {
     /// Elementary stream component tag for this segmentation entry.
+    #[wire(domain = Identifier)]
     pub component_tag: u8,
     /// Signed-free 33-bit 90 kHz PTS offset applied to the component.
-    #[wire(unit = "90kHz")]
+    #[wire(domain = Numeric, unit = "90kHz")]
     pub pts_offset: u64,
+}
+
+wire_codec::value_table! {
+    DeviceRestrictions, "scte35.device_restrictions", media_standards::SCTE_35_2023, "Table 21",
+    [
+        (Exact(0), Assigned, "Restrict group 0", "Devices in externally defined group 0 are excluded."),
+        (Exact(1), Assigned, "Restrict group 1", "Devices in externally defined group 1 are excluded."),
+        (Exact(2), Assigned, "Restrict group 2", "Devices in externally defined group 2 are excluded."),
+        (Exact(3), Assigned, "None", "No device restrictions apply."),
+    ]
+}
+
+wire_codec::value_table! {
+    UpidType, "scte35.segmentation_upid_type", media_standards::SCTE_35_2023, "Table 22",
+    [
+        (Exact(0x00), Assigned, "Not used", "No UPID is present and the length is zero."),
+        (Exact(0x01), Deprecated, "User defined", "Legacy user-defined identifier, superseded by managed private UPID."),
+        (Exact(0x02), Deprecated, "ISCI", "Eight-character commercial identifier, superseded by Ad-ID."),
+        (Exact(0x03), Assigned, "Ad-ID", "Twelve-character advertising identifier."),
+        (Exact(0x04), Assigned, "UMID", "32-byte SMPTE unique material identifier."),
+        (Exact(0x05), Deprecated, "ISAN", "Legacy eight-byte audiovisual number, superseded by versioned ISAN."),
+        (Exact(0x06), Assigned, "Versioned ISAN", "Twelve-byte versioned audiovisual number defined in ISO 15706-2."),
+        (Exact(0x07), Assigned, "TID", "Twelve-character Tribune Media Systems program identifier."),
+        (Exact(0x08), Assigned, "TI", "Eight-byte AiringID identifying one airing within a network."),
+        (Exact(0x09), Assigned, "ADI", "CableLabs metadata identifier."),
+        (Exact(0x0A), Assigned, "EIDR", "Twelve-byte compact binary identifier from the Entertainment Identifier Registry."),
+        (Exact(0x0B), Assigned, "ATSC content identifier", "Content identifier structure defined by ATSC A/57B."),
+        (Exact(0x0C), Assigned, "MPU", "Managed private UPID with its own format identifier."),
+        (Exact(0x0D), Assigned, "MID", "Sequence of typed UPIDs with individual lengths."),
+        (Exact(0x0E), Assigned, "ADS information", "Advertising decision service information."),
+        (Exact(0x0F), Assigned, "URI", "Uniform resource identifier according to RFC 3986."),
+        (Exact(0x10), Assigned, "UUID", "Sixteen-byte universally unique identifier."),
+        (Exact(0x11), Assigned, "SCR", "Segment content reference."),
+        (Range(0x12, 0xFF), Reserved, "Reserved", "Reserved for future UPID types."),
+    ]
+}
+
+wire_codec::value_table! {
+    SegmentationType, "scte35.segmentation_type_id", media_standards::SCTE_35_2023, "Table 23",
+    [
+        (Exact(0x00), Unspecified, "Not indicated", "No segmentation type is indicated."),
+        (Exact(0x01), Assigned, "Content identification", "Identifies content through a nonzero UPID type."),
+        (Exact(0x02), Private, "Private", "The event type is privately defined."),
+        (Range(0x03, 0x0F), Reserved, "Reserved", "Reserved for future segmentation types."),
+        (Exact(0x10), Assigned, "Program start", "Marks the start of a program."),
+        (Exact(0x11), Assigned, "Program end", "Marks the end of a program."),
+        (Exact(0x12), Assigned, "Program early termination", "A program ends before its planned end."),
+        (Exact(0x13), Assigned, "Program breakaway", "The network temporarily leaves the program."),
+        (Exact(0x14), Assigned, "Program resumption", "The network returns to the program."),
+        (Exact(0x15), Assigned, "Program runover planned", "The program continues beyond its original end as planned."),
+        (Exact(0x16), Assigned, "Program runover unplanned", "The program unexpectedly continues beyond its original end."),
+        (Exact(0x17), Assigned, "Program overlap start", "A new program starts while another is still active."),
+        (Exact(0x18), Assigned, "Program blackout override", "Overrides the program blackout."),
+        (Exact(0x19), Assigned, "Program join", "Joins a program already in progress."),
+        (Exact(0x1A), Assigned, "Program immediate resumption", "Signals an immediate return to a program."),
+        (Range(0x1B, 0x1F), Reserved, "Reserved", "Reserved for future segmentation types."),
+        (Exact(0x20), Assigned, "Chapter start", "Marks the start of a chapter."),
+        (Exact(0x21), Assigned, "Chapter end", "Marks the end of a chapter."),
+        (Exact(0x22), Assigned, "Break start", "Marks the start of a break."),
+        (Exact(0x23), Assigned, "Break end", "Marks the end of a break."),
+        (Exact(0x24), Deprecated, "Opening credit start", "Legacy start of opening credits."),
+        (Exact(0x25), Deprecated, "Opening credit end", "Legacy end of opening credits."),
+        (Exact(0x26), Deprecated, "Closing credit start", "Legacy start of closing credits."),
+        (Exact(0x27), Deprecated, "Closing credit end", "Legacy end of closing credits."),
+        (Range(0x28, 0x2F), Reserved, "Reserved", "Reserved for future segmentation types."),
+        (Exact(SegmentationDescriptor::PROVIDER_ADVERTISEMENT_START as u64), Assigned, "Provider advertisement start", "Marks the start of a provider advertisement."),
+        (Exact(0x31), Assigned, "Provider advertisement end", "Marks the end of a provider advertisement."),
+        (Exact(SegmentationDescriptor::DISTRIBUTOR_ADVERTISEMENT_START as u64), Assigned, "Distributor advertisement start", "Marks the start of a distributor advertisement."),
+        (Exact(0x33), Assigned, "Distributor advertisement end", "Marks the end of a distributor advertisement."),
+        (Exact(SegmentationDescriptor::PROVIDER_PLACEMENT_OPPORTUNITY_START as u64), Assigned, "Provider placement opportunity start", "Marks the start of a provider placement opportunity."),
+        (Exact(0x35), Assigned, "Provider placement opportunity end", "Marks the end of a provider placement opportunity."),
+        (Exact(SegmentationDescriptor::DISTRIBUTOR_PLACEMENT_OPPORTUNITY_START as u64), Assigned, "Distributor placement opportunity start", "Marks the start of a distributor placement opportunity."),
+        (Exact(0x37), Assigned, "Distributor placement opportunity end", "Marks the end of a distributor placement opportunity."),
+        (Exact(SegmentationDescriptor::PROVIDER_OVERLAY_PLACEMENT_OPPORTUNITY_START as u64), Assigned, "Provider overlay placement opportunity start", "Marks the start of a provider overlay placement opportunity."),
+        (Exact(0x39), Assigned, "Provider overlay placement opportunity end", "Marks the end of a provider overlay placement opportunity."),
+        (Exact(SegmentationDescriptor::DISTRIBUTOR_OVERLAY_PLACEMENT_OPPORTUNITY_START as u64), Assigned, "Distributor overlay placement opportunity start", "Marks the start of a distributor overlay placement opportunity."),
+        (Exact(0x3B), Assigned, "Distributor overlay placement opportunity end", "Marks the end of a distributor overlay placement opportunity."),
+        (Exact(0x3C), Assigned, "Provider promo start", "Marks the start of a provider promo."),
+        (Exact(0x3D), Assigned, "Provider promo end", "Marks the end of a provider promo."),
+        (Exact(0x3E), Assigned, "Distributor promo start", "Marks the start of a distributor promo."),
+        (Exact(0x3F), Assigned, "Distributor promo end", "Marks the end of a distributor promo."),
+        (Exact(0x40), Assigned, "Unscheduled event start", "Marks the start of an unscheduled event."),
+        (Exact(0x41), Assigned, "Unscheduled event end", "Marks the end of an unscheduled event."),
+        (Exact(0x42), Assigned, "Alternate content opportunity start", "Marks the start of an alternate content opportunity."),
+        (Exact(0x43), Assigned, "Alternate content opportunity end", "Marks the end of an alternate content opportunity."),
+        (Exact(SegmentationDescriptor::PROVIDER_AD_BLOCK_START as u64), Assigned, "Provider ad block start", "Marks the start of a provider ad block."),
+        (Exact(0x45), Assigned, "Provider ad block end", "Marks the end of a provider ad block."),
+        (Exact(SegmentationDescriptor::DISTRIBUTOR_AD_BLOCK_START as u64), Assigned, "Distributor ad block start", "Marks the start of a distributor ad block."),
+        (Exact(0x47), Assigned, "Distributor ad block end", "Marks the end of a distributor ad block."),
+        (Range(0x48, 0x4F), Reserved, "Reserved", "Reserved for future segmentation types."),
+        (Exact(0x50), Assigned, "Network start", "Marks the start of network content."),
+        (Exact(0x51), Assigned, "Network end", "Marks the end of network content."),
+        (Range(0x52, 0xFF), Reserved, "Reserved", "Reserved for future segmentation types."),
+    ]
 }
 
 /// SCTE-35 `segmentation_descriptor()` (tag `0x02`, identifier `"CUEI"`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_segmentation_descriptor", spec = media_standards::SCTE_35_2023, syntax = "10.3.3")]
+#[wire(name = "scte35_segmentation_descriptor", spec = media_standards::SCTE_35_2023, syntax = "10.3.3", semantics = "10.3.3.1")]
 #[wire_scope(
     cancel_byte,
     doc = "Segmentation cancellation, event ID compliance indication and reserved bits."
@@ -514,68 +652,104 @@ pub struct SegmentationComponent {
 #[wire_scope(duration_bits, doc = "40-bit segmentation_duration field.")]
 #[wire_transient(
     segmentation_duration_flag,
+    domain = Flag,
     doc = "Indicates whether the 40-bit segmentation_duration field is present."
 )]
 #[wire_transient(
     component_count,
+    domain = Numeric,
     doc = "Number of component entries present when program_segmentation_flag is false."
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Six reserved bits in cancel_byte or five reserved bits in flags_byte."
 )]
 #[wire_transient(
     upid_length,
+    domain = Numeric,
     doc = "Byte length of the segmentation_upid field that follows."
 )]
 pub struct SegmentationDescriptor {
     /// Unique identifier for the segmentation event.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub segmentation_event_id: u32,
     /// Indicates that a previously sent segmentation event with the same identifier is cancelled.
+    #[wire(domain = Flag)]
     pub segmentation_event_cancel_indicator: bool,
     /// Zero asserts that segmentation_event_id meets the event ID constraints. One makes no assertion.
     /// This bit is present even when the event is cancelled.
-    #[wire(semantics = "10.3.3.1", constraint = "9.9.3")]
+    #[wire(domain = Flag, semantics = "10.3.3.1", constraint = "9.9.3")]
     pub segmentation_event_id_compliance_indicator: bool,
     /// Indicates that segmentation applies to the full program rather than individual components.
+    #[wire(domain = Flag)]
     pub program_segmentation_flag: bool,
     /// Indicates that delivery restrictions are absent when true.
+    #[wire(domain = Flag)]
     pub delivery_not_restricted_flag: bool,
     /// Optional flag indicating whether web delivery is allowed when delivery is restricted.
+    #[wire(domain = Flag)]
     pub web_delivery_allowed_flag: Option<bool>,
     /// Optional flag indicating whether regional blackout does not apply when delivery is restricted.
+    #[wire(domain = Flag)]
     pub no_regional_blackout_flag: Option<bool>,
-    /// Optional flag indicating whether archiving is allowed when delivery is restricted.
+    /// Zero asserts recording restrictions. One makes no assertion about recording.
+    #[wire(domain = Flag)]
     pub archive_allowed_flag: Option<bool>,
     /// Optional 2-bit device restriction group code when delivery is restricted.
+    #[wire(values = DeviceRestrictions)]
     pub device_restrictions: Option<u8>,
     /// Per-component segmentation entries present when program_segmentation_flag is false.
+    #[wire(domain = Structure)]
     pub components: Vec<SegmentationComponent>,
     /// Optional 40-bit segmentation duration in 90 kHz clock ticks.
-    #[wire(unit = "90kHz")]
+    #[wire(domain = Numeric, unit = "90kHz")]
     pub segmentation_duration: Option<u64>,
     /// Unique program identifier type code (segmentation_upid_type).
+    #[wire(values = UpidType)]
     pub upid_type: u8,
-    /// Raw unique program identifier bytes of length upid_length.
+    /// Program identifier bytes whose representation is selected by upid_type.
+    #[wire(domain = Contextual)]
     pub upid: Bytes,
     /// Identifier classifying the segmentation event type (segmentation_type_id).
+    #[wire(values = SegmentationType)]
     pub segmentation_type_id: u8,
-    /// One-based segment number within a multi-segment event.
+    /// Segment number. Its use and whether zero is permitted depend on segmentation_type_id.
+    #[wire(domain = Numeric)]
     pub segment_num: u8,
     /// Total expected number of segments for the event.
+    #[wire(domain = Numeric)]
     pub segments_expected: u8,
     /// Optional sub-segment number present for eligible segmentation types.
+    #[wire(domain = Numeric)]
     pub sub_segment_num: Option<u8>,
     /// Optional total expected sub-segments present for eligible segmentation types.
+    #[wire(domain = Numeric)]
     pub sub_segments_expected: Option<u8>,
 }
 
 impl SegmentationDescriptor {
+    const PROVIDER_ADVERTISEMENT_START: u8 = 0x30;
+    const DISTRIBUTOR_ADVERTISEMENT_START: u8 = 0x32;
+    const PROVIDER_PLACEMENT_OPPORTUNITY_START: u8 = 0x34;
+    const DISTRIBUTOR_PLACEMENT_OPPORTUNITY_START: u8 = 0x36;
+    const PROVIDER_OVERLAY_PLACEMENT_OPPORTUNITY_START: u8 = 0x38;
+    const DISTRIBUTOR_OVERLAY_PLACEMENT_OPPORTUNITY_START: u8 = 0x3A;
+    const PROVIDER_AD_BLOCK_START: u8 = 0x44;
+    const DISTRIBUTOR_AD_BLOCK_START: u8 = 0x46;
+
+    // The bitstream syntax in Table 20 gates the two sub-segment bytes.
     fn supports_sub_segments(segmentation_type_id: u8) -> bool {
         matches!(
             segmentation_type_id,
-            0x30 | 0x32 | 0x34 | 0x36 | 0x38 | 0x3A | 0x44 | 0x46
+            Self::PROVIDER_ADVERTISEMENT_START
+                | Self::DISTRIBUTOR_ADVERTISEMENT_START
+                | Self::PROVIDER_PLACEMENT_OPPORTUNITY_START
+                | Self::DISTRIBUTOR_PLACEMENT_OPPORTUNITY_START
+                | Self::PROVIDER_OVERLAY_PLACEMENT_OPPORTUNITY_START
+                | Self::DISTRIBUTOR_OVERLAY_PLACEMENT_OPPORTUNITY_START
+                | Self::PROVIDER_AD_BLOCK_START
+                | Self::DISTRIBUTOR_AD_BLOCK_START
         )
     }
 
@@ -823,21 +997,45 @@ impl SegmentationDescriptor {
     }
 }
 
+wire_codec::value_table! {
+    DescriptorOwner, "scte35.descriptor_identifier", media_standards::SCTE_35_2023, "10.2.1",
+    [
+        (Exact(CUEI_IDENTIFIER as u64), Assigned, "CUEI", "SMPTE registration identifying the SCTE 35 descriptor tag space."),
+    ]
+}
+
+wire_codec::value_table! {
+    CueDescriptorTag, "scte35.cuei_descriptor_tag", media_standards::SCTE_35_2023, "Table 16",
+    [
+        (Exact(0x00), Assigned, "avail_descriptor", "Identifies an avail from the provider."),
+        (Exact(0x01), Assigned, "DTMF_descriptor", "Signals an ordered sequence of DTMF tones."),
+        (Exact(SpliceDescriptor::SEGMENTATION_TAG as u64), Assigned, "segmentation_descriptor", "Signals a segmentation event and its program identifier."),
+        (Exact(0x03), Assigned, "time_descriptor", "Conveys a time reference for the splice."),
+        (Exact(0x04), Assigned, "audio_descriptor", "Describes audio components of a program."),
+        (Range(0x05, 0xEF), Reserved, "Reserved", "Reserved for future SCTE splice descriptors."),
+        (Range(0xF0, 0xFF), Reserved, "DVB", "Reserved for DVB splice descriptors."),
+    ]
+}
+
 /// SCTE-35 `splice_descriptor()`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_descriptor", spec = media_standards::SCTE_35_2023, syntax = "10.2", variant_scopes)]
+#[wire(name = "scte35_descriptor", spec = media_standards::SCTE_35_2023, syntax = "10.2", semantics = "10.2.1", variant_scopes)]
 #[wire_transient(
     descriptor_tag,
-    doc = "Eight-bit splice descriptor tag identifying the descriptor format."
+    domain = Contextual,
+    table = "Table 16",
+    doc = "The following identifier selects the tag space. Table 16 applies only to CUEI."
 )]
 #[wire_transient(
     descriptor_length,
+    domain = Numeric,
     doc = "Byte length of the descriptor payload including the 4-byte identifier."
 )]
-#[wire_transient(identifier, doc = "32-bit registered descriptor format identifier.")]
+#[wire_transient(identifier, values = DescriptorOwner, doc = "32-bit registered descriptor format identifier.")]
 #[wire_transient(
     descriptor_data,
-    doc = "Descriptor body bytes bounded by descriptor_length."
+    domain = Contextual,
+    doc = "The outer body contains the identifier and fields selected by that owner and tag. A nested occurrence holds uninterpreted bytes for an unrecognized descriptor."
 )]
 pub enum SpliceDescriptor {
     /// Segmentation descriptor (`tag = 0x02`, identifier `"CUEI"`).
@@ -852,6 +1050,17 @@ pub enum SpliceDescriptor {
 }
 
 impl SpliceDescriptor {
+    const SEGMENTATION_TAG: u8 = 0x02;
+
+    /// Select the descriptor tag assignments for a registered owner.
+    /// Unrecognized registrations do not inherit the SCTE tag space.
+    pub const fn tag_table(identifier: u32) -> Option<&'static ValueTable> {
+        match identifier {
+            CUEI_IDENTIFIER => Some(CueDescriptorTag::TABLE),
+            _ => None,
+        }
+    }
+
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Scte35Result<Self> {
         let f = &Self::F;
         let tag = c.u8(f.descriptor_tag)?;
@@ -864,7 +1073,7 @@ impl SpliceDescriptor {
         }
         c.sub_bytes(f.descriptor_data, len, |sub| {
             let ident = sub.u32_be(f.identifier)?;
-            if tag == 0x02 && ident == CUEI_IDENTIFIER {
+            if tag == Self::SEGMENTATION_TAG && ident == CUEI_IDENTIFIER {
                 let seg = sub.scope(f.segmentation, SegmentationDescriptor::decode_wire)?;
                 if sub.has_remaining() {
                     return Err(Scte35Error::InvalidField {
@@ -890,7 +1099,7 @@ impl SpliceDescriptor {
             Self::Segmentation(seg) => {
                 let mut bw = ByteWriter::new(&mut body);
                 seg.encode_to(&mut bw)?;
-                (0x02u8, CUEI_IDENTIFIER)
+                (Self::SEGMENTATION_TAG, CUEI_IDENTIFIER)
             }
             Self::Unknown {
                 tag,
@@ -916,9 +1125,31 @@ impl SpliceDescriptor {
     }
 }
 
+wire_codec::value_table! {
+    SapType, "scte35.sap_type", media_standards::SCTE_35_2023, "Table 6",
+    [
+        (Exact(0), Assigned, "SAP type 1", "Closed GOP without leading pictures."),
+        (Exact(1), Assigned, "SAP type 2", "Closed GOP with leading pictures."),
+        (Exact(2), Assigned, "SAP type 3", "Open GOP."),
+        (Exact(SAP_UNSPECIFIED as u64), Unspecified, "Unspecified", "No stream access point type is signalled."),
+    ]
+}
+
+wire_codec::value_table! {
+    EncryptionAlgorithm, "scte35.encryption_algorithm", media_standards::SCTE_35_2023, "Table 29",
+    [
+        (Exact(NO_ENCRYPTION as u64), Assigned, "No encryption", "The algorithm code denotes clear data."),
+        (Exact(1), Assigned, "DES ECB", "DES in electronic codebook mode."),
+        (Exact(2), Assigned, "DES CBC", "DES in cipher block chaining mode."),
+        (Exact(3), Assigned, "Triple DES EDE3 ECB", "Triple DES with three keys in electronic codebook mode."),
+        (Range(4, 31), Reserved, "Reserved", "Reserved for future encryption algorithms."),
+        (Range(32, 63), Private, "User private", "The system defines its own encryption algorithm."),
+    ]
+}
+
 /// Complete ANSI/SCTE 35 `splice_info_section()`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_info_section", spec = media_standards::SCTE_35_2023, syntax = "9.6")]
+#[wire(name = "scte35_splice_info_section", spec = media_standards::SCTE_35_2023, syntax = "9.6", semantics = "9.6.1")]
 #[wire_scope(
     section_header,
     doc = "Two-byte section header carrying syntax flags, SAP type, and section_length."
@@ -933,55 +1164,69 @@ impl SpliceDescriptor {
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Trailing reserved or padding bytes within a bounded splice command."
 )]
 #[wire_transient(
     section_length,
+    domain = Numeric,
     doc = "12-bit byte count of the section following section_length, including CRC_32."
 )]
 #[wire_transient(
     splice_command_length,
+    domain = Numeric,
     doc = "12-bit byte length of the splice command payload, or 0x0FFF when unbounded."
 )]
 #[wire_transient(
     descriptor_loop_length,
+    domain = Numeric,
     doc = "16-bit byte length of the trailing splice descriptor loop."
 )]
 #[wire_transient(
     crc_32,
+    domain = Bytes,
     hex,
     doc = "32-bit MPEG-2 CRC-32 checksum over the complete section before CRC_32."
 )]
 pub struct SpliceInfoSection {
     /// Section table identifier, fixed at `0xFC` for splice_info_section.
-    #[wire(hex)]
+    #[wire(domain = Fixed, hex)]
     pub table_id: u8,
     /// MPEG-2 section_syntax_indicator bit (false for SCTE-35 private sections).
+    #[wire(domain = Fixed)]
     pub section_syntax_indicator: bool,
-    /// Private indicator flag bit.
+    /// Private indicator, fixed to zero.
+    #[wire(domain = Fixed)]
     pub private_indicator: bool,
     /// Two-bit Stream Access Point type indicator.
+    #[wire(values = SapType)]
     pub sap_type: u8,
     /// SCTE-35 protocol version number (0 for current sections).
+    #[wire(domain = Fixed)]
     pub protocol_version: u8,
     /// Indicates whether the command payload and descriptors are encrypted.
+    #[wire(domain = Flag)]
     pub encrypted_packet: bool,
-    /// Six-bit encryption algorithm code when encrypted_packet is true.
+    /// Encryption algorithm code. Undefined when encrypted_packet is clear.
+    #[wire(contextual_values = EncryptionAlgorithm)]
     pub encryption_algorithm: u8,
     /// 33-bit 90 kHz PTS offset added to splice times in this section.
-    #[wire(unit = "90kHz")]
+    #[wire(domain = Numeric, unit = "90kHz")]
     pub pts_adjustment: u64,
-    /// Control word index used when decrypting encrypted sections.
+    /// Control word index. Undefined when encrypted_packet is clear.
+    #[wire(domain = Numeric)]
     pub cw_index: u8,
     /// Provider-assigned authorization tier. Receivers ignore the legacy value 0xFFF.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub tier: u16,
     /// Eight-bit discriminator identifying the splice command structure.
-    #[wire(hex)]
+    #[wire(values = CommandType, hex)]
     pub splice_command_type: u8,
     /// Decoded splice command payload selected by splice_command_type.
+    #[wire(domain = Structure)]
     pub command: SpliceCommand,
     /// Zero or more splice descriptors attached to this section.
+    #[wire(domain = Structure)]
     pub descriptors: Vec<SpliceDescriptor>,
 }
 
@@ -992,10 +1237,10 @@ impl SpliceInfoSection {
             table_id: SCTE35_TABLE_ID,
             section_syntax_indicator: false,
             private_indicator: false,
-            sap_type: 0x03,
+            sap_type: SAP_UNSPECIFIED,
             protocol_version: 0,
             encrypted_packet: false,
-            encryption_algorithm: 0,
+            encryption_algorithm: NO_ENCRYPTION,
             pts_adjustment,
             cw_index: 0,
             tier: LEGACY_TIER,
@@ -1106,7 +1351,7 @@ impl WireInspect for SpliceInfoSection {
         let (encrypted_packet, encryption_algorithm, pts_adjustment) = c
             .msb_fields::<5, _, _, Scte35Error, _>(f.pts_header, |b| {
                 let enc = b.bit(f.encrypted_packet)?;
-                let alg = b.u8_bits(f.encryption_algorithm, 6)?;
+                let alg = b.u8_bits(f.encryption_algorithm.when(enc), 6)?;
                 let adj = b.bits(f.pts_adjustment, 33)?;
                 Ok((enc, alg, adj))
             })?;
@@ -1134,7 +1379,13 @@ impl WireInspect for SpliceInfoSection {
         }
         let max_cmd_len = after_cmd_type - 6;
         let (command, actual_cmd_len) = if splice_command_length == 0x0FFF {
-            if !matches!(splice_command_type, 0x00 | 0x05 | 0x06 | 0x07) {
+            if !matches!(
+                splice_command_type,
+                SpliceCommand::NULL
+                    | SpliceCommand::INSERT
+                    | SpliceCommand::TIME_SIGNAL
+                    | SpliceCommand::BANDWIDTH_RESERVATION
+            ) {
                 return Err(Scte35Error::InvalidField {
                     field: "splice_command_length",
                     reason: "unbounded 0x0FFF length is unsupported for this command type",
@@ -1315,9 +1566,176 @@ impl WireEncode for SpliceInfoSection {
 
 #[cfg(test)]
 mod tests {
-    use wire_codec::{BitHit, BitPos};
+    use wire_codec::{BitHit, BitPos, ValueDomain, ValueStatus};
 
     use super::*;
+
+    #[test]
+    fn code_tables_cover_their_wire_widths_and_keep_reserved_gaps() {
+        use ValueStatus::*;
+        for (table, limit) in [
+            (SapType::TABLE, 4),
+            (DeviceRestrictions::TABLE, 4),
+            (EncryptionAlgorithm::TABLE, 64),
+            (CommandType::TABLE, 256),
+            (UpidType::TABLE, 256),
+            (SegmentationType::TABLE, 256),
+            (SpliceDescriptor::tag_table(0x4355_4549).unwrap(), 256),
+        ] {
+            for raw in 0..limit {
+                assert!(
+                    table.lookup(raw).is_some(),
+                    "{} missing {raw:#x}",
+                    table.name
+                );
+            }
+            assert!(table.lookup(limit).is_none());
+        }
+        for (table, code, status) in [
+            (SapType::TABLE, 3, Unspecified),
+            (EncryptionAlgorithm::TABLE, 31, Reserved),
+            (EncryptionAlgorithm::TABLE, 32, Private),
+            (CommandType::TABLE, 0xfe, Reserved),
+            (CommandType::TABLE, 0xff, Assigned),
+            (UpidType::TABLE, 5, Deprecated),
+            (UpidType::TABLE, 6, Assigned),
+            (UpidType::TABLE, 0x11, Assigned),
+            (UpidType::TABLE, 0x12, Reserved),
+            (SegmentationType::TABLE, 2, Private),
+            (SegmentationType::TABLE, 0x27, Deprecated),
+            (SegmentationType::TABLE, 0x28, Reserved),
+            (SegmentationType::TABLE, 0x51, Assigned),
+            (SegmentationType::TABLE, 0x52, Reserved),
+        ] {
+            assert_eq!(table.lookup(code).unwrap().status, status);
+        }
+    }
+
+    #[test]
+    fn a_clear_section_preserves_the_algorithm_bits_without_assigning_an_algorithm() {
+        use wire_codec::SyntaxValue;
+
+        // splice_null, encrypted_packet = 0, algorithm bits = 2, valid MPEG-2 CRC.
+        let raw = decode_hex_0x("0xfc301100040000000000fff000000000659433e7").unwrap();
+        let section = SpliceInfoSection::decode_exact(raw.clone()).unwrap();
+        let report = SpliceInfoSection::inspect_bytes(raw.clone());
+        assert_eq!(report.parsed.unwrap(), section);
+        assert!(!section.encrypted_packet);
+        assert_eq!(section.encryption_algorithm, 2);
+        assert_eq!(section.encode_to_bytes().unwrap(), raw);
+        let algorithm = report
+            .tree
+            .find_by_path("pts_header.encryption_algorithm")
+            .unwrap();
+        assert_eq!(algorithm.value, SyntaxValue::UInt(2));
+        assert_eq!(
+            algorithm.desc.key,
+            "scte35-formats/scte35_splice_info_section@1.encryption_algorithm"
+        );
+        assert_eq!(algorithm.span.start.to_wire_bits(), 33);
+        assert_eq!(algorithm.span.wire_bits(), 6);
+        assert_eq!(
+            report.tree.node_at_bit(algorithm.span.start),
+            BitHit::Node(algorithm.id)
+        );
+        assert!(algorithm.value_info().is_none());
+        assert_eq!(
+            algorithm.desc.semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
+    }
+
+    #[test]
+    fn command_codes_survive_unimplemented_payloads_and_rejected_sections() {
+        // A splice_schedule with zero events remains opaque in this parser.
+        let section = SpliceInfoSection::new(
+            0,
+            SpliceCommand::Unknown {
+                command_type: 0x04,
+                bytes: Bytes::from_static(&[0]),
+            },
+        )
+        .with_descriptors(vec![SpliceDescriptor::Unknown {
+            tag: 2,
+            identifier: 0x4142_4344,
+            data: Bytes::from_static(&[0xab]),
+        }]);
+        let raw = section.encode_to_bytes().unwrap();
+        let report = SpliceInfoSection::inspect_bytes(raw.clone());
+        assert_eq!(report.parsed.unwrap(), section);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("splice_command_type")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "splice_schedule"
+        );
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("section_header.sap_type")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .status,
+            ValueStatus::Unspecified
+        );
+        assert!(
+            report
+                .tree
+                .find_by_path("unknown_payload")
+                .unwrap()
+                .is_opaque()
+        );
+        let body = report
+            .tree
+            .find_by_path("descriptor_data.descriptor_data")
+            .unwrap();
+        assert_eq!(body.desc.semantics.domain, Some(ValueDomain::Contextual));
+        assert_eq!(&raw[body.span.byte_range()], &[0xab]);
+        let tag = report.tree.find_by_path("descriptor_tag").unwrap();
+        assert_eq!(tag.desc.semantics.domain, Some(ValueDomain::Contextual));
+        assert!(tag.value_info().is_none());
+        assert!(
+            report
+                .tree
+                .find_by_path("identifier")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+        assert!(SpliceDescriptor::tag_table(0x4142_4344).is_none());
+        assert_eq!(
+            SpliceDescriptor::tag_table(0x4355_4549)
+                .unwrap()
+                .lookup(2)
+                .unwrap()
+                .label,
+            "segmentation_descriptor"
+        );
+
+        let mut encrypted = raw.to_vec();
+        encrypted[4] = 0x84; // encrypted_packet = 1, encryption_algorithm = 2.
+        assert!(matches!(
+            SpliceInfoSection::decode_exact(&encrypted[..]),
+            Err(Scte35Error::EncryptedPacket)
+        ));
+        let report = SpliceInfoSection::inspect_slice(&encrypted);
+        assert!(matches!(report.parsed, Err(Scte35Error::EncryptedPacket)));
+        let algorithm = report
+            .tree
+            .find_by_path("pts_header.encryption_algorithm")
+            .unwrap();
+        assert_eq!(algorithm.value_info().unwrap().label, "DES CBC");
+        assert_eq!(
+            algorithm.desc.key,
+            SpliceInfoSection::F.encryption_algorithm.descriptor().key
+        );
+        assert!(report.tree.find_by_path("splice_command_type").is_none());
+    }
 
     #[test]
     fn event_id_compliance_bits_keep_their_wire_positions_and_values() {
@@ -1663,6 +2081,24 @@ mod tests {
         let raw = sec.encode_to_bytes().unwrap();
         let rep = SpliceInfoSection::inspect_bytes(raw.clone());
         assert_eq!(rep.parsed.unwrap(), sec);
+        for (path, expected) in [
+            ("splice_command_type", "splice_insert"),
+            ("identifier", "CUEI"),
+            ("device_restrictions", "Restrict group 2"),
+            ("upid_type", "ADI"),
+            (
+                "segmentation_type_id",
+                "Provider placement opportunity start",
+            ),
+        ] {
+            let node = rep.tree.find_by_path(path).unwrap();
+            assert_eq!(node.value_info().unwrap().label, expected);
+            assert_eq!(rep.tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+        }
+        assert_eq!(
+            rep.tree.find_by_path("upid").unwrap().desc.semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
 
         // 2. Legacy splice_command_length == 0x0FFF works for TimeSignal with valid descriptors.
         let ts_sec = SpliceInfoSection::new(
