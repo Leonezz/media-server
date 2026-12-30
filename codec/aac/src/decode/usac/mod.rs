@@ -15,8 +15,8 @@ use crate::{
     errors::AACCodecError,
     mpeg4_configuration::usac_specific_config::UsacConfig,
     usac_frame::{
-        BandTable, ChannelPrefix, CoreElement, FdTools, FrameContext, FrameElement, IcsInfo,
-        LpdPrefix, SecondChannel, Side, SynthesisHistory, SynthesisLimit, TransformShape,
+        BandTable, ChannelPrefix, CoreElement, CorePrefix, FdTools, FrameContext, FrameElement,
+        IcsInfo, LpdPrefix, SecondChannel, Side, SynthesisHistory, SynthesisLimit, TransformShape,
         UsacFrame, WindowSequence,
     },
 };
@@ -120,10 +120,25 @@ struct Signal {
 }
 
 enum ElementHistory {
-    Single(Overlap),
-    Pair(PairHistory),
+    Single(ChannelHistory),
+    Separate([ChannelHistory; 2]),
+    Stereo(PairHistory),
+}
+
+// A pair shares spectral prediction only when both channels use FD.
+// All other channels keep the same per-side state as an SCE.
+enum ChannelHistory {
+    Fd(Overlap),
     Lpd(Box<lpd::State>),
-    LpdPair([Box<lpd::State>; 2]),
+}
+
+impl ChannelHistory {
+    fn previous(&self) -> Previous<'_> {
+        match self {
+            Self::Fd(overlap) => Previous::Fd(Some(overlap)),
+            Self::Lpd(state) => Previous::Lpd(state),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -135,8 +150,7 @@ enum Previous<'a> {
 impl<'a> Previous<'a> {
     fn single(history: Option<&'a ElementHistory>) -> Result<Self, DecodeError> {
         match history {
-            Some(ElementHistory::Lpd(state)) => Ok(Self::Lpd(state)),
-            Some(ElementHistory::Single(fd)) => Ok(Self::Fd(Some(fd))),
+            Some(ElementHistory::Single(channel)) => Ok(channel.previous()),
             None => Ok(Self::Fd(None)),
             _ => Err(DecodeError::Layout),
         }
@@ -144,10 +158,10 @@ impl<'a> Previous<'a> {
 
     fn pair(history: Option<&'a ElementHistory>) -> Result<[Self; 2], DecodeError> {
         match history {
-            Some(ElementHistory::LpdPair(pair)) => {
-                Ok(pair.each_ref().map(|state| Self::Lpd(state)))
+            Some(ElementHistory::Separate(pair)) => {
+                Ok(pair.each_ref().map(ChannelHistory::previous))
             }
-            Some(ElementHistory::Pair(pair)) => {
+            Some(ElementHistory::Stereo(pair)) => {
                 Ok([Self::Fd(Some(&pair.left)), Self::Fd(Some(&pair.right))])
             }
             None => Ok([Self::Fd(None); 2]),
@@ -266,87 +280,10 @@ impl Decoder {
             let FrameElement::Channel { core, .. } = element else {
                 continue;
             };
-            let bit = core.bits.start;
             let prior = previous.elements.get(output.signal.elements.len());
-            let mut emit = |channel: &Channel<'_>| {
-                output.push(channel, count, &core.bits, capture.as_deref_mut())
-            };
-            let single = match &core.element {
-                CoreElement::Single(ChannelPrefix::LinearPrediction(lpd)) => {
-                    let previous = Previous::single(prior)?;
-                    let state = output.push_lpd(
-                        &self.config,
-                        lpd,
-                        previous,
-                        Side::First,
-                        &core.bits,
-                        capture.as_deref_mut(),
-                    )?;
-                    output.signal.elements.push(ElementHistory::Lpd(state));
-                    continue;
-                }
-                CoreElement::Pair {
-                    first: ChannelPrefix::LinearPrediction(left),
-                    second: Some(SecondChannel::Separate(ChannelPrefix::LinearPrediction(right))),
-                } => {
-                    let previous = Previous::pair(prior)?;
-                    let mut push = |lpd, previous, side| {
-                        output.push_lpd(
-                            &self.config,
-                            lpd,
-                            previous,
-                            side,
-                            &core.bits,
-                            capture.as_deref_mut(),
-                        )
-                    };
-                    let pair = [
-                        push(left, previous[0], Side::First)?,
-                        push(right, previous[1], Side::Second)?,
-                    ];
-                    output.signal.elements.push(ElementHistory::LpdPair(pair));
-                    continue;
-                }
-                CoreElement::Lfe(channel) => channel.as_ref(),
-                CoreElement::Single(ChannelPrefix::FrequencyDomain(fd)) => &fd.fd_channel_stream,
-                CoreElement::Pair {
-                    first: ChannelPrefix::FrequencyDomain(fd),
-                    second: Some(SecondChannel::Stereo(second)),
-                } => {
-                    let FdTools::Stereo(tools) = &fd.tools else {
-                        return Err(DecodeError::Layout);
-                    };
-                    let [left, right] = Previous::pair(prior)?;
-                    let previous = match prior {
-                        Some(ElementHistory::Pair(pair)) => Some(pair),
-                        _ => None,
-                    };
-                    let mut a = Channel::new(
-                        table,
-                        &fd.fd_channel_stream,
-                        Some(tools),
-                        Side::First,
-                        left,
-                        bit,
-                    )?;
-                    let mut b = Channel::new(table, second, Some(tools), Side::Second, right, bit)?;
-                    let prediction = stereo::reconstruct(&mut a, &mut b, tools, previous, bit)?;
-                    let pair = PairHistory {
-                        left: emit(&a)?,
-                        right: emit(&b)?,
-                        prediction,
-                        last_window: [a.into_last_window(), b.into_last_window()],
-                    };
-                    output.signal.elements.push(ElementHistory::Pair(pair));
-                    continue;
-                }
-                _ => return Err(DecodeError::Layout),
-            };
-            let left = Previous::single(prior)?;
-            let mut channel = Channel::new(table, single, None, Side::First, left, bit)?;
-            channel.filter();
-            let overlap = emit(&channel)?;
-            output.signal.elements.push(ElementHistory::Single(overlap));
+            let state =
+                output.push_element(&self.config, table, core, prior, capture.as_deref_mut())?;
+            output.signal.elements.push(state);
         }
         if output.next != count {
             return Err(DecodeError::Layout);
@@ -376,6 +313,93 @@ struct Output {
 }
 
 impl Output {
+    fn push_element(
+        &mut self,
+        config: &UsacConfig,
+        table: BandTable,
+        core: &CorePrefix,
+        prior: Option<&ElementHistory>,
+        mut capture: Option<&mut Capture>,
+    ) -> Result<ElementHistory, DecodeError> {
+        let bit = core.bits.start;
+        let count = config.core_channels();
+        let mut individual = |prefix: &ChannelPrefix, side, previous: Previous<'_>| match prefix {
+            ChannelPrefix::FrequencyDomain(fd) => {
+                if !matches!(fd.tools, FdTools::Individual { .. }) {
+                    return Err(DecodeError::Layout);
+                }
+                let mut channel =
+                    Channel::new(table, &fd.fd_channel_stream, None, side, previous, bit)?;
+                channel.filter();
+                self.push(&channel, count, &core.bits, capture.as_deref_mut())
+                    .map(ChannelHistory::Fd)
+            }
+            ChannelPrefix::LinearPrediction(lpd) => self
+                .push_lpd(
+                    config,
+                    lpd,
+                    previous,
+                    side,
+                    &core.bits,
+                    capture.as_deref_mut(),
+                )
+                .map(ChannelHistory::Lpd),
+        };
+        match &core.element {
+            CoreElement::Single(channel) => {
+                individual(channel, Side::First, Previous::single(prior)?)
+                    .map(ElementHistory::Single)
+            }
+            CoreElement::Lfe(fd) => {
+                let mut channel =
+                    Channel::new(table, fd, None, Side::First, Previous::single(prior)?, bit)?;
+                channel.filter();
+                let overlap = self.push(&channel, count, &core.bits, capture)?;
+                Ok(ElementHistory::Single(ChannelHistory::Fd(overlap)))
+            }
+            CoreElement::Pair {
+                first,
+                second: Some(SecondChannel::Separate(second)),
+            } => {
+                let [left, right] = Previous::pair(prior)?;
+                Ok(ElementHistory::Separate([
+                    individual(first, Side::First, left)?,
+                    individual(second, Side::Second, right)?,
+                ]))
+            }
+            CoreElement::Pair {
+                first: ChannelPrefix::FrequencyDomain(fd),
+                second: Some(SecondChannel::Stereo(second)),
+            } => {
+                let FdTools::Stereo(tools) = &fd.tools else {
+                    return Err(DecodeError::Layout);
+                };
+                let [left, right] = Previous::pair(prior)?;
+                let stereo = match prior {
+                    Some(ElementHistory::Stereo(pair)) => Some(pair),
+                    _ => None,
+                };
+                let mut a = Channel::new(
+                    table,
+                    &fd.fd_channel_stream,
+                    Some(tools),
+                    Side::First,
+                    left,
+                    bit,
+                )?;
+                let mut b = Channel::new(table, second, Some(tools), Side::Second, right, bit)?;
+                let prediction = stereo::reconstruct(&mut a, &mut b, tools, stereo, bit)?;
+                Ok(ElementHistory::Stereo(PairHistory {
+                    left: self.push(&a, count, &core.bits, capture.as_deref_mut())?,
+                    right: self.push(&b, count, &core.bits, capture)?,
+                    prediction,
+                    last_window: [a.into_last_window(), b.into_last_window()],
+                }))
+            }
+            _ => Err(DecodeError::Layout),
+        }
+    }
+
     fn interleave(&mut self, count: usize, block: &[f32]) -> Result<(), DecodeError> {
         if self.next >= count || block.len() != self.pcm.len() / count {
             return Err(DecodeError::Layout);

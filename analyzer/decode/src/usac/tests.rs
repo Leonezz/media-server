@@ -2486,6 +2486,41 @@ fn analysis_shows_stop_start_and_ends_short_overlap_before_zero_padding() {
 }
 
 #[test]
+fn a_mixed_pair_exposes_transform_windows_only_on_the_fd_side() {
+    let asc = &[0xf9, 0x4c, 0x46, 0x22, 0x04, 0];
+    // Same two channels in either order. The entire CPE is one source.
+    for (fd, au) in [
+        (
+            0,
+            [
+                0xaa, 0x46, 0x08, 0x24, 0xf1, 0xb6, 0x19, 0x16, 0x10, 0xc0, 0x3f, 0x6f, 0xec,
+            ],
+        ),
+        (
+            1,
+            [
+                0xc3, 0x22, 0xc2, 0x18, 0x07, 0xed, 0xfd, 0x94, 0x8c, 0x10, 0x49, 0xe3, 0x6c,
+            ],
+        ),
+    ] {
+        let s = file(&[(asc, &[&au])]);
+        let output = UsacDecoder::default().decode_audio(&s, FrameId(1)).unwrap();
+        let probe = output.probe.as_ref().unwrap();
+        assert_eq!(probe.regions.len(), 2);
+        assert!(probe.regions[fd].label.starts_with("USAC FD"));
+        assert!(probe.regions[1 - fd].label.starts_with("USAC TCX"));
+        assert_eq!(probe.regions[0].sources, probe.regions[1].sources);
+        let analysis = output.analysis();
+        let window = |ch| analysis.region_page(Some(ch), Some(384), 0, 1).window;
+        assert!(window(1 - fd).is_none());
+        assert_eq!(
+            window(fd).unwrap().current.value as f32,
+            output.samples[2 * 384 + fd]
+        );
+    }
+}
+
+#[test]
 fn a_pair_shares_coded_bits_but_keeps_each_channels_window_and_gain() {
     // Independent windows, the same four coefficients, gains 164 and
     // 160. The left channel signals LONG_START, the right ONLY_LONG.

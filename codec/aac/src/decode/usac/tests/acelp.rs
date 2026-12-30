@@ -437,6 +437,73 @@ fn switching_from_fd_uses_the_unwindowed_tail_and_the_actual_fac_length() {
 }
 
 #[test]
+fn mixed_pair_matches_independent_decoders_across_switches_and_a_retry() {
+    // Same nonzero FD spectrum as FIRST. A pair of FD channels shares
+    // tns_active and common_window, a mixed pair carries tns_data_present
+    // on the FD channel itself.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Fd(u64),
+        Speech(Start),
+    }
+    use Step::{Fd, Speech};
+    const ONLY_LONG: u64 = 0x0a40_0824_f1b6;
+    const LONG_START: u64 = 0x0a44_0824_f1b6;
+    const LONG_STOP: u64 = 0x0a4c_0824_f1b6;
+    for (n, clock) in [(768, 0x30), (1024, 0x31)] {
+        for speech in [0, 1] {
+            let mut joint = decoder(&[clock, 0x10, 0x20]);
+            let mut moving = decoder(&[clock, 8, 0]);
+            let mut steady = decoder(&[clock, 8, 0]);
+            for phase in [
+                Fd(LONG_START),
+                Speech(Start::LongFac),
+                Speech(Start::Continued),
+                Fd(LONG_STOP),
+                Fd(ONLY_LONG),
+            ] {
+                let mut w = MsbBitWriter::new();
+                w.write_bit(true);
+                if matches!(phase, Fd(_)) {
+                    w.write_bits(4, 0).unwrap();
+                } else {
+                    w.write_bits(2, 2 >> speech).unwrap();
+                }
+                for side in 0..2 {
+                    match phase {
+                        Fd(word) => w
+                            .write_bits(44, if side == speech { word } else { ONLY_LONG })
+                            .unwrap(),
+                        Speech(start) if side == speech => channel(&mut w, n, start, None, true),
+                        Speech(_) => w.write_bits(45, ONLY_LONG).unwrap(),
+                    }
+                }
+                let au = w.into_bytes();
+                if matches!(phase, Speech(Start::Continued)) {
+                    assert!(joint.decode_pcm(au.slice(..au.len() - 1)).is_err());
+                }
+                let pcm = joint.decode(au).unwrap().pcm;
+                let expected = match phase {
+                    Fd(word) => {
+                        let mut w = MsbBitWriter::new();
+                        w.write_bits(3, 0b100).unwrap();
+                        w.write_bits(44, word).unwrap();
+                        moving.decode_pcm(w.into_bytes()).unwrap()
+                    }
+                    Speech(start) => moving.decode_pcm(mono(n, start)).unwrap(),
+                };
+                let other = decode(&mut steady, FIRST);
+                assert_eq!(pcm.len(), 2 * n);
+                for (i, pair) in pcm.as_chunks::<2>().0.iter().enumerate() {
+                    assert_eq!(pair[speech], expected[i]);
+                    assert_eq!(pair[1 - speech], other[i]);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn stereo_transition_uses_each_reconstructed_channel_after_upmix() {
     let stereo = &[0x88, 0x07, 0xcb, 0xa4, 0x04, 0x9e, 0x36, 0xd4, 0x95, 0x80];
     for (n, clock, expected) in [

@@ -15,8 +15,6 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 pub enum UnsupportedTool {
     #[error("linear prediction outside the supported core clock range")]
     LpdRate,
-    #[error("a pair with different core domains")]
-    MixedCorePair,
     #[error("a transition without a complete linear prediction tail")]
     CoreTransition,
     #[error("forward aliasing cancellation")]
@@ -59,7 +57,6 @@ impl Diagnostic for SynthesisLimit {
             Self::Unsupported { bit, tool } => {
                 let label = match tool {
                     UnsupportedTool::LpdRate => "lpd_rate",
-                    UnsupportedTool::MixedCorePair => "mixed_core_pair",
                     UnsupportedTool::CoreTransition => "core_transition",
                     UnsupportedTool::Fac => "fac",
                     UnsupportedTool::FragmentedPreRoll => "fragmented_pre_roll",
@@ -251,10 +248,10 @@ impl UsacFrame {
             let bit = core.bits.start;
             let unsupported = |tool| SynthesisLimit::Unsupported { bit, tool };
             let prior = context.core(index);
+            let lpd_rate = PitchLag::postfilter_limit(context.config).is_some();
             let check_fd = |channel: Option<&FdChannel>, side| {
                 if channel.is_some_and(|fd| fd.fac_data.is_some())
-                    && (matches!(&core.element, CoreElement::Lfe(_))
-                        || PitchLag::postfilter_limit(context.config).is_none())
+                    && (matches!(&core.element, CoreElement::Lfe(_)) || !lpd_rate)
                 {
                     return Err(unsupported(UnsupportedTool::Fac));
                 }
@@ -265,62 +262,55 @@ impl UsacFrame {
                     }
                     // A syntax-only predecessor may have been parsed at an
                     // unsupported clock, even when this FD frame omits FAC.
-                    if PitchLag::postfilter_limit(context.config).is_none() {
+                    if !lpd_rate {
                         return Err(unsupported(UnsupportedTool::LpdRate));
                     }
                 }
                 Ok(())
             };
+            let check_lpd = |channel: Option<&LpdPrefix>, side| {
+                if !lpd_rate {
+                    return Err(unsupported(UnsupportedTool::LpdRate));
+                }
+                // A leading LPD FAC between two speech blocks has no
+                // adjacent transform from which to obtain its gain.
+                if let Some(lpd) = channel
+                    && lpd.core_mode_last == CoreMode::LinearPrediction
+                    && lpd.fac_data_present
+                    && lpd.lpd_mode.divisions()[0] == Division::Acelp
+                    && matches!(
+                        prior.history(side),
+                        ChannelState::Lpd {
+                            last: Division::Acelp,
+                            ..
+                        }
+                    )
+                {
+                    return Err(unsupported(UnsupportedTool::Fac));
+                }
+                Ok(())
+            };
+            let check = |channel: &ChannelPrefix, side| match channel {
+                ChannelPrefix::FrequencyDomain(fd) => check_fd(Some(&fd.fd_channel_stream), side),
+                ChannelPrefix::LinearPrediction(lpd) => check_lpd(Some(lpd), side),
+            };
             match &core.element {
                 CoreElement::Lfe(channel) => check_fd(Some(channel), Side::First)?,
-                CoreElement::Pair {
-                    first,
-                    second: Some(second),
-                } if first.mode() != second.mode() => {
-                    // Even a stalled first spectrum leaves both domain bits visible.
-                    return Err(unsupported(UnsupportedTool::MixedCorePair));
-                }
-                CoreElement::Single(ChannelPrefix::FrequencyDomain(fd))
-                | CoreElement::Pair {
-                    first: ChannelPrefix::FrequencyDomain(fd),
-                    ..
-                } => {
-                    check_fd(Some(&fd.fd_channel_stream), Side::First)?;
-                    if let CoreElement::Pair {
-                        second: Some(second),
-                        ..
-                    } = &core.element
-                    {
-                        // The right mode precedes even a stalled left spectrum.
-                        let right = match second {
-                            SecondChannel::Stereo(right) => Some(right.as_ref()),
-                            SecondChannel::Pending(_) => None,
-                            SecondChannel::Separate(_) => return Err(SynthesisLimit::Layout),
-                        };
-                        check_fd(right, Side::Second)?;
-                    }
-                }
-                _ => {
-                    for (side, lpd) in core.element.lpd_channels() {
-                        if PitchLag::postfilter_limit(context.config).is_none() {
-                            return Err(unsupported(UnsupportedTool::LpdRate));
+                CoreElement::Single(channel) => check(channel, Side::First)?,
+                CoreElement::Pair { first, second } => {
+                    check(first, Side::First)?;
+                    // Both modes precede the first spectrum. Even a
+                    // stalled left side can reveal a right-side limit.
+                    match second {
+                        Some(SecondChannel::Stereo(right)) => check_fd(Some(right), Side::Second)?,
+                        Some(SecondChannel::Separate(right)) => check(right, Side::Second)?,
+                        Some(SecondChannel::Pending(CoreMode::FrequencyDomain)) => {
+                            check_fd(None, Side::Second)?
                         }
-                        // An internal FAC belongs to a change of coder. A
-                        // leading one on two adjacent speech blocks has no
-                        // transform from which to obtain its gain.
-                        if lpd.core_mode_last == CoreMode::LinearPrediction
-                            && lpd.fac_data_present
-                            && lpd.lpd_mode.divisions()[0] == Division::Acelp
-                            && matches!(
-                                prior.history(side),
-                                ChannelState::Lpd {
-                                    last: Division::Acelp,
-                                    ..
-                                }
-                            )
-                        {
-                            return Err(unsupported(UnsupportedTool::Fac));
+                        Some(SecondChannel::Pending(CoreMode::LinearPrediction)) => {
+                            check_lpd(None, Side::Second)?
                         }
+                        None => return Err(SynthesisLimit::Layout),
                     }
                 }
             }
@@ -349,24 +339,6 @@ impl CoreElement {
             }
             Self::Lfe(_) => false,
         }
-    }
-
-    fn lpd_channels(&self) -> impl Iterator<Item = (Side, &LpdPrefix)> {
-        let (left, right) = match self {
-            Self::Single(ch) => (Some(ch), None),
-            Self::Pair {
-                first,
-                second: Some(SecondChannel::Separate(second)),
-            } => (Some(first), Some(second)),
-            Self::Pair { first, .. } => (Some(first), None),
-            Self::Lfe(_) => (None, None),
-        };
-        [(Side::First, left), (Side::Second, right)]
-            .into_iter()
-            .filter_map(|(side, ch)| match ch? {
-                ChannelPrefix::LinearPrediction(lpd) => Some((side, lpd.as_ref())),
-                ChannelPrefix::FrequencyDomain(_) => None,
-            })
     }
 }
 

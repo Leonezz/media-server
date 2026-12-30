@@ -251,6 +251,25 @@ fn cold_kbd_and_stop_start_select_distinct_filters() {
 }
 
 #[test]
+fn complex_prediction_after_a_mixed_pair_keeps_the_left_fd_window() {
+    // KBD LONG_START on the left, a full-frame TCX on the right.
+    // The common LONG_STOP has no previous downmix, but its MDST
+    // still uses the left slope. Check both channels against FDK AAC.
+    let mut d = decoder(&[0x31, 0x10, 0x20]);
+    decode(
+        &mut d,
+        &[
+            0xaa, 0x46, 0x08, 0x24, 0xf1, 0xb6, 0x19, 0x16, 0x10, 0xc0, 0x3f, 0x6f, 0xec,
+        ],
+    );
+    let pcm = decode(
+        &mut d,
+        &[0x8e, 0x07, 0xda, 0x96, 0x00, 0x93, 0xc6, 0xda, 0xc2, 0xb0],
+    );
+    sample(&pcm, 933, [13838, 10649]);
+}
+
+#[test]
 fn pairs_keep_distinct_history_and_reject_partial_advancement() {
     let mut joint = decoder(&[0x19, 1, 0, 0x12, 0x14, 0x51, 0]);
     let mut front = decoder(PAIR);

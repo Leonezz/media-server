@@ -1,6 +1,8 @@
 use super::*;
 use wire_codec::{BitWrite, MsbBitWriter, SyntaxValue};
 
+const MIXED_AFTER_FD: &[u8] = &[0xa0, 0x00, 0x00, 0x64, 0x00, 0x03, 0x00, 0xfd, 0xbf, 0xb0];
+
 fn stereo_channels(frame: &UsacFrame) -> (&FdChannel, &FdChannel) {
     let CoreElement::Pair {
         first: ChannelPrefix::FrequencyDomain(fd),
@@ -356,10 +358,9 @@ fn a_completed_left_tcx_locates_the_fd_stream_but_a_cold_one_does_not() {
         );
         span(&tree, "coded_data", 25, 32);
         assert!(tree.find_by_path("second_channel").is_none());
-        let after_fd = &[0xa0, 0x00, 0x00, 0x64, 0x00, 0x03, 0x00, 0xfd, 0xbf, 0xb0];
         let (good, bad) = match mode {
-            CoreMode::FrequencyDomain => (after_fd.as_slice(), MIXED),
-            CoreMode::LinearPrediction => (MIXED, after_fd.as_slice()),
+            CoreMode::FrequencyDomain => (MIXED_AFTER_FD, MIXED),
+            CoreMode::LinearPrediction => (MIXED, MIXED_AFTER_FD),
         };
         after(PAIR, &cold, good);
         let tree = rejected_after(PAIR, &cold, bad);
@@ -405,6 +406,29 @@ fn stalled_right_tcx_preserves_only_the_completed_left_model() {
 }
 
 #[test]
+fn a_mixed_pair_needs_both_channels_before_it_can_seed_synthesis() {
+    let pair: &[u8] = &[0x31, 0x10, 0x20]; // 24 kHz
+    let config = UsacConfig::decode_exact(pair).unwrap();
+    let (partial, _) = checked(pair, &[0x26, 0x40, 0x08]);
+    assert_eq!(
+        partial.synthesis_entry(&config),
+        Ok(SynthesisEntry::Dependent)
+    );
+    assert!(partial.synthesis_history(&config).is_none());
+    let (complete, _) = checked(pair, MIXED_AFTER_FD);
+    assert_eq!(
+        complete.synthesis_entry(&config),
+        Ok(SynthesisEntry::Initial)
+    );
+    let saved = complete.synthesis_history(&config).unwrap();
+    let context = FrameContext::new(&config).with_synthesis_history(&saved);
+    assert_eq!(
+        UsacFrame::decode_with_exact(MIXED, context).unwrap(),
+        after(pair, &complete, MIXED).0
+    );
+}
+
+#[test]
 fn pending_right_domain_and_final_fac_have_distinct_synthesis_limits() {
     let config = UsacConfig::decode_exact(PAIR).unwrap();
     let context = FrameContext::new(&config);
@@ -429,8 +453,10 @@ fn pending_right_domain_and_final_fac_have_distinct_synthesis_limits() {
         );
     }
     for (bytes, tool) in [
-        (&[0x26, 0x40, 0x08][..], UnsupportedTool::MixedCorePair),
-        (MIXED, UnsupportedTool::MixedCorePair),
+        // The same mixed pair is legal on an LPD core clock. Here
+        // the visible right mode already rules out 48 kHz.
+        (&[0x26, 0x40, 0x08][..], UnsupportedTool::LpdRate),
+        (MIXED, UnsupportedTool::LpdRate),
         (
             &[
                 0x88, 0x06, 0x32, 0x02, 0x4f, 0x1b, 0x65, 0x7a, 0xe1, 0x40, 0, 0,

@@ -1501,8 +1501,12 @@ whose overlap is complete enter the predictor. Pitch extension and bass
 filter memory can therefore cross a block, packet or pre-roll boundary.
 The final block selects the next transition, including a return to FD.
 A leading LPD correction between two speech blocks has no adjacent
-transform gain and is rejected. Mixing FD and LPD inside one channel
-pair remains unsupported.
+transform gain and is rejected. A regular channel pair can carry FD
+on either side and LPD on the other. Each side keeps its own overlap,
+noise and prediction state. Only two FD channels share stereo tools
+and a previous downmix. Returning to joint prediction retains the left
+FD slope even if the right channel came from LPD. Both channels commit
+together after successful synthesis.
 Conventional eSBR uses a 1024-sample core with 32 analysis bands at 2:1
 or a 768-sample core with 24 analysis bands at 8:3. Both produce 32 QMF
 slots and 2048 samples per output channel. At 4:1 a 1024-sample core feeds
