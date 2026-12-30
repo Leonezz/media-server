@@ -189,6 +189,21 @@ fn update_after_bridge() -> Vec<u8> {
     .concat()
 }
 
+// Same wrapped clock. Bridge slot 0 into slot 1, redisplay the scaled
+// picture, then use found_ref for two inactive BRUs (§§5.18.4.3, 6.17.2).
+// The final SEFs show the updated slot and the untouched original.
+fn scaled_updates() -> Vec<u8> {
+    [
+        &UPDATE[..68],
+        &[4, 0x4c, 0x8c, 0xc8, 0x69], // 73×53
+        &[4, 0x30, 0xc8, 1, 0x6a],
+        &[1, 8, 6, 0x1c, 0xfc, 2, 0x90, 0x99, 0x3e],
+        &[1, 8, 6, 0x1c, 0xfc, 3, 0xf0, 0x99, 0x3e],
+        &[1, 8, 4, 0x30, 0xc8, 4, 0x62, 1, 8, 4, 0x30, 0xc0, 4, 0x9e],
+    ]
+    .concat()
+}
+
 const LAYERED: &[u8] = include_bytes!("../data/avm-mlayer-tip.obu");
 
 // First 86 bytes of LAYERED plus two M1 bridges, slot 1 to 5 to 6.
@@ -273,6 +288,11 @@ fn cases() -> Vec<(&'static str, Vec<u8>, &'static str)> {
         "bridge-before-update",
         &[&update_after_bridge()],
         "b834230ea4f043d48179200c82302c80d6a5de3976bcc57e58ad54de59edc345",
+    );
+    add(
+        "scaled-updates-and-redisplays",
+        &[&scaled_updates()],
+        "b67b9862715ffb730057656d45a999c9b11cd809868d28047791308a516c7e6d",
     );
     add(
         "explicit-read",
@@ -773,6 +793,53 @@ fn a_bridge_inherits_the_expanded_order_and_cannot_anchor_a_wrap() {
     ]
     .concat();
     assert_header_error(&data, 73, "use_bru");
+}
+
+#[test]
+fn scaled_bridge_and_updates_keep_distinct_redisplay_producers() {
+    use codec_av2::frame::Av2FrameSources::{References, ShowExisting};
+
+    let mut data = scaled_updates();
+    let units = assemble(&data).unwrap();
+    let mut slots = Av2ReferenceSources::default();
+    let mut sources = Vec::new();
+    for unit in &units {
+        for (i, frame) in unit.frames().iter().enumerate() {
+            let id = sources.len();
+            sources.push(slots.observe(frame, i == 0, id).unwrap());
+            let size = if (3..=7).contains(&id) {
+                (73, 53)
+            } else {
+                (128, 96)
+            };
+            assert_eq!(frame.display_size(), Some(size));
+            if matches!(id, 5 | 6) {
+                assert!(frame.info().prediction.unwrap().bru_inactive);
+                assert_eq!(frame.info().refresh_mask(), Some(2));
+            }
+        }
+    }
+    assert_eq!(
+        &sources[3..],
+        &[
+            References(vec![Some(2)]),
+            ShowExisting(3),
+            References(vec![Some(3)]),
+            References(vec![Some(5)]),
+            ShowExisting(6),
+            ShowExisting(2),
+        ]
+    );
+    // Leave the BRU's source at 1 but change its refresh target to 0.
+    let mut wrong = data.clone();
+    wrong[85] ^= 0x10;
+    assert!(matches!(
+        assemble(&wrong),
+        Err(Av2CodecError::FrameHeader { offset: 80, source })
+            if matches!(*source, Av2CodecError::InvalidField { field: "bru_ref", value: 0 })
+    ));
+    data.drain(68..73);
+    assert_header_error(&data, 68, "frame_to_show_map_idx");
 }
 
 #[test]
