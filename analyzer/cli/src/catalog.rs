@@ -309,6 +309,7 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                         "av2_fractional_translation",
                         "av2_scaled_translation",
                         "av2_affine_prediction",
+                        "av2_compound_affine",
                         "av2_compound_translation"
                     ]);
                     probes["trace_blends"] = json!([

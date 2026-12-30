@@ -405,12 +405,106 @@ fn affine_prediction_preserves_component_kernel_and_reference_reads() {
     assert_eq!(op["edges"][0]["at"], json!([65, 18]));
     assert_eq!(op["edges"][0]["role"], "loaded_only");
 
-    // A residual or a compound warp still precludes a single-input proof.
-    for (file, picture, xy) in [(LOCAL, "1", "112,0"), (GLOBAL, "2", "0,8")] {
-        probe(
-            &["video", "trace", file, "--picture", picture, "--xy", xy],
-            4,
-        );
+    // A genuine residual still precludes a prediction-only proof.
+    probe(
+        &["video", "trace", LOCAL, "--picture", "1", "--xy", "112,0"],
+        4,
+    );
+}
+
+#[test]
+fn compound_warp_rounds_once_and_keeps_the_translated_leg_in_list_order() {
+    const LOCAL: &str = "../../codec/av2/tests/data/avm-local-compound-warp.obu";
+    const GLOBAL: &str = "../../codec/av2/tests/data/avm-global-warp.obu";
+    let check =
+        |file: &str, xy, component, values: [i32; 2], expected: i32, translation: Option<usize>| {
+            let r = report(&[
+                "video",
+                "trace",
+                file,
+                "--picture",
+                "2",
+                "--xy",
+                xy,
+                "--component",
+                component,
+                "--require-complete",
+            ]);
+            let root = &r["data"]["graph"]["nodes"][0];
+            assert_eq!(root["blend"], "equal_average");
+            assert_eq!(root["value"], expected);
+            assert_eq!(root["value"], r["data"]["samples"]["value"]);
+            let ops = root["operations"].as_array().unwrap();
+            assert_eq!(ops.len(), 2);
+            for (i, op) in ops.iter().enumerate() {
+                assert_eq!(op["ref_list"], i);
+                assert_eq!(op["ref_idx"], i);
+                assert_eq!(op["slot"], i);
+                assert_eq!(op["source_unit"], op["record"]);
+                assert_eq!(op["fractional_bits"], 4);
+                assert_eq!(op["interpolated"], values[i]);
+                assert!(!op["edges"].as_array().unwrap().is_empty());
+                if Some(i) == translation {
+                    assert_eq!(op["operation"], "av2_compound_translation");
+                    assert_eq!(op["delta"], json!([0, 0]));
+                    assert_eq!(op["edges"].as_array().unwrap().len(), 1);
+                } else {
+                    assert_eq!(op["operation"], "av2_compound_affine");
+                    assert_eq!(op["coefficient_denominator"], 128);
+                    if file == LOCAL {
+                        assert_eq!(op["source"], "local");
+                        assert_eq!(op["current_size"], json!([64, 64]));
+                        assert_eq!(op["reference_size"], json!([64, 64]));
+                    } else {
+                        assert_eq!(op["source"], "global");
+                    }
+                    assert!(op.get("delta").is_none() && op.get("filter").is_none());
+                }
+            }
+            assert_eq!((values[0] + values[1] + 16) >> 5, expected);
+        };
+    // AVM 1.0.0, NEW_NEWMV with a different local fit for each list.
+    check(LOCAL, "32,0", "y", [2675, 2929], 175, None);
+    check(LOCAL, "32,0", "cb", [1345, 1416], 86, None);
+    check(LOCAL, "0,32", "cr", [1884, 2139], 126, None);
+    // AVM 1.0.0 gives 209 and 135. Rounding each input first gives 210 and 136.
+    check(GLOBAL, "40,16", "y", [3331, 3370], 209, None);
+    check(GLOBAL, "0,16", "cb", [2184, 2144], 135, None);
+
+    // Replace one 18-bit global motion record with is_global = 0, fixing
+    // the frame length and alignment without changing the tile bytes.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.obu");
+    for (index, header, q4, expected) in [
+        (
+            0,
+            [0x60, 2, 0],
+            [[1904, 2915], [2288, 1896], [2496, 1083]],
+            [151, 131, 112],
+        ),
+        (
+            1,
+            [0xc4, 4, 0],
+            [[2948, 2608], [1908, 2304], [1056, 1856]],
+            [174, 132, 91],
+        ),
+    ] {
+        let mut bytes = std::fs::read(GLOBAL).unwrap();
+        let start = bytes.len() - 238;
+        assert_eq!(&bytes[start + 9..start + 14], &[0xc4, 4, 0x30, 1, 0]);
+        bytes[start] = 234;
+        bytes.splice(start + 9..start + 14, header);
+        std::fs::write(&path, bytes).unwrap();
+        for (i, component) in ["y", "cb", "cr"].into_iter().enumerate() {
+            check(
+                path.to_str().unwrap(),
+                "0,8",
+                component,
+                q4[i],
+                expected[i],
+                Some(index),
+            );
+        }
     }
 }
 

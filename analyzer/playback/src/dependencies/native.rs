@@ -161,6 +161,12 @@ pub enum Operation {
         component_denominators: Option<[u8; 2]>,
     },
     Av2AffinePrediction(Av2AffinePrediction),
+    Av2CompoundAffine {
+        ref_list: u8,
+        fractional_bits: u8,
+        #[serde(flatten)]
+        prediction: Av2AffinePrediction,
+    },
     Av2FractionalTranslation(Av2SamplePrediction),
     Av2ScaledTranslation {
         scale: Av2ScaledGrid,
@@ -328,12 +334,30 @@ impl Node {
             {
                 return Err(Link::InputMismatch);
             }
-            if let Operation::Av2AffinePrediction(p) = leg.operation
+            let affine = match leg.operation {
+                Operation::Av2AffinePrediction(p) if p.interpolated == i32::from(sample.value) => {
+                    Some((p, 0))
+                }
+                Operation::Av2CompoundAffine {
+                    prediction: p,
+                    fractional_bits: Av2SamplePrediction::COMPOUND_BITS,
+                    ..
+                } => Some((p, Av2SamplePrediction::COMPOUND_BITS)),
+                Operation::Av2AffinePrediction(_) | Operation::Av2CompoundAffine { .. } => {
+                    return Err(Link::InputMismatch);
+                }
+                _ => None,
+            };
+            if let Some((p, bits)) = affine
                 && (source.units.first() != Some(&p.source_unit)
                     || mask_at.is_some()
-                    || av2_axes(component).is_err()
-                    || p.interpolated != sample.value
-                    || !p.matches(sample.coded, sample.bit_depth, &leg.reads))
+                    || !p.matches(
+                        sample.coded,
+                        av2_axes(component)?,
+                        sample.bit_depth,
+                        &leg.reads,
+                        bits,
+                    ))
             {
                 return Err(Link::InputMismatch);
             }
@@ -368,7 +392,8 @@ impl Node {
                     (Operation::Av2FractionalTranslation(op), reads)
                         if op.filter.is_some()
                             && op.interpolated == i32::from(sample.value)
-                            && op.matches(sample.coded, axes, sample.bit_depth, reads, None) => {}
+                            && op.matches(sample.coded, axes, sample.bit_depth, reads, None, 0) => {
+                    }
                     (Operation::Av2ScaledTranslation { prediction, scale }, reads)
                         if prediction.interpolated == i32::from(sample.value)
                             && prediction.matches(
@@ -377,6 +402,7 @@ impl Node {
                                 sample.bit_depth,
                                 reads,
                                 Some(scale),
+                                0,
                             ) => {}
                     (
                         Operation::Av2CompoundTranslation {
@@ -387,7 +413,14 @@ impl Node {
                         },
                         reads,
                     ) if fractional_bits == Av2SamplePrediction::COMPOUND_BITS
-                        && prediction.matches(coded, axes, sample.bit_depth, reads, scale) => {}
+                        && prediction.matches(
+                            coded,
+                            axes,
+                            sample.bit_depth,
+                            reads,
+                            scale,
+                            fractional_bits,
+                        ) => {}
                     _ => return Err(Link::InputMismatch),
                 }
             }
@@ -432,12 +465,16 @@ impl Node {
         };
         let (blend, operations) = match sample.sources {
             Sources::Single(Contribution {
-                operation: Operation::Av2CompoundTranslation { .. },
+                operation:
+                    Operation::Av2CompoundTranslation { .. } | Operation::Av2CompoundAffine { .. },
                 ..
             }) => return Err(Link::InputMismatch),
             Sources::Single(leg) => (None, vec![input(leg, None)?]),
             Sources::Average(pair)
-                if matches!(pair[0].operation, Operation::Av2CompoundTranslation { .. }) =>
+                if matches!(
+                    pair[0].operation,
+                    Operation::Av2CompoundTranslation { .. } | Operation::Av2CompoundAffine { .. }
+                ) =>
             {
                 let blend = Av2SamplePrediction::compound_blend(
                     &pair,

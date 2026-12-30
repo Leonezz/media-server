@@ -783,6 +783,7 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
                     "av2_fractional_translation",
                     "av2_scaled_translation",
                     "av2_affine_prediction",
+                    "av2_compound_affine",
                     "av2_compound_translation"
                 ])
             );

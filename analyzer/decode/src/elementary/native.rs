@@ -21,10 +21,10 @@ use analyzer_playback::{
     reconstruction::Component,
 };
 use codec_av2::decode::block_map::{
-    AffinePlan, AffineSource, CompoundBlend, FilterMode, PreparedSample, SamplePlan, SampleTap,
-    WarpKernel,
+    AffineSource, CompoundBlend, FilterMode, PreparedSample, SampleTap, WarpKernel,
 };
 
+use super::av2_blocks::Av2Plan;
 use super::{
     Av2, Av2Render, DecodePurpose, FrameSyntax, PictureTarget, Selection, av2_blocks,
     av2_references, replay,
@@ -252,13 +252,6 @@ impl<T> Probe<T> {
         })
     }
 }
-
-#[derive(Clone, Copy)]
-enum Av2Plan {
-    Translation(Av2Translation, SamplePlan),
-    Affine(AffinePlan),
-}
-
 struct Av2Read {
     source: SubUnitId,
     ref_idx: u8,
@@ -323,8 +316,7 @@ impl Av2Read {
         let (mv, plan) = match input_plan {
             Av2Plan::Translation(mv, plan) => (mv, plan),
             Av2Plan::Affine(plan) => {
-                let predicted = plan.predict(read).ok_or(failure)?;
-                let operation = Operation::Av2AffinePrediction(Av2AffinePrediction {
+                let prediction = |interpolated| Av2AffinePrediction {
                     ref_idx,
                     slot,
                     source_unit,
@@ -333,6 +325,8 @@ impl Av2Read {
                         AffineSource::Global => Av2AffineSource::Global,
                     },
                     matrix: plan.matrix(),
+                    current_size: plan.current_size(),
+                    reference_size: plan.reference_size(),
                     unit_origin: plan.unit_origin(),
                     kernel: match plan.kernel() {
                         WarpKernel::Affine8x8 { shear } => Av2WarpKernel::Affine8x8 { shear },
@@ -348,8 +342,19 @@ impl Av2Read {
                     },
                     reference_extent: plan.reference_extent(),
                     coefficient_denominator: Av2AffinePrediction::COEFFICIENT_DENOMINATOR,
-                    interpolated: predicted,
-                });
+                    interpolated,
+                };
+                if let Some(ref_list) = plan.ref_list() {
+                    let prepared = plan.prepare(read).ok_or(failure)?;
+                    let operation = Operation::Av2CompoundAffine {
+                        ref_list,
+                        fractional_bits: prepared.fractional_bits(),
+                        prediction: prediction(prepared.interpolated()),
+                    };
+                    return Ok(Leg::Average(input(operation, reads), prepared));
+                }
+                let predicted = plan.predict(read).ok_or(failure)?;
+                let operation = Operation::Av2AffinePrediction(prediction(i32::from(predicted)));
                 return Ok(Leg::Single(input(operation, reads), predicted));
             }
         };
@@ -447,6 +452,11 @@ fn combine_av2(
         a.combine_with_luma(b, luma)?
     };
     for (input, blend) in inputs.iter_mut().zip(result.inputs) {
+        if matches!(input.operation, Operation::Av2CompoundAffine { .. })
+            && matches!(blend, CompoundBlend::EqualAverage)
+        {
+            continue;
+        }
         let Operation::Av2CompoundTranslation { weighting, .. } = &mut input.operation else {
             return None;
         };
@@ -542,32 +552,19 @@ fn av2_reads(
         };
         return Some((unit, [Some(read), None]));
     }
-    let map = map?;
-    if let Some((block, plan)) = map.affine_at(component, coded) {
-        let [Some(r), None] = block.references else {
-            return None;
-        };
-        let read = Av2Read {
-            source: r.source,
-            ref_idx: r.ref_idx,
-            slot: r.slot,
-            plan: Some(Av2Plan::Affine(plan)),
-        };
-        return Some((block.unit_id, [Some(read), None]));
+    let (block, first, second) = map?.sample_at(component, coded)?;
+    if block.references[1].is_some() != second.is_some() {
+        return None;
     }
-    let (block, first, second) = map.sample_at(component, coded)?;
     let mut reads = [None, None];
     for (i, plan) in [Some(first), second].into_iter().enumerate() {
         if let Some(plan) = plan {
             let r = block.references[i]?;
-            if r.scaled != plan.scaled_grid().is_some() {
-                return None;
-            }
             reads[i] = Some(Av2Read {
                 source: r.source,
                 ref_idx: r.ref_idx,
                 slot: r.slot,
-                plan: Some(Av2Plan::Translation(r.translation?, plan)),
+                plan: Some(plan),
             });
         }
     }

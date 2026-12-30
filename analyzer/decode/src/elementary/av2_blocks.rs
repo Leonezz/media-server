@@ -70,6 +70,12 @@ pub(super) struct Observation {
     sources: Box<[Option<SubUnitId>]>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Av2Plan {
+    Translation(Av2Translation, native::SamplePlan),
+    Affine(native::AffinePlan),
+}
+
 impl Observation {
     fn bind(
         input: &Record<'_>,
@@ -212,28 +218,47 @@ impl Observation {
         Ok(selected)
     }
 
-    pub(super) fn affine_at(
-        &self,
-        component: Component,
-        (x, y): (u32, u32),
-    ) -> Option<(Av2Block, native::AffinePlan)> {
-        let (block, plan) = self.map.affine_at(component as usize, x, y)?;
-        Some((self.project(block)?, plan))
-    }
-
-    /// Use the decoder's actual translation and edge extension, then
-    /// bind its leaf to the same tile and sources as the block display.
+    /// Bind each observed kernel to its original list entry. The kernel
+    /// order returned by a mixed query need not be the reference order.
     pub(super) fn sample_at(
         &self,
         component: Component,
         (x, y): (u32, u32),
-    ) -> Option<(Av2Block, native::SamplePlan, Option<native::SamplePlan>)> {
+    ) -> Option<(Av2Block, Av2Plan, Option<Av2Plan>)> {
+        use Av2Plan::{Affine, Translation};
         let plane = component as usize;
-        if let Some((block, plan)) = self.map.sample_at(plane, x, y) {
-            return Some((self.project(block)?, plan, None));
+        let translation = |block: &Av2Block, index: usize, plan: native::SamplePlan| {
+            let r = block.references[index]?;
+            if r.scaled != plan.scaled_grid().is_some() {
+                return None;
+            }
+            Some(Translation(r.translation?, plan))
+        };
+        if let Some((leaf, plan)) = self.map.sample_at(plane, x, y) {
+            let block = self.project(leaf)?;
+            return Some((block, translation(&block, 0, plan)?, None));
         }
-        let (block, [a, b]) = self.map.compound_at(plane, x, y)?;
-        Some((self.project(block)?, a, Some(b)))
+        if let Some((leaf, plan)) = self.map.affine_at(plane, x, y) {
+            return Some((self.project(leaf)?, Affine(plan), None));
+        }
+        if let Some((leaf, [a, b])) = self.map.compound_at(plane, x, y) {
+            let block = self.project(leaf)?;
+            return Some((
+                block,
+                translation(&block, 0, a)?,
+                Some(translation(&block, 1, b)?),
+            ));
+        }
+        if let Some((leaf, [a, b])) = self.map.compound_affine_at(plane, x, y) {
+            return Some((self.project(leaf)?, Affine(a), Some(Affine(b))));
+        }
+        let (leaf, trans, warp) = self.map.mixed_affine_at(plane, x, y)?;
+        let block = self.project(leaf)?;
+        match (trans.ref_list()?, warp.ref_list()?) {
+            (0, 1) => Some((block, translation(&block, 0, trans)?, Some(Affine(warp)))),
+            (1, 0) => Some((block, Affine(warp), Some(translation(&block, 1, trans)?))),
+            _ => None,
+        }
     }
 
     fn project(&self, block: &native::Block) -> Option<Av2Block> {

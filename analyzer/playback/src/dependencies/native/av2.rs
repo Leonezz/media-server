@@ -112,6 +112,16 @@ impl Av2ScaledGrid {
         })
     }
 
+    // Both affine and translational prediction derive these ratios from the
+    // coded luma dimensions, never from the padded component extents.
+    fn axis_scale(current: i64, reference: i64, point_luma: i64) -> Option<(i64, i64)> {
+        if point_luma >= current || reference > 2 * current || current > 16 * reference {
+            return None;
+        }
+        let scale = ((reference << 14) + current / 2) / current;
+        Some((scale, (scale + 8) >> 4))
+    }
+
     /// Check the reported geometry independently of the filter. The scale
     /// applies once at the leaf origin. Its rounded step spans all kernel calls.
     fn anchor(
@@ -147,17 +157,10 @@ impl Av2ScaledGrid {
             let point = i64::from([coded.0, coded.1][i]);
             let origin = i64::from(self.block_origin[i]);
             let size = i64::from(self.block_size[i]);
-            if current == 0
-                || reference > 2 * current
-                || current > 16 * reference
-                || point * sub >= current
-                || origin * sub % 4 != 0
-                || !(origin..origin + size).contains(&point)
-            {
+            if origin * sub % 4 != 0 || !(origin..origin + size).contains(&point) {
                 return None;
             }
-            let scale = ((reference << 14) + current / 2) / current;
-            let step = (scale + 8) >> 4;
+            let (scale, step) = Self::axis_scale(current, reference, point * sub)?;
             let mv = i64::from(prediction.delta[i]) * 16 / i64::from(axes[i]);
             let centered = (16 * origin + mv + 8) * scale - (8 << 14);
             let start = centered.signum() * ((centered.abs() + 128) >> 8) + 32;
@@ -196,21 +199,41 @@ pub enum Av2WarpKernel {
     },
 }
 
-/// Single-reference prediction from AV2 §§7.13.3.19–21. Coordinates and
+/// One affine prediction from AV2 §§7.13.3.19–21. Coordinates and
 /// half-open reference bounds refer to the requested component.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Av2AffinePrediction {
     pub ref_idx: u8,
     pub slot: u8,
     pub source_unit: SubUnitId,
     pub source: Av2AffineSource,
     pub matrix: [i32; 6],
+    /// Unpadded luma dimensions used by the native projection.
+    pub current_size: [u32; 2],
+    pub reference_size: [u32; 2],
     pub unit_origin: [u32; 2],
     #[serde(flatten)]
     pub kernel: Av2WarpKernel,
     pub reference_extent: [u32; 2],
     pub coefficient_denominator: u8,
-    pub interpolated: u16,
+    /// Clipped sample for a single reference, signed Q4 for a compound input.
+    pub interpolated: i32,
+}
+
+// Both predictors keep four fractional bits after the horizontal pass.
+// Only a single-reference prediction is rounded to a clipped sample here.
+fn filtered_value(total: i64, denominator: u8, bit_depth: u8, fractional_bits: u8) -> Option<i64> {
+    let shift = denominator.ilog2() as u8 + Av2SamplePrediction::COMPOUND_BITS;
+    let bits = match fractional_bits {
+        0 | Av2SamplePrediction::COMPOUND_BITS => shift - fractional_bits,
+        _ => return None,
+    };
+    let rounded = (total + (1 << (bits - 1))) >> bits;
+    Some(if fractional_bits == 0 {
+        rounded.clamp(0, (1 << bit_depth) - 1)
+    } else {
+        rounded
+    })
 }
 
 impl Av2AffinePrediction {
@@ -218,30 +241,34 @@ impl Av2AffinePrediction {
 
     /// Check the reported footprint and the two rounding stages against
     /// the actual reads. The decoder alone derives the model and filters.
-    pub(super) fn matches(&self, coded: Point, bit_depth: u8, reads: &[SampleRead]) -> bool {
+    pub(super) fn matches(
+        &self,
+        coded: Point,
+        axes: [u8; 2],
+        bit_depth: u8,
+        reads: &[SampleRead],
+        fractional_bits: u8,
+    ) -> bool {
         if self.coefficient_denominator != Self::COEFFICIENT_DENOMINATOR
             || !matches!(bit_depth, 8 | 10)
+            || !Av2ScaledGrid::matches_extent(self.reference_size, self.reference_extent, axes)
         {
             return false;
         }
+        let scaled = self.reference_size != self.current_size;
         let (side, width, height, bounds) = match self.kernel {
+            Av2WarpKernel::Affine8x8 { .. } if scaled => return false,
             Av2WarpKernel::Affine8x8 { .. } => (8, 8, 8, self.reference_extent.map(|n| [0, n])),
             Av2WarpKernel::Extended4x4 {
-                phase_64,
-                bounds,
-                step_1024,
+                phase_64, bounds, ..
             } => {
-                if phase_64.iter().any(|&p| p >= 64) || step_1024.contains(&0) {
+                if phase_64.iter().any(|&p| p >= 64) {
                     return false;
                 }
                 let width = if phase_64[0] == 0 { 1 } else { 8 };
                 // At vertical phase zero a scaled kernel still fetches
                 // eight rows. Both steps can round to unity.
-                let height = if phase_64[1] == 0 && step_1024 == [1024; 2] && reads.len() == width {
-                    1
-                } else {
-                    8
-                };
+                let height = if phase_64[1] == 0 && !scaled { 1 } else { 8 };
                 (4, width, height, bounds)
             }
         };
@@ -249,10 +276,22 @@ impl Av2AffinePrediction {
             return false;
         }
         for (i, pos) in [coded.0, coded.1].into_iter().enumerate() {
+            let sub = i64::from(axes[i] / Av2Translation::DENOMINATOR);
+            let Some((_, step)) = Av2ScaledGrid::axis_scale(
+                i64::from(self.current_size[i]),
+                i64::from(self.reference_size[i]),
+                i64::from(pos) * sub,
+            ) else {
+                return false;
+            };
+            if let Av2WarpKernel::Extended4x4 { step_1024, .. } = self.kernel
+                && i64::from(step_1024[i]) != step
+            {
+                return false;
+            }
             let [lo, hi] = bounds[i];
             if lo >= hi
                 || hi > self.reference_extent[i]
-                || (side == 8 && pos >= self.reference_extent[i])
                 || pos
                     .checked_sub(self.unit_origin[i])
                     .is_none_or(|v| v >= side)
@@ -327,7 +366,12 @@ impl Av2AffinePrediction {
             }
         }
         vertical == norm
-            && ((total + 1024) >> 11).clamp(0, (1 << bit_depth) - 1) == i64::from(self.interpolated)
+            && filtered_value(
+                total,
+                self.coefficient_denominator,
+                bit_depth,
+                fractional_bits,
+            ) == Some(i64::from(self.interpolated))
     }
 }
 
@@ -477,8 +521,103 @@ impl Av2SamplePrediction {
         Some(((sum + n / 2) / n) as u8)
     }
 
-    /// AV2 §7.13.3.14. Check that the reported pair is consistent with
-    /// the verified output. The outer rounding intervals include clipping.
+    // §§7.13.3.16, 7.13.3.19–21. A global warp can share a DPB
+    // slot with a different local reference, even a translation. Local
+    // compound warp uses two separately fitted models and distinct indices.
+    fn affine_blend(
+        pair: &[Contribution; 2],
+        first: usize,
+        axes: [u8; 2],
+        bit_depth: u8,
+        value: u16,
+    ) -> Option<Blend> {
+        let Operation::Av2CompoundAffine {
+            ref_list,
+            prediction: warp,
+            ..
+        } = pair[first].operation
+        else {
+            return None;
+        };
+        if usize::from(ref_list) != first {
+            return None;
+        }
+        let second = 1 - first;
+        let other = match pair[second].operation {
+            Operation::Av2CompoundAffine {
+                ref_list,
+                prediction: p,
+                ..
+            } if usize::from(ref_list) == second => {
+                if warp.source != p.source
+                    || warp.current_size != p.current_size
+                    || (warp.slot == p.slot && warp.source_unit != p.source_unit)
+                    || (warp.source_unit == p.source_unit
+                        && warp.reference_size != p.reference_size)
+                    || (warp.ref_idx == p.ref_idx
+                        && (warp.source != Av2AffineSource::Global
+                            || warp != p
+                            || pair[first].reads != pair[second].reads))
+                {
+                    return None;
+                }
+                p.interpolated
+            }
+            Operation::Av2CompoundTranslation {
+                ref_list,
+                weighting: None,
+                scale,
+                prediction: p,
+                ..
+            } if usize::from(ref_list) == second => {
+                let same = warp.source_unit == p.source_unit;
+                if warp.source != Av2AffineSource::Global
+                    || warp.ref_idx == p.ref_idx
+                    || (warp.slot == p.slot && !same)
+                    || match scale {
+                        Some(grid) => {
+                            grid.current_size != warp.current_size
+                                || (same && grid.reference_size != warp.reference_size)
+                        }
+                        None => {
+                            (same && warp.reference_size != warp.current_size)
+                                || !Av2ScaledGrid::matches_extent(
+                                    warp.current_size,
+                                    p.reference_extent,
+                                    axes,
+                                )
+                        }
+                    }
+                {
+                    return None;
+                }
+                p.interpolated
+            }
+            _ => return None,
+        };
+        Self::blended([warp.interpolated, other], [1, 1], 2, bit_depth, value)
+            .then_some(Blend::EqualAverage)
+    }
+
+    /// AV2 §7.13.3.14. The outer rounding intervals include clipping.
+    fn blended(
+        inputs: [i32; 2],
+        weights: [i64; 2],
+        denominator: u8,
+        bit_depth: u8,
+        value: u16,
+    ) -> bool {
+        let max = (1u16 << bit_depth) - 1;
+        let unit = i64::from(denominator) << Self::COMPOUND_BITS;
+        let half = unit / 2;
+        let center = i64::from(value) * unit;
+        let [x, y] = inputs.map(i64::from);
+        let sum = x * weights[0] + y * weights[1];
+        value <= max
+            && (value == 0 || sum >= center - half)
+            && (value == max || sum < center + half)
+    }
+
     pub(super) fn compound_blend(
         pair: &[Contribution; 2],
         coded: Point,
@@ -487,6 +626,18 @@ impl Av2SamplePrediction {
         value: u16,
         chroma_mask: Option<u8>,
     ) -> Option<Blend> {
+        if !matches!(bit_depth, 8 | 10) {
+            return None;
+        }
+        if let Some(first) = pair
+            .iter()
+            .position(|p| matches!(p.operation, Operation::Av2CompoundAffine { .. }))
+        {
+            if chroma_mask.is_some() {
+                return None;
+            }
+            return Self::affine_blend(pair, first, axes, bit_depth, value);
+        }
         let [
             Operation::Av2CompoundTranslation {
                 ref_list: 0,
@@ -507,8 +658,7 @@ impl Av2SamplePrediction {
             return None;
         };
         let scales = [first_scale, second_scale];
-        if !matches!(bit_depth, 8 | 10)
-            || (x.ref_idx == y.ref_idx && x.slot != y.slot)
+        if (x.ref_idx == y.ref_idx && x.slot != y.slot)
             || (x.slot == y.slot && x.source_unit != y.source_unit)
             || !x.compatible_grids(&y, scales, axes)
             || x.filter.zip(y.filter).is_some_and(|(a, b)| a != b)
@@ -603,15 +753,14 @@ impl Av2SamplePrediction {
             }
             _ => return None,
         };
-        let max = (1u16 << bit_depth) - 1;
-        let unit = i64::from(denominator) << Self::COMPOUND_BITS;
-        let half = unit / 2;
-        let center = i64::from(value) * unit;
-        let sum = i64::from(x.interpolated) * weights[0] + i64::from(y.interpolated) * weights[1];
-        (value <= max
-            && (value == 0 || sum >= center - half)
-            && (value == max || sum < center + half))
-            .then_some(blend)
+        Self::blended(
+            [x.interpolated, y.interpolated],
+            weights,
+            denominator,
+            bit_depth,
+            value,
+        )
+        .then_some(blend)
     }
 
     pub(super) fn matches(
@@ -621,9 +770,12 @@ impl Av2SamplePrediction {
         bit_depth: u8,
         reads: &[SampleRead],
         scale: Option<Av2ScaledGrid>,
+        fractional_bits: u8,
     ) -> bool {
         let integer = scale.is_none() && self.phase_16 == [0, 0];
-        if integer != self.filter.is_none()
+        if self.reference_extent.contains(&0)
+            || !matches!(bit_depth, 8 | 10)
+            || integer != self.filter.is_none()
             || self.coefficient_denominator != Self::COEFFICIENT_DENOMINATOR
         {
             return false;
@@ -687,7 +839,8 @@ impl Av2SamplePrediction {
                 return false;
             }
             if integer {
-                return read.role == ReadRole::IntegerSample
+                return fractional_bits == Self::COMPOUND_BITS
+                    && read.role == ReadRole::IntegerSample
                     && self.interpolated == i32::from(read.value) << Self::COMPOUND_BITS;
             }
             match read.role {
@@ -724,13 +877,31 @@ impl Av2SamplePrediction {
         }
         // The active support is the Cartesian product of nonzero weights.
         // Neither a missing input nor an invented causal edge is valid.
-        weights
+        if !weights
             .iter()
             .all(|axis| axis.iter().sum::<i16>() == i16::from(self.coefficient_denominator))
-            && reads.iter().enumerate().all(|(i, read)| {
+            || !reads.iter().enumerate().all(|(i, read)| {
                 (read.role == ReadRole::LoadedOnly)
                     == (weights[0][i % w] == 0 || weights[1][i / w] == 0)
             })
+        {
+            return false;
+        }
+        let mut total = 0_i64;
+        for (row, &y) in reads.chunks_exact(w).zip(&weights[1]) {
+            let dot = row
+                .iter()
+                .zip(&weights[0])
+                .map(|(r, &x)| i64::from(r.value) * i64::from(x))
+                .sum::<i64>();
+            total += ((dot + 2) >> 2) * i64::from(y);
+        }
+        filtered_value(
+            total,
+            self.coefficient_denominator,
+            bit_depth,
+            fractional_bits,
+        ) == Some(i64::from(self.interpolated))
     }
 }
 
@@ -747,6 +918,8 @@ mod affine_tests {
             source_unit: SubUnitId(1),
             source: Av2AffineSource::Global,
             matrix: [0, 0, 1 << 16, 0, 0, 1 << 16],
+            current_size: [16; 2],
+            reference_size: [8; 2],
             unit_origin: [8, 0],
             kernel,
             reference_extent: [8, 8],
@@ -777,12 +950,12 @@ mod affine_tests {
         let (plan, mut reads) = footprint(scaled(0));
         reads[27].role = ReadRole::Fir([64, 128]);
         reads[28].role = ReadRole::Fir([64, 128]);
-        assert!(plan.matches((8, 0), 8, &reads));
+        assert!(plan.matches((8, 0), [8; 2], 8, &reads, 0));
         reads[27].role = ReadRole::LoadedOnly;
         reads[28].role = ReadRole::LoadedOnly;
         reads[35].role = ReadRole::Fir([64, 128]);
         reads[36].role = ReadRole::Fir([64, 128]);
-        assert!(!plan.matches((8, 0), 8, &reads));
+        assert!(!plan.matches((8, 0), [8; 2], 8, &reads, 0));
     }
 
     #[test]
@@ -791,24 +964,151 @@ mod affine_tests {
         for i in [27, 28, 35, 36] {
             reads[i].role = ReadRole::Fir([64, 64]);
         }
-        assert!(plan.matches((8, 0), 8, &reads));
+        assert!(plan.matches((8, 0), [8; 2], 8, &reads, 0));
         reads[35].role = ReadRole::Fir([63, 64]);
         reads[36].role = ReadRole::Fir([65, 64]);
-        assert!(!plan.matches((8, 0), 8, &reads));
+        assert!(!plan.matches((8, 0), [8; 2], 8, &reads, 0));
         reads[35].role = ReadRole::LoadedOnly;
         reads[36].role = ReadRole::Fir([128, 64]);
-        assert!(!plan.matches((8, 0), 8, &reads));
+        assert!(!plan.matches((8, 0), [8; 2], 8, &reads, 0));
         plan.kernel = Av2WarpKernel::Affine8x8 { shear: [32; 4] };
         plan.reference_extent[0] = 16;
-        assert!(plan.matches((8, 0), 8, &reads));
+        plan.reference_size = plan.reference_extent;
+        plan.current_size = plan.reference_extent;
+        assert!(plan.matches((8, 0), [8; 2], 8, &reads, 0));
     }
 
     #[test]
     fn unscaled_affine_needs_the_current_point_inside_the_reference_grid() {
         let (mut plan, mut reads) = footprint(Av2WarpKernel::Affine8x8 { shear: [0; 4] });
         reads[27].role = ReadRole::Fir([128, 128]);
-        assert!(!plan.matches((8, 0), 8, &reads));
+        assert!(!plan.matches((8, 0), [8; 2], 8, &reads, 0));
         plan.reference_extent[0] = 16;
-        assert!(plan.matches((8, 0), 8, &reads));
+        plan.reference_size = plan.reference_extent;
+        plan.current_size = plan.reference_extent;
+        assert!(plan.matches((8, 0), [8; 2], 8, &reads, 0));
+    }
+
+    #[test]
+    fn warp_steps_follow_unpadded_sizes_even_if_padding_hides_the_change() {
+        let (mut p, mut reads) = footprint(scaled(32));
+        for i in [27, 28, 35, 36] {
+            reads[i].role = ReadRole::Fir([64, 64]);
+        }
+        assert!(p.matches((8, 0), [8; 2], 8, &reads, 0));
+        p.reference_size[0] = 7;
+        assert!(!p.matches((8, 0), [8; 2], 8, &reads, 0));
+        p.reference_size[0] = 8;
+        p.current_size[1] = 15;
+        assert!(!p.matches((8, 0), [8; 2], 8, &reads, 0));
+        p.current_size[1] = 16;
+        assert!(!p.matches((8, 0), [16, 8], 8, &reads, 0));
+    }
+
+    #[test]
+    fn compound_warps_agree_on_geometry_and_shared_references() {
+        use analyzer_core::presentation::PictureId;
+        let (mut p, mut reads) = footprint(scaled(32));
+        for i in [27, 28, 35, 36] {
+            reads[i].role = ReadRole::Fir([64, 64]);
+        }
+        p.interpolated <<= Av2SamplePrediction::COMPOUND_BITS;
+        let leg = |ref_list, prediction| Contribution {
+            operation: Operation::Av2CompoundAffine {
+                ref_list,
+                prediction,
+                fractional_bits: Av2SamplePrediction::COMPOUND_BITS,
+            },
+            reference: PictureId(1),
+            reads: reads.clone(),
+        };
+        let blend = |a, b| {
+            Av2SamplePrediction::compound_blend(&[a, b], (8, 0), [8; 2], 8, 12, None).is_some()
+        };
+        assert!(blend(leg(0, p), leg(1, p)));
+        let mut other = p;
+        other.interpolated += 1;
+        assert!(!blend(leg(0, p), leg(1, other)));
+        let mut forged = leg(1, p);
+        forged.reads[0].value += 1;
+        assert!(!blend(leg(0, p), forged));
+        other = p;
+        other.ref_idx = 1;
+        assert!(blend(leg(0, p), leg(1, other)));
+        other.reference_size[0] -= 1;
+        assert!(!blend(leg(0, p), leg(1, other)));
+        other.slot = 1;
+        other.source_unit = SubUnitId(2);
+        other.current_size[1] -= 1;
+        assert!(!blend(leg(0, p), leg(1, other)));
+        other.current_size = p.current_size;
+        other.source = Av2AffineSource::Local;
+        assert!(!blend(leg(0, p), leg(1, other)));
+        p.source = Av2AffineSource::Local;
+        assert!(!blend(leg(0, p), leg(1, p)));
+        assert!(blend(leg(0, p), leg(1, other)));
+    }
+
+    #[test]
+    fn mixed_warp_cannot_change_a_shared_slots_scale() {
+        use analyzer_core::presentation::PictureId;
+        let (mut p, reads) = footprint(scaled(32));
+        p.interpolated <<= Av2SamplePrediction::COMPOUND_BITS;
+        let warp = Contribution {
+            operation: Operation::Av2CompoundAffine {
+                ref_list: 0,
+                prediction: p,
+                fractional_bits: Av2SamplePrediction::COMPOUND_BITS,
+            },
+            reference: PictureId(1),
+            reads,
+        };
+        let mixed = |scale, slot, reference_extent| {
+            let t = Contribution {
+                reference: PictureId(1 + u32::from(slot)),
+                operation: Operation::Av2CompoundTranslation {
+                    ref_list: 1,
+                    scale,
+                    weighting: None,
+                    fractional_bits: Av2SamplePrediction::COMPOUND_BITS,
+                    prediction: Av2SamplePrediction {
+                        ref_idx: 1,
+                        slot,
+                        source_unit: if slot == 0 {
+                            p.source_unit
+                        } else {
+                            SubUnitId(2)
+                        },
+                        delta: [0; 2],
+                        denominator: 8,
+                        component_denominators: None,
+                        filter: None,
+                        phase_16: [0; 2],
+                        coefficient_denominator: 64,
+                        interpolated: p.interpolated,
+                        reference_extent,
+                    },
+                },
+                reads: vec![],
+            };
+            Av2SamplePrediction::compound_blend(&[warp.clone(), t], (8, 0), [8; 2], 8, 12, None)
+                .is_some()
+        };
+        let mut grid = Av2ScaledGrid {
+            current_size: p.current_size,
+            reference_size: p.reference_size,
+            block_origin: [8, 0],
+            block_size: [8; 2],
+            start_1024: [3872, -224],
+            step_1024: [512; 2],
+        };
+        assert!(mixed(Some(grid), 0, [8; 2]));
+        assert!(!mixed(None, 0, [16; 2]));
+        assert!(!mixed(None, 1, [8; 2]));
+        assert!(mixed(None, 1, [16; 2]));
+        grid.reference_size[0] -= 1;
+        assert!(!mixed(Some(grid), 0, [8; 2]));
+        grid.current_size[1] -= 1;
+        assert!(!mixed(Some(grid), 1, [8; 2]));
     }
 }

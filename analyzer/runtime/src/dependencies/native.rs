@@ -1674,6 +1674,16 @@ mod tests {
         };
         prediction.interpolated = i32::MAX;
         reject(Sources::Average(wrong));
+        // Equal and opposite changes preserve the average but contradict
+        // the two filter footprints. Both inputs must independently replay.
+        let mut wrong = pair.clone();
+        for (leg, offset) in wrong.iter_mut().zip([1, -1]) {
+            let Operation::Av2CompoundTranslation { prediction, .. } = &mut leg.operation else {
+                panic!()
+            };
+            prediction.interpolated += offset;
+        }
+        reject(Sources::Average(wrong));
         let mut wrong = pair;
         let Operation::Av2CompoundTranslation {
             fractional_bits, ..
