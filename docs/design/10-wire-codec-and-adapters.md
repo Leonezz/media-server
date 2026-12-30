@@ -372,6 +372,7 @@ pub enum FLVTagType {
 
 **解释阶段**区分 `Raw` 原始编码或拼写、`Canonical` 按适用语法解码或规范化后的值、`Effective` 本次实际采用的值。相同阶段可以共用存储。不同阶段可有不同类型、合法性和来源，不能强制三者同时存在。
 
+- 当另一种字节语法已经读取了公开文本码，且需要后续分派才能决定它属于哪个字段时，用 [`ByteCursor::delegated_text`](../../wire/src/inspect/byte_cursor.rs) 包住这一次读取。传入源结构、从零开始的参数序号、目标字段、读取函数、消费原值的业务逻辑和结果判定。源组只覆盖该参数，类型标志、长度和内容仍由源语法记录。业务成功且选中该角色后，组使用目标字段，只有命中的登记键能成为组值。其余分派、失败与裁剪不产生该绑定。普通游标只执行读取与业务逻辑。被保护的字段不得走这条公开码路径。例如 RTMP 的 `_result` 在收到后续参数前可能属于多种响应，只有选中了 Call 才能把参数 0 关联到 `CallCommandResponse.command_name`。
 - 文本解析用 `scope_str`、`record_str`、`try_map_str` 绑定真实 UTF-8 子切片。若语法先转换文本，用 [`try_map_token(field, source, token, parse)`](../../wire/src/inspect/text_cursor.rs)。`source` 决定原文范围，`token` 同时交给解析函数和成功节点的值表查询。失败节点保留原文和诊断。禁止从转换后的文本搜索第一个同名片段，也不能用展示标签或兼容别名反推标准码。
 - 例如 [DASH 读取器](../../formats/dash/src/parser.rs) 将 `type="st&#97;tic"` 解码为 `static`，范围仍覆盖完整的 `st&#97;tic`。按 [PresentationType 定义](https://github.com/MPEGGroup/DASHSchema/blob/cc941bd4e2e4fb3ea6c7b1c37d3d5edf2ef3fbfe/DASH-MPD.xsd#L147-L155) 和 [xs:string 空白规则](https://www.w3.org/TR/2004/REC-xmlschema-2-20041028/#rf-whiteSpace)，XML 属性处理后不再裁剪 `MPD@type` 的空白。显式写错应定位到该属性，省略时沿用规范缺省值且不产生物理节点。
 - [Enhanced FLV](../../formats/flv/src/tag/enhanced/ex_video/reader.rs) 可以从 `ModEx` 进入 `Multitrack`，再得到实际包类型。每一层都是不同的判别实例。标注具体位段，后一个选择不能覆盖前一个判别码。

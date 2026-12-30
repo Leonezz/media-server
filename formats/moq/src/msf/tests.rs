@@ -308,6 +308,7 @@ fn only_the_declared_namespace_or_an_inherited_namespace_can_bind() {
 fn scope_and_mapping_are_explicit_and_round_trip() {
     let raw = r#"{"version":"draft-02","tracks":[
        {"name":"v","packaging":"loc","isLive":true,"codec":"vp8","bitrate":600000,"initRef":"vc",
+        "accessibility":[{"scheme":"urn:scte:dash:cc:cea-608:2015","value":"CC1=eng"}],
         "packagingMetadata":"vendor=option;streamMapping=object;streamMapping=group"},
        {"name":"a","packaging":"loc","isLive":true,"role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2","bitrate":64000,"initRef":"ac"}],
        "initDataList":[{"id":"vc","type":"object-property","data":"0x0D"},{"id":"ac","type":"track-property","data":"0x0F"}]
@@ -315,15 +316,29 @@ fn scope_and_mapping_are_explicit_and_round_trip() {
     let report = MsfCatalog::inspect_text(raw);
     let catalog = report.parsed.unwrap();
     assert_eq!(catalog, snapshot(raw));
+    let caption = &catalog.tracks[0].accessibility.as_ref().unwrap()[0];
+    assert_eq!(caption.scheme, "urn:scte:dash:cc:cea-608:2015");
+    assert_eq!(caption.value, "CC1=eng");
     assert_eq!(catalog.tracks[1].role, Some(MsfTrackRole::Audio));
-    let role = report.tree.find_by_path("tracks.item[1].role").unwrap();
-    assert_eq!(role.status, NodeStatus::Ok);
-    assert_eq!(&raw[role.span.byte_range()], r#""audio""#);
-    assert_eq!(
-        role.value,
-        wire_codec::SyntaxValue::Text("[redacted]".into())
+    let redacted = |path: &str, token: &str| {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.status, NodeStatus::Ok);
+        assert_eq!(&raw[node.span.byte_range()], token);
+        assert_eq!(
+            node.value,
+            wire_codec::SyntaxValue::Text("[redacted]".into())
+        );
+        assert!(node.meaning.is_none() && node.value_info().is_none());
+        node
+    };
+    let scheme = redacted(
+        "tracks.item[0].accessibility.item[0].scheme",
+        r#""urn:scte:dash:cc:cea-608:2015""#,
     );
-    assert!(role.meaning.is_none() && role.value_info().is_none());
+    assert_eq!(scheme.desc.key, MsfAccessibility::F.scheme.descriptor().key);
+    redacted("tracks.item[0].accessibility.item[0].value", r#""CC1=eng""#);
+    assert!(!format!("{:?}", report.tree).contains("CC1=eng"));
+    let role = redacted("tracks.item[1].role", r#""audio""#);
     let roles = role.desc.semantics.values.unwrap();
     assert_eq!(roles.lookup_text("audio").unwrap().label, "audio");
     assert_eq!(

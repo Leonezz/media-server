@@ -206,6 +206,40 @@ impl SyntaxTreeBuilder {
         }
     }
 
+    pub(in crate::inspect) fn bind_delegated_text(
+        &mut self,
+        id: NodeId,
+        field: FieldSpec,
+        key: Option<&'static str>,
+    ) {
+        let Some(scope) = self.tree.nodes.get(id.index()) else {
+            return;
+        };
+        if scope.parent != self.current_parent()
+            || scope.status != NodeStatus::Ok
+            || scope.span.start == scope.span.end
+            || !matches!(scope.value, SyntaxValue::Group)
+            || self
+                .tree
+                .nodes
+                .get(id.index() + 1)
+                .is_none_or(|first| first.parent != Some(id))
+        {
+            return;
+        }
+        if !self.reserve(Usage {
+            display: key.map_or(0, str::len),
+            ..Default::default()
+        }) {
+            return;
+        }
+        let scope = &mut self.tree.nodes[id.index()];
+        scope.desc = field.descriptor();
+        if let Some(key) = key {
+            scope.value = SyntaxValue::Text(Cow::Borrowed(key));
+        }
+    }
+
     fn last_field(&self, field: FieldSpec) -> Option<&SyntaxNode> {
         self.tree.nodes.last().filter(|node| {
             !self.omitted
