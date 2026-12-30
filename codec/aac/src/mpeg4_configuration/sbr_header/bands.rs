@@ -1,7 +1,7 @@
 //! SBR frequency grids and patch construction. ISO/IEC 14496-3
 //! §§4.6.18.3.2, 4.6.18.6.3 and ISO/IEC 23003-3 §§7.5.1.2, 7.5.5.2.
 //! Envelope and noise syntax need the frequency tables even in the
-//! absence of a synthesis path. Conventional transposition also needs patches.
+//! absence of a synthesis path. Derive each transposition plan from that grid.
 
 use super::{BsHeaderExtra1, BsHeaderExtra2, SbrHeader};
 use std::{ops::Range, sync::Arc};
@@ -9,13 +9,17 @@ use std::{ops::Range, sync::Arc};
 const QMF_BANDS: u8 = 64;
 const STOP_INTERVALS: usize = 13;
 const MAX_NOISE_BANDS: usize = 5;
+const MAX_HARMONIC_ORDER: u8 = 4;
+// Figure 16 permits two further multiples of k_x by repeating bands.
+const QUAD_HARMONIC_LIMIT: u8 = 6;
 
 /// Each table contains both outer boundaries, in increasing QMF band order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SbrFrequencies {
-    // Resolve conventional patch geometry once with the original clock and mode.
+    // Resolve both patch plans once with the original clock and mode.
     // A failed transposition plan must not discard the syntax tables.
     patches: Result<Arc<[Range<usize>]>, PatchError>,
+    harmonic: Option<HarmonicBorders>,
     master: Vec<u8>,
     crossover: usize,
     low: Vec<u8>,
@@ -43,14 +47,56 @@ impl SbrFrequencies {
 
 /// Complete QMF band partition for harmonic transposition, ordered
 /// from the first generated subband to the exclusive synthesis limit.
-/// The first, second and third intervals use orders two, three and four.
+/// The first three intervals use orders two, three and four. In 4:1
+/// mode any further intervals reuse the highest harmonic patch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HarmonicBorders {
-    edges: [u8; 4],
+    edges: [u8; QUAD_HARMONIC_LIMIT as usize],
     len: u8,
 }
 
 impl HarmonicBorders {
+    // ISO/IEC 23003-3:2020 §§7.5.3.2, 7.5.4.1, 7.5.5.5 and Figures 7, 16.
+    // For each multiple of k_x, prefer a low-resolution boundary within
+    // three subbands. Otherwise take the last high border at or below it.
+    fn derive(mode: BandMode, low: &[u8], high: &[u8]) -> Option<Self> {
+        let limit = match mode {
+            BandMode::Aac => return None,
+            BandMode::Usac => MAX_HARMONIC_ORDER,
+            BandMode::Usac4To1 => QUAD_HARMONIC_LIMIT,
+        };
+        let start = low[0];
+        let end = low[low.len() - 1];
+        let mut edges = [0; QUAD_HARMONIC_LIMIT as usize];
+        edges[0] = start;
+        for multiple in 2..=limit {
+            let target = multiple * start;
+            let i = usize::from(multiple - 1);
+            if target >= end {
+                edges[i] = end;
+                // Every repeated run needs a source of matching QMF parity.
+                if multiple > MAX_HARMONIC_ORDER && edges[3] - edges[2] < 2 {
+                    return None;
+                }
+                return Some(Self {
+                    edges,
+                    len: multiple,
+                });
+            }
+            let nearest = low[low.partition_point(|&x| x <= target) - 1];
+            let edge = if target - nearest <= 3 {
+                nearest
+            } else {
+                high[high.partition_point(|&x| x <= target) - 1]
+            };
+            if edge <= edges[i - 1] {
+                return None;
+            }
+            edges[i] = edge;
+        }
+        None
+    }
+
     pub fn as_slice(&self) -> &[u8] {
         &self.edges[..usize::from(self.len)]
     }
@@ -125,34 +171,8 @@ impl SbrFrequencies {
         })
     }
 
-    // ISO/IEC 23003-3:2020 §§7.5.3.2, 7.5.4.1 and Figure 7.
-    // For each multiple of k_x, prefer a low-resolution boundary within
-    // three subbands. Otherwise take the last high border at or below it.
     pub(crate) fn harmonic_borders(&self) -> Option<HarmonicBorders> {
-        let high = self.grid(true);
-        let start = self.low[0];
-        let end = self.low[self.low.len() - 1];
-        let mut edges = [0; 4];
-        edges[0] = start;
-        for order in 2..=4 {
-            let target = order * start;
-            let i = usize::from(order - 1);
-            if target >= end {
-                edges[i] = end;
-                return Some(HarmonicBorders { edges, len: order });
-            }
-            let low = self.low[self.low.partition_point(|&x| x <= target) - 1];
-            let edge = if target - low <= 3 {
-                low
-            } else {
-                high[high.partition_point(|&x| x <= target) - 1]
-            };
-            if edge <= edges[i - 1] {
-                return None;
-            }
-            edges[i] = edge;
-        }
-        None
+        self.harmonic
     }
 
     #[cfg(feature = "decode")]
@@ -382,6 +402,7 @@ impl BandMode {
         }
         Ok(SbrFrequencies {
             patches: patches(&master, kx, output_rate, self),
+            harmonic: HarmonicBorders::derive(self, &low, high),
             master,
             crossover,
             low,
@@ -584,6 +605,31 @@ mod tests {
         let wide = mode.derive(32_000, params(1, 8)).unwrap();
         assert_eq!(wide.low[0], 12);
         assert_eq!(wide.low.last(), Some(&49));
+        assert!(wide.harmonic_borders().is_none());
+    }
+
+    #[test]
+    fn quad_rate_includes_the_repeated_intervals_in_the_limiter() {
+        let grid = BandMode::Usac4To1.derive(88_200, params(9, 13)).unwrap();
+        let borders = grid.harmonic_borders().unwrap();
+        assert_eq!(borders.as_slice(), &[12, 24, 35, 48, 58, 64]);
+        for density in 0..=3 {
+            let extra = BsHeaderExtra2 {
+                bs_limiter_bands: density,
+                bs_limiter_gains: 2,
+                bs_interpol_freq: true,
+                bs_smoothing_mode: true,
+            };
+            let chosen = limiter(&grid.low, borders.as_slice(), Some(extra));
+            if density == 0 {
+                assert_eq!(chosen, [12, 64]);
+            } else {
+                assert!(borders.as_slice().iter().all(|b| chosen.contains(b)));
+                assert!(chosen.windows(2).all(|w| w[0] < w[1]));
+            }
+        }
+        let wide = BandMode::Usac4To1.derive(88_200, params(6, 12)).unwrap();
+        assert_eq!((wide.low[0], wide.low.last().copied()), (9, Some(56)));
         assert!(wide.harmonic_borders().is_none());
     }
 

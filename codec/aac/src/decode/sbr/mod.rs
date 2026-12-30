@@ -481,7 +481,7 @@ impl Channel {
                 frame_index,
             );
             if let Some(bits) = p.lookahead.take() {
-                let prefix = held.and_then(|old| hbe::Prefix::capture(&old.rows, bank));
+                let prefix = held.map(|old| hbe::Prefix::capture(&old.rows, bank));
                 self.held = Some(HeldAnalysis {
                     bits,
                     rows: low,

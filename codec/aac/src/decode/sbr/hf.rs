@@ -9,7 +9,7 @@ use num::complex::Complex64 as C;
 
 use super::{
     BandInput, EnvelopeCoding, Packet, hbe, pvc,
-    qmf::{Bank, Row},
+    qmf::{BANDS, Bank, Row},
     tables::NOISE,
 };
 use crate::{
@@ -303,12 +303,11 @@ impl Adjustment {
         }
         let time = p.grid.generation();
         let frequencies = p.bands.frequencies();
-        let filter = |rows: &mut [Row],
-                      signal: &[Row],
-                      source: usize,
-                      k: usize,
-                      (a, b): (C, C),
-                      gain: f64| {
+        // Both plans can reuse a source. Fit once to that source and
+        // apply the target band's own bandwidth and gain afterwards.
+        let mut predictors = [None; BANDS];
+        let mut filter = |rows: &mut [Row], signal: &[Row], source: usize, k: usize, gain: f64| {
+            let (a, b) = *predictors[source].get_or_insert_with(|| predictor(signal, source));
             let group = frequencies
                 .noise_borders()
                 .partition_point(|&edge| edge as usize <= k)
@@ -325,7 +324,7 @@ impl Adjustment {
             SbrPatches::Conventional(patches) => {
                 // An explicit conventional AU can precede a harmonic AU.
                 // Advance the vocoder on the same clock with no pitch term.
-                if p.lookahead.is_some() && matches!(bank, Bank::Standard | Bank::Usac8To3) {
+                if p.lookahead.is_some() {
                     if let Some(borders) = frequencies.harmonic_borders() {
                         hbe::Transposer::advance(
                             &mut self.hbe,
@@ -347,16 +346,12 @@ impl Adjustment {
                         bank,
                     )
                 });
-                let mut predictors = [None; 32];
                 for (k, source) in bands.zip(patches.iter().cloned().flatten()) {
-                    let coefficients =
-                        *predictors[source].get_or_insert_with(|| predictor(low, source));
                     filter(
                         &mut rows,
                         low,
                         source,
                         k,
-                        coefficients,
                         gains.as_ref().map_or(1., |g| g[source]),
                     );
                 }
@@ -374,8 +369,9 @@ impl Adjustment {
                     },
                     input,
                 );
+                let sources = hbe::sources(*borders);
                 for k in bands {
-                    filter(&mut rows, &high, k, k, predictor(&high, k), 1.);
+                    filter(&mut rows, &high, sources[k], k, 1.);
                 }
             }
         }

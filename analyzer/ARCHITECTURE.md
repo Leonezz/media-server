@@ -1457,15 +1457,17 @@ the QMF rows with their predictor prefix and source range. Commit those
 rows only when every channel succeeds. Startup without pre-roll feeds
 silence to the low bands. Current SBR envelopes,
 tones and noise still drive the high bands.
-For 2:1 and 8:3, use the current analysis to prime the critically sampled
-QMF banks even on conventional frames. Preserve the overlap needed by
-a later harmonic frame. Retain 24 older rows of populated analysis bands
-alongside the held low bands. When an in-band header shifts a harmonic
-border, replay the two preceding analysis blocks and reconstruct the
-overlap with the previous frame's pitch on the new grid.
-When selected, generate the second through fourth
-orders on the per-grid harmonic borders, add signalled pitch products and
-fit inverse filtering on the transposed subbands. The probe includes the
+Prime the critically sampled QMF banks even on conventional frames.
+The vocoder looks ahead 32 rows. At 2:1 and 8:3 this is the current
+analysis block. At 4:1 the input spans the second half of the held
+block and the first half of the current one. Keep only the additional
+populated analysis bands needed to replay the preceding 64 rows (24
+extra rows at 2:1 and 8:3, 18 at 4:1). On a harmonic border change,
+reconstruct the overlap with the preceding frame's pitch on the new grid.
+Generate the second through fourth orders, adding signalled pitch products
+at the configured resolution. At 4:1 fill any fifth and sixth intervals
+by repeating the fourth-order bands with matching QMF parity, then fit
+inverse filtering in the destination noise bands. The probe includes the
 current core in addition to the low-band source and SBR data. Coupled
 channels share the patch choice but keep separate filter histories.
 For a single-channel element, PVC modes 1 and 2 predict each slot's
@@ -1489,8 +1491,9 @@ this interval separately from the new grid in the probe.
 PVC updates noise but leaves
 the last transmitted envelope levels intact. A channel that can switch
 models retains those levels by high-resolution band index until ordinary
-envelopes replace them or the decoder resets. Reject 4:1 harmonic transposition and grids
-beyond fourth-order coverage before publishing PCM.
+envelopes replace them or the decoder resets. Reject harmonic grids
+outside the supported partition (four times the crossover, or six at
+4:1) before publishing PCM.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
 reader. The index marks complete, independent FD pre-roll points. Ingestion
 requires increasing presentation timestamps at the same microsecond

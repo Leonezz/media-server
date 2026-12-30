@@ -844,7 +844,7 @@ fn failed_extension_cannot_replace_the_held_input() {
 
 #[test]
 fn qmf_harmonics_follow_pitch_and_keep_history_across_conventional_frames() {
-    // Same six independent AUs on both core clocks. libxaac S16
+    // Same six independent AUs at all three ratios. libxaac S16
     // checkpoints at a transposed transient and its overlap on return
     // to conventional SBR. Both the signal and pitch change.
     let frames: [&[u8]; 6] = [
@@ -876,9 +876,22 @@ fn qmf_harmonics_follow_pitch_and_keep_history_across_conventional_frames() {
         Some(Some(80)),
         Some(Some(20)),
     ];
-    for (config, expected) in [
-        (HBE, [26, 1625, 1043, 1702, 1201]),
-        (&[0x1a, 0x08, 4, 0x59, 0], [14, 2175, 1387, 2262, 1592]),
+    let dual = &[13, 26, 37, 45][..];
+    let points = [960, 960, 131, 1091, 323];
+    for (config, edges, samples, expected) in [
+        (HBE, dual, points, [26, 1625, 1043, 1702, 1201]),
+        (
+            &[0x1a, 0x08, 4, 0x59, 0],
+            dual,
+            points,
+            [14, 2175, 1387, 2262, 1592],
+        ),
+        (
+            &[0x0c, 0x08, 4, 0x89, 0],
+            &[11, 22, 32, 38],
+            [1471, 1117, 91, 1756, 476],
+            [-68, 1573, 1167, 1670, 1126],
+        ),
     ] {
         let mut detailed = decoder(config);
         let mut playback = decoder(config);
@@ -891,12 +904,12 @@ fn qmf_harmonics_follow_pitch_and_keep_history_across_conventional_frames() {
                     borders,
                     pitch_in_bins,
                 } => {
-                    assert_eq!(borders.as_slice(), &[13, 26, 37, 45]);
+                    assert_eq!(borders.as_slice(), edges);
                     assert_eq!(Some(*pitch_in_bins), pitch);
                 }
             }
             if i > 0 {
-                let sample = [960, 960, 131, 1091, 323][i - 1];
+                let sample = samples[i - 1];
                 let actual = out.pcm[sample] * 32768.;
                 assert!(
                     (actual - expected[i - 1] as f32).abs() < 3.0,
@@ -909,6 +922,99 @@ fn qmf_harmonics_follow_pitch_and_keep_history_across_conventional_frames() {
             decode(&mut detailed, frames[1]),
             decode(&mut decoder(config), frames[1])
         );
+    }
+}
+
+const QUAD_HBE: &[u8] = &[0x0c, 0x08, 4, 0x9d, 0];
+const QUAD_HBE_FRAMES: [&[u8]; 4] = [
+    &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xb0, 0, 0, 0x50, 0, 0, 0x80, 0,
+    ],
+    &[
+        0x93, 0xe0, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xbc, 0, 0, 0x50, 0, 0, 0x80, 0,
+    ],
+    &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x28, 0, 0, 0x40, 0,
+    ],
+    &[
+        0x93, 0xe0, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xd0, 0, 0, 0x50, 0, 0, 0x80, 0,
+    ],
+];
+
+#[test]
+fn quad_rate_repeats_the_highest_order_before_adjusting_the_envelopes() {
+    // 88.2 kHz. The first two AUs signal pitch, followed by unpitched
+    // and pitched transposition. libxaac S16 checkpoints exercise both
+    // repeated intervals, after accounting for the one-frame delay.
+    let mut d = decoder(QUAD_HBE);
+    for (i, au) in QUAD_HBE_FRAMES.into_iter().enumerate() {
+        let output = d.decode(Bytes::from_static(au)).unwrap();
+        let SbrPatches::Harmonic { borders, .. } = &output.sbr[0].patches else {
+            panic!("missing harmonic plan")
+        };
+        assert_eq!(borders.as_slice(), &[12, 24, 35, 48, 58, 64]);
+        assert_eq!(output.pcm.len(), 4096);
+        if i > 0 {
+            let (at, expected) = [(4033, 922.), (1345, 1406.), (3906, 828.)][i - 1];
+            let actual = output.pcm[at] * 32768.;
+            assert!((actual - expected).abs() < 3., "AU {i}: {actual}");
+        }
+    }
+}
+
+#[test]
+fn repeated_bands_use_the_target_inverse_filter_strength() {
+    // Noise bands 29..43 and 43..64 straddle the copy from 35..48.
+    // Set just one of these two invf modes to High. The unpitched
+    // frame omits seven pitch bits. Check the same three PCM positions
+    // as the all-Off case against libxaac, in signed 16-bit units.
+    for (pitched, unpitched, expected) in [
+        (0x06, 0x03, [854., 1474., 902.]),
+        (0x18, 0x0c, [886., 1444., 864.]),
+    ] {
+        let mut d = decoder(QUAD_HBE);
+        for (i, au) in QUAD_HBE_FRAMES.into_iter().enumerate() {
+            let mut data = au.to_vec();
+            if i == 2 {
+                data[8] |= unpitched;
+            } else {
+                data[9] |= pitched;
+            }
+            let output = d.decode(Bytes::from(data)).unwrap();
+            if i > 0 {
+                let at = [4033, 1345, 3906][i - 1];
+                let actual = output.pcm[at] * 32768.;
+                assert!((actual - expected[i - 1]).abs() < 8., "AU {i}: {actual}");
+            }
+        }
+    }
+}
+
+#[test]
+fn quad_rate_replays_both_half_frames_when_the_header_changes() {
+    // libxaac S16. Switch 12..64 to 12..49 or 11..49 and change pitch
+    // from 60 to 48. Both the older half-frame and its successor matter.
+    for (change, at, expected) in [
+        (
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x02, 0x6c, 0x2c, 0, 0, 0x50, 0, 0x02, 0,
+            ],
+            1345,
+            1481,
+        ),
+        (
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x02, 0x2c, 0x2c, 0, 0, 0x50, 0, 0x02, 0,
+            ],
+            1234,
+            1637,
+        ),
+    ] {
+        let mut d = decoder(QUAD_HBE);
+        for au in &QUAD_HBE_FRAMES[..2] {
+            decode(&mut d, au);
+        }
+        check(decode(&mut d, change)[at], expected);
     }
 }
 

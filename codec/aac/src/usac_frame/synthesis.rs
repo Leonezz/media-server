@@ -4,9 +4,7 @@ use super::{
     ChannelPrefix, CoreElement, CoreMode, Extension, FdChannel, FrameContext, FrameElement,
     FrameEnd, Patching, SbrPrefix, SecondChannel, UsacConfig, UsacFrame, extension::PreRoll,
 };
-use crate::mpeg4_configuration::usac_specific_config::{
-    Element, ExtensionType, FrameLength, StereoConfig,
-};
+use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType, StereoConfig};
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
@@ -22,7 +20,7 @@ pub enum UnsupportedTool {
     ConfigurationChange,
     #[error("pre-roll crossfade")]
     Crossfade,
-    #[error("harmonic SBR transposition")]
+    #[error("a harmonic SBR grid beyond the supported transposition range")]
     HarmonicSbr,
     #[error("more than {limit} conventional SBR patches")]
     SbrPatchCount { limit: usize },
@@ -116,20 +114,18 @@ pub enum FdEntry {
 impl SbrPrefix {
     // Configuration enables optional tools. Only the AU selects
     // harmonic transposition and PVC mode.
-    fn unsupported_tool(&self, length: FrameLength) -> Option<UnsupportedTool> {
-        // Patching and the configured clock are already known when
-        // a dependent AU cannot resolve its inherited frequency grid.
-        let spectrum = self.spectrum();
+    fn unsupported_tool(&self) -> Option<UnsupportedTool> {
+        let spectrum = self.spectrum()?;
         self.channels.patching().iter().find_map(|mode| match mode {
-            Patching::Implicit | Patching::Conventional => spectrum?
+            Patching::Implicit | Patching::Conventional => spectrum
                 .frequencies
                 .patch_limit()
                 .map(|limit| UnsupportedTool::SbrPatchCount { limit }),
-            Patching::Harmonic(_) => {
-                (!matches!(length, FrameLength::Sbr2To1 | FrameLength::Sbr8To3)
-                    || spectrum.is_some_and(|s| s.frequencies.harmonic_borders().is_none()))
-                .then_some(UnsupportedTool::HarmonicSbr)
-            }
+            Patching::Harmonic(_) => spectrum
+                .frequencies
+                .harmonic_borders()
+                .is_none()
+                .then_some(UnsupportedTool::HarmonicSbr),
         })
     }
 }
@@ -172,9 +168,9 @@ impl UsacFrame {
             }
         };
         for child in children {
-            child.check_fd_tools(context.config.frame_length())?;
+            child.check_fd_tools()?;
         }
-        self.check_fd_tools(context.config.frame_length())?;
+        self.check_fd_tools()?;
         Ok(children)
     }
 
@@ -205,13 +201,13 @@ impl UsacFrame {
         }
     }
 
-    fn check_fd_tools(&self, length: FrameLength) -> Result<(), SynthesisLimit> {
+    fn check_fd_tools(&self) -> Result<(), SynthesisLimit> {
         for element in &self.elements {
             let FrameElement::Channel { core, sbr, .. } = element else {
                 continue;
             };
             if let Some(prefix) = sbr
-                && let Some(tool) = prefix.unsupported_tool(length)
+                && let Some(tool) = prefix.unsupported_tool()
             {
                 return Err(SynthesisLimit::Unsupported {
                     bit: prefix.bits.start,
