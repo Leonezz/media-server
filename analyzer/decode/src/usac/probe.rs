@@ -5,8 +5,8 @@ use analyzer_playback::{
 };
 use codec_aac::{
     decode::{
-        SbrEvidence, WindowInput,
-        usac::{ChannelEvidence, CoreInput, DecodedFrame, Windowing},
+        LowBandInput, SbrEvidence, WindowInput,
+        usac::{ChannelEvidence, DecodedFrame, Windowing},
     },
     mpeg4_configuration::usac_specific_config::UsacConfig,
 };
@@ -32,10 +32,10 @@ fn qmf_sources(
 ) -> (Vec<WindowInput>, Option<&'static str>) {
     let mut timing = None;
     let mut sources = Vec::with_capacity(2 + usize::from(packet.pvc_overlap.is_some()));
-    match &ch.core_input {
-        CoreInput::Current => sources.push(current(ch.bits.clone())),
-        CoreInput::StartupSilence => timing = Some("Startup silence"),
-        CoreInput::Delayed(input) => {
+    match &packet.low_band_input {
+        LowBandInput::Current => sources.push(current(ch.bits.clone())),
+        LowBandInput::StartupSilence => timing = Some("Startup silence"),
+        LowBandInput::Delayed(input) => {
             timing = Some(if input.inputs_back == 0 {
                 "Embedded pre-roll"
             } else {
@@ -88,9 +88,6 @@ pub(super) fn build(
             timing = input;
             inputs.push(sources);
         } else {
-            if ch.core_input != CoreInput::Current {
-                return Err(AudioIssue::InvalidUnit);
-            }
             if extended {
                 inputs.push(vec![current(ch.bits.clone())]);
             } else {
@@ -164,7 +161,7 @@ pub(super) fn build(
         if has_packets {
             AudioSynthesis {
                 transform: "Inverse MDCT, overlap-add, spectral band replication and QMF synthesis",
-                history: "The core overlap, SBR predictors and QMF filter state can span earlier inputs or embedded pre-roll. Output ranges identify the current extension and the core block supplied to the filterbank, if present.",
+                history: "The core overlap, SBR predictors and QMF filter state can span earlier inputs or embedded pre-roll. Output ranges identify the current extension and the core that supplied the low bands, if present.",
             }
         } else {
             AudioSynthesis {

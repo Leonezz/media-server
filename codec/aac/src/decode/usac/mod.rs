@@ -20,7 +20,7 @@ use crate::{
 };
 use bytes::Bytes;
 use evidence::Capture;
-pub use evidence::{ChannelEvidence, CoreInput, DecodedFrame};
+pub use evidence::{ChannelEvidence, DecodedFrame};
 use spectrum::{Channel, Noise};
 use thiserror::Error;
 use wire_codec::WireDecodeWith;
@@ -128,37 +128,6 @@ struct PairHistory {
     last_window: [Vec<f32>; 2],
 }
 
-/// Keep the selected signal and its owner together. A delayed block can
-/// belong to a preceding access unit or to the final child of pre-roll.
-#[derive(Clone, Copy)]
-struct ChannelSource<'a> {
-    bits: &'a std::ops::Range<usize>,
-    input: BankInput<'a>,
-}
-
-#[derive(Clone, Copy)]
-enum BankInput<'a> {
-    Current,
-    StartupSilence,
-    Delayed {
-        samples: &'a [f32],
-        bits: &'a std::ops::Range<usize>,
-    },
-}
-
-impl<'a> BankInput<'a> {
-    fn select(delayed: bool, previous: Option<&'a Overlap>) -> Result<Self, DecodeError> {
-        Ok(match (delayed, previous) {
-            (false, _) => Self::Current,
-            (true, None) => Self::StartupSilence,
-            (true, Some(prior)) => Self::Delayed {
-                samples: prior.pending.as_deref().ok_or(DecodeError::Layout)?,
-                bits: &prior.bits,
-            },
-        })
-    }
-}
-
 struct Overlap {
     // The physical element is still needed if a PCM-only request is
     // followed by a selected-sample analysis. Never retain its bytes.
@@ -166,8 +135,6 @@ struct Overlap {
     info: IcsInfo,
     noise: Noise,
     tail: Vec<f32>,
-    // Only HBE-enabled elements retain a fully overlapped core frame.
-    pending: Option<Box<[f32]>>,
 }
 
 impl Decoder {
@@ -241,18 +208,13 @@ impl Decoder {
             pcm: vec![0.; count * table.core_samples()],
         };
         for element in &frame.elements {
-            let FrameElement::Channel { core, sbr, .. } = element else {
+            let FrameElement::Channel { core, .. } = element else {
                 continue;
             };
             let bit = core.bits.start;
-            let delayed = sbr.as_ref().is_some_and(|prefix| prefix.delays_core());
             let prior = previous.elements.get(output.signal.elements.len());
             let mut emit = |channel: &Channel<'_>, prior: Option<&Overlap>| {
-                let source = ChannelSource {
-                    bits: &core.bits,
-                    input: BankInput::select(delayed, prior)?,
-                };
-                output.push(channel, prior, count, source, capture.as_deref_mut())
+                output.push(channel, prior, count, &core.bits, capture.as_deref_mut())
             };
             let single = match &core.element {
                 CoreElement::Lfe(channel) => channel.as_ref(),
@@ -343,7 +305,7 @@ impl Output {
         channel: &Channel<'_>,
         previous: Option<&Overlap>,
         count: usize,
-        source: ChannelSource<'_>,
+        bits: &std::ops::Range<usize>,
         capture: Option<&mut Capture>,
     ) -> Result<Overlap, DecodeError> {
         let info = channel.info;
@@ -357,7 +319,7 @@ impl Output {
             info.window_shape.into(),
         );
         if let Some(capture) = capture {
-            capture.record(channel, previous, source, windowing, imdct, &block);
+            capture.record(channel, previous, bits, windowing, imdct, &block);
         }
         let tail = block.split_off(channel.values.len());
         if let Some(p) = previous {
@@ -369,30 +331,15 @@ impl Output {
         if !block.iter().chain(&tail).all(|v| v.is_finite()) {
             return Err(DecodeError::NonFinite { channel: index });
         }
-        // ISO/IEC 23003-3:2020 §7.5. Buffer the input to the causal
-        // analysis bank, leaving the current envelope and FD state in
-        // place. On startup only the low-band input is silent.
-        let input = match source.input {
-            BankInput::Current => Some(block.as_slice()),
-            BankInput::StartupSilence => None,
-            BankInput::Delayed { samples, .. } => Some(samples),
-        };
-        if let Some(input) = input {
-            if input.len() != block.len() {
-                return Err(DecodeError::Layout);
-            }
-            for (sample, &value) in self.pcm.chunks_exact_mut(count).zip(input) {
-                sample[index] = value;
-            }
+        for (sample, value) in self.pcm.chunks_exact_mut(count).zip(block) {
+            sample[index] = value;
         }
         self.next += 1;
         Ok(Overlap {
-            bits: source.bits.clone(),
+            bits: bits.clone(),
             info,
             noise: channel.noise,
             tail,
-            pending: (!matches!(source.input, BankInput::Current))
-                .then(|| block.into_boxed_slice()),
         })
     }
 }

@@ -42,7 +42,7 @@ pub(in crate::decode) fn render_usac(
         next += match (&core.element, sbr.as_deref()) {
             (CoreElement::Lfe(_), None) => 1,
             (CoreElement::Single(_) | CoreElement::Pair { .. }, Some(prefix)) => {
-                append_element(prefix, bank, previous, next, &mut packets)?
+                append_element(prefix, &core.bits, bank, previous, next, &mut packets)?
             }
             _ => return Err(DecodeError::Layout),
         };
@@ -64,6 +64,7 @@ pub(in crate::decode) fn render_usac(
 
 fn append_element(
     prefix: &SbrPrefix,
+    core_bits: &std::ops::Range<usize>,
     bank: qmf::Bank,
     previous: &[Channel],
     first_channel: usize,
@@ -138,6 +139,7 @@ fn append_element(
             bands.clone(),
             grid,
         );
+        packet.lookahead = prefix.delays_core().then(|| core_bits.clone());
         packet
             .invf
             .clone_from(&data.inverse_filtering[grid_index].bs_invf_mode);

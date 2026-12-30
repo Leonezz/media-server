@@ -636,6 +636,61 @@ fn a_leading_lfe_does_not_claim_the_following_sbr_data() {
 }
 
 #[test]
+fn leading_lfe_does_not_delay_or_exchange_the_held_stereo_pair() {
+    // 4:1, two different FD gains, coupled conventional patches in an
+    // HBE-enabled pair. The explicit layout puts the LFE before it.
+    let mixed = &[
+        0xd2, 0, 0x41, 0x27, 0x8d, 0xb0, 0x50, 0, 0x41, 0x27, 0x8d, 0xb4, 0xe0, 0x04, 0x12, 0x78,
+        0xdb, 0x01, 0xc0, 0, 0xa4, 0, 0x06, 0x84, 0xb4, 0x01, 0xd9, 0x04, 0, 0x80, 0x80, 0,
+    ];
+    let stereo = &[
+        0x85, 0, 0x04, 0x12, 0x78, 0xdb, 0x4e, 0, 0x41, 0x27, 0x8d, 0xb0, 0x1c, 0, 0x0a, 0x40, 0,
+        0x68, 0x4b, 0x40, 0x1d, 0x90, 0x40, 0x08, 0x08, 0,
+    ];
+    let group = file(&[(
+        &[0xf9, 0x42, 0x01, 0x80, 0x18, 0xc0, 0x11, 0x92, 0x44, 0x80],
+        &[mixed, mixed],
+    )]);
+    let pair = file(&[(
+        &[0xf9, 0x42, 0x01, 0x82, 0x04, 0x91, 0x20],
+        &[stereo, stereo],
+    )]);
+    let mut a = UsacDecoder::default();
+    let mut b = UsacDecoder::default();
+    for id in [FrameId(1), FrameId(2)] {
+        let all = a.decode_audio(&group, id).unwrap();
+        let two = b.decode_audio(&pair, id).unwrap();
+        assert_eq!(all.samples.len(), 3 * 4096);
+        assert_eq!(two.samples.len(), 2 * 4096);
+        for (actual, expected) in all
+            .samples
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .zip(two.samples.as_chunks::<2>().0)
+        {
+            assert_eq!(&actual[1..], expected);
+        }
+        let probe = all.probe.unwrap();
+        let outputs = &probe.regions[probe.regions.len() - 3..];
+        let base = |i| (group.frame(i).unwrap().payload_range.start * 8) as u64;
+        assert_eq!(outputs[0].sources.len(), 1);
+        assert_eq!(outputs[0].sources[0].bits, base(id) + 1..base(id) + 45);
+        for output in &outputs[1..] {
+            let sources = &output.sources;
+            assert_eq!(sources.len(), if id == FrameId(1) { 1 } else { 2 });
+            let extension = sources.last().unwrap();
+            assert_eq!(extension.bits, base(id) + 137..base(id) + 249);
+            if id == FrameId(2) {
+                assert_eq!(sources[0].frame_id, FrameId(1));
+                let start = base(FrameId(1));
+                assert_eq!(sources[0].bits, start + 45..start + 137);
+            }
+        }
+    }
+}
+
+#[test]
 fn sbr_replay_maps_full_rate_samples_without_half_rate_window_ownership() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
     // Zero-band FD, conventional 2:1 SBR with three added tones.
