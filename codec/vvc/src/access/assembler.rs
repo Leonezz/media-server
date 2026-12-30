@@ -1272,7 +1272,10 @@ impl<T> VvcAccessUnitAssembler<T> {
                     self.dci
                         .require(picture.config.sequence().sps_field_seq_flag, false)
                 } else {
-                    self.dci.observe(nal)
+                    picture
+                        .config
+                        .check_aps_presence(nal.header())
+                        .and_then(|()| self.dci.observe(nal))
                 };
                 if let Err(error) = profile {
                     at(tag);

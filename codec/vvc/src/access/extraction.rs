@@ -494,11 +494,14 @@ impl VvcIndependentSubBitstream {
                 ));
             }
             if !h.nal_unit_type.is_vcl() {
-                if h.nal_unit_type == VvcNaluType::DciNut
-                    && let Some(profiles) = &mut profiles
-                {
-                    first_dci.get_or_insert(nal);
-                    profiles.dci.observe_with(nal, Bytes::clone)?;
+                if let Some(profiles) = &mut profiles {
+                    // The active VPS is known here, but a header-only
+                    // survey cannot establish which SPS this AU uses.
+                    self.timing_ols.check_aps_presence(h, None)?;
+                    if h.nal_unit_type == VvcNaluType::DciNut {
+                        first_dci.get_or_insert(nal);
+                        profiles.dci.observe_with(nal, Bytes::clone)?;
+                    }
                 }
                 // §§3.10, D.2.2 apply before §C.6 can remove either side.
                 if matches!(nal.syntax(), VvcSyntax::Sei(_)) {

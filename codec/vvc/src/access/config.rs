@@ -571,6 +571,16 @@ impl VvcConfig {
         )
     }
 
+    pub(super) fn check_aps_presence(&self, header: VvcNaluHeader) -> VvcCodecResult<()> {
+        self.operating_points().timing_ols().check_aps_presence(
+            header,
+            self.0.constraints.no_aps.then_some((
+                self.layer_id(),
+                self.sequence().prefix.sps_max_sublayers_minus1,
+            )),
+        )
+    }
+
     pub(super) fn check_field_picture(&self, tid: u8, immediate: bool) -> VvcCodecResult<()> {
         self.0.layer.check_field_picture(tid, immediate)
     }

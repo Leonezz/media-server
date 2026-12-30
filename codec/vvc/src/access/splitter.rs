@@ -607,6 +607,13 @@ impl SourceSequence {
                     }
                 } else {
                     check_non_vcl_header(n, pu.layer, pu.temporal_id).inspect_err(|_| at(tag))?;
+                    video
+                        .timing_ols
+                        .check_aps_presence(
+                            n.header(),
+                            pu.constraints.no_aps.then_some((pu.layer, pu.max_tid)),
+                        )
+                        .inspect_err(|_| at(tag))?;
                     self.profiles.dci.observe(n).inspect_err(|_| at(tag))?;
                     sei.observe(group, index).inspect_err(|_| at(tag))?;
                     timing.push(

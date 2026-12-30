@@ -13,7 +13,7 @@ pub(in crate::access) use subpicture::SliLayer;
 
 use super::{Content, MAX_IDENTICAL, Scope, payload, rbsp};
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluHeader,
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType,
     access::{VvcTimingContext, VvcVideoParameters, inspection::TimingBindings},
     params::MAX_TEMPORAL_ID,
 };
@@ -21,13 +21,15 @@ use bytes::Bytes;
 use codec_h26x::{VvcSeiMessages, VvcSeiTiming};
 use std::{collections::HashMap, sync::Arc};
 
+type SublayerMasks = [u64; MAX_TEMPORAL_ID as usize + 1];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Ols {
     layers: u64,
     outputs: u64,
     multilayer_enabled: bool,
     level: Option<u8>,
-    ordinary: [u64; MAX_TEMPORAL_ID as usize + 1],
+    ordinary: SublayerMasks,
     class: u16,
     hrd_index: Option<u8>,
     zero_dpb: bool,
@@ -38,6 +40,7 @@ struct Ols {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::access) struct TimingOls {
     entries: Option<Arc<[Ols]>>,
+    no_aps: Option<Arc<SublayerMasks>>,
     video: Option<BpLimits>,
     hrd: Option<Arc<VpsHrd>>,
 }
@@ -45,6 +48,7 @@ pub(in crate::access) struct TimingOls {
 impl TimingOls {
     pub(in crate::access) const INFERRED: Self = Self {
         entries: None,
+        no_aps: None,
         video: None,
         hrd: None,
     };
@@ -54,6 +58,7 @@ impl TimingOls {
         // slice equality distinguishes absent layers from included layers
         // with Some(0), without using PTL, output flags or DPB settings.
         let mut classes = HashMap::new();
+        let mut no_aps = SublayerMasks::default();
         let entries = video
             .output_layer_sets
             .iter()
@@ -64,7 +69,7 @@ impl TimingOls {
                     .or_insert(index as u16);
                 let mut layers = 0;
                 let mut outputs = 0;
-                let mut ordinary = [0; MAX_TEMPORAL_ID as usize + 1];
+                let mut ordinary = SublayerMasks::default();
                 for (i, need) in ols.sublayers.iter().enumerate() {
                     if let Some(need) = need {
                         let layer = 1u64 << video.layer_id(i).expect("VPS layer index").get();
@@ -78,6 +83,17 @@ impl TimingOls {
                     }
                 }
                 let profile = video.profile_for_ols(index);
+                // §§7.4.4.1–2, C.6 steps 2–4. An APS is forbidden if ANY
+                // restricted OLS retains it, even in an AU without a VCL
+                // picture of its layer. Cache the union once per VPS.
+                if profile
+                    .and_then(|p| p.known_constraints())
+                    .is_some_and(|g| g.gci_no_aps_constraint_flag)
+                {
+                    for (mask, layers) in no_aps.iter_mut().zip(ordinary) {
+                        *mask |= layers;
+                    }
+                }
                 Ols {
                     layers,
                     outputs,
@@ -100,9 +116,39 @@ impl TimingOls {
             .collect();
         Self {
             entries: Some(entries),
+            no_aps: (no_aps != SublayerMasks::default()).then(|| Arc::new(no_aps)),
             video: Some(BpLimits::video(video)),
             hrd: VpsHrd::bind(video),
         }
+    }
+
+    /// §7.4.4.2 restricts NAL presence, not just the referenced APSs.
+    /// Use the APS header itself, never the refresh status, layer or TID
+    /// of its carrier. §7.4.3.4 infers the single OLS only without a VPS.
+    pub(in crate::access) fn check_aps_presence(
+        &self,
+        header: VvcNaluHeader,
+        inferred_exclusion: Option<(VvcLayerId, u8)>,
+    ) -> VvcCodecResult<()> {
+        if !matches!(
+            header.nal_unit_type,
+            VvcNaluType::PrefixApsNut | VvcNaluType::SuffixApsNut
+        ) {
+            return Ok(());
+        }
+        let tid = header.temporal_id();
+        let excluded = if self.entries.is_none() {
+            inferred_exclusion
+                .is_some_and(|(layer, max_tid)| header.nuh_layer_id == layer && tid <= max_tid)
+        } else {
+            self.no_aps.as_deref().is_some_and(|masks| {
+                masks[usize::from(tid)] & crate::access::layers::bit(header.nuh_layer_id) != 0
+            })
+        };
+        if excluded {
+            return Err(VvcCodecError::picture("gci_no_aps_constraint_flag"));
+        }
+        Ok(())
     }
 
     /// D.12.20 requires one OLS exposing the complete set, not merely
@@ -147,6 +193,10 @@ impl TimingOls {
     pub(in crate::access) fn retained_bytes(&self) -> usize {
         self.entries.as_deref().map_or(0, size_of_val)
             + self.hrd.as_deref().map_or(0, VpsHrd::retained_bytes)
+            + self
+                .no_aps
+                .as_ref()
+                .map_or(0, |_| size_of::<SublayerMasks>() + 2 * size_of::<usize>())
     }
 
     pub(in crate::access) fn count(&self) -> usize {
