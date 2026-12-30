@@ -2,9 +2,8 @@
 use super::{Destination, invalid};
 use crate::{cli::FileOutputFormat, errors::ClientResult, target::Endpoint};
 use codec_av2::{
-    assembly::{Av2FrameConfig, Av2TemporalUnit},
+    assembly::{Av2FrameConfig, Av2PresentationAnchors, Av2TemporalUnit},
     content::Av2TimingInfo,
-    metadata::Av2MetadataPayload,
 };
 use codec_common::video::{VideoConfig, VideoFrameUnit};
 use media_core::MediaFrame;
@@ -115,6 +114,15 @@ impl Preflight {
 #[derive(Default)]
 pub(super) struct Pictures {
     config: Option<Av2FrameConfig>,
+    anchors: Av2PresentationAnchors<u128>,
+}
+
+/// Exact presentation instant before conversion to a delivery clock.
+pub(super) struct Presentation {
+    pub at: u128,
+    pub tick_num: NonZeroU32,
+    pub tick_den: NonZeroU32,
+    pub allow_initial: bool,
 }
 
 pub(super) fn is_layered(config: &Av2FrameConfig) -> bool {
@@ -126,6 +134,7 @@ impl Pictures {
     pub(super) fn configure(
         &mut self,
         unit: &Av2TemporalUnit,
+        presentation: Option<Presentation>,
     ) -> ClientResult<Option<VideoConfig>> {
         let config = av2_transport_config(unit)?;
         let seq = &config.syntax().prefix;
@@ -147,25 +156,6 @@ impl Pictures {
             }
             _ => true,
         };
-        // §6.16.11. A temporal point can assign different presentation
-        // times to pictures in the same TU. Neither the IVF timestamp nor
-        // a supplied TU rate establishes that these instants coincide.
-        if unit.frames().iter().any(|frame| {
-            frame
-                .metadata()
-                .iter()
-                .chain(frame.metadata_updates())
-                .any(|source| {
-                    matches!(
-                        source.unit().syntax(),
-                        Some(Av2MetadataPayload::TemporalPointInfo(_))
-                    )
-                })
-        }) {
-            return Err(invalid(
-                "cannot override AV2 temporal point information with a file clock",
-            ));
-        }
         if seq.decoder_model.is_some()
             || unit
                 .frames()
@@ -179,6 +169,35 @@ impl Pictures {
             return Err(invalid(
                 "cannot override the AV2 decoder model with a file clock",
             ));
+        }
+        if let Some(time) = presentation {
+            // Carry the RAP even through TUs with no time metadata. The
+            // provisional raw index pass has no presentation instants yet.
+            let anchors = if unit.ends_previous_multistream() {
+                Av2PresentationAnchors::default()
+            } else {
+                self.anchors
+            };
+            let x = config.sequence().header().xlayer_id();
+            let (next, outputs) = anchors
+                .advance(unit, x, time.at)
+                .ok_or_else(|| invalid("cannot establish AV2 temporal point references"))?;
+            for (frame, reference) in outputs {
+                let elapsed = match reference {
+                    Some(at) => time.at.checked_sub(at),
+                    // §E.5.7. No preceding RAP is known at the initial
+                    // presentation. Only a zero offset can be established.
+                    None if self.config.is_none() && time.allow_initial => Some(0),
+                    None => None,
+                };
+                if frame
+                    .temporal_point_conflict(elapsed, time.tick_num, time.tick_den)
+                    .is_some()
+                {
+                    return Err(invalid("file clock cannot verify the AV2 temporal point"));
+                }
+            }
+            self.anchors = next;
         }
         Ok(configure.then(|| {
             self.config = Some(config.clone());

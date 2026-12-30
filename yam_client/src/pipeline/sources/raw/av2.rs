@@ -9,7 +9,7 @@ use codec_common::video::VideoFrameUnit;
 use wire_codec::{WireDecode, WireFrame};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use super::super::av2::{Pictures, check_duration};
+use super::super::av2::{Pictures, Presentation, check_duration};
 use super::{Input, Pass, invalid};
 use crate::errors::{ClientError, ClientResult};
 
@@ -92,14 +92,26 @@ impl Stream {
 
     fn submit(&mut self, pass: &mut Pass<'_>, unit: Av2TemporalUnit) -> ClientResult<bool> {
         let index = pass.index();
-        let config = self.pictures.configure(&unit)?;
+        let rate = pass.rate();
+        let time = pass.presentation_position()?.map(|at| Presentation {
+            at,
+            tick_num: rate.denominator,
+            tick_den: rate.numerator,
+            allow_initial: at == 0,
+        });
+        if time.is_none() {
+            pass.check_clock |= unit
+                .frames()
+                .iter()
+                .any(|f| f.temporal_points().next().is_some());
+        }
+        let config = self.pictures.configure(&unit, time)?;
         // configure has established one active configuration for this X.
         let active = unit.frames()[0].config();
         if let Some(ci) = active
             .content_interpretation()
             .and_then(|ci| ci.timing_info)
         {
-            let rate = pass.rate();
             check_duration(1, rate.denominator, rate.numerator, ci)?;
         }
         let output = Output {

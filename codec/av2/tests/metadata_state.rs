@@ -11,6 +11,7 @@ use codec_av2::{
     metadata::{Av2MetadataPayload as Payload, Av2MetadataType as Type},
     obu::{Av2Obu, Av2ObuHeader, Av2ObuStream, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
 };
+use std::num::NonZeroU32;
 use wire_codec::{BitWrite, MsbBitWriter, WireDecode, WireEncode};
 
 const IVF: &[u8] = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
@@ -977,6 +978,50 @@ fn temporal_points_belong_to_display_instructions_even_on_the_same_picture() {
 }
 
 #[test]
+fn matching_temporal_points_require_an_exact_interval_and_display_clock() {
+    let mut a = assembler();
+    // 1001/30000 s per tick. Both enhanced-persistence declarations
+    // apply to the key. Report the physical unit that disagrees.
+    let unit = a
+        .assemble_external_unit(
+            100,
+            vec![
+                obu(CLOCK),
+                metadata(&[0x21, 9, 2, 0x80]),
+                metadata(&[0x23, 9, 3, 0x80]),
+                key(),
+            ],
+        )
+        .unwrap();
+    let frame = &unit.frames()[0];
+    assert_eq!(points(frame), [(112, 2), (118, 3)]);
+    let conflict = |ticks| {
+        frame
+            .temporal_point_conflict(ticks, NonZeroU32::MIN, NonZeroU32::new(90_000).unwrap())
+            .map(|source| source.offset())
+    };
+    assert_eq!(conflict(Some(6006)), Some(118));
+    assert_eq!(conflict(Some(6005)), Some(112));
+    assert_eq!(conflict(None), Some(112));
+    assert_eq!(conflict(Some(u128::MAX)), Some(112));
+
+    let mut a = assembler();
+    let unit = a
+        .assemble_external_unit(0, vec![obu(CLOCK), point(1), key()])
+        .unwrap();
+    let check = |tick_num, tick_den| {
+        unit.frames()[0].temporal_point_conflict(
+            Some(1),
+            NonZeroU32::new(tick_num).unwrap(),
+            NonZeroU32::new(tick_den).unwrap(),
+        )
+    };
+    assert!(check(1001, 30_000).is_none());
+    // Both project to 33_366_666 ns when truncated.
+    assert!(check(33_366_666, 1_000_000_000).is_some());
+}
+
+#[test]
 fn temporal_points_filter_cancelled_hidden_and_discarded_metadata() {
     let mut a = assembler();
     let first = a
@@ -991,10 +1036,20 @@ fn temporal_points_filter_cancelled_hidden_and_discarded_metadata() {
         .unwrap();
     assert_eq!(points(&first.frames()[0]), [(100, 2), (106, 3)]);
     assert!(first.frames()[0].display_timing().is_none());
+    assert!(
+        first.frames()[0]
+            .temporal_point_conflict(Some(2), NonZeroU32::MIN, NonZeroU32::MIN)
+            .is_some()
+    );
     let cancelled = a
         .assemble_external_unit(500, vec![metadata(&[0x28, 9, 0x80]), hidden()])
         .unwrap();
     assert!(points(&cancelled.frames()[0]).is_empty());
+    assert!(
+        cancelled.frames()[0]
+            .temporal_point_conflict(None, NonZeroU32::MIN, NonZeroU32::MIN)
+            .is_none()
+    );
     let suffix = metadata(&[0xa2, 9, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x80]);
     let end = a
         .assemble_external_unit(900, vec![shown(), suffix])

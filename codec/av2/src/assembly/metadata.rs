@@ -17,6 +17,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroU32,
     ops::Range,
     sync::Arc,
 };
@@ -115,6 +116,28 @@ impl Av2CodedFrame {
     /// layer. Do not infer DispCT from an external sample clock.
     pub fn display_timing(&self) -> Option<Av2TimingInfo> {
         self.config().content_interpretation()?.timing_info
+    }
+
+    /// §§6.16.11, E.5.7. Check every active point against the exact
+    /// elapsed presentation time in caller ticks of tick_num/tick_den
+    /// seconds. Pass None for an unproven interval. Missing DispCT or
+    /// arithmetic overflow also returns the first unverifiable source.
+    pub fn temporal_point_conflict(
+        &self,
+        elapsed_ticks: Option<u128>,
+        tick_num: NonZeroU32,
+        tick_den: NonZeroU32,
+    ) -> Option<&Av2MetadataSource> {
+        self.temporal_points().find_map(|(source, point)| {
+            let matches = self.display_timing().is_some_and(|ci| {
+                let scale = u128::from(tick_num.get()) * u128::from(ci.time_scale.get());
+                let declared = u128::from(point.frame_presentation_time)
+                    * u128::from(ci.num_units_in_display_tick.get())
+                    * u128::from(tick_den.get());
+                elapsed_ticks.and_then(|n| n.checked_mul(scale)) == Some(declared)
+            });
+            (!matches).then_some(source)
+        })
     }
 
     /// The final selected clock timestamp, after decoding-order inheritance.

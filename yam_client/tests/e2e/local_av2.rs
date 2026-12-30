@@ -258,6 +258,98 @@ async fn fixed_rate_reordering_is_inspectable_but_the_mux_must_preserve_the_ci_c
 }
 
 #[tokio::test]
+async fn temporal_points_use_display_order_including_redisplay_and_leading_frames() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("points.obu");
+    let args = ["--in-format", "av2", "--input-rate", "25"];
+    let sink = Path::new("discard");
+    let point = |t| [5, 0x20, 0x22, 9, t, 0x80];
+    // At 50 ticks/s, TU 1 is presented at 4 and the SEF at 2.
+    // They display the same reconstructed picture at different times.
+    let repeat = |ci: &[u8], last| {
+        [
+            &SVT[44..68],
+            ci,
+            &SVT[68..286],
+            &SVT[298..300],
+            &point(4),
+            &SVT[300..530],
+            &SLOT_ONE[..2],
+            &point(last),
+            &SLOT_ONE[2..],
+        ]
+        .concat()
+    };
+    for ci in [VARIABLE_50, FIXED_25] {
+        fs::write(&input, repeat(ci, 2)).unwrap();
+        let report = pipe(&input, sink, &args).await.unwrap();
+        assert_eq!(report.frames_forwarded, 3);
+        let step = report.sinks[1]
+            .stats
+            .as_ref()
+            .unwrap()
+            .first_video_pts_regression
+            .unwrap();
+        assert_eq!(
+            (step.previous.pts_ns, step.current.pts_ns),
+            (80_000_000, 40_000_000)
+        );
+    }
+    // The OLK at 4 and its leading frame at 2 both use the prior
+    // RAP. The next regular frame at 6 measures 2 ticks from the OLK.
+    let src = include_bytes!("../../../codec/av2/tests/data/avm-olk-warm.obu");
+    let open = |last| {
+        [
+            &src[..26],
+            VARIABLE_50,
+            &src[26..72],
+            VARIABLE_50,
+            &point(4),
+            &src[72..96],
+            &point(2),
+            &src[96..113],
+            &point(last),
+            &src[113..],
+        ]
+        .concat()
+    };
+    fs::write(&input, open(2)).unwrap();
+    assert_eq!(pipe(&input, sink, &args).await.unwrap().frames_forwarded, 4);
+    for wrong in [repeat(VARIABLE_50, 4), repeat(&[], 2), open(6)] {
+        fs::write(&input, wrong).unwrap();
+        let err = pipe(&input, sink, &[&args[..], &["--max-frames", "1"]].concat())
+            .await
+            .unwrap_err();
+        assert!(err.public_message().contains("temporal point"), "{err:?}");
+    }
+}
+
+#[tokio::test]
+async fn hidden_and_cancelled_temporal_points_do_not_request_a_display_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("no-clock.obu");
+    let hidden = [&ORDER[..27], &[5, 0x20, 0x22, 9, 3, 0x80], &ORDER[27..170]].concat();
+    let cancel = [
+        &TIP[..88],
+        &[5, 0x20, 0x21, 9, 3, 0x80],
+        &[4, 0x20, 0x28, 9, 0x80],
+        &TIP[88..],
+    ]
+    .concat();
+    for (data, count) in [(hidden, 1), (cancel, 3)] {
+        fs::write(&input, data).unwrap();
+        let report = pipe(
+            &input,
+            Path::new("discard"),
+            &["--in-format", "av2", "--input-rate", "25"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.frames_forwarded, count);
+    }
+}
+
+#[tokio::test]
 async fn preflight_preserves_the_destination_even_with_a_one_frame_limit() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("bad.obu");

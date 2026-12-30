@@ -359,7 +359,16 @@ impl Pictures {
         boundary: Boundary,
         emit: &mut impl FnMut(MediaFrame) -> ClientResult<bool>,
     ) -> ClientResult<bool> {
-        let configure = self.stream.configure(&unit)?;
+        let configure = self.stream.configure(
+            &unit,
+            Some(av2::Presentation {
+                at: start,
+                tick_num: source.base.numerator,
+                tick_den: source.base.denominator,
+                // The first record follows another RAP when the file loops.
+                allow_initial: !self.playback.looping,
+            }),
+        )?;
         let config = unit.frames()[0].config();
         let seq = &config.syntax().prefix;
         // IVF carries just one width/height pair. For scalable input

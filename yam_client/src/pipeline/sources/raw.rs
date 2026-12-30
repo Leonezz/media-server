@@ -211,6 +211,7 @@ impl Playback {
         // H.222.0 §2.4.3.7 and H.266 §C.3.3. For an untimed VVC stream,
         // choose the smallest constant delay that places every DPB output
         // at or after CPB removal. Compute it in frames before rounding.
+        let check_clock = pass.check_clock;
         let grid = pass.schedule.unwrap_or_else(|| Grid {
             unit: plan.rate.denominator,
             scale: plan.rate.numerator,
@@ -235,7 +236,7 @@ impl Playback {
         clock.nanosecond_interval(0, step)?;
         let end = grid.start(display.len() as u128, grid.delay)?;
         clock.nanosecond_interval(end - step, end)?;
-        let file = Self {
+        let mut file = Self {
             file,
             len,
             modified,
@@ -245,6 +246,10 @@ impl Playback {
             clock,
         };
         file.check()?;
+        // Container preflight already replays the final display map.
+        if check_clock && matches!(plan.target, Target::Av2(o) if !o.needs_mux()) {
+            file.preflight(loop_input, stop, |_| Ok(()))?;
+        }
         Ok(file)
     }
 
@@ -335,6 +340,7 @@ struct Pass<'a> {
     next: usize,
     shown: u32,
     schedule: Option<Grid>,
+    check_clock: bool,
 }
 impl<'a> Pass<'a> {
     fn new(rate: FrameRate, mode: Mode<'a>) -> Self {
@@ -344,10 +350,22 @@ impl<'a> Pass<'a> {
             next: 0,
             shown: 0,
             schedule: None,
+            check_clock: false,
         }
     }
     fn index(&self) -> usize {
         self.next
+    }
+    fn presentation_position(&self) -> ClientResult<Option<u128>> {
+        match &self.mode {
+            Mode::Index { .. } => Ok(None),
+            Mode::Replay { display, base, .. } => {
+                let rank = *display.get(self.index()).ok_or_else(changed)?;
+                base.checked_add(u128::from(rank))
+                    .map(Some)
+                    .ok_or_else(clock_error)
+            }
+        }
     }
     fn rate(&self) -> FrameRate {
         self.rate

@@ -608,6 +608,66 @@ async fn one_ivf_pts_cannot_override_two_distinct_layer_presentation_times() {
 }
 
 #[tokio::test]
+async fn temporal_points_measure_exact_ivf_ticks_from_the_active_rap() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("points.ivf");
+    let sink = Path::new("discard");
+    let (mut header, _) = unpack(TILES);
+    header.width = 64;
+    header.height = 64;
+    header.frame_count = 2;
+    header.timebase_numerator = 1;
+    header.timebase_denominator = 100;
+    let body = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    let ci = [11, 0x60, 4, 0, 0, 0, 1, 0, 0, 0, 50, 0x20];
+    let point = |ticks| [6, 0xa0, 0x20, 0x22, 9, ticks, 0x80];
+    let records = |initial: Option<u8>, next| {
+        let (m0, m1) = match initial {
+            Some(t) => (vec![5, 0x20, 0x22, 9, 0, 0x80], point(t).to_vec()),
+            None => (vec![], vec![]),
+        };
+        pack(
+            &header,
+            &[
+                IvfFrame {
+                    timestamp: 42,
+                    payload: [&body[..42], &ci, &m0, &body[42..74], &m1, &body[74..86]]
+                        .concat()
+                        .into(),
+                },
+                // Only M1 declares a time. 2 display ticks = 4 IVF ticks.
+                IvfFrame {
+                    timestamp: next,
+                    payload: [&body[86..100], &point(2), &body[100..113]].concat().into(),
+                },
+            ],
+        )
+    };
+    let looping = [CLOCK, &["--loop", "--max-frames", "4"]].concat();
+    for initial in [None, Some(0)] {
+        fs::write(&input, records(initial, 46)).unwrap();
+        assert_eq!(pipe(&input, sink, CLOCK).await.unwrap().frames_forwarded, 2);
+        let replay = pipe(&input, sink, &looping).await;
+        if initial.is_none() {
+            assert_eq!(replay.unwrap().frames_forwarded, 4);
+        } else {
+            // The second pass no longer starts at the first presentation.
+            assert!(
+                replay
+                    .unwrap_err()
+                    .public_message()
+                    .contains("temporal point")
+            );
+        }
+    }
+    for bad in [records(Some(1), 46), records(None, 47)] {
+        fs::write(&input, bad).unwrap();
+        let err = pipe(&input, sink, CLOCK).await.unwrap_err();
+        assert!(err.public_message().contains("temporal point"), "{err:?}");
+    }
+}
+
+#[tokio::test]
 async fn operating_point_decoder_models_cannot_be_retimed_even_without_ci() {
     use codec_av2::obu::Av2Obu;
 
