@@ -787,6 +787,9 @@ impl RenameRule {
 ///   clause = "Table 1")]`. Give variants numeric or literal text `value` keys,
 ///   inclusive `range` keys or explicit numeric Rust discriminants. Rust variant
 ///   order is never used to infer a wire code.
+/// - For text codes whose grammar ignores ASCII case, use
+///   `#[inspect(table = "example.transport", ascii_case_insensitive)]`.
+///   Each code still has one registered spelling.
 #[proc_macro_derive(InspectLabel, attributes(inspect))]
 pub fn derive_inspect_label(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -1140,6 +1143,25 @@ mod tests {
     #[test]
     fn indexed_enums_need_explicit_unambiguous_keys() {
         for input in [
+            parse_quote!(
+                #[inspect(ascii_case_insensitive)]
+                enum E {
+                    A,
+                }
+            ),
+            parse_quote!(
+                #[inspect(table = "e", ascii_case_insensitive)]
+                enum E {
+                    A = 1,
+                }
+            ),
+            parse_quote!(
+                #[inspect(table = "e", ascii_case_insensitive, ascii_case_insensitive)]
+                enum E {
+                    #[inspect(value = "a")]
+                    A,
+                }
+            ),
             parse_quote!(
                 enum E {
                     #[inspect(value = 1)]

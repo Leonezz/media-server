@@ -13,10 +13,13 @@ use crate::{codec::fmtp, errors::RtpError};
 #[wire(name = "rtp_vp9_fmtp", spec = media_standards::RFC9628, syntax = "6.1.1", semantics = "7")]
 pub struct RtpVp9Fmtp {
     /// VP9 coding profile (`profile-id` in `0..=3`, default `Profile0` when omitted).
+    #[wire(values = Vp9Profile)]
     pub profile_id: Option<Vp9Profile>,
     /// Maximum frame rate in frames/second (`max-fr`, strictly `> 0`).
+    #[wire(domain = Numeric)]
     pub max_fr: Option<NonZeroU32>,
     /// Maximum frame size in `16x16` macroblocks (`max-fs`, strictly `> 0`).
+    #[wire(domain = Numeric)]
     pub max_fs: Option<NonZeroU32>,
 }
 

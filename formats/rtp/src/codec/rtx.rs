@@ -15,9 +15,11 @@ use super::fmtp_syntax::pairs;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtx_fmtp", spec = media_standards::RFC4588, syntax = "8.6")]
 pub struct RtxFmtp {
-    /// Associated primary media payload type (`apt`).
+    /// Primary payload type associated with this RTX format in the same media section.
+    #[wire(domain = Negotiated)]
     pub apt: u8,
     /// Optional sender packet buffer duration in milliseconds (`rtx-time`).
+    #[wire(domain = Numeric)]
     pub rtx_time: Option<u32>,
 }
 

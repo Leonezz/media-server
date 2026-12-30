@@ -416,5 +416,5 @@ fn negotiated_fields_keep_their_domain_with_or_without_a_static_table() {
     assert_eq!(payload["value_domain"], "Opaque");
     assert!(payload["value"].is_null());
     assert_eq!(explain("header.timestamp")["value_domain"], "Numeric");
-    assert!(explain("header.ssrc")["value_domain"].is_null());
+    assert_eq!(explain("header.ssrc")["value_domain"], "Identifier");
 }

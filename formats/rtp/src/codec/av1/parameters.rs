@@ -16,10 +16,13 @@ use crate::{codec::fmtp, errors::RtpError};
 #[wire(name = "rtp_av1_fmtp", spec = media_standards::AV1_RTP, syntax = "7.2.1", semantics = "7.1")]
 pub struct RtpAv1Fmtp {
     /// `profile` (`0..=2`).
+    #[wire(values = Av1Profile)]
     pub profile: Option<Av1Profile>,
     /// `level-idx` (`0..=31`).
+    #[wire(values = Av1Level)]
     pub level_idx: Option<Av1Level>,
     /// `tier` (`0` = Main, `1` = High).
+    #[wire(values = Av1Tier)]
     pub tier: Option<Av1Tier>,
 }
 

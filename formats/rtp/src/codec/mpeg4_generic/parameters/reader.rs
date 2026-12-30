@@ -222,6 +222,113 @@ mod tests {
     use wire_codec::{BitHit, NodeStatus};
 
     #[test]
+    fn mpeg4_codes_use_systems_assignments_and_literal_mode_tokens() {
+        use media_standards::{Mpeg4ObjectTypeIndication, Mpeg4StreamType};
+        use wire_codec::{InspectValues, ValueDomain, ValueKey};
+
+        let text = "streamType=5;objectType=64;profile-level-id=41;mode=AAC-hbr;config=1190";
+        let report = RtpMpeg4Fmtp::inspect_text(text);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed.stream_type, Some(StreamType::AudioStream));
+        assert_eq!(parsed.object_type, Some(64));
+        let field = |name| report.tree.find_by_path(name).unwrap();
+        for (name, table, label) in [
+            ("stream_type", Mpeg4StreamType::TABLE, "AudioStream"),
+            (
+                "object_type",
+                Mpeg4ObjectTypeIndication::TABLE,
+                "Mpeg4Audio",
+            ),
+        ] {
+            assert_eq!(field(name).desc.semantics.values, Some(table));
+            assert_eq!(field(name).value_info().unwrap().label, label);
+        }
+        assert_eq!(
+            field("mode").value_info().unwrap().key,
+            ValueKey::Text("AAC-hbr")
+        );
+        assert_eq!(
+            field("profile_level_id").desc.semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
+        assert_eq!(
+            field("config").desc.semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
+
+        // A case-insensitive parse does not change the original token.
+        let report = RtpMpeg4Fmtp::inspect_text("mode=aac-hbr");
+        assert_eq!(report.parsed.unwrap().mode, Mode::AAChbr);
+        assert!(
+            report
+                .tree
+                .find_by_path("mode")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn stream_type_assignments_round_trip_without_changing_aac_admission() {
+        use wire_codec::{
+            SyntaxValue,
+            ValueStatus::{Assigned, Private, Reserved},
+        };
+
+        for (code, ty, label, status) in [
+            (9, StreamType::MPEGJStream, "MPEGJStream", Assigned),
+            (
+                10,
+                StreamType::InteractionStream,
+                "InteractionStream",
+                Assigned,
+            ),
+            (11, StreamType::IPMPToolStream, "IPMPToolStream", Assigned),
+            (12, StreamType::FontDataStream, "FontDataStream", Assigned),
+            (13, StreamType::StreamingText, "StreamingText", Assigned),
+            (14, StreamType::ISOReserved(14), "Reserved", Reserved),
+            (31, StreamType::ISOReserved(31), "Reserved", Reserved),
+            (32, StreamType::Private(32), "Private", Private),
+        ] {
+            assert_eq!(StreamType::try_from(code).unwrap(), ty);
+            assert_eq!(u8::from(ty), code);
+            let text = format!(
+                "streamType={code};profile-level-id=41;config=1190;mode=AAC-hbr;sizeLength=13;indexLength=3;indexDeltaLength=3"
+            );
+            let params = text.parse::<RtpMpeg4Fmtp>().unwrap();
+            assert_eq!(params.stream_type, Some(ty));
+            assert_eq!(params.to_string(), text);
+            assert!(ExplicitAacHbr::parse_text(&text).is_err());
+
+            let report = RtpMpeg4Fmtp::inspect_text(&text);
+            assert_eq!(report.parsed.unwrap(), params);
+            let node = report.tree.find_by_path("stream_type").unwrap();
+            assert_eq!(&text[node.span.byte_range()], code.to_string());
+            assert_eq!(node.value, SyntaxValue::UInt(u64::from(code)));
+            let info = node.value_info().unwrap();
+            assert_eq!((info.label, info.status), (label, status));
+        }
+        for raw in 0..=u8::MAX {
+            let converted = StreamType::try_from(raw);
+            if raw <= 63 {
+                assert_eq!(converted.map(u8::from).unwrap(), raw);
+            } else {
+                assert!(matches!(converted, Err(RtpMpeg4Error::InvalidStreamType(n)) if n == raw));
+            }
+        }
+        for raw in [0, 64, 255] {
+            let text = format!("streamType={raw};mode=AAC-hbr");
+            assert!(
+                matches!(text.parse::<RtpMpeg4Fmtp>(), Err(RtpMpeg4Error::InvalidStreamType(n)) if n == raw)
+            );
+            assert!(
+                matches!(RtpMpeg4Fmtp::inspect_text(&text).parsed, Err(RtpMpeg4Error::InvalidStreamType(n)) if n == raw)
+            );
+        }
+    }
+
+    #[test]
     fn explicit_aac_hbr_preserves_stream_type_and_requires_all_au_fields() {
         let valid = "streamType=5;profile-level-id=41;config=1190;mode=AAC-hbr;sizeLength=13;indexLength=3;indexDeltaLength=3";
         let inspected = ExplicitAacHbr::inspect_text(valid);

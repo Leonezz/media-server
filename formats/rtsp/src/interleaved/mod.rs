@@ -27,6 +27,7 @@ pub(crate) const DOLLAR_SIGN: u8 = 0x24;
 )]
 #[wire_transient(
     dollar_sign,
+    domain = Fixed,
     hex,
     constraint = "14",
     reference(spec = media_standards::RFC2326, clause = "10.12", role = constraint),
@@ -35,13 +36,16 @@ pub(crate) const DOLLAR_SIGN: u8 = 0x24;
 )]
 #[wire_transient(
     length,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Payload byte length in network byte order (0..=65535)."
 )]
 pub struct RtspInterleavedPacket {
     /// Interleaved channel identifier negotiated via the Transport header (0..=255).
+    #[wire(domain = Negotiated)]
     pub channel_id: u8,
     /// Binary payload bytes carried on the interleaved channel (typically RTP or RTCP).
+    #[wire(domain = Opaque)]
     payload: Bytes,
 }
 

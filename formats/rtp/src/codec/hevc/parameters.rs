@@ -12,7 +12,8 @@ use codec_hevc::{
     ptl::{HevcLevel, HevcProfileIdc, HevcProfileSpace, HevcTier},
 };
 use wire_codec::{
-    DelimitedFields, StructSchema, TextCursor, TextFieldError, TextInspect, WireInspect, WireSchema,
+    DelimitedFields, FieldSpec, StructSchema, TextCursor, TextFieldError, TextInspect, WireInspect,
+    WireSchema,
 };
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
@@ -24,41 +25,45 @@ use crate::{codec::fmtp, errors::RtpError};
 #[wire(name = "hevc_fmtp", spec = media_standards::RFC7798, syntax = "7.2.1", semantics = "7.1")]
 #[wire_transient(
     vps_separator,
+    domain = Fixed,
     doc = "Comma delimiter separating Base64-encoded VPS NAL units in sprop-vps."
 )]
 #[wire_transient(
     sps_separator,
+    domain = Fixed,
     doc = "Comma delimiter separating Base64-encoded SPS NAL units in sprop-sps."
 )]
 #[wire_transient(
     pps_separator,
+    domain = Fixed,
     doc = "Comma delimiter separating Base64-encoded PPS NAL units in sprop-pps."
 )]
 #[wire_transient(
     list_padding,
+    domain = Reserved,
     doc = "Optional whitespace trimmed around Base64 entries inside sprop-vps, sprop-sps, or sprop-pps."
 )]
 pub struct RtpHevcFmtp {
     /// Negotiated 2-bit HEVC general_profile_space identifier (0..=3) qualifying profile-id.
-    #[wire(rename = "profile-space")]
+    #[wire(values = HevcProfileSpace, rename = "profile-space")]
     pub profile_space: Option<HevcProfileSpace>,
-    /// Negotiated HEVC general_profile_idc value identifying the bitstream profile.
-    #[wire(rename = "profile-id")]
+    /// HEVC general_profile_idc qualified by profile-space, which defaults to zero when absent.
+    #[wire(contextual_values = HevcProfileIdc, rename = "profile-id")]
     pub profile_id: Option<HevcProfileIdc>,
     /// Negotiated HEVC general_tier_flag selecting Main (0) or High (1) tier for level-id.
-    #[wire(rename = "tier-flag")]
+    #[wire(values = HevcTier, rename = "tier-flag")]
     pub tier_flag: Option<HevcTier>,
     /// Negotiated HEVC general_level_idc value equal to 30 times the level number.
-    #[wire(rename = "level-id")]
+    #[wire(values = HevcLevel, rename = "level-id")]
     pub level_id: Option<HevcLevel>,
     /// Indexed Base64-encoded out-of-band HEVC Video Parameter Set (VPS) NAL units.
-    #[wire(rename = "sprop-vps")]
+    #[wire(domain = Structure, rename = "sprop-vps")]
     pub sprop_vps: Vec<Bytes>,
     /// Indexed Base64-encoded out-of-band HEVC Sequence Parameter Set (SPS) NAL units.
-    #[wire(rename = "sprop-sps")]
+    #[wire(domain = Structure, rename = "sprop-sps")]
     pub sprop_sps: Vec<Bytes>,
     /// Indexed Base64-encoded out-of-band HEVC Picture Parameter Set (PPS) NAL units.
-    #[wire(rename = "sprop-pps")]
+    #[wire(domain = Structure, rename = "sprop-pps")]
     pub sprop_pps: Vec<Bytes>,
 }
 
@@ -218,14 +223,29 @@ impl TextInspect for RtpHevcFmtp {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_text<'a, C: TextCursor<'a>>(c: &mut C) -> Result<Self, Self::Error> {
+        const GENERAL: &[(FieldSpec, FieldSpec)] = &[RtpHevcFmtp::F.profile_id.binding()];
+        c.select_fields(Self::read_parameters, |(_, all_spaces_general)| {
+            if *all_spaces_general { GENERAL } else { &[] }
+        })
+        .map(|(params, _)| params)
+    }
+}
+
+impl RtpHevcFmtp {
+    fn read_parameters<'a, C: TextCursor<'a>>(c: &mut C) -> Result<(Self, bool), RtpError> {
         let f = &Self::F;
         let mut out = Self::new();
+        // RFC 7798 §7.1 defaults an absent space to zero. Keep the last parsed
+        // value, but a conflicting declaration precludes a space-zero label.
+        let mut all_spaces_general = true;
         fmtp::decode(c, RtpError::HevcFmtpError, |c, p| {
             if p.is("profile-space") {
-                out.profile_space =
-                    Some(p.number(c, f.profile_space, HevcProfileSpace::try_from_u8)?);
+                let space = p.number(c, f.profile_space, HevcProfileSpace::try_from_u8)?;
+                all_spaces_general &= space.defines_profile_idc();
+                out.profile_space = Some(space);
             } else if p.is("profile-id") {
-                out.profile_id = Some(p.number(c, f.profile_id, HevcProfileIdc::try_from_u8)?);
+                out.profile_id =
+                    Some(p.number(c, f.profile_id.unresolved(), HevcProfileIdc::try_from_u8)?);
             } else if p.is("tier-flag") {
                 out.tier_flag = Some(p.flag(c, f.tier_flag, |b| {
                     Ok::<_, RtpError>(HevcTier::from_bool(b))
@@ -262,7 +282,7 @@ impl TextInspect for RtpHevcFmtp {
             }
             Ok(())
         })?;
-        Ok(out)
+        Ok((out, all_spaces_general))
     }
 }
 
@@ -299,5 +319,129 @@ impl fmt::Display for RtpHevcFmtp {
             parts.push(format!("sprop-pps={}", encode_b64_nalus(&self.sprop_pps)));
         }
         f.write_str(&parts.join("; "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::{BitHit, InspectValues, SyntaxValue};
+
+    #[test]
+    fn profile_id_uses_the_explicit_or_default_space_in_either_order() {
+        for (text, space) in [
+            ("profile-id=14;profile-space=1", Some(HevcProfileSpace::A)),
+            ("profile-space=1;profile-id=14", Some(HevcProfileSpace::A)),
+            ("profile-id=14;profile-space=2", Some(HevcProfileSpace::B)),
+            ("profile-space=3;profile-id=14", Some(HevcProfileSpace::C)),
+            (
+                "profile-id=14;profile-space=0",
+                Some(HevcProfileSpace::General),
+            ),
+            (
+                "profile-space=0;profile-id=14",
+                Some(HevcProfileSpace::General),
+            ),
+            ("profile-id=14", None),
+        ] {
+            let report = RtpHevcFmtp::inspect_text(text);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(parsed, text.parse().unwrap());
+            assert_eq!(parsed.profile_space, space);
+            assert_eq!(
+                report.tree.find_by_path("profile-space").is_some(),
+                space.is_some()
+            );
+            let node = report.tree.find_by_path("profile-id").unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(14));
+            assert_eq!(&text[node.span.byte_range()], "14");
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            let expected = (space.unwrap_or_default() == HevcProfileSpace::General)
+                .then(|| HevcProfileIdc::TABLE.lookup(14).unwrap());
+            assert_eq!(node.value_info(), expected);
+            assert_eq!(node.meaning.as_deref(), expected.map(|entry| entry.label));
+        }
+    }
+
+    #[test]
+    fn conflicting_spaces_preserve_the_last_parsed_value_without_resolving_the_profile() {
+        use HevcProfileSpace::{A, General};
+
+        for (text, last, label) in [
+            (
+                "profile-space=1;profile-id=1;profile-space=0",
+                General,
+                None,
+            ),
+            ("profile-space=0;profile-id=1;profile-space=1", A, None),
+            (
+                "profile-id=1;PROFILE-SPACE=1;profile-space=0;profile-space=0",
+                General,
+                None,
+            ),
+            (
+                "profile-space=0;profile-id=1;profile-space=0",
+                General,
+                Some("Main"),
+            ),
+        ] {
+            let report = RtpHevcFmtp::inspect_text(text);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(parsed, text.parse().unwrap());
+            assert_eq!(parsed.profile_space, Some(last));
+            assert_eq!(parsed.profile_id, Some(HevcProfileIdc::Main));
+            let node = report.tree.find_by_path("profile-id").unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(1));
+            assert_eq!(node.value_info().map(|entry| entry.label), label, "{text}");
+            assert_eq!(node.meaning.as_deref(), label);
+        }
+    }
+
+    #[test]
+    fn profile_space_is_local_to_each_sdp_media_description() {
+        use sdp_formats::session::Sdp;
+        use wire_codec::TextInspectWith;
+
+        let text = concat!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n",
+            "m=video 5000 RTP/AVP 97\r\na=fmtp:97 profile-id=14;profile-space=1\r\na=rtpmap:97 H265/90000\r\n",
+            "m=video 5002 RTP/AVP 97\r\na=fmtp:97 profile-id=14\r\na=rtpmap:97 H265/90000\r\n",
+        );
+        let report = Sdp::inspect_text_with(text, &fmtp::RtpFmtpSdpInspector);
+        assert_eq!(
+            report.parsed.unwrap().to_string(),
+            Sdp::parse(text).unwrap().to_string()
+        );
+        assert!(report.tree.diagnostics.is_empty());
+        for (index, expected) in [None, HevcProfileIdc::TABLE.lookup(14)]
+            .into_iter()
+            .enumerate()
+        {
+            let path =
+                format!("media_description[{index}].attributes[0].fmtp.hevc_fmtp.profile-id");
+            let node = report.tree.find_by_path(&path).unwrap();
+            assert_eq!(&text[node.span.byte_range()], "14");
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(node.value_info(), expected);
+            assert_eq!(node.meaning.as_deref(), expected.map(|entry| entry.label));
+        }
+    }
+
+    #[test]
+    fn invalid_late_space_does_not_trigger_the_default_profile_table() {
+        let text = "profile-id=14;profile-space=4";
+        let report = RtpHevcFmtp::inspect_text(text);
+        assert!(report.parsed.is_err());
+        assert!(text.parse::<RtpHevcFmtp>().is_err());
+        let node = report.tree.find_by_path("profile-id").unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(14));
+        assert!(node.value_info().is_none());
+        assert!(node.meaning.is_none());
     }
 }

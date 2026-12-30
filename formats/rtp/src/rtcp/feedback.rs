@@ -77,10 +77,11 @@ fn fci_entries<'a, const N: usize>(kind: &str, fci: &'a [u8]) -> Result<&'a [[u8
 /// Unified RTCP AVPF feedback packet enum (covers PT=205 RTPFB and PT=206 PSFB).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "rtcp_feedback_packet", spec = media_standards::RFC4585, syntax = "6.1")]
-#[wire_transient(sender_ssrc, hex, doc = "Source generating this feedback.")]
-#[wire_transient(media_ssrc, hex, doc = "Media source to which the feedback applies.")]
+#[wire_transient(sender_ssrc, domain = Identifier, hex, doc = "Source generating this feedback.")]
+#[wire_transient(media_ssrc, domain = Identifier, hex, doc = "Media source to which the feedback applies.")]
 #[wire_transient(
     fci,
+    domain = Contextual,
     doc = "Feedback control information selected by packet type and format."
 )]
 pub enum RtcpFeedbackPacket {

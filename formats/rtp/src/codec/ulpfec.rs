@@ -13,11 +13,13 @@ use crate::{errors::RtpError, packet::RtpTrivialPacket};
 #[wire(name = "ulpfec_level0", spec = media_standards::RFC5109, syntax = "7.4")]
 pub struct UlpFecLevelHeader {
     /// Length in bytes of the Level-0 FEC repair payload.
+    #[wire(domain = Numeric)]
     pub protection_length: u16,
     /// Bitmask indicating protected RTP packets relative to sn_base.
-    #[wire(hex)]
+    #[wire(domain = Bitmask, hex)]
     pub mask: u64,
     /// XOR parity bytes protecting RTP headers beyond the fixed header and payloads.
+    #[wire(domain = Bytes)]
     pub fec_payload: Bytes,
 }
 
@@ -30,27 +32,37 @@ pub struct UlpFecLevelHeader {
 )]
 pub struct UlpFecPacket {
     /// Extension flag, fixed to zero in this format.
+    #[wire(domain = Fixed)]
     pub e_bit: bool,
     /// Long-mask flag selecting a 48-bit mask (1) or 16-bit mask (0).
+    #[wire(domain = Flag)]
     pub l_bit: bool,
-    /// XOR recovery bit for the RTP padding flag.
+    /// Set when an odd number of protected packets have the RTP padding flag set.
+    #[wire(domain = Flag)]
     pub p_recovery: bool,
-    /// XOR recovery bit for the RTP header extension flag.
+    /// Set when an odd number of protected packets have the RTP header extension flag set.
+    #[wire(domain = Flag)]
     pub x_recovery: bool,
-    /// XOR recovery value for the 4-bit RTP CSRC count field.
+    /// XOR of the 4-bit CSRC counts across the protected RTP packets.
+    #[wire(domain = Contextual)]
     pub cc_recovery: u8,
-    /// XOR recovery bit for the RTP marker flag.
+    /// Set when an odd number of protected packets have the RTP marker flag set.
+    #[wire(domain = Flag)]
     pub m_recovery: bool,
-    /// XOR recovery value for the 7-bit RTP payload type field.
+    /// XOR of the 7-bit payload types across the protected RTP packets.
+    #[wire(domain = Contextual)]
     pub pt_recovery: u8,
     /// Lowest RTP sequence number protected by this FEC packet.
+    #[wire(domain = Numeric)]
     pub sn_base: u16,
-    /// XOR recovery value for the 32-bit RTP timestamp.
-    #[wire(hex)]
+    /// XOR of the 32-bit timestamps across the protected RTP packets.
+    #[wire(domain = Contextual, hex)]
     pub ts_recovery: u32,
     /// XOR recovery value for the protected RTP payload lengths.
+    #[wire(domain = Contextual)]
     pub length_recovery: u16,
     /// ULP Level-0 header and parity payload.
+    #[wire(domain = Structure)]
     pub level0: UlpFecLevelHeader,
 }
 

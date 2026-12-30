@@ -17,6 +17,7 @@ pub const MAX_RED_BLOCKS: usize = 8;
 #[wire(name = "red_fmtp", spec = media_standards::RFC2198, syntax = "5")]
 #[wire_transient(
     separator,
+    domain = Fixed,
     doc = "Slash delimiter separating redundant encoding payload types."
 )]
 #[wire_transient(
@@ -26,6 +27,7 @@ pub const MAX_RED_BLOCKS: usize = 8;
 )]
 pub struct RedFmtp {
     /// Ordered payload types referenced by the redundant encoding format parameter.
+    #[wire(domain = Negotiated)]
     pub encodings: Vec<u8>,
 }
 
@@ -92,12 +94,16 @@ impl fmt::Display for RedFmtp {
 #[wire(name = "red_block_header", spec = media_standards::RFC2198, syntax = "3")]
 pub struct RedBlockHeader {
     /// Continuation flag set to 1 when another block header follows.
+    #[wire(domain = Flag)]
     pub f_bit: bool,
     /// Payload type of the encoded data block.
+    #[wire(domain = Negotiated)]
     pub block_pt: u8,
     /// Unsigned 14-bit timestamp offset relative to the RTP header timestamp.
+    #[wire(domain = Numeric)]
     pub timestamp_offset: Option<u16>,
     /// Length in bytes of the redundant data block payload.
+    #[wire(domain = Numeric)]
     pub block_length: Option<u16>,
 }
 
@@ -106,10 +112,13 @@ pub struct RedBlockHeader {
 #[wire(name = "red_block", spec = media_standards::RFC2198, syntax = "3")]
 pub struct RedBlock {
     /// Payload type of the encoded data block.
+    #[wire(domain = Negotiated)]
     pub pt: u8,
     /// Timestamp offset relative to the RTP header timestamp for redundant blocks.
+    #[wire(domain = Numeric)]
     pub timestamp_offset: Option<u16>,
     /// Encoded payload bytes for this block.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -126,6 +135,7 @@ pub struct RedBlock {
 )]
 pub struct RedPacket {
     /// Ordered redundant blocks followed by the primary block.
+    #[wire(domain = Structure)]
     pub blocks: Vec<RedBlock>,
 }
 

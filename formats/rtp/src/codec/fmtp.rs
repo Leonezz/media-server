@@ -340,6 +340,44 @@ mod tests {
     }
 
     #[test]
+    fn media_local_bindings_select_the_profile_table_before_resolving_the_code() {
+        use sdp_formats::session::Sdp;
+        use wire_codec::{TextInspectWith, ValueDomain};
+
+        let text = concat!(
+            "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n",
+            "m=video 5000 RTP/AVP 97 98\r\na=fmtp:97 profile-id=1\r\na=rtpmap:97 H265/90000\r\n",
+            "a=fmtp:98 apt=97\r\na=rtpmap:98 rtx/90000\r\n",
+            "m=video 5002 RTP/AVP 97\r\na=fmtp:97 profile-id=1\r\na=rtpmap:97 VP9/90000\r\n",
+        );
+        let report = Sdp::inspect_text_with(text, &RtpFmtpSdpInspector);
+        assert_eq!(
+            report.parsed.unwrap().to_string(),
+            Sdp::parse(text).unwrap().to_string()
+        );
+        assert!(report.tree.diagnostics.is_empty());
+        for (index, path, label) in [
+            (0, "hevc_fmtp.profile-id", "Main"),
+            (1, "rtp_vp9_fmtp.profile_id", "Profile1"),
+        ] {
+            let fmtp = format!("media_description[{index}].attributes[0].fmtp");
+            let pt = report.tree.find_by_path(&format!("{fmtp}.fmt")).unwrap();
+            assert_eq!(pt.desc.semantics.domain, Some(ValueDomain::Negotiated));
+            let profile = report.tree.find_by_path(&format!("{fmtp}.{path}")).unwrap();
+            assert_eq!(profile.value, SyntaxValue::UInt(1));
+            assert_eq!(profile.value_info().unwrap().label, label);
+            assert_eq!(&text[profile.span.byte_range()], "1");
+        }
+        let apt = report
+            .tree
+            .find_by_path("media_description[0].attributes[2].fmtp.rtx_fmtp.apt")
+            .unwrap();
+        assert_eq!(apt.desc.semantics.domain, Some(ValueDomain::Negotiated));
+        assert_eq!(apt.value, SyntaxValue::UInt(97));
+        assert!(apt.value_info().is_none());
+    }
+
+    #[test]
     fn implicit_mpa_mapping_preserves_the_fmtp_value_position() {
         use sdp_formats::session::Sdp;
         use wire_codec::TextInspectWith;

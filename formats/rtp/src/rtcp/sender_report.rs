@@ -18,16 +18,16 @@ use super::{
 #[wire(name = "rtcp_sender_info", spec = media_standards::RFC3550, syntax = "6.4.1")]
 pub struct SenderInfo {
     /// NTP time corresponding to the RTP timestamp in this report.
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub ntp_timestamp: SimpleNtp,
     /// Sampling clock value for the same instant as the NTP timestamp.
-    #[wire(unit = "RTP clock ticks")]
+    #[wire(domain = Numeric, unit = "RTP clock ticks")]
     pub rtp_timestamp: u32,
     /// RTP data packets sent by this source since transmission began.
-    #[wire(unit = "packets")]
+    #[wire(domain = Numeric, unit = "packets")]
     pub sender_packet_count: u32,
     /// RTP payload bytes sent by this source, excluding headers and padding.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub sender_octet_count: u32,
 }
 
@@ -121,14 +121,16 @@ impl WireEncode for SenderInfo {
 #[wire(name = "rtcp_sender_report", spec = media_standards::RFC3550, syntax = "6.4.1")]
 pub struct RtcpSenderReport {
     /// SSRC of the active sender originating this sender report.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub sender_ssrc: u32,
     /// 20-byte sender timing and transmission counters correlating NTP wallclock time with the RTP clock.
+    #[wire(domain = Structure)]
     pub sender_info: SenderInfo,
     /// Indexed per-source reception statistics blocks (0..=31, count given by common header RC).
-    #[wire(rename = "report_block")]
+    #[wire(domain = Structure, rename = "report_block")]
     report_blocks: Vec<ReportBlock>,
     /// Optional profile-specific extension bytes remaining after the reception report blocks.
+    #[wire(domain = Opaque)]
     profile_specific_extension: Option<Bytes>,
 }
 

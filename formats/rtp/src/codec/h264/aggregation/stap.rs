@@ -35,15 +35,18 @@ use crate::codec::h264::errors::RtpH264Error;
 )]
 #[wire_transient(
     nal_size,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Nonzero byte length of this NAL unit including its header, encoded as a 16-bit integer."
 )]
 #[wire_transient(
     nal_header,
-    doc = "First byte (1-byte H.264 NAL unit header) of an aggregated NAL unit sharing the packet RTP timestamp."
+    domain = Bitmask,
+    doc = "NAL header packing the forbidden bit, two reference priority bits and five unit type bits."
 )]
 #[wire_transient(
     nal_unit,
+    domain = Opaque,
     doc = "Remaining bytes of the aggregated NAL unit after its 1-byte header (nal_size - 1 bytes)."
 )]
 pub struct StapAFormat {
@@ -120,19 +123,23 @@ impl WireEncode for StapAFormat {
 )]
 #[wire_transient(
     nal_size,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Nonzero byte length of this NAL unit including its header, encoded as a 16-bit integer."
 )]
 #[wire_transient(
     nal_header,
-    doc = "First byte (1-byte H.264 NAL unit header) of an aggregated NAL unit sharing the packet RTP timestamp."
+    domain = Bitmask,
+    doc = "NAL header packing the forbidden bit, two reference priority bits and five unit type bits."
 )]
 #[wire_transient(
     nal_unit,
+    domain = Opaque,
     doc = "Remaining bytes of the aggregated NAL unit after its 1-byte header (nal_size - 1 bytes)."
 )]
 pub struct StapBFormat {
     /// 16-bit decoding order number (DON) of the first aggregated NAL unit. Subsequent units increment DON modulo 65536.
+    #[wire(domain = Numeric)]
     pub decode_order_number: u16,
     #[wire(skip)]
     pub nal_units: Vec<NalUnit>,

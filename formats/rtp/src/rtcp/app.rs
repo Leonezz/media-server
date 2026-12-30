@@ -31,12 +31,13 @@ pub struct RtcpAppPacket {
     #[wire(skip)]
     pub header: RtcpCommonHeader,
     /// SSRC or CSRC of the source associated with this application-defined packet.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub ssrc: u32,
     /// Four-character ASCII identifier naming the set of application-defined RTCP packets.
-    #[wire(fourcc)]
+    #[wire(domain = Identifier, fourcc)]
     pub name: [u8; 4],
     /// Application-dependent data bytes following the 4-byte ASCII name.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 

@@ -12,6 +12,7 @@ pub struct AccessUnit {
     #[wire(skip)]
     pub header: AuHeader,
     /// Complete MPEG-4 access unit payload sized by AU-size, constantSize, or remaining packet bytes.
+    #[wire(domain = Opaque)]
     pub body: Bytes,
 
     #[wire(skip)]
@@ -36,6 +37,7 @@ pub struct AccessUnitFragment {
     #[wire(skip)]
     pub header: AuHeader,
     /// Fragment of a single MPEG-4 access unit spanning the remaining bytes of the RTP payload.
+    #[wire(domain = Opaque)]
     pub body: BytesMut,
 
     #[wire(skip)]

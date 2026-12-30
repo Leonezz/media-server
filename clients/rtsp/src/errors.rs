@@ -10,7 +10,7 @@ use yams_diagnostics::{Diagnostic, Reason, reason, with_context};
 
 /// A final response to the current background request. Media may still flow.
 #[derive(Debug, Error, Clone, Copy)]
-#[error("RTSP keepalive {method} (CSeq {cseq}) rejected with {status:?}")]
+#[error("RTSP keepalive {method} (CSeq {cseq}) rejected with {}", u16::from(*status))]
 pub struct KeepaliveRejection {
     pub method: &'static str,
     pub cseq: u32,
@@ -105,7 +105,7 @@ pub enum RtspClientError {
     #[error("rtsp protocol error: {0}")]
     Protocol(String),
 
-    #[error("rtsp status error on {method}: {status:?}")]
+    #[error("rtsp status error on {method}: {}", u16::from(*status))]
     UnexpectedStatus {
         method: &'static str,
         status: RtspStatus,
@@ -255,3 +255,31 @@ impl Diagnostic for RtspClientError {
 }
 
 pub type RtspClientResult<T> = Result<T, RtspClientError>;
+
+#[test]
+fn errors_without_a_response_version_identify_the_numeric_status() {
+    for code in [452, 463] {
+        let status = RtspStatus::try_from(code).unwrap();
+        let keepalive = KeepaliveRejection {
+            method: "OPTIONS",
+            cseq: 9,
+            status,
+            challenge: None,
+        };
+        let error = RtspClientError::UnexpectedStatus {
+            method: "PLAY",
+            status,
+        };
+        assert_eq!(
+            keepalive.to_string(),
+            format!("RTSP keepalive OPTIONS (CSeq 9) rejected with {code}")
+        );
+        assert_eq!(
+            error.to_string(),
+            format!("rtsp status error on PLAY: {code}")
+        );
+        for debug in [format!("{keepalive:?}"), format!("{error:?}")] {
+            assert!(debug.contains(&format!("status: {code}")));
+        }
+    }
+}

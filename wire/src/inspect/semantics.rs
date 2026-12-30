@@ -91,8 +91,19 @@
 //!     #[inspect(value = 3)] Other,
 //! }
 //! ```
+//!
+//! ASCII-insensitive tables cannot assign two spellings of the same token.
+//!
+//! ```compile_fail
+//! #[derive(wire_codec::InspectLabel)]
+//! #[inspect(table = "demo.transport", ascii_case_insensitive)]
+//! enum Transport {
+//!     #[inspect(value = "TCP")] Tcp,
+//!     #[inspect(value = "tCp")] Other,
+//! }
+//! ```
 
-use std::borrow::Cow;
+use std::{borrow::Cow, cmp::Ordering};
 
 use super::{FieldDescriptor, FieldSpec, NodeId, NodeStatus, SyntaxNode, SyntaxTree, SyntaxValue};
 
@@ -245,6 +256,7 @@ pub struct ValueTable {
     pub name: &'static str,
     pub refs: &'static [SpecRef],
     entries: &'static [ValueInfo],
+    ascii_case_insensitive: bool,
 }
 
 impl ValueTable {
@@ -253,6 +265,25 @@ impl ValueTable {
         name: &'static str,
         refs: &'static [SpecRef],
         entries: &'static [ValueInfo],
+    ) -> Self {
+        Self::checked(name, refs, entries, false)
+    }
+
+    /// For grammars that ignore ASCII case. Keys retain their registered spelling
+    /// and must be unique and ordered after folding ASCII letters to lowercase.
+    pub const fn new_ascii_case_insensitive(
+        name: &'static str,
+        refs: &'static [SpecRef],
+        entries: &'static [ValueInfo],
+    ) -> Self {
+        Self::checked(name, refs, entries, true)
+    }
+
+    const fn checked(
+        name: &'static str,
+        refs: &'static [SpecRef],
+        entries: &'static [ValueInfo],
+        ascii_case_insensitive: bool,
     ) -> Self {
         assert!(!name.is_empty() && !entries.is_empty(), "empty value table");
         let mut i = 0;
@@ -268,12 +299,16 @@ impl ValueTable {
                     if i > 0
                         && let ValueKey::Text(prev) = entries[i - 1].key
                     {
-                        assert!(text_before(prev, text), "duplicate or unsorted text key");
+                        assert!(
+                            text_cmp(prev, text, ascii_case_insensitive).is_lt(),
+                            "duplicate or unsorted text key"
+                        );
                     }
                     i += 1;
                     continue;
                 }
             };
+            assert!(!ascii_case_insensitive, "ASCII matching requires text keys");
             assert!(i == 0 || last.is_some(), "mixed key types");
             assert!(start <= end, "reversed value range");
             if let Some(prev) = last {
@@ -286,18 +321,35 @@ impl ValueTable {
             name,
             refs,
             entries,
+            ascii_case_insensitive,
         }
     }
 
     /// Build a sorted view of a registry in a constant expression. This keeps
     /// registration order independent of the index. `new` still validates it.
-    pub const fn sorted<const N: usize>(mut entries: [ValueInfo; N]) -> [ValueInfo; N] {
+    pub const fn sorted<const N: usize>(entries: [ValueInfo; N]) -> [ValueInfo; N] {
+        Self::sorted_by_key(entries, false)
+    }
+
+    /// Sort in the key order used by [`Self::new_ascii_case_insensitive`].
+    pub const fn sorted_ascii_case_insensitive<const N: usize>(
+        entries: [ValueInfo; N],
+    ) -> [ValueInfo; N] {
+        Self::sorted_by_key(entries, true)
+    }
+
+    const fn sorted_by_key<const N: usize>(
+        mut entries: [ValueInfo; N],
+        ascii_case_insensitive: bool,
+    ) -> [ValueInfo; N] {
         let mut i = 1;
         while i < N {
             let mut j = i;
             while j > 0 {
                 let before = match (entries[j].key, entries[j - 1].key) {
-                    (ValueKey::Text(a), ValueKey::Text(b)) => text_before(a, b),
+                    (ValueKey::Text(a), ValueKey::Text(b)) => {
+                        text_cmp(a, b, ascii_case_insensitive).is_lt()
+                    }
                     (
                         ValueKey::Exact(a) | ValueKey::Range(a, _),
                         ValueKey::Exact(b) | ValueKey::Range(b, _),
@@ -320,7 +372,6 @@ impl ValueTable {
     }
 
     pub fn lookup(&self, code: u64) -> Option<&'static ValueInfo> {
-        use std::cmp::Ordering;
         let index = self
             .entries
             .binary_search_by(|e| match e.key {
@@ -338,6 +389,7 @@ impl ValueTable {
         let index = self
             .entries
             .binary_search_by(|e| match e.key {
+                ValueKey::Text(s) if self.ascii_case_insensitive => text_cmp(s, text, true),
                 ValueKey::Text(s) => s.cmp(text),
                 _ => std::cmp::Ordering::Less,
             })
@@ -346,16 +398,31 @@ impl ValueTable {
     }
 }
 
-// str::cmp is not const. Keep the same byte ordering as lookup_text.
-const fn text_before(a: &str, b: &str) -> bool {
+// Share one ordering between constant table construction and binary search.
+// Only ASCII letters fold. All other bytes, including UTF-8, compare literally.
+const fn text_cmp(a: &str, b: &str, ascii_case_insensitive: bool) -> Ordering {
     let mut i = 0;
     while i < a.len() && i < b.len() {
-        if a.as_bytes()[i] != b.as_bytes()[i] {
-            return a.as_bytes()[i] < b.as_bytes()[i];
+        let (mut x, mut y) = (a.as_bytes()[i], b.as_bytes()[i]);
+        if ascii_case_insensitive {
+            x = x.to_ascii_lowercase();
+            y = y.to_ascii_lowercase();
+        }
+        if x < y {
+            return Ordering::Less;
+        }
+        if x > y {
+            return Ordering::Greater;
         }
         i += 1;
     }
-    a.len() < b.len()
+    if a.len() < b.len() {
+        Ordering::Less
+    } else if a.len() > b.len() {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
 }
 
 /// A single wire definition with code assignments determined by parsed context.
@@ -429,6 +496,8 @@ pub trait InspectValues {
 /// Declare a code space without introducing a second parser or a runtime enum.
 /// Prefer deriving `InspectLabel` on an existing enum when it owns the codes.
 /// Keys are sorted, mutually exclusive numeric codes or literal text tokens.
+/// When the grammar ignores ASCII case, add `ascii_case_insensitive,` before
+/// the entries. The table sorts those text keys at compile time.
 /// A document with no section numbers can be cited with `None`.
 ///
 /// ```
@@ -466,9 +535,18 @@ pub trait InspectValues {
 macro_rules! value_table {
     (@clause None) => { ::core::option::Option::None };
     (@clause $clause:literal) => { ::core::option::Option::Some($clause) };
+    (@table [] $name:expr, $refs:expr, $entries:expr) => {
+        $crate::ValueTable::new($name, $refs, &$entries)
+    };
+    (@table [ascii_case_insensitive] $name:expr, $refs:expr, $entries:expr) => {
+        $crate::ValueTable::new_ascii_case_insensitive(
+            $name, $refs, &$crate::ValueTable::sorted_ascii_case_insensitive($entries)
+        )
+    };
     (
         $(#[$attr:meta])*
         $vis:vis $ty:ident, $name:literal, $spec:path, $clause:tt,
+        $($matching:ident,)?
         [$(($key:ident($($arg:expr),+), $status:ident, $label:expr, $summary:expr)),+ $(,)?] $(,)?
     ) => {
         $(#[$attr])*
@@ -476,16 +554,16 @@ macro_rules! value_table {
 
         impl $crate::InspectValues for $ty {
             const TABLE: &'static $crate::ValueTable = {
-                static TABLE: $crate::ValueTable = $crate::ValueTable::new(
+                static TABLE: $crate::ValueTable = $crate::value_table!(@table [$($matching)?]
                     $name,
                     &[$spec.reference($crate::RefRole::ValueTable, $crate::value_table!(@clause $clause))],
-                    &[$($crate::ValueInfo {
+                    [$($crate::ValueInfo {
                         key: $crate::ValueKey::$key($($arg),+),
                         label: $label,
                         summary: ::core::option::Option::Some($summary),
                         status: $crate::ValueStatus::$status,
                         refs: &[],
-                    }),+],
+                    }),+]
                 );
                 &TABLE
             };
@@ -879,6 +957,63 @@ mod tests {
             assert_eq!(node.value, SyntaxValue::Text(token.into()));
             assert_eq!(node.value_info(), expected);
         }
+    }
+
+    #[test]
+    fn ascii_matching_sorts_by_folded_bytes_and_returns_the_declared_key() {
+        #[derive(InspectLabel)]
+        #[inspect(table = "test.transport", ascii_case_insensitive)]
+        enum Transport {
+            #[inspect(value = "UDP")]
+            Udp,
+            #[inspect(value = "tcp")]
+            Tcp,
+        }
+        let table = Transport::TABLE;
+        assert_eq!(table.entries()[0].key, ValueKey::Text("tcp"));
+        assert_eq!(table.lookup_text("TcP"), Transport::Tcp.value_info());
+        assert_eq!(table.lookup_text("udp"), Transport::Udp.value_info());
+        assert_eq!(table.lookup_text("uDp").unwrap().key, ValueKey::Text("UDP"));
+        for unknown in ["", "ud", "udp2", " udp", "udp ", "ＵDP"] {
+            assert!(table.lookup_text(unknown).is_none());
+        }
+        assert!(table.lookup(0).is_none());
+
+        crate::value_table! {
+            Names, "test.names.folded", FIRST, None, ascii_case_insensitive, [
+                (Text("Z"), Assigned, "Last", "Last item."),
+                (Text("a1"), Assigned, "Long", "A longer name."),
+                (Text("A"), Assigned, "Short", "A prefix."),
+            ]
+        }
+        for (entry, spelling) in Names::TABLE.entries().iter().zip(["a", "A1", "z"]) {
+            assert_eq!(Names::TABLE.lookup_text(spelling), Some(entry));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate or unsorted text key")]
+    fn ascii_matching_rejects_case_collisions() {
+        static ROWS: [ValueInfo; 2] = [
+            ValueInfo {
+                key: ValueKey::Text("TCP"),
+                label: "TCP",
+                status: ValueStatus::Assigned,
+                summary: None,
+                refs: &[],
+            },
+            ValueInfo {
+                key: ValueKey::Text("tcp"),
+                label: "Other",
+                status: ValueStatus::Assigned,
+                summary: None,
+                refs: &[],
+            },
+        ];
+        let literal = ValueTable::new("test.literal", &[], &ROWS);
+        assert_eq!(literal.lookup_text("TCP"), Some(&ROWS[0]));
+        assert_eq!(literal.lookup_text("tcp"), Some(&ROWS[1]));
+        ValueTable::new_ascii_case_insensitive("test.duplicate", &[], &ROWS);
     }
 
     #[test]

@@ -19,18 +19,19 @@ use super::payload_types::RtcpPayloadType;
 )]
 pub struct RtcpCommonHeader {
     /// RTCP protocol version.
-    #[wire(constraint = "6.4.1", note = "This specification defines version 2.")]
+    #[wire(domain = Fixed, constraint = "6.4.1", note = "This specification defines version 2.")]
     pub version: u8,
-    /// The last octet of a padded packet holds the padding length.
+    /// When set, the packet ends in padding whose last octet gives its total length.
+    #[wire(domain = Flag)]
     pub padding: bool,
-    /// Packet-specific count, subtype or feedback format.
-    #[wire(rename = "RC")]
+    /// Packet type selects a report or source count, application subtype, or feedback format.
+    #[wire(domain = Contextual, rename = "RC")]
     pub count: u8,
     /// RTCP packet type. This uses a separate registry from the RTP payload type.
     #[wire(values = iana_formats::rtp_parameters::RtcpPacketType)]
     pub payload_type: RtcpPayloadType,
     /// Packet length in 32-bit words minus one, including the header and any padding.
-    #[wire(unit = "words - 1")]
+    #[wire(domain = Numeric, unit = "words - 1")]
     pub length: u16,
 }
 

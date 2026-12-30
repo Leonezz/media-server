@@ -658,6 +658,226 @@ Content-Length: 120\r\n\r\n";
     }
 
     #[test]
+    fn header_lookup_keeps_literal_wire_spelling_and_unknown_extensions() {
+        use wire_codec::TextInspect;
+
+        let text = "RTSP/1.0 200 OK\r\ncseq: 8\r\nX-Example: token\r\n\r\n";
+        let report = RtspResponse::inspect_text(text);
+        assert_eq!(report.parsed.unwrap().headers().cseq(), Some(8));
+        let version = report.tree.find_by_path("status_line.version").unwrap();
+        assert_eq!(
+            version.value_info().unwrap().key,
+            wire_codec::ValueKey::Text("RTSP/1.0")
+        );
+        for (index, token) in [(0, "cseq"), (1, "X-Example")] {
+            let node = report
+                .tree
+                .find_by_path(&format!("header[{index}].header_name"))
+                .unwrap();
+            assert_eq!(&text[node.span.byte_range()], token);
+            assert!(node.value_info().is_none());
+            assert!(
+                node.desc
+                    .semantics
+                    .values
+                    .unwrap()
+                    .lookup_text("CSeq")
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn transport_inspection_uses_request_and_response_versions_without_changing_framing() {
+        use crate::header::transport::TransportMode;
+        use wire_codec::{BitHit, NodeStatus, TextInspect, ValueKey};
+
+        for (version, expected) in [("1.0", None), ("2.0", Some("PLAY")), ("2.1", None)] {
+            let headers = "tRaNsPoRt: RTP/AVP/TCP;unicast;mode=\"pLaY\"\r\n\r\n";
+            let request = format!("SETUP rtsp://example.com/foo RTSP/{version}\r\n{headers}");
+            let response = format!("RTSP/{version} 200 OK\r\n{headers}");
+            let req = RtspRequest::inspect_text(&request);
+            let resp = RtspResponse::inspect_text(&response);
+            for message_headers in [
+                req.parsed.unwrap().headers(),
+                resp.parsed.unwrap().headers(),
+                RtspRequest::parse(&request).unwrap().headers(),
+                RtspResponse::parse(&response).unwrap().headers(),
+            ] {
+                assert!(matches!(
+                    message_headers.transport().unwrap().mode.as_slice(),
+                    [TransportMode::Play]
+                ));
+            }
+            for (input, tree) in [(&request, req.tree), (&response, resp.tree)] {
+                let mode = tree.find_by_path("header[0].header_value.mode").unwrap();
+                assert_eq!(&input[mode.span.byte_range()], "pLaY");
+                assert_eq!(tree.node_at_bit(mode.span.start), BitHit::Node(mode.id));
+                assert_eq!(
+                    mode.value_info().map(|row| row.key),
+                    expected.map(ValueKey::Text)
+                );
+            }
+        }
+
+        let invalid_method = "pLaY rtsp://example.com/foo RTSP/1.0\r\n\r\n";
+        assert!(RtspRequest::parse(invalid_method).is_err());
+        let req = RtspRequest::inspect_text(invalid_method);
+        assert!(req.parsed.is_err());
+        let method = req.tree.find_by_path("request_line.method").unwrap();
+        assert_eq!(method.status, NodeStatus::Invalid);
+        assert!(method.value_info().is_none());
+
+        // A bad Transport parameter is diagnosed by the optional subgrammar.
+        let input = "RTSP/2.0 200 OK\r\nTransport: RTP/AVP/TCP;interleaved=bad\r\nCSeq: 8\r\n\r\n";
+        let resp = RtspResponse::inspect_text(input);
+        assert_eq!(resp.parsed.unwrap().headers().cseq(), Some(8));
+        assert_eq!(
+            RtspResponse::parse(input).unwrap().headers().cseq(),
+            Some(8)
+        );
+        let bad = resp
+            .tree
+            .find_by_path("header[0].header_value.interleaved")
+            .unwrap();
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(&input[bad.span.byte_range()], "bad");
+        assert_eq!(resp.tree.diagnostics[0].node_id, bad.id);
+    }
+
+    #[test]
+    fn mode_list_tokens_keep_their_own_wire_positions_in_requests_and_responses() {
+        use crate::header::transport::TransportMode;
+        use wire_codec::{BitHit, SyntaxValue, TextInspect};
+
+        let headers = "Transport: RTP/AVP/TCP;mode=\"pLaY,foo, pLaY,RECORD\"\r\nCSeq: 5\r\n\r\n";
+        for (version, play, record) in [
+            ("1.0", None, Some("RECORD")),
+            ("2.0", Some("PLAY"), None),
+            ("2.1", None, None),
+        ] {
+            let request = format!("SETUP rtsp://example.com/foo RTSP/{version}\r\n{headers}");
+            let response = format!("RTSP/{version} 200 OK\r\n{headers}");
+            let req = RtspRequest::inspect_text(&request);
+            let resp = RtspResponse::inspect_text(&response);
+            for parsed in [
+                req.parsed.unwrap().headers(),
+                resp.parsed.unwrap().headers(),
+                RtspRequest::parse(&request).unwrap().headers(),
+                RtspResponse::parse(&response).unwrap().headers(),
+            ] {
+                assert_eq!(parsed.cseq(), Some(5));
+                assert!(matches!(parsed.transport().unwrap().mode.as_slice(),
+                    [TransportMode::Play, TransportMode::Other(ext), TransportMode::Play, TransportMode::Record] if ext == "foo"));
+            }
+            for (input, tree) in [(&request, req.tree), (&response, resp.tree)] {
+                let start = input.find("pLaY").unwrap();
+                for (i, offset, token, label) in [
+                    (0, 0, "pLaY", play),
+                    (1, 5, "foo", None),
+                    (2, 10, "pLaY", play),
+                    (3, 15, "RECORD", record),
+                ] {
+                    let node = tree
+                        .find_by_path(&format!("header[0].header_value.mode[{i}]"))
+                        .unwrap();
+                    assert_eq!(
+                        node.span.byte_range(),
+                        start + offset..start + offset + token.len()
+                    );
+                    assert_eq!(&input[node.span.byte_range()], token);
+                    assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+                    assert_eq!(node.value, SyntaxValue::Text(token.into()));
+                    assert_eq!(node.value_info().map(|row| row.label), label);
+                    assert_eq!(node.meaning.as_deref(), label);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_mode_keeps_the_valid_prefix_and_following_message_headers() {
+        use wire_codec::{NodeStatus, TextInspect};
+
+        let headers = "Transport: RTP/AVP/TCP;mode=\"pLaY,bad/token\"\r\nCSeq: 7\r\n\r\n";
+        let request = format!("SETUP rtsp://example.com/foo RTSP/2.0\r\n{headers}");
+        let response = format!("RTSP/2.0 200 OK\r\n{headers}");
+        let req = RtspRequest::inspect_text(&request);
+        let resp = RtspResponse::inspect_text(&response);
+        for parsed in [
+            req.parsed.unwrap().headers(),
+            resp.parsed.unwrap().headers(),
+            RtspRequest::parse(&request).unwrap().headers(),
+            RtspResponse::parse(&response).unwrap().headers(),
+        ] {
+            assert_eq!(parsed.cseq(), Some(7));
+            assert!(parsed.transport().is_none());
+        }
+        for (input, tree) in [(&request, req.tree), (&response, resp.tree)] {
+            let first = tree.find_by_path("header[0].header_value.mode[0]").unwrap();
+            let bad = tree.find_by_path("header[0].header_value.mode[1]").unwrap();
+            assert_eq!(first.meaning.as_deref(), Some("PLAY"));
+            assert_eq!(&input[bad.span.byte_range()], "bad/token");
+            assert_eq!(bad.status, NodeStatus::Invalid);
+            assert_eq!(tree.diagnostics[0].node_id, bad.id);
+            assert!(bad.value_info().is_none());
+        }
+    }
+
+    #[test]
+    fn method_lookup_waits_for_the_version_in_the_same_request_line() {
+        use wire_codec::{InspectLabel, RefRole, TextInspect};
+        for (method, v1, v2) in [
+            ("PLAY", true, true),
+            ("ANNOUNCE", true, false),
+            ("RECORD", true, false),
+            ("PLAY_NOTIFY", false, true),
+        ] {
+            let unbound = method.parse::<RtspMethod>().unwrap();
+            assert!(unbound.inspect_label().is_none());
+            assert!(unbound.value_info().is_none());
+            for (version, assigned, source) in [
+                ("1.0", v1, "RFC 2326 §10"),
+                ("2.0", v2, "RFC 7826 Table 7"),
+                ("1.1", false, ""),
+            ] {
+                let input = format!("{method} rtsp://example.com/foo RTSP/{version}\r\n\r\n");
+                let report = RtspRequest::inspect_text(&input);
+                assert_eq!(
+                    report.parsed.unwrap().method(),
+                    RtspRequest::parse(&input).unwrap().method()
+                );
+                let node = report.tree.find_by_path("request_line.method").unwrap();
+                assert_eq!(&input[node.span.byte_range()], method);
+                assert_eq!(
+                    node.value_info().map(|v| v.label),
+                    assigned.then_some(method)
+                );
+                assert_eq!(node.meaning.as_deref(), assigned.then_some(method));
+                assert_eq!(
+                    node.semantics()
+                        .refs()
+                        .filter(|r| r.role == RefRole::ValueTable)
+                        .map(|r| r.citation())
+                        .collect::<Vec<_>>(),
+                    if source.is_empty() {
+                        vec![]
+                    } else {
+                        vec![source]
+                    },
+                );
+            }
+        }
+        let incomplete = "PLAY rtsp://example.com/foo\r\n";
+        let report = RtspRequest::inspect_text(incomplete);
+        assert!(report.parsed.is_err());
+        assert!(RtspRequest::parse(incomplete).is_err());
+        let method = report.tree.find_by_path("request_line.method").unwrap();
+        assert!(method.desc.semantics.values.is_none());
+        assert!(method.meaning.is_none());
+    }
+
+    #[test]
     fn rtsp_messages_and_interleaved_packets_expose_versioned_spec_citations() {
         use wire_codec::{NodeStatus, RefRole, TextInspect, WireInspect};
 
@@ -665,10 +885,12 @@ Content-Length: 120\r\n\r\n";
         let req_report = RtspRequest::inspect_text(&full_announce);
         assert!(req_report.parsed.is_ok());
         let method = req_report.tree.find_by_path("request_line.method").unwrap();
+        assert_eq!(method.value_info().unwrap().label, "ANNOUNCE");
         let method_cites: Vec<_> = method.semantics().refs().map(|r| r.citation()).collect();
         assert_eq!(
             method_cites,
             [
+                "RFC 2326 §10",
                 "RFC 7826 §7.1",
                 "RFC 2326 §6.1",
                 "RFC 7826 §7",
@@ -679,10 +901,12 @@ Content-Length: 120\r\n\r\n";
             .tree
             .find_by_path("header[0].header_name")
             .unwrap();
+        assert_eq!(hdr_name.value_info().unwrap().label, "Content-Type");
         assert_eq!(
             hdr_name
                 .semantics()
                 .refs()
+                .filter(|r| r.role == RefRole::Syntax)
                 .take(2)
                 .map(|r| r.citation())
                 .collect::<Vec<_>>(),
@@ -703,9 +927,20 @@ Content-Length: 120\r\n\r\n";
         assert!(resp_report.parsed.is_ok());
         let status = resp_report.tree.find_by_path("status_line.status").unwrap();
         assert_eq!(
+            status.value_info().unwrap().key,
+            wire_codec::ValueKey::Exact(200)
+        );
+        let codes = status.desc.semantics.values.unwrap();
+        assert_eq!(
+            codes.lookup(452).unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+        assert!(codes.lookup(499).is_none());
+        assert_eq!(
             status
                 .semantics()
                 .refs()
+                .filter(|r| r.role == RefRole::Syntax)
                 .take(2)
                 .map(|r| r.citation())
                 .collect::<Vec<_>>(),
@@ -734,6 +969,15 @@ Content-Length: 120\r\n\r\n";
         assert_eq!(dollar_first.citation(), "RFC 7826 §14");
         let length = pkt_report.tree.find_by_path("length").unwrap();
         assert_eq!(length.desc.unit, Some("bytes"));
+        assert_eq!(
+            length.desc.semantics.quantity,
+            Some(wire_codec::FieldQuantity::PayloadBytes)
+        );
+        let channel = pkt_report.tree.find_by_path("channel_id").unwrap();
+        assert_eq!(
+            channel.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Negotiated)
+        );
         assert_eq!(
             length
                 .semantics()

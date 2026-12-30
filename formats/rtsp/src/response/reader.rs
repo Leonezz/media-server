@@ -135,7 +135,7 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspResponse {
                 ));
             };
             let status = sc.try_map_checked_uint_str(
-                f.status,
+                version.select(f.status),
                 status_tok,
                 parse_status_code,
                 RtspStatus::try_from,
@@ -165,7 +165,7 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspResponse {
                 };
                 let key = ec.parse_from_str::<RtspHeader, _, _>(f.header_name, raw_key, |e| e)?;
                 let val_trimmed = raw_value.trim();
-                let _ = ec.record_str(f.header_value, val_trimmed);
+                key.inspect_value(ec, f.header_value, val_trimmed, &version);
                 Ok::<_, RtspMessageError>((key, val_trimmed.to_owned()))
             })?;
             entries.push(pair);

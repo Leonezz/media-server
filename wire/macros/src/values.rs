@@ -203,6 +203,7 @@ pub(super) fn expand_inspect_label(input: &DeriveInput) -> syn::Result<TokenStre
     };
     let mut rename_rule = RenameRule::Verbatim;
     let mut table = None;
+    let mut ascii_case_insensitive = false;
     let mut refs = References::default();
     for meta in attributes(&input.attrs)? {
         match &meta {
@@ -212,14 +213,17 @@ pub(super) fn expand_inspect_label(input: &DeriveInput) -> syn::Result<TokenStre
             Meta::NameValue(nv) if nv.path.is_ident("table") && table.is_none() => {
                 table = Some(extract_str_lit(&nv.value)?);
             }
+            Meta::Path(p) if p.is_ident("ascii_case_insensitive") && !ascii_case_insensitive => {
+                ascii_case_insensitive = true;
+            }
             _ if refs.parse(&meta)? => {}
             _ => return Err(Error::new_spanned(meta, "invalid inspect table option")),
         }
     }
-    if table.is_none() && !refs.is_empty() {
+    if table.is_none() && (!refs.is_empty() || ascii_case_insensitive) {
         return Err(Error::new_spanned(
             enum_ident,
-            "references require an inspect table",
+            "references and matching options require an inspect table",
         ));
     }
 
@@ -254,6 +258,12 @@ pub(super) fn expand_inspect_label(input: &DeriveInput) -> syn::Result<TokenStre
                 .status
                 .unwrap_or_else(|| Ident::new("Assigned", name.span()));
             for key in row.keys {
+                if ascii_case_insensitive && !matches!(key, Key::Text(_)) {
+                    return Err(Error::new_spanned(
+                        variant,
+                        "ASCII matching requires text keys",
+                    ));
+                }
                 let code = key.tokens();
                 entries.push((
                     key,
@@ -273,12 +283,20 @@ pub(super) fn expand_inspect_label(input: &DeriveInput) -> syn::Result<TokenStre
     let mut lookup_impl = TokenStream::new();
     if let Some(table) = table {
         let refs = refs.tokens(None, "ValueTable")?;
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if !ascii_case_insensitive {
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+        }
         let entries = entries.into_iter().map(|(_, tokens)| tokens);
+        let init = if ascii_case_insensitive {
+            quote!(::wire_codec::ValueTable::new_ascii_case_insensitive(
+                #table, #refs, &::wire_codec::ValueTable::sorted_ascii_case_insensitive([#(#entries),*])
+            ))
+        } else {
+            quote!(::wire_codec::ValueTable::new(#table, #refs, &[#(#entries),*]))
+        };
         table_impl = quote! {
             const _: () = {
-                static TABLE: ::wire_codec::ValueTable =
-                    ::wire_codec::ValueTable::new(#table, #refs, &[#(#entries),*]);
+                static TABLE: ::wire_codec::ValueTable = #init;
                 impl #impl_generics ::wire_codec::InspectValues for #enum_ident #ty_generics #where_clause {
                     const TABLE: &'static ::wire_codec::ValueTable = &TABLE;
                 }
