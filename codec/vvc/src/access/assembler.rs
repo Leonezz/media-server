@@ -1409,32 +1409,42 @@ impl<T> VvcAccessUnitAssembler<T> {
                         at(&self.units[i].1);
                         return Err(error);
                     }
-                    // §C.1 step 5. Require a current whole-OLS BP and a
-                    // witness for the selected Htid. A later BP (including
-                    // at a CVS change) does not restart the HRD.
+                    // §C.1 step 5. Only a whole-OLS BP can start a test.
+                    // A later BP is also eligible for an independent byte
+                    // check. It does not restart any running HRD clock.
                     let htid = operating_point.highest_tid();
                     let initial =
                         checked
                             .targets
                             .hrd
                             .bind_level(&picture.config, htid, external_htid);
-                    if matches!(self.sequence, Sequence::Start)
-                        && refresh
-                        && picture.header.temporal_id() == htid
+                    if picture.header.temporal_id() == htid
                         && let Some(rate) = initial
-                        && let Some((slice, reason)) = rate.initial_partition_issue(
-                            picture.config.picture().tile_count(),
-                            picture.slices.len(),
-                        )
                     {
-                        let (_, tag) = self
-                            .units
-                            .iter()
-                            .filter(|(n, _)| !n.must_discard() && n.header().nal_unit_type.is_vcl())
-                            .nth(slice)
-                            .expect("bound VCL in picture");
-                        at(tag);
-                        return Err(VvcCodecError::picture(reason));
+                        if matches!(self.sequence, Sequence::Start)
+                            && refresh
+                            && let Some((slice, reason)) = rate.initial_partition_issue(
+                                picture.config.picture().tile_count(),
+                                picture.slices.len(),
+                            )
+                        {
+                            let (_, tag) = self
+                                .units
+                                .iter()
+                                .filter(|(n, _)| {
+                                    !n.must_discard() && n.header().nal_unit_type.is_vcl()
+                                })
+                                .nth(slice)
+                                .expect("bound VCL in picture");
+                            at(tag);
+                            return Err(VvcCodecError::picture(reason));
+                        }
+                        if let Some(tag) = rate.initial_bytes().excess(&self.units) {
+                            at(tag);
+                            return Err(VvcCodecError::picture(
+                                "VVC AU exceeds the initial HRD byte limit",
+                            ));
+                        }
                     }
                     targets = checked.targets;
                     if let Err((i, error)) = checked.drap.bind(&mut picture) {

@@ -3,10 +3,9 @@
 use super::VvcHrdSublayer;
 use crate::{
     VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, VvcConfig, VvcLayerId,
-    access::constraints::level::{RemovalRate, timing_level},
-    params::MAX_TEMPORAL_ID,
+    access::constraints::level::RemovalRate, params::MAX_TEMPORAL_ID,
 };
-use codec_h26x::{VvcBufferingPeriod, VvcLevelIdc, VvcPtSublayer, VvcSeiTiming};
+use codec_h26x::{VvcBufferingPeriod, VvcPtSublayer, VvcSeiTiming};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +51,7 @@ enum Binding<T> {
 pub(in crate::access) struct Signal {
     bp: Binding<Period>,
     pt: Binding<Delays>,
-    level: Option<VvcLevelIdc>,
+    rate: Option<RemovalRate>,
 }
 
 impl Signal {
@@ -67,13 +66,9 @@ impl Signal {
     ) -> Option<RemovalRate> {
         let has_bp = matches!(&self.bp, Binding::Bound(period) if period.covers(htid));
         if has_bp || matches!(self.pt, Binding::Bound(_)) {
-            self.level = timing_level(config, htid, external_htid);
+            self.rate = RemovalRate::bind(config, htid, external_htid);
         }
-        if has_bp {
-            RemovalRate::picture(config, self.level?)
-        } else {
-            None
-        }
+        if has_bp { self.rate } else { None }
     }
 
     pub(in crate::access) fn note(
@@ -295,7 +290,7 @@ struct Active {
 }
 
 /// Derives the AU-level timestamps of an independent layer in delivery order.
-/// Checks §A.4.2 a/d/j on adjacent removals with known finite levels,
+/// Checks §A.4.2 a/d/h/j on adjacent removals with known finite levels,
 /// starting at the first interval that witnesses the selected Htid.
 /// A new assembler may join with an applicable whole-AU BP, without
 /// certifying the interval across the join. Use a fresh clock at a timeline
@@ -420,21 +415,33 @@ impl VvcHrdClock {
         let adjacent =
             active.filter(|a| unit.follows(&a.previous) && a.ols == ols && a.layer == layer);
         let witnessed = unit.temporal_id() == htid || adjacent.is_some_and(|a| a.witnessed);
-        let rate = signal
-            .level
-            .and_then(|level| RemovalRate::picture(unit.config(), level));
+        let rate = signal.rate;
         if witnessed
             && let Some(a) = adjacent
-            && let (Some(current), Some(previous)) = (rate, a.rate)
+            && let Some(current) = rate
         {
-            current.check_interval(
-                previous,
-                removal - a.time.removal,
-                num_units_in_tick,
-                time_scale,
-                unit.config().picture().tile_count(),
-                unit.slices().len(),
-            )?;
+            let ticks = removal - a.time.removal;
+            if let Some(previous) = a.rate {
+                current.check_interval(
+                    previous,
+                    ticks,
+                    num_units_in_tick,
+                    time_scale,
+                    unit.config().picture().tile_count(),
+                    unit.slices().len(),
+                )?;
+            }
+            // §C.1 Note 8. A subsequent BP can start a separate test,
+            // but does not interrupt this clock's removal interval.
+            if current
+                .interval_bytes(ticks, num_units_in_tick, time_scale)
+                .excess(unit.units())
+                .is_some()
+            {
+                return Err(VvcCodecError::picture(
+                    "VVC AU exceeds the HRD removal interval byte limit",
+                ));
+            }
         }
         self.0 = Some(Active {
             previous: unit.position(),

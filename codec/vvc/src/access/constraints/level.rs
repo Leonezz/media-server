@@ -1,8 +1,8 @@
 //! H.266 V4 Annex A.1 and A.4. Apply level limits to a referenced
 //! parameter set, not to a spare SPS/PPS or a borrowed SPS's PTL.
-use super::{MAX_TEMPORAL_ID, ProfileMode, VvcPictureParameters, VvcSequenceHeader};
+use super::{MAX_TEMPORAL_ID, ProfileFormat, ProfileMode, VvcPictureParameters, VvcSequenceHeader};
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcNaluHeader, VvcProfileTierLevel,
+    VvcCodecError, VvcCodecResult, VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcProfileTierLevel,
     access::{
         VvcConfig, VvcCpbSchedule, VvcDpbParameters, VvcGeneralTimingHrd, VvcHrdSublayer,
         VvcVideoParameters, layers,
@@ -387,33 +387,35 @@ impl Geometry {
     }
 }
 
-// The A.4.2 partition quotients are not monotone across levels. Unlike
-// a fixed upper limit they cannot be tested using a reserved level's ceiling.
-pub(in crate::access) fn timing_level(
-    config: &VvcConfig,
-    htid: u8,
-    external_htid: bool,
-) -> Option<VvcLevelIdc> {
-    let sps = config.sequence();
-    let p = &sps.prefix;
-    let ptl = p.profile_tier_level.as_deref()?;
-    if !config.is_independent_layer() || ptl.profile()?.1 == ProfileMode::Still {
-        return None;
+// §C.1 step 4. The Type II test covers the Type I NAL set as well
+// when both apply: §A.4.2 g/h use the same limit and, outside low delay,
+// actual and nominal removal coincide for either schedule.
+pub(in crate::access) struct AuByteLimit {
+    bytes: u128,
+    nal_hrd: bool,
+}
+
+impl AuByteLimit {
+    /// First retained NAL crossing the limit, in physical AU order. Include
+    /// the header and emulation prevention, never Annex B or transport framing.
+    pub(in crate::access) fn excess<T>(self, units: &[(VvcNalUnit, T)]) -> Option<&T> {
+        let mut remaining = self.bytes;
+        for (nal, tag) in units {
+            let kind = nal.header().nal_unit_type;
+            if nal.must_discard()
+                || !(self.nal_hrd
+                    || kind.is_vcl()
+                    || matches!(kind, VvcNaluType::PhNut | VvcNaluType::FdNut))
+            {
+                continue;
+            }
+            let Some(left) = remaining.checked_sub(nal.encoded_len() as u128) else {
+                return Some(tag);
+            };
+            remaining = left;
+        }
+        None
     }
-    let hrd = sps.timing_hrd.as_ref()?;
-    let row = VvcHrdSublayer::for_tid(&hrd.sublayers, p.sps_max_sublayers_minus1, htid)?;
-    if row.low_delay_hrd_flag == Some(true)
-        || (row.nal_schedules.is_empty() && row.vcl_schedules.is_empty())
-    {
-        return None;
-    }
-    // §A.1. An OPI alone does not select a sublayer level without a VPS.
-    let code = if config.vps().is_some() || external_htid {
-        ptl.level_for_sublayer(htid)
-    } else {
-        ptl.general_level_idc
-    };
-    VvcLevelIdc::try_from(code).ok()
 }
 
 // Min(Max(1, count * n / d), count). Clamp before multiplying. All
@@ -422,18 +424,42 @@ fn partition_limit(count: u32, n: u128, d: u128) -> usize {
     (u128::from(count) * n.min(d) / d).max(1) as usize
 }
 
-// Only the previous maximum picture size, tier and actual level persist.
-// Never keep a previous SPS, picture or AU alive for the removal clock.
-#[derive(Clone, Copy)]
+// Only scalar constraints survive in the clock, never a previous SPS or AU.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::access) struct RemovalRate {
     level: VvcLevelIdc,
     high: bool,
     area: u32,
+    format: ProfileFormat,
+    nal_hrd: bool,
 }
 
 impl RemovalRate {
-    pub(in crate::access) fn picture(config: &VvcConfig, level: VvcLevelIdc) -> Option<Self> {
-        let p = &config.sequence().prefix;
+    // §A.4.2 quotients are not monotone across levels. Unlike a fixed
+    // upper limit they cannot use a reserved level's ceiling.
+    pub(in crate::access) fn bind(
+        config: &VvcConfig,
+        htid: u8,
+        external_htid: bool,
+    ) -> Option<Self> {
+        let sps = config.sequence();
+        let p = &sps.prefix;
+        let ptl = p.profile_tier_level.as_deref()?;
+        let (format, mode) = ptl.profile()?;
+        if !config.is_independent_layer() || mode == ProfileMode::Still {
+            return None;
+        }
+        let hrd = sps.timing_hrd.as_ref()?;
+        let row = VvcHrdSublayer::for_tid(&hrd.sublayers, p.sps_max_sublayers_minus1, htid)?;
+        if row.low_delay_hrd_flag == Some(true) || row.schedule_count() == 0 {
+            return None;
+        }
+        let code = if config.vps().is_some() || external_htid {
+            ptl.level_for_sublayer(htid)
+        } else {
+            ptl.general_level_idc
+        };
+        let level = VvcLevelIdc::try_from(code).ok()?;
         Limits::for_level(level)?;
         let area = Geometry::new(
             p.sps_pic_width_max_in_luma_samples,
@@ -442,9 +468,66 @@ impl RemovalRate {
         .area;
         Some(Self {
             level,
-            high: p.profile_tier_level.as_ref()?.general_tier_flag,
+            high: ptl.general_tier_flag,
             area: area.try_into().ok()?,
+            format,
+            nal_hrd: !row.nal_schedules.is_empty(),
         })
+    }
+
+    fn max_hz(self) -> u128 {
+        if self.high { 960 } else { 300 }
+    }
+
+    // Tables A.3 and A.4. Combine FormatCapabilityFactor / MinCrScaleFactor
+    // exactly and take the floor only once, at the byte boundary.
+    fn byte_limit(self, samples: u128, divisor: u128) -> AuByteLimit {
+        use VvcLevelIdc::*;
+        let base = match self.level {
+            L1 | L2 | L2_1 | L3 | L3_1 => 2,
+            L4 | L4_1 => 4,
+            _ if self.high => 4,
+            L5 => 6,
+            L5_1 | L5_2 | L6 | L6_1 | L6_2 | L6_3 => 8,
+            L15_5 => unreachable!("finite level"),
+        };
+        let (num, den) = match self.format {
+            ProfileFormat::Main10 | ProfileFormat::Main12 => (15, 8),
+            ProfileFormat::Main10_444 | ProfileFormat::Main12_444 => (5, 1),
+            ProfileFormat::Main16_444 => (8, 1),
+        };
+        let factor = num * u128::from(self.format.hbr_factor(self.high));
+        // Even the largest divisor * den * base is below 2^38. A
+        // saturated numerator still admits every representable AU.
+        AuByteLimit {
+            bytes: samples.saturating_mul(factor) / (divisor * den * base),
+            nal_hrd: self.nal_hrd,
+        }
+    }
+
+    // §A.4.2 g. One decoded picture in this OLS. The non-low-delay
+    // schedule has no arrival-dependent correction to nominal removal.
+    pub(in crate::access) fn initial_bytes(self) -> AuByteLimit {
+        let hz = self.max_hz();
+        self.byte_limit(
+            (u128::from(self.area) * hz).max(u128::from(self.limits().samples_per_second)),
+            hz,
+        )
+    }
+
+    // §A.4.2 h. Unlike the slice and tile bounds this one keeps growing
+    // after a second. The tick product fits u96, before multiplying by R.
+    pub(in crate::access) fn interval_bytes(
+        self,
+        ticks: u64,
+        num_units_in_tick: u32,
+        time_scale: u32,
+    ) -> AuByteLimit {
+        let elapsed = u128::from(ticks) * u128::from(num_units_in_tick);
+        self.byte_limit(
+            elapsed.saturating_mul(u128::from(self.limits().samples_per_second)),
+            u128::from(time_scale),
+        )
     }
 
     fn limits(self) -> Limits {
@@ -489,7 +572,7 @@ impl RemovalRate {
         }
         // FrVal has no AU index. On a tier transition require proof of
         // a violation under both possible tiers.
-        let max_hz = if previous.high || self.high { 960 } else { 300 };
+        let max_hz = previous.max_hz().max(self.max_hz());
         if n * max_hz < d {
             return Err(VvcCodecError::picture(
                 "VVC removal interval violates FrVal",
@@ -691,6 +774,8 @@ fn removal_bounds_keep_table_a3_precision_through_full_width_delays() {
         level: VvcLevelIdc::L6_3,
         high: true,
         area: 80_216_064,
+        format: ProfileFormat::Main10,
+        nal_hrd: true,
     };
     assert_eq!(full.limits().samples_per_second, 4_812_963_840);
     for ticks in [1_u64 << 8, 1 << 16, 1 << 32, u64::MAX] {
@@ -722,6 +807,59 @@ fn removal_bounds_keep_table_a3_precision_through_full_width_delays() {
     };
     small.check_interval(main, 1, 1, 960, 1, 1).unwrap();
     assert!(main.check_interval(small, 1, 1, 961, 1, 1).is_err());
+}
+
+#[test]
+fn min_cr_combines_profile_tier_level_and_the_exact_removal_interval() {
+    let small = RemovalRate {
+        level: VvcLevelIdc::L1,
+        high: false,
+        area: 32 * 32,
+        format: ProfileFormat::Main10,
+        nal_hrd: false,
+    };
+    // MaxLumaSr / 300 dominates 32x32 but not 64x64 at level 1.
+    assert_eq!(small.initial_bytes().bytes, 1728);
+    let full = RemovalRate {
+        area: 64 * 64,
+        ..small
+    };
+    assert_eq!(full.initial_bytes().bytes, 3840);
+    assert_eq!(
+        RemovalRate {
+            level: VvcLevelIdc::L2,
+            ..full
+        }
+        .initial_bytes()
+        .bytes,
+        11520
+    );
+    assert_eq!(small.interval_bytes(1, 225_052, 27_000_000).bytes, 4320);
+    assert_eq!(small.interval_bytes(1, 225_053, 27_000_000).bytes, 4321);
+    assert_eq!(small.interval_bytes(2, 1, 1).bytes, 1_036_800);
+    // At level 4 High, HbrFactor is 2 for Main 12 4:4:4 but 1 for Main 10 4:4:4.
+    let high = RemovalRate {
+        level: VvcLevelIdc::L4,
+        high: true,
+        format: ProfileFormat::Main12_444,
+        ..full
+    };
+    assert_eq!(high.initial_bytes().bytes, 174_080);
+    assert_eq!(
+        RemovalRate {
+            format: ProfileFormat::Main10_444,
+            ..high
+        }
+        .initial_bytes()
+        .bytes,
+        87_040
+    );
+    let widest = RemovalRate {
+        level: VvcLevelIdc::L6_3,
+        format: ProfileFormat::Main16_444,
+        ..high
+    };
+    assert!(widest.interval_bytes(u64::MAX, u32::MAX, u32::MAX).bytes > u128::from(u64::MAX));
 }
 
 #[test]

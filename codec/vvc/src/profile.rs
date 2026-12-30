@@ -312,6 +312,17 @@ pub(crate) enum ProfileFormat {
     Main16_444,
 }
 
+impl ProfileFormat {
+    // §A.4.2. HbrFactor affects both the bit rate and MinCr, not CPB size.
+    pub(crate) fn hbr_factor(self, high: bool) -> u64 {
+        if high && !matches!(self, Self::Main10 | Self::Main10_444) {
+            2
+        } else {
+            1
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProfileMode {
     Video,
@@ -442,17 +453,17 @@ impl VvcProfileTierLevel {
             .ok_or_else(|| VvcCodecError::unsupported("unknown VVC HRD profile"))?;
         // Table A.4. Still pictures share the Intra CPB factors for range
         // extension profiles. §A.4.2 defines no rate bound for Still.
-        let high_rate = if self.general_tier_flag { 2 } else { 1 };
+        let hbr = format.hbr_factor(self.general_tier_flag);
         let intra = matches!(mode, ProfileMode::Intra | ProfileMode::Still);
-        let (vcl, nal, hbr) = match (format, intra) {
-            (Main10, _) => (1_000, 1_100, 1),
-            (Main10_444, _) => (2_500, 2_750, 1),
-            (Main12, false) => (1_200, 1_320, high_rate),
-            (Main12, true) => (2_400, 2_640, high_rate),
-            (Main12_444, false) => (3_000, 3_300, high_rate),
-            (Main12_444, true) => (6_000, 6_600, high_rate),
-            (Main16_444, false) => (4_000, 4_400, high_rate),
-            (Main16_444, true) => (8_000, 8_800, high_rate),
+        let (vcl, nal) = match (format, intra) {
+            (Main10, _) => (1_000, 1_100),
+            (Main10_444, _) => (2_500, 2_750),
+            (Main12, false) => (1_200, 1_320),
+            (Main12, true) => (2_400, 2_640),
+            (Main12_444, false) => (3_000, 3_300),
+            (Main12_444, true) => (6_000, 6_600),
+            (Main16_444, false) => (4_000, 4_400),
+            (Main16_444, true) => (8_000, 8_800),
         };
         let limits = |factor: u64| CpbBounds {
             bit_rate: (mode != ProfileMode::Still).then_some(hbr * factor * max_br),

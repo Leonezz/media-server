@@ -651,6 +651,78 @@ fn commit(reader: &mut VvcAccessUnitAssembler<()>, nals: &[VvcNalUnit]) -> VvcAc
     reader.finish_access_unit().unwrap().unwrap()
 }
 
+// VTM 24.0, Main 10 level 1, 64x64. Identical decoded pictures. One
+// stream carries both schedules, the other a VCL schedule with separate
+// PH NALs. The first P picture has no filler. The second includes a
+// 282-byte prefix SEI with four physical emulation-prevention bytes.
+const MINCR_NAL: &[u8] = include_bytes!("../../../../../../tests/vtm-mincr-nal.vvc");
+const MINCR_VCL: &[u8] = include_bytes!("../../../../../../tests/vtm-mincr-vcl.vvc");
+
+fn with_filler(nals: &[VvcNalUnit], bytes: usize) -> Vec<VvcNalUnit> {
+    let mut result = nals.to_vec();
+    let mut payload = vec![0xff; bytes - 3];
+    payload.push(0x80);
+    result.insert(
+        result.len() - 1,
+        VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::FdNut), payload.into()).unwrap(),
+    );
+    result
+}
+
+#[test]
+fn min_cr_initial_limit_counts_the_test_domain_and_reports_the_crossing_nal() {
+    // §A.4.2 g. Exact limit 4096 * (15/8) / 2 = 3840 bytes.
+    for (data, count, size, crossing) in [
+        (MINCR_NAL, 8, 366, 8), // suffix DPH
+        (MINCR_VCL, 9, 108, 8), // FD immediately after the IDR
+    ] {
+        let units = first(data, count);
+        let exact = with_filler(&units, 3840 - size);
+        let mut reader = VvcAccessUnitAssembler::default();
+        let idr = commit(&mut reader, &exact);
+        assert_eq!(
+            VvcHrdClock::default()
+                .observe(&idr)
+                .unwrap()
+                .unwrap()
+                .removal,
+            0
+        );
+        rejected_at_initial_au(
+            &with_filler(&units, 3841 - size),
+            "VVC AU exceeds the initial HRD byte limit",
+            crossing,
+        );
+    }
+}
+
+#[test]
+fn min_cr_interval_keeps_fractional_bytes_and_allows_a_corrected_retry() {
+    for (data, first_end, second_end, count, size) in
+        [(MINCR_NAL, 8, 11, 15, 368), (MINCR_VCL, 9, 13, 18, 26)]
+    {
+        let units = first(data, count);
+        let mut reader = VvcAccessUnitAssembler::default();
+        let mut clock = VvcHrdClock::default();
+        let initial = commit(&mut reader, &units[..first_end]);
+        let p = commit(&mut reader, &units[first_end..second_end]);
+        for (i, au) in [initial, p].iter().enumerate() {
+            assert_eq!(clock.observe(au).unwrap().unwrap().removal, i as u64);
+        }
+        // §A.4.2 h. One tick gives 4320.9984 bytes, never 4321.
+        let last = &units[second_end..];
+        let oversized = commit(&mut reader.clone(), &with_filler(last, 4321 - size));
+        assert!(matches!(
+            clock.observe(&oversized),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "VVC AU exceeds the HRD removal interval byte limit"
+            })
+        ));
+        let fits = commit(&mut reader, &with_filler(last, 4320 - size));
+        assert_eq!(clock.observe(&fits).unwrap().unwrap().removal, 2);
+    }
+}
+
 #[test]
 fn removal_interval_bounds_follow_the_current_pps_and_roll_back() {
     let du = first(ORIGINAL_DU, 17);
