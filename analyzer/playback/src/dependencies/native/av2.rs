@@ -113,7 +113,7 @@ impl Av2ScaledGrid {
     }
 
     /// Check the reported geometry independently of the filter. The scale
-    /// applies once at the MC origin. A rounded step advances inside the unit.
+    /// applies once at the leaf origin. Its rounded step spans all kernel calls.
     fn anchor(
         self,
         prediction: &Av2SamplePrediction,
@@ -123,6 +123,20 @@ impl Av2ScaledGrid {
         if self.current_size == self.reference_size
             || !Self::matches_extent(self.reference_size, prediction.reference_extent, axes)
         {
+            return None;
+        }
+        // AV2 Table 6.22. Recover luma dimensions before checking the
+        // large shapes. A clipped edge still uses the full prediction grid.
+        let luma = [0, 1].map(|i| {
+            u64::from(self.block_size[i]) * u64::from(axes[i] / Av2Translation::DENOMINATOR)
+        });
+        if !matches!(
+            luma,
+            [4 | 8 | 16 | 32 | 64, 4 | 8 | 16 | 32 | 64]
+                | [64, 128]
+                | [128, 64 | 128 | 256]
+                | [256, 128 | 256]
+        ) {
             return None;
         }
         let mut anchor = [0; 2];
@@ -138,7 +152,6 @@ impl Av2ScaledGrid {
                 || current > 16 * reference
                 || point * sub >= current
                 || origin * sub % 4 != 0
-                || !matches!(size * sub, 4 | 8 | 16 | 32 | 64)
                 || !(origin..origin + size).contains(&point)
             {
                 return None;

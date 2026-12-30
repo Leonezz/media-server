@@ -911,6 +911,86 @@ fn scaled_pair(file: &str, picture: &str, xy: &str, component: &str) -> Value {
 }
 
 #[test]
+fn split_scaled_predictions_keep_the_coded_grid_and_reference_order() {
+    // AVM 1.0.0 --rawvideo --skip-film-grain --output-bit-depth=10.
+    // Two 192x192 I422 frames resized to 128x128 at the key. The single
+    // 256x256 leaf extends beyond the visible picture in both directions.
+    // eb4608a17547ca4c58e3fb87a622b530c90af5b6008731353d37abe3df43bac1
+    let file = "../../codec/av2/tests/data/avm-scaled-large-422.obu";
+    for (xy, component, phase, value) in [
+        ("66,0", "y", [14, 13], 489),
+        ("0,66", "y", [13, 14], 482),
+        ("132,66", "cb", [14, 14], 436),
+        ("191,191", "cr", [3, 4], 518),
+    ] {
+        let op = scaled_prediction(file, "1", xy, component);
+        assert_eq!(op["interpolated"], value);
+        assert_eq!(op["phase_16"], json!(phase));
+        let grid = &op["scale"];
+        assert_eq!(grid["block_origin"], json!([0, 0]));
+        let width = if component == "y" { 256 } else { 128 };
+        assert_eq!(grid["block_size"], json!([width, 256]));
+        assert_eq!(grid["start_1024"], json!([-139, -139]));
+        assert_eq!(grid["step_1024"], json!([683, 683]));
+        assert_eq!(op["edges"].as_array().unwrap().len(), 64);
+    }
+
+    // Five I420 frames. Picture 2 blends the earlier hidden, native-size
+    // picture 1 with the 128x85 key in slot 0. The last five Y rows need
+    // samples that are outside the key's visible support.
+    // 4eb1ea6a2759a1a436c42d348109d595a8765ad939f2238703141c49bb2a0b0f
+    let file = "../../codec/av2/tests/data/avm-scaled-large-pair.obu";
+    for (xy, plane, origin, size, value) in [
+        ("75,0", "y", [0, 0], [128, 128], 478),
+        ("130,66", "y", [128, 0], [64, 128], 586),
+        ("132,64", "cb", [64, 0], [32, 64], 567),
+        ("132,64", "cr", [64, 0], [32, 64], 511),
+    ] {
+        let node = scaled_pair(file, "2", xy, plane);
+        assert_eq!(node["value"], value);
+        assert_eq!(node["blend"], "equal_average");
+        let ops = &node["operations"];
+        assert_eq!(ops[0]["picture"], 1);
+        assert!(ops[0].get("scale").is_none());
+        assert_eq!(ops[1]["picture"], 0);
+        assert_eq!(ops[1]["scale"]["block_origin"], json!(origin));
+        assert_eq!(ops[1]["scale"]["block_size"], json!(size));
+    }
+}
+
+#[test]
+fn split_compound_reports_the_executed_blend_per_kernel() {
+    // AVM 1.0.0 I444, five 128x128 8-bit frames. Both references
+    // contribute equally across the transition into a border kernel.
+    // b616ce6cbad10566972e2a4e82efdf79a4e29f78636e143f63622df8c8ed7269
+    let file = "../../codec/av2/tests/data/avm-large-mask-444.obu";
+    for (xy, blend, value) in [
+        ("63,63", "equal_average", 130),
+        ("64,63", "implicit_mask", 127),
+    ] {
+        let r = report(&[
+            "video",
+            "trace",
+            file,
+            "--picture",
+            "2",
+            "--xy",
+            xy,
+            "--component",
+            "cr",
+            "--require-complete",
+        ]);
+        let node = &r["data"]["graph"]["nodes"][0];
+        assert_eq!(node["blend"], blend);
+        assert_eq!(node["value"], value);
+        for op in node["operations"].as_array().unwrap() {
+            assert_eq!(op["phase_16"], json!([0, 4]));
+            assert_eq!(op.get("implicit_mask").is_some(), blend == "implicit_mask");
+        }
+    }
+}
+
+#[test]
 fn scaled_cwp_keeps_each_source_grid_for_explicit_and_inherited_weights() {
     // AVM's two unrounded convolution inputs before joint CWP rounding.
     for (file, xy, source, inputs, outputs) in [

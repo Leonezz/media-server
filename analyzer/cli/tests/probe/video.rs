@@ -43,6 +43,8 @@ fn av2_blocks_require_a_decoder_build() {
         "trace_modes",
         "trace_fractional_filters",
         "trace_fractional_max_luma_leaf_side",
+        "trace_scaled_max_luma_leaf_side",
+        "trace_explicit_mask_max_luma_leaf_side",
         "trace_compound_max_luma_leaf_side",
         "trace_blends",
         "trace_scaled_blends",
@@ -797,13 +799,14 @@ fn local_block_maps_distinguish_direct_references_from_sample_dependencies() {
                 video["trace_difference_mask_components"],
                 json!(["y", "cb", "cr"])
             );
-            assert_eq!(video["trace_compound_max_luma_leaf_side"], 64);
+            assert_eq!(video["trace_compound_max_luma_leaf_side"], 256);
+            assert_eq!(video["trace_explicit_mask_max_luma_leaf_side"], 64);
             assert_eq!(
                 video["trace_fractional_filters"],
                 json!(["regular", "smooth", "sharp", "bilinear"])
             );
-            assert_eq!(video["trace_fractional_max_luma_leaf_side"], 64);
-            assert_eq!(video["trace_scaled_max_luma_leaf_side"], 64);
+            assert_eq!(video["trace_fractional_max_luma_leaf_side"], 256);
+            assert_eq!(video["trace_scaled_max_luma_leaf_side"], 256);
             assert_eq!(
                 video["trace_scaled_blends"],
                 json!([
