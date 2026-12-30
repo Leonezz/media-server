@@ -257,11 +257,23 @@ mod tests {
         assert_eq!(se_name.value_info().unwrap().key, ValueKey::Text("SE"));
         let enc_au = se_report
             .tree
-            .find_by_path("body_with_filter.body.filter.filter_params.encrypted_au")
+            .find_by_path("body_with_filter.body.filter.filter_params.flags.encrypted_au")
             .unwrap();
-        assert_eq!(enc_au.span.byte_range(), 20..21);
-        assert_eq!(enc_au.value, SyntaxValue::UInt(0x80));
+        assert_eq!(enc_au.span.start, BitPos::new(20, 0));
+        assert_eq!(enc_au.span.end, BitPos::new(20, 1));
+        assert_eq!(enc_au.value, SyntaxValue::Bool(true));
         assert_eq!(enc_au.desc.semantics.domain, Some(ValueDomain::Flag));
+        let reserved = se_report
+            .tree
+            .find_by_path("filter_params.flags.reserved")
+            .unwrap();
+        assert_eq!(reserved.span.start, enc_au.span.end);
+        assert_eq!(reserved.span.end, BitPos::new(21, 0));
+        assert_eq!(reserved.value, SyntaxValue::UInt(0));
+        assert_eq!(reserved.desc.semantics.domain, Some(ValueDomain::Reserved));
+        let iv = se_report.tree.find_by_path("filter_params.iv").unwrap();
+        assert_eq!(iv.span.byte_range(), 21..37);
+        assert_eq!(se_report.parsed.unwrap().encode_to_vec().unwrap(), se_tag);
         assert_eq!(
             enc_au.semantics().refs().next().unwrap().citation(),
             "Adobe Flash Video Annex F.3.2"

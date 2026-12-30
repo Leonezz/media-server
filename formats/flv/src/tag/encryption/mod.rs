@@ -173,24 +173,26 @@ pub struct EncryptionFilterParams {
 #[derive(Debug, WireSchema)]
 #[wire(
     name = "selective_encryption_filter_params",
+    version = 2,
     spec = media_standards::FLV_10_1,
     syntax = "Annex F.3.2"
+)]
+#[wire_scope(
+    flags,
+    doc = "EncryptedAU followed by seven reserved bits, most significant bit first."
 )]
 #[wire_transient(
     encrypted_au,
     domain = Flag,
-    doc = "Bit 7 selects an encrypted packet (0x80) or a clear packet (0x00). Bits 6..0 are reserved.",
-    constraint = "Annex F.3.2",
-    note = "Reserved low 7 bits shall be zero; the 16-byte IV follows only when bit 7 is 1."
+    doc = "Set for an encrypted packet with a following IV, clear for an unencrypted packet."
+)]
+#[wire_transient(
+    reserved,
+    domain = Reserved,
+    doc = "Seven reserved bits following EncryptedAU, all required to be zero.",
+    constraint = "Annex F.3.2"
 )]
 pub struct SelectiveEncryptionFilterParams {
-    // Selective Encryption indicator shows if the packet is encrypted.
-    // 0 = packet is not encrypted
-    // 1 = packet is encrypted.
-    // "EncryptedAU"
-    // encrypted_au: bool,
-    // F EncryptedAU == 1
-    // Only present if the packet is encrypted.
     /// 16-byte AES-CBC-128 initialization vector present only when EncryptedAU is 1.
     #[wire(hex, domain = Bytes, note = "Present only when EncryptedAU (bit 7) is set.")]
     iv: Option<[u8; 16]>,
