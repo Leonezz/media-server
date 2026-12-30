@@ -74,12 +74,12 @@ fn validate_output_offset(
     if offset == Some(0) {
         return Ok(());
     }
-    // Assembly checks the common mode of a CMVS. Every completed X
-    // ends with a coded output (§7.3.6), even after a hidden key. A
-    // later release of an implicit picture does not move its CTS.
-    if let Some(frame) = unit
+    // AV2-ISOBMFF §2.1 applies to each coded output, even if released
+    // later. A partial recording may lack the common multistream
+    // declaration that would otherwise guarantee a single output mode.
+    for frame in unit
         .frames()
-        .last()
+        .iter()
         .filter(|f| f.output() != Av2Output::NotOutput)
     {
         let offset = offset.ok_or_else(|| {

@@ -22,11 +22,21 @@ const RENUMBER: &[u8] = include_bytes!("../../../../../../codec/av2/tests/data/a
 // nor the physical number of output instructions changes the TU clock.
 #[test]
 fn one_clock_covers_every_extended_layer_and_cannot_use_a_non_output_marker() {
-    let sample = Av2ObuStream::decode_exact(&RENUMBER[2..291]).unwrap();
-    let mut obus = sample.obus;
-    for monotonic in [false, true] {
-        if monotonic {
-            for obu in obus.iter_mut().filter(|o| o.sequence_header().is_some()) {
+    // The first two cases have an MSDO. Also model an incomplete capture
+    // without the common declaration, in both orders of the output modes.
+    for (data, modes, closed) in [
+        (&RENUMBER[2..291], [false, false], true),
+        (&RENUMBER[2..291], [true, true], true),
+        (&CLOSED[11..89], [true, false], false),
+        (&CLOSED[11..89], [false, true], false),
+    ] {
+        let mut obus = Av2ObuStream::decode_exact(data).unwrap().obus;
+        for (obu, monotonic) in obus
+            .iter_mut()
+            .filter(|o| o.sequence_header().is_some())
+            .zip(modes)
+        {
+            if monotonic {
                 let mut bytes = obu.encode_to_vec().unwrap();
                 let report = Av2Obu::inspect_slice(&bytes);
                 let flag = report
@@ -41,16 +51,17 @@ fn one_clock_covers_every_extended_layer_and_cannot_use_a_non_output_marker() {
             }
         }
         let unit = Av2TemporalAssembler::default()
-            .assemble_external_unit(2, obus.clone())
+            .assemble_external_unit(2, obus)
             .unwrap();
-        assert!(unit.is_closed_random_access());
+        assert_eq!(unit.is_closed_random_access(), closed);
         assert!(unit.config().is_none());
         assert_eq!(unit.frames().len(), 2);
-        assert!(
-            unit.frames()
-                .iter()
-                .all(|f| f.config().syntax().prefix.monotonic_output_order_flag == monotonic)
-        );
+        let observed = unit
+            .frames()
+            .iter()
+            .map(|f| f.config().syntax().prefix.monotonic_output_order_flag)
+            .collect::<Vec<_>>();
+        assert_eq!(observed, modes);
         for offset in [0, 1, -1, i64::from(i32::MIN)] {
             let clock = SampleClock {
                 composition_offset: offset,
@@ -58,8 +69,8 @@ fn one_clock_covers_every_extended_layer_and_cannot_use_a_non_output_marker() {
             };
             assert_eq!(
                 validate_av2_sample_clock(&unit, clock).is_ok(),
-                offset == 0 || (!monotonic && offset != i64::from(i32::MIN)),
-                "{monotonic} {offset}"
+                offset == 0 || (!modes.contains(&true) && offset != i64::from(i32::MIN)),
+                "{modes:?} {offset}"
             );
         }
     }
