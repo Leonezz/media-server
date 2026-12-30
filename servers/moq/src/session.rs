@@ -15,6 +15,7 @@ mod tests;
 use std::{
     net::SocketAddr,
     ops::ControlFlow::{self, Break, Continue},
+    pin::{Pin, pin},
     time::{Duration, Instant},
 };
 
@@ -24,7 +25,10 @@ use moq_quinn_proto::{Connection, ConnectionEvent, ConnectionHandle, EndpointEve
 use observability::ObservabilityHub;
 use server_utils::{auth::AdmissionService, playback::Playback};
 use stream_center::{control::StreamControl, stream_center::StreamCenterHandle};
-use tokio::{sync::mpsc, time};
+use tokio::{
+    sync::{OwnedSemaphorePermit, mpsc},
+    time,
+};
 use yams_diagnostics::{Diagnostic, FailureCount, log_failure, log_task_exit};
 
 use self::{binding::SessionBindings, egress::Egress, ingest::Ingest};
@@ -64,12 +68,17 @@ pub struct MoqSessionTask {
     ep_tx: mpsc::Sender<EndpointFeedback>,
     obs_hub: ObservabilityHub,
     application: Application,
+    _permit: OwnedSemaphorePermit,
 }
 
 enum Application {
     Media(Box<MediaSession>),
     Objects(Box<objects::Session>),
 }
+
+// Keep both select boundaries stack-pinned. Erasing the borrowed futures
+// keeps the nested protocol and media types out of Tokio's task Send check.
+type Progress<'a> = Pin<&'a mut (dyn Future<Output = ControlFlow<&'static str>> + Send + 'a)>;
 
 // Only grant expiry takes precedence. Keep the data, control, application
 // and protocol timer branches inside the normal unbiased selection.
@@ -123,6 +132,7 @@ impl Application {
 impl MoqSessionTask {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
+        permit: OwnedSemaphorePermit,
         now: Instant,
         handle: ConnectionHandle,
         peer_addr: SocketAddr,
@@ -161,6 +171,7 @@ impl MoqSessionTask {
             ep_tx,
             obs_hub,
             application,
+            _permit: permit,
         }
     }
 
@@ -185,8 +196,12 @@ impl MoqSessionTask {
                 }
                 Application::Objects(_) => None,
             };
-            let progress = self.wait_for_input(next_deadline, &mut stats_tick);
-            if let Break(reason) = before_grant_expiry(expiry, progress).await {
+            if let Break(reason) = before_grant_expiry(
+                expiry,
+                pin!(self.wait_for_input(next_deadline, &mut stats_tick)) as Progress<'_>,
+            )
+            .await
+            {
                 break reason;
             }
 
@@ -226,7 +241,7 @@ impl MoqSessionTask {
             }
         };
         tokio::select! {
-            result = self.application.progress(self.driver.moqt_mut()) => return result,
+            result = pin!(self.application.progress(self.driver.moqt_mut())) as Progress<'_> => return result,
             event = self.control.recv() => {
                 let Some(event) = event else {
                     return Break("server_shutdown");
