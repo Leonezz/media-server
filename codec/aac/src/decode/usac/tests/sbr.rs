@@ -1,6 +1,7 @@
-//! Hand-packed conventional SBR. PCM checkpoints are from FDK AAC
+//! Hand-packed USAC SBR. PCM checkpoints are from FDK AAC
 //! 2.0.3, signed 16-bit output with DRC, limiter and concealment disabled.
 use super::*;
+use crate::mpeg4_configuration::sbr_header::SbrPatches;
 use crate::{
     decode::{LowBandInput, SbrHeaderSource},
     mpeg4_configuration::usac_specific_config::StereoConfig,
@@ -828,11 +829,8 @@ fn failed_extension_cannot_replace_the_held_input() {
     assert_eq!(decode(&mut d, HELD), decode(&mut reference, HELD));
     let harmonic = Bytes::from_static(&[0x14, 0x80, 0x17, 0xd1, 0x70, 0x03, 0x80, 0, 0, 0, 0, 0]);
     assert!(matches!(
-        d.decode_pcm(harmonic),
-        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
-            bit: 38,
-            tool: UnsupportedTool::HarmonicSbr
-        }))
+        d.decode_pcm(harmonic.slice(..harmonic.len() - 2)),
+        Err(DecodeError::Syntax(_))
     ));
     let bad_scale = Bytes::from_static(&[
         0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x06, 0, 0x0f, 0xf1, 0xd0, 0x05, 0xd9, 0x48, 0x01,
@@ -845,34 +843,103 @@ fn failed_extension_cannot_replace_the_held_input() {
 }
 
 #[test]
-fn both_patching_choices_in_a_pair_must_be_conventional() {
-    let pair = &[0x1b, 0x10, 0x24, 0x59, 0];
-    for packet in [
-        [
-            0x80, 0, 0, 0, 0, 0x01, 0x80, 0, 0x29, 0, 0x01, 0xa1, 0x2d, 0, 0x76, 0x41, 0, 0x20,
-            0x20, 0,
-        ]
-        .as_slice(), // coupled
+fn qmf_harmonics_follow_pitch_and_keep_history_across_conventional_frames() {
+    // Same six independent AUs on both core clocks. libxaac S16
+    // checkpoints at a transposed transient and its overlap on return
+    // to conventional SBR. Both the signal and pitch change.
+    let frames: [&[u8]; 6] = [
+        HELD,
         &[
-            0x80, 0, 0, 0, 0, 0x01, 0x40, 0, 0, 0, 0x80, 0, 0x03, 0, 0, 0x28, 0x30, 0x60, 0, 0x30,
-            0, 0,
-        ], // right
+            0x93, 0xe0, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xa4, 0, 0, 0xc8, 0xe8, 0x02, 0xec, 0xa4, 0,
+            0x80,
+        ],
         &[
-            0x80, 0, 0, 0, 0, 0x01, 0x08, 0, 0, 0, 0x80, 0, 0x03, 0, 0, 0x28, 0x30, 0x60, 0, 0x30,
-            0, 0,
-        ], // left
+            0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+        ],
+        &[
+            0x93, 0xe0, 0x10, 0x49, 0xe3, 0x6d, 0x06, 0, 0x01, 0x91, 0xd0, 0x05, 0xd9, 0x48, 0x01,
+        ],
+        &[
+            0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xd0, 0, 0, 0xc8, 0xe8, 0x02, 0xec, 0xa4, 0,
+            0x80,
+        ],
+        &[
+            0x93, 0xe0, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0x94, 0, 0, 0xc8, 0xe8, 0x02, 0xec, 0xa4, 0,
+            0x80,
+        ],
+    ];
+    let pitches = [
+        None,
+        Some(Some(36)),
+        Some(None),
+        None,
+        Some(Some(80)),
+        Some(Some(20)),
+    ];
+    for (config, expected) in [
+        (HBE, [26, 1625, 1043, 1702, 1201]),
+        (&[0x1a, 0x08, 4, 0x59, 0], [14, 2175, 1387, 2262, 1592]),
     ] {
+        let mut detailed = decoder(config);
+        let mut playback = decoder(config);
+        for (i, (au, pitch)) in frames.into_iter().zip(pitches).enumerate() {
+            let out = detailed.decode(Bytes::from_static(au)).unwrap();
+            assert_eq!(out.pcm, decode(&mut playback, au));
+            match &out.sbr[0].patches {
+                SbrPatches::Conventional(_) => assert_eq!(pitch, None),
+                SbrPatches::Harmonic {
+                    borders,
+                    pitch_in_bins,
+                } => {
+                    assert_eq!(borders.as_slice(), &[13, 26, 37, 45]);
+                    assert_eq!(Some(*pitch_in_bins), pitch);
+                }
+            }
+            if i > 0 {
+                let sample = [960, 960, 131, 1091, 323][i - 1];
+                let actual = out.pcm[sample] * 32768.;
+                assert!(
+                    (actual - expected[i - 1] as f32).abs() < 3.0,
+                    "AU {i}: {actual}"
+                );
+            }
+        }
+        detailed.reset();
+        assert_eq!(
+            decode(&mut detailed, frames[1]),
+            decode(&mut decoder(config), frames[1])
+        );
+    }
+}
+
+#[test]
+fn patching_follows_the_shared_or_individual_grids() {
+    let pair = &[0x1b, 0x10, 0x24, 0x59, 0];
+    for (expect, packet) in [[true, true], [false, true], [true, false]]
+        .into_iter()
+        .zip([
+            [
+                0x80, 0, 0, 0, 0, 0x01, 0x80, 0, 0x29, 0, 0x01, 0xa1, 0x2d, 0, 0x76, 0x41, 0, 0x20,
+                0x20, 0,
+            ]
+            .as_slice(), // coupled
+            &[
+                0x80, 0, 0, 0, 0, 0x01, 0x40, 0, 0, 0, 0x80, 0, 0x03, 0, 0, 0x28, 0x30, 0x60, 0,
+                0x30, 0, 0,
+            ], // right
+            &[
+                0x80, 0, 0, 0, 0, 0x01, 0x08, 0, 0, 0, 0x80, 0, 0x03, 0, 0, 0x28, 0x30, 0x60, 0,
+                0x30, 0, 0,
+            ], // left
+        ])
+    {
         let mut d = decoder(pair);
-        let error = d.decode_pcm(Bytes::copy_from_slice(packet)).unwrap_err();
-        assert!(matches!(
-            error,
-            DecodeError::Limit(SynthesisLimit::Unsupported {
-                bit: 41,
-                tool: UnsupportedTool::HarmonicSbr
-            })
-        ));
-        assert!(error.diagnostic().is_some());
-        assert!(d.history.is_none());
+        let frame = d.decode(Bytes::copy_from_slice(packet)).unwrap();
+        assert_eq!(frame.sbr.len(), 2);
+        for (e, expected) in frame.sbr.iter().zip(expect) {
+            assert_eq!(matches!(e.patches, SbrPatches::Harmonic { .. }), expected);
+            assert_eq!(e.low_band_input, LowBandInput::StartupSilence);
+        }
     }
     let coupled = decode(
         &mut decoder(pair),

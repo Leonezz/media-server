@@ -1140,22 +1140,22 @@ fn usac_delayed_qmf_distinguishes_the_two_records_and_the_active_tool() {
     assert_eq!(sample["status"], "partial");
     let data = &sample["data"];
     assert!((data["value"].as_f64().unwrap() * 32768. + 509.).abs() < 1.2);
-    let row = |name: &str| {
+    fn row<'a>(data: &'a Value, name: &str) -> &'a Value {
         data["rows"]
             .as_array()
             .unwrap()
             .iter()
             .find(|r| r["label"].as_str().unwrap().starts_with(name))
             .unwrap()
-    };
+    }
     assert!(
-        row("USAC FD")["fields"]
+        row(data, "USAC FD")["fields"]
             .as_array()
             .unwrap()
             .contains(&json!(["QMF input", "Previous access unit"]))
     );
     assert_eq!(
-        row("Output PCM")["sources"],
+        row(data, "Output PCM")["sources"],
         json!([
             {"record":1, "media_bits":{"start":a + 1,"end":a + 47}},
             {"record":2, "media_bits":{"start":b + 38,"end":b + 92}}
@@ -1163,22 +1163,34 @@ fn usac_delayed_qmf_distinguishes_the_two_records_and_the_active_tool() {
     );
 
     let harmonic = &[
-        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+        0x93, 0xe0, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xa4, 0, 0, 0xc8, 0xe8, 0x02, 0xec, 0xa4, 0, 0x80,
     ];
-    std::fs::write(
-        file,
-        analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, harmonic])], None),
-    )
-    .unwrap();
-    let doctor = report(&["doctor", file, "--decode"]);
+    let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, harmonic])], None);
+    let b = packet_start_bit(&source, harmonic);
+    std::fs::write(file, source).unwrap();
+    let doctor = report(&["doctor", file, "--decode", "--require-complete"]);
     let coverage = &doctor["coverage"]["decode"];
-    assert_eq!(coverage["unavailable"], 1);
+    assert_eq!(coverage["unavailable"], 0);
     assert_eq!(coverage["failed"], 0);
-    assert_eq!(coverage["checked"], 1);
-    assert_eq!(coverage["exceptions"][0]["record"], 2);
+    assert_eq!(coverage["checked"], 2);
+    let sample = report(&[
+        "audio", "sample", file, "--record", "2", "--sample", "960", "--series",
+    ]);
+    let data = &sample["data"];
+    // libxaac S16. The same input under conventional patching yields 148.
+    assert!((data["value"].as_f64().unwrap() * 32768. - 26.).abs() < 1.2);
+    let grid = row(data, "SBR ·");
+    let fields = grid["fields"].as_array().unwrap();
+    assert!(fields.contains(&json!(["Transposition", "QMF harmonic"])));
+    assert!(fields.contains(&json!(["Pitch in bins", "36"])));
+    let output = row(data, "Output PCM");
     assert_eq!(
-        coverage["exceptions"][0]["reason"],
-        "unsupported_configuration"
+        output["sources"],
+        json!([
+            {"record":1,"media_bits":{"start":a + 1,"end":a + 47}},
+            {"record":2,"media_bits":{"start":b + 1,"end":b + 47}},
+            {"record":2,"media_bits":{"start":b + 47,"end":b + 129}}
+        ])
     );
 }
 

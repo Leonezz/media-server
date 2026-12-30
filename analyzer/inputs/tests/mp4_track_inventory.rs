@@ -2953,7 +2953,7 @@ fn usac_index_checks_pvc_reuse_only_across_contiguous_sbr_frames() {
         .collect();
     assert_eq!(damaged, [FrameId(2), FrameId(5)]);
     let caps = s.track_capabilities(TrackId(0)).unwrap();
-    assert!(!caps.preview_compatible && caps.syntax_inspectable);
+    assert!(caps.preview_compatible && caps.syntax_inspectable);
     assert_eq!(
         s.diagnostics
             .iter()
@@ -3033,19 +3033,13 @@ fn usac_sbr_payload_keeps_sample_offsets_and_isolates_a_bad_pvc_mode() {
     let bytes = audio_file(aac_entry(1, asc), &[(&invalid, 2048), (&raw, 2048)], |_| {});
     let s = analyzer_inputs::Inputs::from_bytes("esbr.m4a", bytes, None).unwrap();
     let caps = s.track_capabilities(TrackId(0)).unwrap();
-    assert!(!caps.preview_compatible && caps.syntax_inspectable);
-    assert!(
-        matches!(&caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
-        if limit.kind().as_str() == "unsupported_usac_sample")
-    );
+    assert!(caps.preview_compatible && caps.syntax_inspectable);
     // The good sample selects harmonic transposition as well as PVC.
-    // The malformed mode remains a syntax failure, not a second tool event.
-    assert_eq!(
-        s.diagnostics
+    // The malformed mode remains a syntax failure.
+    assert!(
+        !s.diagnostics
             .iter()
-            .filter(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
-            .count(),
-        1
+            .any(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
     );
     let ids = s.track_frames(TrackId(0));
     let damaged = s.frame(ids[1]).unwrap();

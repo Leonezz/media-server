@@ -831,9 +831,15 @@ fn replay_recovers_the_delayed_core_from_the_last_embedded_unit() {
         0x1d, 0, 0x5d, 0x94, 0x80, 0x10, 0x05, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x41, 0x80, 0, 0x64,
         0x74, 0x01, 0x76, 0x52, 0, 0x40,
     ];
-    let session = file(&[(DELAYED_ASC, &[DELAYED_START, harmonic, entry])]);
+    let truncated = &harmonic[..harmonic.len() - 2];
+    let session = file(&[(DELAYED_ASC, &[DELAYED_START, truncated, entry])]);
     let failed = session.frame(FrameId(2)).unwrap();
-    assert!(!failed.is_corrupted && !record_preview_compatible(&session, failed));
+    assert!(failed.is_corrupted, "{:?}", session.diagnostics);
+    assert!(
+        UsacDecoder::default()
+            .decode_audio(&session, failed.id)
+            .is_err()
+    );
     let id = FrameId(3);
     let frame = session.frame(id).unwrap();
     assert!(record_preview_compatible(&session, frame));
@@ -1142,42 +1148,56 @@ fn embedded_pvc_overlap_keeps_both_ranges_in_the_selected_access_unit() {
 }
 
 #[test]
-fn active_harmonic_sbr_reports_a_sample_limit_and_keeps_the_selected_syntax() {
+fn active_harmonic_sbr_maps_the_current_analysis_and_the_delayed_low_bands() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20];
     let sample = &[
         0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
     ];
-    let s = file(&[(asc, &[sample])]);
-    let id = FrameId(1);
-    let frame = s.frame(id).unwrap();
-    assert!(!frame.is_corrupted, "{:?}", s.diagnostics);
+    let s = file(&[(asc, &[sample, sample])]);
     let caps = s.track_capabilities(TrackId(0)).unwrap();
-    assert!(!caps.preview_compatible && caps.syntax_inspectable);
-    assert_eq!(
-        s.diagnostics
-            .iter()
-            .filter(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
-            .count(),
-        1
-    );
-    assert!(!record_preview_compatible(&s, frame));
-    let tree = crate::audio::expanded_unit(&s, id);
     assert!(
-        tree.tree
-            .find_by_path("patching[0].sbr_patching_mode")
-            .is_some()
+        caps.preview_compatible && caps.syntax_inspectable,
+        "{:?}",
+        s.diagnostics
     );
-    let err = UsacDecoder::default().decode_audio(&s, id).unwrap_err();
-    let DecodeError::UnsupportedTrack(failure) = err else {
-        panic!("{err:?}")
-    };
-    assert_eq!(
-        find_source::<SynthesisLimit>(&failure),
-        Some(&SynthesisLimit::Unsupported {
-            bit: 47,
-            tool: UnsupportedTool::HarmonicSbr
-        })
-    );
+    let mut decoder = UsacDecoder::default();
+    for id in [FrameId(1), FrameId(2)] {
+        let frame = s.frame(id).unwrap();
+        assert!(!frame.is_corrupted);
+        assert!(record_preview_compatible(&s, frame));
+        let tree = crate::audio::expanded_unit(&s, id);
+        assert!(
+            tree.tree
+                .find_by_path("patching[0].sbr_patching_mode")
+                .is_some()
+        );
+        let result = decoder.decode_audio(&s, id).unwrap();
+        let probe = result.probe.unwrap();
+        let grid = &probe.regions[1];
+        assert!(
+            grid.fields
+                .iter()
+                .any(|(name, value)| *name == "Transposition" && value == "QMF harmonic")
+        );
+        assert!(
+            grid.series
+                .iter()
+                .any(|v| v.label == "Harmonic patch borders")
+        );
+        let pcm = probe.regions.last().unwrap();
+        let sources = &pcm.sources;
+        let base = |i| (s.frame(i).unwrap().payload_range.start * 8) as u64;
+        if id == FrameId(1) {
+            assert_eq!(sources.len(), 2);
+        } else {
+            assert_eq!(sources.len(), 3);
+            let start = base(FrameId(1));
+            assert_eq!(sources[0].bits, start + 1..start + 47);
+        }
+        let offset = base(id);
+        assert_eq!(sources[sources.len() - 2].bits, offset + 1..offset + 47);
+        assert_eq!(sources.last().unwrap().bits, grid.sources[0].bits);
+    }
 }
 
 #[test]

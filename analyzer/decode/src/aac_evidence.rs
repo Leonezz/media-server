@@ -10,6 +10,7 @@ use codec_aac::decode::{
 };
 
 use crate::{audio::Access, errors::AudioIssue};
+use codec_aac::mpeg4_configuration::sbr_header::SbrPatches;
 
 pub(super) fn plot(
     label: &str,
@@ -217,6 +218,35 @@ impl<'a> RenderedPcm<'a> {
                     ));
                 }
             }
+            let mut series = vec![
+                edges("High-resolution grid", "High band edge", &ext.high_bands),
+                edges("Low-resolution grid", "Low band edge", &ext.low_bands),
+                edges("Noise grid", "Noise band edge", &ext.noise_bands),
+                plot(
+                    "Inverse filtering",
+                    "Noise band",
+                    "mode",
+                    ext.inverse_filter
+                        .iter()
+                        .map(|&mode| f32::from(u8::from(mode)))
+                        .collect(),
+                ),
+            ];
+            if let SbrPatches::Harmonic {
+                borders,
+                pitch_in_bins,
+            } = &ext.patches
+            {
+                fields.push(("Transposition", "QMF harmonic".into()));
+                if let Some(pitch) = pitch_in_bins {
+                    fields.push(("Pitch in bins", pitch.to_string()));
+                }
+                series.push(edges(
+                    "Harmonic patch borders",
+                    "Patch edge",
+                    borders.as_slice(),
+                ));
+            }
             regions.push(AudioRegion {
                 sample_codes: None,
                 channels,
@@ -224,20 +254,7 @@ impl<'a> RenderedPcm<'a> {
                 samples: ext.pvc_overlap.as_ref().map_or(0, |o| o.slots * slot)..n,
                 sources: current(ext.bits.clone())?,
                 fields,
-                series: vec![
-                    edges("High-resolution grid", "High band edge", &ext.high_bands),
-                    edges("Low-resolution grid", "Low band edge", &ext.low_bands),
-                    edges("Noise grid", "Noise band edge", &ext.noise_bands),
-                    plot(
-                        "Inverse filtering",
-                        "Noise band",
-                        "mode",
-                        ext.inverse_filter
-                            .iter()
-                            .map(|&mode| f32::from(u8::from(mode)))
-                            .collect(),
-                    ),
-                ],
+                series,
             });
         }
         for ext in packets {

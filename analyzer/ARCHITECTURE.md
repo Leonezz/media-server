@@ -1457,6 +1457,13 @@ the QMF rows with their predictor prefix and source range. Commit those
 rows only when every channel succeeds. Startup without pre-roll feeds
 silence to the low bands. Current SBR envelopes,
 tones and noise still drive the high bands.
+For 2:1 and 8:3, use the current analysis to prime the critically sampled
+QMF banks even on conventional frames. Preserve the overlap needed by
+a later harmonic frame. When selected, generate the second through fourth
+orders on the per-grid harmonic borders, add signalled pitch products and
+fit inverse filtering on the transposed subbands. The probe includes the
+current core in addition to the low-band source and SBR data. Coupled
+channels share the patch choice but keep separate filter histories.
 For a single-channel element, PVC modes 1 and 2 predict each slot's
 QMF energies from the channel's low-band
 history. Resolve vector reuse in the syntax reader. Update the power
@@ -1478,8 +1485,8 @@ this interval separately from the new grid in the probe.
 PVC updates noise but leaves
 the last transmitted envelope levels intact. A channel that can switch
 models retains those levels by high-resolution band index until ordinary
-envelopes replace them or the decoder resets. Reject active harmonic
-transposition before publishing PCM.
+envelopes replace them or the decoder resets. Reject 4:1 harmonic transposition and grids
+beyond fourth-order coverage before publishing PCM.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
 reader. The index marks complete, independent FD pre-roll points. Ingestion
 requires increasing presentation timestamps at the same microsecond
