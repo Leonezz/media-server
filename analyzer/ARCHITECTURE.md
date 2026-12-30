@@ -1416,10 +1416,12 @@ last reconstructed L/R window and final group's prediction coefficients.
 Only short windows within a frame unconditionally reuse the preceding
 window for the imaginary downmix. Unsupported tools fail the whole AU.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
-reader. The index marks complete, independent FD pre-roll points. Only
-a supported FD predecessor with a complete set of arithmetic models can
-let playback skip an embedded pre-roll. An LPD or eSBR predecessor can
-inform syntax checks even when playback must start cold. The playback cursor owns
+reader. The index marks complete, independent FD pre-roll points. Ingestion
+requires increasing presentation timestamps at the same microsecond
+resolution as replay. Only a continuous FD run from a binding start or
+a complete pre-roll can skip an embedded pre-roll. Resetting arithmetic
+alone does not establish filterbank overlap. An LPD or eSBR predecessor
+can inform syntax checks even when playback must start cold. The playback cursor owns
 the decoder. It replays up to 512 predecessors in coded order within the
 same source and sample description. When a reset is necessary, the cursor
 prefers a preceding pre-roll point over the target's own pre-roll so the

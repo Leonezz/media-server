@@ -1222,6 +1222,39 @@ fn audio_fragment(entry: SampleEntry) -> Vec<u8> {
     result
 }
 
+// Reuse the muxer's complete fragment structure. Supply an explicit
+// duration, size and description so the sample does not depend on trex.
+fn append_fragment(bytes: &mut Vec<u8>, slot: u32, dts: u64, raw: &[u8], duration: u32) {
+    use mp4_formats::boxes::{MovieFragmentBox, TrackFragmentDecodeTimeBox, TrunSample};
+    let template = audio_fragment(aac_entry(2, &[0x11, 0x90]));
+    let child = mp4_formats::header::parse_child_boxes(template.into())
+        .unwrap()
+        .into_iter()
+        .find(|c| c.header.box_type == FourCC::MOOF)
+        .unwrap();
+    let mut moof = MovieFragmentBox::decode_exact(child.payload).unwrap();
+    let traf = &mut moof.trafs[0];
+    traf.tfhd.track_id = 1;
+    traf.tfhd.sample_description_index = Some(slot);
+    traf.tfdt = Some(TrackFragmentDecodeTimeBox {
+        full_header: FullBoxHeader::new(1, 0),
+        base_media_decode_time: dts,
+    });
+    let run = &mut traf.truns[0];
+    run.full_header = FullBoxHeader::new(0, 0);
+    run.data_offset = Some(0);
+    run.samples = vec![TrunSample {
+        duration: Some(duration),
+        size: Some(raw.len() as u32),
+        flags: None,
+        composition_time_offset: None,
+    }];
+    let offset = encode_box(FourCC::MOOF, &moof).unwrap().len() + 8;
+    moof.trafs[0].truns[0].data_offset = Some(offset as i32);
+    bytes.extend(encode_box(FourCC::MOOF, &moof).unwrap());
+    bytes.extend(encode_raw_box(FourCC::MDAT, raw).unwrap());
+}
+
 fn audio_file(
     entry: SampleEntry,
     samples: &[(&[u8], u32)],
@@ -1674,39 +1707,6 @@ mod flac {
             leva: None,
             treps: Vec::new(),
         });
-    }
-
-    // Reuse the muxer's complete fragment structure. Supply an explicit
-    // duration, size and description so the sample does not depend on trex.
-    fn append_fragment(bytes: &mut Vec<u8>, slot: u32, dts: u64, raw: &[u8], duration: u32) {
-        use mp4_formats::boxes::{MovieFragmentBox, TrackFragmentDecodeTimeBox, TrunSample};
-        let template = audio_fragment(entry(Bytes::from_static(METADATA)));
-        let child = mp4_formats::header::parse_child_boxes(template.into())
-            .unwrap()
-            .into_iter()
-            .find(|c| c.header.box_type == FourCC::MOOF)
-            .unwrap();
-        let mut moof = MovieFragmentBox::decode_exact(child.payload).unwrap();
-        let traf = &mut moof.trafs[0];
-        traf.tfhd.track_id = 1;
-        traf.tfhd.sample_description_index = Some(slot);
-        traf.tfdt = Some(TrackFragmentDecodeTimeBox {
-            full_header: FullBoxHeader::new(1, 0),
-            base_media_decode_time: dts,
-        });
-        let run = &mut traf.truns[0];
-        run.full_header = FullBoxHeader::new(0, 0);
-        run.data_offset = Some(0);
-        run.samples = vec![TrunSample {
-            duration: Some(duration),
-            size: Some(raw.len() as u32),
-            flags: None,
-            composition_time_offset: None,
-        }];
-        let offset = encode_box(FourCC::MOOF, &moof).unwrap().len() + 8;
-        moof.trafs[0].truns[0].data_offset = Some(offset as i32);
-        bytes.extend(encode_box(FourCC::MOOF, &moof).unwrap());
-        bytes.extend(encode_raw_box(FourCC::MDAT, raw).unwrap());
     }
 
     #[test]
@@ -2895,6 +2895,34 @@ fn a_cold_dependent_usac_sample_retains_its_clock_and_undecoded_spectrum() {
         let tail = view.tree.find_by_path("coded_data").unwrap();
         assert_eq!(tail.span.start.to_wire_bits(), 30);
         assert_eq!(tail.span.end.to_wire_bits(), 48);
+    }
+}
+
+#[test]
+fn usac_syntax_history_ends_at_duplicate_and_backwards_fragment_clocks() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0xab, 0x20];
+    let header = &[0, 0, 3, 0x90, 0x53, 0xf9, 0x6c, 0, 0, 0, 0][..];
+    let reuse = &[0, 0, 2, 0x11, 0x80, 4, 0][..];
+    for (dts, invalid) in [(0, false), (2048, false), (4096, true)] {
+        let mut bytes = audio_file(aac_entry(1, asc), &[(header, 2048)], |_| {}).to_vec();
+        append_fragment(&mut bytes, 1, 2048, header, 2048);
+        append_fragment(&mut bytes, 1, dts, reuse, 2048);
+        let s = analyzer_inputs::Inputs::from_bytes("reset.m4a", bytes.into(), None).unwrap();
+        let ids = s.track_frames(TrackId(0));
+        assert_eq!(ids.len(), 4, "{:?}", s.diagnostics);
+        assert_eq!(s.mp4_record(ids[3]).unwrap().clock().unwrap().dts, dts);
+        assert_eq!(
+            s.frame(ids[3]).unwrap().is_corrupted,
+            invalid,
+            "{dts} {:?}",
+            s.diagnostics
+        );
+        assert_eq!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_INVALID_SAMPLE" && d.frame_id == Some(ids[3])),
+            invalid
+        );
     }
 }
 

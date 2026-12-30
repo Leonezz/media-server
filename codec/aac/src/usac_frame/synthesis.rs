@@ -87,6 +87,18 @@ impl UsacConfig {
     }
 }
 
+/// How an FD decoder can enter an access unit. Tool support is reported
+/// separately because a dependent AU may still be valid in sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FdEntry {
+    /// Requires a continuous predecessor.
+    Dependent,
+    /// Can start with a new binding's initial filterbank state.
+    Initial,
+    /// Includes an independent pre-roll usable after interrupted playback.
+    PreRoll,
+}
+
 impl UsacFrame {
     /// Check the visible coding tools against the same context used for
     /// parsing. Return only the pre-roll AUs a decoder must synthesize.
@@ -131,19 +143,31 @@ impl UsacFrame {
         Ok(children)
     }
 
-    /// A cold decoder can enter here with real overlap from a preceding
-    /// transform. Independence alone resets entropy, not the filterbank.
-    pub fn has_fd_pre_roll(&self, config: &UsacConfig) -> bool {
-        self.usac_independency_flag
-            && self.end == FrameEnd::Aligned
-            && self
-                .fd_priming(FrameContext::new(config))
-                .is_ok_and(|children| {
-                    children
-                        .first()
-                        .is_some_and(|first| first.usac_independency_flag)
-                        && children.iter().all(|child| child.end == FrameEnd::Aligned)
-                })
+    /// Check the same cold transform sequence as the PCM decoder. An
+    /// independent AU resets entropy, but only real pre-roll can restore
+    /// the overlap lost when a continuous run is interrupted.
+    pub fn fd_entry(&self, config: &UsacConfig) -> Result<FdEntry, SynthesisLimit> {
+        let children = self.fd_priming(FrameContext::new(config))?;
+        for (index, frame) in children.iter().chain(std::iter::once(self)).enumerate() {
+            if frame.missing_fd_history(index != 0).is_some() {
+                return Ok(FdEntry::Dependent);
+            }
+        }
+        if self.usac_independency_flag && !children.is_empty() {
+            Ok(FdEntry::PreRoll)
+        } else {
+            Ok(FdEntry::Initial)
+        }
+    }
+
+    pub(crate) fn missing_fd_history(&self, has_previous: bool) -> Option<usize> {
+        if !self.usac_independency_flag && !has_previous {
+            Some(self.bits.start)
+        } else if self.end != FrameEnd::Aligned {
+            Some(self.tail().start)
+        } else {
+            None
+        }
     }
 
     fn check_fd_tools(&self) -> Result<(), SynthesisLimit> {

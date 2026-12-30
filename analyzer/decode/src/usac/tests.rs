@@ -473,6 +473,66 @@ fn cancellation_drops_sequential_and_seek_state() {
 }
 
 #[test]
+fn syntax_only_fd_cannot_hide_an_unsupported_pre_roll() {
+    // A reset of the arithmetic model is not an independent transform.
+    let reset = &[0x06, 0x40, 0x0c, 0x12, 0x78, 0xdb, 0][..];
+    // Only the carried TCX model resolves this FD spectrum (ends at bit 30).
+    let carried = &[0x06, 0x40, 0x08, 0x02][..];
+    // An empty independent outer FD spectrum permits any predecessor.
+    // Cold playback still has to synthesize the embedded TCX child.
+    let embedded = &[0xc0, 0xe0, 0x20, 0, 0x84, 0x65, 0, 6, 0x60, 0, 0][..];
+    let cold = file(&[(PRE_ROLL, &[carried])]);
+    assert!(
+        crate::audio::expanded_unit(&cold, FrameId(1))
+            .tree
+            .find_by_path("previous_window_missing")
+            .is_some()
+    );
+    for prefix in [
+        &[reset][..],
+        &[ROLL_MISSING, reset],
+        &[ROLL_LPD, reset],
+        &[ROLL_LPD, carried],
+        &[ROLL_LPD, ROLL_FIRST],
+        &[&[0xc0][..], ROLL_FIRST],
+    ] {
+        let mut chunks = prefix.to_vec();
+        let target = FrameId(chunks.len() as u32 + 1);
+        chunks.extend([embedded, IPF, ROLL_FIRST, embedded]);
+        let s = file(&[(PRE_ROLL, &chunks)]);
+        let prior = FrameId(target.0 - 1);
+        let view = crate::audio::expanded_unit(&s, prior);
+        assert!(
+            view.tree
+                .find_by_path("arith_data[0].arith_finish")
+                .is_some(),
+            "{prefix:?} {:?}",
+            s.diagnostics
+        );
+        let mut decoder = UsacDecoder::default();
+        assert!(decoder.decode_audio(&s, prior).is_err());
+        let f = s.frame(target).unwrap();
+        assert!(!f.is_corrupted, "{prefix:?} {:?}", s.diagnostics);
+        assert!(decoder.decode_audio(&s, target).is_err());
+        assert!(
+            !record_preview_compatible(&s, f),
+            "{prefix:?} {:?}",
+            s.diagnostics
+        );
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.frame_id == Some(target) && d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+        );
+        assert!(!s.track_capabilities(TrackId(0)).unwrap().preview_compatible);
+        assert!(s.mp4_usac_pre_roll(FrameId(target.0 + 1)));
+        let last = FrameId(target.0 + 3);
+        assert!(record_preview_compatible(&s, s.frame(last).unwrap()));
+        assert_eq!(decoder.decode_audio(&s, last).unwrap().samples.len(), 1024);
+    }
+}
+
+#[test]
 fn an_unused_lpd_pre_roll_does_not_block_continuous_fd_playback() {
     let packet = &[
         0x40, 0xe0, 0x20, 0, 0x84, 0x65, 0, 6, 0x63, 0x20, 5, 0xf4, 0x5c,
