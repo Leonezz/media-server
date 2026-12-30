@@ -35,28 +35,40 @@ impl BassFilter {
         }
     }
 
-    pub(super) fn render(
-        &mut self,
-        input: &[f32],
-        pitch: &[usize],
-        enabled: bool,
-        transition: usize,
-    ) -> Vec<f32> {
-        debug_assert_eq!(input.len(), pitch.len() * SAMPLES);
-        if enabled && transition > 0 {
-            let first = self.lags.len() - transition;
-            self.lags[first..].fill(Some(pitch[0]));
+    // §7.17. A voiced subframe extends over a transform boundary in
+    // either direction, including when the boundary spans packets.
+    pub(super) fn speech(&mut self, lag: Option<usize>, preceding: usize) {
+        if lag.is_some() && preceding != 0 {
+            let start = self.lags.len() - preceding;
+            self.lags[start..].fill(lag);
         }
-        self.signal.extend_from_slice(input);
-        self.lags
-            .extend(pitch.iter().map(|&lag| enabled.then_some(lag)));
+        self.lags.push(lag);
+    }
+
+    pub(super) fn transform(&mut self, samples: usize, follows_speech: bool) {
+        let lag = self.lags.last().copied().flatten();
+        let start = self.lags.len();
+        self.lags.resize(start + samples / SAMPLES, None);
+        if follows_speech {
+            self.lags[start..start + 2].fill(lag);
+        }
+    }
+
+    pub(super) fn render(&mut self, signal: &[f32], unresolved: usize) -> Vec<f32> {
+        let frame = signal.len() - self.pending().len();
+        debug_assert_eq!(signal.len(), (self.lags.len() + 1) * SAMPLES);
+        // A TCX flank may just have replaced part of the pending signal.
+        self.signal.truncate(PitchLag::MAX_WHOLE - SAMPLES);
+        self.signal.extend_from_slice(signal);
+        // Preserve the pending TCX flank for its successor, but a long
+        // pitch must not borrow these unfinished samples as lookahead.
+        let ready = self.signal.len() - unresolved;
         let pcm = filter(
-            &self.signal,
+            &self.signal[..ready],
             &mut self.noise,
-            self.lags[..pitch.len()].iter().copied(),
+            self.lags.drain(..frame / SAMPLES),
         );
-        self.signal.drain(..input.len());
-        self.lags.drain(..pitch.len());
+        self.signal.drain(..frame);
         pcm
     }
 
@@ -64,7 +76,7 @@ impl BassFilter {
         &self.signal[PitchLag::MAX_WHOLE - SAMPLES..]
     }
 
-    /// §7.17. The FD frame consumes the remaining half-frame of speech.
+    /// §7.17. The FD frame consumes the remaining half-frame of LPD.
     /// Reuse the last lag over the switch, then drain the low-pass memory.
     pub(super) fn finish(&self, block: &mut [f32], short: bool) {
         let tail = self.lags.last().copied().flatten();
@@ -75,8 +87,8 @@ impl BassFilter {
             .copied()
             .chain(std::iter::repeat_n(tail, continued))
             .chain([None; 2]);
-        let mut signal = self.signal.clone();
-        signal.extend_from_slice(&block[self.pending().len()..]);
+        let mut signal = self.signal[..PitchLag::MAX_WHOLE - SAMPLES].to_vec();
+        signal.extend_from_slice(block);
         let mut noise = self.noise;
         let filtered = filter(&signal, &mut noise, lags);
         block[..filtered.len()].copy_from_slice(&filtered);
@@ -91,6 +103,12 @@ fn filter(
     let mut pcm = Vec::with_capacity(lags.size_hint().0 * SAMPLES);
     for (i, lag) in lags.enumerate() {
         let at = PitchLag::MAX_WHOLE + i * SAMPLES;
+        // Pure TCX has no pitch. After a switch, drain any prior
+        // correction before bypassing the low-pass calculation.
+        if lag.is_none() && *memory == [0.; MEMORY] {
+            pcm.extend_from_slice(&signal[at - SAMPLES..at]);
+            continue;
+        }
         let residual = lag.map_or([0.; SAMPLES], |lag| difference(signal, at, lag));
         subtract_low_band(memory, &residual, &signal[at - SAMPLES..at], &mut pcm);
     }

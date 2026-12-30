@@ -15,6 +15,25 @@ enum Start {
     Continued,
 }
 
+pub(super) fn division(w: &mut MsbBitWriter, n: usize, stereo_word: Option<u64>, pitch: u64) {
+    let pair = stereo_word.is_some();
+    w.write_bits(2, u64::from(pair)).unwrap();
+    for i in 0..n / 256 {
+        if i == 0 || (n == 1024 && i == 2) {
+            w.write_bits(9, pitch).unwrap();
+        } else {
+            w.write_bits(6, 3).unwrap();
+        }
+        w.write_bit(pair);
+        if let Some(word) = stereo_word {
+            w.write_bits(64, word).unwrap();
+        } else {
+            w.write_bits(20, 0).unwrap();
+        }
+        w.write_bits(7, if pair { 85 } else { 17 }).unwrap();
+    }
+}
+
 fn channel(w: &mut MsbBitWriter, n: usize, start: Start, stereo_word: Option<u64>, bass: bool) {
     // Four ACELP divisions. Use 20-bit innovation for SCE, 64-bit for CPE.
     let pair = stereo_word.is_some();
@@ -26,21 +45,7 @@ fn channel(w: &mut MsbBitWriter, n: usize, start: Start, stereo_word: Option<u64
     w.write_bit(continued);
     w.write_bit(fac);
     for _ in 0..4 {
-        w.write_bits(2, u64::from(pair)).unwrap();
-        for i in 0..n / 256 {
-            if i == 0 || (n == 1024 && i == 2) {
-                w.write_bits(9, 2).unwrap();
-            } else {
-                w.write_bits(6, 3).unwrap();
-            }
-            w.write_bit(pair);
-            if let Some(word) = stereo_word {
-                w.write_bits(64, word).unwrap();
-            } else {
-                w.write_bits(20, 0).unwrap();
-            }
-            w.write_bits(7, if pair { 85 } else { 17 }).unwrap();
-        }
+        division(w, n, stereo_word, 2);
     }
     const ZERO_PAIR: u64 = 0b1111_110_110;
     w.write_bits(18, ZERO_PAIR).unwrap(); // LPC4, absolute address 0
@@ -311,19 +316,14 @@ fn esbr_consumes_the_delayed_core_at_each_output_ratio() {
 }
 
 #[test]
-fn an_unsupported_change_of_lpd_coder_preserves_the_transform_for_retry() {
+fn a_truncated_change_of_lpd_coder_preserves_the_transform_for_retry() {
     use super::tcx::{LONG, TWO_MEDIUM};
 
     let mut d = decoder(SCE);
     let mut plain = decoder(SCE);
     assert_eq!(decode(&mut d, LONG), decode(&mut plain, LONG));
-    assert!(matches!(
-        d.decode_pcm(mono(1024, Start::Continued)),
-        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
-            bit: 1,
-            tool: UnsupportedTool::MixedLpd
-        }))
-    ));
+    let speech = mono(1024, Start::Continued);
+    assert!(d.decode_pcm(speech.slice(..speech.len() - 1)).is_err());
     assert_eq!(decode(&mut d, TWO_MEDIUM), decode(&mut plain, TWO_MEDIUM));
 }
 

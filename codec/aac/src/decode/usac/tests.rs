@@ -2,6 +2,7 @@
 //! limiter and DRC disabled. Compare in signed 16-bit units. Synthesis
 //! itself retains floating-point precision and returns the untrimmed frame.
 mod acelp;
+mod mixed;
 mod pvc;
 mod sbr;
 mod stereo;

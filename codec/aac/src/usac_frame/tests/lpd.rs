@@ -76,7 +76,7 @@ fn schedule(code: u8, row: &[u8], samples: u32) -> (Vec<u8>, usize) {
 }
 
 #[test]
-fn a_terminal_acelp_filter_does_not_admit_earlier_tcx_divisions() {
+fn a_mixed_schedule_with_a_leading_fac_still_requires_the_previous_block() {
     let mono = &[0x31, 8, 0][..];
     let config = UsacConfig::decode_exact(mono).unwrap();
     let (pure, _) = checked(mono, &pitch_frame(&[0, 0, 0, 0]));
@@ -85,14 +85,11 @@ fn a_terminal_acelp_filter_does_not_admit_earlier_tcx_divisions() {
         let (bytes, _) = schedule(mode, row, 1024);
         let (frame, _) = checked(mono, &bytes);
         assert!(frame.syntax_history(&config).is_some());
-        assert!(matches!(
-            frame.check_tools(FrameContext::new(&config)),
-            Err(SynthesisLimit::Unsupported {
-                tool: UnsupportedTool::MixedLpd,
-                ..
-            })
-        ));
-        assert!(frame.synthesis_history(&config).is_none());
+        assert_eq!(frame.check_tools(FrameContext::new(&config)), Ok(()));
+        assert_eq!(
+            frame.synthesis_entry(&config),
+            Ok(SynthesisEntry::Dependent)
+        );
     }
 }
 
@@ -916,6 +913,28 @@ fn nonconforming_modes_and_invalid_transitions_fail_at_their_field() {
 }
 
 #[test]
+fn a_leading_lpd_fac_requires_an_adjacent_transform_for_its_gain() {
+    let mono = &[0x31, 8, 0][..];
+    let config = UsacConfig::decode_exact(mono).unwrap();
+    let (speech, _) = checked(mono, &pitch_frame(&[0, 0, 0, 0]));
+    let (bytes, _) = schedule(0, b"AAAA", 1024);
+    let (frame, _) = after(mono, &speech, &bytes);
+    assert!(matches!(
+        frame.check_tools(FrameContext::new(&config).with_previous(&speech)),
+        Err(SynthesisLimit::Unsupported {
+            bit: 1,
+            tool: UnsupportedTool::Fac
+        })
+    ));
+    let (tcx, _) = checked(mono, TCX);
+    let (frame, _) = after(mono, &tcx, &bytes);
+    assert_eq!(
+        frame.check_tools(FrameContext::new(&config).with_previous(&tcx)),
+        Ok(())
+    );
+}
+
+#[test]
 fn a_leading_fac_is_visible_before_a_dependent_tcx_spectrum() {
     let mono = &[0x31, 8, 0][..];
     let config = UsacConfig::decode_exact(mono).unwrap();
@@ -927,13 +946,10 @@ fn a_leading_fac_is_visible_before_a_dependent_tcx_spectrum() {
         matches!(&prefix.tail, LpdTail::NeedsPreviousWindow { fac_data: Some(v), .. } if v.len() == 16)
     );
     span(&tree, "fac_data[0].code_book_indices[0].qn", 13, 14);
-    assert!(matches!(
+    assert_eq!(
         frame.synthesis_entry(&config),
-        Err(SynthesisLimit::Unsupported {
-            bit: 1,
-            tool: UnsupportedTool::Fac
-        })
-    ));
+        Ok(SynthesisEntry::Dependent)
+    );
 }
 
 #[test]
