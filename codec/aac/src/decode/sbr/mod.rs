@@ -5,12 +5,13 @@
 mod grid;
 mod hf;
 mod ps;
+mod scale;
 mod syntax;
 mod tables;
 
 use std::ops::Range;
 
-use crate::mpeg4_configuration::sbr_header::{SbrBands, SbrHeader};
+use crate::mpeg4_configuration::sbr_header::{BandParameters, BsHeaderExtra2, SbrBands, SbrHeader};
 use crate::sbr::InverseFilterMode;
 
 use super::{DecodeError, qmf, syntax::Input};
@@ -81,13 +82,32 @@ pub struct SbrEvidence {
     pub ps: Option<PsEvidence>,
 }
 
+/// Effective controls shared by the synthesis paths. Header grammar
+/// and the provenance of the crossover stay with each payload reader.
+#[derive(Clone, Copy, Debug)]
+struct Settings {
+    bands: BandParameters,
+    coarse: bool,
+    extra2: Option<BsHeaderExtra2>,
+}
+
+impl From<SbrHeader> for Settings {
+    fn from(header: SbrHeader) -> Self {
+        Self {
+            bands: header.band_parameters(),
+            coarse: header.bs_amp_res,
+            extra2: header.extra2,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Packet {
     channel: u8,
     bits: Range<usize>,
     header: SbrHeaderSource,
     coupled: bool,
-    settings: SbrHeader,
+    settings: Settings,
     bands: SbrBands,
     grid: Grid,
     invf: Vec<InverseFilterMode>,
@@ -102,6 +122,47 @@ pub(super) struct Packet {
 }
 
 impl Packet {
+    fn new(
+        channel: u8,
+        bits: Range<usize>,
+        header: SbrHeaderSource,
+        coupled: bool,
+        settings: Settings,
+        bands: SbrBands,
+        grid: Grid,
+    ) -> Self {
+        Self {
+            channel,
+            bits,
+            header,
+            coupled,
+            settings,
+            bands,
+            grid,
+            invf: Vec::new(),
+            harmonics: Vec::new(),
+            levels: Vec::new(),
+            floors: Vec::new(),
+            energy: Vec::new(),
+            noise: Vec::new(),
+            ps: None,
+        }
+    }
+
+    fn dequantize_element(channels: &mut [Self]) {
+        match channels {
+            [level, balance] if level.coupled => {
+                level.dequantize();
+                level.uncouple(balance);
+            }
+            _ => {
+                for channel in channels {
+                    channel.dequantize();
+                }
+            }
+        }
+    }
+
     pub(super) fn evidence(&self) -> SbrEvidence {
         SbrEvidence {
             channel: self.channel,
@@ -354,56 +415,108 @@ pub(super) fn render(
         || packets.iter().any(|p| p.ps.is_some());
     // PS may first be signalled in-band. Keep both synthesis filters warm
     // with identical samples until the first header resolves a mono core.
-    let stereo = ps_active || (pending_header && config.allows_ps());
-    let width = if stereo { 2 } else { channels };
-    let slots = core.len() / channels / 32;
-    let mut output = Output {
-        channels: Vec::with_capacity(channels),
-        evidence: Vec::new(),
-        pcm: vec![0.; slots * width * if double { 64 } else { 32 }],
+    let mode = if ps_active {
+        ChannelMode::ParametricStereo
+    } else if pending_header && config.allows_ps() {
+        ChannelMode::PendingStereo
+    } else {
+        ChannelMode::Elements
     };
-    for (i, packet) in channel_packets(packets, channels).enumerate() {
-        let old = previous.get(i);
-        let mut next = Channel::stage(old, packet, ps_active);
-        if evidence && let Some(p) = &next.last {
-            output.evidence.push(p.evidence());
-        }
-        let rows = next.subbands(old, core, channels, i, bank, frame_index);
-        let mut write = |index: usize, samples: Vec<f32>| {
-            for (j, sample) in samples.into_iter().enumerate() {
-                if !sample.is_finite() {
-                    return Err(DecodeError::NonFinite {
-                        channel: index as u8,
-                    });
-                }
-                output.pcm[j * width + index] = sample;
-            }
-            Ok(())
-        };
-        if stereo {
-            let state = next.stereo.get_or_insert_default();
-            if let Some((ps, upper)) = next
-                .last
-                .as_ref()
-                .and_then(|p| p.ps.as_ref().map(|ps| (ps, p.bands.range().end)))
-            {
-                let (left, right) = state.stereo(&rows, ps, upper);
-                write(0, next.synthesis.join(&left, double, bank))?;
-                write(1, state.right.join(&right, double, bank))?;
-            } else {
-                // A missing PS element resets decorrelation while the
-                // two output filterbanks retain their own delayed samples.
-                let mut right = std::mem::take(&mut state.right);
-                write(0, next.synthesis.join(&rows[..slots], double, bank))?;
-                write(1, right.join(&rows[..slots], double, bank))?;
-                *state = ps::State::default();
-                state.right = right;
-            }
-        } else {
-            next.stereo = None;
-            write(i, next.synthesis.join(&rows[..slots], double, bank))?;
-        }
-        output.channels.push(next);
+    Synthesis {
+        channels,
+        bank,
+        double,
+        mode,
+        frame_index,
     }
-    Ok(output)
+    .render(previous, packets, core, evidence)
+    .map_err(|NonFinite(channel)| DecodeError::NonFinite {
+        channel: channel as u8,
+    })
+}
+
+enum ChannelMode {
+    Elements,
+    PendingStereo,
+    ParametricStereo,
+}
+
+/// Only resolved filterbank choices enter the common renderer.
+struct Synthesis {
+    channels: usize,
+    bank: qmf::Bank,
+    double: bool,
+    mode: ChannelMode,
+    frame_index: u64,
+}
+
+struct NonFinite(usize);
+
+impl Synthesis {
+    fn render(
+        self,
+        previous: &[Channel],
+        packets: Vec<Packet>,
+        core: &[f32],
+        evidence: bool,
+    ) -> Result<Output, NonFinite> {
+        let Self {
+            channels,
+            bank,
+            double,
+            mode,
+            frame_index,
+        } = self;
+        let ps_active = matches!(mode, ChannelMode::ParametricStereo);
+        let stereo = !matches!(mode, ChannelMode::Elements);
+        let width = if stereo { 2 } else { channels };
+        let slots = core.len() / channels / 32;
+        let mut output = Output {
+            channels: Vec::with_capacity(channels),
+            evidence: Vec::new(),
+            pcm: vec![0.; slots * width * if double { 64 } else { 32 }],
+        };
+        for (i, packet) in channel_packets(packets, channels).enumerate() {
+            let old = previous.get(i);
+            let mut next = Channel::stage(old, packet, ps_active);
+            if evidence && let Some(p) = &next.last {
+                output.evidence.push(p.evidence());
+            }
+            let rows = next.subbands(old, core, channels, i, bank, frame_index);
+            let mut write = |index: usize, samples: Vec<f32>| {
+                for (j, sample) in samples.into_iter().enumerate() {
+                    if !sample.is_finite() {
+                        return Err(NonFinite(index));
+                    }
+                    output.pcm[j * width + index] = sample;
+                }
+                Ok(())
+            };
+            if stereo {
+                let state = next.stereo.get_or_insert_default();
+                if let Some((ps, upper)) = next
+                    .last
+                    .as_ref()
+                    .and_then(|p| p.ps.as_ref().map(|ps| (ps, p.bands.range().end)))
+                {
+                    let (left, right) = state.stereo(&rows, ps, upper);
+                    write(0, next.synthesis.join(&left, double, bank))?;
+                    write(1, state.right.join(&right, double, bank))?;
+                } else {
+                    // A missing PS element resets decorrelation while the
+                    // two output filterbanks retain their own delayed samples.
+                    let mut right = std::mem::take(&mut state.right);
+                    write(0, next.synthesis.join(&rows[..slots], double, bank))?;
+                    write(1, right.join(&rows[..slots], double, bank))?;
+                    *state = ps::State::default();
+                    state.right = right;
+                }
+            } else {
+                next.stereo = None;
+                write(i, next.synthesis.join(&rows[..slots], double, bank))?;
+            }
+            output.channels.push(next);
+        }
+        Ok(output)
+    }
 }

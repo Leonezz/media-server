@@ -1,9 +1,9 @@
 //! SBR frequency grids and patch construction. ISO/IEC 14496-3
 //! §§4.6.18.3.2, 4.6.18.6.3 and ISO/IEC 23003-3 §§7.5.1.2, 7.5.5.2.
 //! Envelope and noise syntax need the frequency tables even in the
-//! absence of a synthesis path. Only the AAC renderer needs patches.
+//! absence of a synthesis path. Conventional transposition also needs patches.
 
-use super::{BsHeaderExtra1, SbrHeader};
+use super::{BsHeaderExtra1, BsHeaderExtra2, SbrHeader};
 
 const QMF_BANDS: u8 = 64;
 const STOP_INTERVALS: usize = 13;
@@ -52,25 +52,36 @@ impl SbrHeader {
     pub fn frequency_bands(&self, core_rate: u32) -> Option<SbrBands> {
         self.validate().ok()?;
         let rate = core_rate.checked_mul(2)?;
-        let frequencies = BandMode::Aac
-            .derive(
-                rate,
-                BandParameters {
-                    start: self.bs_start_freq,
-                    stop: self.bs_stop_freq,
-                    crossover: self.bs_xover_band,
-                    extra1: self.extra1,
-                },
-            )
-            .ok()?;
-        let patches = patches(frequencies.master(), frequencies.grid(true)[0], rate)?;
+        let frequencies = BandMode::Aac.derive(rate, self.band_parameters()).ok()?;
+        frequencies.synthesis_bands(rate, self.extra2)
+    }
+
+    pub(crate) fn band_parameters(&self) -> BandParameters {
+        BandParameters {
+            start: self.bs_start_freq,
+            stop: self.bs_stop_freq,
+            crossover: self.bs_xover_band,
+            extra1: self.extra1,
+        }
+    }
+}
+
+impl SbrFrequencies {
+    /// Build conventional patches and limiter bands on the same grid
+    /// that delimited the envelope and noise data.
+    pub(crate) fn synthesis_bands(
+        self,
+        rate: u32,
+        extra2: Option<BsHeaderExtra2>,
+    ) -> Option<SbrBands> {
+        let patches = patches(self.master(), self.grid(true)[0], rate)?;
         let limiter = limiter(
-            frequencies.grid(false),
+            self.grid(false),
             &patches,
-            self.extra2.map_or(2, |s| s.bs_limiter_bands),
+            extra2.map_or(2, |s| s.bs_limiter_bands),
         );
         Some(SbrBands {
-            frequencies,
+            frequencies: self,
             limiter,
             patches,
         })
@@ -98,6 +109,7 @@ impl SbrBands {
 
 /// The two header grammars give the crossover different widths and
 /// locations. Only their decoded parameters are common.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BandParameters {
     pub start: u8,
     pub stop: u8,
