@@ -1,6 +1,6 @@
 //! H.266 V4 §§7.4.3.1, 7.4.3.3–6 and 7.4.4.1. Layer ID, VPS index and direct-reference
 //! index have different domains. Keep the mapping in the codec.
-use super::{VvcVideoParameters, assembler::TimingOls};
+use super::{VvcVideoParameters, VvcVpsProfile, assembler::TimingOls};
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType,
     VvcSpsPrefix, VvcSyntax,
@@ -250,8 +250,65 @@ impl LayerRules {
     }
 }
 
+// §§7.4.3.3–4. All single-layer OLSs for a layer require the same
+// PTL. A conflict matters only if this layer actually references an SPS.
+enum SingleProfile {
+    Absent,
+    Index(u8),
+    Conflict,
+}
+
+// Index into the active VPS profiles plus the intersection of the DPB
+// limits of every multi-layer OLS containing this layer, including as
+// a reference. No individual OLS or temporal sublayer is selected here.
+pub(super) struct LayerBinding {
+    pub rules: LayerRules,
+    profile: SingleProfile,
+    max_tid: u8,
+    width: u32,
+    height: u32,
+    chroma: u8,
+    depth_minus8: u8,
+}
+
+impl LayerBinding {
+    pub fn check_sps(
+        &self,
+        profiles: &[VvcVpsProfile],
+        sps: &VvcSpsPrefix,
+        depth_minus8: u8,
+    ) -> VvcCodecResult<()> {
+        if sps.sps_max_sublayers_minus1 > self.max_tid {
+            return Err(VvcCodecError::picture("VPS/SPS temporal limit mismatch"));
+        }
+        let matches = match self.profile {
+            SingleProfile::Absent => true,
+            SingleProfile::Conflict => false,
+            SingleProfile::Index(i) => sps
+                .profile_tier_level
+                .as_deref()
+                .is_some_and(|p| p.matches_ols(&profiles[usize::from(i)].profile_tier_level)),
+        };
+        if !matches {
+            return Err(VvcCodecError::picture(
+                "VPS and SPS profile-tier-level differ",
+            ));
+        }
+        if sps.sps_pic_width_max_in_luma_samples > self.width
+            || sps.sps_pic_height_max_in_luma_samples > self.height
+            || sps.sps_chroma_format_idc as u8 > self.chroma
+            || depth_minus8 > self.depth_minus8
+        {
+            return Err(VvcCodecError::picture(
+                "SPS exceeds multi-layer OLS DPB limits",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl VvcVideoParameters {
-    pub(super) fn layer_rules(&self, id: VvcLayerId) -> VvcCodecResult<LayerRules> {
+    pub(super) fn layer_binding(&self, id: VvcLayerId) -> VvcCodecResult<LayerBinding> {
         let index = (0..=self.additional_layers.len())
             .find(|&i| self.layer_id(i) == Some(id))
             .ok_or_else(|| VvcCodecError::picture("picture layer absent from VPS"))?;
@@ -292,18 +349,40 @@ impl VvcVideoParameters {
         // nested, so their union only needs the largest applicable count.
         let mut single_layer_sublayers = None;
         let mut frame_only_sublayers = None;
+        let mut profile = SingleProfile::Absent;
+        let (mut width, mut height) = (u32::MAX, u32::MAX);
+        let (mut chroma, mut depth_minus8) = (u8::MAX, u8::MAX);
         for ols in &self.output_layer_sets {
             if let Some(n) = ols.sublayers[index] {
-                if !ols.is_multilayer() {
-                    single_layer_sublayers = single_layer_sublayers.max(Some(n));
-                }
                 let ptl = &self.profiles[usize::from(ols.vps_ols_ptl_idx)].profile_tier_level;
+                if let Some(dpb) = ols.dpb {
+                    width = width.min(dpb.vps_ols_dpb_pic_width);
+                    height = height.min(dpb.vps_ols_dpb_pic_height);
+                    chroma = chroma.min(dpb.vps_ols_dpb_chroma_format as u8);
+                    depth_minus8 = depth_minus8.min(dpb.vps_ols_dpb_bitdepth_minus8);
+                } else {
+                    single_layer_sublayers = single_layer_sublayers.max(Some(n));
+                    match profile {
+                        SingleProfile::Absent => {
+                            profile = SingleProfile::Index(ols.vps_ols_ptl_idx)
+                        }
+                        SingleProfile::Index(i)
+                            if i != ols.vps_ols_ptl_idx
+                                && !ptl.matches_ols(
+                                    &self.profiles[usize::from(i)].profile_tier_level,
+                                ) =>
+                        {
+                            profile = SingleProfile::Conflict
+                        }
+                        _ => {}
+                    }
+                }
                 if ptl.ptl_frame_only_constraint_flag {
                     frame_only_sublayers = frame_only_sublayers.max(Some(n));
                 }
             }
         }
-        Ok(LayerRules {
+        let rules = LayerRules {
             id,
             direct: direct.into_boxed_slice(),
             dependencies: dependencies[index],
@@ -311,6 +390,15 @@ impl VvcVideoParameters {
             single_layer_sublayers,
             all_independent: self.prefix.vps_all_independent_layers_flag.unwrap_or(true),
             frame_only_sublayers,
+        };
+        Ok(LayerBinding {
+            rules,
+            profile,
+            max_tid: self.prefix.vps_max_sublayers_minus1,
+            width,
+            height,
+            chroma,
+            depth_minus8,
         })
     }
 }

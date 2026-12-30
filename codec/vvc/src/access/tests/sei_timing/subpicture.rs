@@ -128,9 +128,37 @@ fn nesting_requires_equal_multi_subpicture_counts_even_without_an_id_list() {
     }
 }
 
+fn subpicture_stream() -> Vec<VvcNalUnit> {
+    use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader};
+    let mut stream = first(GROUPED, 16);
+    // The replacement enhancement SPSs in subpicture_pu are 128 x 64.
+    // Widen vps_ols_dpb_pic_width[0] at VPS RBSP bit 128, preserving
+    // the height, format, PTLs and all following syntax.
+    let mut r = RbspBitReader::new(stream[2].payload().as_ref());
+    let mut w = MsbBitWriter::new();
+    while w.bits_written() < 128 {
+        w.write_bit(r.read_bit().unwrap());
+    }
+    assert_eq!(r.read_ue().unwrap(), 64);
+    w.write_ue(128).unwrap();
+    while r.more_rbsp_data() {
+        w.write_bit(r.read_bit().unwrap());
+    }
+    w.write_rbsp_trailing_bits();
+    stream[2] = VvcNalUnit::try_new(stream[2].header(), w.into_ebsp_bytes()).unwrap();
+    stream
+}
+
+#[test]
+fn enhancement_subpictures_exceed_the_original_grouped_dpb_width() {
+    let mut units = first(GROUPED, 8);
+    units.extend(subpicture_pu(TWO, 2, 0));
+    assert_eq!(physical(units).err(), Some(11));
+}
+
 #[test]
 fn sparse_nesting_checks_an_absent_multi_subpicture_layer_only_if_targeted() {
-    let stream = first(GROUPED, 16);
+    let stream = subpicture_stream();
     for (target, reject) in [
         // Select [3,1,2] in layer 0, all layers, or OLSs 0 and 1.
         (vec![133, 6, 0x56, 0xb6, 0x80, 42, 1, 0x58], false),
@@ -436,7 +464,7 @@ fn subpicture_pu(raw: &'static [u8], slot: u8, poc: u8) -> Vec<VvcNalUnit> {
 
 #[test]
 fn continuing_source_cvs_checks_the_later_layers_actual_sps_at_its_first_vcl() {
-    let stream = first(GROUPED, 16);
+    let stream = subpicture_stream();
     for (all, later, rejected) in [
         (true, TWO, false),
         (false, MIXED, false),

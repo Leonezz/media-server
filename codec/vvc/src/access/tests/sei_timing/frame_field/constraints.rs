@@ -151,7 +151,10 @@ fn frame_only_reference_layer_uses_the_actual_sublayer_limit() {
         let mut video =
             VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(data.into())).unwrap();
         assert_eq!(video.output_layer_sets[2].sublayers[1], Some(limit));
-        let rules = video.layer_rules(video.layer_id(1).unwrap()).unwrap();
+        let rules = video
+            .layer_binding(video.layer_id(1).unwrap())
+            .unwrap()
+            .rules;
         for tid in 0..=2 {
             assert_eq!(rules.check_field_picture(tid, false).is_err(), tid < limit);
         }

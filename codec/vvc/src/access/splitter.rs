@@ -1,7 +1,7 @@
 //! H.266 V4 §§7.4.2.4.3–4 and 8.3.1. Delimit physical picture units before
 //! OLS projection. A dependent layer can inherit the complete AU POC.
 use super::{
-    VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
+    VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters, VvcVpsProfile,
     assembler::{
         ActivePictures, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting,
         DepthBindings, DrapTargets, InclusionHistory, InclusionReferences, MaskPicture,
@@ -11,7 +11,7 @@ use super::{
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     constraints::Constraints,
     inspection::{TimingIndex, VvcTimingContext},
-    layers::{LayerRules, SourceProfiles, bit, immediate_refresh},
+    layers::{LayerBinding, LayerRules, SourceProfiles, bit, immediate_refresh},
     operating_point::{OperatingInfo, opi_unit},
     picture::OrderSyntax,
     vui::SourceScan,
@@ -397,7 +397,8 @@ impl<T> VvcPhysicalAccessUnit<T> {
 
 struct LayerGraph {
     vps: VvcNalUnit,
-    rules: Vec<LayerRules>,
+    bindings: Vec<LayerBinding>,
+    profiles: Vec<VvcVpsProfile>,
     timing_ols: TimingOls,
 }
 
@@ -1061,9 +1062,9 @@ impl<T> VvcAccessUnitSplitter<T> {
                     if pictures.video.vps.is_some()
                         && let Some(graph) = &self.graph
                     {
-                        for r in &graph.rules {
-                            if r.dependencies & layer != 0 {
-                                pictures.eos_dependents |= bit(r.id);
+                        for binding in &graph.bindings {
+                            if binding.rules.dependencies & layer != 0 {
+                                pictures.eos_dependents |= bit(binding.rules.id);
                             }
                         }
                     }
@@ -1250,31 +1251,36 @@ impl<T> VvcAccessUnitSplitter<T> {
             .then(|| self.sets.get(Slot::Vps(id)).cloned())
             .transpose()?;
         let implicit;
-        let (rules, timing_ols) = if let Some(vps) = &vps {
+        let (rules, timing_ols, limits) = if let Some(vps) = &vps {
             if !same_vps_content(self.graph.as_ref().map(|g| &g.vps), Some(vps)) {
                 let params = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
                     vps.payload().clone(),
                 ))?;
                 self.same_timing |= params.common_picture_timing();
-                let rules = (0..=params.additional_layers.len())
-                    .map(|i| params.layer_rules(params.layer_id(i).expect("known layer")))
+                let bindings = (0..=params.additional_layers.len())
+                    .map(|i| params.layer_binding(params.layer_id(i).expect("known layer")))
                     .collect::<VvcCodecResult<Vec<_>>>()?;
                 self.graph = Some(LayerGraph {
                     vps: vps.clone(),
-                    rules,
+                    bindings,
                     timing_ols: TimingOls::explicit(&params),
+                    profiles: params.profiles,
                 });
             }
             let graph = self.graph.as_ref().expect("loaded VPS");
-            let rules = graph
-                .rules
+            let binding = graph
+                .bindings
                 .iter()
-                .find(|r| r.id == layer)
+                .find(|b| b.rules.id == layer)
                 .ok_or_else(|| VvcCodecError::picture("VCL layer absent from active VPS"))?;
-            (rules, graph.timing_ols.clone())
+            (
+                &binding.rules,
+                graph.timing_ols.clone(),
+                Some((binding, &graph.profiles)),
+            )
         } else {
             implicit = LayerRules::single(layer);
-            (&implicit, TimingOls::INFERRED)
+            (&implicit, TimingOls::INFERRED, None)
         };
         rules.validate(sps.header().nuh_layer_id, pps_layer, false)?;
         let slot = &mut self.syntax[usize::from(pps.pps_seq_parameter_set_id)];
@@ -1311,6 +1317,9 @@ impl<T> VvcAccessUnitSplitter<T> {
                 })
             }
         };
+        if let Some((binding, profiles)) = limits {
+            binding.check_sps(profiles, prefix, bound.timing.bit_depth - 8)?;
+        }
         let syntax = bound.order;
         // Resume at the logical end of the already parsed prefix. This
         // cannot be inferred from raw offsets in the presence of EPBs.

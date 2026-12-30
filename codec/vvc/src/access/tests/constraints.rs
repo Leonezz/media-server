@@ -217,13 +217,16 @@ fn sps_gci_does_not_follow_a_borrowed_sps_or_an_excluded_sublayer() {
             .unwrap()
     };
     let graph = vps(video::HIGHEST);
-    let dependent = graph.layer_rules(graph.layer_id(1).unwrap()).unwrap();
+    let dependent = graph
+        .layer_binding(graph.layer_id(1).unwrap())
+        .unwrap()
+        .rules;
     assert!(!dependent.independent());
     g.for_picture(&dependent, 0, true, false)
         .check_slice(VvcNaluType::IdrNLp, true, true)
         .unwrap();
     let each = vps(video::EACH);
-    let independent = each.layer_rules(each.layer_id(1).unwrap()).unwrap();
+    let independent = each.layer_binding(each.layer_id(1).unwrap()).unwrap().rules;
     assert!(independent.sps_in_scope(1, false));
     assert!(!independent.sps_in_scope(2, false));
     assert!(independent.sps_in_scope(2, true));
@@ -451,4 +454,161 @@ fn gci_aps_for_a_reference_layer_obeys_each_ols_temporal_limit() {
         assembler::TimingOls::explicit(&graph).retained_bytes(),
         baseline
     );
+}
+
+fn first_au(bytes: &'static [u8], count: usize) -> Vec<VvcNalUnit> {
+    VvcAnnexB::decode_exact(Bytes::from_static(bytes))
+        .unwrap()
+        .units()[..count]
+        .iter()
+        .map(|n| n.nal.clone())
+        .collect()
+}
+
+#[test]
+fn physical_profile_uses_the_referenced_sps_before_layer_selection() {
+    let mut units = first_au(include_bytes!("../../../tests/vtm-ols.vvc"), 15);
+    physical(units.clone()).unwrap();
+    // Layer 3 declares a different level in the SPS. Its single-layer
+    // OLS uses the same PTL as layer 0, but not the same SPS identifier.
+    let other = edited(&units[9], |s| s[3] = 64);
+    let mut spare = units.clone();
+    spare.insert(9, edited(&other, |s| s[0] |= 0x20));
+    physical(spare).unwrap();
+    units[9] = other;
+    assert!(matches!(
+        VvcConfig::try_new(Some(units[2].clone()), units[9].clone(), units[10].clone()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "VPS and SPS profile-tier-level differ"
+        })
+    ));
+    assert_eq!(physical(units).err(), Some(13));
+}
+
+fn spatial() -> Vec<VvcNalUnit> {
+    first_au(include_bytes!("../../../tests/vtm-spatial.vvc"), 14)
+}
+
+#[test]
+fn physical_profile_checks_the_bound_dpb_limits_even_for_an_unselected_layer() {
+    // VTM 24 spatial ILRP. The base is 64x64, the enhancement 96x96,
+    // and both use ten-bit 4:2:0. Change one physical VPS bit per case.
+    let reference = spatial();
+    let wire = VvcVideoParameters::inspect_bytes(reference[2].payload().clone());
+    for (field, bit, vcl, layer) in [
+        ("vps_ols_dpb_pic_width", 171, 12, 1),
+        ("vps_ols_dpb_pic_height", 184, 12, 1),
+        ("vps_ols_dpb_chroma_format", 191, 6, 0),
+        ("vps_ols_dpb_bitdepth_minus8", 194, 6, 0),
+    ] {
+        let node = wire
+            .tree
+            .find_by_path(&format!("rbsp.ols_dpb[0].{field}"))
+            .unwrap();
+        assert_eq!(
+            wire.tree.node_at_bit(BitPos::new(bit / 8, (bit % 8) as u8)),
+            BitHit::Node(node.id)
+        );
+        let mut units = reference.clone();
+        units[2] = edited(&units[2], |v| v[bit as usize / 8] ^= 0x80 >> (bit % 8));
+        let sps = if layer == 0 { 3 } else { 8 };
+        let cfg = VvcConfig::try_from_active_parameter_sets_in_layer(
+            [&units[2], &units[sps], &units[sps + 1]],
+            VvcLayerId::try_from(layer).unwrap(),
+        );
+        assert!(
+            matches!(
+                cfg,
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "SPS exceeds multi-layer OLS DPB limits"
+                })
+            ),
+            "{field} {cfg:?}"
+        );
+        assert_eq!(physical(units).err(), Some(vcl), "{field}");
+    }
+}
+
+#[test]
+fn physical_profile_uses_the_vps_temporal_limit_with_the_selected_sps() {
+    let mut units = spatial();
+    // Four to five sublayers minus one consumes a former PTL reserved bit.
+    units[8] = edited(&units[8], |s| s[1] |= 0x20);
+    VvcSequenceHeader::inspect_bytes(units[8].payload().clone())
+        .parsed
+        .unwrap();
+    let cfg = VvcConfig::try_from_active_parameter_sets_in_layer(
+        [&units[2], &units[8], &units[9]],
+        VvcLayerId::try_from(1).unwrap(),
+    );
+    assert!(matches!(
+        cfg,
+        Err(VvcCodecError::InvalidPicture {
+            reason: "VPS/SPS temporal limit mismatch"
+        })
+    ));
+    assert_eq!(physical(units).err(), Some(12));
+}
+
+#[test]
+fn physical_profile_ignores_reserved_alignment_values_without_changing_the_wire() {
+    let mut units = spatial();
+    units[3] = edited(&units[3], |p| p[5] |= 1);
+    let vps = VvcVideoParameters::inspect_bytes(units[2].payload().clone())
+        .parsed
+        .unwrap();
+    let VvcSyntax::Sps(sps) = units[3].syntax() else {
+        panic!()
+    };
+    assert_ne!(sps.profile_tier_level.as_deref(), vps.profile_for_ols(0));
+    VvcConfig::try_new(Some(units[2].clone()), units[3].clone(), units[4].clone()).unwrap();
+    physical(units).unwrap();
+}
+
+#[test]
+fn physical_profile_compares_gci_extension_length_and_known_flags_but_not_reserved_values() {
+    // Same number of additional bits in both layers of syntax. Only
+    // the seventh bit of the GCI extension is reserved in V4.
+    let template = sample(|s| {
+        s[14] |= 0x40;
+        s.insert(15, 0);
+    });
+    let data = unescape_ebsp_to_rbsp(template[0].payload());
+    let mut rbsp = vec![0x10, 0, 0, 2, 0x33];
+    rbsp.extend_from_slice(&data[4..16]);
+    rbsp.extend([0, 0x40]);
+    let vps = VvcNalUnit::try_new(
+        VvcNaluHeader::new(VvcNaluType::VpsNut),
+        rbsp_vec_to_ebsp_bytes(rbsp),
+    )
+    .unwrap();
+    let video = VvcVideoParameters::inspect_bytes(vps.payload().clone())
+        .parsed
+        .unwrap();
+    let original = vtm();
+    let linked = linked_sps(&original[1], false);
+    for (last, extra, reject) in [
+        (0xc0, Some(0x80), false),
+        (0xe0, Some(0x80), true),
+        (0x80, None, true),
+    ] {
+        let mut bytes = unescape_ebsp_to_rbsp(linked.payload()).into_owned();
+        let mut gci = data[4..14].to_vec();
+        gci.push(last);
+        gci.extend(extra);
+        bytes.splice(4..5, gci);
+        let sps = VvcNalUnit::try_new(linked.header(), rbsp_vec_to_ebsp_bytes(bytes)).unwrap();
+        let VvcSyntax::Sps(s) = sps.syntax() else {
+            panic!()
+        };
+        assert_ne!(s.profile_tier_level.as_deref(), video.profile_for_ols(0));
+        let mut au = original[..7].to_vec();
+        au[1] = sps.clone();
+        au.insert(1, vps.clone());
+        assert_eq!(physical(au).err(), reject.then_some(6));
+        assert_eq!(
+            VvcConfig::try_new(Some(vps.clone()), sps, original[2].clone()).is_err(),
+            reject
+        );
+    }
 }

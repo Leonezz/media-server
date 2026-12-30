@@ -62,6 +62,19 @@ macro_rules! general_constraints {
         ];
 
         impl VvcGeneralConstraints {
+            // §7.4.4.2. Compare the signalled extension length and all the
+            // known flags, never the values of gci_reserved_bit.
+            fn matches_ols(&self, other: &Self) -> bool {
+                self.gci_sixteen_minus_max_bitdepth_constraint_idc == other.gci_sixteen_minus_max_bitdepth_constraint_idc
+                    && self.gci_three_minus_max_chroma_format_constraint_idc == other.gci_three_minus_max_chroma_format_constraint_idc
+                    && self.gci_three_minus_max_log2_ctu_size_constraint_idc == other.gci_three_minus_max_log2_ctu_size_constraint_idc
+                    $(&& self.$first == other.$first)*
+                    $(&& self.$second == other.$second)*
+                    $(&& self.$third == other.$third)*
+                    && self.additional == other.additional
+                    && self.gci_reserved_bit.len() == other.gci_reserved_bit.len()
+            }
+
             fn encode(&self, w: &mut impl BitWrite) -> VvcCodecResult<()> {
                 let f = &Self::F;
                 let depth = self.gci_sixteen_minus_max_bitdepth_constraint_idc;
@@ -257,6 +270,23 @@ enum ProfileClass {
 }
 
 impl VvcProfileTierLevel {
+    // §§7.4.3.3 and 7.4.4.1. Compare the effective PTLs after inheritance.
+    // Reserved alignment bit values remain observable in the wire type.
+    pub(crate) fn matches_ols(&self, other: &Self) -> bool {
+        self.general_profile_idc == other.general_profile_idc
+            && self.general_tier_flag == other.general_tier_flag
+            && self.general_level_idc == other.general_level_idc
+            && self.ptl_frame_only_constraint_flag == other.ptl_frame_only_constraint_flag
+            && self.ptl_multilayer_enabled_flag == other.ptl_multilayer_enabled_flag
+            && self.sublayer_level_idc == other.sublayer_level_idc
+            && self.general_sub_profile_idc == other.general_sub_profile_idc
+            && match (&self.constraints, &other.constraints) {
+                (Some(a), Some(b)) => a.matches_ols(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     // §7.4.4.1. Retain the original GCI even on a reserved profile,
     // but do not enforce that OLS's constraints on another OLS.
     pub(crate) fn known_constraints(&self) -> Option<&VvcGeneralConstraints> {

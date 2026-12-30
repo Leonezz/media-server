@@ -127,37 +127,17 @@ pub(super) enum OperatingPoints {
 }
 
 impl OperatingPoints {
-    pub(super) fn bind(
-        video: &VvcVideoParameters,
-        layer: VvcLayerId,
-        sequence: &VvcSequenceHeader,
-    ) -> VvcCodecResult<Self> {
-        let s = &sequence.prefix;
+    pub(super) fn bind(video: &VvcVideoParameters, layer: VvcLayerId) -> VvcCodecResult<Self> {
         let index = (0..=video.additional_layers.len())
             .find(|&i| video.layer_id(i) == Some(layer))
             .ok_or_else(|| VvcCodecError::picture("SPS layer absent from VPS"))?;
         let mut choices = Vec::with_capacity(video.output_layer_sets.len());
-        for (i, ols) in video.output_layer_sets.iter().enumerate() {
+        for ols in &video.output_layer_sets {
             let choice = if ols.sublayers[index].is_none() {
                 LayerChoice::Excluded
-            } else if let Some(dpb) = &ols.dpb {
-                if s.sps_pic_width_max_in_luma_samples > dpb.vps_ols_dpb_pic_width
-                    || s.sps_pic_height_max_in_luma_samples > dpb.vps_ols_dpb_pic_height
-                    || s.sps_chroma_format_idc as u8 > dpb.vps_ols_dpb_chroma_format as u8
-                    || s.sample_format.expect("bound SPS").sps_bitdepth_minus8
-                        > dpb.vps_ols_dpb_bitdepth_minus8
-                {
-                    return Err(VvcCodecError::picture(
-                        "SPS exceeds multi-layer OLS DPB limits",
-                    ));
-                }
+            } else if ols.dpb.is_some() {
                 LayerChoice::Included
             } else {
-                if video.profile_for_ols(i) != s.profile_tier_level.as_deref() {
-                    return Err(VvcCodecError::picture(
-                        "VPS and SPS profile-tier-level differ",
-                    ));
-                }
                 LayerChoice::Independent(
                     video.profiles[usize::from(ols.vps_ols_ptl_idx)].vps_ptl_max_tid,
                 )

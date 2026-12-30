@@ -452,23 +452,23 @@ impl VvcConfig {
         ) {
             (0, None) => (),
             (id, None) => return Err(Slot::Vps(id).missing()),
-            (id, Some(VvcSyntax::Vps(v))) if id == v.vps_video_parameter_set_id => {
-                if v.vps_max_sublayers_minus1 < s.sps_max_sublayers_minus1 {
-                    return Err(VvcCodecError::picture("VPS/SPS temporal limit mismatch"));
-                }
-            }
+            (id, Some(VvcSyntax::Vps(v))) if id == v.vps_video_parameter_set_id => (),
             _ => return Err(VvcCodecError::picture("SPS references a different VPS")),
         }
         let sequence =
             VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(sps.payload().clone()))?;
+        let depth_minus8 = sequence
+            .prefix
+            .sample_format
+            .expect("bound SPS")
+            .sps_bitdepth_minus8;
         let (points, layer) = if let Some(vps) = &vps {
             let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
                 vps.payload().clone(),
             ))?;
-            (
-                OperatingPoints::bind(&video, layer, &sequence)?,
-                video.layer_rules(layer)?,
-            )
+            let binding = video.layer_binding(layer)?;
+            binding.check_sps(&video.profiles, &sequence.prefix, depth_minus8)?;
+            (OperatingPoints::bind(&video, layer)?, binding.rules)
         } else {
             (
                 OperatingPoints::Implicit(s.sps_max_sublayers_minus1),
@@ -493,15 +493,9 @@ impl VvcConfig {
         } else if aps.iter().any(|a| a.header().nuh_layer_id != layer.id) {
             return Err(VvcCodecError::unsupported("cross-layer parameter sets"));
         }
-        let depth = sequence
-            .prefix
-            .sample_format
-            .expect("bound SPS")
-            .sps_bitdepth_minus8
-            + 8;
         let aps_info = aps
             .iter()
-            .map(|nal| ApsSummary::parse(nal, depth))
+            .map(|nal| ApsSummary::parse(nal, depth_minus8 + 8))
             .collect::<VvcCodecResult<_>>()?;
         let picture = VvcPictureParameters::decode_wire_with(
             &mut ByteReader::from_bytes(pps.payload().clone()),
