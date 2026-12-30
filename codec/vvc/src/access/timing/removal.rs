@@ -172,7 +172,10 @@ impl VvcHrdClock {
         let num_units_in_tick = hrd.general.num_units_in_tick;
         let time_scale = hrd.general.time_scale;
         let (removal, base, predictor) = if let Some(active) = active {
+            // (1632) predicts each sublayer independently. A new BP can
+            // change the selected Htid without breaking assembly order.
             if !unit.follows(&active.previous)
+                || period.highest != active.period.highest
                 || time_scale != active.time.time_scale
                 || num_units_in_tick != active.time.num_units_in_tick
             {
@@ -261,7 +264,13 @@ mod tests {
 
     fn sample(skip: Option<usize>) -> Vec<VvcAccessUnit<()>> {
         let data = include_bytes!("../../../tests/vtm-hrd-6.vvc");
-        let annex = VvcAnnexB::decode_exact(data.as_slice()).unwrap();
+        let units = assemble(data, skip);
+        assert_eq!(units.len(), 6);
+        units
+    }
+
+    fn assemble(data: &[u8], skip: Option<usize>) -> Vec<VvcAccessUnit<()>> {
+        let annex = VvcAnnexB::decode_exact(data).unwrap();
         let mut parser = VvcAccessUnitAssembler::default();
         let mut units = Vec::new();
         for item in annex.units() {
@@ -270,8 +279,27 @@ mod tests {
             }
         }
         units.extend(parser.finish().unwrap());
-        assert_eq!(units.len(), 6);
         units
+    }
+
+    #[test]
+    fn new_buffering_period_cannot_reuse_a_different_sublayer_counter() {
+        let mut data = include_bytes!("../../../tests/vtm-hrd-6.vvc").to_vec();
+        // A legal six-tick interval across the second IDR.
+        assert_eq!(&data[255..258], &[1, 7, 2]);
+        data[257] |= 5 << 2;
+        let units = assemble(&data.repeat(2), None);
+        let mut clock = VvcHrdClock::default();
+        for unit in &units[..6] {
+            clock.observe(unit).unwrap().unwrap();
+        }
+        // Model an earlier selection at another Htid. A fresh BP can
+        // supply this AU's syntax, but cannot recover the old predictor i.
+        let previous = clock.0.as_ref().unwrap().period.highest;
+        clock.0.as_mut().unwrap().period.highest = if previous == 0 { 1 } else { 0 };
+        assert!(clock.observe(&units[6]).is_err());
+        clock.0.as_mut().unwrap().period.highest = previous;
+        assert_eq!(clock.observe(&units[6]).unwrap().unwrap().removal, 6);
     }
 
     #[test]
