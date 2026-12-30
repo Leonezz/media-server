@@ -788,18 +788,23 @@ fn acelp_pre_roll_resets_unusable_syntax_and_preserves_continuous_prediction() {
 
     // Continuous ACELP is valid. The embedded FD child disagrees with
     // core_mode_last, so this sample is not a fallback for random access.
-    let conflict = acelp_with_roll(Some(ROLL_FIRST), true);
-    let s = file(&[(asc, &[&first, &next, &conflict])]);
-    assert!(s.mp4_usac_pre_roll(FrameId(3)).is_none());
-    assert_eq!(
-        UsacDecoder::default()
-            .decode_audio(&s, FrameId(3))
-            .unwrap()
-            .samples,
-        third
-    );
-    let cold = file(&[(asc, &[&conflict])]);
-    assert!(cold.frame(FrameId(1)).unwrap().is_corrupted);
+    let mut conflict = acelp_with_roll(Some(ROLL_FIRST), true);
+    for crossfade in [false, true] {
+        if crossfade {
+            conflict[1] |= 1; // applyCrossfade at bit 15
+        }
+        let s = file(&[(asc, &[&first, &next, &conflict])]);
+        assert!(s.mp4_usac_pre_roll(FrameId(3)).is_none());
+        assert_eq!(
+            UsacDecoder::default()
+                .decode_audio(&s, FrameId(3))
+                .unwrap()
+                .samples,
+            third
+        );
+        let cold = file(&[(asc, &[&conflict])]);
+        assert!(cold.frame(FrameId(1)).unwrap().is_corrupted);
+    }
 }
 
 #[test]
@@ -2665,6 +2670,217 @@ fn a_pair_shares_coded_bits_but_keeps_each_channels_window_and_gain() {
             output.samples[2 * 576 + channel]
         );
     }
+}
+
+#[test]
+fn short_join_and_fade_control_are_both_scoped_to_their_contributing_samples() {
+    let mut w = roll_header(&[ROLL_FIRST]);
+    w.write_bits(46, 0x0a4e_0824_f1b6).unwrap(); // LONG_STOP, KBD
+    let mut entry = w.into_vec();
+    entry[1] |= 1; // applyCrossfade
+    let s = file(&[(PRE_ROLL, &[&entry])]);
+    let id = FrameId(1);
+    let base = s.frame(id).unwrap().payload_range.start as u64 * 8;
+    let output = UsacDecoder::default().decode_audio(&s, id).unwrap();
+    let analysis = output.analysis();
+    let probe = output.probe.as_ref().unwrap();
+    for i in [0, 127, 128, 575, 576, 600] {
+        let page = analysis.region_page(Some(0), Some(i), 0, 16);
+        let has = |bits: std::ops::Range<u64>| {
+            page.indices
+                .iter()
+                .any(|&r| probe.regions[r].sources.iter().any(|s| s.bits == bits))
+        };
+        assert_eq!(has(base + 15..base + 16), i < 128);
+        assert_eq!(has(base + 37..base + 83), i < 128);
+        assert!(has(base + 83..base + 129));
+        assert_eq!(page.window.is_some(), i >= 128);
+        assert_eq!(
+            page.window.and_then(|w| w.previous).is_some(),
+            (128..576).contains(&i)
+        );
+    }
+}
+
+#[test]
+fn unsupported_pre_roll_never_advertises_a_fade_or_restart() {
+    let fragmented = &[0xf9, 0x46, 0x23, 0x21, 0x1c, 0xc1, 0][..];
+    for (asc, entry, expected) in [
+        (
+            PRE_ROLL,
+            &[0xc0, 0xca, 0x30, 0x11, 0xcc, 0, 1, 0, 0, 0][..],
+            UnsupportedTool::ConfigurationChange,
+        ),
+        (
+            fragmented,
+            &[0xc0, 0x35, 0xb0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0],
+            UnsupportedTool::FragmentedPreRoll,
+        ),
+    ] {
+        let s = file(&[(asc, &[ROLL_FIRST, entry])]);
+        let id = FrameId(2);
+        assert!(!record_preview_compatible(&s, s.frame(id).unwrap()));
+        assert_eq!(s.mp4_usac_pre_roll(id), None);
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.frame_id == Some(id) && d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+        );
+        let mut cursor = UsacDecoder::default();
+        cursor.decode_audio(&s, FrameId(1)).unwrap();
+        let err = cursor.decode_audio(&s, id).unwrap_err();
+        let DecodeError::UnsupportedTrack(failure) = err else {
+            panic!("{err:?}")
+        };
+        assert!(
+            matches!(find_source::<SynthesisLimit>(&failure),Some(SynthesisLimit::Unsupported{tool,..}) if *tool==expected)
+        );
+    }
+}
+
+#[test]
+fn a_startup_fade_is_measured_after_pre_roll_but_not_during_continuous_playback() {
+    // IPF, with applyCrossfade at bit 15. ROLL_FIRST primes an empty outer core.
+    let entry = &[
+        0xc1, 0x21, 0x20, 0, 0xd1, 0x48, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
+    ][..];
+    let s = file(&[(PRE_ROLL, &[&[0xc0], entry, entry])]);
+    let id = FrameId(2);
+    let base = s.frame(id).unwrap().payload_range.start as u64 * 8;
+    assert_eq!(s.mp4_usac_pre_roll(id), Some(Mp4UsacPreRoll::Restart));
+    assert!(record_preview_compatible(&s, s.frame(id).unwrap()));
+    let mut cursor = UsacDecoder::default();
+    let first = cursor.decode_audio(&s, id).unwrap();
+    let plain = UsacDecoder::default()
+        .decode_audio(&file(&[(PRE_ROLL, &[IPF])]), FrameId(1))
+        .unwrap();
+    let probe = first.probe.as_ref().unwrap();
+    assert_eq!(probe.sources.last().unwrap().bits, base + 15..base + 16);
+    let [core, fade] = probe.regions.as_slice() else {
+        panic!("expected separate core and fade-in")
+    };
+    assert_eq!(core.sources.len(), 1);
+    assert_eq!(fade.samples, 0..128);
+    assert_eq!(fade.sources[0].bits, base + 15..base + 16);
+    assert_eq!(fade.sources[1].bits, base + 37..base + 83);
+    assert_eq!(fade.sources[2], core.sources[0]);
+    let prefix = &fade.series[0];
+    assert_eq!(prefix.label, "Output before fade-in");
+    assert_eq!(&prefix.values[..], &plain.samples[..128]);
+    assert_ne!(prefix.values[0], 0.);
+    for i in 0..128 {
+        assert_eq!(first.samples[i], plain.samples[i] * (i as f32 / 128.));
+    }
+    assert_eq!(first.samples[128..], plain.samples[128..]);
+    let analysis = first.analysis();
+    let window = |i| analysis.region_page(Some(0), Some(i), 0, 1).window;
+    assert!(window(0).is_none() && window(127).is_none());
+    let previous = window(128).unwrap().previous.unwrap();
+    assert_eq!(previous.sources[0].frame_id, id);
+    assert_eq!(previous.sources[0].bits, base + 37..base + 83);
+    for purpose in [AudioPurpose::Pcm, AudioPurpose::Verify] {
+        let played = UsacDecoder::default()
+            .decode_request(&s, id, purpose, &mut || false)
+            .unwrap();
+        assert_eq!(played.samples, first.samples);
+        assert!(played.probe.is_none());
+    }
+    // Replaying from the earlier restart retains the silent outer
+    // transform. Neither the child nor the ramp may be applied again.
+    let live = cursor.decode_audio(&s, FrameId(3)).unwrap();
+    assert_eq!(live.samples, vec![0.; 1024]);
+    assert_eq!(live.probe.as_ref().unwrap().sources.len(), 1);
+    assert!(
+        live.analysis()
+            .region_page(Some(0), Some(0), 0, 1)
+            .window
+            .is_some()
+    );
+    assert_eq!(
+        UsacDecoder::default()
+            .decode_audio(&s, FrameId(3))
+            .unwrap()
+            .samples,
+        live.samples
+    );
+    let warm = file(&[(PRE_ROLL, &[ROLL_FIRST, entry])]);
+    assert_eq!(warm.mp4_usac_pre_roll(id), Some(Mp4UsacPreRoll::Fallback));
+    assert_eq!(
+        UsacDecoder::default()
+            .decode_audio(&warm, id)
+            .unwrap()
+            .samples,
+        plain.samples
+    );
+}
+
+#[test]
+fn a_repeated_config_fades_on_the_esbr_output_clock_and_keeps_the_qmf_history() {
+    // 8:3 eSBR. Six octets of repeated config move the flag to bit 63.
+    let asc = &[0xf9, 0x46, 0x23, 0x41, 0x1c, 0xc0, 0, 0xb2, 0][..];
+    let packet = &[
+        0x8a, 0x40, 0x08, 0x24, 0xf1, 0xb6, 0x82, 0, 1, 0x91, 0xd0, 0x05, 0xd9, 0x48, 1,
+    ][..];
+    let entry = &[
+        0xc3, 0x0c, 0x34, 0x11, 0xcc, 0, 0x0b, 0x21, 0x20, 1, 0xf1, 0x48, 1, 4, 0x9e, 0x36, 0xd0,
+        0x40, 0, 0x32, 0x3a, 0, 0xbb, 0x29, 0, 0x25, 0x20, 4, 0x12, 0x78, 0xdb, 0x41, 0, 0, 0xc8,
+        0xe8, 2, 0xec, 0xa4, 0, 0x80,
+    ][..];
+    let s = file(&[(asc, &[entry, packet])]);
+    let plain = file(&[(asc, &[packet, packet, packet])]);
+    let mut cursor = UsacDecoder::default();
+    let mut control = UsacDecoder::default();
+    let first = cursor.decode_audio(&s, FrameId(1)).unwrap();
+    let expected = control.decode_audio(&plain, FrameId(2)).unwrap();
+    assert_eq!(first.samples.len(), 2048);
+    let probe = first.probe.as_ref().unwrap();
+    let base = s.frame(FrameId(1)).unwrap().payload_range.start as u64 * 8;
+    let [.., pcm, fade] = probe.regions.as_slice() else {
+        panic!()
+    };
+    assert_eq!(pcm.samples, 0..2048);
+    assert_eq!(fade.samples, 0..128);
+    assert_eq!(fade.sources[0].bits, base + 63..base + 64);
+    assert_eq!(&fade.sources[1..], pcm.sources.as_slice());
+    assert!(pcm.sources.iter().all(|s| s.bits.start > base + 63));
+    let prefix = &fade.series[0];
+    assert_eq!(prefix.label, "Output before fade-in");
+    assert_eq!(&prefix.values[..], &expected.samples[..128]);
+    assert!(probe.windows.is_empty());
+    for i in 0..128 {
+        assert_eq!(first.samples[i], expected.samples[i] * (i as f32 / 128.));
+    }
+    assert_eq!(first.samples[128..], expected.samples[128..]);
+    let next = control.decode_audio(&plain, FrameId(3)).unwrap().samples;
+    assert_eq!(cursor.decode_audio(&s, FrameId(2)).unwrap().samples, next);
+
+    // Within budget the real prefix wins. Beyond it the target's
+    // identical embedded configuration can seed random access.
+    let warm = file(&[(asc, &[packet, entry])]);
+    assert_eq!(
+        warm.mp4_usac_pre_roll(FrameId(2)),
+        Some(Mp4UsacPreRoll::Fallback)
+    );
+    let live = UsacDecoder::default()
+        .decode_audio(&warm, FrameId(2))
+        .unwrap();
+    assert_eq!(live.samples, expected.samples);
+    let mut packets = vec![packet; MAX_ANALYSIS_RECORDS + 2];
+    let target = FrameId(packets.len() as u32 + 1);
+    packets.extend([entry, packet]);
+    let far = file(&[(asc, &packets)]);
+    assert_eq!(
+        far.mp4_usac_pre_roll(target),
+        Some(Mp4UsacPreRoll::Fallback)
+    );
+    let seek = |id| {
+        UsacDecoder::default()
+            .decode_audio(&far, id)
+            .unwrap()
+            .samples
+    };
+    assert_eq!(seek(target), first.samples);
+    assert_eq!(seek(FrameId(target.0 + 1)), next);
 }
 
 #[test]

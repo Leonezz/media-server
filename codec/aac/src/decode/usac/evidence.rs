@@ -19,6 +19,16 @@ pub struct DecodedFrame {
     /// Transmitted SBR data in output order. Use `SbrEvidence::channel`
     /// for the PCM index, since LFE channels carry no SBR data.
     pub sbr: Vec<SbrEvidence>,
+    /// Final output transition. Core and QMF measurements precede it.
+    pub fade_in: Option<FadeIn>,
+}
+
+/// Startup gain applied on the output clock, after channel interleaving.
+pub struct FadeIn {
+    /// Offset of applyCrossfade in the outer access unit.
+    pub flag_bit: usize,
+    /// Interleaved prefix before fading, in the same units as the PCM.
+    pub input: Vec<f32>,
 }
 
 pub struct ChannelEvidence {
@@ -144,6 +154,7 @@ impl Decoder {
         let mut capture = Capture {
             channels: Vec::with_capacity(self.config.core_channels()),
             sbr: Vec::new(),
+            fade_in: None,
             // Without committed state, any measured tail can only come
             // from a child of this very same physical access unit.
             inputs_back: usize::from(self.history.is_some()),
@@ -153,12 +164,14 @@ impl Decoder {
             pcm,
             channels: capture.channels,
             sbr: capture.sbr,
+            fade_in: capture.fade_in,
         })
     }
 }
 
 pub(super) struct Capture {
     pub(super) sbr: Vec<SbrEvidence>,
+    pub(super) fade_in: Option<FadeIn>,
     channels: Vec<ChannelEvidence>,
     pub(super) inputs_back: usize,
 }

@@ -48,6 +48,9 @@ pub struct AudioPreRoll {
     pub config: Option<EmbeddedConfig>,
     /// Crossfade requested at the transition.
     pub apply_crossfade: bool,
+    /// Original AU offset of the flag, including any embedded config.
+    #[wire(skip)]
+    pub apply_crossfade_bit: usize,
     /// Recommended zero, retained as transmitted.
     #[wire(reference(spec = media_standards::ISO_23003_7_2022, clause = "4.3.12.2", role = constraint))]
     pub reserved: bool,
@@ -111,6 +114,7 @@ impl AudioPreRoll {
                 value,
             })
         };
+        let apply_crossfade_bit = position(b, end);
         let apply_crossfade = b.bit(f.apply_crossfade)?;
         let reserved = b.bit(f.reserved)?;
         let count = b.escaped_value(f.num_pre_roll_frames, FRAME_COUNT)?;
@@ -140,6 +144,7 @@ impl AudioPreRoll {
             bits,
             config,
             apply_crossfade,
+            apply_crossfade_bit,
             reserved,
             access_units,
         })

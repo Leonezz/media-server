@@ -593,6 +593,107 @@ fn pre_roll_primes_once_never_emits_a_child_and_restarts_after_reset() {
 }
 
 #[test]
+fn pre_roll_fades_the_outer_output_once_per_channel_without_touching_history() {
+    // Each outer AU and its single child have the same spectrum. The
+    // controls carry the child directly, without an extension payload.
+    for (config, first, entry, left, right) in [
+        (
+            ROLL,
+            &[0x8a, 0x40, 8, 0x24, 0xf1, 0xb6][..],
+            &[
+                0xc1, 0x21, 0x20, 0, 0xd1, 0x48, 1, 4, 0x9e, 0x36, 0xc5, 0x20, 4, 0x12, 0x78, 0xdb,
+                0,
+            ][..],
+            [0, 406, 796, 1487, 1496],
+            None,
+        ),
+        (
+            &[0x18, 0x10, 0xe6, 2, 0],
+            &[
+                0x82, 0x90, 2, 9, 0x3c, 0x6d, 0xa9, 8, 0x20, 0x93, 0xc6, 0xd8,
+            ],
+            &[
+                0xc1, 0xe1, 0x20, 1, 0x90, 0x52, 0, 0x41, 0x27, 0x8d, 0xb5, 0x21, 4, 0x12, 0x78,
+                0xdb, 1, 0x48, 1, 4, 0x9e, 0x36, 0xd4, 0x84, 0x10, 0x49, 0xe3, 0x6c,
+            ],
+            [0, 538, 1044, 1851, 1861],
+            Some([0, 571, 1170, 2283, 2299]),
+        ),
+    ] {
+        let mut control = decoder(config);
+        decode(&mut control, first);
+        let plain = decode(&mut control, first);
+        let mut d = decoder(config);
+        let out = d.decode(Bytes::copy_from_slice(entry)).unwrap();
+        let fade = out.fade_in.unwrap();
+        assert_eq!(fade.flag_bit, 15);
+        let channels = out.channels.len();
+        assert_eq!(fade.input, plain[..128 * channels]);
+        for (index, &v) in plain.iter().enumerate() {
+            let i = index / channels;
+            assert_eq!(out.pcm[index], v * (i.min(128) as f32 / 128.));
+        }
+        // Independent FDK AAC checkpoints at both ends of the ramp.
+        for (channel, expected) in [Some(left), right].into_iter().flatten().enumerate() {
+            for (i, point) in [0, 32, 64, 127, 128].into_iter().zip(expected) {
+                check(out.pcm[i * channels + channel], point);
+            }
+        }
+        let next = d.decode(Bytes::copy_from_slice(entry)).unwrap();
+        assert!(next.fade_in.is_none());
+        assert_eq!(next.pcm, decode(&mut control, first));
+        d.reset();
+        assert_eq!(decode(&mut d, entry), out.pcm);
+    }
+}
+
+#[test]
+fn a_startup_fade_needs_no_child_and_creates_no_seek_history() {
+    let packet = &[0xc0, 0x21, 0x05, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x00][..];
+    let mut d = decoder(ROLL);
+    let frame = UsacFrame::decode_with_exact(packet, FrameContext::new(d.config())).unwrap();
+    assert_eq!(
+        frame.synthesis_entry(d.config()),
+        Ok(crate::usac_frame::SynthesisEntry::Initial)
+    );
+    let pcm = decode(&mut d, packet);
+    for (i, point) in [(0, 0), (32, -20), (64, -77), (127, -287), (128, -292)] {
+        check(pcm[i], point);
+    }
+}
+
+#[test]
+fn rejected_pre_roll_keeps_the_live_spectrum_and_overlap() {
+    for (cfg, bad, expected) in [
+        // A real configuration switch with applyCrossfade set.
+        (
+            ROLL,
+            &[0xc0, 0xca, 0x30, 0x11, 0xcc, 0, 1, 0, 0, 0][..],
+            UnsupportedTool::ConfigurationChange,
+        ),
+        // A fragment cannot supply a complete pre-roll decision.
+        (
+            &[0x19, 8, 0xe6, 8, 0],
+            &[0xc0, 0x35, 0xb0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0],
+            UnsupportedTool::FragmentedPreRoll,
+        ),
+    ] {
+        let first = &[0x86, 0x40, 0x08, 0x24, 0xf1, 0xb6];
+        let dependent = &[6, 0x40, 0x0b, 0xe8, 0xb8];
+        let mut control = decoder(cfg);
+        let mut live = decoder(cfg);
+        decode(&mut control, first);
+        decode(&mut live, first);
+        assert!(matches!(live.decode(Bytes::copy_from_slice(bad)),
+          Err(DecodeError::Limit(SynthesisLimit::Unsupported{tool,..})) if tool == expected));
+        assert_eq!(
+            decode(&mut live, dependent),
+            decode(&mut control, dependent)
+        );
+    }
+}
+
+#[test]
 fn unsupported_transitions_and_configurations_do_not_return_partial_pcm() {
     for (cfg, au, tool) in [
         (
@@ -605,13 +706,6 @@ fn unsupported_transitions_and_configurations_do_not_return_partial_pcm() {
             ROLL,
             &[0xc0, 0xca, 0x30, 0x11, 0xcc, 0x00, 0x00, 0x00, 0x00, 0x00],
             UnsupportedTool::ConfigurationChange,
-        ),
-        (
-            ROLL,
-            &[
-                0xc1, 0x21, 0x20, 0x00, 0xd0, 0xc8, 0x01, 0x04, 0x9e, 0x36, 0xc0, 0x00, 0x00,
-            ],
-            UnsupportedTool::Crossfade,
         ),
         (
             &[0x19, 8, 0xe6, 8, 0],

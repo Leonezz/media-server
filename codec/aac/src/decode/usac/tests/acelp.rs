@@ -854,7 +854,10 @@ fn embedded_acelp_primes_once_and_retains_physical_child_offsets() {
     let partial = pending.syntax_history(d.config()).unwrap();
     let ctx = cold.with_history(&partial);
     let recovered = UsacFrame::decode_with_exact(packet.clone(), ctx).unwrap();
-    assert_eq!(recovered.synthesis_priming(ctx).unwrap().len(), 1);
+    assert_eq!(
+        recovered.synthesis_priming(ctx).unwrap().access_units.len(),
+        1
+    );
     let mut plain = decoder(SCE);
     plain.decode_pcm(mono(1024, Start::LongFac)).unwrap();
     for back in [0, 1] {

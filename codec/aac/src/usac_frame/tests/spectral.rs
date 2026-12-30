@@ -379,6 +379,27 @@ fn pre_roll_starts_cold_without_replacing_a_continuous_history() {
 }
 
 #[test]
+fn repeated_config_without_children_preserves_a_partial_fd_predecessor() {
+    let (previous, _) = checked(ROLL_MONO, ROLL_NEXT);
+    assert_eq!(spectrum(&previous), &Spectrum::NeedsPreviousWindow);
+    // A partial FD predecessor still rules out a transition from ACELP.
+    // Repeating the same config and requesting a fade cannot change that.
+    for bytes in [
+        &[0xc0, 0x21, 0x03, 0x20, 0x03, 0x14, 0, 0][..],
+        &[
+            0xc0, 0xca, 0x32, 0x11, 0xcc, 0, 1, 0x03, 0x20, 0x03, 0x14, 0, 0,
+        ],
+    ] {
+        let (_, cold) = checked(ROLL_MONO, bytes);
+        let bit = cold.find_by_path("fac_data_present").unwrap().span;
+        let rejected = rejected_after(ROLL_MONO, &previous, bytes);
+        let field = rejected.find_by_path("fac_data_present").unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span, bit);
+    }
+}
+
+#[test]
 fn opaque_pre_roll_fragments_break_continuity_in_both_directions() {
     let fragmented = &[0x19, 0x08, 0xe6, 0x08, 0];
     let (first, _) = checked(fragmented, ROLL_FIRST);
@@ -492,14 +513,7 @@ fn wrong_input_slot_cannot_be_reported_as_a_pre_roll_tool() {
     for (config, bytes, tool) in [
         (
             ROLL_MONO,
-            &[
-                0xc1, 0x21, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
-            ][..],
-            UnsupportedTool::Crossfade,
-        ),
-        (
-            ROLL_MONO,
-            &[0xc0, 0xca, 0x30, 0x11, 0xcc, 0, 0, 0, 0, 0],
+            &[0xc0, 0xca, 0x30, 0x11, 0xcc, 0, 0, 0, 0, 0][..],
             UnsupportedTool::ConfigurationChange,
         ),
         (
@@ -523,10 +537,10 @@ fn wrong_input_slot_cannot_be_reported_as_a_pre_roll_tool() {
 
 #[test]
 fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
-    // Same leading pre-roll slot. The payload contains the 48 kHz
-    // configuration and one complete independent FD child.
+    // Same leading pre-roll slot. The payload requests a crossfade and
+    // contains the 48 kHz configuration and an independent FD child.
     let bytes = &[
-        0xc1, 0xca, 0x32, 0x11, 0xcc, 0, 0, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
+        0xc1, 0xca, 0x32, 0x11, 0xcc, 0, 1, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
     ];
     let old = &[0x21, 0x08, 0xe6, 0, 0][..]; // 44.1 kHz
     let input = UsacConfig::decode_exact(old).unwrap();
@@ -540,12 +554,15 @@ fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
             ..
         })
     ));
+    let cold = FrameContext::new(&repeated);
+    let priming = unchanged.synthesis_priming(cold).unwrap();
+    assert_eq!(priming.access_units.len(), 1);
+    assert_eq!(priming.fade_in_bit, Some(55));
+    let (previous, _) = checked(ROLL_MONO, ROLL_FIRST);
+    let continuous = cold.with_previous(&previous);
     assert_eq!(
-        unchanged
-            .synthesis_priming(FrameContext::new(&repeated))
-            .unwrap()
-            .len(),
-        1
+        unchanged.synthesis_priming(continuous),
+        Ok(SynthesisPriming::default())
     );
     assert_eq!(
         unchanged.synthesis_entry(&repeated),
@@ -626,7 +643,10 @@ fn only_contributing_pre_roll_children_restrict_synthesis() {
         })
     );
     let (frame, _) = after(ROLL_MONO, &first, lpd);
-    assert!(frame.synthesis_priming(warm).unwrap().is_empty());
+    assert_eq!(
+        frame.synthesis_priming(warm),
+        Ok(SynthesisPriming::default())
+    );
     let (frame, _) = checked(
         ROLL_MONO,
         &[
@@ -636,10 +656,16 @@ fn only_contributing_pre_roll_children_restrict_synthesis() {
     assert_eq!(frame.synthesis_entry(&config), Ok(SynthesisEntry::PreRoll));
     assert_eq!(first.synthesis_entry(&config), Ok(SynthesisEntry::Initial));
     assert_eq!(
-        frame.synthesis_priming(cold).unwrap(),
-        pre_roll(&frame).access_units
+        frame.synthesis_priming(cold),
+        Ok(SynthesisPriming {
+            access_units: &pre_roll(&frame).access_units,
+            fade_in_bit: None
+        })
     );
-    assert!(frame.synthesis_priming(warm).unwrap().is_empty());
+    assert_eq!(
+        frame.synthesis_priming(warm),
+        Ok(SynthesisPriming::default())
+    );
     let other = UsacConfig::decode_exact(MONO).unwrap();
     assert_eq!(
         frame.synthesis_priming(FrameContext::new(&other)),

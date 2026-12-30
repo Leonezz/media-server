@@ -486,7 +486,10 @@ fn pending_right_domain_and_final_fac_have_distinct_synthesis_limits() {
         &[0x08, 0x06, 0x32, 0x3e, 0x8b, 0x8a, 0xe0, 0x04, 0xea, 0x00],
     );
     assert_eq!(unknown.end, FrameEnd::NeedsPreviousWindow);
-    assert!(unknown.synthesis_priming(context).unwrap().is_empty());
+    assert_eq!(
+        unknown.synthesis_priming(context),
+        Ok(SynthesisPriming::default())
+    );
     // The current left spectrum is unresolved but both mode bits
     // were read. The right predecessor may itself be short of a model
     // or a complete TCX at an unsupported core rate.

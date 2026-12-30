@@ -67,7 +67,7 @@ pub use sbr::{
     SbrUpdate,
 };
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
-pub use synthesis::{SynthesisEntry, SynthesisLimit, UnsupportedTool};
+pub use synthesis::{SynthesisEntry, SynthesisLimit, SynthesisPriming, UnsupportedTool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placement {

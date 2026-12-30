@@ -195,6 +195,7 @@ fn pre_roll_preserves_unaligned_child_boundaries_and_parent_modes() {
     );
     let roll = pre_roll(&frame);
     assert!(roll.config.is_none() && roll.apply_crossfade && roll.reserved);
+    assert_eq!(roll.apply_crossfade_bit, 15);
     assert_eq!(roll.bits, 11..131);
     let [child] = roll.access_units.as_slice() else {
         panic!()
