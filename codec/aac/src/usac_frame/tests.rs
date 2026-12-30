@@ -72,8 +72,8 @@ fn after(config: &[u8], previous: &UsacFrame, data: &[u8]) -> (UsacFrame, Syntax
     let report = UsacFrame::inspect_slice_with(data, ctx);
     assert_eq!(report.parsed.unwrap(), frame);
     assert!(report.tree.diagnostics.is_empty());
-    if let Some(saved) = previous.fd_history(&config) {
-        let compact = FrameContext::new(&config).with_fd_history(&saved);
+    if let Some(saved) = previous.syntax_history(&config) {
+        let compact = FrameContext::new(&config).with_history(&saved);
         assert_eq!(UsacFrame::decode_with_exact(data, compact).unwrap(), frame);
         let observed = UsacFrame::inspect_slice_with(data, compact);
         assert_eq!(observed.parsed.unwrap(), frame);
@@ -275,6 +275,18 @@ fn replacement_applies_to_children_and_current_core_but_does_not_mutate_the_desc
 fn rejected(config: &[u8], bytes: &[u8]) -> (AACCodecError, SyntaxTree) {
     let config = UsacConfig::decode_exact(config).unwrap();
     rejected_with(FrameContext::new(&config), bytes)
+}
+
+fn rejected_after(config: &[u8], previous: &UsacFrame, bytes: &[u8]) -> SyntaxTree {
+    let config = UsacConfig::decode_exact(config).unwrap();
+    let saved = previous.syntax_history(&config).unwrap();
+    let ctx = FrameContext::new(&config);
+    let (error, full) = rejected_with(ctx.with_previous(previous), bytes);
+    let (other, compact) = rejected_with(ctx.with_history(&saved), bytes);
+    assert_eq!(format!("{error:?}"), format!("{other:?}"));
+    assert_eq!(full.nodes, compact.nodes);
+    assert_eq!(full.diagnostics, compact.diagnostics);
+    full
 }
 
 fn rejected_with(ctx: FrameContext<'_>, bytes: &[u8]) -> (AACCodecError, SyntaxTree) {

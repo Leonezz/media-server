@@ -98,11 +98,7 @@ fn table_errors_belong_to_the_active_header_or_its_update() {
     let (_, tree) = rejected(&[0x1b, 0x08, 0x05, 0x0d, 0x00], FIRST);
     invalid(tree, "sbr_use_dflt_header");
     let (first, _) = checked(PVC, FULL);
-    let config = UsacConfig::decode_exact(PVC).unwrap();
-    let (_, tree) = rejected_with(
-        FrameContext::new(&config).with_previous(&first),
-        &[0x00, 0x00, 0x02, 0x79, 0x80, 0x00],
-    );
+    let tree = rejected_after(PVC, &first, &[0x00, 0x00, 0x02, 0x79, 0x80, 0x00]);
     invalid(tree, "sbr_info.bs_xover_band");
 }
 
@@ -600,11 +596,7 @@ fn pvc_trailing_codes_are_self_delimiting_and_limit_the_next_split() {
     assert_eq!(timing(&frame).grids[0].envelope_count(), 2);
     assert_eq!(timing(&frame).coding[0].noise(), &[true, true]);
     span(&t, "sbr_dtdf[0].noise[0].bs_df_noise", 31, 32);
-    let cfg = UsacConfig::decode_exact(PVC).unwrap();
-    let (_, t) = rejected_with(
-        FrameContext::new(&cfg).with_previous(&previous),
-        &[0x00, 0x00, 0x01, 0x20, 0x00],
-    );
+    let t = rejected_after(PVC, &previous, &[0x00, 0x00, 0x01, 0x20, 0x00]);
     let split = t.find_by_path("sbr_grid[0].bs_noise_position").unwrap();
     assert_eq!(split.status, NodeStatus::Invalid);
     assert_eq!(t.diagnostics[0].node_id, split.id);

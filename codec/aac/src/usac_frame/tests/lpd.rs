@@ -301,10 +301,8 @@ fn nonconforming_modes_and_invalid_transitions_fail_at_their_field() {
 #[test]
 fn a_previous_tcx_cannot_signal_a_leading_fac_before_another_tcx() {
     let (tcx, _) = checked(MONO, TCX);
-    let config = UsacConfig::decode_exact(MONO).unwrap();
-    let ctx = FrameContext::new(&config).with_previous(&tcx);
     let (bytes, _) = schedule(25, b"LLLL", 1024);
-    let (_, tree) = rejected_with(ctx, &bytes);
+    let tree = rejected_after(MONO, &tcx, &bytes);
     let node = tree.find_by_path("fac_data_present").unwrap();
     assert_eq!(node.status, NodeStatus::Invalid);
     assert_eq!(node.id, tree.diagnostics[0].node_id);

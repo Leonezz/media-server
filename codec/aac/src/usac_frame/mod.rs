@@ -48,7 +48,7 @@ pub use fd::{
     ScaleFactorGroup, ScaleFactors, StereoMask, StereoTns, StereoTools, TimeWarp, TnsCoefficients,
     TnsData, TnsFilter, TnsPlacement, TnsWindow,
 };
-pub use history::{FdHistory, FrameContext};
+pub use history::{FdHistory, FrameContext, SyntaxHistory};
 pub use lpd::{
     AcelpCoreMode, AcelpFrame, AcelpSubframe, Division, FdTransition, LpcFilter, LpcMode, LpcSet,
     LpdBlock, LpdCoding, LpdMode, LpdPrefix, LpdTail, PitchIndex, TcxHeader,
@@ -65,7 +65,7 @@ pub use sbr::{
     SbrUpdate,
 };
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
-pub use synthesis::{SynthesisLimit, UnsupportedTool};
+pub use synthesis::{FdEntry, SynthesisLimit, UnsupportedTool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placement {
@@ -226,7 +226,7 @@ impl UsacFrame {
                             config,
                             active.config,
                             usac_independency_flag,
-                            active.sbr(index),
+                            active.sbr(index).as_ref(),
                             bits.end,
                         )
                         .map(Box::new)

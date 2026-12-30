@@ -1,12 +1,13 @@
 //! Access-unit continuity is checked before looking up a channel.
 //! Never substitute the first channel for an unresolved second one.
-mod fd;
-pub use fd::FdHistory;
+mod saved;
+use super::sbr::SbrHistory;
+pub use saved::{FdHistory, SyntaxHistory};
 
 use super::{
     AACCodecError, AACCodecResult, ChannelPrefix, ChannelSlot, CoreElement, CoreMode, Division,
-    Element, Extension, FdChannel, FdTools, FrameElement, FrameEnd, IcsInfo, LpdPrefix,
-    SecondChannel, Spectrum, UsacConfig, UsacFrame, extension::PreRoll, spectral::Model,
+    Element, Extension, FdChannel, FdTools, FrameElement, FrameEnd, IcsInfo, SecondChannel,
+    Spectrum, UsacConfig, UsacFrame, extension::PreRoll, spectral::Model,
 };
 
 use crate::mpeg4_configuration::usac_specific_config::{
@@ -20,23 +21,29 @@ pub(crate) enum Side {
     Second,
 }
 
+/// Parsed and retained channels use the same mode and window rules.
+/// Only the representation of an available arithmetic model differs.
 #[derive(Clone, Copy)]
-pub(super) enum Previous<'a> {
+pub(super) enum ChannelState<M> {
     Unknown,
     /// Both mode bits precede the streams, even if the first one stalled.
     Pending(CoreMode),
     Fd {
         info: IcsInfo,
-        window: Option<Model<'a>>,
+        window: Option<M>,
     },
-    Lpd(&'a LpdPrefix),
+    Lpd {
+        last: Division,
+        window: Option<M>,
+    },
 }
+
+pub(super) type Previous<'a> = ChannelState<Model<'a>>;
 
 impl<'a> Previous<'a> {
     pub(super) fn window(self) -> Option<Model<'a>> {
         match self {
-            Self::Fd { window, .. } => window,
-            Self::Lpd(lpd) => lpd.last_model(),
+            Self::Fd { window, .. } | Self::Lpd { window, .. } => window,
             Self::Unknown | Self::Pending(_) => None,
         }
     }
@@ -45,7 +52,7 @@ impl<'a> Previous<'a> {
         match self {
             Self::Fd { .. } => Some(CoreMode::FrequencyDomain),
             Self::Pending(mode) => Some(mode),
-            Self::Lpd(_) => Some(CoreMode::LinearPrediction),
+            Self::Lpd { .. } => Some(CoreMode::LinearPrediction),
             Self::Unknown => None,
         }
     }
@@ -81,7 +88,7 @@ impl<'a> Previous<'a> {
     pub(super) fn permits_fac(self) -> bool {
         match self {
             Self::Unknown | Self::Pending(CoreMode::LinearPrediction) => true,
-            Self::Lpd(lpd) => lpd.lpd_mode.divisions()[3] == Division::Acelp,
+            Self::Lpd { last, .. } => last == Division::Acelp,
             Self::Fd { .. } | Self::Pending(CoreMode::FrequencyDomain) => false,
         }
     }
@@ -141,14 +148,14 @@ impl FrameLayout {
 #[derive(Clone, Copy)]
 enum Reference<'a> {
     Parsed(&'a UsacFrame),
-    Frequency(&'a FdHistory),
+    Saved(&'a SyntaxHistory),
 }
 
 impl Reference<'_> {
     fn complete(self) -> bool {
         match self {
             Self::Parsed(frame) => frame.end == FrameEnd::Aligned,
-            Self::Frequency(_) => true,
+            Self::Saved(history) => history.end == FrameEnd::Aligned,
         }
     }
 }
@@ -177,13 +184,19 @@ impl<'a> FrameContext<'a> {
         self
     }
 
-    /// Use the last committed FD models only for the same slot layout.
-    pub fn with_fd_history(mut self, history: &'a FdHistory) -> Self {
+    /// Restore syntax independently of PCM eligibility. The caller owns
+    /// stream continuity and the complete slot layout must still match.
+    pub fn with_history(mut self, history: &'a SyntaxHistory) -> Self {
         self.previous = history
             .layout
             .matches(self.config)
-            .then_some(Reference::Frequency(history));
+            .then_some(Reference::Saved(history));
         self
+    }
+
+    /// Use the last committed FD models only for the same slot layout.
+    pub fn with_fd_history(self, history: &'a FdHistory) -> Self {
+        self.with_history(&history.0)
     }
 
     pub(super) fn has_complete_history(self) -> bool {
@@ -227,7 +240,7 @@ impl<'a> FrameContext<'a> {
         if let Some(previous) = self.previous {
             return Arc::clone(match previous {
                 Reference::Parsed(frame) => &frame.layout,
-                Reference::Frequency(history) => &history.layout,
+                Reference::Saved(history) => &history.layout,
             });
         }
         Arc::new(FrameLayout {
@@ -238,31 +251,26 @@ impl<'a> FrameContext<'a> {
         })
     }
 
-    fn prior_slot(self, index: usize) -> Option<&'a FrameElement> {
+    pub(super) fn sbr(self, index: usize) -> Option<SbrHistory> {
         match self.previous? {
-            Reference::Parsed(frame) => frame.elements.get(index),
-            Reference::Frequency(_) => None,
+            Reference::Saved(history) => history.slots.get(index)?.sbr.as_deref().cloned(),
+            Reference::Parsed(frame) => match frame.elements.get(index)? {
+                FrameElement::Channel { sbr: Some(sbr), .. } => Some(sbr.history()),
+                _ => None,
+            },
         }
-    }
-
-    pub(super) fn sbr(self, index: usize) -> Option<&'a super::SbrPrefix> {
-        let FrameElement::Channel { sbr: Some(sbr), .. } = self.prior_slot(index)? else {
-            return None;
-        };
-        Some(sbr)
     }
 
     pub(super) fn core(self, index: usize) -> CoreContext<'a> {
         let previous = match self.previous {
-            Some(Reference::Frequency(history)) => {
-                history.slots.get(index).map(CoreReference::Frequency)
-            }
-            _ => match self.prior_slot(index) {
+            Some(Reference::Saved(history)) => history.slots.get(index).map(CoreReference::Saved),
+            Some(Reference::Parsed(frame)) => match frame.elements.get(index) {
                 Some(FrameElement::Channel { core, .. }) => {
                     Some(CoreReference::Parsed(&core.element))
                 }
                 _ => None,
             },
+            None => None,
         };
         CoreContext {
             config: self.config,
@@ -274,7 +282,7 @@ impl<'a> FrameContext<'a> {
 #[derive(Clone, Copy)]
 enum CoreReference<'a> {
     Parsed(&'a CoreElement),
-    Frequency(&'a fd::FdSlot),
+    Saved(&'a saved::SavedSlot),
 }
 
 /// Slot selection is complete before inspecting either channel.
@@ -286,7 +294,7 @@ pub(super) struct CoreContext<'a> {
 impl<'a> CoreContext<'a> {
     pub(super) fn history(self, side: Side) -> Previous<'a> {
         let previous = match self.previous {
-            Some(CoreReference::Frequency(slot)) => return slot.history(side),
+            Some(CoreReference::Saved(slot)) => return slot.history(side),
             Some(CoreReference::Parsed(core)) => core,
             None => return Previous::Unknown,
         };
@@ -318,7 +326,10 @@ impl<'a> CoreContext<'a> {
             ChannelPrefix::FrequencyDomain(fd) => {
                 self.fd(&fd.fd_channel_stream, prefix.shared_ics())
             }
-            ChannelPrefix::LinearPrediction(lpd) => Previous::Lpd(lpd),
+            ChannelPrefix::LinearPrediction(lpd) => Previous::Lpd {
+                last: lpd.lpd_mode.divisions()[3],
+                window: lpd.last_model(),
+            },
         }
     }
 

@@ -9,7 +9,7 @@ mod description;
 mod file_audio;
 mod flac;
 pub use alac::{AlacConfig, AlacLayout, AlacSampleError};
-use file_audio::FileAudio;
+use file_audio::{FileAudio, UsacSequence};
 pub use flac::{FlacConfig, FlacSample};
 mod inventory;
 
@@ -569,7 +569,7 @@ struct Track {
     presentation: Option<AudioPresentation>,
     seen_audio: bool,
     flac: flac::Sequence,
-    usac: Option<codec_aac::usac_frame::FdHistory>,
+    usac: UsacSequence,
 }
 
 impl Track {
@@ -581,7 +581,7 @@ impl Track {
         self.av2 = None;
         self.presentation = None;
         self.flac.interrupt();
-        self.usac = None;
+        self.usac = UsacSequence::Start;
         self.video.invalidate();
     }
 
@@ -595,7 +595,7 @@ impl Track {
             presentation: None,
             seen_audio: false,
             flac: flac::Sequence::default(),
-            usac: None,
+            usac: UsacSequence::Start,
         }
     }
 }
@@ -833,7 +833,7 @@ impl Mp4Indexer {
         if frame_kind == FrameKind::Config {
             state.config = Some((source.generation, id));
             state.video = video::Track::default();
-            state.usac = None;
+            state.usac = UsacSequence::Start;
             track.decoder_config = (!raw.is_empty()).then(|| raw.clone());
         }
         let dts_ns = frame.get_decode_timestamp_ns();

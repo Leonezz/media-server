@@ -1341,8 +1341,12 @@ supply its known channels. An unresolved pre-roll fragment also breaks
 history in both directions.
 Standalone MP4 reads start cold and mark missing history before the
 unresolved payload. Deep inspection replays up to 512 earlier coded
-samples on this track and binding. It retains the last parsed AU, including
-partial channel and eSBR state. The USAC reader owns the entire selected
+samples on this track and binding. Ingestion and replay retain one compact
+syntax history. Each slot contributes only the modes that were reached,
+the last usable arithmetic model per channel and any inherited eSBR
+controls, frequency tables, grid overhang and PVC ID. An incomplete AU
+can supply a known channel without standing in for a complete predecessor.
+The USAC reader owns the entire selected
 AU, including its provisional cold verdict. The byte scope stays fixed
 when the inner bit reader fails early. Replacing it preserves separate
 sample and container errors and the original offsets of neighboring AUs.
@@ -1412,8 +1416,12 @@ last reconstructed L/R window and final group's prediction coefficients.
 Only short windows within a frame unconditionally reuse the preceding
 window for the imaginary downmix. Unsupported tools fail the whole AU.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
-reader. The index keeps the compact FD context while parsing each run and
-marks complete, independent FD pre-roll points. The playback cursor owns
+reader. The index marks complete, independent FD pre-roll points. Ingestion
+requires increasing presentation timestamps at the same microsecond
+resolution as replay. Only a continuous FD run from a binding start or
+a complete pre-roll can skip an embedded pre-roll. Resetting arithmetic
+alone does not establish filterbank overlap. An LPD or eSBR predecessor
+can inform syntax checks even when playback must start cold. The playback cursor owns
 the decoder. It replays up to 512 predecessors in coded order within the
 same source and sample description. When a reset is necessary, the cursor
 prefers a preceding pre-roll point over the target's own pre-roll so the

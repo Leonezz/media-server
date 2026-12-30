@@ -1,7 +1,7 @@
 //! USAC SBR signalling. A dependent frame can reuse the last complete
 //! header, change only its info, or replace both. A cold read never
 //! assumes that the configuration defaults were selected.
-use super::{AACCodecError, AACCodecResult, SbrPrefix};
+use super::{AACCodecError, AACCodecResult, SbrHistory, SbrPrefix};
 use crate::mpeg4_configuration::{
     sbr_header::{
         BandError, BandMode, BandParameters, BsHeaderExtra1, BsHeaderExtra2, SbrFrequencies,
@@ -221,11 +221,11 @@ impl SbrPrefix {
         config: &UsacConfig,
         sbr: SbrConfig,
         independent: bool,
-        previous: Option<&Self>,
+        previous: Option<&SbrHistory>,
     ) -> AACCodecResult<(SbrUpdate, Option<Arc<SbrFrequencies>>)> {
         let f = &Self::F;
-        let prior = previous.and_then(|p| p.update.parameters());
-        let inherited = previous.and_then(Self::spectrum).map(|s| &s.frequencies);
+        let prior = previous.and_then(|p| p.parameters);
+        let inherited = previous.and_then(|p| p.frequencies.as_ref());
         if !independent && !b.bit(f.sbr_info_present)? {
             return Ok((SbrUpdate::Reuse(prior), inherited.cloned()));
         }

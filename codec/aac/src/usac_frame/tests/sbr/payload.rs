@@ -296,7 +296,6 @@ fn pvc_distinguishes_a_missing_id_from_a_forbidden_continuation() {
     assert_eq!(ids[..8], [None; 8]);
     assert_eq!(ids[8..], [Some(39); 8]);
     let (previous, _) = checked(PVC, FULL);
-    let config = UsacConfig::decode_exact(PVC).unwrap();
     for (bytes, flag) in [
         (
             &[0x00, 0x00, 0x02, 0x11, 0x80, 0x04, 0x00],
@@ -307,7 +306,7 @@ fn pvc_distinguishes_a_missing_id_from_a_forbidden_continuation() {
             "segment[0].grid_info",
         ),
     ] {
-        let (_, t) = rejected_with(FrameContext::new(&config).with_previous(&previous), bytes);
+        let t = rejected_after(PVC, &previous, bytes);
         let node = t.find_by_path(flag).unwrap();
         assert_eq!(node.status, NodeStatus::Invalid);
         assert_eq!(t.diagnostics[0].node_id, node.id);

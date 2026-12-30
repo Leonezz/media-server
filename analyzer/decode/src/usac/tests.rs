@@ -59,13 +59,17 @@ fn contextual_inspection_recovers_the_model_only_inside_the_same_run() {
 #[test]
 fn bad_transition_drops_only_the_history_before_the_next_reset() {
     use crate::audio::expanded_unit;
-    // Both TCX packets align alone. The second wrongly expects FD,
-    // which is detected only when replaying their full syntax history.
+    // Both TCX packets align alone. Ingestion can now detect the
+    // second packet's incorrect FD expectation from the preceding LPD.
     let tcx = &[0xc6, 0x50, 0, 0x30, 0x0f, 0xd8][..];
     let s = file(&[(MONO, &[tcx, LPD, NEXT, FIRST, NEXT])]);
-    for id in [1, 2] {
-        assert!(!s.frame(FrameId(id)).unwrap().is_corrupted);
-    }
+    let damaged: Vec<_> = s
+        .frames
+        .iter()
+        .filter(|f| f.is_corrupted)
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(damaged, [FrameId(2)]);
     let missing = expanded_unit(&s, FrameId(3));
     assert!(
         missing
@@ -371,6 +375,41 @@ fn unsupported_synthesis_does_not_block_tcx_or_sbr_syntax() {
 }
 
 #[test]
+fn ingestion_retains_lpd_syntax_through_a_conflicting_random_access_pre_roll() {
+    // The embedded FD child would reject the outer TCX's LPD predecessor.
+    // The real predecessor makes this AU and the next dependent one valid.
+    let transition = &[
+        0xc1, 0x20, 0x20, 0, 0xd1, 0x48, 1, 4, 0x9e, 0x36, 0xd1, 0x94, 0, 0x0c, 3, 0xf6,
+    ][..];
+    let next = &[0x23, 0x28, 0, 1, 0, 0xfd, 0x80][..];
+    let s = file(&[(PRE_ROLL, &[ROLL_LPD, transition, next])]);
+    for i in 1..=3 {
+        let frame = s.frame(FrameId(i)).unwrap();
+        assert!(!frame.is_corrupted, "AU {i}: {:?}", s.diagnostics);
+        assert!(!record_preview_compatible(&s, frame));
+    }
+    let view = crate::audio::expanded_unit(&s, FrameId(3));
+    let tree = &view.tree;
+    assert!(tree.find_by_path("previous_window_missing").is_none());
+    assert!(
+        tree.find_by_path("tcx_coding[0].arith_reset_flag")
+            .is_some()
+    );
+    assert_eq!(
+        tree.find_by_path("byte_alignment")
+            .unwrap()
+            .span
+            .wire_bits(),
+        6
+    );
+
+    let cold = file(&[(PRE_ROLL, &[transition, next])]);
+    assert!(cold.frame(FrameId(1)).unwrap().is_corrupted);
+    let view = crate::audio::expanded_unit(&cold, FrameId(2));
+    assert!(view.tree.find_by_path("previous_window_missing").is_some());
+}
+
+#[test]
 fn reverse_seek_restores_the_model_and_filterbank_on_both_core_clocks() {
     for (asc, n, first, next) in [
         (MONO, 1024, -0.016308485, 0.038582068),
@@ -431,6 +470,66 @@ fn cancellation_drops_sequential_and_seek_state() {
     }
     let next = decoder.decode_audio(&s, FrameId(2)).unwrap();
     assert!((next.samples[318] - 0.038582068).abs() < 1e-7);
+}
+
+#[test]
+fn syntax_only_fd_cannot_hide_an_unsupported_pre_roll() {
+    // A reset of the arithmetic model is not an independent transform.
+    let reset = &[0x06, 0x40, 0x0c, 0x12, 0x78, 0xdb, 0][..];
+    // Only the carried TCX model resolves this FD spectrum (ends at bit 30).
+    let carried = &[0x06, 0x40, 0x08, 0x02][..];
+    // An empty independent outer FD spectrum permits any predecessor.
+    // Cold playback still has to synthesize the embedded TCX child.
+    let embedded = &[0xc0, 0xe0, 0x20, 0, 0x84, 0x65, 0, 6, 0x60, 0, 0][..];
+    let cold = file(&[(PRE_ROLL, &[carried])]);
+    assert!(
+        crate::audio::expanded_unit(&cold, FrameId(1))
+            .tree
+            .find_by_path("previous_window_missing")
+            .is_some()
+    );
+    for prefix in [
+        &[reset][..],
+        &[ROLL_MISSING, reset],
+        &[ROLL_LPD, reset],
+        &[ROLL_LPD, carried],
+        &[ROLL_LPD, ROLL_FIRST],
+        &[&[0xc0][..], ROLL_FIRST],
+    ] {
+        let mut chunks = prefix.to_vec();
+        let target = FrameId(chunks.len() as u32 + 1);
+        chunks.extend([embedded, IPF, ROLL_FIRST, embedded]);
+        let s = file(&[(PRE_ROLL, &chunks)]);
+        let prior = FrameId(target.0 - 1);
+        let view = crate::audio::expanded_unit(&s, prior);
+        assert!(
+            view.tree
+                .find_by_path("arith_data[0].arith_finish")
+                .is_some(),
+            "{prefix:?} {:?}",
+            s.diagnostics
+        );
+        let mut decoder = UsacDecoder::default();
+        assert!(decoder.decode_audio(&s, prior).is_err());
+        let f = s.frame(target).unwrap();
+        assert!(!f.is_corrupted, "{prefix:?} {:?}", s.diagnostics);
+        assert!(decoder.decode_audio(&s, target).is_err());
+        assert!(
+            !record_preview_compatible(&s, f),
+            "{prefix:?} {:?}",
+            s.diagnostics
+        );
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.frame_id == Some(target) && d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+        );
+        assert!(!s.track_capabilities(TrackId(0)).unwrap().preview_compatible);
+        assert!(s.mp4_usac_pre_roll(FrameId(target.0 + 1)));
+        let last = FrameId(target.0 + 3);
+        assert!(record_preview_compatible(&s, s.frame(last).unwrap()));
+        assert_eq!(decoder.decode_audio(&s, last).unwrap().samples.len(), 1024);
+    }
 }
 
 #[test]

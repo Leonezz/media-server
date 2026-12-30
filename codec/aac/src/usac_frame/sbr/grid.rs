@@ -1,8 +1,6 @@
 //! The number of grids and the number of differential flag sets differ
 //! in a coupled pair. Do not duplicate its shared grid in the syntax tree.
-use super::{
-    AACCodecError, AACCodecResult, PvcMode, SbrChannels, SbrContext, SbrPrefix, SbrUpdate, Usac,
-};
+use super::{AACCodecError, AACCodecResult, PvcMode, SbrChannels, SbrContext, SbrUpdate, Usac};
 use crate::sbr::{DifferentialCoding, DifferentialLayout, EnvelopeGrid, GridFormat, USAC_SLOTS};
 use wire_codec::{InspectLabel, MsbBitCursor, SyntaxValue, WireSchema};
 
@@ -108,7 +106,7 @@ pub enum SbrGrid {
 }
 
 impl SbrGrid {
-    fn overhang(&self) -> u8 {
+    pub(super) fn overhang(&self) -> u8 {
         match self {
             Self::Pvc(p) => p.bs_var_len_hf.slots(),
             Self::Envelope(g) => g.trailing().map_or(0, |(offset, _)| offset),
@@ -185,10 +183,7 @@ impl SbrTiming {
         for i in 0..n_grids {
             grids.push(b.scope_indexed(f.grids, i as u32, |b| {
                 if pvc {
-                    let start = previous
-                        .and_then(SbrPrefix::timing)
-                        .and_then(|t| t.grids.first())
-                        .map(SbrGrid::overhang);
+                    let start = previous.and_then(|p| p.grid).map(|grid| grid.overhang);
                     PvcGrid::read(b, start).map(SbrGrid::Pvc)
                 } else {
                     EnvelopeGrid::read(b, &mut Usac, GridFormat::Usac).map(SbrGrid::Envelope)

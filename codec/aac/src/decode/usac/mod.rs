@@ -14,8 +14,7 @@ use crate::{
     mpeg4_configuration::usac_specific_config::UsacConfig,
     usac_frame::{
         BandTable, ChannelPrefix, CoreElement, FdHistory, FdTools, FrameContext, FrameElement,
-        FrameEnd, IcsInfo, SecondChannel, Side, SynthesisLimit, TransformShape, UsacFrame,
-        WindowSequence,
+        IcsInfo, SecondChannel, Side, SynthesisLimit, TransformShape, UsacFrame, WindowSequence,
     },
 };
 use bytes::Bytes;
@@ -150,15 +149,8 @@ impl Decoder {
         previous: &[ElementHistory],
         mut capture: Option<&mut Capture>,
     ) -> Result<Output, DecodeError> {
-        if !frame.usac_independency_flag && previous.is_empty() {
-            return Err(DecodeError::MissingHistory {
-                bit: frame.bits.start,
-            });
-        }
-        if frame.end != FrameEnd::Aligned {
-            return Err(DecodeError::MissingHistory {
-                bit: frame.tail().start,
-            });
+        if let Some(bit) = frame.missing_fd_history(!previous.is_empty()) {
+            return Err(DecodeError::MissingHistory { bit });
         }
         let table = BandTable::new(&self.config);
         let count = self.config.core_channels();

@@ -342,6 +342,10 @@ fn pre_roll_starts_cold_without_replacing_a_continuous_history() {
         ],
     );
     assert!(!frame.usac_independency_flag);
+    assert_eq!(
+        frame.fd_entry(&UsacConfig::decode_exact(ROLL_MONO).unwrap()),
+        Ok(FdEntry::Initial)
+    );
     assert!(window(&frame).coefficients().take(4).eq([0, 1, -3, 0]));
 
     let (first, _) = checked(ROLL_MONO, ROLL_FIRST);
@@ -513,7 +517,7 @@ fn wrong_input_slot_cannot_be_reported_as_a_pre_roll_tool() {
         assert!(
             matches!(frame.fd_priming(FrameContext::new(&input)),Err(SynthesisLimit::Unsupported {tool: actual, ..}) if actual == tool)
         );
-        assert!(!frame.has_fd_pre_roll(&input));
+        assert_ne!(frame.fd_entry(&input), Ok(FdEntry::PreRoll));
     }
 }
 
@@ -543,8 +547,8 @@ fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
             .len(),
         1
     );
-    assert!(unchanged.has_fd_pre_roll(&repeated));
-    assert!(!switched.has_fd_pre_roll(&input));
+    assert_eq!(unchanged.fd_entry(&repeated), Ok(FdEntry::PreRoll));
+    assert_ne!(switched.fd_entry(&input), Ok(FdEntry::PreRoll));
     for (frame, wrong) in [
         (&switched, &repeated),
         (&unchanged, &input),
@@ -557,11 +561,40 @@ fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
             &UsacConfig::decode_exact(&[0x1b, 8, 0xe6, 0, 0x55, 0x90][..]).unwrap(),
         ),
     ] {
-        assert!(!frame.has_fd_pre_roll(wrong));
+        assert_ne!(frame.fd_entry(wrong), Ok(FdEntry::PreRoll));
         assert_eq!(
             frame.fd_priming(FrameContext::new(wrong)),
             Err(SynthesisLimit::Layout)
         );
+    }
+}
+
+#[test]
+fn independent_outer_fd_does_not_supply_the_first_childs_history() {
+    let config = UsacConfig::decode_exact(ROLL_MONO).unwrap();
+    // Both outer spectra are empty and complete. The first child has
+    // no model, the second explicitly resets entropy without overlap.
+    for (bytes, complete) in [
+        (
+            &[
+                0xc1, 0x00, 0x20, 0x00, 0xa0, 0xc8, 0x01, 0x7d, 0x17, 0x00, 0x00, 0x00,
+            ][..],
+            false,
+        ),
+        (
+            &[
+                0xc1, 0x40, 0x20, 0x00, 0xe0, 0xc8, 0x01, 0x82, 0x4f, 0x1b, 0x60, 0x00, 0x00, 0x00,
+            ],
+            true,
+        ),
+    ] {
+        let (frame, _) = checked(ROLL_MONO, bytes);
+        assert!(frame.usac_independency_flag);
+        assert_eq!(frame.end, FrameEnd::Aligned);
+        let child = &pre_roll(&frame).access_units[0];
+        assert!(!child.usac_independency_flag);
+        assert_eq!(child.end == FrameEnd::Aligned, complete);
+        assert_eq!(frame.fd_entry(&config), Ok(FdEntry::Dependent));
     }
 }
 
@@ -591,8 +624,8 @@ fn only_contributing_pre_roll_children_restrict_fd_synthesis() {
             0xc1, 0x20, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
         ],
     );
-    assert!(frame.has_fd_pre_roll(&config));
-    assert!(!first.has_fd_pre_roll(&config));
+    assert_eq!(frame.fd_entry(&config), Ok(FdEntry::PreRoll));
+    assert_eq!(first.fd_entry(&config), Ok(FdEntry::Initial));
     assert_eq!(
         frame.fd_priming(cold).unwrap(),
         pre_roll(&frame).access_units
