@@ -67,6 +67,30 @@ fn plan_reuses_the_snapshot_and_returns_the_single_command_results_in_order() {
 }
 
 #[test]
+fn parameter_changes_match_the_direct_query_in_plans_and_stdio() {
+    let file = "../decode/tests/nclx-hevc.mp4";
+    let direct = report(&["query", "parameter-changes", file]);
+    assert_eq!(direct["data"]["rows"].as_array().unwrap().len(), 3);
+    let query = json!({"id":"changes","command":"query.parameter-changes"});
+    let plan = json!({"version":1,"queries":[
+        {"id":"parameters","command":"query.parameters"},
+        query,
+        {"id":"units","command":"query.units"}
+    ]});
+    let batch = from_stdin(&["run", file, "--plan", "-"], plan.to_string(), 0);
+    let result: Value = serde_json::from_str(&batch).unwrap();
+    let changes = &result["data"]["rows"][1];
+    assert_eq!(changes["result"], direct);
+    for request in [
+        query,
+        json!({"id":"changes","command":"query","entity":"parameter-changes"}),
+    ] {
+        let line = from_stdin(&["run", file, "--stdio"], request.to_string(), 0);
+        assert_eq!(serde_json::from_str::<Value>(&line).unwrap(), *changes);
+    }
+}
+
+#[test]
 fn plan_is_read_only_and_validates_all_parameters_before_opening_media() {
     for invalid in [
         json!({"command":"video.frame","output":"PRIVATE.png","record":1}),
@@ -74,6 +98,11 @@ fn plan_is_read_only_and_validates_all_parameters_before_opening_media() {
         json!({"command":"capture","url":"PRIVATE"}),
         json!({"command":"run","plan":"PRIVATE"}),
         json!({"command":"query.records","init":"PRIVATE"}),
+        json!({"command":"query.--help"}),
+        json!({"command":"query","entity":"--demo"}),
+        json!({"command":"query.parameter-changes","file":"PRIVATE"}),
+        json!({"command":"query.parameter-changes","unknown":0}),
+        json!({"command":"query.parameter-changes.extra"}),
         json!({"command":"info","demo":true}),
         json!({"command":"inspect","path":"a","file":"PRIVATE"}),
         json!({"command":"query.records","select":["PRIVATE"]}),

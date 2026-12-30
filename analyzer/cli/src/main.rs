@@ -1073,7 +1073,11 @@ mod tests {
             ByteSource, InspectTarget, LiveQueueDecision, QueueEffect, QueueFrameAction,
             QueueTrigger, RecoveryCause, SessionOrigin, TransportEvent, TransportId,
         };
-        use analyzer_inputs::{SessionBuilder, formats::RTSP, ingest::IngestDraft};
+        use analyzer_inputs::{
+            SessionBuilder,
+            formats::RTSP,
+            ingest::{IngestDraft, LocalDelivery},
+        };
 
         let mut draft = IngestDraft::default();
         let id = TransportId(0);
@@ -1099,7 +1103,7 @@ mod tests {
         };
         draft
             .container_configs
-            .record_live_queue(id, decision)
+            .record_local_delivery(id, LocalDelivery::Queue(decision))
             .unwrap();
         let source = ByteSource::from_bytes("live", Default::default());
         let session = SessionBuilder::new(RTSP, SessionOrigin::LiveTransport)
