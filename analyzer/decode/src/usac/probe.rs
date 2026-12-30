@@ -224,6 +224,108 @@ fn lpd_measurements(region: &mut AudioRegion, ch: LpdEvidence) {
     }
 }
 
+/// Active cores and incoming overlap have different meanings. In
+/// particular a TCX tail on an FD channel contributes no new TCX bins.
+#[derive(Default)]
+struct CoreUsage {
+    acelp: usize,
+    tcx: usize,
+    from_acelp: usize,
+    from_tcx: usize,
+}
+
+impl CoreUsage {
+    fn extended(&self, has_packets: bool) -> AudioSynthesis {
+        if self.from_tcx + self.from_acelp > 0 {
+            AudioSynthesis {
+                transform: match (self.from_acelp, self.from_tcx, self.acelp + self.tcx) {
+                    (0, _, 0) => {
+                        "TCX to inverse MDCT transition, spectral band replication and QMF synthesis"
+                    }
+                    (_, 0, 0) => {
+                        "ACELP to inverse MDCT transition, spectral band replication and QMF synthesis"
+                    }
+                    _ => {
+                        "Mixed LPD and inverse MDCT transitions, spectral band replication and QMF synthesis"
+                    }
+                },
+                history: "Switching channels use the preceding delayed half-frame and the current spectrum. QMF sources identify the selected low bands and extension controls.",
+            }
+        } else if self.tcx + self.acelp > 0 {
+            AudioSynthesis {
+                transform: match (self.tcx > 0, self.acelp > 0) {
+                    (true, true) => {
+                        "ACELP and TCX core synthesis, spectral band replication and QMF synthesis"
+                    }
+                    (true, false) => {
+                        "Core synthesis including TCX, spectral band replication and QMF synthesis"
+                    }
+                    _ => {
+                        "Core synthesis including ACELP, spectral band replication and QMF synthesis"
+                    }
+                },
+                history: "Each LPD core uses its own prediction and delayed signal. Predictor and filter state can span earlier inputs. QMF sources identify the selected low bands and extension controls.",
+            }
+        } else if has_packets {
+            AudioSynthesis {
+                transform: "Inverse MDCT, overlap-add, spectral band replication and QMF synthesis",
+                history: "The core overlap, SBR predictors and QMF filter state can span earlier inputs or embedded pre-roll. Output ranges identify the current extension, the core supplying the low bands when present, and any lookahead used for harmonic transposition.",
+            }
+        } else {
+            AudioSynthesis {
+                transform: "Inverse MDCT, overlap-add and QMF upsampling",
+                history: "Core overlap and QMF filter state can span earlier inputs or embedded pre-roll. Each LFE output uses the current core without high-band replication.",
+            }
+        }
+    }
+
+    fn native(&self, channels: usize) -> AudioSynthesis {
+        if self.from_tcx > 0 {
+            AudioSynthesis {
+                transform: if self.from_tcx == channels {
+                    "TCX to inverse MDCT transition"
+                } else {
+                    "Mixed core synthesis including TCX to inverse MDCT transitions"
+                },
+                history: "Switching channels join the previous TCX half-frame to the current inverse transform. Each channel identifies its own input.",
+            }
+        } else if self.tcx > 0 {
+            AudioSynthesis {
+                transform: if self.acelp + self.from_acelp > 0 {
+                    "Core synthesis including ACELP and TCX"
+                } else {
+                    "Core synthesis including TCX and transform overlap"
+                },
+                history: "TCX uses weighted LPC responses and delayed transform overlap. Each channel identifies its own input. Noise and prediction can depend on earlier frames.",
+            }
+        } else if self.from_acelp > 0 && self.from_acelp < channels {
+            AudioSynthesis {
+                transform: "Mixed core synthesis including ACELP to inverse MDCT transitions",
+                history: "Switching channels join delayed speech to the current transform. Other channels retain their own excitation or overlap history. Sources identify each channel's inputs.",
+            }
+        } else if self.from_acelp > 0 {
+            AudioSynthesis {
+                transform: "ACELP to inverse MDCT transition and bass post-filter",
+                history: "The previous ACELP signal supplies the delayed half-frame and prediction memory. The transition uses the current spectrum and any aliasing correction. The joined signal is measured after filtering.",
+            }
+        } else if self.acelp > 0 {
+            AudioSynthesis {
+                transform: if self.acelp == channels {
+                    "ACELP excitation, LP synthesis, de-emphasis and bass post-filter"
+                } else {
+                    "ACELP synthesis and frequency-domain overlap-add"
+                },
+                history: "ACELP output is delayed by half a core frame. Sources identify the current element and immediate predecessor or embedded pre-roll. Excitation and filter state can depend on earlier inputs.",
+            }
+        } else {
+            AudioSynthesis {
+                transform: "Inverse MDCT, window and overlap-add",
+                history: "The prior tail comes from the preceding transform or embedded pre-roll. Element ranges identify the measured blocks. Noise, prediction and window state can depend on earlier inputs.",
+            }
+        }
+    }
+}
+
 pub(super) fn build(
     access: &Access<'_>,
     layout: &ChannelLayout,
@@ -240,9 +342,7 @@ pub(super) fn build(
     if channels.len() != layout.len() || n != clock.output_samples() as usize {
         return Err(AudioIssue::InvalidUnit);
     }
-    let mut acelp_channels = 0;
-    let mut tcx_channels = 0;
-    let mut transitions = 0;
+    let mut usage = CoreUsage::default();
     let mut packets = sbr.iter();
     let mut inputs = Vec::new();
     let mut regions = Vec::with_capacity(channels.len());
@@ -268,8 +368,8 @@ pub(super) fn build(
             CoreEvidence::Lpd(ac) => {
                 let kind = ac.blocks.first().ok_or(AudioIssue::InvalidUnit)?.kind();
                 match kind {
-                    LpdKind::Acelp => acelp_channels += 1,
-                    LpdKind::Tcx => tcx_channels += 1,
+                    LpdKind::Acelp => usage.acelp += 1,
+                    LpdKind::Tcx => usage.tcx += 1,
                 }
                 lp_name(kind)
             }
@@ -310,10 +410,9 @@ pub(super) fn build(
                         if lfe || core_pcm.len() != core_samples {
                             return Err(AudioIssue::InvalidUnit);
                         }
-                        if *last == LpdKind::Tcx {
-                            tcx_channels += 1;
-                        } else {
-                            transitions += 1;
+                        match last {
+                            LpdKind::Tcx => usage.from_tcx += 1,
+                            LpdKind::Acelp => usage.from_acelp += 1,
                         }
                         region.sources.extend(input_origins(access, prior.clone())?);
                     }
@@ -351,60 +450,9 @@ pub(super) fn build(
         fields.push(("Core samples", core_samples.to_string()));
         fields.push(("Output samples", n.to_string()));
         fields.push(("Sampling rate", format!("{rate} Hz")));
-        if tcx_channels > 0 {
-            AudioSynthesis {
-                transform: "Core synthesis including TCX, spectral band replication and QMF synthesis",
-                history: "Transform channels use their own pending samples and prediction filters. QMF sources identify the selected low bands and extension controls.",
-            }
-        } else if acelp_channels + transitions > 0 {
-            AudioSynthesis {
-                transform: "Core synthesis including ACELP, spectral band replication and QMF synthesis",
-                history: "The delayed ACELP core uses prior excitation and filter memory. QMF sources identify the selected low bands and extension controls. Predictors and filter state can span earlier access units.",
-            }
-        } else if has_packets {
-            AudioSynthesis {
-                transform: "Inverse MDCT, overlap-add, spectral band replication and QMF synthesis",
-                history: "The core overlap, SBR predictors and QMF filter state can span earlier inputs or embedded pre-roll. Output ranges identify the current extension, the core supplying the low bands when present, and any lookahead used for harmonic transposition.",
-            }
-        } else {
-            AudioSynthesis {
-                transform: "Inverse MDCT, overlap-add and QMF upsampling",
-                history: "Core overlap and QMF filter state can span earlier inputs or embedded pre-roll. Each LFE output uses the current core without high-band replication.",
-            }
-        }
-    } else if tcx_channels > 0 {
-        AudioSynthesis {
-            transform: if acelp_channels + transitions > 0 {
-                "Core synthesis including ACELP and TCX"
-            } else {
-                "Core synthesis including TCX and transform overlap"
-            },
-            history: "TCX uses weighted LPC responses and delayed transform overlap. Each channel identifies its own input. Noise and prediction can depend on earlier frames.",
-        }
-    } else if transitions > 0 && transitions < layout.len() {
-        AudioSynthesis {
-            transform: "Mixed core synthesis including ACELP to inverse MDCT transitions",
-            history: "Switching channels join delayed speech to the current transform. Other channels retain their own excitation or overlap history. Sources identify each channel's inputs.",
-        }
-    } else if transitions > 0 {
-        AudioSynthesis {
-            transform: "ACELP to inverse MDCT transition and bass post-filter",
-            history: "The previous ACELP signal supplies the delayed half-frame and prediction memory. The transition uses the current spectrum and any aliasing correction. The joined signal is measured after filtering.",
-        }
-    } else if acelp_channels > 0 {
-        AudioSynthesis {
-            transform: if acelp_channels == layout.len() {
-                "ACELP excitation, LP synthesis, de-emphasis and bass post-filter"
-            } else {
-                "ACELP synthesis and frequency-domain overlap-add"
-            },
-            history: "ACELP output is delayed by half a core frame. Sources identify the current element and immediate predecessor or embedded pre-roll. Excitation and filter state can depend on earlier inputs.",
-        }
+        usage.extended(has_packets)
     } else {
-        AudioSynthesis {
-            transform: "Inverse MDCT, window and overlap-add",
-            history: "The prior tail comes from the preceding transform or embedded pre-roll. Element ranges identify the measured blocks. Noise, prediction and window state can depend on earlier inputs.",
-        }
+        usage.native(layout.len())
     };
     Ok((
         pcm,

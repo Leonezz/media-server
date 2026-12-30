@@ -319,7 +319,11 @@ impl UsacFrame {
                         if PitchLag::postfilter_limit(context.config).is_none() {
                             return Err(unsupported(UnsupportedTool::LpdRate));
                         }
-                        if lpd.blocks.iter().any(|block| block.fac_data.is_some()) {
+                        // A mixed schedule was rejected above. A leading
+                        // LPD correction is visible even when TCX stops
+                        // before the first spectrum for lack of a model.
+                        if lpd.core_mode_last == CoreMode::LinearPrediction && lpd.fac_data_present
+                        {
                             return Err(unsupported(UnsupportedTool::Fac));
                         }
                     }

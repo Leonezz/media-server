@@ -968,6 +968,31 @@ fn a_single_returning_channel_does_not_describe_the_whole_frame() {
 }
 
 #[test]
+fn sbr_summary_accounts_for_speech_and_transform_channels_together() {
+    // Two single-channel elements with independent 2:1 SBR headers.
+    let asc = &[
+        0xf9, 0x46, 0x43, 0x60, 0x10, 0x02, 0x20, 0x16, 0x40, 0x0b, 0x20,
+    ];
+    let sbr = &[0x82, 0, 1, 0x91, 0xd0, 5, 0xd9, 0x48, 1];
+    let mut w = MsbBitWriter::new();
+    w.write_bit(true);
+    zero_acelp(&mut w, AcelpStart::Initial);
+    w.write_bytes(sbr).unwrap();
+    w.write_bits(56, 0x008c_8b08_601f_b7f6).unwrap();
+    w.write_bytes(sbr).unwrap();
+    let s = file(&[(asc, &[&w.into_vec()])]);
+    let audio = UsacDecoder::default().decode_audio(&s, FrameId(1)).unwrap();
+    assert_eq!(audio.samples.len(), 2 * 2048);
+    let probe = audio.probe.unwrap();
+    assert!(probe.regions[0].label.starts_with("USAC ACELP"));
+    assert!(probe.regions[1].label.starts_with("USAC TCX"));
+    let description = probe.synthesis.unwrap().transform;
+    assert!(
+        description.contains("ACELP") && description.contains("TCX") && description.contains("QMF")
+    );
+}
+
+#[test]
 fn tcx_seek_restores_transform_history_from_a_packet_or_embedded_pre_roll() {
     let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
     // TCX 1024, then two TCX 512 blocks. The independent outer AU
@@ -1031,7 +1056,12 @@ fn tcx_seek_restores_transform_history_from_a_packet_or_embedded_pre_roll() {
         assert_eq!(pcm.values, current.samples);
         let next = d.decode_audio(s, FrameId(id.0 + 1)).unwrap();
         assert_eq!(next.samples, expected[2]);
-        assert!(next.probe.unwrap().regions[0].sources.len() >= 2);
+        let stop_probe = next.probe.unwrap();
+        assert_eq!(stop_probe.regions[0].sources.len(), 2);
+        assert_eq!(
+            stop_probe.synthesis.unwrap().transform,
+            "TCX to inverse MDCT transition"
+        );
     }
 }
 
