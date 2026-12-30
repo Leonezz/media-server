@@ -20,6 +20,7 @@ use super::{
 enum Category {
     CodeWithTable,
     CodeWithoutTable,
+    ContextualWithTables,
     NegotiatedWithTable,
     Negotiated,
     Numeric,
@@ -62,6 +63,7 @@ impl Category {
             Some(Domain::Text) => Self::Text,
             Some(Domain::Structure) => Self::Structure,
             Some(Domain::Bytes) => Self::Bytes,
+            Some(Domain::Contextual) if meta.has_table() => Self::ContextualWithTables,
             Some(Domain::Contextual) => Self::Contextual,
             Some(Domain::Opaque) => Self::Opaque,
             None if meta.refs.cites_table() => Self::TableCitationOnly,
@@ -109,60 +111,71 @@ impl Inventory {
     // Root-level field attributes are additive. Reuse the derive parser for
     // IDs, roles, inherited sources, and domains. Never guess a host feature
     // set or merge mutually exclusive attributes into a single schema.
-    fn conditional_fields(&mut self, input: &DeriveInput, root: &str, direct: usize) {
-        for attr in input.attrs.iter().filter(|a| a.path().is_ident("cfg_attr")) {
-            let Ok(args) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            else {
+    fn conditional_fields(
+        &mut self,
+        input: &DeriveInput,
+        root: &str,
+        mut direct: usize,
+        attr: &Attribute,
+        outer: Option<&str>,
+    ) {
+        let Ok(args) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) else {
+            self.deferred.push(format!("{root}: {}", quote!(#attr)));
+            return;
+        };
+        let mut args = args.into_iter();
+        let Some(condition) = args.next() else {
+            return;
+        };
+        let predicate = match outer {
+            Some(parent) => format!("all({parent}, {})", quote!(#condition)),
+            None => quote!(#condition).to_string(),
+        };
+        let mut expanded = input.clone();
+        let mut nested = Vec::<Attribute>::new();
+        for meta in args {
+            if [
+                "wire_scope",
+                "wire_transient",
+                "wire_opaque",
+                "wire_computed",
+            ]
+            .iter()
+            .any(|name| meta.path().is_ident(name))
+            {
+                expanded.attrs.push(syn::parse_quote!(#[#meta]));
+            } else if meta.path().is_ident("cfg_attr") {
+                nested.push(syn::parse_quote!(#[#meta]));
+            } else if meta.path().is_ident("wire") {
                 self.deferred.push(format!("{root}: {}", quote!(#attr)));
-                continue;
-            };
-            let mut args = args.into_iter();
-            let Some(condition) = args.next() else {
-                continue;
-            };
-            let mut expanded = input.clone();
-            for meta in args {
-                if [
-                    "wire_scope",
-                    "wire_transient",
-                    "wire_opaque",
-                    "wire_computed",
-                ]
-                .iter()
-                .any(|name| meta.path().is_ident(name))
-                {
-                    expanded.attrs.push(syn::parse_quote!(#[#meta]));
-                } else if meta.path().is_ident("wire") || meta.path().is_ident("cfg_attr") {
-                    self.deferred.push(format!("{root}: {}", quote!(#attr)));
+            }
+        }
+        if expanded.attrs.len() != input.attrs.len() {
+            let schema = match parse_schema(&expanded) {
+                Ok(schema) => schema,
+                Err(error) => {
+                    self.problems
+                        .push(format!("{root} cfg({predicate}): {error}"));
+                    return;
                 }
-            }
-            if expanded.attrs.len() == input.attrs.len() {
-                continue;
-            }
-            let predicate = quote!(#condition).to_string();
-            match parse_schema(&expanded) {
-                Ok(schema) => {
-                    for field in schema.items.iter().skip(direct) {
-                        let origin = format!("{root}.{}", field.rust_ident);
-                        for problem in field
-                            .metadata
-                            .definition_problems(field.doc.as_deref(), Some(&schema.root_metadata))
-                        {
-                            self.problems
-                                .push(format!("{origin} cfg({predicate}): {problem}"));
-                        }
-                        self.conditional.push(Conditional {
-                            key: format!("{}.{}", schema.schema_key, field.key()),
-                            category: Category::of(field),
-                            predicate: predicate.clone(),
-                            origin,
-                        });
-                    }
+            };
+            for field in schema.items.iter().skip(direct) {
+                let origin = format!("{root}.{}", field.rust_ident);
+                for problem in field.definition_problems(&schema.root_metadata) {
+                    self.problems
+                        .push(format!("{origin} cfg({predicate}): {problem}"));
                 }
-                Err(error) => self
-                    .problems
-                    .push(format!("{root} cfg({predicate}): {error}")),
+                self.conditional.push(Conditional {
+                    key: format!("{}.{}", schema.schema_key, field.key()),
+                    category: Category::of(field),
+                    predicate: predicate.clone(),
+                    origin,
+                });
             }
+            direct = schema.items.len();
+        }
+        for child in nested {
+            self.conditional_fields(&expanded, root, direct, &child, Some(&predicate));
         }
     }
 
@@ -199,7 +212,9 @@ impl Inventory {
                     .into_iter()
                     .map(|e| format!("{}::{e}", path.display())),
             );
-            self.conditional_fields(&input, &root, schema.items.len());
+            for attr in input.attrs.iter().filter(|a| a.path().is_ident("cfg_attr")) {
+                self.conditional_fields(&input, &root, schema.items.len(), attr, None);
+            }
             let key = schema.schema_key;
             self.roots += 1;
             self.record(key.clone(), root.clone());
@@ -282,7 +297,9 @@ fn additive_cfg_attrs_are_distinct_from_direct_fields_and_build_results() {
             wire_scope(extra, id = "extension", doc = "Optional extension."),
             wire_transient(kind, values = Codes, doc = "Extension type."))]
         #[cfg_attr(feature = "alternative", wire_scope(extra, id = "extension", doc = "Alternative extension."))]
-        #[cfg_attr(feature = "nested", cfg_attr(unix, wire_scope(other)))]
+        #[cfg_attr(feature = "nested", wire_scope(outer, doc = "Enclosing group."),
+            cfg_attr(unix, wire_scope(other, doc = "Platform-specific group.")))]
+        #[cfg_attr(feature = "different_name", wire(name = "other_record"))]
         struct Record;
     };
     let mut audit = Inventory::default();
@@ -290,7 +307,7 @@ fn additive_cfg_attrs_are_distinct_from_direct_fields_and_build_results() {
     assert!(audit.problems.is_empty(), "{:?}", audit.problems);
     assert_eq!(audit.fields, 1);
     assert_eq!(audit.categories["record@3.payload"], Category::Scope);
-    assert_eq!(audit.conditional.len(), 3);
+    assert_eq!(audit.conditional.len(), 5);
     let field = &audit.conditional[0];
     assert_eq!(field.key, "record@3.extension");
     assert_eq!(field.category, Category::Scope);
@@ -299,6 +316,10 @@ fn additive_cfg_attrs_are_distinct_from_direct_fields_and_build_results() {
     assert_eq!(audit.conditional[1].category, Category::CodeWithTable);
     assert_eq!(audit.conditional[2].key, field.key);
     assert_ne!(audit.conditional[2].predicate, field.predicate);
+    assert_eq!(audit.conditional[3].key, "record@3.outer");
+    let nested = &audit.conditional[4];
+    assert_eq!(nested.key, "record@3.other");
+    assert!(nested.predicate.contains("nested") && nested.predicate.contains("unix"));
     assert_eq!(audit.deferred.len(), 1);
 }
 
@@ -331,7 +352,31 @@ fn domains_follow_declarations_even_when_types_and_units_match() {
     };
     let mut audit = Inventory::default();
     audit.items(Path::new("example.rs"), &file.items);
-    assert!(audit.problems.is_empty(), "{:?}", audit.problems);
+    // Keep the incomplete declarations in the report as well as rejecting
+    // them. A table citation is not a lookup, and a unit is not a domain.
+    let input = syn::parse2(quote!(#file)).unwrap();
+    let errors = super::expand_wire_schema(&input).unwrap_err();
+    assert!(
+        errors
+            .into_iter()
+            .map(|e| format!("example.rs::{e}"))
+            .eq(audit.problems.iter().cloned())
+    );
+    assert_eq!(audit.problems.len(), 4);
+    for key in ["cited", "other", "raw"] {
+        assert!(
+            audit
+                .problems
+                .iter()
+                .any(|message| message.contains(&format!("Header.{key} requires a value domain")))
+        );
+    }
+    assert!(
+        audit
+            .problems
+            .iter()
+            .any(|message| message.contains("Header.mode") && message.contains("values = T"))
+    );
     assert_eq!(audit.categories.len(), 12);
     for (key, class) in [
         ("kind", Category::CodeWithTable),
@@ -349,6 +394,58 @@ fn domains_follow_declarations_even_when_types_and_units_match() {
     ] {
         assert_eq!(audit.categories[&format!("header@2.{key}")], class);
     }
+}
+
+#[test]
+fn missing_domains_in_disabled_modules_and_additive_attributes_are_errors() {
+    let file: syn::File = syn::parse_quote! {
+        #[cfg(feature = "optional")]
+        mod optional {
+            #[derive(WireSchema)]
+            #[wire(spec = A, syntax = "2")]
+            #[cfg_attr(feature = "extra", wire_transient(mode, domain = Code, table = "Table 4", doc = "Mode code."))]
+            #[cfg_attr(feature = "more", cfg_attr(unix, wire_computed(total, doc = "Total size.")))]
+            struct Record {
+                #[cfg(feature = "count")]
+                #[wire(unit = "bytes", doc = "Payload size.")]
+                length: usize,
+            }
+
+            #[derive(WireSchema)]
+            #[wire(local, doc = "Grouping for the two syntax versions.")]
+            struct Wrapper(#[wire(name = "revision", direct_only, spec = B, doc = "Revision number.")] u8);
+        }
+    };
+    let mut audit = Inventory::default();
+    audit.items(Path::new("example.rs"), &file.items);
+    assert_eq!(audit.problems.len(), 4, "{:?}", audit.problems);
+    for (field, message) in [
+        ("Record.length", "requires a value domain"),
+        ("Record.mode", "values = T"),
+        ("Record.total", "requires a value domain"),
+        ("Wrapper.revision", "requires a value domain"),
+    ] {
+        assert!(
+            audit
+                .problems
+                .iter()
+                .any(|p| p.contains(field) && p.contains(message)),
+            "{field}: {:?}",
+            audit.problems
+        );
+    }
+    assert!(
+        audit
+            .problems
+            .iter()
+            .any(|p| p.contains("Record.mode") && p.contains("extra"))
+    );
+    assert!(
+        audit
+            .problems
+            .iter()
+            .any(|p| p.contains("Record.total") && p.contains("more") && p.contains("unix"))
+    );
 }
 
 #[test]
@@ -399,9 +496,9 @@ fn audit_distinguishes_local_metadata_from_missing_evidence() {
         #[derive(WireSchema)]
         #[wire(spec = A, syntax = "3")]
         #[wire_computed(diagnostic, local, doc = "Reports the missing input.")]
-        #[wire_transient(id, doc = "Selects the record type.")]
+        #[wire_transient(id, domain = Identifier, doc = "Identifies the record.")]
         #[wire_opaque(tail, doc = "Uninterpreted extension bytes.")]
-        #[wire_transient(extra, direct_only, spec = B, doc = "Indicates an extended header.")]
+        #[wire_transient(extra, domain = Flag, direct_only, spec = B, doc = "Indicates an extended header.")]
         struct Header;
 
         #[derive(WireSchema)]
@@ -455,13 +552,14 @@ fn audit_keeps_implementation_notes_out_of_standard_definitions() {
         #[derive(WireSchema)]
         #[wire(spec = A, syntax = "3", doc = "YAMS accepts either version.")]
         #[wire_computed(diagnostic, local, doc = "This parser reports missing data here.")]
-        #[wire_transient(flags, doc = "This reader ignores the high bit.")]
-        #[wire_transient(size, doc = "Length as defined in §3.")]
+        #[wire_transient(flags, domain = Bitmask, doc = "This reader ignores the high bit.")]
+        #[wire_transient(size, domain = Numeric, doc = "Length as defined in §3.")]
         struct Header {
             /// Identifies the header layout.
-            #[wire(semantics = "3.1", note = "This parser accepts only version zero.")]
+            #[wire(domain = Numeric, semantics = "3.1", note = "This parser accepts only version zero.")]
             version: u8,
             /// Receivers must ignore reserved bits.
+            #[wire(domain = Reserved)]
             reserved: u8,
         }
     };
@@ -500,12 +598,14 @@ fn audit_requires_a_summary_for_each_field_even_with_a_documented_parent() {
         /// Header shared by all messages.
         #[derive(WireSchema)]
         #[wire(spec = A, syntax = "3")]
-        #[wire_transient(flags)]
+        #[wire_transient(flags, domain = Bitmask)]
         #[wire_scope(entry)]
-        #[wire_computed(count, spec = B)]
+        #[wire_computed(count, spec = B, domain = Numeric)]
         struct Header {
+            #[wire(domain = Numeric)]
             version: u8,
             /// Size of the payload in bytes.
+            #[wire(domain = Numeric)]
             length: u16,
         }
 
@@ -534,9 +634,9 @@ fn audit_requires_a_summary_for_each_field_even_with_a_documented_parent() {
 
 fn workspace_inventory() -> BTreeMap<String, Inventory> {
     // Cargo supplies the package prefixes used in generated field keys.
-    // Discover new members without a second list of workspace directories.
+    // Cargo runs each unit test in its package directory. Resolve the workspace
+    // there, even if a shared target reused a binary built in another checkout.
     let output = Command::new(env!("CARGO"))
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["metadata", "--format-version=1", "--no-deps", "--offline"])
         .output()
         .unwrap();
