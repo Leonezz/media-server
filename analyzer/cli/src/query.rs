@@ -9,9 +9,10 @@ use analyzer_core::{
 use analyzer_inputs::ingest::elementary::{
     FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcColourTransform,
     VvcColourTransformState, VvcColourVolumeStatus, VvcConstituentFrame, VvcDisplayState,
-    VvcFilmGrainState, VvcMaskState, VvcOrigin, VvcPictureMetadata, VvcPresentation, VvcProjection,
-    VvcRegionsState, VvcSeiSource, VvcSequenceMetadata, VvcTextDescriptionState, VvcTextOperation,
-    VvcTextPurpose, VvcTextRelease, VvcTextUpdate, assemblies,
+    VvcFilmGrainState, VvcMaskState, VvcOrigin, VvcPictureMetadata, VvcPresentation,
+    VvcProcessingDeclaration, VvcProcessingUpdateKind, VvcProjection, VvcRegionsState,
+    VvcSeiSource, VvcSequenceMetadata, VvcTextDescriptionState, VvcTextOperation, VvcTextPurpose,
+    VvcTextRelease, VvcTextUpdate, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -43,6 +44,8 @@ pub enum Entity {
     Annotations,
     /// VVC text declarations and effective text IDs by producer picture.
     TextDescriptions,
+    /// VVC processing orders and containers in the physical and selected AU.
+    ProcessingOrders,
     Gops,
     Timing,
     Issues,
@@ -200,6 +203,7 @@ impl Plan<'_> {
                     | Entity::Displays
                     | Entity::Annotations
                     | Entity::TextDescriptions
+                    | Entity::ProcessingOrders
             ) {
                 let track = q.selection.track.or_else(|| {
                     q.selection
@@ -341,7 +345,7 @@ impl Plan<'_> {
                 let raw = f.kind == FrameKind::Config && updates.peek().is_none();
                 updates.chain(raw.then(|| json!({"record":f.id,"track":f.track_id,"unit_ids":f.sub_units})))
             })),
-            Entity::Annotations | Entity::TextDescriptions => {
+            Entity::Annotations | Entity::TextDescriptions | Entity::ProcessingOrders => {
                 let index = assemblies(s);
                 // Filter by the producer, even for an implicit release. Only
                 // expand the selected page into owned JSON values.
@@ -361,6 +365,12 @@ impl Plan<'_> {
                 if q.entity == Entity::Annotations {
                     let items = rows.flat_map(|(p,a,m)| m.annotations().map(move |item| (p,a,item)));
                     page.collect_with(items, |(p,a,item)| identify(annotation_row(s,item), p, a))
+                } else if q.entity == Entity::ProcessingOrders {
+                    let groups = rows.map(|(p,a,m)| {
+                        let (count, items) = processing_rows(m);
+                        (count, items.map(move |(view, item)|(p,a,view,item)))
+                    });
+                    page.collect_grouped(groups, |(p,a,view,item)| identify(processing_row(s,view,item), p, a))
                 } else {
                     let groups = rows.map(|(p,a,m)| {
                         let (count, items) = text_rows(m);
@@ -870,6 +880,41 @@ fn vvc_transform_rows(s: &AnalysisSession, updates: &[VvcColourTransform]) -> Va
 
 // H.274 §8.35. One picture can inherit thousands of text IDs. Expand only
 // the requested page, never the Cartesian product of IDs and display events.
+fn processing_rows(
+    m: &VvcPictureMetadata,
+) -> (
+    usize,
+    impl Iterator<Item = (&'static str, &VvcProcessingDeclaration)>,
+) {
+    let physical = m.processing_updates();
+    let selected = m.selected_processing_updates();
+    let same = physical == selected;
+    let view = if same { "both" } else { "physical" };
+    let projected = if same { &[][..] } else { selected };
+    let items = physical
+        .iter()
+        .map(move |u| (view, u))
+        .chain(projected.iter().map(|u| ("selected", u)));
+    (physical.len() + projected.len(), items)
+}
+
+fn processing_row(s: &AnalysisSession, view: &str, update: &VvcProcessingDeclaration) -> Value {
+    let d = update.declaration;
+    let mut row = match d.kind {
+        VvcProcessingUpdateKind::Order { po_id, ignored } => {
+            json!({"kind":"order","po_id":po_id,"ignored":ignored})
+        }
+        VvcProcessingUpdateKind::Nesting => json!({"kind":"nesting"}),
+        VvcProcessingUpdateKind::InvalidOrder => json!({"kind":"invalid_order"}),
+    };
+    row["view"] = view.into();
+    row["whole_picture"] = d.whole_picture.into();
+    row["nal_index"] = d.nal.into();
+    row["rbsp_byte"] = d.rbsp_offset.into();
+    row["source"] = json!(update.source.map(|origin| vvc_sei_source(s, origin)));
+    row
+}
+
 enum TextRow<'a> {
     Update(&'a VvcTextUpdate),
     Effective(VvcTextPurpose, u16),
@@ -977,6 +1022,10 @@ fn vvc_imaging_fields(
         if let Some(source) = update {
             row[name] = vvc_sei_source(s, source);
         }
+    }
+    let processing = metadata.processing_updates();
+    if !processing.is_empty() {
+        row["vvc_processing_updates"] = processing.len().into();
     }
     let updates = metadata.text_description_updates();
     if !updates.is_empty() {

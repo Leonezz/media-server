@@ -2,8 +2,10 @@
 //! whole SEI NAL and promote its nested messages, changing all RBSP offsets.
 
 pub(super) mod text;
-use text::TextGroups;
-pub use text::{VvcTextRelease, VvcTextUpdate};
+mod updates;
+pub use text::VvcTextRelease;
+use updates::Updates;
+pub use updates::{VvcProcessingDeclaration, VvcTextUpdate};
 
 use super::{
     AuxiliaryPlane, FrameAssembly, FrameSyntax, SnapshotVec, SubUnitId, VvcAccessUnit, VvcOrigin,
@@ -169,7 +171,7 @@ impl TransformGroups {
         })
     }
 
-    pub(super) fn select(
+    fn select(
         metadata: &mut Option<Arc<VvcPictureMetadata>>,
         updates: impl ExactSizeIterator<Item = codec_vvc::access::VvcColourTransformUpdate>,
         origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
@@ -285,7 +287,9 @@ pub struct VvcPictureMetadata {
     pub(super) pending_ignore_vui_colour: bool,
     pub encoder_optimization: Option<Box<VvcOptimization>>,
     pub(super) transforms: Option<Box<TransformGroups>>,
-    text: Option<Box<TextGroups>>,
+    updates: Option<Arc<Updates>>,
+    selected_updates: Option<Arc<Updates>>,
+    text: Option<Box<VvcTextRelease>>,
     pub source_picture_timing:
         Option<Box<VvcPresentation<VvcDisplayState<codec_h26x::VvcSourcePictureTiming>>>>,
     /// Eligibility of the local message, refined when the picture is released.
@@ -613,7 +617,7 @@ impl History {
         local: VvcAnnotationSources,
         sequence: VvcSequenceMetadata,
         transforms: Option<Box<TransformGroups>>,
-        text: Option<Box<TextGroups>>,
+        updates: Option<Arc<Updates>>,
     ) -> Option<Arc<VvcPictureMetadata>> {
         let scalability = self
             .sdi
@@ -625,7 +629,7 @@ impl History {
             || depth.is_some()
             || sequence.is_some()
             || transforms.is_some()
-            || text.is_some()
+            || updates.is_some()
             || local != VvcAnnotationSources::default())
         .then(|| {
             Arc::new(VvcPictureMetadata {
@@ -633,7 +637,8 @@ impl History {
                 depth,
                 sequence,
                 transforms,
-                text,
+                selected_updates: updates.clone(),
+                updates,
                 local,
                 ..Default::default()
             })
@@ -702,7 +707,11 @@ impl History {
                         origin,
                     ),
                     TransformGroups::physical(au.colour_transforms(layer), origin),
-                    TextGroups::physical(au.text_description_updates(layer), origin),
+                    Updates::capture(
+                        au.text_description_updates(layer),
+                        au.processing_updates(layer),
+                        |at| Some(origin(at)),
+                    ),
                 )
             {
                 records.insert(*unit, metadata);
@@ -778,6 +787,17 @@ impl Default for Sources {
     }
 }
 
+pub(super) fn select_updates(
+    metadata: &mut Option<Arc<VvcPictureMetadata>>,
+    transforms: impl ExactSizeIterator<Item = codec_vvc::access::VvcColourTransformUpdate>,
+    text: impl Iterator<Item = codec_vvc::access::VvcTextDescriptionUpdate>,
+    processing: impl Iterator<Item = codec_vvc::access::VvcProcessingUpdate>,
+    origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
+) {
+    TransformGroups::select(metadata, transforms, &origin);
+    Updates::select(metadata, Updates::capture(text, processing, origin));
+}
+
 impl Sources {
     pub(super) fn bind<T>(
         &mut self,
@@ -814,8 +834,13 @@ impl Sources {
             Self::Projected(pending) => {
                 let mut physical = pending.pictures.remove(&unit(first_vcl));
                 let source = |(i, offset)| pending.origin(unit(i), offset);
-                TransformGroups::select(&mut physical, au.colour_transforms(), source);
-                TextGroups::select(&mut physical, au.text_description_updates(), source);
+                select_updates(
+                    &mut physical,
+                    au.colour_transforms(),
+                    au.text_description_updates(),
+                    au.processing_updates(),
+                    source,
+                );
                 pending.retire(unit(au.units().len() - 1));
                 physical
             }
@@ -844,7 +869,11 @@ impl Sources {
                     local,
                     sequence,
                     TransformGroups::physical(au.colour_transforms(), origin),
-                    TextGroups::physical(au.text_description_updates(), origin),
+                    Updates::capture(
+                        au.text_description_updates(),
+                        au.processing_updates(),
+                        |at| Some(origin(at)),
+                    ),
                 )
             }
         };

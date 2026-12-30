@@ -710,6 +710,10 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 - VVC 全景视频按 H.274 §8.15 分别报告等距柱状投影（`vvc_equirectangular_projection`）、广义立方体投影（`vvc_generalized_cubemap_projection`）、球面旋转（`vvc_sphere_rotation`）、区域打包（`vvc_regionwise_packing`）和视口（`vvc_omni_viewport`）。带 `_update` 的字段指向本图声明；有效状态在图像输出时按层、帧打包方式和投影条件确定，`source` 指向实际生效的 NAL 与 RBSP 载荷位置。角度字段 `*_degrees_q16` 除以 65536 得到度数。可用 `inspect` 查看各区域的完整几何和保护带。预览保留原始平面图像，不执行全景重投影。
 - `vvc_film_grain` 报告胶片颗粒特征的声明、持续和取消状态。`vvc_alpha_channel` 给出透明度的用途、位深、透明与不透明端点以及递增和裁剪标志。在 SDI 关联的透明度层上，`vvc_alpha_samples` 列出关联主层及这批样本何时被替换、结束或仍在等待。检查这些元数据时不向 VVC 图像添加胶片颗粒，也不合成透明度。
 
+**处理顺序。** `yams-probe query processing-orders input.vvc` 按画面分页列出[处理顺序](../codec/h26x/src/vvc/processing.rs)（SPO，类型 213）和[嵌套容器](../codec/h26x/src/vvc/processing_nesting.rs)（PON，类型 214）。`record` 是产生画面的记录，`source` 指向原始消息。原始与选层结果相同时，`view` 为 `both`。不同时分别列出 `physical` 和 `selected`，各自的 `nal_index` 和 `rbsp_byte` 按对应访问单元计。选层展开嵌套消息时，`source.rbsp_byte` 仍指向原容器内的位置。`whole_picture` 表明消息能否覆盖整幅画面。用 `query pictures` 中的 `vvc_processing_updates` 查看原始声明数。
+
+`order` 行给出 `po_id` 和 `ignored`。无法按 H.274 第四版读取的声明记为 `invalid_order`，不推断 ID。`nesting` 仅表明存在容器。解析器按目标 ID、阶段、消息类型和可选的比特前缀核对已有证据。每个访问单元最多计入 65,536 个目标和条目，忽略项和仅适用于子图的声明也计入。处理链匹配和跨图保留的记录分别另设 98,816 项上限，可容纳一个同时用满 256 个目标、每个目标 128 个条目和 256 条嵌套消息的容器。Analyzer 不执行后处理链，容器内的子消息也不会直接改写普通画面属性。
+
 **文字描述。** 用 `yams-probe query text-descriptions input.vvc` 分页查看。按产生画面的记录筛选，`update` 行列出本地声明和取消操作，`effective` 行给出显示时仍生效的用途与文字 ID。相同 ID 在不同用途和层中各自生效。取消整类时 `text_id` 为 `null`。局部覆盖或声明冲突可产生 `unknown`，保留来源但不代选文字。快照超出预算时返回 `history` 行、`omitted` 状态和条目数。用 `source` 中的记录、NAL 编号和 RBSP 字节位置回查原文和语言标签。摘要不展开翻译文本，在 `query pictures` 和 `query displays` 中，`vvc_text_updates` 是本地更新数量，`vvc_text_descriptions` 给出显示时的条目统计。标签 URI 保留原始拼写，遵照 [RFC 4151 §3](https://www.rfc-editor.org/rfc/rfc4151.html#section-3) 接受未来的命名方式。
 
 **对象标注。** `yams-probe query annotations input.vvc` 按产生画面的记录筛选、分页，列出有效的遮罩平面（`mask_plane`）、遮罩（`mask`）、标签编号（`label`）和对象（`object`）。标签定义、对象引用的标签和边界框可分别追溯到不同的消息。用 `source` 中的 `record`、`unit_id`、`rbsp_byte` 定位消息，`update` 是消息内从 0 起的更新序号。边界框保留原始值，横纵坐标和尺寸分别乘 `SubWidthC`、`SubHeightC` 可换算为亮度样本。可选的 `partial` 和 `confidence` 也保留码流值。查询不展开标签文本。

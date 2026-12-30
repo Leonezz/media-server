@@ -1,24 +1,12 @@
 //! H.274 §8.35. Keep the carrier in original coordinates. The decoder's
 //! ordered view contains keys and signalled counts, never translated strings.
 
-use super::{VvcPictureId, VvcPictureMetadata, VvcSeiSource};
+use super::{VvcPictureId, VvcPictureMetadata, VvcSeiSource, VvcTextUpdate};
 use crate::ingest::elementary::{AssemblyIndex, FrameSyntax};
-use codec_vvc::{
-    access::VvcTextDescriptionUpdate,
-    output::{VvcTextDescriptionEntry, VvcTextDescriptionsOutput},
-};
+use codec_vvc::output::{VvcTextDescriptionEntry, VvcTextDescriptionsOutput};
 use std::sync::Arc;
 
 type Output = VvcTextDescriptionsOutput<VvcPictureId>;
-type Updates = Arc<[VvcTextUpdate]>;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VvcTextUpdate {
-    /// Local NAL and RBSP coordinates in the physical or selected AU.
-    pub declaration: VvcTextDescriptionUpdate,
-    /// Original location, including when C.6 promoted a nested message.
-    pub source: Option<VvcSeiSource>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VvcTextRelease {
@@ -29,82 +17,10 @@ pub enum VvcTextRelease {
     Omitted { count: usize },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(in crate::ingest::elementary) struct TextGroups {
-    physical: Updates,
-    selected: Updates,
-    released: Option<VvcTextRelease>,
-}
-
-impl TextGroups {
-    fn capture(
-        updates: impl Iterator<Item = VvcTextDescriptionUpdate>,
-        origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
-    ) -> Updates {
-        let mut records: Vec<_> = updates
-            .map(|declaration| VvcTextUpdate {
-                source: origin((declaration.nal, declaration.rbsp_offset)),
-                declaration,
-            })
-            .collect();
-        // The codec groups by purpose and ID. Source lookup uses the
-        // selected message position even for a purpose-wide cancellation.
-        records.sort_unstable_by_key(VvcTextUpdate::position);
-        records.into()
-    }
-
-    pub(super) fn physical(
-        updates: impl ExactSizeIterator<Item = VvcTextDescriptionUpdate>,
-        origin: impl Fn((usize, u32)) -> VvcSeiSource,
-    ) -> Option<Box<Self>> {
-        (updates.len() != 0).then(|| {
-            let physical = Self::capture(updates, |at| Some(origin(at)));
-            Box::new(Self {
-                selected: physical.clone(),
-                physical,
-                released: None,
-            })
-        })
-    }
-
-    pub(in crate::ingest::elementary) fn select(
-        metadata: &mut Option<Arc<VvcPictureMetadata>>,
-        updates: impl ExactSizeIterator<Item = VvcTextDescriptionUpdate>,
-        origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
-    ) {
-        if updates.len() == 0 && metadata.as_ref().is_none_or(|m| m.text.is_none()) {
-            return;
-        }
-        let groups = Arc::make_mut(metadata.get_or_insert_with(Default::default))
-            .text
-            .get_or_insert_with(Default::default);
-        let selected = Self::capture(updates, origin);
-        if selected != groups.physical {
-            groups.selected = selected;
-        }
-    }
-}
-
-impl VvcTextUpdate {
-    fn position(&self) -> (usize, u32) {
-        (self.declaration.nal, self.declaration.rbsp_offset)
-    }
-}
-
 impl VvcPictureMetadata {
-    /// Physical updates in this AU, including filtered and partial messages.
-    pub fn text_description_updates(&self) -> &[VvcTextUpdate] {
-        self.text.as_ref().map_or(&[], |g| &g.physical)
-    }
-
-    /// Selected updates retain the original source after sub-bitstream extraction.
-    pub fn selected_text_updates(&self) -> &[VvcTextUpdate] {
-        self.text.as_ref().map_or(&[], |g| &g.selected)
-    }
-
     /// Effective text keys at this picture's release in output order.
     pub fn text_descriptions(&self) -> Option<&VvcTextRelease> {
-        self.text.as_ref()?.released.as_ref()
+        self.text.as_deref()
     }
 }
 
@@ -144,7 +60,7 @@ impl AssemblyIndex {
             .get_or_insert_with(Default::default)
             .retain(layer.spatial, view);
         let metadata = self.vvc_metadata_at(frame);
-        metadata.text.get_or_insert_with(Default::default).released = Some(release);
+        metadata.text = Some(Box::new(release));
     }
 
     /// Resolve the actual declaration, even when a different PU carried it

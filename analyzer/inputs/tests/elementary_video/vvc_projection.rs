@@ -1256,3 +1256,50 @@ fn a_persistent_packed_region_that_outgrows_its_picture_points_to_the_old_messag
         }
     }
 }
+
+#[test]
+fn processing_orders_retain_original_coordinates_when_promoted_or_excluded() {
+    use analyzer_inputs::ingest::elementary::{VvcProcessingUpdateKind, VvcSeiSource};
+    // H.274 V4 processing order 7, nested for OLS 0 only.
+    let sei = prefix_sei(&[&[133, 13, 0x30, 213, 10, 7, 128, 3, 1, 38, 0, 129, 32, 1, 64]]);
+    let raw = [&BOTH[..210], &sei, &BOTH[210..]].concat();
+    let origin = VvcSeiSource {
+        unit: SubUnitId(7),
+        rbsp_byte: 5,
+    };
+    for point in ["0:0", "1:0"] {
+        let s = selected(point)
+            .open_source(
+                ByteSource::from_bytes("processing.vvc", raw.clone().into()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        assert_eq!(assemblies(&s).unwrap().frames().len(), 3);
+        let facts = metadata(&s, 0);
+        let [update] = facts.processing_updates() else {
+            panic!("expected original order")
+        };
+        assert_eq!(update.source, Some(origin));
+        assert_eq!(
+            (update.declaration.nal, update.declaration.rbsp_offset),
+            (7, 5)
+        );
+        assert_eq!(
+            update.declaration.kind,
+            VvcProcessingUpdateKind::Order {
+                po_id: 7,
+                ignored: false
+            }
+        );
+        if point == "0:0" {
+            let [chosen] = facts.selected_processing_updates() else {
+                panic!("expected promoted order")
+            };
+            assert_eq!(chosen.source, Some(origin));
+            assert_eq!(chosen.declaration.rbsp_offset, 2);
+            assert_eq!(chosen.declaration.kind, update.declaration.kind);
+        } else {
+            assert!(facts.selected_processing_updates().is_empty());
+        }
+    }
+}

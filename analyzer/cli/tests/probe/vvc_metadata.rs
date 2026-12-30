@@ -1523,3 +1523,70 @@ fn vvc_packed_regions_follow_the_output_picture_and_the_signalling_record() {
         }
     }
 }
+
+#[test]
+fn vvc_processing_orders_page_by_picture_without_implying_a_selected_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("processing.vvc");
+    let path = file.to_str().unwrap();
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    // The child CLLI (400, 200) is inside a PON. It is not an ordinary
+    // picture property. These two syntax elements share a single carrier.
+    let mut sei = [
+        0, 0, 0, 1, 0, 0xb9, 213, 10, 7, 128, 3, 1, 38, 0, 129, 32, 1, 64, 214, 10, 0, 7, 0, 1,
+        144, 4, 1, 144, 0, 200, 0x80,
+    ];
+    let write =
+        |sei: &[u8]| std::fs::write(&file, [&stream[..386], sei, &stream[386..]].concat()).unwrap();
+    write(&sei);
+    let pictures = report(&["query", "pictures", path]);
+    let pics = &pictures["data"]["rows"];
+    assert_eq!(pics[0]["vvc_processing_updates"], 2);
+    assert!(pics[1].get("vvc_processing_updates").is_none());
+    let page = |n: &str| {
+        report(&[
+            "query",
+            "processing-orders",
+            path,
+            "--limit",
+            "1",
+            "--cursor",
+            n,
+        ])
+    };
+    let head = page("0");
+    assert_eq!(head["data"]["next_cursor"], 1);
+    let first = &head["data"]["rows"][0];
+    assert_eq!(first["view"], "both");
+    assert_eq!(first["picture"], 0);
+    assert_eq!(first["record"], pics[0]["record"]);
+    assert_eq!(first["kind"], "order");
+    assert_eq!(first["po_id"], 7);
+    assert_eq!(first["ignored"], false);
+    assert_eq!(first["whole_picture"], true);
+    assert_eq!(
+        first["source"],
+        json!({"unit_id":6,"record":6,"rbsp_byte":2})
+    );
+    let tail = page("1");
+    assert_eq!(tail["data"]["next_cursor"], Value::Null);
+    let second = &tail["data"]["rows"][0];
+    assert_eq!(second["kind"], "nesting");
+    assert_eq!(second["source"]["rbsp_byte"], 14);
+    assert!(second.get("po_id").is_none());
+    assert_eq!(page(&usize::MAX.to_string())["data"]["rows"], json!([]));
+    let request =
+        json!({"id":"spo","command":"query.processing-orders","record":pics[0]["record"]});
+    let output = super::plan::from_stdin(&["run", path, "--stdio"], format!("{request}\n"), 0);
+    let response: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(response["result"]["data"]["rows"], json!([first, second]));
+    // VTM 24 writes a different payload-type width. Retain the source,
+    // but do not invent a valid order ID from the unreadable declaration.
+    sei[8..18].copy_from_slice(&[7, 128, 3, 0, 147, 0, 64, 72, 0, 80]);
+    write(&sei);
+    let old = page("0");
+    let invalid = &old["data"]["rows"][0];
+    assert_eq!(invalid["kind"], "invalid_order");
+    assert!(invalid.get("po_id").is_none());
+    assert_eq!(invalid["source"], first["source"]);
+}

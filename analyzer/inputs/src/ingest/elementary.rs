@@ -34,6 +34,7 @@ mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
 pub use codec_h26x::{VvcConstituentFrame, VvcTextOperation, VvcTextPurpose};
+pub use codec_vvc::access::VvcProcessingUpdateKind;
 pub use codec_vvc::access::{VvcColourTransformState, VvcColourVolumeStatus};
 pub use codec_vvc::output::{
     VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFilmGrainState, VvcMaskState,
@@ -42,8 +43,8 @@ pub use codec_vvc::output::{
 pub use vvc_metadata::{
     VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcColourTransform, VvcDepth,
     VvcOmnidirectionalPresentation, VvcOptimization, VvcPacking, VvcPictureMetadata,
-    VvcPresentation, VvcSeiSource, VvcSequenceMetadata, VvcTextRelease, VvcTextUpdate,
-    VvcVuiAspectRatio,
+    VvcPresentation, VvcProcessingDeclaration, VvcSeiSource, VvcSequenceMetadata, VvcTextRelease,
+    VvcTextUpdate, VvcVuiAspectRatio,
 };
 pub use vvc_projection::VvcProjection;
 

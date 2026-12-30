@@ -537,6 +537,15 @@ configuration. A citation alone says nothing about which checks ran.
   even if a later unit or end-of-stream triggered output. The paginated
   `query annotations` view follows separate origins for a label definition,
   an object's label assignment and its bounding box.
+- **VVC processing orders.** `query processing-orders` compares physical
+  and extracted SPO and PON declarations at each producer. Both views
+  share the same index until C.6 changes a declaration or its coordinates.
+  The original unit and RBSP offset remain available after promotion.
+  The codec counts ignored and partial records against the AU target
+  budget. It bounds expanded comparisons and retained history separately
+  so one container can address all 256 orders with 256 nested messages
+  and up to 128 entries per order. The analyzer does
+  not select a processing chain or apply a nested effect to the picture.
 - **VVC text and image metadata.** `query text-descriptions` lists local
   updates and effective (purpose, ID) pairs by producer. The selected
   declaration resolves back to its original NAL and RBSP offset, including
