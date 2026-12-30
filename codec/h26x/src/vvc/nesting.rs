@@ -327,7 +327,7 @@ impl VvcScalableNesting {
         c: &mut SeiReader<'_>,
         placement: VvcSei,
         nal_layer_id: Option<u8>,
-        timing: Option<super::picture_timing::Lookup<'_>>,
+        timing: Option<super::Lookup<'_>>,
     ) -> WireCodecResult<Self> {
         let (targets, subpictures, count) = Self::header(c, nal_layer_id)?;
         let start = c.logical_bits_read() / 8;

@@ -1,9 +1,9 @@
-//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.15, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.31.2, 8.32.2, 8.33.2, 8.34.2 and 8.35.2.
+//! H.274 §§3.47, 8.5.2, 8.6.2, 8.14.2, 8.15, 8.16.2, 8.17.2, 8.23.2, 8.25.2, 8.31.2, 8.32.2, 8.33.2, 8.34.2, 8.35.2 and 8.36.1.2.
 //! Field pairs, display metadata and object identities share a CLVS.
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
     VvcFilmGrainOutput, VvcFilmGrainState, VvcFramePackingOutput, VvcOrderSignal, VvcOutputBatch,
-    VvcSeiSource, masks, neural, omni, packed, phase, text,
+    VvcSeiSource, face, masks, neural, omni, packed, phase, text,
 };
 use crate::{
     VvcLayerId,
@@ -297,6 +297,7 @@ struct Clvs<T> {
     transforms: Option<(T, TransformGroup)>,
     text: Option<text::History<T>>,
     neural: Option<Box<neural::History<T>>>,
+    face: face::History<T>,
     grain: Persistent<T, VvcFilmGrainState>,
     volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
@@ -320,6 +321,7 @@ pub(super) struct Queued {
     packed: packed::Queued,
     transforms: Option<TransformGroup>,
     text: Option<crate::access::TextGroup>,
+    face: face::Queued,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
     volume_status: VvcColourVolumeStatus,
     volume: Option<(usize, u32, VvcDisplayState<VvcContentColourVolume>)>,
@@ -350,6 +352,7 @@ pub(super) struct Histories<T> {
     phase_entries: usize,
     text: text::Budget,
     neural: neural::Budget,
+    face: face::Budget,
     budget: masks::Budget,
 }
 
@@ -362,6 +365,7 @@ impl<T> Default for Histories<T> {
             phase_entries: 0,
             text: text::Budget::default(),
             neural: neural::Budget::default(),
+            face: face::Budget::default(),
             budget: masks::Budget::default(),
         }
     }
@@ -440,6 +444,7 @@ impl<T: Copy> Histories<T> {
                     transforms: None,
                     text: None,
                     neural: None,
+                    face: face::History::default(),
                     packing: Packing {
                         active: Persistent(None),
                         previous: None,
@@ -489,12 +494,14 @@ impl<T: Copy> Histories<T> {
         let slot = self.slot(layer);
         let clvs = self.slots[slot].as_mut().expect("active CLVS");
         self.neural.queue(&mut clvs.neural, input, id, poc, true)?;
+        let face = self.face.queue(&mut clvs.face, input)?;
         clvs.queued += 1;
         Ok(Queued {
             slot,
             signal,
             packing: input.packing,
             text: input.text.cloned(),
+            face,
             omni: omni::Queued::capture(input.omni, &mut self.omni_ordinal),
             packed: packed::Queued::capture(layer, input),
             transforms: input.transforms.cloned(),
@@ -531,6 +538,7 @@ impl<T: Copy> Histories<T> {
             packed,
             transforms,
             text,
+            face,
             grain,
             volume_status,
             volume,
@@ -557,6 +565,8 @@ impl<T: Copy> Histories<T> {
         clvs.previous = clvs.previous.release(id, signal)?;
         self.neural
             .release(&mut clvs.neural, id, poc, &mut batch.neural_filters)?;
+        self.face
+            .release(&mut clvs.face, id, face, &mut batch.face_video)?;
         packed.release(
             id,
             group,
@@ -717,6 +727,7 @@ impl<T: Copy> Histories<T> {
         clvs.previous.close()?;
         self.text.retire(clvs.text);
         self.neural.retire(clvs.neural);
+        self.face.retire(clvs.face);
         if let Some(history) = clvs.phase {
             self.phase_entries -= history.len();
         }
@@ -738,6 +749,7 @@ impl<T: Copy> Histories<T> {
         self.phase_entries = 0;
         self.text = text::Budget::default();
         self.neural = neural::Budget::default();
+        self.face = face::Budget::default();
         self.budget = masks::Budget::default();
         Ok(())
     }

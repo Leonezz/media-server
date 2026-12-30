@@ -18,6 +18,8 @@ pub(super) mod signed_content;
 use signed_content::{
     VvcSignedContentInitialization, VvcSignedContentSelection, VvcSignedContentVerification,
 };
+pub(super) mod face;
+use face::{VvcGenerativeEnhancementFaceVideo, VvcGenerativeFaceVideo};
 pub(super) mod neural;
 use neural::{VvcNeuralFilterActivation, VvcNeuralFilterCharacteristics};
 pub(super) mod processing_nesting;
@@ -133,6 +135,7 @@ pub struct VvcSeiMessages {
     processing: Option<Box<processing_nesting::Index>>,
     neural: Option<Box<neural::Index>>,
     signed_content: Option<Box<signed_content::Index>>,
+    face_video: Option<Box<face::Index>>,
     omitted_pri: Option<Box<packed_regions::Omitted>>,
     omitted_picture_signals: Vec<(u32, repetition::PictureSignal)>,
     // Keep fixed arrays out of the much smaller scalar update table.
@@ -150,14 +153,23 @@ pub struct VvcSeiMessages {
     fillers: [Option<(SeiPayload, u32)>; 2],
 }
 
+// PT and DUI may be nested. GFV and GEFV are direct suffix messages.
+// Keep both lookups on the same reader so layer/TID remain authoritative.
+#[derive(Clone, Copy)]
+struct Lookup<'a> {
+    temporal_id: u8,
+    resolve: &'a dyn Fn(u32) -> Option<VvcTimingLayout>,
+    face: &'a dyn Fn(u32) -> Option<face::Candidate>,
+}
+
 struct ReadState<'a> {
-    timing: Option<picture_timing::Lookup<'a>>,
+    timing: Option<Lookup<'a>>,
     budget: usize,
     prefixes: manifest::Composition,
 }
 
 impl<'a> ReadState<'a> {
-    fn new(timing: Option<picture_timing::Lookup<'a>>) -> Self {
+    fn new(timing: Option<Lookup<'a>>) -> Self {
         Self {
             timing,
             budget: MAX_SEI_DETAIL_HEAP_BYTES,
@@ -244,6 +256,10 @@ impl VvcSeiMessages {
                 .signed_content
                 .as_deref()
                 .map_or(0, signed_content::Index::heap_bytes)
+            + self
+                .face_video
+                .as_deref()
+                .map_or(0, face::Index::heap_bytes)
             + buffer_bytes(&self.omitted_picture_signals)
             + buffer_bytes(&self.omitted_arrays)
             + self.omitted_depth.as_ref().map_or(0, |d| d.heap_bytes())
@@ -442,6 +458,8 @@ pub enum VvcSeiPayload {
     SignedContentInitialization(Arc<VvcSignedContentInitialization>),
     SignedContentSelection(VvcSignedContentSelection),
     SignedContentVerification(VvcSignedContentVerification),
+    GenerativeFaceVideo(Arc<VvcGenerativeFaceVideo>),
+    GenerativeEnhancementFaceVideo(Arc<VvcGenerativeEnhancementFaceVideo>),
     TextDescriptionInfo(VvcTextDescriptionInfo),
     /// None cancels the previous AI usage restrictions request.
     AiUsageRestrictionsRequest(Option<VvcAiUsageRestrictionsRequest>),
@@ -474,6 +492,13 @@ pub enum VvcSeiIssue {
     Invalid(&'static str),
 }
 
+// Both Arc reference counts precede the aligned value. Count the
+// allocation once, even if a second index shares the same value.
+fn arc_size<T>() -> usize {
+    let counts = 2 * size_of::<usize>();
+    counts.next_multiple_of(align_of::<T>()) + size_of::<T>().next_multiple_of(align_of::<usize>())
+}
+
 fn buffer_bytes<T>(values: &Vec<T>) -> usize {
     values.capacity() * size_of::<T>()
 }
@@ -501,6 +526,8 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
         SeiData::Codec(VvcSeiPayload::MultiviewViewPosition(mvp)) => mvp.view_position.len(),
         SeiData::Codec(VvcSeiPayload::AnnotatedRegions(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ObjectMaskInfo(Some(info))) => info.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::GenerativeFaceVideo(info)) => info.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::GenerativeEnhancementFaceVideo(info)) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::SignedContentInitialization(info)) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::TextDescriptionInfo(info)) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::AiUsageRestrictionsRequest(Some(request))) => {
@@ -588,25 +615,26 @@ impl VvcSei {
         self.read_with_layer(c, field, Some(nal_layer_id), None)
     }
 
-    /// Resolve each direct or nested PT or DUI by the logical start of its
-    /// payload in this NAL's RBSP. Preserve the self-contained DUI index
-    /// even if the applicable BP is unknown or ambiguous.
-    pub fn read_in_layer_with_timing<C: ByteCursor>(
+    /// Resolve PT/DUI or GFV/GEFV from the first logical payload byte
+    /// in this NAL's RBSP. Unresolved fields keep their original ranges.
+    pub fn read_in_layer_with_layouts<C: ByteCursor>(
         self,
         c: &mut C,
         field: FieldSpec,
         nal_layer_id: u8,
         temporal_id: u8,
         resolve: impl Fn(u32) -> Option<VvcTimingLayout>,
+        face: impl Fn(u32) -> Option<(face::VvcFaceVideoSignal, face::VvcFaceVideoPredictor)>,
     ) -> Result<VvcSeiMessages, SeiError> {
         nesting::check_layer(nal_layer_id)?;
         self.read_with_layer(
             c,
             field,
             Some(nal_layer_id),
-            Some(picture_timing::Lookup {
+            Some(Lookup {
                 temporal_id,
                 resolve: &resolve,
+                face: &face,
             }),
         )
     }
@@ -616,7 +644,7 @@ impl VvcSei {
         c: &mut C,
         field: FieldSpec,
         nal_layer_id: Option<u8>,
-        timing: Option<picture_timing::Lookup<'_>>,
+        timing: Option<Lookup<'_>>,
     ) -> Result<VvcSeiMessages, SeiError> {
         check_ebsp_len(c.remaining()).map_err(SeiError::Limit)?;
         let start = c.current_byte_offset() as u32;
@@ -636,7 +664,7 @@ impl VvcSei {
         b: &mut SeiReader<'_>,
         ebsp: &[u8],
         nal_layer_id: Option<u8>,
-        timing: Option<picture_timing::Lookup<'_>>,
+        timing: Option<Lookup<'_>>,
     ) -> Result<VvcSeiMessages, SeiError> {
         let mut messages = VvcSeiMessages::default();
         let mut state = ReadState::new(timing);
@@ -701,8 +729,12 @@ impl VvcSei {
             (Suffix, VvcSignedContentVerification::PAYLOAD_TYPE) => {
                 return VvcPayloadSyntax::SignedContentVerification;
             }
-            (Suffix, 223) => "generative_face_video",
-            (Suffix, 224) => "generative_enhancement_face_video",
+            (Suffix, VvcGenerativeFaceVideo::PAYLOAD_TYPE) => {
+                return VvcPayloadSyntax::GenerativeFaceVideo;
+            }
+            (Suffix, VvcGenerativeEnhancementFaceVideo::PAYLOAD_TYPE) => {
+                return VvcPayloadSyntax::GenerativeEnhancementFaceVideo;
+            }
             (Prefix, VvcImageFormatMetadata::PAYLOAD_TYPE) => {
                 return VvcPayloadSyntax::ImageFormatMetadata;
             }
@@ -718,6 +750,8 @@ enum VvcPayloadSyntax {
     SignedContentInitialization,
     SignedContentSelection,
     SignedContentVerification,
+    GenerativeFaceVideo,
+    GenerativeEnhancementFaceVideo,
     ImageFormatMetadata,
     EncoderOptimizationInfo,
     SourcePictureTimingInfo,
@@ -752,7 +786,7 @@ impl VvcPayloadSyntax {
         c: &mut SeiReader<'_>,
         header: SeiPayload,
         nal_layer_id: Option<u8>,
-        timing: Option<picture_timing::Lookup<'_>>,
+        timing: Option<Lookup<'_>>,
         detail_budget: usize,
     ) -> (SeiMessage<VvcSeiPayload>, WireCodecResult<()>) {
         let start = c.logical_bits_read();
@@ -789,6 +823,10 @@ impl VvcPayloadSyntax {
         match self {
             Self::Prefix(syntax) => syntax.label(),
             Self::TextDescriptionInfo => VvcTextDescriptionInfo::SCHEMA.name(),
+            Self::GenerativeFaceVideo => VvcGenerativeFaceVideo::SCHEMA.name(),
+            Self::GenerativeEnhancementFaceVideo => {
+                VvcGenerativeEnhancementFaceVideo::SCHEMA.name()
+            }
             Self::SignedContentInitialization => VvcSignedContentInitialization::SCHEMA.name(),
             Self::SignedContentSelection => VvcSignedContentSelection::SCHEMA.name(),
             Self::SignedContentVerification => VvcSignedContentVerification::SCHEMA.name(),
@@ -824,7 +862,7 @@ impl VvcPayloadSyntax {
         c: &mut SeiReader<'_>,
         header: SeiPayload,
         nal_layer_id: Option<u8>,
-        timing: Option<picture_timing::Lookup<'_>>,
+        timing: Option<Lookup<'_>>,
         detail_budget: usize,
     ) -> WireCodecResult<(SeiData<VvcSeiPayload>, SeiRemainder)> {
         use SeiRemainder::{Extension, Opaque};
@@ -837,6 +875,41 @@ impl VvcPayloadSyntax {
                     Extension
                 };
                 (SeiData::Codec(value), tail)
+            }
+            Self::GenerativeFaceVideo => {
+                let candidate = timing.and_then(|lookup| (lookup.face)(c.logical_bits_read() / 8));
+                let value = c.scope(VvcGenerativeFaceVideo::SCHEMA.root, |b| {
+                    VvcGenerativeFaceVideo::decode(b, Some(header.size), detail_budget, candidate)
+                })?;
+                let tail = if value.needs_prediction().is_some() {
+                    Opaque
+                } else {
+                    Extension
+                };
+                (
+                    SeiData::Codec(VvcSeiPayload::GenerativeFaceVideo(value)),
+                    tail,
+                )
+            }
+            Self::GenerativeEnhancementFaceVideo => {
+                let candidate = timing.and_then(|lookup| (lookup.face)(c.logical_bits_read() / 8));
+                let value = c.scope(VvcGenerativeEnhancementFaceVideo::SCHEMA.root, |b| {
+                    VvcGenerativeEnhancementFaceVideo::decode(
+                        b,
+                        Some(header.size),
+                        detail_budget,
+                        candidate,
+                    )
+                })?;
+                let tail = if value.needs_prediction().is_some() {
+                    Opaque
+                } else {
+                    Extension
+                };
+                (
+                    SeiData::Codec(VvcSeiPayload::GenerativeEnhancementFaceVideo(value)),
+                    tail,
+                )
             }
             Self::SignedContentInitialization => (
                 SeiData::Codec(VvcSeiPayload::SignedContentInitialization(Arc::new(

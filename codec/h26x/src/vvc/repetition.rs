@@ -896,6 +896,24 @@ impl VvcSeiMessages {
                 pon.entries.len() + pon.pon_target_po_id.len()
             }
             SeiData::Codec(VvcSeiPayload::ProcessingOrder(spo)) => spo.entries.len(),
+            // Bound the number of base descriptors that survive optional
+            // omission. Element values stay in the original message only.
+            SeiData::Codec(VvcSeiPayload::GenerativeFaceVideo(v))
+                if v.gfv_base_pic_flag == Some(true) && !v.ignored() =>
+            {
+                v.matrices
+                    .as_ref()
+                    .and_then(|m| m.layout.as_ref())
+                    .map_or(0, |m| m.types.len())
+            }
+            SeiData::Codec(VvcSeiPayload::GenerativeEnhancementFaceVideo(v))
+                if v.gefv_base_pic_flag == Some(true) && !v.ignored() =>
+            {
+                v.matrices
+                    .as_ref()
+                    .and_then(|m| m.layout.as_ref())
+                    .map_or(0, |m| m.sizes.len())
+            }
             SeiData::Codec(VvcSeiPayload::NeuralFilterCharacteristics(c)) => {
                 c.properties.as_ref().map_or(0, |p| {
                     p.format.input_pictures() + p.format.nnpfc_interpolated_pics.len()
@@ -932,6 +950,7 @@ impl VvcSeiMessages {
         self.index_processing(header, offset, data, omitted);
         self.index_neural(header, offset, data, omitted);
         self.index_signed_content(header, offset, data);
+        self.index_face_video(header, offset, data, omitted);
         self.keep_regions(offset, data, omitted);
         self.keep_omni(offset, data, omitted);
         if omitted {

@@ -4,6 +4,10 @@
 mod alpha;
 mod declarations;
 mod depth;
+mod face;
+pub use face::{
+    VvcFaceVideoAssociation, VvcFaceVideoBaseSource, VvcFaceVideoContext, VvcFaceVideoUpdate,
+};
 mod lighting;
 mod masks;
 mod neural;
@@ -297,6 +301,7 @@ pub(in crate::access) struct CvsNesting {
     processing: processing::History,
     signed: signed::History,
     neural: neural::History,
+    face: face::History,
     region_format: Option<codec_h26x::VvcRegionFormat>,
     packed_formats: packed::Formats,
     ended_layers: u64,
@@ -311,6 +316,7 @@ impl CvsNesting {
         self.transfer.end(layers);
         self.processing.end(layers);
         self.neural.end(layers);
+        self.face.end(layers);
     }
 
     pub(in crate::access) fn begin<'a>(
@@ -356,6 +362,7 @@ impl CvsNesting {
         current.transfer.end(starts);
         current.processing.end(starts);
         current.neural.end(starts);
+        current.face.end(starts);
         let mut single = layers;
         if let Some(counts) = current.counts.as_ref() {
             for (i, &count) in counts.iter().enumerate() {
@@ -573,6 +580,7 @@ pub(in crate::access) struct AuSei<'a> {
     transforms: transforms::Pending,
     processing: processing::Pending,
     neural: neural::Pending,
+    face: face::Pending,
     content: Content,
     pub(in crate::access) drap: DrapTargets,
 }
@@ -650,6 +658,7 @@ impl<'a> AuSei<'a> {
             transforms: transforms::Pending::default(),
             processing: processing::Pending::default(),
             neural: neural::Pending::default(),
+            face: face::Pending::default(),
             content: Content::default(),
             drap: DrapTargets::default(),
         }
@@ -673,6 +682,7 @@ impl<'a> AuSei<'a> {
     ) -> Self {
         self.processing.projected = projected;
         self.neural.projected = projected;
+        self.face.projected = projected;
         pictures.select(self.timing.map, self.layers, point);
         self.timing.pictures = Some(pictures);
         self
@@ -710,6 +720,8 @@ impl<'a> AuSei<'a> {
         }
         let packed = self
             .check_packed(units)
+            .map_err(|(raw, e)| (&units[raw].1, e))?;
+        self.check_face(self.targets.lighting.starts)
             .map_err(|(raw, e)| (&units[raw].1, e))?;
         self.check_neural(self.targets.packing.layers)
             .map_err(|(raw, e)| (&units[raw].1, e))?;
@@ -788,6 +800,7 @@ impl<'a> AuSei<'a> {
             &mut bytes,
         )?;
         self.observe_signed(nal, messages, raw, index)?;
+        self.observe_face(nal, messages, raw, index, &mut bytes)?;
         self.observe_processing(nal, messages, raw, index, &mut bytes)?;
         self.observe_neural(nal, messages, raw, index, &mut bytes)?;
         for (header, offset, mask, ids) in messages.layer_payloads(nal.header().nuh_layer_id.get())

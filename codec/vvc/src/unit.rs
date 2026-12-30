@@ -213,8 +213,9 @@ impl VvcNalUnit {
     }
 
     fn read_payload<C: ByteCursor>(c: &mut C, header: VvcNaluHeader) -> VvcCodecResult<Self> {
-        let (payload, (syntax, unparsed_rbsp_bits)) =
-            Self::bounded_payload(c, |sub| Self::payload_syntax(sub, header, |_| None))?;
+        let (payload, (syntax, unparsed_rbsp_bits)) = Self::bounded_payload(c, |sub| {
+            Self::payload_syntax(sub, header, |_| None, |_| None)
+        })?;
         Ok(Self {
             header,
             payload,
@@ -248,6 +249,12 @@ impl VvcNalUnit {
         c: &mut C,
         header: VvcNaluHeader,
         timing: impl Fn(u32) -> Option<codec_h26x::VvcTimingLayout>,
+        face: impl Fn(
+            u32,
+        ) -> Option<(
+            codec_h26x::VvcFaceVideoSignal,
+            codec_h26x::VvcFaceVideoPredictor,
+        )>,
     ) -> VvcCodecResult<(VvcSyntax, u32)> {
         let f = &Self::F;
         let len = c.remaining();
@@ -287,12 +294,13 @@ impl VvcNalUnit {
                 } else {
                     codec_h26x::VvcSei::Suffix
                 };
-                let messages = placement.read_in_layer_with_timing(
+                let messages = placement.read_in_layer_with_layouts(
                     c,
                     f.payload,
                     header.nuh_layer_id.get(),
                     header.temporal_id(),
                     timing,
+                    face,
                 )?;
                 Ok((VvcSyntax::Sei(messages.into()), 0))
             }

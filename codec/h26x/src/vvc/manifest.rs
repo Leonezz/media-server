@@ -379,7 +379,10 @@ pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecR
     let kind = u32::from(target);
     let placement = if matches!(
         kind,
-        super::nesting::DECODED_PICTURE_HASH | super::VvcSignedContentVerification::PAYLOAD_TYPE
+        super::nesting::DECODED_PICTURE_HASH
+            | super::VvcSignedContentVerification::PAYLOAD_TYPE
+            | super::VvcGenerativeFaceVideo::PAYLOAD_TYPE
+            | super::VvcGenerativeEnhancementFaceVideo::PAYLOAD_TYPE
     ) {
         VvcSei::Suffix
     } else {
@@ -405,6 +408,18 @@ pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecR
         // A prefix is not an activation. Its target can be PON-nested.
         VvcPayloadSyntax::NeuralFilterActivation { .. } => {
             super::VvcNeuralFilterActivation::decode(&mut b, true, 0, |b| b.has_bits(1)).map(drop)
+        }
+        VvcPayloadSyntax::GenerativeFaceVideo => {
+            match super::VvcGenerativeFaceVideo::decode(&mut b, None, 0, None) {
+                Ok(v) if v.needs_prediction().is_some() => return Ok(None),
+                parsed => parsed.map(drop),
+            }
+        }
+        VvcPayloadSyntax::GenerativeEnhancementFaceVideo => {
+            match super::VvcGenerativeEnhancementFaceVideo::decode(&mut b, None, 0, None) {
+                Ok(v) if v.needs_prediction().is_some() => return Ok(None),
+                parsed => parsed.map(drop),
+            }
         }
         VvcPayloadSyntax::SignedContentInitialization => {
             super::VvcSignedContentInitialization::decode(&mut b, 0).map(drop)

@@ -1,5 +1,6 @@
 //! H.274 V4 §8.37. Structure only. No URI is dereferenced, certificate
 //! interpreted, or signature checked. A declaration is never proof of origin.
+use super::arc_size;
 use super::text::{ReadUri, TextCursor, Uri};
 use crate::SeiReader;
 use wire_codec::{
@@ -154,10 +155,12 @@ impl VvcSignedContentInitialization {
         }
     }
 
+    fn fixed_bytes(dependencies: &[Dependencies]) -> usize {
+        arc_size::<Self>() + size_of_val(dependencies)
+    }
+
     pub(super) fn detail_bytes(&self) -> usize {
-        size_of::<Self>()
-            + size_of_val(self.dsci_ref_substream_flag.as_ref())
-            + self.key_source_uri().map_or(0, str::len)
+        Self::fixed_bytes(&self.dsci_ref_substream_flag) + self.key_source_uri().map_or(0, str::len)
     }
 
     pub(super) fn decode(b: &mut impl SignedCursor, budget: usize) -> WireCodecResult<Self> {
@@ -211,9 +214,7 @@ impl VvcSignedContentInitialization {
         let dsci_key_source_uri = b.sei_text(
             f.dsci_key_source_uri,
             ReadUri {
-                budget: budget.saturating_sub(
-                    size_of::<Self>() + size_of_val(dsci_ref_substream_flag.as_ref()),
-                ),
+                budget: budget.saturating_sub(Self::fixed_bytes(&dsci_ref_substream_flag)),
                 applicable: true,
                 invalid_utf8: "invalid UTF-8 in DSCI URI",
                 invalid_uri: "invalid DSCI URI",

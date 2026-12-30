@@ -21,6 +21,8 @@ pub enum VvcNalContext<'a> {
     Sequence(&'a VvcSequenceHeader),
     /// Layouts proven for this exact SEI NAL in its committed AU.
     Timing(&'a VvcTimingContext),
+    /// Direct suffix prediction from a same-layer base in decoding order.
+    FaceVideo(&'a super::VvcFaceVideoContext),
     Picture {
         config: &'a VvcConfig,
         picture_header: Option<&'a VvcPictureHeader>,
@@ -108,7 +110,9 @@ impl VvcInspectedSyntax {
                 _ => (),
             }
             let sequence = match ctx {
-                VvcNalContext::Unresolved | VvcNalContext::Timing(_) => None,
+                VvcNalContext::Unresolved
+                | VvcNalContext::Timing(_)
+                | VvcNalContext::FaceVideo(_) => None,
                 VvcNalContext::Sequence(sequence) => Some(sequence),
                 VvcNalContext::Picture {
                     config,
@@ -142,11 +146,18 @@ impl VvcInspectedSyntax {
                     .map(Self::Pps);
             }
         }
-        let (syntax, unparsed_rbsp_bits) =
-            VvcNalUnit::payload_syntax(c, header, |offset| match ctx {
+        let (syntax, unparsed_rbsp_bits) = VvcNalUnit::payload_syntax(
+            c,
+            header,
+            |offset| match ctx {
                 VvcNalContext::Timing(timing) => timing.resolve(offset),
                 _ => None,
-            })?;
+            },
+            |offset| match ctx {
+                VvcNalContext::FaceVideo(context) => context.resolve(header, offset),
+                _ => None,
+            },
+        )?;
         let missing = match &syntax {
             VvcSyntax::Pps(p) => Some(VvcMissingContext::SequenceParameterSet(
                 p.pps_seq_parameter_set_id,

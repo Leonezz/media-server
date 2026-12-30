@@ -248,7 +248,13 @@ fn truncation_never_consumes_the_next_message_or_grows_to_the_declared_signature
 fn uri_omission_preserves_length_and_validates_through_the_nul() {
     let mut raw = dsci(1, None, false, 0, |_, _| false);
     let start = raw.len() - 17;
-    let budget = MAX_SEI_DETAIL_HEAP_BYTES - size_of::<VvcSignedContentInitialization>();
+    let shared = std::alloc::Layout::new::<[usize; 2]>()
+        .extend(std::alloc::Layout::new::<VvcSignedContentInitialization>())
+        .unwrap()
+        .0
+        .pad_to_align()
+        .size();
+    let budget = MAX_SEI_DETAIL_HEAP_BYTES - shared;
     raw.resize(start + 16, b'x');
     raw.resize(start + budget, b'x');
     raw.push(0);
@@ -259,6 +265,14 @@ fn uri_omission_preserves_length_and_validates_through_the_nul() {
     let (m, tree) = valid(Prefix, &frame_then_transfer(220, &raw));
     assert!(init(&m).key_source_uri().is_none());
     assert_eq!(init(&m).key_source_uri_len() as usize, budget + 1);
+    assert_eq!(detail_bytes(&m.messages[0].data), shared);
+    // The dependency rows are boxed separately from the shared declaration.
+    let full = dsci(1, None, false, 255, |_, _| true);
+    let full = plain(Prefix, &frame_then_transfer(220, &full)).unwrap();
+    assert_eq!(
+        detail_bytes(&full.messages[0].data),
+        shared + 255 * size_of::<[u64; 4]>() + b"urn:example:dsci".len(),
+    );
     assert!(matches!(
         node(&tree, "dsci_key_source_uri").value,
         SyntaxValue::BytesRange { .. }

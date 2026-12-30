@@ -51,6 +51,11 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn timing(&self, index: usize) -> Option<&VvcTimingContext> {
         self.timing.get(index)
     }
+    /// Inherited GFV/GEFV layout for this exact NAL in units().
+    /// Independent of output order, and absent on self-contained payloads.
+    pub fn face_video_context(&self, index: usize) -> Option<&crate::access::VvcFaceVideoContext> {
+        self.targets.face_video_context(index, false)
+    }
 
     /// H.274 §8.19.2 role in the selected CVS.
     pub fn layer_role(&self, layer: VvcLayerId) -> codec_h26x::VvcLayerRole {
@@ -103,6 +108,14 @@ impl<T> VvcLayeredAccessUnit<T> {
         layer: VvcLayerId,
     ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
         self.targets.text_description_updates(layer, false)
+    }
+    /// H.274 §8.36 suffix declarations in decoding order. Each source
+    /// indexes the entire AU in which the message was carried.
+    pub fn face_video_updates(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl Iterator<Item = crate::access::VvcFaceVideoUpdate> + '_ {
+        self.targets.face_video_updates(layer, false)
     }
     /// H.274 §8.37 declarations in this entire AU, in decoding order.
     /// Sources identify syntax only. No signature has been verified.
@@ -258,9 +271,12 @@ impl<T> VvcLayeredAccessUnit<T> {
         pu: VvcPictureUnit<'a, T>,
         geometry: &'a super::MaskGeometry,
     ) -> OutputSignals<'a> {
-        let mut input = self
-            .targets
-            .signals(&pu.entry.picture, &self.units, &self.sdi);
+        let mut input = self.targets.signals(
+            &pu.entry.picture,
+            &self.units,
+            &self.sdi,
+            self.operating_point().highest_tid(),
+        );
         input.alpha_primaries = self.sdi.alpha_primaries(pu.layer_id());
         input.masks.geometry = Some(geometry);
         input
@@ -438,6 +454,13 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
         self.targets
             .text_description_updates(self.layer_id(), false)
+    }
+    /// H.274 §8.36 suffix declarations in decoding order. Each source
+    /// indexes the entire AU in which the message was carried.
+    pub fn face_video_updates(
+        &self,
+    ) -> impl Iterator<Item = crate::access::VvcFaceVideoUpdate> + '_ {
+        self.targets.face_video_updates(self.layer_id(), false)
     }
     /// H.274 §8.37 declarations in this entire AU, in decoding order.
     /// Sources identify syntax only. No signature has been verified.

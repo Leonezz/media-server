@@ -137,7 +137,7 @@ impl Period {
                     {
                         return Err(issue(raw, "invalid first DSCS after VCL"));
                     }
-                    e.signed_selection = self.start.signing;
+                    e.signed_selection = Some(self.start.signing);
                 }
                 Signal::Verification(v) => {
                     let sid = self.stream(raw, u16::from(v.dscv_verification_substream_id))?;

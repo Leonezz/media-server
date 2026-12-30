@@ -31,6 +31,15 @@ pub use vvc::encoder_optimization::{
     VvcEncoderOptimizationInfo, VvcObjectOptimization, VvcOptimizationMethod,
     VvcOptimizationPurpose, VvcPrivacyMethod, VvcProtectedInformation, VvcSpatialResampling,
 };
+pub use vvc::face::{
+    VvcEnhancementMatrices, VvcEnhancementMatrixDelta, VvcEnhancementMatrixElement,
+    VvcEnhancementMatrixLayout, VvcEnhancementMatrixSize, VvcFaceChromaKey,
+    VvcFaceChromaKeyPurpose, VvcFaceKeypoint, VvcFaceKeypointDelta, VvcFaceKeypointLayout,
+    VvcFaceKeypoints, VvcFaceMatrices, VvcFaceMatrixDelta, VvcFaceMatrixDescriptor,
+    VvcFaceMatrixElement, VvcFaceMatrixLayout, VvcFaceMatrixType, VvcFacePointData,
+    VvcFacePrediction, VvcFacePupils, VvcFaceValues, VvcFaceVideoLayout, VvcFaceVideoPredictor,
+    VvcFaceVideoSignal, VvcGenerativeEnhancementFaceVideo, VvcGenerativeFaceVideo, VvcMatrixData,
+};
 pub use vvc::film_grain::{
     VvcFilmGrainBlending, VvcFilmGrainCharacteristics, VvcFilmGrainColour, VvcFilmGrainComponent,
     VvcFilmGrainExtension, VvcFilmGrainInterval, VvcFilmGrainModel, VvcFilmGrainSignal,

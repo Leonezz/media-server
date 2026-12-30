@@ -16,15 +16,22 @@ pub(super) fn inspect_timing(
     resolve: impl Fn(u32) -> Option<VvcTimingLayout>,
 ) -> InspectReport<VvcSeiMessages, SeiError> {
     let mut c = ByteReader::from_slice(ebsp);
-    let ordinary =
-        Prefix.read_in_layer_with_timing(&mut c, Sei::<()>::F.payload_bytes, 0, tid, &resolve);
+    let ordinary = Prefix.read_in_layer_with_layouts(
+        &mut c,
+        Sei::<()>::F.payload_bytes,
+        0,
+        tid,
+        &resolve,
+        |_| None,
+    );
     assert!(c.is_empty());
     let report = inspect_rbsp(Sei::<()>::SCHEMA.root, ebsp, |b| {
         Prefix.read_rbsp(
             b,
             ebsp,
             Some(0),
-            Some(super::super::picture_timing::Lookup {
+            Some(super::super::Lookup {
+                face: &|_| None,
                 temporal_id: tid,
                 resolve: &resolve,
             }),
@@ -383,9 +390,14 @@ fn du_counts_require_both_payload_bits_and_the_inclusive_detail_budget() {
         let ebsp = message(b);
         let mut reader = ByteReader::from_slice(&ebsp);
         let parsed = Prefix
-            .read_in_layer_with_timing(&mut reader, Sei::<()>::F.payload_bytes, 0, 1, |_| {
-                Some(VvcTimingLayout::Picture(layout))
-            })
+            .read_in_layer_with_layouts(
+                &mut reader,
+                Sei::<()>::F.payload_bytes,
+                0,
+                1,
+                |_| Some(VvcTimingLayout::Picture(layout)),
+                |_| None,
+            )
             .unwrap();
         if count == cap {
             let VvcSeiPayload::PictureTiming(pt) = codec(&parsed, 0) else {

@@ -3,6 +3,7 @@ use super::*;
 use codec_h26x::{VvcAuxiliaryId, VvcLayerRole};
 
 mod alpha;
+mod face;
 mod film_grain;
 mod masks;
 mod neural;
@@ -1006,4 +1007,21 @@ fn repeated_declarations_cross_nal_and_nesting_boundaries_before_selection() {
             .is_err()
     );
     assert_eq!(at, Some(slot));
+}
+
+fn suffix(layer: u8, body: &[u8]) -> VvcNalUnit {
+    let mut header = VvcNaluHeader::new(VvcNaluType::SuffixSeiNut);
+    header.nuh_layer_id = VvcLayerId::try_from(layer).unwrap();
+    VvcNalUnit::try_new(
+        header,
+        wire_codec::ebsp::rbsp_vec_to_ebsp_bytes([body, &[0x80]].concat()),
+    )
+    .unwrap()
+}
+
+fn next(reader: &mut VvcAccessUnitAssembler<usize>, units: &[VvcNalUnit]) -> VvcAccessUnit<usize> {
+    for (index, n) in units.iter().enumerate() {
+        assert!(reader.push(n.clone(), index).unwrap().is_none());
+    }
+    reader.finish_access_unit().unwrap().unwrap()
 }

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use wire_codec::{BitCursor, BitRead, RbspByteCursor, WireCodecError, WireCodecResult, WireSchema};
 
-use super::{VvcPayloadSyntax, VvcSei, VvcSeiPayload, detail_bytes, picture_timing};
+use super::{Lookup, VvcPayloadSyntax, VvcSei, VvcSeiPayload, detail_bytes};
 use crate::{Sei, SeiData, SeiMessage, SeiPayload, SeiReader, extended_value};
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -108,7 +108,7 @@ impl VvcProcessingMessage {
         c: &mut SeiReader<'_>,
         placement: VvcSei,
         nal_layer_id: Option<u8>,
-        timing: Option<picture_timing::Lookup<'_>>,
+        timing: Option<Lookup<'_>>,
         left: &mut usize,
     ) -> WireCodecResult<Self> {
         let kind = extended_value(c, SeiPayload::F.kind, &[], Some(placement))?;
@@ -203,7 +203,7 @@ impl VvcProcessingOrderNesting {
         c: &mut SeiReader<'_>,
         placement: VvcSei,
         nal_layer_id: Option<u8>,
-        timing: Option<picture_timing::Lookup<'_>>,
+        timing: Option<Lookup<'_>>,
         budget: usize,
     ) -> WireCodecResult<Arc<Self>> {
         let f = Self::F;

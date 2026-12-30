@@ -8,7 +8,8 @@ pub(crate) use assembler::{
 };
 pub use assembler::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAssemblyPosition, VvcColourTransformState,
-    VvcColourTransformUpdate, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcLighting,
+    VvcColourTransformUpdate, VvcFaceVideoAssociation, VvcFaceVideoBaseSource, VvcFaceVideoContext,
+    VvcFaceVideoUpdate, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcLighting,
     VvcLightingSignal, VvcNeuralUpdate, VvcNeuralUpdateKind, VvcOmnidirectionalSources,
     VvcPictureUnit, VvcProcessingUpdate, VvcProcessingUpdateKind, VvcRandomAccess,
     VvcSignedContentAssociation, VvcSignedContentUpdate, VvcSuffixHistory,

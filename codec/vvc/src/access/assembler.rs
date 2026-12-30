@@ -26,8 +26,9 @@ pub(crate) use repetition::{
     PackedList, TextGroup, TextRecord, TransformGroup,
 };
 pub use repetition::{
-    VvcColourTransformState, VvcColourTransformUpdate, VvcNeuralUpdate, VvcNeuralUpdateKind,
-    VvcProcessingUpdate, VvcProcessingUpdateKind, VvcSignedContentAssociation,
+    VvcColourTransformState, VvcColourTransformUpdate, VvcFaceVideoAssociation,
+    VvcFaceVideoBaseSource, VvcFaceVideoContext, VvcFaceVideoUpdate, VvcNeuralUpdate,
+    VvcNeuralUpdateKind, VvcProcessingUpdate, VvcProcessingUpdateKind, VvcSignedContentAssociation,
     VvcSignedContentUpdate, VvcTextDescriptionUpdate,
 };
 pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};
@@ -505,6 +506,14 @@ impl<T> VvcAccessUnit<T> {
         self.targets
             .text_description_updates(self.picture.header.nuh_layer_id, false)
     }
+    /// H.274 §8.36 suffix declarations in decoding order. Each source
+    /// indexes the entire AU in which the message was carried.
+    pub fn face_video_updates(
+        &self,
+    ) -> impl Iterator<Item = crate::access::VvcFaceVideoUpdate> + '_ {
+        self.targets
+            .face_video_updates(self.picture.header.nuh_layer_id, false)
+    }
     /// H.274 §8.37 declarations in this entire AU, in decoding order.
     /// Sources identify syntax only. No signature has been verified.
     pub fn signed_content_updates(
@@ -670,7 +679,12 @@ impl<T> VvcAccessUnit<T> {
             .source(self.picture.header.nuh_layer_id, false)
     }
     pub(crate) fn output_signals(&self) -> OutputSignals<'_> {
-        self.targets.signals(&self.picture, &self.units, &self.sdi)
+        self.targets.signals(
+            &self.picture,
+            &self.units,
+            &self.sdi,
+            self.operating_point().highest_tid(),
+        )
     }
     /// Effective whole-picture H.274 §8.22.2 declaration, possibly
     /// inherited from a previous AU in the same CLVS.
@@ -691,6 +705,11 @@ impl<T> VvcAccessUnit<T> {
     /// Use the index in this AU's units(), not a source tag or a PU index.
     pub fn timing(&self, index: usize) -> Option<&VvcTimingContext> {
         self.timing.get(index)
+    }
+    /// Inherited GFV/GEFV layout for this exact NAL in units().
+    /// Independent of output order, and absent on self-contained payloads.
+    pub fn face_video_context(&self, index: usize) -> Option<&crate::access::VvcFaceVideoContext> {
+        self.targets.face_video_context(index, false)
     }
 
     pub fn without_sources(self) -> VvcAccessUnit<()> {

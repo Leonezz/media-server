@@ -40,6 +40,16 @@ pub enum VvcNeuralMode {
     Reserved(u8),
 }
 
+impl From<u8> for VvcNeuralMode {
+    fn from(value: u8) -> Self {
+        match value {
+            0 => Self::Inline,
+            1 => Self::Uri,
+            v => Self::Reserved(v),
+        }
+    }
+}
+
 /// UTF-8 validated through the NUL even if no display detail could be retained.
 #[derive(Clone, PartialEq, Eq)]
 pub enum VvcNeuralText {
@@ -55,7 +65,7 @@ impl VvcNeuralText {
             Self::Omitted(len) => *len,
         }
     }
-    fn heap_bytes(&self) -> usize {
+    pub(super) fn heap_bytes(&self) -> usize {
         match self {
             Self::Retained(s) => s.len(),
             Self::Omitted(_) => 0,
@@ -169,11 +179,7 @@ impl VvcNeuralFilterCharacteristics {
         let nnpfc_id = b.try_map_ue(f.nnpfc_id, number)?;
         b.neural_id(nnpfc_id);
         let nnpfc_base_flag = b.bit(f.nnpfc_base_flag)?;
-        let nnpfc_mode_idc = match octet(b, f.nnpfc_mode_idc)? {
-            0 => VvcNeuralMode::Inline,
-            1 => VvcNeuralMode::Uri,
-            v => VvcNeuralMode::Reserved(v),
-        };
+        let nnpfc_mode_idc = VvcNeuralMode::from(octet(b, f.nnpfc_mode_idc)?);
         let (nnpfc_tag_uri, nnpfc_uri) = if nnpfc_mode_idc == VvcNeuralMode::Uri {
             align(b, f.uri_alignment, f.nnpfc_alignment_zero_bit_a)?;
             (
@@ -252,13 +258,17 @@ impl NeuralCursor for SeiReader<'_> {
     }
 }
 
-fn align(b: &mut impl BitCursor, scope: ScopeSpec, field: FieldSpec) -> WireCodecResult<()> {
+pub(super) fn align(
+    b: &mut impl BitCursor,
+    scope: ScopeSpec,
+    field: FieldSpec,
+) -> WireCodecResult<()> {
     let mut i = 0;
     while !b.is_byte_aligned() {
         b.scope_indexed(scope, i, |b| {
             b.try_map_bit(field, |v| {
                 (!v).then_some(())
-                    .ok_or(WireCodecError::InvalidData("nonzero NNPF alignment bit"))
+                    .ok_or(WireCodecError::InvalidData("nonzero network alignment bit"))
             })
         })?;
         i += 1;
@@ -287,7 +297,7 @@ fn octet(b: &mut impl BitCursor, field: FieldSpec) -> WireCodecResult<u8> {
 }
 
 #[derive(Clone, Copy)]
-enum TextKind {
+pub(super) enum TextKind {
     Tag,
     Uri,
     Prompt,
@@ -321,7 +331,7 @@ impl TextField for ReadText {
             b,
             Some(self.budget),
             self.max,
-            "invalid UTF-8 in NNPF text",
+            "invalid UTF-8 in network text",
             |s| {
                 len += s.len() as u32;
                 if let Some(validator) = &mut uri {
@@ -330,7 +340,7 @@ impl TextField for ReadText {
             },
         )?;
         if !valid || uri.is_some_and(|v| !v.finish()) {
-            return Err(WireCodecError::InvalidData("invalid NNPFC URI"));
+            return Err(WireCodecError::InvalidData("invalid network URI"));
         }
         if len == 0 && matches!(self.kind, TextKind::Replacement) {
             return Err(WireCodecError::InvalidData("empty NNPFA prompt update"));
@@ -339,7 +349,7 @@ impl TextField for ReadText {
     }
 }
 
-fn string(
+pub(super) fn string(
     b: &mut impl TextCursor,
     field: FieldSpec,
     kind: TextKind,

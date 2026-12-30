@@ -4,6 +4,7 @@ mod annotated_regions;
 mod colour_transform;
 mod depth;
 mod encoder_optimization;
+mod face;
 mod film_grain;
 mod image_format;
 mod indications;

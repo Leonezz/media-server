@@ -92,12 +92,6 @@ impl TryFrom<&VvcBufferingPeriod> for VvcPictureTimingLayout {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct Lookup<'a> {
-    pub(super) temporal_id: u8,
-    pub(super) resolve: &'a dyn Fn(u32) -> Option<super::VvcTimingLayout>,
-}
-
 /// Location of a PT in the original SEI NAL (after its two-byte NAL header).
 /// The RBSP offset identifies the message even inside scalable nesting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

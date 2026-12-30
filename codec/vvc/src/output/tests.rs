@@ -11,6 +11,7 @@ mod alpha;
 mod display;
 mod drap;
 mod encoder_optimization;
+mod face;
 mod fields;
 mod film_grain;
 mod image_format;

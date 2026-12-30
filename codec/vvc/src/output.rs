@@ -5,6 +5,7 @@ mod alpha;
 mod display;
 mod dpb;
 mod drap;
+mod face;
 mod fields;
 mod film_grain;
 mod layered;
@@ -29,6 +30,7 @@ pub use display::{
     VvcDisplayOutput, VvcDisplayState, VvcEncoderOptimizationOutput, VvcFramePackingOutput,
 };
 use dpb::Dpb;
+pub use face::{VvcFaceVideoOutput, VvcFaceVideoRole};
 pub use fields::VvcColourTransformsOutput;
 pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
@@ -83,6 +85,8 @@ pub enum VvcOrderSignal {
     /// The earlier or current activation whose target does not cover
     /// this output. The logical RBSP payload offset distinguishes IDs.
     NeuralFilter { nal: usize, rbsp_offset: u32 },
+    /// A GFV declaration whose output-order requirement failed.
+    FaceVideo { nal: usize, rbsp_offset: u32 },
 }
 
 /// A bump can diagnose an earlier AU. Carry its exact identity only as
@@ -176,6 +180,9 @@ pub struct VvcOutputBatch<T> {
     /// H.274 §8.28.2.2. Signalled filters and cancellations in release order.
     /// These records do not assert that any model was retrieved or executed.
     pub neural_filters: Vec<VvcNeuralFiltersOutput<T>>,
+    /// One declaration per distinct GFV instance on actual release.
+    /// Does not generate pictures, run models or change the output count.
+    pub face_video: Vec<VvcFaceVideoOutput<T>>,
     /// H.274 §8.6.2. Frame packing in release order, including
     /// cancellation, inheritance and uncertain subpicture coverage.
     /// Does not change output timing or combine the constituent views.
@@ -257,6 +264,7 @@ impl<T> VvcOutputBatch<T> {
             colour_transforms: Vec::new(),
             text_descriptions: Vec::new(),
             neural_filters: Vec::new(),
+            face_video: Vec::new(),
             frame_packing: Vec::new(),
             omnidirectional: Vec::new(),
             packed_regions: Vec::new(),

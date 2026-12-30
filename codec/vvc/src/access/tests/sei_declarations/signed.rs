@@ -26,16 +26,6 @@ fn init(id: u8, implicit: bool, start: bool, signing: bool) -> Vec<u8> {
     vec![220, 8, id, 2, 0x42, flags, b'x', b':', b'z', 0]
 }
 
-fn suffix(layer: u8, body: &[u8]) -> VvcNalUnit {
-    let mut header = VvcNaluHeader::new(VvcNaluType::SuffixSeiNut);
-    header.nuh_layer_id = VvcLayerId::try_from(layer).unwrap();
-    VvcNalUnit::try_new(
-        header,
-        wire_codec::ebsp::rbsp_vec_to_ebsp_bytes([body, &[0x80]].concat()),
-    )
-    .unwrap()
-}
-
 fn group(id: usize, init: Vec<u8>, select: &[u8], verify: &[u8]) -> Vec<VvcNalUnit> {
     let mut u = picture(
         id,
@@ -52,13 +42,6 @@ fn group(id: usize, init: Vec<u8>, select: &[u8], verify: &[u8]) -> Vec<VvcNalUn
         u.push(suffix(0, verify));
     }
     u
-}
-
-fn next(reader: &mut VvcAccessUnitAssembler<usize>, units: &[VvcNalUnit]) -> VvcAccessUnit<usize> {
-    for (index, n) in units.iter().enumerate() {
-        assert!(reader.push(n.clone(), index).unwrap().is_none());
-    }
-    reader.finish_access_unit().unwrap().unwrap()
 }
 
 #[test]
@@ -174,6 +157,124 @@ fn signed_content_selection_repeats_and_suffix_inference_follow_the_active_flags
     let mut late = group(0, a, &[], &verification(7, 0, true));
     late.push(suffix(0, &SELECT));
     assert_eq!(physical(late).err(), Some(9));
+}
+
+#[test]
+fn signed_content_ignored_system_does_not_break_another_systems_selection_prefix() {
+    let mut reserved = init(7, false, true, true);
+    reserved[4..6].copy_from_slice(&[0x65, 0x60]); // retrieval mode 2, signing flag set
+    let valid = init(8, true, true, true);
+    let both = [reserved, valid.clone()].concat();
+    let signed = [221, 2, 8, 0];
+    let leading = [SELECT, signed].concat();
+    // Both prefix and suffix NALs can select multiple systems. The
+    // reserved one does not supply a usable assignment or consume ID 8.
+    let au = physical(group(0, both.clone(), &leading, &leading)).unwrap();
+    let declared = Declared { aus_ago: 0 };
+    assert!(
+        au.signed_content_updates(VvcLayerId::BASE)
+            .map(|u| (u.nal, u.rbsp_offset, u.association))
+            .eq([
+                (1, 2, Ignored),
+                (1, 12, declared),
+                (6, 2, Ignored),
+                (6, 6, declared),
+                (9, 2, Ignored),
+                (9, 6, declared),
+            ])
+    );
+    // Ignoring one system must not mask an unrelated message or a
+    // known unsigned selection before ID 8.
+    let separated = [&SELECT[..], &[147, 1, 18], &signed].concat();
+    assert_eq!(physical(group(0, both, &separated, &[])).err(), Some(6));
+    for start in [false, true] {
+        let unsigned = [init(7, false, start, false), valid.clone()].concat();
+        assert_eq!(physical(group(0, unsigned, &leading, &[])).err(), Some(6));
+    }
+}
+
+#[test]
+fn signed_content_sparse_idr_does_not_prove_a_source_refresh_au() {
+    let stream =
+        VvcAnnexB::decode_exact(include_bytes!("../../../../tests/vtm-ols.vvc").as_slice())
+            .unwrap();
+    let mut first: Vec<_> = stream.units()[..15].iter().map(|u| u.nal.clone()).collect();
+    let survey: VvcLayerSurvey = first.iter().map(VvcNalUnit::header).collect();
+    let declarations = [
+        prefix(3, SELECT.to_vec()),
+        suffix(3, &verification(7, 0, true)),
+    ];
+    let mut sparse = first[13..].to_vec();
+    sparse.insert(0, declarations[0].clone());
+    sparse.push(declarations[1].clone());
+    first.insert(2, prefix(0, init(7, false, true, true)));
+    let au = physical(first.clone()).unwrap();
+    // The same layer 3 IDR and declarations in a complete refresh AU
+    // require a local initializer, even if layer 3 will be discarded.
+    first.remove(2);
+    first.insert(13, declarations[0].clone());
+    first.push(declarations[1].clone());
+    for index in [0, 1] {
+        let target = VvcOperatingPoint::try_new(index, 0).unwrap();
+        for plan in [
+            survey.select(&au, Some(target), None).unwrap(),
+            VvcIndependentSubBitstream::try_new(
+                &first[2],
+                target,
+                first.iter().map(VvcNalUnit::header),
+            )
+            .unwrap(),
+        ] {
+            let project =
+                |units: &[VvcNalUnit]| plan.extract_au(units.iter().cloned().zip(0..).collect());
+            let kept = project(&sparse).unwrap();
+            assert_eq!(kept.is_empty(), index == 0);
+            if index == 1 {
+                assert_eq!(kept[0].0, declarations[0]);
+                assert_eq!(kept.last().unwrap().0, declarations[1]);
+            }
+            for kind in [
+                VvcNaluType::IdrNLp,
+                VvcNaluType::CraNut,
+                VvcNaluType::GdrNut,
+            ] {
+                // Header-only classification. Neither CRA nor GDR needs
+                // to start a new CVS to require a local initialization.
+                let mut complete = first.clone();
+                for n in &mut complete {
+                    let mut h = n.header();
+                    if h.nal_unit_type.is_vcl() {
+                        h.nal_unit_type = kind;
+                        let mut body = n.payload().to_vec();
+                        if kind == VvcNaluType::GdrNut {
+                            body[0] |= 0x10; // embedded ph_gdr_pic_flag
+                        }
+                        *n = VvcNalUnit::try_new(h, body.into()).unwrap();
+                    }
+                }
+                assert!(matches!(
+                    project(&complete),
+                    Err(VvcCodecError::InvalidPicture {
+                        reason: "signed content without DSCI in refresh AU",
+                    })
+                ));
+            }
+            let mut mixed = first.clone();
+            // Layer 0 TRAIL and layer 3 IDR do not form an IRAP AU.
+            mixed[7] = stream.units()[16].nal.clone();
+            assert!(project(&mixed).is_ok());
+            mixed[7] = first[7].clone();
+            let mut h = mixed[7].header();
+            h.nal_unit_type = VvcNaluType::IdrWRadl;
+            mixed[7] = VvcNalUnit::try_new(h, mixed[7].payload().clone()).unwrap();
+            assert!(matches!(
+                project(&mixed),
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "different NAL types in a refresh AU",
+                })
+            ));
+        }
+    }
 }
 
 #[test]

@@ -112,6 +112,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn timing(&self, index: usize) -> Option<&VvcTimingContext> {
         self.timing.get(index)
     }
+    /// Inherited GFV/GEFV layout for this exact NAL in units().
+    /// Independent of output order, and absent on self-contained payloads.
+    pub fn face_video_context(&self, index: usize) -> Option<&crate::access::VvcFaceVideoContext> {
+        self.targets.face_video_context(index, true)
+    }
 
     /// Layer role from this source CVS, even if the SDI is dropped by extraction.
     pub fn layer_role(&self, layer: VvcLayerId) -> codec_h26x::VvcLayerRole {
@@ -168,6 +173,14 @@ impl<T> VvcPhysicalAccessUnit<T> {
         layer: VvcLayerId,
     ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
         self.targets.text_description_updates(layer, true)
+    }
+    /// H.274 §8.36 suffix declarations in decoding order. Each source
+    /// indexes the entire AU in which the message was carried.
+    pub fn face_video_updates(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl Iterator<Item = crate::access::VvcFaceVideoUpdate> + '_ {
+        self.targets.face_video_updates(layer, true)
     }
     /// H.274 §8.37 declarations in this entire AU, in decoding order.
     /// Sources identify syntax only. No signature has been verified.

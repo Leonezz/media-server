@@ -28,6 +28,7 @@ pub(crate) struct OutputSignals<'a> {
     pub transforms: Option<&'a super::TransformGroup>,
     pub text: Option<&'a super::TextGroup>,
     pub neural: Option<super::neural::NeuralInput<'a>>,
+    pub face: super::face::Input<'a>,
     pub omni: OmniInput<'a>,
     pub packed_regions: Option<super::PackedInput<'a>>,
     pub packed_list: Option<super::PackedList>,
@@ -70,6 +71,7 @@ pub(in crate::access) struct PictureTargets {
     pub(super) transforms: super::transforms::Groups,
     pub(super) processing: super::processing::Updates,
     pub(super) signed: super::signed::Updates,
+    pub(super) face: super::face::Updates,
     pub(super) neural: super::neural::Updates,
     pub(super) omni: Option<Box<super::omni::OmniTargets>>,
     pub(in crate::access) lighting: super::lighting::Lighting,
@@ -122,6 +124,7 @@ impl PictureTargets {
             transforms: super::transforms::Groups::default(),
             processing: super::processing::Updates::default(),
             signed: super::signed::Updates::default(),
+            face: super::face::Updates::default(),
             neural: super::neural::Updates::default(),
             omni: None,
             lighting: super::lighting::Lighting::new(present),
@@ -171,6 +174,7 @@ impl PictureTargets {
             + self.transforms.heap_bytes()
             + self.processing.heap_bytes()
             + self.signed.heap_bytes()
+            + self.face.heap_bytes()
             + self.neural.heap_bytes()
             + self.omni.as_ref().map_or(0, |signals| signals.heap_bytes())
             + self.packing.retained_heap_bytes()
@@ -317,6 +321,7 @@ impl PictureTargets {
         picture: &super::super::Picture,
         units: &'a [(VvcNalUnit, T)],
         sdi: &'a SdiBinding,
+        highest_tid: u8,
     ) -> OutputSignals<'a> {
         let config = &picture.config;
         let layer = config.layer_id();
@@ -339,6 +344,10 @@ impl PictureTargets {
             packed_grid: Some(super::PackedGrid::from(config)),
             text: self.text.get(layer),
             neural: self.neural_input(layer),
+            face: self.face_input(
+                layer,
+                highest_tid < config.sequence().prefix.sps_max_sublayers_minus1,
+            ),
             omni,
             packing: self.packing.local(layer),
             source_timing: self.source_timing.local(layer),

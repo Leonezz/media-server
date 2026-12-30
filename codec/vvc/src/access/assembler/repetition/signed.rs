@@ -40,7 +40,9 @@ struct Event {
     layers: u64,
     whole: u64,
     association: VvcSignedContentAssociation,
-    signed_selection: bool,
+    // Known independently of the period start: a first capture can
+    // include a continuation DSCI with a definitive signing flag.
+    signed_selection: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -202,7 +204,7 @@ impl AuSei<'_> {
                     layers
                 },
                 association: VvcSignedContentAssociation::Unknown,
-                signed_selection: false,
+                signed_selection: None,
             });
         }
         Ok(())
@@ -383,7 +385,7 @@ fn check_composition(events: &[Event]) -> Checked<()> {
             if e.ordinal.is_none() {
                 continue;
             }
-            if e.signed_selection {
+            if e.signed_selection == Some(true) {
                 if e.ordinal != Some(possible) {
                     return Err(issue(
                         e.source.raw,
@@ -393,8 +395,11 @@ fn check_composition(events: &[Event]) -> Checked<()> {
                 signed = true;
                 possible += 1;
             } else if matches!(e.signal, Signal::Selection(_) | Signal::InvalidSelection)
-                && e.association == VvcSignedContentAssociation::Unknown
+                && e.signed_selection.is_none()
             {
+                // §8.37.2.2 also ignores the selections of a reserved
+                // retrieval system. They cannot disprove another system's
+                // prefix. A known unsigned selection still ends it.
                 possible += 1;
             }
             verification |= matches!(e.signal, Signal::Verification(_));

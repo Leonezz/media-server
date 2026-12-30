@@ -442,7 +442,8 @@ impl VvcIndependentSubBitstream {
         check_au_size(units.len(), 0)?;
         let mut size = 0;
         let mut previous: Option<VvcNaluHeader> = None;
-        let mut all_idr = true;
+        let mut all_irap = true;
+        let mut uniform = true;
         let mut actual_layers = 0;
         let mut pending_ph = None;
         let mut pending_prefix = None;
@@ -514,8 +515,20 @@ impl VvcIndependentSubBitstream {
                 }
                 continue;
             }
-            // Header-only input cannot prove a delayed GDR.
-            all_idr &= h.nal_unit_type.is_idr();
+            all_irap &= h.nal_unit_type.is_irap();
+            if let Some(old) = previous
+                && old.nal_unit_type != h.nal_unit_type
+            {
+                uniform = false;
+                if old.nuh_layer_id == h.nuh_layer_id
+                    && old.nal_unit_type.is_irap()
+                    && h.nal_unit_type.is_irap()
+                {
+                    return Err(VvcCodecError::picture(
+                        "invalid combination of subpicture NAL types",
+                    ));
+                }
+            }
             contents.observe_vcl(h, false);
             let layer = h.nuh_layer_id;
             actual_layers |= bit(layer);
@@ -573,17 +586,41 @@ impl VvcIndependentSubBitstream {
                 );
             }
         }
-        if previous.is_none() || pending_ph.is_some() || pending_prefix.is_some() {
+        let Some(last) = previous.filter(|_| pending_ph.is_none() && pending_prefix.is_none())
+        else {
             return Err(VvcCodecError::picture("incomplete input AU"));
+        };
+        if let Some(dci) = first_dci {
+            check_non_vcl_header(dci, last.nuh_layer_id, last.temporal_id())?;
         }
-        if let (Some(dci), Some(h)) = (first_dci, previous) {
-            check_non_vcl_header(dci, h.nuh_layer_id, h.temporal_id())?;
+        // §§3.36, 3.56, 3.71 and 7.4.2.2. An IDR PU in a sparse AU
+        // can start a CLVS without proving a new CVS. Without the CVSS
+        // mask, only coverage of every surveyed layer proves completeness.
+        let complete = actual_layers == cvs.unwrap_or(layers);
+        if complete && all_irap && !uniform {
+            return Err(VvcCodecError::picture(
+                "different NAL types in a refresh AU",
+            ));
         }
+        let all_idr = uniform && last.nal_unit_type.is_idr();
+        let starts = complete && all_idr;
+        let source_refresh =
+            complete && (all_irap || (uniform && last.nal_unit_type == VvcNaluType::GdrNut));
         contents.drap.check_whole().map_err(|(_, error)| error)?;
         contents
-            .check_signed_content(units, all_idr, all_idr, self.vps.as_ref(), None, false)
+            .check_signed_content(
+                units,
+                starts,
+                source_refresh,
+                self.vps.as_ref(),
+                None,
+                false,
+            )
             .map_err(|(_, error)| error)?;
         contents.check_packed(units).map_err(|(_, error)| error)?;
+        contents
+            .check_face(if all_idr { actual_layers } else { 0 })
+            .map_err(|(_, error)| error)?;
         contents
             .check_neural(actual_layers)
             .map_err(|(_, error)| error)?;
@@ -594,7 +631,7 @@ impl VvcIndependentSubBitstream {
         // before dropping any NAL. The splitter owns the cross-AU history.
         CvsDeclarations::from_au(
             units,
-            all_idr,
+            starts,
             actual_layers,
             None,
             &mut ActivePictures::Unbound,
