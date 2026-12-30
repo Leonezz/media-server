@@ -479,6 +479,76 @@ pub(super) fn check_source_copy(s: &AnalysisSession, bytes: &[u8]) -> ExportRang
 }
 
 #[test]
+fn adjacent_video_edits_preserve_the_full_and_selected_av2_timelines() {
+    use mp4_adapter::timeline::compute_edit_shift_ns;
+    use mp4_formats::boxes::{EditBox, EditListBox, EditListEntry};
+
+    let keys = [&DUAL[58..102], &DUAL[135..180]].concat();
+    let samples = [&keys[..], &DUAL[182..233], &DUAL[235..]];
+    let mut movie = video_movie(global_config(), &samples);
+    movie.mvhd.timescale = NonZeroU32::new(1000).unwrap();
+    movie.mvhd.duration = 76;
+    let track = &mut movie.tracks[0];
+    track.tkhd.duration = 76;
+    track.mdia.mdhd.timescale = NonZeroU32::new(90_000).unwrap();
+    track.mdia.mdhd.duration = 10_800;
+    let table = &mut track.mdia.minf.stbl;
+    table.stts.entries[0].sample_delta = 3600;
+    table.stss = Some(SyncSampleBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_numbers: vec![NonZeroU32::new(1).unwrap()],
+    });
+    // Trim 20 ms from the first sample and 34 ms from the last. The
+    // join at media time 43 ms falls inside the second sample.
+    track.edts = Some(EditBox {
+        elst: Some(EditListBox {
+            full_header: FullBoxHeader::new(0, 0),
+            entries: [(10, -1), (23, 1800), (43, 3870)]
+                .map(|(segment_duration, media_time)| EditListEntry {
+                    segment_duration,
+                    media_time,
+                    media_rate_integer: 1,
+                    media_rate_fraction: 0,
+                })
+                .to_vec(),
+        }),
+    });
+    assert_eq!(
+        compute_edit_shift_ns(track, movie.mvhd.timescale),
+        -10_000_000
+    );
+    let bytes = super::av2_alpha::file_with_samples(&movie, &[&samples.concat()]);
+    let check = |s: &AnalysisSession, layers: usize, delay: i64| {
+        let ids = sample_ids(s);
+        assert_eq!(ids.len(), 3);
+        for (i, &id) in ids.iter().enumerate() {
+            assert_eq!(s.frame(id).unwrap().duration_ms, Some([20, 40, 6][i]));
+            assert_eq!(
+                s.mp4_record(id).unwrap().clock().unwrap().pts(),
+                i as i128 * 3600
+            );
+        }
+        let events = s.presentation().displays();
+        assert_eq!(events.len(), 3 * layers, "{:?}", s.diagnostics);
+        for (i, display) in events.iter().enumerate() {
+            assert_eq!(
+                s.display_time(display.id).unwrap().checked_micros(),
+                Some(delay + [0, 20_000, 60_000][i / layers])
+            );
+        }
+    };
+    let selected = open(&bytes, Some("31:1:0"), true).unwrap();
+    check(&selected, 3, 10_000);
+    let whole = check_source_copy(&selected, &bytes);
+    let all = open(&bytes, None, false).unwrap();
+    check(&all, 4, 10_000);
+    // A video-only clip rebases the first visible instant to zero.
+    let remuxed = export_sample_bytes(&all, whole).unwrap();
+    check(&open(&remuxed, None, false).unwrap(), 4, 0);
+    check(&open(&remuxed, Some("31:1:0"), true).unwrap(), 3, 0);
+}
+
+#[test]
 fn selected_point_preserves_the_original_movie_including_filtered_samples_and_trailing_moov() {
     let bytes = reordered();
     let normal = open(&bytes, None, false).unwrap();

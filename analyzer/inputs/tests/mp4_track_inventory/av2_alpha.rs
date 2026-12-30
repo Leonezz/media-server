@@ -914,6 +914,7 @@ fn alpha_compares_unrounded_edits_and_preserves_the_display_transform() {
             "{:?}",
             s.diagnostics
         );
+        assert_eq!(s.mp4_av2_preview_alpha(c.id).is_some(), expected);
         let exported = export_sample_bytes(
             &s,
             ExportRange {
@@ -932,8 +933,36 @@ fn alpha_compares_unrounded_edits_and_preserves_the_display_transform() {
                 assert_eq!(track.tkhd.width_fixed, 128 << 16);
             }
         }
+        s
     };
     check(&movie, true);
+    // The auxiliary track divides the same visible interval inside
+    // its only sample. A gap or overlap of half a nanosecond is real.
+    for next in [17_000_001, 17_000_000, 17_000_002] {
+        let mut split = movie.clone();
+        let list = split.tracks[1]
+            .edts
+            .as_mut()
+            .unwrap()
+            .elst
+            .as_mut()
+            .unwrap();
+        list.entries = vec![edit(17_000_001, 0), edit(22_999_999, next)];
+        let exact = next == 17_000_001;
+        let session = check(&split, exact);
+        let mut errors = session
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "MP4_UNSUPPORTED_VIDEO_EDIT");
+        if !exact {
+            let error = errors.next().unwrap();
+            let id = split.tracks[1].tkhd.track_id;
+            assert!(error.detail.starts_with(&format!("Track {id}.")));
+            let init = session.frames.iter().find_map(|f| session.mp4_record(f.id));
+            assert_eq!(error.packet_id, Some(init.unwrap().init));
+        }
+        assert!(errors.next().is_none());
+    }
     // A one-tick empty edit delays only the opacity by half a nanosecond.
     movie.tracks[1]
         .edts

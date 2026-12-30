@@ -284,6 +284,12 @@ fn fragment_init() -> MovieBox {
     movie
 }
 
+fn fragment_header(movie: &MovieBox) -> Vec<u8> {
+    let mut wire = build_mp4(movie, &[]).to_vec();
+    wire[16..20].copy_from_slice(b"av02");
+    wire
+}
+
 fn append_pair(
     wire: &mut Vec<u8>,
     movie: &MovieBox,
@@ -306,6 +312,51 @@ fn append_pair(
 }
 
 #[test]
+fn adjacent_video_edits_allow_an_open_fragment_tail_on_either_member() {
+    use mp4_formats::boxes::{EditBox, EditListBox, EditListEntry};
+
+    for split in [0, 1] {
+        let mut movie = fragment_init();
+        for (i, track) in movie.tracks.iter_mut().enumerate() {
+            assert_eq!(movie.mvhd.timescale, track.mdia.mdhd.timescale);
+            let entries = if i == split {
+                &[(40, 0), (0, 40)][..]
+            } else {
+                &[(0, 0)][..]
+            };
+            track.edts = Some(EditBox {
+                elst: Some(EditListBox {
+                    full_header: FullBoxHeader::new(0, 0),
+                    entries: entries
+                        .iter()
+                        .map(|&(segment_duration, media_time)| EditListEntry {
+                            segment_duration,
+                            media_time,
+                            media_rate_integer: 1,
+                            media_rate_fraction: 0,
+                        })
+                        .collect(),
+                }),
+            });
+        }
+        let mut wire = fragment_header(&movie);
+        for seq in 1..=3 {
+            append_pair(&mut wire, &movie, seq, |_| {});
+        }
+        let s = Inputs::from_bytes("open.mp4", wire.into(), None).unwrap();
+        check(&s, TrackId(1), &[None; 3]);
+        let times: Vec<_> = s
+            .presentation()
+            .displays()
+            .iter()
+            .filter(|e| s.presentation().action(e.trigger).unwrap().track == TrackId(0))
+            .map(|e| s.display_time(e.id).unwrap().checked_micros().unwrap())
+            .collect();
+        assert_eq!(times, [0, 40_000, 80_000]);
+    }
+}
+
+#[test]
 fn sap_sample_groups_keep_fragment_indices_local_to_each_paired_track() {
     use av2_groups::{clip_movie, sap_map};
 
@@ -316,8 +367,7 @@ fn sap_sample_groups_keep_fragment_indices_local_to_each_paired_track() {
         .stbl
         .sgpd
         .push(description(FourCC::SAP, 1));
-    let mut wire = build_mp4(&movie, &[]).to_vec();
-    wire[16..20].copy_from_slice(b"av02");
+    let mut wire = fragment_header(&movie);
     for seq in 1..=3 {
         append_pair(&mut wire, &movie, seq, |mask| {
             if seq == 1 {

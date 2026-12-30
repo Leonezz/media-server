@@ -148,24 +148,33 @@ impl VideoEdit {
             delay,
             start,
             duration,
-        } = MediaInterval::parse(list)?;
+        } = MediaInterval::parse(list, Some((movie_scale, media_scale)))?;
         // §8.6.6.1. A zero-duration final edit may extend through future
         // movie fragments. With mehd the final edit ends at its movie duration.
-        let duration = match (timeline, duration) {
+        let last = list
+            .entries
+            .last()
+            .ok_or(MediaEditError("edit list has no media interval"))?;
+        let prior = duration - last.segment_duration;
+        let duration = match (timeline, last.segment_duration) {
             (MovieTimeline::Fragments, 0) => None,
-            (MovieTimeline::Through(end), _) => Some(
-                end.checked_sub(delay)
-                    .filter(|&ticks| ticks > 0)
-                    .ok_or(MediaEditError("video edit has no media time within mehd"))?,
-            ),
+            (MovieTimeline::Through(end), _) => {
+                // Only the last entry can be adjusted to meet mehd.
+                Some(
+                    end.checked_sub(delay)
+                        .filter(|&ticks| ticks > prior)
+                        .ok_or(MediaEditError("video edit has no media time within mehd"))?,
+                )
+            }
             (MovieTimeline::Flat, 0) => {
                 return Err(MediaEditError(
                     "an open video edit requires a fragmented movie",
                 ));
             }
-            (_, duration) => Some(duration),
+            _ => Some(duration),
         };
-        let end = delay + duration.unwrap_or(0);
+        // Even for an open tail the boundary after the finite prefix must fit.
+        let end = delay + duration.unwrap_or(prior);
         if super::ticks_to_ns(end.into(), movie_scale) > i128::from(u64::MAX) {
             return Err(MediaEditError(
                 "video edit exceeds the nanosecond presentation clock",
@@ -681,6 +690,69 @@ mod tests {
             Unsupported(_)
         ));
         assert!(parse(MovieTimeline::Through(20)).is_err());
+    }
+
+    #[test]
+    fn adjacent_video_edits_require_exact_media_ticks_and_a_finite_prefix() {
+        let parse = |entries: &[(u64, i64)], timeline| {
+            VideoEdit::parse(&list(entries), scale(3), scale(6), None, timeline)
+        };
+        // One movie tick is exactly two media ticks, but is not an
+        // integral number of nanoseconds. Compare before any rounding.
+        let split = [(1, -1), (2, -1), (1, 2), (2, 4), (1, 8)];
+        assert!(MediaInterval::parse(&list(&split), None).is_err());
+        assert!(parse(&split, MovieTimeline::Through(6)).is_err());
+        let open_tail = [(3, -1), (1, 2), (2, 4), (0, 8)];
+        assert!(parse(&open_tail, MovieTimeline::Flat).is_err());
+        assert!(parse(&open_tail, MovieTimeline::Through(6)).is_err());
+        for timeline in [MovieTimeline::Fragments, MovieTimeline::Through(8)] {
+            let open = parse(&open_tail, timeline).unwrap();
+            let single = parse(&[(3, -1), (0, 2)], timeline).unwrap();
+            for dts in [0, 2, 7, 8, 9, 12, 100] {
+                let clock = SampleClock {
+                    timescale: scale(6),
+                    ..sample(dts, 0, 3).clock
+                };
+                assert_eq!(open.sample(clock), single.sample(clock));
+            }
+        }
+        for timeline in [
+            MovieTimeline::Flat,
+            MovieTimeline::Fragments,
+            MovieTimeline::Through(8),
+        ] {
+            let normalized = parse(&split, timeline).unwrap();
+            let single = parse(&[(3, -1), (4, 2)], timeline).unwrap();
+            for dts in 0..12 {
+                let clock = SampleClock {
+                    timescale: scale(6),
+                    ..sample(dts, 0, 3).clock
+                };
+                assert_eq!(normalized.sample(clock), single.sample(clock));
+            }
+            for entries in [
+                &[(1, 2), (2, 3)][..],
+                &[(1, 2), (2, 5)],
+                &[(1, 2), (1, -1), (1, 4)],
+                &[(1, 2), (2, -2)],
+                &[(0, 2), (1, 2)],
+                &[(1, 2), (0, 4), (1, 4)],
+                &[(1, 2), (u64::MAX, 4)],
+            ] {
+                assert!(parse(entries, timeline).is_err(), "{entries:?}");
+            }
+        }
+        // A fractional media tick must not be rounded to the nearest start.
+        assert!(
+            VideoEdit::parse(
+                &list(&[(1, 0), (1, 2)]),
+                scale(3),
+                scale(5),
+                None,
+                MovieTimeline::Flat
+            )
+            .is_err()
+        );
     }
 
     #[test]

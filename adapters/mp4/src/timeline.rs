@@ -6,7 +6,7 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 use codec_common::audio::{AudioCodecCommon, AudioPresentation};
 use media_core::sample::SampleClock;
-use mp4_formats::boxes::{CttsEntries, EditListBox, EditListEntry, HandlerType, TrackBox};
+use mp4_formats::boxes::{CttsEntries, EditListBox, HandlerType, TrackBox};
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
@@ -327,17 +327,40 @@ struct MediaInterval {
 }
 
 impl MediaInterval {
-    fn parse(list: &EditListBox) -> Result<Self, MediaEditError> {
+    fn parse(
+        list: &EditListBox,
+        video_clocks: Option<(NonZeroU32, NonZeroU32)>,
+    ) -> Result<Self, MediaEditError> {
         match list.full_header.flags {
             0 => {}
             1 => return Err(MediaEditError("repeated edit lists are not supported")),
             _ => return Err(MediaEditError("reserved flags in the edit list")),
         }
-        let Some((active, leading)) = list.entries.split_last() else {
+        let Some((last, prefix)) = list.entries.split_last() else {
             return Err(MediaEditError("edit list has no media interval"));
         };
-        if !leading.iter().all(EditListEntry::is_empty) {
-            return Err(MediaEditError("multiple media edits are not supported"));
+        let empty = prefix.iter().take_while(|e| e.is_empty()).count();
+        let (leading, earlier) = prefix.split_at(empty);
+        // ISO/IEC 14496-12 §8.6.6.3. Fold earlier unit-rate video edits into
+        // the final interval only at exact joins, even within a picture.
+        // Compare native ticks before either clock is rounded to nanoseconds.
+        let mut active = last;
+        let mut duration = last.segment_duration;
+        for previous in earlier.iter().rev() {
+            let multiple = MediaEditError("multiple media edits are not supported");
+            let (movie_scale, media_scale) = video_clocks.ok_or(multiple)?;
+            let elapsed = i128::from(active.media_time) - i128::from(previous.media_time);
+            if previous.media_time < 0
+                || previous.segment_duration == 0
+                || elapsed * i128::from(movie_scale.get())
+                    != i128::from(previous.segment_duration) * i128::from(media_scale.get())
+            {
+                return Err(multiple);
+            }
+            duration = duration
+                .checked_add(previous.segment_duration)
+                .ok_or(MediaEditError("edit end exceeds the movie clock"))?;
+            active = previous;
         }
         let start = u64::try_from(active.media_time)
             .map_err(|_| MediaEditError("negative media_time in the last edit is not supported"))?;
@@ -354,7 +377,6 @@ impl MediaInterval {
             .iter()
             .try_fold(0u64, |total, e| total.checked_add(e.segment_duration))
             .ok_or(MediaEditError("edit delay exceeds the movie clock"))?;
-        let duration = active.segment_duration;
         delay
             .checked_add(duration)
             .ok_or(MediaEditError("edit end exceeds the movie clock"))?;
@@ -365,12 +387,17 @@ impl MediaInterval {
         })
     }
 
-    fn from_track(track: &TrackBox) -> Result<Option<Self>, MediaEditError> {
+    fn from_track(track: &TrackBox, movie: NonZeroU32) -> Result<Option<Self>, MediaEditError> {
+        let video_clocks = matches!(
+            track.mdia.hdlr.handler_type,
+            HandlerType::Video | HandlerType::AuxiliaryVideo
+        )
+        .then_some((movie, track.mdia.mdhd.timescale));
         track
             .edts
             .as_ref()
             .and_then(|e| e.elst.as_ref())
-            .map(Self::parse)
+            .map(|list| Self::parse(list, video_clocks))
             .transpose()
     }
 
@@ -387,7 +414,7 @@ fn decoder_clock(track: &TrackBox, movie: NonZeroU32) -> impl Fn(i128) -> i128 {
     let media = track.mdia.mdhd.timescale;
     // Video keeps its transport origin independent of the presentation
     // projection. In particular, do not re-round a normalized video CTS.
-    let (audio, shift) = match MediaInterval::from_track(track) {
+    let (audio, shift) = match MediaInterval::from_track(track, movie) {
         Ok(Some(edit)) if track.mdia.hdlr.handler_type == HandlerType::Audio => (Some(edit), 0),
         Ok(Some(edit)) => (
             None,
@@ -425,7 +452,7 @@ impl PresentationEdit {
         movie_timescale: NonZeroU32,
         decoded_ticks: Option<u64>,
     ) -> Result<Option<Self>, MediaEditError> {
-        let Some(interval) = MediaInterval::from_track(track)? else {
+        let Some(interval) = MediaInterval::from_track(track, movie_timescale)? else {
             return Ok(None);
         };
         let decoded_ticks =
