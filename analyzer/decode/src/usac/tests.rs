@@ -59,13 +59,17 @@ fn contextual_inspection_recovers_the_model_only_inside_the_same_run() {
 #[test]
 fn bad_transition_drops_only_the_history_before_the_next_reset() {
     use crate::audio::expanded_unit;
-    // Both TCX packets align alone. The second wrongly expects FD,
-    // which is detected only when replaying their full syntax history.
+    // Both TCX packets align alone. Ingestion can now detect the
+    // second packet's incorrect FD expectation from the preceding LPD.
     let tcx = &[0xc6, 0x50, 0, 0x30, 0x0f, 0xd8][..];
     let s = file(&[(MONO, &[tcx, LPD, NEXT, FIRST, NEXT])]);
-    for id in [1, 2] {
-        assert!(!s.frame(FrameId(id)).unwrap().is_corrupted);
-    }
+    let damaged: Vec<_> = s
+        .frames
+        .iter()
+        .filter(|f| f.is_corrupted)
+        .map(|f| f.id)
+        .collect();
+    assert_eq!(damaged, [FrameId(2)]);
     let missing = expanded_unit(&s, FrameId(3));
     assert!(
         missing

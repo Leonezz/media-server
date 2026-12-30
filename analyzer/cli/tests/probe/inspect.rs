@@ -1130,7 +1130,10 @@ fn deep_usac_inspection_can_replace_a_failed_cold_pre_roll() {
     let packet = &[
         0xc1, 0x20, 0x20, 0, 0xd1, 0x48, 1, 4, 0x9e, 0x36, 0xd1, 0x94, 0, 0x0c, 3, 0xf6,
     ][..];
-    let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[previous, packet])], None);
+    let next = &[0x23, 0x28, 0, 1, 0, 0xfd, 0x80][..];
+    let source =
+        analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[previous, packet, next])], None);
+    let next_at = source.windows(next.len()).position(|w| w == next).unwrap() * 8;
     let at = source
         .windows(packet.len())
         .position(|w| w == packet)
@@ -1168,6 +1171,14 @@ fn deep_usac_inspection_can_replace_a_failed_cold_pre_roll() {
         ));
         assert_eq!(result["coverage"]["unit_reads"], 1);
     }
+    // A false corruption verdict on record 2 would cut the model here.
+    args[3] = "3";
+    args[5] = "unit";
+    let result = json_status(&args, 0);
+    assert_eq!(result["coverage"]["complete"], true);
+    let rows = result["data"]["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["name"] == "byte_alignment"
+        && r["span"]["media_bits"] == json!([next_at + 50, next_at + 56])));
 }
 
 #[test]
