@@ -297,11 +297,11 @@ pub(super) fn active_with_strp_tails<'a, S, T>(
 }
 
 // §§8.3.2, 8.5.2.11 and 8.5.5.3. Temporal merge and SbCol use
-// slot zero of each list, one native STRP and one scaled ILRP.
-// Other slots can repeat the scaled picture or select a native
-// direct layer. The plan checks ColPic's exact source and field.
+// slot zero of each list, one native STRP and one ILRP. Later
+// slots can repeat either source or select another native picture.
+// The plan checks ColPic's exact source and field.
 // AMVP and weighting use each CU's actual slot (§8.5.6.6.3).
-pub(super) fn mixed_rpr_lists<S, T>(
+pub(super) fn mixed_prediction_lists<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
     refs: &crate::output::VvcSliceReferences<T>,
 ) -> bool {
@@ -314,6 +314,22 @@ pub(super) fn mixed_rpr_lists<S, T>(
         _ => return false,
     };
     let slot = picture.slices()[0].collocated_reference(picture.picture_header());
+    let Some(scale) = direct.scale else {
+        return false;
+    };
+    if scale.constraints_active {
+        if scale.translation.is_some() {
+            return false;
+        }
+    } else if !slot.is_some_and(|(list, index)| {
+        active[list]
+            .get(index)
+            .is_some_and(|r| matches!(r.target, VvcReferenceTarget::ShortTerm(_)))
+    }) {
+        // With only native references, require a same-layer ColPic.
+        // A scaled ILRP in a later slot is excluded below.
+        return false;
+    }
     // §§8.3.6 and 8.5.2.12. Every active STRP contributes to
     // NoBackwardPredFlag. All ILRPs share the AU's POC and LT
     // marking. Layered preflight checks their distinct source IDs.
@@ -330,10 +346,7 @@ pub(super) fn mixed_rpr_lists<S, T>(
                 && super::same_layer_poc(picture.config(), poc, r).is_ok()
                 && r.scale.is_some_and(|s| !s.constraints_active)
         }
-    }) && direct
-        .scale
-        .is_some_and(|s| s.constraints_active && s.translation.is_none())
-        && direct_tools(picture)
+    }) && direct_tools(picture)
         && (slot.is_none() || picture.config().sequence().sps_affine_enabled_flag)
         && super::check_collocated_reference(slot, refs).is_ok()
 }
@@ -413,13 +426,13 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     // and POC. Never share adjusted planes keyed only by POC, or admit
     // a shifted unit-ratio slot alongside a scaled one. With TMVP,
     // §7.4.8 still requires the selected ColPic to be native below.
-    let sampled_pair = pair
-        && matches!(
-            decode.sampling,
-            super::Sampling::PerSample(super::RowSyntax::Walker)
-        );
+    let sampled = matches!(
+        decode.sampling,
+        super::Sampling::PerSample(super::RowSyntax::Walker)
+    );
     let resampled = direct
-        && sampled_pair
+        && pair
+        && sampled
         && batch.references[0]
             .lists
             .iter()
@@ -429,7 +442,10 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                 r.scale
                     .is_some_and(|s| !s.constraints_active || s.translation.is_none())
             });
-    let mixed = local && sampled_pair && mixed_rpr_lists(&pu.coded_picture(), &batch.references[0]);
+    let mixed = local
+        && pair
+        && (sampled || decode.sampling.unshifted())
+        && mixed_prediction_lists(&pu.coded_picture(), &batch.references[0]);
     if multiple && !native && !resampled && !mixed {
         return Err(DecodeError::Unsupported(
             "multiple inter-layer prediction tools",
@@ -578,7 +594,8 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             // §§8.5.2.7 and 8.5.2.11 need the actual reference slots,
             // including prerequisites decoded without a block map. With
             // native geometry the sampler verifies the corrected motion
-            // and leaves the walker's samples intact.
+            // and keeps the walker's prediction when it already incorporates
+            // the selected tools. Affine refinement is checked per list.
             if !decode.sampling.shifts().is_empty() || pu.config().sequence().subpictures.is_some()
             {
                 return Err(DecodeError::Unsupported(if temporal {

@@ -79,7 +79,7 @@ pub(super) struct Sampler<'a> {
     prof_disabled: bool,
     col_slot: Option<(usize, usize)>,
     single_region: bool,
-    mixed_rpr_lists: bool,
+    mixed_prediction_lists: bool,
     chroma_qps: Vec<Vec<i32>>,
     lmcs: Option<Mapping>,
     projected_sbcol: subblock::ProjectedSbCol,
@@ -117,8 +117,8 @@ impl<'a> Sampler<'a> {
             .map(|table| table.build(6 * sps.sps_bitdepth_minus8 as i32))
             .collect();
         let col_slot = slice.collocated_reference(au.picture_header());
-        let mut mixed_rpr_lists = super::layered::mixed_rpr_lists(au, refs);
-        if mixed_rpr_lists && let Some((list, index)) = col_slot {
+        let mut mixed_prediction_lists = super::layered::mixed_prediction_lists(au, refs);
+        if mixed_prediction_lists && let Some((list, index)) = col_slot {
             // §§8.3.3 and 8.5.2.12. The plan bound the native slot and
             // checked ColPic's field. Require the current ILRP marking
             // and either ColPic's own ILRP marking or its verified STRPs.
@@ -143,7 +143,7 @@ impl<'a> Sampler<'a> {
             if matches!(target, VvcReferenceTarget::InterLayer { .. }) && !(current_lt && col_lt) {
                 return Err(DecodeError::InconsistentPicture);
             }
-            mixed_rpr_lists = current_lt && (col_lt || col.native_strps.is_some());
+            mixed_prediction_lists = current_lt && (col_lt || col.native_strps.is_some());
         }
         Ok(Self {
             pictures,
@@ -158,7 +158,7 @@ impl<'a> Sampler<'a> {
             mmvd_fullpel: ph.ph_mmvd_fullpel_only_flag,
             prof_disabled: ph.ph_prof_disabled_flag,
             col_slot,
-            mixed_rpr_lists,
+            mixed_prediction_lists,
             single_region: au.slices().len() == 1
                 && config.picture().tile_count() == 1
                 && seq.subpictures.is_none(),

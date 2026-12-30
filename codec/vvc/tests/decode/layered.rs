@@ -5362,7 +5362,73 @@ fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
 }
 
 #[test]
-fn mixed_ilrps_reject_an_unscaled_leading_slot_or_local_gpm_colpic() {
+fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
+    for (case, hashes) in gpm::MixedGpm::LOCAL_COLPIC_VTM {
+        let temporal = !matches!(case, gpm::MixedGpm::LocalColPic);
+        let single = matches!(case, gpm::MixedGpm::UnscaledTemporal);
+        let aus = without_suffix_sei(&case.chain());
+        let pu = aus[3].pictures().nth(2).unwrap();
+        assert_eq!(
+            pu.slices()[0].collocated_reference(pu.picture_header()),
+            Some((0, 0))
+        );
+        check_resampled_outputs(&aus, hashes, |i, _, top| {
+            let dx = if temporal { 0 } else { -4 };
+            let dy = if single { -4 } else { dx };
+            if i == 2 {
+                // Only the short-term request can use this collocated motion.
+                assert_eq!(
+                    top.subblock_at(32, 32),
+                    Some([direct_vector(1)(24, -28), direct_vector(1)(-24, 28)])
+                );
+            } else if i == 3 {
+                let geo = top.at(16, 16).unwrap();
+                assert!(geo.merge && !geo.skip);
+                assert_eq!(geo.motion, InterMotion::Geometric);
+                assert!(top.subblock_at(16, 16).is_none());
+                let last = |x, y| {
+                    Some(Translation {
+                        ref_idx: 14,
+                        ..direct_vector(3)(x, y).unwrap()
+                    })
+                };
+                for (x, y, expected) in [
+                    (16, 0, [last(-4, -4), last(0, 0)]),
+                    (0, 16, [direct_vector(2)(20, -16), last(0, -4)]),
+                    (32, 32, [last(dx - 4, dy), last(dx, dy + 4)]),
+                ] {
+                    assert_eq!(
+                        top.at(x, y).unwrap().motion,
+                        InterMotion::Translational(expected)
+                    );
+                }
+            } else if i == 4 {
+                // The lookup at (24,24) changes from ILRP L0[14] to STRP L0[0].
+                let (x, y) = if single {
+                    (-7, -7)
+                } else if temporal {
+                    (-7, -10)
+                } else {
+                    (3, -7)
+                };
+                assert_eq!(
+                    top.subblock_at(16, 16),
+                    Some([None, direct_vector(4)(x, y)])
+                );
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([
+                        direct_vector(3)(16, -16),
+                        direct_vector(4)(dx, 0)
+                    ])
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn mixed_ilrps_reject_a_nonleading_scaled_reference_or_an_unscaled_direct_colpic() {
     let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
         .into_iter()
         .map(|(case, _)| {
@@ -5373,9 +5439,9 @@ fn mixed_ilrps_reject_an_unscaled_leading_slot_or_local_gpm_colpic() {
             )
         });
     for (bad, good, reason) in cases.chain([(
-        gpm::MixedGpm::LocalColPic.chain(),
-        gpm::MixedGpm::Horizontal.chain(),
-        "mixed inter-layer temporal MVP mode",
+        gpm::MixedGpm::UnscaledDirectColPic.chain(),
+        gpm::MixedGpm::UnscaledDual.chain(),
+        "multiple inter-layer prediction tools",
     )]) {
         let bad = without_suffix_sei(&bad);
         let good = without_suffix_sei(&good);

@@ -481,7 +481,8 @@ impl Recovery {
                         .filter(|r| r.active)
                         .all(|r| matches!(r.target, VvcReferenceTarget::InterLayer { .. }));
                 if direct
-                    || (refs.collocated.is_some() && super::layered::mixed_rpr_lists(au, refs))
+                    || (refs.collocated.is_some()
+                        && super::layered::mixed_prediction_lists(au, refs))
                 {
                     walker.mark_long_term_reference(batch.poc);
                 }
@@ -812,7 +813,7 @@ impl Recovery {
                     && let [refs] = batch.references.as_slice()
                     && refs.collocated.is_none()
                     && (super::layered::resampled_ilrp_field(au, &batch.references)
-                        || super::layered::mixed_rpr_lists(au, refs))
+                        || super::layered::mixed_prediction_lists(au, refs))
                 {
                     walker.mark_long_term_reference(batch.poc);
                 }

@@ -23,7 +23,7 @@ impl<R: Copy> Temporal<'_, R> {
         &self,
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
-        mixed_rpr_lists: bool,
+        mixed_prediction_lists: bool,
     ) -> Result<Projection> {
         let [n0, a0] = self.motion(0, 0)?;
         let [n1, a1] = self.motion(1, 0)?;
@@ -47,7 +47,7 @@ impl<R: Copy> Temporal<'_, R> {
                 .ok_or(DecodeError::MissingReference)?
                 .constraints_active;
         }
-        if scaled && !mixed_rpr_lists {
+        if scaled && !mixed_prediction_lists {
             return Err(DecodeError::Unsupported("scaled geometric partition"));
         }
         let (a, b) = indices(candidates, geometry.parts).ok_or(DecodeError::Unsupported(

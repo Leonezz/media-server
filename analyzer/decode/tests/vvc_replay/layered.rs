@@ -1374,7 +1374,62 @@ fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_gpm_colpic() {
+fn mixed_gpm_replay_keeps_the_local_colpic_and_both_slot_14_bindings() {
+    for (case, [_, hash]) in gpm::MixedGpm::LOCAL_COLPIC_VTM {
+        let temporal = !matches!(case, gpm::MixedGpm::LocalColPic);
+        let single = matches!(case, gpm::MixedGpm::UnscaledTemporal);
+        let other = if single { 9 } else { 10 };
+        let s = open("local-col-gpm.vvc", ended(&without_hashes(&case.chain())));
+        let frames = assemblies(&s).unwrap().frames();
+        let mv = |id: usize, poc, slot, x, y| spatial_vector(frames[id].record, poc, slot, x, y);
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
+            let dx = if temporal { 0 } else { -4 };
+            let dy = if single { -4 } else { dx };
+            let expected = match i {
+                8 => {
+                    assert_eq!(
+                        units.subblock_at(32, 32).unwrap().vectors,
+                        [mv(5, 1, 0, 24, -28), mv(5, 1, 0, -24, 28)]
+                    );
+                    return;
+                }
+                11 => {
+                    assert_eq!(units.at(16, 16).unwrap().motion, SpatialMotion::Geometric);
+                    assert_eq!(
+                        units.at(0, 16).unwrap().motion,
+                        SpatialMotion::Translational([
+                            mv(8, 2, 0, 20, -16),
+                            mv(other, 3, 14, 0, -4)
+                        ])
+                    );
+                    [mv(9, 3, 14, dx - 4, dy), mv(other, 3, 14, dx, dy + 4)]
+                }
+                14 => {
+                    let (x, y) = if single {
+                        (-7, -7)
+                    } else if temporal {
+                        (-7, -10)
+                    } else {
+                        (3, -7)
+                    };
+                    assert_eq!(
+                        units.subblock_at(16, 16).unwrap().vectors,
+                        [None, mv(12, 4, 0, x, y)]
+                    );
+                    [mv(11, 3, 0, 16, -16), mv(12, 4, 0, dx, 0)]
+                }
+                _ => return,
+            };
+            assert_eq!(
+                units.at(32, 32).unwrap().motion,
+                SpatialMotion::Translational(expected)
+            );
+        });
+    }
+}
+
+#[test]
+fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_direct_colpic() {
     use codec_vvc::decode::DecodeError;
     let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
         .into_iter()
@@ -1383,14 +1438,12 @@ fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_gpm_colpic() 
                 gpm::RepeatedIlrp::NativeFirst.chain(),
                 case.chain(),
                 "mixed or subpicture RPR",
-                "picture.preflight",
             )
         });
-    for (bad, good, reason, stage) in cases.chain([(
-        gpm::MixedGpm::LocalColPic.chain(),
-        gpm::MixedGpm::Horizontal.chain(),
-        "mixed inter-layer temporal MVP mode",
-        "picture.decode",
+    for (bad, good, reason) in cases.chain([(
+        gpm::MixedGpm::UnscaledDirectColPic.chain(),
+        gpm::MixedGpm::UnscaledDual.chain(),
+        "multiple inter-layer prediction tools",
     )]) {
         let bad = without_hashes(&bad);
         let good = without_hashes(&good);
@@ -1405,7 +1458,7 @@ fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_gpm_colpic() 
                 panic!("published a partial AU at PU {i}")
             };
             assert_eq!(missing_prereq.frame_id(), frames[11].record);
-            assert_eq!(missing_prereq.stage(), stage);
+            assert_eq!(missing_prereq.stage(), "picture.preflight");
             assert!(matches!(
                 yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
                 Some(DecodeError::Unsupported(why)) if *why == reason

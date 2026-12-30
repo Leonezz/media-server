@@ -1134,13 +1134,16 @@ fn mixed_references_supported<S, T>(
     let [refs] = batch.references.as_slice() else {
         return false;
     };
-    matches!(sampling, Sampling::PerSample(RowSyntax::Walker))
+    // The layered plan also selects the per-sample walker for
+    // native mixed lists with a same-layer ColPic (§8.5.2.12).
+    let sampled = matches!(sampling, Sampling::PerSample(RowSyntax::Walker));
+    (sampled || sampling.unshifted())
         // §8.5.6.3.3. The backend lifts the integer halo by 14 − BitDepth.
         // The required minimum shift of 2 holds through 12 bits.
         && au.config().sequence().prefix.sample_format
             .is_some_and(|f| f.sps_bitdepth_minus8 <= MAX_PROF_BIT_DEPTH - 8)
-        && (layered::mixed_rpr_lists(au, refs)
-            || (layered::direct_tools(au)
+        && (layered::mixed_prediction_lists(au, refs)
+            || (sampled && layered::direct_tools(au)
                 && refs.lists.iter().flatten().filter(|r| r.active).all(|r| {
                     matches!(r.target, VvcReferenceTarget::InterLayer { .. })
                         && matches!(r.source, VvcReferenceSource::Picture { .. })

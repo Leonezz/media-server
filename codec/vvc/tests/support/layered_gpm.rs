@@ -937,14 +937,19 @@ impl RepeatedIlrp {
 }
 
 // VTM 24.0, OLS 2. POC 3 has a 16x16 GPM merge with luma and
-// joint CbCr residuals. The second partition is always L1[14]
-// (layer 2). The first uses L0[14] (layer 0) or L0[0] (POC 2).
+// joint CbCr residuals. With a local ColPic the same coded pair
+// (0, 1) yields different spatial vectors. Pair (3, 0) selects the
+// temporal vector and a base-layer vector, both from L0.
 #[derive(Clone, Copy)]
 pub enum MixedGpm {
     Horizontal,
     Native,
     Vertical,
     LocalColPic,
+    LocalTemporal,
+    UnscaledTemporal,
+    UnscaledDual,
+    UnscaledDirectColPic,
 }
 
 impl MixedGpm {
@@ -972,31 +977,84 @@ impl MixedGpm {
         ),
     ];
 
+    const UNSCALED_MIDDLE: &str =
+        "ba579d737884b9595ab368c189fbe556cba2ef8783906bb00d541d811d4f8ded";
+
+    pub const LOCAL_COLPIC_VTM: [(Self, [&str; 2]); 4] = [
+        (
+            Self::LocalColPic,
+            [
+                RETAINED_TMVP_HASHES[0],
+                "7bfad32ba4569f05973843ac89dc8af46007adb1179cb9d643ce8c95d312fe36",
+            ],
+        ),
+        (
+            Self::LocalTemporal,
+            [
+                RETAINED_TMVP_HASHES[0],
+                "ed47ddb6153735a158103c85f71ab1bda10f8a2a3cb219cb67f3f538c6590e72",
+            ],
+        ),
+        (
+            Self::UnscaledTemporal,
+            [
+                Self::UNSCALED_MIDDLE,
+                "478c130323d9b96af46830a6a1428386b1da2cac3c6ef4f1668db0ddb4972934",
+            ],
+        ),
+        (
+            Self::UnscaledDual,
+            [
+                Self::UNSCALED_MIDDLE,
+                "9d5ea6fa7910a0d81bc812adc03bde8d08d1a0969a410b84bc414e3035e66bb0",
+            ],
+        ),
+    ];
+
     pub fn chain(self) -> Vec<u8> {
-        let source = if matches!(self, Self::LocalColPic) {
-            RepeatedIlrp::OtherLayer
-        } else {
-            RepeatedIlrp::DirectColPic
+        let source = match self {
+            Self::LocalColPic | Self::LocalTemporal | Self::UnscaledDual => {
+                RepeatedIlrp::OtherLayer
+            }
+            Self::UnscaledTemporal => RepeatedIlrp::WeightFirst,
+            _ => RepeatedIlrp::DirectColPic,
         };
-        // Replace the same CABAC suffix in both slice headers.
         let mut current = source.payload();
         current.truncate(current.len() - 17);
-        current.extend_from_slice(if matches!(self, Self::Native) {
-            &[
-                0x7a, 0xb9, 0xfc, 0xf4, 0x00, 0x67, 0xbb, 0x8c, 0xcf, 0xbe, 0x7b, 0x2f, 0xbb, 0xed,
-                0xba, 0x08, 0x3e, 0x95, 0x1f, 0xb5, 0xdc,
-            ]
-        } else {
-            &[
-                0x7a, 0xb9, 0xfc, 0xf3, 0xfd, 0xfc, 0xcd, 0xc7, 0xfb, 0x4d, 0xff, 0x31, 0xf6, 0x1c,
-                0x1f, 0xfc, 0x75, 0x7f, 0x54, 0x38,
-            ]
+        current.extend_from_slice(&[0x7a, 0xb9, 0xfc]);
+        current.extend_from_slice(match self {
+            Self::Native => &[
+                0xf4, 0x00, 0x67, 0xbb, 0x8c, 0xcf, 0xbe, 0x7b, 0x2f, 0xbb, 0xed, 0xba, 0x08, 0x3e,
+                0x95, 0x1f, 0xb5, 0xdc,
+            ],
+            Self::LocalTemporal
+            | Self::UnscaledTemporal
+            | Self::UnscaledDual
+            | Self::UnscaledDirectColPic => &[
+                0xf4, 0x00, 0x6e, 0xdb, 0x06, 0x7d, 0xf3, 0xd9, 0x7d, 0xdf, 0x6d, 0xd0, 0x41, 0xf4,
+                0xa8, 0xfd, 0xae, 0xe0,
+            ],
+            _ => &[
+                0xf3, 0xfd, 0xfc, 0xcd, 0xc7, 0xfb, 0x4d, 0xff, 0x31, 0xf6, 0x1c, 0x1f, 0xfc, 0x75,
+                0x7f, 0x54, 0x38,
+            ],
         });
+        if matches!(self, Self::UnscaledTemporal) {
+            // The single-source control disables PROF in POC 3.
+            current[1] |= 0x80;
+        }
         let mut data = mixed_const4_chain(&current, false);
         if matches!(self, Self::Vertical) {
             // Change the base PPS scaling window from 62x64 to 64x66.
             assert_eq!(data[152], 0x0a);
             data[152] = 0x0b;
+        } else if matches!(
+            self,
+            Self::UnscaledTemporal | Self::UnscaledDual | Self::UnscaledDirectColPic
+        ) {
+            // All four base PPS scaling offsets are zero.
+            assert_eq!(data[152..161], LEFT_WINDOW);
+            data[152..161].copy_from_slice(&[0x0b, 0xeb, 0x80, 0x20, 0x7b, 0x21, 0x65, 0x96, 0x20]);
         }
         data
     }
