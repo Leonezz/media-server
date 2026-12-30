@@ -52,20 +52,44 @@ pub(super) fn read(input: &mut Input<'_>, pass: &mut Pass<'_>) -> ClientResult<b
     {
         return Ok(false);
     }
-    for index in stream.order.finish() {
-        pass.display(index)?;
+    for output in std::mem::take(&mut stream.order).finish() {
+        stream.display(pass, output)?;
     }
     Ok(true)
+}
+
+// §7.3.6 gives each present embedded layer an output instruction. Carry
+// its originating TU through the DPB, including implicit releases at EOF.
+#[derive(Clone, Copy)]
+struct Output {
+    index: usize,
+    remaining: usize,
 }
 
 #[derive(Default)]
 struct Stream {
     pictures: Pictures,
     references: Av2ReferenceSources<()>,
-    order: Av2OutputOrder<usize>,
+    order: Av2OutputOrder<Output>,
+    pending: Option<Output>,
 }
 
 impl Stream {
+    // §E.5.7. Only a contiguous group can share one presentation time.
+    // Count every layer, even if the last one is released by a later TU.
+    fn display(&mut self, pass: &mut Pass<'_>, output: Output) -> ClientResult<()> {
+        let group = self.pending.get_or_insert(output);
+        if group.index != output.index || group.remaining == 0 {
+            return Err(invalid("AV2 temporal unit outputs are interleaved"));
+        }
+        group.remaining -= 1;
+        if group.remaining == 0 {
+            self.pending = None;
+            pass.display(output.index)?;
+        }
+        Ok(())
+    }
+
     fn submit(&mut self, pass: &mut Pass<'_>, unit: Av2TemporalUnit) -> ClientResult<bool> {
         let index = pass.index();
         let config = self.pictures.configure(&unit)?;
@@ -78,10 +102,17 @@ impl Stream {
             let rate = pass.rate();
             check_duration(1, rate.denominator, rate.numerator, ci)?;
         }
-        let layered = active.syntax().prefix.max_mlayer_id != 0;
+        let output = Output {
+            index,
+            remaining: unit
+                .frames()
+                .iter()
+                .filter(|frame| frame.output() != Av2Output::NotOutput)
+                .count(),
+        };
         let batches = self
             .order
-            .observe_unit(&unit, |_| index)
+            .observe_unit(&unit, |_| output)
             .ok_or_else(|| invalid("AV2 output order requires continuous reference history"))?;
         let mut displays = Vec::new();
         for (i, (frame, batch)) in unit.frames().iter().zip(batches).enumerate() {
@@ -93,32 +124,18 @@ impl Stream {
             if missing || frame.info().missing_reference_history() {
                 return Err(invalid("AV2 picture requires unavailable references"));
             }
-            if layered {
-                // §E.5.7. All present embedded layers share one display instant.
-                if frame.is_discarded()
-                    || !matches!(frame.output(), Av2Output::NotOutput | Av2Output::Immediate)
-                    || !batch.before.is_empty()
-                    || !batch.after.is_empty()
-                {
-                    return Err(invalid(
-                        "layered AV2 requires immediate output in every present layer",
-                    ));
-                }
-                continue;
+            if frame.is_discarded() {
+                return Err(invalid("AV2 file input cannot discard leading pictures"));
             }
-            // §7.3.6 gives this single-M TU one output instruction. A SEF
-            // consumes this TU's time, but implicit outputs keep their own TU.
+            // An explicit redisplay uses the SEF's time, not the producer's.
             displays.extend(batch.before);
             if matches!(
                 frame.output(),
                 Av2Output::Immediate | Av2Output::ShowExisting
             ) {
-                displays.push(index);
+                displays.push(output);
             }
             displays.extend(batch.after);
-        }
-        if layered {
-            displays.push(index);
         }
         if !pass.submit(
             VideoFrameUnit::Av2 {
@@ -129,7 +146,7 @@ impl Stream {
             return Ok(false);
         }
         for id in displays {
-            pass.display(id)?;
+            self.display(pass, id)?;
         }
         Ok(true)
     }

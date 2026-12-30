@@ -4,6 +4,7 @@ use crate::{cli::FileOutputFormat, errors::ClientResult, target::Endpoint};
 use codec_av2::{
     assembly::{Av2FrameConfig, Av2TemporalUnit},
     content::Av2TimingInfo,
+    metadata::Av2MetadataPayload,
 };
 use codec_common::video::{VideoConfig, VideoFrameUnit};
 use media_core::MediaFrame;
@@ -146,6 +147,25 @@ impl Pictures {
             }
             _ => true,
         };
+        // §6.16.11. A temporal point can assign different presentation
+        // times to pictures in the same TU. Neither the IVF timestamp nor
+        // a supplied TU rate establishes that these instants coincide.
+        if unit.frames().iter().any(|frame| {
+            frame
+                .metadata()
+                .iter()
+                .chain(frame.metadata_updates())
+                .any(|source| {
+                    matches!(
+                        source.unit().syntax(),
+                        Some(Av2MetadataPayload::TemporalPointInfo(_))
+                    )
+                })
+        }) {
+            return Err(invalid(
+                "cannot override AV2 temporal point information with a file clock",
+            ));
+        }
         if seq.decoder_model.is_some()
             || unit
                 .frames()

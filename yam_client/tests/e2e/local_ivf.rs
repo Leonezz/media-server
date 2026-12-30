@@ -556,6 +556,58 @@ async fn inspection_checks_subnanosecond_steps_at_every_reachable_loop_phase() {
 }
 
 #[tokio::test]
+async fn one_ivf_pts_cannot_override_two_distinct_layer_presentation_times() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("temporal-points.ivf");
+    let (mut header, _) = unpack(TILES);
+    header.width = 64;
+    header.height = 64;
+    header.frame_count = 2;
+    header.timebase_numerator = 1;
+    header.timebase_denominator = 25;
+    let body = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    // §6.16.11. At 50 ticks/s the two immediate outputs in TU 1
+    // request 40 and 60 ms. The IVF frame has only one timestamp.
+    let variable = [11, 0x60, 4, 0, 0, 0, 1, 0, 0, 0, 50, 0x20];
+    let records = [
+        IvfFrame {
+            timestamp: 0,
+            payload: [&body[..42], &variable, &body[42..86]].concat().into(),
+        },
+        IvfFrame {
+            timestamp: 1,
+            payload: [
+                &body[86..88],
+                &[5, 0x20, 0x22, 9, 2, 0x80],
+                &body[88..100],
+                &[6, 0xa0, 0x20, 0x22, 9, 3, 0x80],
+                &body[100..113],
+            ]
+            .concat()
+            .into(),
+        },
+    ];
+    fs::write(&input, pack(&header, &records)).unwrap();
+    let options = [
+        "--in-format",
+        "ivf",
+        "--ivf-pts-as-dts",
+        "1",
+        "--max-frames",
+        "1",
+    ];
+    for output in [
+        "discard".into(),
+        dir.path().join("clip.mp4"),
+        dir.path().join("clip.m4s"),
+    ] {
+        let err = pipe(&input, &output, &options).await.unwrap_err();
+        assert!(err.public_message().contains("temporal point"), "{err:?}");
+        assert!(!output.exists());
+    }
+}
+
+#[tokio::test]
 async fn operating_point_decoder_models_cannot_be_retimed_even_without_ci() {
     use codec_av2::obu::Av2Obu;
 

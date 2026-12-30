@@ -12,9 +12,11 @@ const SVT: &[u8] = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
 const ORDER: &[u8] = include_bytes!("../../../codec/av2/tests/data/avm-order-projection.obu");
 const LAYERS: &[u8] = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-ordering.obu");
 const TIE: &[u8] = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-tie.obu");
+const TIP: &[u8] = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-tip.obu");
 const GRAY: &[u8] = include_bytes!("../../../codec/av2/tests/data/gray.obu");
 const SLOT_ONE: &[u8] = &[1, 8, 3, 0x30, 0xc8, 0x0c];
 const FIXED_25: &[u8] = &[11, 0x60, 4, 0, 0, 0, 1, 0, 0, 0, 50, 0xa4];
+const VARIABLE_50: &[u8] = &[11, 0x60, 4, 0, 0, 0, 1, 0, 0, 0, 50, 0x20];
 
 // DTS, PTS, duration at 90 kHz and the original frame OBUs. The default
 // av02 entry moves configuration to av2C and omits the TD and CI.
@@ -160,6 +162,76 @@ async fn fixed_intervals_follow_the_tu_clock_across_hidden_pictures_and_sparse_l
 }
 
 #[tokio::test]
+async fn layered_redisplays_share_the_sef_temporal_unit_clock() {
+    // The two SEFs in TU 2 redisplay different pictures decoded in TU 1.
+    let raw = [&LAYERS[..42], FIXED_25, &LAYERS[42..229]].concat();
+    let expected = [
+        (0, 0, 3600, &LAYERS[42..140]),
+        (3600, 3600, 3600, &LAYERS[142..220]),
+        (7200, 7200, 3600, &LAYERS[222..229]),
+    ];
+    check(&LAYERS[..229], "25", &expected).await;
+    check(&raw, "25", &expected).await;
+}
+
+#[tokio::test]
+async fn sparse_layers_keep_distinct_clocks_even_when_order_hints_tie() {
+    // M0 and M1 both start at hint 0 in separate TUs. The full AVM
+    // output order is 0, 1, 5, 4, 3, 2, with the last three at EOF.
+    check(
+        &TIE[..258],
+        "25",
+        &[
+            (0, 0, 3600, &TIE[42..143]),
+            (3600, 3600, 3600, &TIE[145..166]),
+            (7200, 18000, 3600, &TIE[168..224]),
+            (10800, 14400, 3600, &TIE[226..243]),
+            (14400, 10800, 3600, &TIE[245..251]),
+            (18000, 7200, 3600, &TIE[253..258]),
+        ],
+    )
+    .await;
+}
+
+// Preserve both AVM tile payloads. Set TU 1's two order hints to 2 and
+// signal implicit output for M1, which adds one bit and realigns its header.
+fn delayed_pair() -> Vec<u8> {
+    let mut raw = TIP[..100].to_vec();
+    raw[91] = 0x11;
+    raw.extend_from_slice(&[
+        0x0d, 0x9c, 0x20, 0xf4, 8, 0xa8, 0x86, 0x90, 0xf8, 0x17, 0x86, 0,
+    ]);
+    raw.extend_from_slice(&TIP[111..113]);
+    raw
+}
+
+#[tokio::test]
+async fn a_layer_released_at_eof_or_by_the_next_sef_keeps_its_own_tu_time() {
+    let pair = delayed_pair();
+    let first = (0, 0, 3600, &TIP[42..86]);
+    let second = (3600, 3600, 3600, &pair[88..]);
+    check(&pair, "25", &[first, second]).await;
+    let variable = [&pair[..42], VARIABLE_50, &pair[42..]].concat();
+    check(&variable, "25", &[first, second]).await;
+
+    // M1's hint 3 SEF releases the pending picture before showing slot 1.
+    // AVM outputs belong to TUs 0, 0, 1, 1, 2.
+    let next = [&pair[..], &[1, 8, 4, 0xb0, 0x20, 0xc8, 0x1c]].concat();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("layers.obu");
+    fs::write(&input, &next).unwrap();
+    let args = ["--in-format", "av2", "--input-rate", "25"];
+    let report = pipe(&input, Path::new("discard"), &args).await.unwrap();
+    assert_eq!(report.sinks[1].stats.as_ref().unwrap().video_frames, 3);
+    check(
+        &next,
+        "25",
+        &[first, second, (7200, 7200, 3600, &next[116..])],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn fixed_rate_reordering_is_inspectable_but_the_mux_must_preserve_the_ci_clock() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("timed.obu");
@@ -194,6 +266,22 @@ async fn preflight_preserves_the_destination_even_with_a_one_frame_limit() {
     let no_td = [&SVT[44..286], &SVT[300..530]].concat();
     let no_sequence = [&SVT[44..46], &SVT[68..286]].concat();
     let wrong_rate = [&GRAY[..24], FIXED_25, &GRAY[24..]].concat();
+    let pair = delayed_pair();
+    // Hint 1 instead of 3 puts the SEF between TU 1's two layers.
+    // AVM displays 0, 0, 1, 2, 1. One sample cannot carry two CTS values.
+    let split = [&pair[..], &[1, 8, 4, 0xb0, 0x20, 0xc8, 0x0c]].concat();
+    let wrong_hint = [&TIP[..100], &pair[100..]].concat(); // M0 hint 1, M1 hint 2
+    // §6.16.11. Explicit times of 2 and 3 ticks for the same TU cannot
+    // share a clock, even when the underlying pictures are consecutive.
+    let points = [
+        &pair[..88],
+        &[5, 0x20, 0x22, 9, 2, 0x80],
+        &pair[88..100],
+        &[6, 0xa0, 0x20, 0x22, 9, 3, 0x80],
+        &pair[100..],
+    ]
+    .concat();
+    let timed = [&points[..42], VARIABLE_50, &points[42..]].concat();
     for (raw, rate) in [
         (&truncated[..], "25"),
         (&missing[..], "25"), // slot 1 was never populated
@@ -201,22 +289,30 @@ async fn preflight_preserves_the_destination_even_with_a_one_frame_limit() {
         (&no_sequence[..], "25"),
         (&SVT[46..286], "25"),  // missing initial TD
         (&LAYERS[..214], "25"), // M1 ends with a hidden picture
-        (&LAYERS[..229], "25"), // layered SEF
-        (&TIE[..224], "25"),    // layered implicit output
+        (&split[..], "25"),
+        (&wrong_hint[..], "25"),
+        (&points[..], "25"),
+        (&timed[..], "25"),
         (&wrong_rate[..], "30"),
     ] {
         fs::write(&input, raw).unwrap();
+        let args = [
+            "--in-format",
+            "av2",
+            "--input-rate",
+            rate,
+            "--max-frames",
+            "1",
+        ];
+        // The source must reject these even with no container validator.
+        assert!(
+            pipe(&input, Path::new("discard"), &args).await.is_err(),
+            "discard, {} bytes",
+            raw.len()
+        );
         for ext in ["mp4", "fmp4"] {
             let output = dir.path().join(format!("existing.{ext}"));
             fs::write(&output, b"existing").unwrap();
-            let args = [
-                "--in-format",
-                "av2",
-                "--input-rate",
-                rate,
-                "--max-frames",
-                "1",
-            ];
             assert!(
                 pipe(&input, &output, &args).await.is_err(),
                 "{ext}, {} bytes",
