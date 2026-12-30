@@ -825,42 +825,127 @@ fn mixed_strps_do_not_apply_weights_from_unused_active_slots() {
 }
 
 #[test]
-fn mixed_strps_reject_ciip_with_wpp_and_recover_without_picture_hashes() {
+fn mixed_strps_with_ciip_and_one_ctu_row_ignore_wpp() {
+    for (mut data, expected) in [
+        (
+            RPR_CIIP_P.to_vec(),
+            "3791d46e7174a59c7d0ee5442fe5047e5df97cd7d96c1951598707c83bb29560",
+        ),
+        (
+            ciip::weighted(ciip::WeightSlots::Selected),
+            "57b0865086fc9ee069cf4d5db1833d0c05f334ebd0e1c40595e256383119c6ab",
+        ),
+    ] {
+        // Re-encoding with --WaveFrontSynchro=1 changes only this SPS bit.
+        data[16] ^= 0x08;
+        reference_output(&data, 4, expected);
+    }
+}
+
+// VTM 24 low-delay P, 64x64 CTUs, WPP, RPR order 0,2,0,0. The 128x144
+// clip is EncoderApp output (QP 29). The 128x96 clip (QP 27) retains the
+// original CABAC substreams, with explicit SH weights added to POC 2 and
+// all decoded picture hashes recomputed using DecoderApp.
+const RPR_CIIP_WPP: &[u8] = include_bytes!("vtm-rpr-ciip-wpp.vvc");
+const RPR_CIIP_WPP_WEIGHTED: &[u8] = include_bytes!("vtm-rpr-ciip-wpp-weighted.vvc");
+
+#[test]
+fn mixed_strps_with_ciip_observe_the_wpp_column_boundary() {
+    let weighted = reference_output(
+        RPR_CIIP_WPP_WEIGHTED,
+        4,
+        "cc9a75d10be311fa9b7eec12a3d551358a2bd771a07911fd62e0753d59834bfa",
+    );
+    let plain = reference_output(
+        RPR_CIIP_WPP,
+        4,
+        "19ea3833316143a2d819d5c52976b7f20a4385a4043bec845dfbb4baef8ccc03",
+    );
+    for (data, entries, weights) in [
+        (RPR_CIIP_WPP_WEIGHTED, &[303][..], Some([Some(-1), Some(2)])),
+        (RPR_CIIP_WPP, &[118, 98][..], None),
+    ] {
+        let aus = assemble(data);
+        let sh = &aus[2].slices()[0];
+        assert_eq!(sh.controls.sh_entry_point_offset_minus1, entries);
+        assert_eq!(
+            sh.collocated_reference(aus[2].picture_header()),
+            Some((0, 1))
+        );
+        assert_eq!(
+            aus[3].slices()[0].collocated_reference(aus[3].picture_header()),
+            Some((0, 0))
+        );
+        assert_eq!(
+            sh.controls
+                .weights
+                .as_ref()
+                .map(|t| t.delta_luma_weight_l0.as_slice()),
+            weights.as_ref().map(|w| w.as_slice())
+        );
+    }
+    // At (48,64), the 16x8 CIIP CU must not read (64,63) in the next
+    // CTU column. DecoderApp substitutes Y=679 for the unavailable Y=693.
+    // In the three-row clip only the left intra neighbour differs between
+    // the adjacent scaled and native blocks (Planar weights 3 and 2).
+    for (pictures, x, y, slot, source, values) in [
+        (&weighted, 48, 64, 1, 0, [163, 506, 542]),
+        (&plain, 32, 72, 0, 1, [327, 428, 519]),
+        (&plain, 48, 72, 1, 0, [188, 450, 531]),
+    ] {
+        assert_motion(&pictures[2], (x, y), slot, source, [0, 0]);
+        for (c, v) in values.into_iter().enumerate() {
+            let shift = usize::from(c != 0);
+            assert_eq!(
+                pictures[2].rows(c).nth(y as usize >> shift).unwrap()[x as usize >> shift],
+                v
+            );
+        }
+    }
+    for pictures in [weighted, plain] {
+        assert_motion(&pictures[3], (0, 0), 0, 2, [64, 0]);
+    }
+}
+
+#[test]
+fn mixed_strps_report_damaged_wpp_rows_and_recover_without_picture_hashes() {
     check_ciip_recovery(
-        RPR_CIIP_P,
-        "36b4b3debfc5b5b243e94aa7e366e4739594a87206e5ba2c5055496e5902a9ef",
+        RPR_CIIP_WPP_WEIGHTED,
+        958,
+        "VVC CABAC subset 0 at slice data RBSP byte 0, local CTU row 0",
+        "dde9d9edc6bb16a7bdafb2054726f6c87284e6ad973cd140ee326910d0fd9fdf",
     );
     check_ciip_recovery(
-        &ciip::weighted(ciip::WeightSlots::Selected),
-        "da346c783db1b7c72a7c47a15de0301f8468d42384882b1654af5d6d8982be25",
+        RPR_CIIP_WPP,
+        600,
+        "VVC CABAC subset 1 at slice data RBSP byte 119, local CTU row 1",
+        "8a7a63d2b78650d043c817a25e7945752d24ffa5cfc90f562c53c58a7d4bfb48",
     );
 }
 
-fn check_ciip_recovery(data: &[u8], expected: &str) {
-    // Re-encoding with --WaveFrontSynchro=1 changes only this SPS bit.
-    let mut wpp = data.to_vec();
-    wpp[16] ^= 0x08;
-    let bad = blocks::without_suffix_sei_from(&wpp, 0);
-    assert!(
-        bad[1]
-            .config()
-            .sequence()
-            .prefix
-            .sample_format
-            .unwrap()
-            .sps_entropy_coding_sync_enabled_flag
-    );
+fn check_ciip_recovery(data: &[u8], end: usize, location: &str, expected: &str) {
+    // Flip the final padding bit before the next row's entry point in POC 2.
+    let mut damaged = data.to_vec();
+    damaged[end] ^= 1;
+    let bad = blocks::without_suffix_sei_from(&damaged, 0);
     let good = blocks::without_suffix_sei_from(data, 0);
     let mut decoder = Decoder::with_block_maps(128 * 1024);
-    decoder.decode(&bad[0]).unwrap().unwrap();
+    for au in &bad[..2] {
+        decoder.decode(au).unwrap().unwrap();
+    }
+    let Err(DecodeError::Backend(error)) = decoder.decode(&bad[2]) else {
+        panic!("missing WPP row error");
+    };
+    assert_eq!(error.to_string(), location);
     assert!(matches!(
-        decoder.decode(&bad[1]),
-        Err(DecodeError::Unsupported(
-            "RPR subblock, geometric or combined prediction"
-        ))
+        error.source().and_then(|e| e.downcast_ref::<DecodeError>()),
+        Some(DecodeError::Syntax(VvcCodecError::InvalidField {
+            field: "byte_alignment_bit_equal_to_zero",
+            ..
+        }))
     ));
     assert!(matches!(
-        decoder.decode(&bad[2]),
+        decoder.decode(&bad[3]),
         Err(DecodeError::MissingReference)
     ));
     for au in &good[..3] {

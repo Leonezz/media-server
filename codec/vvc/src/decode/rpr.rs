@@ -163,8 +163,9 @@ impl<'a> Sampler<'a> {
             // §§8.5.6.6–7. The walker and the scaled predictor use the
             // same L0 weight table. Each weights the selected reference
             // before LMCS, Planar blending and residual addition.
+            // §6.4.4. begin_reconstruction_ctu sets the WPP column bound
+            // for both merge derivation and the replacement Planar predictor.
             strp_ciip: seq.sps_ciip_enabled_flag
-                && !sps.sps_entropy_coding_sync_enabled_flag
                 && sps.bit_depth_y() <= MAX_STRP_CIIP_BIT_DEPTH
                 && super::resampled_p_strps(au, refs),
             single_region: au.slices().len() == 1

@@ -696,14 +696,25 @@ fn rpr_with_prof_replays_both_slots_after_an_unsupported_affine_picture() {
 
 #[test]
 fn rpr_with_ciip_replays_the_scaled_and_native_merge_sources() {
-    check_ciip_replay(include_bytes!(
-        "../../../codec/vvc/tests/vtm-rpr-ciip-p.vvc"
-    ));
-    check_ciip_replay(&ciip::weighted(ciip::WeightSlots::Selected));
-    check_ciip_replay(&ciip::weighted(ciip::WeightSlots::Unused));
+    let probes = [(80, 0, 0, 1, 768, 832), (72, 16, 1, 0, 0, 0)];
+    for data in [
+        include_bytes!("../../../codec/vvc/tests/vtm-rpr-ciip-p.vvc").as_slice(),
+        &ciip::weighted(ciip::WeightSlots::Selected),
+        &ciip::weighted(ciip::WeightSlots::Unused),
+    ] {
+        check_ciip_replay(data, probes);
+    }
+    check_ciip_replay(
+        include_bytes!("../../../codec/vvc/tests/vtm-rpr-ciip-wpp.vvc"),
+        [(32, 72, 0, 1, 0, 0), (48, 72, 1, 0, 0, 0)],
+    );
+    check_ciip_replay(
+        include_bytes!("../../../codec/vvc/tests/vtm-rpr-ciip-wpp-weighted.vvc"),
+        [(0, 64, 1, 0, 0, 0), (48, 64, 1, 0, 0, 0)],
+    );
 }
 
-fn check_ciip_replay(data: &[u8]) {
+fn check_ciip_replay(data: &[u8], probes: [(u32, u32, u8, i32, i32, i32); 2]) {
     use analyzer_core::ReferenceSource;
     use analyzer_playback::model::SpatialMotion;
 
@@ -720,7 +731,7 @@ fn check_ciip_replay(data: &[u8]) {
         assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
         if i == 2 {
             let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
-            for (x, y, slot, poc, dx, dy) in [(80, 0, 0, 1, 768, 832), (72, 16, 1, 0, 0, 0)] {
+            for (x, y, slot, poc, dx, dy) in probes {
                 let block = units
                     .visible()
                     .find(|cu| (cu.coded_rect.x, cu.coded_rect.y) == (x, y))
@@ -735,6 +746,42 @@ fn check_ciip_replay(data: &[u8]) {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn rpr_with_ciip_replays_a_new_sequence_after_a_broken_wpp_row() {
+    use codec_vvc::decode::DecodeError;
+
+    let good = include_bytes!("../../../codec/vvc/tests/vtm-rpr-ciip-wpp.vvc");
+    let mut damaged = good.to_vec();
+    damaged[600] ^= 1; // POC 2, second CABAC subset, final alignment bit.
+    let session = open(
+        "broken-row.vvc",
+        [damaged.as_slice(), good.as_slice()].concat(),
+    );
+    let frames = assemblies(&session).unwrap().frames();
+    let mut cursor = playback().video();
+    for i in [2, 3] {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &session, i)
+        else {
+            panic!("decoded a picture depending on the damaged row");
+        };
+        assert_eq!(missing_prereq.stage(), "picture.decode");
+        assert_eq!(missing_prereq.frame_id(), frames[2].record);
+        let Some(DecodeError::Backend(error)) =
+            yams_diagnostics::find_source::<DecodeError>(&missing_prereq)
+        else {
+            panic!("missing WPP row error");
+        };
+        assert_eq!(
+            error.to_string(),
+            "VVC CABAC subset 1 at slice data RBSP byte 119, local CTU row 1"
+        );
+    }
+    let expected = sequential(good);
+    for i in [7, 4, 5, 6, 7] {
+        assert_eq!(ready(&mut cursor, &session, i), expected[i - 4]);
     }
 }
 
