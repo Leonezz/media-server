@@ -13,6 +13,7 @@ use crate::slice::ue;
 
 const MAX_UE: u64 = u32::MAX as u64 - 1;
 const MAX_CPB_CNT_MINUS1: u64 = 31;
+const MAX_LOG2_MV_LENGTH: u64 = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
@@ -182,9 +183,9 @@ pub struct Restrictions {
     pub max_bytes_per_pic_denom: u8,
     /// Divisor limiting the coded bits of a coding unit based on the minimum coding unit size. Zero disables this bound.
     pub max_bits_per_min_cu_denom: u8,
-    /// Log2 maximum horizontal motion vector length in integer luma samples (ue(v), 0..=16).
+    /// Horizontal motion vector bound n (0..=15). Components range from -2^n to 2^n - 1 in quarter-luma-sample units.
     pub log2_max_mv_length_horizontal: u8,
-    /// Log2 maximum vertical motion vector length in integer luma samples (ue(v), 0..=15).
+    /// Vertical motion vector bound n (0..=15). Components range from -2^n to 2^n - 1 in quarter-luma-sample units.
     pub log2_max_mv_length_vertical: u8,
 }
 
@@ -278,8 +279,16 @@ impl Vui {
                 min_spatial_segmentation_idc: ue(b, r.min_spatial_segmentation_idc, 4095)? as u16,
                 max_bytes_per_pic_denom: ue(b, r.max_bytes_per_pic_denom, 16)? as u8,
                 max_bits_per_min_cu_denom: ue(b, r.max_bits_per_min_cu_denom, 16)? as u8,
-                log2_max_mv_length_horizontal: ue(b, r.log2_max_mv_length_horizontal, 16)? as u8,
-                log2_max_mv_length_vertical: ue(b, r.log2_max_mv_length_vertical, 15)? as u8,
+                log2_max_mv_length_horizontal: ue(
+                    b,
+                    r.log2_max_mv_length_horizontal,
+                    MAX_LOG2_MV_LENGTH,
+                )? as u8,
+                log2_max_mv_length_vertical: ue(
+                    b,
+                    r.log2_max_mv_length_vertical,
+                    MAX_LOG2_MV_LENGTH,
+                )? as u8,
             })
         } else {
             None
@@ -595,6 +604,102 @@ mod tests {
 
     use super::*;
     use crate::slice::SliceSps;
+
+    #[test]
+    fn both_motion_vector_bounds_use_the_same_inclusive_limit() {
+        use wire_codec::{MsbBitReader, SyntaxValue};
+
+        // Only bitstream_restriction_flag is set. The three restriction flags
+        // are 010, followed by three ue(0) codes and the two motion bounds.
+        for (bytes, limit, consumed) in [
+            (&[0x00, 0x57, 0xc0][..], 0, 18),
+            (&[0x00, 0x57, 0x08, 0x04, 0x00][..], 15, 34),
+        ] {
+            let mut reader = MsbBitReader::new(bytes);
+            let plain = Vui::decode(&mut reader, 0).unwrap();
+            let report = inspect_rbsp(SliceSps::F.vui_parameters, bytes, |b| Vui::decode(b, 0));
+            assert_eq!(report.parsed.unwrap(), plain);
+            assert_eq!(reader.position_bits(), consumed);
+            assert_eq!(
+                report.tree.root().unwrap().span.effective_bits as usize,
+                consumed
+            );
+            let bounds = plain.bitstream_restriction.unwrap();
+            assert_eq!(bounds.log2_max_mv_length_horizontal, limit);
+            assert_eq!(bounds.log2_max_mv_length_vertical, limit);
+        }
+
+        for (bytes, field, start, consumed) in [
+            (
+                [0x00, 0x57, 0x08, 0x84, 0x00],
+                "log2_max_mv_length_horizontal",
+                BitPos::new(2, 0),
+                25,
+            ),
+            (
+                [0x00, 0x57, 0x08, 0x04, 0x40],
+                "log2_max_mv_length_vertical",
+                BitPos::new(3, 1),
+                34,
+            ),
+        ] {
+            let mut reader = MsbBitReader::new(&bytes);
+            let plain = Vui::decode(&mut reader, 0);
+            let report = inspect_rbsp(SliceSps::F.vui_parameters, &bytes, |b| Vui::decode(b, 0));
+            for result in [plain, report.parsed] {
+                assert!(
+                    matches!(result, Err(WireCodecError::Malformed(ref reason)) if reason == &format!("{field} exceeds 15"))
+                );
+            }
+            assert_eq!(reader.position_bits(), consumed);
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value, SyntaxValue::UInt(16));
+            assert_eq!(node.span.start, start);
+            assert_eq!(node.span.effective_bits, 9);
+            assert_eq!(report.tree.node_at_bit(start), BitHit::Node(node.id));
+        }
+    }
+
+    #[test]
+    fn an_invalid_vui_invalidates_the_active_sps_without_losing_the_prefix() {
+        use codec_h26x::{ParameterEffect, ParameterKey, ParameterKind};
+        use wire_codec::{WireDecode, WireInspect};
+
+        use crate::{nalu::HevcNalUnit, params::HevcSps, slice::HevcParameterSets};
+
+        // 64x64 Main SPS 0. Both bounds are ue(15), after three escape bytes.
+        let mut bytes = [
+            0x42, 0x01, 0x01, 0x01, 0x60, 0, 0, 3, 0, 0xb0, 0, 0, 3, 0, 0, 3, 0, 0x78, 0xa0, 0x20,
+            0x81, 0x05, 0x94, 0xbf, 0xc2, 0x20, 0x0a, 0xe1, 0x00, 0x82,
+        ];
+        let nal = HevcNalUnit::decode_exact(&bytes[..]).unwrap();
+        let sps = HevcSps::from_complete_ebsp(&nal.payload).unwrap();
+        assert_eq!(HevcSps::inspect_slice(&bytes).parsed.unwrap(), sps);
+        let mut sets = HevcParameterSets::default();
+        assert!(sets.observe(&nal));
+        let before = sets.clone();
+
+        bytes[28] = 0x10; // Only change the horizontal bound to ue(16).
+        let invalid = HevcNalUnit::decode_exact(&bytes[..]).unwrap();
+        assert_eq!(HevcSps::from_nalu(&invalid).unwrap(), sps);
+        assert!(HevcSps::from_complete_ebsp(&invalid.payload).is_err());
+        let report = HevcSps::inspect_slice(&bytes);
+        assert!(report.parsed.is_err());
+        let field = report
+            .tree
+            .find_by_path("sps_rbsp.vui_parameters.log2_max_mv_length_horizontal")
+            .unwrap();
+        assert_eq!(field.status, NodeStatus::Invalid);
+        assert_eq!(field.span.start, BitPos::new(27, 3));
+        let key = ParameterKey::new(ParameterKind::Sps, 0);
+        assert!(sets.observe_with(&invalid, |effect| assert_eq!(
+            effect,
+            ParameterEffect::Invalidated(key)
+        )));
+        assert!(sets.vui(sps.sps_id).is_none());
+        assert!(before.vui(sps.sps_id).is_some());
+    }
 
     #[test]
     fn display_metadata_and_restrictions_do_not_imply_delay_fields() {
