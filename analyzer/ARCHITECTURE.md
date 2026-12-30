@@ -1448,6 +1448,14 @@ conventional patching. Each affected channel retains its overlapped
 block until the next successful decode. Startup
 without pre-roll feeds silence to the low bands. Current SBR envelopes,
 tones and noise still drive the high bands.
+For a single-channel element with a fixed trailing border, PVC modes 1
+and 2 predict each slot's QMF energies from the channel's low-band
+history. Resolve vector reuse in the syntax reader. Update the power
+history only in the analysis path, resetting it when the crossover changes
+or conventional envelopes intervene. The probe reports the effective ID,
+smoothing length and per-bin targets on the output clock. Preserve any
+adjusted leading overlap from conventional SBR. Reject a variable PVC
+end border or active harmonic transposition before publishing PCM.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
 reader. The index marks complete, independent FD pre-roll points. Ingestion
 requires increasing presentation timestamps at the same microsecond

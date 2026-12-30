@@ -3,7 +3,7 @@
 use crate::sbr::{EnvelopeGrid, GridFormat, MAX_AAC_FIXED, SbrInput, fixed_borders};
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
-use super::{DecodeError, Input, qmf::Bank};
+use super::{DecodeError, EnvelopeSource, Input, InterTesMode, pvc, qmf::Bank};
 
 /// The LD grid distinguishes fixed borders from an explicit transient
 /// position. Each step is one analysis slot, including the last of the
@@ -60,11 +60,23 @@ impl SbrInput for Input<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BandEnvelope {
+    high: bool,
+    inter_tes: Option<InterTesMode>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum EnvelopeCoding {
+    Bands(Vec<BandEnvelope>),
+    Pvc(pvc::Plan),
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Grid {
     pub ld: Option<LowDelayGrid>,
     pub borders: Vec<usize>,
-    pub high: Vec<bool>,
+    pub coding: EnvelopeCoding,
     pub coarse: bool,
     pub attack: Option<usize>,
     /// First envelope that uses the second noise floor.
@@ -72,6 +84,26 @@ pub(super) struct Grid {
 }
 
 impl Grid {
+    pub(super) fn count(&self) -> usize {
+        self.borders.len() - 1
+    }
+
+    pub(super) fn source(&self, i: usize) -> EnvelopeSource {
+        match &self.coding {
+            EnvelopeCoding::Bands(bands) => EnvelopeSource::Bands {
+                high_resolution: bands[i].high,
+                inter_tes: bands[i].inter_tes,
+            },
+            EnvelopeCoding::Pvc(plan) => plan.source(i),
+        }
+    }
+
+    /// PVC uses the low scale-factor grid for frequency averaging and
+    /// tone mapping even though its target energies are per QMF bin.
+    pub(super) fn high(&self, i: usize) -> bool {
+        matches!(&self.coding, EnvelopeCoding::Bands(bands) if bands[i].high)
+    }
+
     fn low_delay_transient(
         b: &mut impl BitCursor,
         r: &mut Input<'_>,
@@ -96,9 +128,12 @@ impl Grid {
             borders.push(position + 4);
         }
         borders.push(slots);
-        let mut high = Vec::with_capacity(borders.len() - 1);
+        let mut bands = Vec::with_capacity(borders.len() - 1);
         for i in 0..borders.len() - 1 {
-            high.push(b.scope_indexed(f.resolution, i as u32, |b| r.flag(b, f.bs_freq_res))?);
+            bands.push(BandEnvelope {
+                high: b.scope_indexed(f.resolution, i as u32, |b| r.flag(b, f.bs_freq_res))?,
+                inter_tes: None,
+            });
         }
         Ok(Self {
             ld: Some(LowDelayGrid {
@@ -106,7 +141,7 @@ impl Grid {
                 bs_amp_res: None,
             }),
             borders,
-            high,
+            coding: EnvelopeCoding::Bands(bands),
             coarse,
             attack: Some(attack),
             middle: 1,
@@ -129,11 +164,16 @@ impl Grid {
                 slots: (slots / 2) as u8,
             },
         )?;
-        Ok(Self::from_envelope(&raw, coarse, Bank::Standard))
+        Ok(Self::from_envelope(&raw, coarse, Bank::Standard, |_| None))
     }
 
     /// Convert the transmitted envelope grid to analysis QMF rows once.
-    pub(super) fn from_envelope(raw: &EnvelopeGrid, coarse: bool, bank: Bank) -> Self {
+    pub(super) fn from_envelope(
+        raw: &EnvelopeGrid,
+        coarse: bool,
+        bank: Bank,
+        shaping: impl Fn(usize) -> Option<InterTesMode>,
+    ) -> Self {
         let mut borders = raw.borders();
         for point in &mut borders {
             *point *= bank.envelope_rate();
@@ -142,7 +182,16 @@ impl Grid {
             ld: None,
             borders,
             coarse: raw.coarse_amplitude(coarse),
-            high: raw.high_resolution().to_vec(),
+            coding: EnvelopeCoding::Bands(
+                raw.high_resolution()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &high)| BandEnvelope {
+                        high,
+                        inter_tes: shaping(i),
+                    })
+                    .collect(),
+            ),
             attack: raw.attack(),
             middle: raw.middle(),
         }
@@ -169,7 +218,13 @@ impl Grid {
                 bs_amp_res,
             }),
             borders: fixed_borders(slots, count),
-            high: vec![r.flag(b, f.bs_freq_res)?; count],
+            coding: EnvelopeCoding::Bands(vec![
+                BandEnvelope {
+                    high: r.flag(b, f.bs_freq_res)?,
+                    inter_tes: None
+                };
+                count
+            ]),
             coarse: bs_amp_res.unwrap_or(coarse),
             attack: None,
             middle: count.div_ceil(2),

@@ -42,7 +42,7 @@ impl Coding {
         if self.kind() == ScaleKind::Noise {
             frequencies.noise_borders()
         } else {
-            frequencies.grid(packet.grid.high[index])
+            frequencies.grid(packet.grid.high(index))
         }
     }
 

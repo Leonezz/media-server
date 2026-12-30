@@ -2,8 +2,8 @@
 //! path. Syntax inspection can use these without linking the filterbank.
 use super::{
     ChannelPrefix, CoreElement, CoreMode, Extension, FdChannel, FrameContext, FrameElement,
-    FrameEnd, Patching, PvcMode, SbrChannels, SbrPrefix, SecondChannel, UsacConfig, UsacFrame,
-    extension::PreRoll,
+    FrameEnd, Patching, PvcLength, SbrChannels, SbrGrid, SbrPrefix, SecondChannel, UsacConfig,
+    UsacFrame, extension::PreRoll,
 };
 use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType, StereoConfig};
 use thiserror::Error;
@@ -21,8 +21,8 @@ pub enum UnsupportedTool {
     ConfigurationChange,
     #[error("pre-roll crossfade")]
     Crossfade,
-    #[error("predictive vector coding")]
-    Pvc,
+    #[error("predictive vector coding with a trailing variable border")]
+    PvcVariableBorder,
     #[error("harmonic SBR transposition")]
     HarmonicSbr,
 }
@@ -60,7 +60,7 @@ impl Diagnostic for SynthesisLimit {
                     UnsupportedTool::FragmentedPreRoll => "fragmented_pre_roll",
                     UnsupportedTool::ConfigurationChange => "configuration_change",
                     UnsupportedTool::Crossfade => "crossfade",
-                    UnsupportedTool::Pvc => "pvc",
+                    UnsupportedTool::PvcVariableBorder => "pvc_variable_border",
                     UnsupportedTool::HarmonicSbr => "harmonic_sbr",
                 };
                 reason!("aac.usac.unsupported_tool", bit, tool = label)
@@ -120,10 +120,6 @@ impl SbrPrefix {
     // Configuration enables optional tools. Only the AU selects
     // harmonic transposition and PVC mode.
     fn unsupported_tool(&self) -> Option<UnsupportedTool> {
-        let info = self.update.parameters().map(|p| p.info);
-        if info.is_some_and(|i| matches!(i.bs_pvc_mode, Some(PvcMode::Mode1 | PvcMode::Mode2))) {
-            return Some(UnsupportedTool::Pvc);
-        }
         if matches!(
             self.channels,
             SbrChannels::Single(Patching::Harmonic(_))
@@ -131,6 +127,13 @@ impl SbrPrefix {
                 | SbrChannels::Separate([Patching::Harmonic(_), _] | [_, Patching::Harmonic(_)])
         ) {
             return Some(UnsupportedTool::HarmonicSbr);
+        }
+        if self.spectrum().is_some_and(|p| {
+            p.timing.grids.iter().any(
+                |g| matches!(g, SbrGrid::Pvc(timing) if timing.bs_var_len_hf != PvcLength::Zero),
+            )
+        }) {
+            return Some(UnsupportedTool::PvcVariableBorder);
         }
         None
     }

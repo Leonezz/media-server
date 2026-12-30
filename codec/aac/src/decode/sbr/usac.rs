@@ -2,7 +2,7 @@
 //! synthesis. Reconstruct levels here without consuming a second bitstream.
 //! ISO/IEC 23003-3:2020 §§7.5–7.6, conventional transposition.
 use super::{
-    Channel, ChannelMode, Grid, Output, Packet, SbrHeaderSource, Settings, Synthesis, qmf,
+    Channel, ChannelMode, Grid, Output, Packet, SbrHeaderSource, Settings, Synthesis, pvc, qmf,
     scale::{Coding, PredictionError},
 };
 use crate::{
@@ -95,10 +95,29 @@ fn append_element(
         // The balance channel shares timing and inverse filtering, but
         // retains its own differential predictors and sinusoidal flags.
         let grid_index = if coupled { 0 } else { side };
-        let (SbrGrid::Envelope(raw), EnvelopeData::Bands(rows)) =
-            (&data.timing.grids[grid_index], envelopes)
-        else {
-            return Err(DecodeError::Layout);
+        let (grid, rows) = match (&data.timing.grids[grid_index], envelopes) {
+            (SbrGrid::Envelope(raw), EnvelopeData::Bands(rows))
+                if rows.len() == raw.high_resolution().len() =>
+            {
+                (
+                    Grid::from_envelope(raw, settings.coarse, bank, |i| {
+                        rows[i].bs_inter_temp_shape_mode
+                    }),
+                    rows.as_slice(),
+                )
+            }
+            (SbrGrid::Pvc(timing), EnvelopeData::Pvc(envelope)) => (
+                pvc::Plan::prepare(
+                    info.bs_pvc_mode,
+                    timing,
+                    envelope,
+                    payload.sinusoids[side].as_ref(),
+                    bank,
+                    bit,
+                )?,
+                &[][..],
+            ),
+            _ => return Err(DecodeError::Layout),
         };
         let index = packets.len();
         let mut packet = Packet::new(
@@ -108,7 +127,7 @@ fn append_element(
             coupled,
             settings,
             bands.clone(),
-            Grid::from_envelope(raw, settings.coarse, bank),
+            grid,
         );
         packet
             .invf
@@ -117,9 +136,6 @@ fn append_element(
             || vec![false; data.frequencies.grid(true).len() - 1],
             |s| s.harmonics.bs_add_harmonic.clone(),
         );
-        for (i, row) in rows.iter().enumerate() {
-            packet.inter_tes[i] = row.bs_inter_temp_shape_mode;
-        }
         let prior = previous.get(index).and_then(|ch| ch.last.as_ref());
         let coding = |kind| Coding::new(packet.grid.coarse, coupled && side != 0, kind);
         packet.levels = reconstruct(

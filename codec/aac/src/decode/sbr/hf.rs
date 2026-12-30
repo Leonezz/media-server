@@ -7,7 +7,7 @@ use std::ops::Range;
 use num::complex::Complex64 as C;
 
 use super::{
-    Packet,
+    EnvelopeCoding, Packet, pvc,
     qmf::{Bank, Row},
     tables::NOISE,
 };
@@ -152,6 +152,7 @@ pub(super) struct Adjustment {
     phase: usize,
     tail: Vec<Row>,
     curves: Vec<Curve>,
+    pvc: Option<Box<pvc::History>>,
 }
 
 impl Adjustment {
@@ -196,7 +197,7 @@ impl Adjustment {
         frame_index: u64,
     ) {
         self.prepare(slots, packet, previous, frame_index);
-        let envelopes = packet.grid.high.len();
+        let envelopes = packet.grid.count();
         let rows = packet.grid.borders[envelopes] - packet.grid.borders[0];
         self.noise_index = (self.noise_index + rows * packet.bands.range().len()) % NOISE.len();
         self.phase = (self.phase + rows) & 3;
@@ -208,16 +209,29 @@ impl Adjustment {
         &mut self,
         low: &[Row],
         bank: Bank,
-        packet: &Packet,
+        packet: &mut Packet,
         previous: Option<&Packet>,
         frame_index: u64,
     ) -> Vec<Row> {
         let slots = low.len() - bank.history();
         self.prepare(slots, packet, previous, frame_index);
         let mut rows = self.generate(low, bank, packet);
-        let previous_attack = previous.is_some_and(|p| p.grid.attack == Some(p.grid.high.len()));
         let signalled = signalled_tones(packet);
-        let onset = packet.grid.attack.unwrap_or(0);
+        let (onset, previous_attack) = match &packet.grid.coding {
+            EnvelopeCoding::Bands(_) => {
+                self.pvc = None;
+                let attack = previous.is_some_and(|p| p.grid.attack == Some(p.grid.count()));
+                (packet.grid.attack.unwrap_or(0), attack)
+            }
+            EnvelopeCoding::Pvc(plan) => {
+                let bands = packet.bands.range();
+                if previous.is_none_or(|p| p.bands.range().start != bands.start) {
+                    self.pvc = None;
+                }
+                packet.energy = plan.predict(&mut self.pvc, low, bank, bands);
+                (plan.onset.unwrap_or(packet.energy.len()), false)
+            }
+        };
         let carried = if onset > 0 && signalled != 0 {
             signalled & previous.map_or(0, signalled_tones)
         } else {
@@ -232,7 +246,7 @@ impl Adjustment {
             let interval = &mut rows[time];
             let bands = packet.bands.range();
             self.apply_gain_and_noise(interval, &levels, bands.clone(), attack, smooth);
-            if let Some(mode) = packet.inter_tes[i] {
+            if let Some(mode) = packet.grid.source(i).inter_tes() {
                 inter_tes(interval, bands.clone(), mode);
             }
             self.add_tones(interval, &levels, bands);
@@ -256,7 +270,7 @@ impl Adjustment {
             row[start..].fill(C::default());
         }
         let mut predictors = [None; 32];
-        let time = p.grid.borders[0]..p.grid.borders[p.grid.high.len()];
+        let time = p.grid.borders[0]..p.grid.borders[p.grid.count()];
         let gains = p.settings.preprocessing.then(|| {
             let k0 = usize::from(p.bands.frequencies().master()[0]);
             pre_gains(&rows[time.clone()], k0, bank)
@@ -407,8 +421,18 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
         measured[k] = rows.iter().map(|row| row[k].norm_sqr()).sum::<f64>() / rows.len() as f64;
     }
     let noise = &p.noise[usize::from(i >= p.grid.middle)];
-    let grid = p.bands.frequencies().grid(p.grid.high[i]);
-    for (bounds, &energy) in grid.windows(2).zip(&p.energy[i]) {
+    let grid = p.bands.frequencies().grid(p.grid.high(i));
+    // PVC predicts one target per QMF bin. The transmitted low-resolution
+    // grid still governs tone mapping and frequency averaging.
+    match p.grid.coding {
+        EnvelopeCoding::Bands(_) => {
+            for (bounds, &energy) in grid.windows(2).zip(&p.energy[i]) {
+                target[bounds[0] as usize..bounds[1] as usize].fill(energy);
+            }
+        }
+        EnvelopeCoding::Pvc(_) => target[p.bands.range()].copy_from_slice(&p.energy[i]),
+    }
+    for bounds in grid.windows(2) {
         let k = bounds[0] as usize..bounds[1] as usize;
         if p.settings.extra2.is_some_and(|s| !s.bs_interpol_freq) {
             let average = measured[k.clone()].iter().sum::<f64>() / k.len() as f64;
@@ -416,7 +440,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
         }
         let tonal = k.clone().any(|j| tones & (1 << j) != 0);
         for j in k {
-            target[j] = energy;
+            let energy = target[j];
             let q = noise[p
                 .bands
                 .frequencies()

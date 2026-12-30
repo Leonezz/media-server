@@ -443,7 +443,7 @@ fn inter_tes_scales_the_adjusted_high_bands_but_keeps_the_added_tones() {
         let out = decoder(SHAPING)
             .decode(Bytes::copy_from_slice(&packet))
             .unwrap();
-        assert_eq!(out.sbr[0].envelopes[0].inter_tes, Some(mode));
+        assert_eq!(out.sbr[0].envelopes[0].source.inter_tes(), Some(mode));
         assert_eq!(out.pcm, decode(&mut decoder(SHAPING), &packet));
         assert_eq!(out.pcm == plain, mode == Gamma0);
         check(out.pcm[959], expected);
@@ -499,7 +499,7 @@ fn all_eight_fixed_envelopes_keep_their_own_shaping_through_the_qmf_tail() {
     assert_eq!(envelopes.len(), modes.len());
     for (i, (e, mode)) in envelopes.iter().zip(modes).enumerate() {
         assert_eq!(e.slots, i * 4..(i + 1) * 4);
-        assert_eq!(e.inter_tes, mode);
+        assert_eq!(e.source.inter_tes(), mode);
     }
     check(out.pcm[957], -20);
     check(out.pcm[1088], -156);
@@ -544,7 +544,7 @@ fn shaping_modes_belong_to_each_channel_across_a_coupling_change() {
         assert_eq!(output.sbr.len(), 2);
         for (ch, mode) in output.sbr.iter().zip(modes) {
             assert_eq!(ch.coupled, coupled);
-            assert_eq!(ch.envelopes[0].inter_tes, Some(mode));
+            assert_eq!(ch.envelopes[0].source.inter_tes(), Some(mode));
         }
         check(output.pcm[1477], expected);
         assert!(output.pcm.iter().all(|x| x.is_finite()));
@@ -664,7 +664,7 @@ fn preprocessing_combines_with_a_crossover_change_and_with_inter_tes() {
         .unwrap();
     assert!(both.sbr[0].preprocessing);
     assert_eq!(
-        both.sbr[0].envelopes[0].inter_tes,
+        both.sbr[0].envelopes[0].source.inter_tes(),
         Some(crate::usac_frame::InterTesMode::Gamma4)
     );
     check(both.pcm[959], 5);

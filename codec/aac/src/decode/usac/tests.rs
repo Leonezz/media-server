@@ -1,6 +1,7 @@
 //! Packed AU fixtures. Window/noise checkpoints use FDK AAC 2.0.3,
 //! limiter and DRC disabled. Compare in signed 16-bit units. Synthesis
 //! itself retains floating-point precision and returns the untrimmed frame.
+mod pvc;
 mod sbr;
 mod stereo;
 

@@ -40,8 +40,8 @@ pub use filterbank::origins::{WindowInput, WindowSpan};
 pub use ld_mps::{SpatialError, SpatialReconstruction};
 pub use prediction::PredictionSource;
 pub use sbr::{
-    Envelope, LowDelayGrid, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence, SbrHeaderSource,
-    SbrStartup,
+    Envelope, EnvelopeSource, LowDelayGrid, PendingSbr, PsEnvelope, PsEvidence, SbrEvidence,
+    SbrHeaderSource, SbrStartup,
 };
 pub use syntax::{
     CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType,
