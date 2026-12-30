@@ -9,7 +9,7 @@ mod tests;
 pub(super) use inspect::inspect_unit;
 
 use analyzer_core::{AnalysisSession, FrameId};
-use analyzer_inputs::{Movie, MovieInventory, codecs::USAC_ID, formats};
+use analyzer_inputs::{Movie, MovieInventory, Mp4UsacPreRoll, codecs::USAC_ID, formats};
 use analyzer_playback::{
     AudioDecoder, AudioPurpose, ChannelLayout, DecodeError, DecodeResult, DecodedAudioChunk,
     MAX_ANALYSIS_RECORDS, Speaker,
@@ -170,11 +170,14 @@ impl ReplayPlan {
                 Ok(None) | Err(AudioIssue::History(_)) => break,
                 Err(error) => return Err(error),
             };
-            if prior.starts_binding() {
+            // A verified restart owns the actual continuous history from
+            // this point. Later fallbacks may carry different predictors.
+            let roll = access.session.mp4_usac_pre_roll(prior.frame.id);
+            if prior.starts_binding() || roll == Some(Mp4UsacPreRoll::Restart) {
                 beginning = Some(depth);
                 break;
             }
-            if earlier.is_none() && access.session.mp4_usac_pre_roll(prior.frame.id).is_some() {
+            if earlier.is_none() && roll == Some(Mp4UsacPreRoll::Fallback) {
                 if depth == 0 {
                     current = Some(0);
                 } else {

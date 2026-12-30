@@ -69,7 +69,12 @@ fn previous_history(
     config: &UsacConfig,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<Option<SyntaxHistory>, AudioIssue> {
-    let restarts = |id| access.session.mp4_usac_pre_roll(id) == Some(Mp4UsacPreRoll::Restart);
+    let restarts = |id| {
+        matches!(
+            access.session.mp4_usac_pre_roll(id),
+            Some(Mp4UsacPreRoll::Restart | Mp4UsacPreRoll::SyntaxOnly)
+        )
+    };
     if restarts(access.frame.id) {
         return Ok(None);
     }

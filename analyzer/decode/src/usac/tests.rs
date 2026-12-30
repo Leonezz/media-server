@@ -1,6 +1,6 @@
 use super::*;
 use analyzer_core::TrackId;
-use analyzer_inputs::{Inputs, Mp4UsacPreRoll, demo, record_preview_compatible};
+use analyzer_inputs::{Inputs, demo, record_preview_compatible};
 use codec_aac::usac_frame::{SynthesisLimit, UnsupportedTool};
 use wire_codec::{BitWrite, MsbBitWriter};
 use yams_diagnostics::find_source;
@@ -774,6 +774,64 @@ fn acelp_pre_roll_resets_unusable_syntax_and_preserves_continuous_prediction() {
     );
     let cold = file(&[(asc, &[&conflict])]);
     assert!(cold.frame(FrameId(1)).unwrap().is_corrupted);
+}
+
+#[test]
+fn a_seek_replays_the_restart_before_a_later_optional_pre_roll() {
+    let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
+    let first = acelp_with_roll(None, false);
+    let next = acelp_with_roll(None, true);
+    let entry = acelp_with_roll(Some(&first), true);
+    let mut changed = next.clone();
+    // Gain bits 46..53 in the first subframe, different from the child.
+    changed[6] = 17 << 3;
+    let s = file(&[(asc, &[ROLL_MISSING, &entry, &changed, &entry, &next])]);
+    assert_eq!(
+        s.mp4_usac_pre_roll(FrameId(2)),
+        Some(Mp4UsacPreRoll::Restart)
+    );
+    assert_eq!(
+        s.mp4_usac_pre_roll(FrameId(4)),
+        Some(Mp4UsacPreRoll::Fallback)
+    );
+    let mut cursor = UsacDecoder::default();
+    for id in 2..=4 {
+        cursor.decode_audio(&s, FrameId(id)).unwrap();
+    }
+    let continuous = cursor.decode_audio(&s, FrameId(5)).unwrap();
+    let seek = UsacDecoder::default().decode_audio(&s, FrameId(5)).unwrap();
+    assert!(
+        seek.samples == continuous.samples,
+        "the fallback discarded live filter memory"
+    );
+}
+
+#[test]
+fn an_unsupported_cold_pre_roll_retains_syntax_after_an_unusable_fd_run() {
+    // At 48 kHz these ACELP packets are valid syntax outside the supported
+    // pitch clock. The reset FD model cannot supply synthesis history.
+    let first = acelp_with_roll(None, false);
+    let next = acelp_with_roll(None, true);
+    let entry = acelp_with_roll(Some(&first), true);
+    let s = file(&[(PRE_ROLL, &[ROLL_MISSING, ROLL_FIRST, &entry, &next])]);
+    assert_eq!(
+        s.mp4_usac_pre_roll(FrameId(3)),
+        Some(Mp4UsacPreRoll::SyntaxOnly)
+    );
+    for id in [FrameId(3), FrameId(4)] {
+        let frame = s.frame(id).unwrap();
+        assert!(!frame.is_corrupted, "{:?}", s.diagnostics);
+        assert!(!record_preview_compatible(&s, frame));
+        assert!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.frame_id == Some(id) && d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+        );
+        let view = crate::audio::expanded_unit(&s, id);
+        assert!(view.error_message.is_none(), "{:?}", view.error_message);
+        assert!(view.tree.find_by_path("acelp_prediction[0]").is_some());
+    }
+    assert!(UsacDecoder::default().decode_audio(&s, FrameId(4)).is_err());
 }
 
 #[test]
@@ -2091,8 +2149,8 @@ fn seek_to_a_pre_roll_frame_uses_an_earlier_entry_for_the_real_overlap() {
 
 #[test]
 fn recovery_only_moves_forward_to_a_complete_entry() {
-    // Neither the missing model nor this LPD packet is a broken byte
-    // range. Both failures occur during actual replay.
+    // The LPD packet is valid but unsupported. Ingestion knows that the
+    // next pre-roll re-establishes continuity even inside the seek budget.
     let mut packets = vec![EMPTY; MAX_ANALYSIS_RECORDS + 2];
     packets.extend([IPF, ROLL_LPD, IPF]);
     for run in [&packets[..], &[ROLL_MISSING, IPF, ROLL_LPD, IPF][..]] {
@@ -2103,13 +2161,9 @@ fn recovery_only_moves_forward_to_a_complete_entry() {
             .unwrap()
             .in_coded_order();
         let plan = ReplayPlan::try_new(&access, &mut || false).unwrap();
-        if run.len() == 4 {
-            assert_eq!(plan.first, 3);
-            assert_eq!(plan.restart_after(3), Some(2));
-        } else {
-            assert_eq!(plan.first, 2);
-        }
-        assert_eq!(plan.restart_after(1), Some(0));
+        assert_eq!(s.mp4_usac_pre_roll(target), Some(Mp4UsacPreRoll::Restart));
+        assert_eq!(plan.first, 0);
+        assert_eq!(plan.restart_after(0), None);
         let output = UsacDecoder::default().decode_audio(&s, target).unwrap();
         assert!((output.samples[318] - 0.043246284).abs() < 1e-7);
         let window = output
@@ -2136,6 +2190,18 @@ fn recovery_only_moves_forward_to_a_complete_entry() {
             .samples[318],
         0.
     );
+
+    // Failures discovered only during synthesis can retry a later
+    // verified fallback, never the packet that just failed.
+    let s = file(&[(PRE_ROLL, &[ROLL_FIRST, IPF, EMPTY, IPF])]);
+    let access = Access::new(&s, s.frame(FrameId(4)).unwrap(), USAC_ID)
+        .unwrap()
+        .in_coded_order();
+    let plan = ReplayPlan::try_new(&access, &mut || false).unwrap();
+    assert_eq!(plan.first, 3);
+    assert_eq!(plan.restart_after(3), Some(2));
+    assert_eq!(plan.restart_after(2), Some(0));
+    assert_eq!(plan.restart_after(0), None);
 
     // An entry before the failed packet cannot fix a later failure.
     let s = file(&[(PRE_ROLL, &[ROLL_FIRST, IPF, ROLL_LPD, EMPTY])]);

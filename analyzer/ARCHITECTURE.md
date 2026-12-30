@@ -1446,7 +1446,11 @@ start uses embedded pre-roll without emitting child audio. An independent
 pre-roll in a continuous run is indexed as a seek fallback only after a
 separate cold parse succeeds with its own children. After a gap or a
 syntax-only run, a successful restart also begins a fresh history for
-wire inspection. Ordinary continuous frames use a single parse.
+wire inspection. A seek replays from that restart while it remains in
+range, even if a later fallback would also decode. If only the cold
+syntax is valid and an unsupported tool prevents synthesis, inspection
+inherits the children without adding a playback entry. Ordinary
+continuous frames use a single parse.
 The FD path handles 768 or 1024
 samples per core channel without time warping. TNS runs on the
 signalled side of M/S or complex stereo upmix. Each pair keeps its own

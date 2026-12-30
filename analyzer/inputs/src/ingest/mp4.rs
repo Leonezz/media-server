@@ -377,14 +377,15 @@ impl Mp4Records {
     }
 }
 
-/// How a verified, independently decodable AudioPreRoll relates to
-/// the actual coded sequence. Only a restart changes inspection history.
+/// How a separately parsed AudioPreRoll contributes to the coded sequence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Mp4UsacPreRoll {
     /// The previous synthesis run continues. A cold seek can use the children.
     Fallback,
     /// No synthesis predecessor was available. The children supplied history.
     Restart,
+    /// The children recovered syntax, but an unsupported tool prevents playback.
+    SyntaxOnly,
 }
 
 pub trait Movie {
@@ -394,7 +395,7 @@ pub trait Movie {
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record>;
     /// Available only for an intact FLAC sample whose native extent was verified.
     fn mp4_flac_sample(&self, id: FrameId) -> Option<&FlacSample>;
-    /// An independent entry verified with its own embedded warm-up audio.
+    /// Cold pre-roll decision, including a possible syntax-only recovery.
     fn mp4_usac_pre_roll(&self, id: FrameId) -> Option<Mp4UsacPreRoll>;
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded>;
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget;

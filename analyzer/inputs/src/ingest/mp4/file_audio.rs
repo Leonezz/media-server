@@ -12,7 +12,8 @@ use analyzer_core::{Key, model::PreviewLimit};
 use codec_aac::{
     mpeg4_configuration::usac_specific_config::UsacConfig,
     usac_frame::{
-        FrameContext, SyntaxHistory, SynthesisEntry, SynthesisHistory, SynthesisLimit, UsacFrame,
+        FrameContext, FrameEnd, SyntaxHistory, SynthesisEntry, SynthesisHistory, SynthesisLimit,
+        UsacFrame,
     },
 };
 use codec_ac3::Eac3Config;
@@ -80,10 +81,7 @@ enum Packet {
         samples: u32,
         exceeded_limit: Option<u32>,
     },
-    Usac {
-        pre_roll: Option<Mp4UsacPreRoll>,
-    },
-    UnsupportedUsac(SynthesisLimit),
+    Usac(UsacAdmission),
     UnsupportedAlac(AlacSampleError),
     UnconfirmedFlac,
 }
@@ -93,10 +91,7 @@ impl Packet {
         match self {
             Self::Eac3 { samples, .. } | Self::Alac { samples, .. } => Some(u64::from(*samples)),
             Self::Flac(frame) => Some(frame.count()),
-            Self::UnconfirmedFlac
-            | Self::UnsupportedAlac(_)
-            | Self::Usac { .. }
-            | Self::UnsupportedUsac(_) => None,
+            Self::UnconfirmedFlac | Self::UnsupportedAlac(_) | Self::Usac(_) => None,
         }
     }
 
@@ -117,10 +112,17 @@ impl Packet {
                     "Track {track_id}, {blocks} blocks in an E-AC-3 sample, expected {GROUP_BLOCKS}"
                 ),
             ),
-            Self::UnsupportedUsac(e) => emit(
-                "MP4_UNSUPPORTED_USAC_SAMPLE",
-                format!("Track {track_id}, byte {offset}. {}", inventory::reason(e)),
-            ),
+            Self::Usac(admission) => {
+                if let Some(limit) = admission.unsupported() {
+                    emit(
+                        "MP4_UNSUPPORTED_USAC_SAMPLE",
+                        format!(
+                            "Track {track_id}, byte {offset}. {}",
+                            inventory::reason(limit)
+                        ),
+                    );
+                }
+            }
             Self::UnsupportedAlac(e) => emit(
                 "MP4_UNSUPPORTED_ALAC_SAMPLE",
                 format!("Track {track_id}, byte {offset}. {}", inventory::reason(e)),
@@ -160,6 +162,44 @@ impl Packet {
     }
 }
 
+// The MP4 index records only verified entry points or actual syntax
+// restarts. A merely independent AU cannot recreate signal history.
+#[derive(Clone, Copy)]
+enum UsacAdmission {
+    Playable,
+    Fallback,
+    Restart,
+    Pending,
+    Unsupported(SynthesisLimit),
+    UnsupportedRestart(SynthesisLimit),
+}
+
+impl UsacAdmission {
+    fn blocked(limit: SynthesisLimit) -> Self {
+        match limit {
+            SynthesisLimit::Unsupported { .. } => Self::Unsupported(limit),
+            // Configuration limits are reported by the description.
+            _ => Self::Pending,
+        }
+    }
+
+    fn unsupported(&self) -> Option<&SynthesisLimit> {
+        match self {
+            Self::Unsupported(limit) | Self::UnsupportedRestart(limit) => Some(limit),
+            _ => None,
+        }
+    }
+
+    fn pre_roll(self) -> Option<Mp4UsacPreRoll> {
+        match self {
+            Self::Restart => Some(Mp4UsacPreRoll::Restart),
+            Self::Fallback => Some(Mp4UsacPreRoll::Fallback),
+            Self::UnsupportedRestart(_) => Some(Mp4UsacPreRoll::SyntaxOnly),
+            _ => None,
+        }
+    }
+}
+
 /// Start is the beginning of a new binding. A gap in the same binding
 /// needs a real pre-roll to recover overlap, even after an entropy reset.
 pub(super) enum UsacSequence {
@@ -192,67 +232,94 @@ impl UsacSequence {
             }
             prior => prior,
         };
-        let cold = FrameContext::new(config);
-        let syntax = match &previous {
-            Self::Ready { history, .. } => cold.with_synthesis_history(history),
-            Self::Syntax { history, .. } => cold.with_history(history),
-            Self::Start | Self::Interrupted => cold,
-        };
-        let parsed = UsacFrame::decode_with_exact(raw.clone(), syntax);
-        // A complete predecessor changes how the outer AU is read. Check a
-        // potential seek point with its own children, not those inherited
-        // syntax decisions. An unusable syntax-only predecessor can even
-        // make a valid cold restart fail to parse.
-        let retry = match &parsed {
-            Ok(frame) => {
-                frame.has_independent_pre_roll()
-                    && matches!(previous, Self::Ready { .. } | Self::Syntax { .. })
-            }
-            Err(_) => matches!(previous, Self::Syntax { .. }),
-        };
-        let cold_frame = retry
-            .then(|| UsacFrame::decode_with_exact(raw, cold).ok())
-            .flatten();
-        let entry = cold_frame
-            .as_ref()
-            .map(|frame| frame.synthesis_entry(config));
-        let continuous = matches!(previous, Self::Ready { .. });
-        let restart = !continuous && entry == Some(Ok(SynthesisEntry::PreRoll));
-        let frame = if let Some(frame) = cold_frame.filter(|_| restart) {
-            frame
-        } else {
-            parsed.map_err(|e| inventory::reason(&e))?
-        };
-        let entry = match previous {
-            Self::Start | Self::Interrupted => Some(frame.synthesis_entry(config)),
-            Self::Ready { .. } | Self::Syntax { .. } => entry,
-        };
-        let eligible = match (&previous, entry) {
-            (Self::Ready { .. }, _) => frame.synthesis_priming(syntax).map(|_| true),
-            (Self::Start, Some(result)) => result.map(|e| e != SynthesisEntry::Dependent),
-            (_, Some(result)) => result.map(|e| e == SynthesisEntry::PreRoll),
-            // The syntax run remains inspectable but cannot resume playback.
-            (_, None) => frame.synthesis_priming(cold).map(|_| false),
-        };
-        if matches!(eligible, Ok(true))
-            && let Some(history) = frame.synthesis_history(config)
+        let (frame, admission) = previous.inspect(raw, config)?;
+        // An unresolved spectrum cannot advance any playback path.
+        if matches!(
+            admission,
+            UsacAdmission::Playable | UsacAdmission::Fallback | UsacAdmission::Restart
+        ) && let Some(history) = frame.synthesis_history(config)
         {
             *self = Self::Ready { pts_us, history };
-            let pre_roll = (entry == Some(Ok(SynthesisEntry::PreRoll))).then_some(if continuous {
-                Mp4UsacPreRoll::Fallback
-            } else {
-                Mp4UsacPreRoll::Restart
-            });
-            return Ok(Packet::Usac { pre_roll });
+            return Ok(Packet::Usac(admission));
         }
         if let Some(history) = frame.syntax_history(config) {
             *self = Self::Syntax { pts_us, history };
         }
-        match eligible {
-            Err(limit @ SynthesisLimit::Unsupported { .. }) => Ok(Packet::UnsupportedUsac(limit)),
-            // Configuration limits are reported by the description. A
-            // missing predecessor alone never disables the whole track.
-            _ => Ok(Packet::Usac { pre_roll: None }),
+        Ok(Packet::Usac(if admission.unsupported().is_some() {
+            admission
+        } else {
+            UsacAdmission::Pending
+        }))
+    }
+
+    fn inspect(
+        &self,
+        raw: tokio_util::bytes::Bytes,
+        config: &UsacConfig,
+    ) -> Result<(UsacFrame, UsacAdmission), String> {
+        let cold = FrameContext::new(config);
+        let read = |context| UsacFrame::decode_with_exact(raw.clone(), context);
+        match self {
+            Self::Start | Self::Interrupted => {
+                let frame = read(cold).map_err(|e| inventory::reason(&e))?;
+                let admission = match frame.synthesis_entry(config) {
+                    Ok(SynthesisEntry::PreRoll) => UsacAdmission::Restart,
+                    Ok(SynthesisEntry::Initial) if matches!(self, Self::Start) => {
+                        UsacAdmission::Playable
+                    }
+                    Ok(_) => UsacAdmission::Pending,
+                    Err(limit) => UsacAdmission::blocked(limit),
+                };
+                Ok((frame, admission))
+            }
+            Self::Ready { history, .. } => {
+                let live = cold.with_synthesis_history(history);
+                let frame = read(live).map_err(|e| inventory::reason(&e))?;
+                // The outer AU may inherit different syntax during a seek.
+                // A failed cold trial must not invalidate the live packet.
+                let admission = match frame.synthesis_priming(live) {
+                    Err(limit) => UsacAdmission::blocked(limit),
+                    Ok(_)
+                        if frame.has_independent_pre_roll()
+                            && read(cold).is_ok_and(|candidate| {
+                                candidate.synthesis_entry(config) == Ok(SynthesisEntry::PreRoll)
+                            }) =>
+                    {
+                        UsacAdmission::Fallback
+                    }
+                    Ok(_) => UsacAdmission::Playable,
+                };
+                Ok((frame, admission))
+            }
+            Self::Syntax { history, .. } => {
+                let parsed = read(cold.with_history(history));
+                // Inheriting a syntax-only predecessor can fail at the
+                // outer core_mode_last even when the children are correct.
+                if parsed
+                    .as_ref()
+                    .map_or(true, |frame| frame.has_independent_pre_roll())
+                    && let Ok(candidate) = read(cold)
+                    && candidate.has_independent_pre_roll()
+                {
+                    match candidate.synthesis_entry(config) {
+                        Ok(SynthesisEntry::PreRoll) => {
+                            return Ok((candidate, UsacAdmission::Restart));
+                        }
+                        Err(limit @ SynthesisLimit::Unsupported { .. })
+                            if parsed.is_err() && candidate.end == FrameEnd::Aligned =>
+                        {
+                            return Ok((candidate, UsacAdmission::UnsupportedRestart(limit)));
+                        }
+                        _ => {}
+                    }
+                }
+                let frame = parsed.map_err(|e| inventory::reason(&e))?;
+                let admission = match frame.synthesis_priming(cold) {
+                    Ok(_) => UsacAdmission::Pending,
+                    Err(limit) => UsacAdmission::blocked(limit),
+                };
+                Ok((frame, admission))
+            }
         }
     }
 }
@@ -377,16 +444,17 @@ impl Track {
         record.audio_samples = match &checked {
             // Embedded pre-roll neither extends the sample nor advances its clock.
             // Bound to the actual PCM length when applying the presentation edit.
-            Ok(Packet::Usac { .. }) => super::clip_samples(
+            Ok(Packet::UnsupportedAlac(_)) => Mp4AudioSamples::Unsupported,
+            Ok(Packet::Usac(admission)) if admission.unsupported().is_some() => {
+                Mp4AudioSamples::Unsupported
+            }
+            Ok(Packet::Usac(_)) => super::clip_samples(
                 clock,
                 rate,
                 edit.map_or(0..u128::MAX, |e| e.audio_interval(rate)),
             )
             .map(Mp4AudioSamples::Indexed)
             .unwrap_or_default(),
-            Ok(Packet::UnsupportedAlac(_) | Packet::UnsupportedUsac(_)) => {
-                Mp4AudioSamples::Unsupported
-            }
             Ok(p) => match p.samples() {
                 Some(count) => {
                     let start = to_pcm(clock, rate, clock.dts.into());
@@ -417,17 +485,17 @@ impl Track {
             Ok(Packet::Flac(frame)) => {
                 draft.container_configs.mp4.flac_samples.insert(id, frame);
             }
-            Ok(Packet::Usac {
-                pre_roll: Some(kind),
-            }) => {
-                draft.container_configs.mp4.usac_pre_roll.insert(id, kind);
-            }
-            Ok(Packet::UnsupportedUsac(error)) => {
-                self.restrict_sample(
-                    draft,
-                    Key::literal("unsupported_usac_sample"),
-                    inventory::reason(&error),
-                );
+            Ok(Packet::Usac(admission)) => {
+                if let Some(kind) = admission.pre_roll() {
+                    draft.container_configs.mp4.usac_pre_roll.insert(id, kind);
+                }
+                if let Some(limit) = admission.unsupported() {
+                    self.restrict_sample(
+                        draft,
+                        Key::literal("unsupported_usac_sample"),
+                        inventory::reason(limit),
+                    );
+                }
             }
             Ok(Packet::UnsupportedAlac(error)) => {
                 self.restrict_sample(
