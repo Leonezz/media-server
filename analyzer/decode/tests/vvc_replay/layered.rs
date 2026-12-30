@@ -2291,10 +2291,8 @@ fn spatial_prof_replay_keeps_the_previous_upper_picture_as_both_sources() {
     use gpm::SpatialProf;
 
     for (case, [_, hash], _) in SpatialProf::VTM {
-        replay_weighted_upper(
-            &case.upper(false),
-            hash,
-            |i, [base, middle], previous, units| {
+        for data in [case.upper(false), case.direct_smvd(false)] {
+            replay_weighted_upper(&data, hash, |i, [base, middle], previous, units| {
                 if let Some(id) = previous {
                     let prior = spatial_vector(id, (i / 3) as i32 - 1, 0, 0, 0);
                     assert_eq!(
@@ -2311,9 +2309,33 @@ fn spatial_prof_replay_keeps_the_previous_upper_picture_as_both_sources() {
                         case.pair(native, scaled)
                     );
                 }
-            },
-        );
+            });
+        }
     }
+}
+
+#[test]
+fn smvd_replays_both_direct_layers_at_slot_fourteen() {
+    let (data, hash) = gpm::repeated_direct_smvd();
+    replay_weighted_upper(&data, hash, |i, [base, middle], previous, units| {
+        if let Some(id) = previous {
+            let prior = spatial_vector(id, (i / 3) as i32 - 1, 0, 0, 0);
+            assert_eq!(
+                units.at(0, 0).unwrap().motion,
+                SpatialMotion::Translational([prior; 2])
+            );
+            return;
+        }
+        let scaled = spatial_vector(base, 0, 14, 0, 0);
+        assert_eq!(
+            units.subblock_at(28, 28).unwrap().vectors,
+            [scaled, spatial_vector(middle, 0, 14, -26, 30)]
+        );
+        assert_eq!(
+            units.at(32, 32).unwrap().motion,
+            SpatialMotion::Translational([scaled, spatial_vector(middle, 0, 14, -20, 24)])
+        );
+    });
 }
 
 #[test]
@@ -2443,10 +2465,15 @@ fn a_rejected_or_damaged_layer_cannot_publish_a_partial_chain() {
     let mut scaled = scaled_affine_pairs();
     scaled.remove(512); // Last CABAC byte of layer 2 at POC 0.
     let truncated = without_hashes(&scaled);
-    let [smvd, shifted] = gpm::rejected_spatial_prof().map(|data| without_hashes(&data));
+    let [shifted, shifted_smvd] =
+        [false, true].map(|enabled| without_hashes(&gpm::shifted_spatial_prof(enabled)));
     let temporal = without_hashes(&gpm::shifted_temporal_dual_ciip_upper(true));
     for (bad, failed, reason) in [
-        (smvd.as_slice(), 2, Some("mixed or subpicture RPR")),
+        (
+            shifted_smvd.as_slice(),
+            2,
+            Some("multiple inter-layer prediction tools"),
+        ),
         (
             shifted.as_slice(),
             2,

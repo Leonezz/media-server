@@ -1139,6 +1139,13 @@ impl SpatialProf {
         data
     }
 
+    pub fn direct_smvd(self, disable_prof: bool) -> Vec<u8> {
+        let mut data = self.upper(disable_prof);
+        // The L1 variant omits sps_sbtmvp_enabled_flag.
+        data[534] |= self.pair(0x40, 0x80)[0]; // sps_smvd_enabled_flag
+        data
+    }
+
     pub fn upper(self, disable_prof: bool) -> Vec<u8> {
         let mut data = prof_amvp_without_tmvp();
         match self {
@@ -2358,11 +2365,34 @@ pub fn shifted_smvd() -> Vec<u8> {
     data
 }
 
-pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
-    let mut smvd = SpatialProf::L0.upper(false);
-    let mut shifted = smvd.clone();
-    smvd[534] |= 0x40; // sps_smvd_enabled_flag
+// VTM 24.0 BinEncoder_Std. Each list has 15 active ILRPs at POC 0.
+// Move both weights and every explicit index to slot 14. The L1 MVD
+// at (32,32) is (+1,−1) while L0 stays zero. DecoderApp -p 2.
+pub fn repeated_direct_smvd() -> (Vec<u8>, &'static str) {
+    let mut data = SpatialProf::L1.direct_smvd(false);
+    data.splice(
+        583..623,
+        [
+            0x20, 0x42, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xab, 0x08, 0x7f, 0xff, 0xff, 0xfd,
+            0x47, 0x8f, 0x36, 0x00, 0x04, 0x00, 0x0b, 0x09, 0x20, 0x33, 0x30, 0x2e, 0x80, 0x01,
+            0x00, 0x02, 0x52, 0xa0, 0x37, 0x30, 0x11, 0xe3, 0xfc, 0xf5, 0x37, 0xff, 0xff, 0x6e,
+            0xbf, 0xa6, 0xc0, 0x3a, 0x01, 0x43, 0xf1, 0xca, 0xef, 0x64, 0xde, 0xd3, 0xdd, 0xe6,
+            0xf7, 0xbb, 0x7f, 0xfd, 0x5b, 0xe0,
+        ],
+    );
+    (
+        data,
+        "ac8b8925fe0f9d45916302b188f06e35a16b18932ce5e7663b95759c4bd28b41",
+    )
+}
+
+pub fn shifted_spatial_prof(smvd: bool) -> Vec<u8> {
+    let mut data = if smvd {
+        SpatialProf::L0.direct_smvd(false)
+    } else {
+        SpatialProf::L0.upper(false)
+    };
     // A unit ratio with scaling offsets (+1, −1) on layer 0.
-    shifted[152..161].copy_from_slice(&SHIFTED_WINDOW_X);
-    [smvd, shifted]
+    data[152..161].copy_from_slice(&SHIFTED_WINDOW_X);
+    data
 }

@@ -4103,25 +4103,27 @@ fn spatial_prof_preserves_both_slots_and_feeds_the_next_upper_picture() {
 
     for (case, expected, changed) in SpatialProf::VTM {
         let l0 = case == SpatialProf::L0;
-        let pictures = check_prof_pair(
-            |disabled| case.upper(disabled),
-            0,
-            expected,
-            changed,
-            true,
-            l0.then_some(false),
-        );
-        check_spatial_prof_grid(
-            pictures[0].block_map().unwrap(),
-            case,
-            1,
-            direct_vector(0)(0, 0),
-        );
-        for (previous, picture) in pictures[1..].iter().enumerate() {
-            assert_eq!(
-                picture.block_map().unwrap().at(0, 0).unwrap().motion,
-                InterMotion::Translational([direct_vector(previous)(0, 0); 2])
+        for upper in [SpatialProf::upper, SpatialProf::direct_smvd] {
+            let pictures = check_prof_pair(
+                |disabled| upper(case, disabled),
+                0,
+                expected,
+                changed,
+                true,
+                l0.then_some(false),
             );
+            check_spatial_prof_grid(
+                pictures[0].block_map().unwrap(),
+                case,
+                1,
+                direct_vector(0)(0, 0),
+            );
+            for (previous, picture) in pictures[1..].iter().enumerate() {
+                assert_eq!(
+                    picture.block_map().unwrap().at(0, 0).unwrap().motion,
+                    InterMotion::Translational([direct_vector(previous)(0, 0); 2])
+                );
+            }
         }
     }
 }
@@ -4243,10 +4245,54 @@ fn weighted_dual_ilrp_rejects_a_shifted_colpic_or_prediction_slot_and_can_restar
 }
 
 #[test]
-fn spatial_prof_rejects_smvd_and_shifted_references_without_partial_output() {
-    let [smvd, shifted] = gpm::rejected_spatial_prof();
-    reject_mixed_prof(&smvd, "mixed or subpicture RPR");
-    reject_mixed_prof(&shifted, "multiple inter-layer prediction tools");
+fn smvd_keeps_the_two_direct_layers_distinct_at_the_last_active_slot() {
+    let (data, upper) = gpm::repeated_direct_smvd();
+    let aus = without_suffix_sei(&data);
+    let steps = preflight_three_layers(&aus);
+    let pu = aus[0].pictures().nth(2).unwrap();
+    assert!(pu.config().sequence().sps_smvd_enabled_flag);
+    assert_eq!(pu.picture_header().ph_mvd_l1_zero_flag, Some(false));
+    let refs = &steps[0][2].batch.references[0];
+    for (list, entries) in refs.lists.iter().enumerate() {
+        assert_eq!(entries.len(), 15);
+        for (slot, entry) in entries.iter().enumerate() {
+            let id = if slot == 14 { list } else { 1 - list };
+            assert!(entry.active);
+            assert_eq!(entry.source, VvcReferenceSource::Picture { id, poc: 0 });
+            assert_eq!(entry.scale.unwrap().constraints_active, id == 0);
+        }
+    }
+    let middle = "c1d84494e616cb75b9182d27440add8e6147efe725dc74bfa5cb1af11a75cc4c";
+    check_resampled_outputs(&aus, [middle, upper], |i, _, map| {
+        if i == 0 {
+            let last = |x, y| {
+                Some(Translation {
+                    ref_idx: 14,
+                    ..direct_vector(0)(x, y).unwrap()
+                })
+            };
+            check_spatial_prof_grid(map, gpm::SpatialProf::L1, 14, last(0, 0));
+            assert_eq!(
+                map.at(32, 32).unwrap().motion,
+                InterMotion::Translational([last(0, 0), last(-20, 24)])
+            );
+        } else {
+            assert_eq!(
+                map.at(0, 0).unwrap().motion,
+                InterMotion::Translational([direct_vector(i - 1)(0, 0); 2])
+            );
+        }
+    });
+}
+
+#[test]
+fn spatial_prof_rejects_shifted_references_with_or_without_smvd() {
+    for enabled in [false, true] {
+        reject_mixed_prof(
+            &gpm::shifted_spatial_prof(enabled),
+            "multiple inter-layer prediction tools",
+        );
+    }
 }
 
 #[test]
@@ -6079,6 +6125,30 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
                 );
             }
         });
+    }
+}
+
+#[test]
+fn direct_smvd_does_not_qualify_an_independent_strp_colpic() {
+    for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
+        let mut data = case.native_mixed_chain(true);
+        data[136] |= 0x04; // sps_smvd_enabled_flag on the independent base
+        let aus = without_suffix_sei(&data);
+        assert!(
+            aus[1]
+                .pictures()
+                .next()
+                .unwrap()
+                .config()
+                .sequence()
+                .sps_smvd_enabled_flag
+        );
+        let mut decoder = LayeredDecoder::default();
+        decoder.decode(&aus[0]).unwrap();
+        assert!(matches!(
+            failure(decoder.decode(&aus[1]), Some(2)),
+            DecodeError::Unsupported("inter-layer collocated picture")
+        ));
     }
 }
 

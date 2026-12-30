@@ -299,10 +299,6 @@ pub(super) fn resampled_ilrp_field<S, T>(
 }
 
 pub(super) fn direct_tools<S>(pu: &crate::access::CodedPicture<'_, S>) -> bool {
-    direct_layout(pu) && !pu.config().sequence().sps_smvd_enabled_flag
-}
-
-fn direct_layout<S>(pu: &crate::access::CodedPicture<'_, S>) -> bool {
     colpic_layout(pu) && pu.slices()[0].slice_type() == crate::access::VvcSliceType::B
 }
 
@@ -426,7 +422,7 @@ pub(super) fn mixed_prediction_lists<S, T>(
                 && super::same_layer_poc(picture.config(), poc, r).is_ok()
                 && r.scale.is_some_and(|s| !s.constraints_active)
         }
-    }) && direct_layout(picture)
+    }) && direct_tools(picture)
         && (slot.is_none() || picture.config().sequence().sps_affine_enabled_flag)
         && super::check_collocated_reference(slot, refs).is_ok()
 }
@@ -571,6 +567,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     // the same POC. The walker and the sampler keep each original slot.
     let config = pu.config();
     let seq = config.sequence();
+    // §§8.3.3, 8.3.5 and 7.3.11.5. With only ILRPs, every active
+    // slot is long-term at this POC. Neither list has a symmetric
+    // STRP, so enabling SMVD in the SPS cannot add a CABAC bin.
     let direct = !local && direct_tools(&pu.coded_picture());
     // §§8.3.6 and 8.5.6.6. Native prediction selects ColPic by
     // its signalled slot below. The weight tables remain indexed by
@@ -664,6 +663,8 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         && picture.is_independent_layer()
                         && plans[source.index].0.sampling.unshifted()
                         && direct_tools(&picture.coded_picture())
+                        // Keep the independent STRP producer on its existing path.
+                        && !picture.config().sequence().sps_smvd_enabled_flag
                         && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
                         && let Some(base) = active().next()
                         && active().all(|r| r == base)
@@ -700,7 +701,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         let single = plans[source.index].1.len() == 1;
                         let base_ilrp = (mixed || sole)
                             && single
-                            && direct_layout(&picture.coded_picture())
+                            && direct_tools(&picture.coded_picture())
                             && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
                             && active().next().is_some_and(|base| {
                                 matches!(base.target, VvcReferenceTarget::InterLayer { .. })
