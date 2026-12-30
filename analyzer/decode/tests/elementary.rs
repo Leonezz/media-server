@@ -1080,6 +1080,57 @@ fn av2_independent_x_interleaving_preserves_each_prediction_source() {
 }
 
 #[test]
+fn av2_independent_x_replay_keeps_local_point_updates_on_their_own_branch() {
+    use analyzer_inputs::{ByteSource, InputOptions, VideoColor, formats, indexed_video_color};
+
+    let [mut a, mut b, mut p, mut q] = independent_av2_units();
+    // §§6.10.1, 6.10.6. Both streams declare OPS 1 for M0/T0. X0
+    // replaces its colour and X1 resets its own sets before the deltas.
+    a.splice(2..2, [9, 0x48, 9, 0, 4, 3, 0x30, 4, 0x40, 0x40]);
+    b.splice(2..2, [10, 0xc8, 1, 9, 0, 4, 3, 0x20, 4, 0x40, 0x40]);
+    p.splice(2..2, [9, 0x48, 9, 0, 4, 3, 0x20, 4, 0x40, 0x40]);
+    q.splice(2..2, [4, 0xc8, 1, 0x80, 0x40]);
+    let full = Some(VideoColor::new(1, 1, 1, true));
+    let limited = Some(VideoColor::new(1, 1, 1, false));
+    for s in [
+        open("local.obu", [&a[..], &b, &p, &q].concat()),
+        InputOptions::default()
+            .with_av2_complete_stream()
+            .open_source(
+                ByteSource::from_bytes("local.ivf", ivf_records(&[&a, &b, &p, &q]).into()),
+                formats::IVF,
+            )
+            .unwrap(),
+    ] {
+        check_independent_av2(&s, [16, 191, 16, 191]);
+        let graph = s.presentation();
+        for (picture, color) in graph.pictures().iter().zip([full, limited, limited, None]) {
+            let record = graph.action(picture.producer).unwrap().record;
+            assert_eq!(indexed_video_color(&s, record), color);
+        }
+    }
+}
+
+#[test]
+fn av2_global_point_updates_keep_complete_replay_history() {
+    use analyzer_inputs::ingest::elementary::assemblies;
+
+    let [mut a, _, p, _] = independent_av2_units();
+    // §§7.3.6–7. A local reset follows a global reset in the same TU.
+    let resets = [4, 0xc8, 31, 0x80, 0x40, 3, 0x48, 0x80, 0x40];
+    a.splice(2..2, resets);
+    let s = open("global.obu", [a, p].concat());
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 2);
+    assert!(frames.iter().all(|f| f.av2_branch().is_none()));
+
+    // The same updates after an MSDO must not bypass the X0 to X2 reassignment.
+    let mut data = include_bytes!("../../../codec/av2/tests/data/avm-x-renumber.obu").to_vec();
+    data.splice(11..11, resets);
+    check_extended_streams(data);
+}
+
+#[test]
 fn av2_independent_x_replay_does_not_treat_an_ivf_tick_as_a_single_layer() {
     let [a, b, p, q] = independent_av2_units();
     // A record can start with X1's key before an X0 delta. Two unrelated
@@ -1272,7 +1323,7 @@ fn av2_extended_layers_keep_separate_producers_through_local_restart_and_seek() 
     }
 }
 
-fn check_extended_streams(data: &'static [u8]) {
+fn check_extended_streams(data: impl Into<Bytes>) {
     let s = open("mixed.obu", data);
     let graph = s.presentation();
     assert_eq!(graph.pictures().len(), 8);

@@ -301,7 +301,9 @@ impl Av2History {
                 let h = r.obu.header();
                 match h.obu_type {
                     Av2ObuType::TemporalDelimiter | Av2ObuType::Padding => false,
-                    Av2ObuType::OperatingPointSet | Av2ObuType::LayerConfigurationRecord => true,
+                    Av2ObuType::LayerConfigurationRecord => true,
+                    // §6.10.1. Local OPS updates and resets only affect
+                    // this X. A global OPS (X=31) still requires full replay.
                     _ => h.xlayer_id() != x,
                 }
             })
