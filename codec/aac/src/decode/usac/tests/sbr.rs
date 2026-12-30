@@ -963,6 +963,34 @@ fn quad_rate_repeats_the_highest_order_before_adjusting_the_envelopes() {
 }
 
 #[test]
+fn repeated_bands_use_the_target_inverse_filter_strength() {
+    // Noise bands 29..43 and 43..64 straddle the copy from 35..48.
+    // Set just one of these two invf modes to High. The unpitched
+    // frame omits seven pitch bits. Check the same three PCM positions
+    // as the all-Off case against libxaac, in signed 16-bit units.
+    for (pitched, unpitched, expected) in [
+        (0x06, 0x03, [854., 1474., 902.]),
+        (0x18, 0x0c, [886., 1444., 864.]),
+    ] {
+        let mut d = decoder(QUAD_HBE);
+        for (i, au) in QUAD_HBE_FRAMES.into_iter().enumerate() {
+            let mut data = au.to_vec();
+            if i == 2 {
+                data[8] |= unpitched;
+            } else {
+                data[9] |= pitched;
+            }
+            let output = d.decode(Bytes::from(data)).unwrap();
+            if i > 0 {
+                let at = [4033, 1345, 3906][i - 1];
+                let actual = output.pcm[at] * 32768.;
+                assert!((actual - expected[i - 1]).abs() < 8., "AU {i}: {actual}");
+            }
+        }
+    }
+}
+
+#[test]
 fn quad_rate_replays_both_half_frames_when_the_header_changes() {
     // libxaac S16. Switch 12..64 to 12..49 or 11..49 and change pitch
     // from 60 to 48. Both the older half-frame and its successor matter.

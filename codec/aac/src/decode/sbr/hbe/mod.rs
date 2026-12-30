@@ -119,6 +119,9 @@ impl Transposer {
             PITCH_UNITS
         };
         let slots = parts[0].len() + parts[1].len();
+        debug_assert!(slots >= self.overlap.len());
+        debug_assert!(parts.iter().all(|part| part.len().is_multiple_of(2)));
+        debug_assert!(history.is_multiple_of(2));
         // The retained tail starts at slots. The earliest two-slot
         // window that reaches it starts WINDOW - 2 rows before it.
         // Priming has no consumer for any earlier output.
@@ -228,11 +231,13 @@ mod tests {
                 }
             }
             let (held, live) = input.split_at(count - LOOKAHEAD);
-            for pitch in [None, Some(17)] {
-                full.run([held, live], bank, Operation::Render { pitch });
+            // A cold grid change can prime from a single half frame.
+            // Pitch 29 also triggers cross-products in 4:1 mode.
+            for (prior, pitch) in [(&held[..0], None), (held, Some(29)), (held, None)] {
+                full.run([prior, live], bank, Operation::Render { pitch });
                 assert!(
                     prime
-                        .run([held, live], bank, Operation::Prime { pitch })
+                        .run([prior, live], bank, Operation::Prime { pitch })
                         .is_empty()
                 );
                 assert_eq!(prime.overlap, full.overlap);
