@@ -336,14 +336,62 @@ fn neural_cold_unknown_and_ignored_declarations_do_not_fabricate_history() {
     );
 }
 
+fn subpictures() -> Vec<VvcNalUnit> {
+    VvcAnnexB::decode_exact(include_bytes!("../../../../tests/vtm-subpic-id31.vvc").as_slice())
+        .unwrap()
+        .units()
+        .iter()
+        .map(|u| u.nal.clone())
+        .collect()
+}
+
+fn part(flags: u8, data: &[u8]) -> Vec<u8> {
+    [&[133, (2 + data.len()) as u8, 0x5a, flags][..], data].concat()
+}
+
+#[test]
+fn neural_partial_base_identity_belongs_to_the_layer_clvs() {
+    let units = subpictures();
+    let mut other = BASE.to_vec();
+    other[10] ^= 1; // Different URI tag, unchanged purpose and filter ID.
+    let p = part(0xe0, BASE);
+    let q = part(0x60, &other);
+    for pair in [
+        [&p[..], &q].concat(),
+        [BASE, &q].concat(),
+        [&p[..], &other].concat(),
+    ] {
+        let mut head = units[..6].to_vec();
+        head.insert(2, prefix(0, pair));
+        assert_eq!(physical(head).err(), Some(2));
+    }
+}
+
+#[test]
+fn neural_partial_base_is_checked_across_pictures() {
+    let units = subpictures();
+    let mut other = BASE.to_vec();
+    other[10] ^= 1;
+    for (head, later) in [
+        (part(0xe0, BASE), other.clone()),
+        (BASE.to_vec(), part(0x60, &other)),
+        (part(0xe0, BASE), part(0x60, &other)),
+    ] {
+        let mut first = units[..6].to_vec();
+        first.insert(2, prefix(0, head));
+        let mut reader = VvcAccessUnitAssembler::default();
+        single(&mut reader, &first).unwrap();
+        let mut second = units[6..].to_vec();
+        second.insert(0, prefix(0, later));
+        assert_eq!(single(&mut reader.clone(), &second), Err(0));
+        second[0] = prefix(0, part(0x60, BASE));
+        single(&mut reader, &second).unwrap();
+    }
+}
+
 #[test]
 fn neural_same_target_id_checks_all_payload_bits_even_across_partial_selectors() {
-    let stream =
-        VvcAnnexB::decode_exact(include_bytes!("../../../../tests/vtm-subpic-id31.vvc").as_slice())
-            .unwrap();
-    let mut units: Vec<_> = stream.units()[..6].iter().map(|u| u.nal.clone()).collect();
-    let part =
-        |flags: u8, data: &[u8]| [&[133, (2 + data.len()) as u8, 0x5a, flags][..], data].concat();
+    let mut units = subpictures()[..6].to_vec();
     let mut parts = part(0xe0, ACTIVE);
     parts.extend(part(0x60, ACTIVE));
     units.insert(2, prefix(0, [BASE, &parts].concat()));

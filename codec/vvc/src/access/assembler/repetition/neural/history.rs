@@ -82,6 +82,9 @@ impl Fields {
 
 struct Base {
     owners: u64,
+    // Identity and purpose are CLVS-wide, even for subpicture selectors.
+    // Only the original whole-picture declaration can resolve a full target.
+    whole: u64,
     // Copy only the declared payload. A Bytes slice can retain an entire
     // access unit, including unrelated external-format payloads.
     data: Box<[u8]>,
@@ -324,16 +327,11 @@ impl History {
                 for l in layers(u.layers) {
                     let mask = 1u64 << l;
                     let item = table.edit(l, id)?;
-                    if c.ignored() || u.whole & mask == 0 {
+                    if c.ignored() {
                         item.incomplete = true;
-                        if !c.ignored() && !c.nnpfc_base_flag {
-                            if u.before & mask == 0 {
-                                checks.prior.entry((l, id)).or_insert(item.update);
-                            }
-                            item.update = Update::Partial;
-                        }
                         continue;
                     }
+                    let whole = u.whole & mask != 0;
                     if *item.purpose.get_or_insert(c.nnpfc_purpose) != c.nnpfc_purpose {
                         return Err(VvcCodecError::picture("NNPFC purpose changed in CLVS"));
                     }
@@ -341,20 +339,25 @@ impl History {
                         if compared.insert(Arc::as_ptr(base)) {
                             base.check(c, fields.as_ref(), &event.data, &mut checks.work)?;
                         }
-                        u.known |= mask;
+                        u.known |= base.whole & u.whole & mask;
                     } else if c.nnpfc_base_flag {
                         owners |= mask;
-                        if !item.incomplete && self.complete & mask != 0 {
+                        if whole && !item.incomplete && self.complete & mask != 0 {
                             u.first_base |= mask;
                         }
                     } else if !item.incomplete && self.complete & mask != 0 {
                         return Err(VvcCodecError::picture("NNPFC update without base in CLVS"));
                     }
+                    item.incomplete |= !whole;
                     if !c.nnpfc_base_flag {
                         if u.before & mask == 0 {
                             checks.prior.entry((l, id)).or_insert(item.update);
                         }
-                        item.update = Update::Known(fields.as_ref().and_then(|f| f.suitability));
+                        item.update = if whole {
+                            Update::Known(fields.as_ref().and_then(|f| f.suitability))
+                        } else {
+                            Update::Partial
+                        };
                     }
                 }
                 if owners != 0 {
@@ -366,13 +369,14 @@ impl History {
                     )?;
                     let base = Arc::new(Base {
                         owners,
+                        whole: u.whole & owners,
                         fields,
                         data: Box::from(event.data.as_ref()),
                     });
                     for l in layers(owners) {
                         table.edit(l, id)?.base = Some(base.clone());
                     }
-                    u.known |= owners;
+                    u.known |= owners & u.whole;
                 }
             }
             Signal::Activation(a) => {
@@ -399,7 +403,9 @@ impl History {
                         }
                         continue;
                     };
-                    let Some(base) = &item.base else { continue };
+                    let Some(base) = item.base.as_ref().filter(|b| b.whole & mask != 0) else {
+                        continue;
+                    };
                     if let Some(active) = &a.activation {
                         if !active.nnpfa_target_base_flag {
                             if item.update == Update::None && complete {
