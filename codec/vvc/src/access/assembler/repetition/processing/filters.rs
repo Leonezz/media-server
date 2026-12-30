@@ -47,6 +47,22 @@ impl Chain {
     }
 }
 
+impl super::Layer {
+    fn inherited_order(&self, id: u8, projected: bool) -> Option<&Order> {
+        let [order] = self.chains[&id].orders.as_slice() else {
+            return None;
+        };
+        // C.6 may remove the only carrier of a new prefix. Similarly,
+        // subpicture declarations need not agree with a whole-picture prefix.
+        if (projected || self.partial_prefixes.contains(&id))
+            && order.entries.iter().any(|entry| entry.prefix.is_some())
+        {
+            return None;
+        }
+        Some(order)
+    }
+}
+
 impl History {
     fn forget_filters(&mut self, l: u8, id: u8, partial: bool) {
         let Some(layers) = self.layers.as_mut() else {
@@ -181,7 +197,7 @@ impl Pending {
     }
 
     pub(super) fn check_filters(&self, actual: u64, history: &mut History) -> Result<()> {
-        for (&id, &mask) in &self.partial_filters {
+        for (&id, &mask) in self.partial_filters.iter().chain(&self.partial_orders) {
             for l in bits(mask & actual) {
                 history.forget_filters(l, id, true);
             }
@@ -244,7 +260,9 @@ impl Pending {
             for l in bits(mask & actual) {
                 let key = (l, order.po_id);
                 if let Some(items) = groups.get(&key)
-                    && layers[&l].chains[&order.po_id].orders.len() > 1
+                    && layers[&l]
+                        .inherited_order(order.po_id, self.projected)
+                        .is_none()
                 {
                     work.charge(items.len() + order.entries.len())
                         .map_err(|e| (raw, e))?;
@@ -253,13 +271,15 @@ impl Pending {
             }
         }
         for ((l, id), items) in groups {
-            let chain = &history.layers.as_ref().expect("observed orders")[&l].chains[&id];
-            if let [order] = chain.orders.as_slice() {
+            let layer = &history.layers.as_ref().expect("observed orders")[&l];
+            if let Some(order) = layer.inherited_order(id, self.projected) {
+                let chain = &layer.chains[&id];
                 work.charge(order.entries.len())
                     .map_err(|e| (items[0].source.raw, e))?;
                 // A projected AU can omit an intervening carrier. Only the
                 // physical sequence can prove an earlier update is still last.
                 let complete = !self.projected
+                    && !layer.partial_prefixes.contains(&id)
                     && self
                         .partial_filters
                         .get(&id)

@@ -238,6 +238,9 @@ struct Layer {
     direct: [u64; 4],
     prefixed: [u64; 4],
     partial: [u64; 4],
+    // A subpicture may redeclare the prefix value without changing the
+    // chain's shape. This uncertainty lasts for the rest of this CLVS.
+    partial_prefixes: BTreeSet<u8>,
     chains: BTreeMap<u8, Arc<Chain>>,
     // A fixed 8-bit ID space, pruned separately for the two selectors.
     direct_filters: BTreeSet<u8>,
@@ -356,6 +359,7 @@ pub(super) struct Pending {
     // Chains for which a subpicture-only change prevents a whole-picture
     // conclusion. One layer mask per possible po_id, never one per payload.
     partial_filters: BTreeMap<u8, u64>,
+    partial_orders: BTreeMap<u8, u64>,
 }
 
 impl Pending {
@@ -365,6 +369,18 @@ impl Pending {
         history: &mut History,
         starts: u64,
     ) -> Result<(), (usize, VvcCodecError)> {
+        if !self.partial_orders.is_empty() {
+            let layers = Arc::make_mut(history.layers.get_or_insert_with(Default::default));
+            for (&id, &mask) in &self.partial_orders {
+                for l in super::neural::layers(mask & actual) {
+                    let layer = Arc::make_mut(layers.entry(l).or_default());
+                    if starts & (1u64 << l) != 0 {
+                        layer.partial[usize::from(id / 64)] |= 1 << (id % 64);
+                    }
+                    layer.partial_prefixes.insert(id);
+                }
+            }
+        }
         let mut work = ChainBudget::default();
         for &(raw, layers, ref order) in &self.orders {
             history
@@ -461,16 +477,9 @@ impl AuSei<'_> {
                         .charge(order.entries.len() * (whole.count_ones() as usize).max(1))?;
                     if !ignored {
                         if whole != layers {
-                            *self.processing.partial_filters.entry(po_id).or_default() |=
+                            *self.processing.partial_orders.entry(po_id).or_default() |=
                                 layers & !whole;
                         }
-                        self.nesting.processing.change(
-                            (layers & !whole) & starts,
-                            |layer, _| {
-                                layer.partial[usize::from(po_id / 64)] |= 1 << (po_id % 64);
-                                Ok(0)
-                            },
-                        )?;
                         if whole != 0 {
                             self.processing.orders.push((raw, whole, order));
                         }

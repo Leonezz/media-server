@@ -482,6 +482,75 @@ fn neural_removed_carrier_does_not_turn_a_valid_target_into_a_missing_base() {
     }
 }
 
+fn changing_prefix() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let order = |id: &[u8]| chain(7, 14, &[(210, 0, true, &[]), (211, 1, true, id)]);
+    let base = inline_metadata(7, true, None, 15, None, Some(8));
+    (
+        order(ID7),
+        order(&[7, 0x11]),
+        pon(&[(0, &base), (1, ACTIVE)]),
+    )
+}
+
+#[test]
+fn neural_spo_cannot_inherit_a_prefix_over_subpicture_redeclarations() {
+    let (first, changed, messages) = changing_prefix();
+    let units = subpictures();
+    let mut head = units[..6].to_vec();
+    let mut tail = units[6..].to_vec();
+    head.insert(2, prefix(0, first.clone()));
+    let mut reader = VvcAccessUnitAssembler::default();
+    single(&mut reader, &head).unwrap();
+    tail.insert(0, prefix(0, messages.clone()));
+    assert_eq!(single(&mut reader.clone(), &tail), Err(0));
+    let scopes = [part(0xe0, &changed), part(0x60, &changed)].concat();
+    tail.insert(0, prefix(0, scopes.clone()));
+    single(&mut reader, &tail).unwrap();
+    // The change can also predate this picture. A fresh whole-picture
+    // declaration remains positive evidence even then.
+    head[2] = prefix(0, [first.clone(), scopes].concat());
+    let mut reader = VvcAccessUnitAssembler::default();
+    single(&mut reader, &head).unwrap();
+    single(&mut reader.clone(), &tail[1..]).unwrap();
+    tail[0] = prefix(0, first);
+    assert_eq!(single(&mut reader, &tail), Err(1));
+}
+
+#[test]
+fn neural_spo_cannot_inherit_a_prefix_over_a_removed_layer_carrier() {
+    let (first, changed, messages) = changing_prefix();
+    let stream =
+        VvcAnnexB::decode_exact(include_bytes!("../../../../tests/vtm-ols.vvc").as_slice())
+            .unwrap();
+    let mut units: Vec<_> = stream.units()[..20].iter().map(|u| u.nal.clone()).collect();
+    units.insert(18, prefix(3, messages));
+    units.insert(16, prefix(0, nested(&changed)));
+    units.insert(13, prefix(3, first.clone()));
+    units.insert(7, prefix(0, first));
+    let survey: VvcLayerSurvey = units.iter().map(VvcNalUnit::header).collect();
+    let mut source = VvcAccessUnitSplitter::default();
+    let mut groups = Vec::new();
+    for (i, n) in units.into_iter().enumerate() {
+        groups.extend(source.push(n, i).unwrap());
+    }
+    groups.extend(source.finish().unwrap());
+    assert_eq!(groups.len(), 2);
+    let plan = survey
+        .select(
+            &groups[0],
+            Some(VvcOperatingPoint::try_new(1, 0).unwrap()),
+            None,
+        )
+        .unwrap();
+    let mut reader = plan.assembler().unwrap();
+    for au in groups {
+        for (n, t) in plan.extract_au(au.into_units()).unwrap() {
+            reader.push(n, t).unwrap();
+        }
+        reader.finish_access_unit().unwrap().unwrap();
+    }
+}
+
 // H.274 §8.30.1.2. A prefix below includes its length and alignment;
 // the last significant bit of the ID distinguishes 7 from 8.
 const ID7: &[u8] = &[6, 0x11];
