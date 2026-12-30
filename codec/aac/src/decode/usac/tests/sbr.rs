@@ -1,7 +1,10 @@
 //! Hand-packed conventional SBR. PCM checkpoints are from FDK AAC
 //! 2.0.3, signed 16-bit output with DRC, limiter and concealment disabled.
 use super::*;
-use crate::{decode::SbrHeaderSource, mpeg4_configuration::usac_specific_config::StereoConfig};
+use crate::{
+    decode::{LowBandInput, SbrHeaderSource},
+    mpeg4_configuration::usac_specific_config::StereoConfig,
+};
 
 const CONFIG: &[u8] = &[0x1b, 0x08, 0, 0x59, 0];
 // Nonzero FD core, default header, FIXFIX, absolute level 12 and three tones.
@@ -725,12 +728,12 @@ fn conventional_patching_with_hbe_uses_the_previous_overlapped_core() {
     let mut d = decoder(HBE);
     let mut plain = decoder(HBE);
     let first = d.decode(Bytes::from_static(HELD)).unwrap();
-    assert_eq!(first.channels[0].core_input, CoreInput::StartupSilence);
+    assert_eq!(first.sbr[0].low_band_input, LowBandInput::StartupSilence);
     // The low bands start silent. Tones and noise still come from this AU.
     check(first.pcm[1477], -6);
     assert_eq!(first.pcm, decode(&mut plain, HELD));
     let second = d.decode(Bytes::from_static(FOLLOW)).unwrap();
-    let CoreInput::Delayed(ref owner) = second.channels[0].core_input else {
+    let LowBandInput::Delayed(ref owner) = second.sbr[0].low_band_input else {
         panic!()
     };
     assert_eq!(owner.inputs_back, 1);
@@ -747,14 +750,37 @@ fn conventional_patching_with_hbe_uses_the_previous_overlapped_core() {
 }
 
 #[test]
+fn playback_holds_the_same_analysis_and_origin_as_measurement() {
+    let mut playback = decoder(HBE);
+    let mut measured = decoder(HBE);
+    let first = measured.decode(Bytes::from_static(HELD)).unwrap();
+    assert_eq!(decode(&mut playback, HELD), first.pcm);
+    let mut owner = first.channels[0].bits.clone();
+    for selected in [FOLLOW, HELD, FOLLOW] {
+        let frame = playback.decode(Bytes::from_static(selected)).unwrap();
+        let reference = measured.decode(Bytes::from_static(selected)).unwrap();
+        assert_eq!(frame.pcm, reference.pcm);
+        assert_eq!(frame.sbr, reference.sbr);
+        assert_eq!(
+            frame.sbr[0].low_band_input,
+            LowBandInput::Delayed(crate::decode::WindowInput {
+                inputs_back: 1,
+                bits: owner,
+            })
+        );
+        owner = frame.channels[0].bits.clone();
+    }
+}
+
+#[test]
 fn eight_to_three_delays_the_768_sample_core_for_conventional_hbe_patches() {
     let mut d = decoder(&[0x1a, 0x08, 0x04, 0x59, 0]);
     let first = d.decode(Bytes::from_static(HELD)).unwrap();
-    assert_eq!(first.channels[0].core_input, CoreInput::StartupSilence);
+    assert_eq!(first.sbr[0].low_band_input, LowBandInput::StartupSilence);
     assert_eq!(first.channels[0].spectrum.len(), 768);
     check(first.pcm[1477], -6);
     let second = d.decode(Bytes::from_static(FOLLOW)).unwrap();
-    let CoreInput::Delayed(ref owner) = second.channels[0].core_input else {
+    let LowBandInput::Delayed(ref owner) = second.sbr[0].low_band_input else {
         panic!()
     };
     assert_eq!(owner.inputs_back, 1);
@@ -781,11 +807,11 @@ fn only_the_element_declaring_harmonic_sbr_delays_its_core() {
         let single = mono.decode(Bytes::from_static(HELD)).unwrap();
         let channels = decode(&mut stereo, pair);
         assert_eq!(output.channels.len(), 3);
-        assert_eq!(output.channels[0].core_input, single.channels[0].core_input);
+        assert_eq!(output.sbr[0].low_band_input, single.sbr[0].low_band_input);
         assert!(
-            output.channels[1..]
+            output.sbr[1..]
                 .iter()
-                .all(|ch| ch.core_input == CoreInput::Current)
+                .all(|ch| ch.low_band_input == LowBandInput::Current)
         );
         assert_eq!(output.pcm.len(), 2048 * 3);
         for (i, frame) in output.pcm.as_chunks::<3>().0.iter().enumerate() {

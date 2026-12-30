@@ -1451,10 +1451,11 @@ Apply the resulting gain to the transposed signal only.
 Apply inter-TES independently to each channel and envelope after gain
 and noise adjustment and before adding tones. The probe distinguishes
 explicit zero from an absent mode. Enabling HBE in the configuration
-delays the analysis input by one core frame even when the frame selects
-conventional patching. Each affected channel retains its overlapped
-block until the next successful decode. Startup
-without pre-roll feeds silence to the low bands. Current SBR envelopes,
+delays low-band delivery by one core frame even for conventional patches.
+Each affected channel analyzes the current overlapped core once and holds
+the QMF rows with their predictor prefix and source range. Commit those
+rows only when every channel succeeds. Startup without pre-roll feeds
+silence to the low bands. Current SBR envelopes,
 tones and noise still drive the high bands.
 For a single-channel element, PVC modes 1 and 2 predict each slot's
 QMF energies from the channel's low-band
@@ -1502,8 +1503,8 @@ synthesis ramp. The AAC and USAC providers project the same WindowSpan
 contract through the sample index for direct overlap-add output. After
 QMF synthesis, the providers share a projection from QMF slots to output
 sample intervals. Keep core measurements separate from final PCM. Map
-the latter to the current SBR data and the block supplied to the analysis
-bank. For a delayed block, use the preceding sample or the final embedded
+the latter to the current SBR data and the low bands selected by the
+filterbank. For delayed rows, use the preceding sample or the final embedded
 child. Startup silence has no coded core owner. A pair of transform terms
 cannot describe a selected output sample after QMF synthesis.
 An unsupported active codec constrains whole-track playback. Individual

@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use super::{BankInput, Channel, ChannelSource, DecodeError, Decoder, IcsInfo, Overlap};
+use super::{Channel, DecodeError, Decoder, IcsInfo, Overlap};
 use crate::decode::{SbrEvidence, WindowInput, WindowSpan, filterbank::Windowing};
 
 /// One outer access unit. Embedded pre-roll never emits a second frame.
@@ -19,19 +19,7 @@ pub struct DecodedFrame {
     pub sbr: Vec<SbrEvidence>,
 }
 
-/// The core block delivered to the output path for this channel.
-/// The signalled extension, if present, always belongs to the selected AU.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CoreInput {
-    Current,
-    /// HBE lookahead starts with silence in the absence of pre-roll.
-    StartupSilence,
-    /// The previous overlapped core, possibly embedded in the selected AU.
-    Delayed(WindowInput),
-}
-
 pub struct ChannelEvidence {
-    pub core_input: CoreInput,
     /// Entire core element, relative to the selected access unit.
     pub bits: Range<usize>,
     /// Signalled window sequence, shape and scalefactor band layout.
@@ -87,13 +75,12 @@ impl Capture {
         &mut self,
         channel: &Channel<'_>,
         previous: Option<&Overlap>,
-        source: ChannelSource<'_>,
+        bits: &Range<usize>,
         windowing: Windowing,
         imdct: Vec<f32>,
         block: &[f32],
     ) {
         let n = channel.values.len();
-        let bits = source.bits;
         let prior_input = |bits: &Range<usize>| WindowInput {
             inputs_back: self.inputs_back,
             bits: bits.clone(),
@@ -124,13 +111,7 @@ impl Capture {
                 previous: Vec::new(),
             });
         }
-        let core_input = match source.input {
-            BankInput::Current => CoreInput::Current,
-            BankInput::StartupSilence => CoreInput::StartupSilence,
-            BankInput::Delayed { bits, .. } => CoreInput::Delayed(prior_input(bits)),
-        };
         self.channels.push(ChannelEvidence {
-            core_input,
             bits: bits.clone(),
             info: channel.info,
             windowing,

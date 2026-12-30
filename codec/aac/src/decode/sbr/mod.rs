@@ -116,8 +116,20 @@ pub enum PvcSignal {
     LowOnly { kx: u8 },
 }
 
+/// The low-frequency signal used for this output. The transmitted SBR
+/// controls always belong to the selected frame.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LowBandInput {
+    Current,
+    /// The first HBE frame has no predecessor or embedded pre-roll.
+    StartupSilence,
+    /// Earlier QMF analysis, possibly from a child of this very input.
+    Delayed(WindowInput),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SbrEvidence {
+    pub low_band_input: LowBandInput,
     pub channel: u8,
     /// Nominal QMF block length, excluding overlap and predictor rows.
     pub frame_slots: usize,
@@ -167,6 +179,8 @@ pub(super) struct Packet {
     coupled: bool,
     settings: Settings,
     bands: SbrBands,
+    // The core owner for analysis held until the next AU (USAC HBE only).
+    lookahead: Option<Range<usize>>,
     grid: Grid,
     invf: Vec<InverseFilterMode>,
     harmonics: Vec<bool>,
@@ -198,6 +212,7 @@ impl Packet {
             coupled,
             settings,
             bands,
+            lookahead: None,
             grid,
             invf: Vec::new(),
             harmonics: Vec::new(),
@@ -233,11 +248,13 @@ impl Packet {
         &self,
         frame_slots: usize,
         previous: Option<(&Self, usize)>,
+        low_band_input: LowBandInput,
     ) -> SbrEvidence {
         let overlap = previous.and_then(|(packet, inputs_back)| {
             pvc::Overlap::new(&self.grid, Some(packet)).map(|o| (o, inputs_back))
         });
         SbrEvidence {
+            low_band_input,
             pvc_overlap: overlap.map(|(o, inputs_back)| {
                 let frequencies = o.packet.bands.frequencies();
                 PvcOverlap {
@@ -338,10 +355,19 @@ impl Packet {
     }
 }
 
+// Preserve ownership even when the preceding request was PCM-only.
+struct HeldAnalysis {
+    bits: Range<usize>,
+    rows: Vec<qmf::Row>,
+}
+
 #[derive(Default)]
 pub(super) struct Channel {
     last: Option<Packet>,
     analysis: qmf::Analysis,
+    // Held rows include the predictor and overlap prefix from their
+    // own analysis epoch. They are only borrowed during the next AU.
+    held: Option<HeldAnalysis>,
     adjustment: hf::Adjustment,
     synthesis: qmf::Synthesis,
     stereo: Option<ps::State>,
@@ -377,6 +403,7 @@ impl Channel {
             Channel {
                 last: packet,
                 analysis: old.analysis.clone(),
+                held: None,
                 synthesis: old.synthesis.clone(),
                 adjustment: old.adjustment.clone(),
                 stereo: old.stereo.clone(),
@@ -404,8 +431,27 @@ impl Channel {
     ) -> Vec<qmf::Row> {
         let low = self.analysis.split(core, channels, i, bank);
         if let Some(p) = &mut self.last {
+            // ISO/IEC 23003-3:2020 §7.5. HBE reserves one frame even
+            // when this channel explicitly selects conventional patches.
+            let silence;
+            let signal = if let Some(bits) = p.lookahead.take() {
+                let count = low.len();
+                self.held = Some(HeldAnalysis { bits, rows: low });
+                // The decoder's configuration is fixed across an epoch.
+                // Layout changes require a fresh analysis bank.
+                if let Some(held) = previous.and_then(|c| c.held.as_ref()) {
+                    debug_assert_eq!(held.rows.len(), count);
+                    &held.rows[..]
+                } else {
+                    debug_assert!(previous.is_none());
+                    silence = vec![qmf::SILENCE; count];
+                    &silence
+                }
+            } else {
+                &low
+            };
             self.adjustment.process(
-                &low,
+                signal,
                 bank,
                 p,
                 previous.and_then(|c| c.last.as_ref()),
@@ -432,6 +478,7 @@ impl Channel {
 
     pub(super) fn discard_filterbanks(&mut self) {
         self.analysis = qmf::Analysis::default();
+        self.held = None;
         self.synthesis = qmf::Synthesis::default();
     }
 
@@ -587,7 +634,15 @@ impl Synthesis {
             if let Some(p) = &mut next.last {
                 if let Some(inputs_back) = evidence_inputs_back {
                     let prior = old.and_then(|c| c.last.as_ref()).map(|p| (p, inputs_back));
-                    output.evidence.push(p.evidence(slots, prior));
+                    let input = match (&next.held, old.and_then(|c| c.held.as_ref())) {
+                        (None, _) => LowBandInput::Current,
+                        (Some(_), None) => LowBandInput::StartupSilence,
+                        (Some(_), Some(held)) => LowBandInput::Delayed(WindowInput {
+                            bits: held.bits.clone(),
+                            inputs_back,
+                        }),
+                    };
+                    output.evidence.push(p.evidence(slots, prior, input));
                 }
                 // Only quantized levels and the grouped PVC history are
                 // predictors. Release per-bin targets before retaining the AU.
