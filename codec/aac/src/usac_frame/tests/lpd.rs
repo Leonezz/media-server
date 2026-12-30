@@ -230,6 +230,16 @@ fn acelp_uses_each_codebook_width_and_the_core_clock() {
             let node = truncated.get(truncated.diagnostics[0].node_id).unwrap();
             assert_eq!(node.status, NodeStatus::Truncated);
             assert_eq!(node.span.end.to_wire_bits(), ((pos - 7) / 8 * 8) as u64);
+            let complete = absolute.len() - 1;
+            for (name, count) in [
+                ("index_value", complete),
+                ("pulse", complete * [4, 6, 8, 10, 12, 16][code]),
+            ] {
+                assert_eq!(
+                    truncated.nodes.iter().filter(|n| n.name() == name).count(),
+                    count
+                );
+            }
         }
     }
 }
@@ -307,6 +317,21 @@ fn acelp_signed_pulses_interleave_and_sum_on_each_track() {
             );
         }
         if width == 64 {
+            for (i, label) in [
+                "All four pulses in one half",
+                "One lower and three upper pulses",
+                "Two pulses in each half",
+                "Three lower and one upper pulse",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let node = tree
+                    .find_by_path(&format!("{field}.prefix[{i}].section"))
+                    .unwrap();
+                assert_eq!(node.value, UInt(i as u64));
+                assert_eq!(node.meaning.as_deref(), Some(label));
+            }
             for (bytes_used, last) in [(4, "prefix[3].section"), (11, "track[3].rank")] {
                 let (_, partial) = rejected(MONO, &bytes[..bytes_used]);
                 let failure = partial.get(partial.diagnostics[0].node_id).unwrap();
@@ -326,6 +351,27 @@ fn acelp_signed_pulses_interleave_and_sum_on_each_track() {
             }
         }
     }
+}
+
+#[test]
+fn acelp_four_pulses_in_one_half_select_either_quarter() {
+    // Four 00 sections. Ranks 32, 0, 8192 and 8224 independently
+    // select the half and the quarter occupied by the restricted pair.
+    let mut w = MsbBitWriter::new();
+    w.write_bits(13, 0x1d05).unwrap();
+    for _ in 0..4 {
+        acelp_with_word(&mut w, 4, 64, 0x0000_8000_0800_2020);
+    }
+    finish_acelp(&mut w, false, 4);
+    let (frame, _) = checked(MONO, &w.into_vec());
+    let LpdCoding::Acelp(division) = &lpd(&frame).blocks[0].coding else {
+        panic!()
+    };
+    let mut expected = [0; 64];
+    for (pos, amplitude) in [(0, 2), (1, 4), (16, 2), (34, 4), (35, 2), (51, 2)] {
+        expected[pos] = amplitude;
+    }
+    assert_eq!(division.subframes[0].icb_index.excitation(), expected);
 }
 
 fn finish_acelp(w: &mut MsbBitWriter, short: bool, count: usize) {

@@ -122,9 +122,11 @@ impl AcelpIndex {
             Layout::Four(()) => {
                 let mut splits = [Split::Together; TRACKS];
                 for (i, split) in splits.iter_mut().enumerate() {
-                    let code =
-                        b.scope_indexed(f.prefix, i as u32, |b| b.u8_bits(f.layout, Split::BITS))?;
-                    *split = Split::ALL[usize::from(code)];
+                    *split = b.scope_indexed(f.prefix, i as u32, |b| {
+                        b.try_map_bits(f.layout, Split::BITS, |code| {
+                            Ok::<_, AACCodecError>(Split::ALL[code as usize])
+                        })
+                    })?;
                 }
                 Layout::Four(splits)
             }
