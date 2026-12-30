@@ -1359,6 +1359,33 @@ fn usac_wav_keeps_element_order_and_applies_the_edit_once() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn usac_patch_capacity_is_unavailable_without_corrupting_the_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("patch-limit.m4a");
+    let file = path.to_str().unwrap();
+    let asc = &[0xf9, 0x46, 0x23, 0x81, 0, 0x0f, 0xa0];
+    let au = &[0x80, 0, 0x04, 0x10, 0, 0x02, 0xd0, 0, 0, 0x58, 0];
+    std::fs::write(
+        file,
+        analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[au])], None),
+    )
+    .unwrap();
+    let caps = report(&["capabilities", file, "--record", "1"]);
+    let record = &caps["data"]["record"];
+    assert_eq!(record["deep_syntax"], "available");
+    assert_eq!(record["decode"], "unsupported_configuration");
+    let doctor = report(&["doctor", file, "--decode"]);
+    let coverage = &doctor["coverage"]["decode"];
+    assert_eq!(coverage["unavailable"], 1, "{coverage}");
+    assert_eq!(coverage["failed"], 0);
+    assert_eq!(
+        coverage["exceptions"][0]["reason"],
+        "unsupported_configuration"
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn usac_doctor_keeps_a_damaged_target_separate_from_an_unsupported_predecessor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("broken.m4a");

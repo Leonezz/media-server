@@ -1420,9 +1420,12 @@ or a 768-sample core with 24 analysis bands at 8:3. Both produce 32 QMF
 slots and 2048 samples per output channel. At 4:1 a 1024-sample core feeds
 16 analysis bands for 64 QMF slots and 4096 output samples. Each grid unit
 covers four slots and the analysis history retains twelve overlap rows
-plus two predictor rows. The frequency tables retain their mode and output
-rate for patch construction. Quad-rate synthesis allows up to six patches.
-Larger grids remain inspectable even if synthesis fails at the SBR element.
+plus two predictor rows. The frequency tables include the conventional
+patch plan derived at the original output rate. Ingestion and playback
+check the same result, including any required pre-roll. A quad-rate grid
+requiring more than six patches remains inspectable. Mark its sample
+unsupported for preview and count decoding as unavailable. An impossible
+patch layout is a separate decode failure.
 The probe uses the renderer's
 nominal slot count to place envelope edges on the output clock, including
 when the final envelope extends into the next block.
