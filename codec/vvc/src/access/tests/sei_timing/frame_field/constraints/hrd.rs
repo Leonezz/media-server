@@ -190,6 +190,93 @@ fn vps_hrd_is_checked_only_when_its_multilayer_ols_is_witnessed() {
     }
 }
 
+// The grouped VPS signals both HRD tables, one row each. Copy its entire
+// byte-aligned general prefix up to hrd_cpb_cnt_minus1 into layer 0's SPS.
+// OLS-specific rate and size values are free to differ (§7.4.6.1).
+fn grouped_sps_schedule(vps: &VvcNalUnit, sps: &VvcNalUnit, count: u64) -> VvcNalUnit {
+    use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
+
+    let v = unescape_ebsp_to_rbsp(vps.payload());
+    let mut body = unescape_ebsp_to_rbsp(sps.payload()).into_owned();
+    assert_eq!(body.split_off(109), [0x10, 0x20]);
+    let mut b = MsbBitWriter::new();
+    b.write_bits(7, 0b000_1001).unwrap(); // set sps_timing_hrd_params_present_flag
+    for &byte in &v[20..31] {
+        b.write_bits(8, u64::from(byte)).unwrap();
+    }
+    b.write_ue(count - 1).unwrap();
+    b.write_bit(true);
+    b.write_ue(0).unwrap(); // fixed rate, one tick
+    // One schedule table each for NAL and VCL.
+    for _ in 0..2 {
+        for i in 0..count {
+            // AU rate, size, DU size and rate, each minus one.
+            for value in [i + 1, 1, 0, i + 1] {
+                b.write_ue(value).unwrap();
+            }
+            b.write_bit(false);
+        }
+    }
+    b.write_bits(4, 1).unwrap(); // no fields, VUI or extension, then stop bit
+    body.extend(b.into_vec());
+    VvcNalUnit::try_new(sps.header(), rbsp_vec_to_ebsp_bytes(body)).unwrap()
+}
+
+#[test]
+fn general_hrd_count_crosses_vps_and_sps_but_not_the_ols_schedule_values() {
+    let (mut units, _) = buffering::grouped_schedule();
+    let vps = units[2].clone();
+    let sps = units[3].clone();
+    let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(vps.payload().clone()))
+        .unwrap();
+    let v = &video.timing_parameters[0].sublayers[0];
+    assert_eq!((v.nal_schedules.len(), v.vcl_schedules.len()), (1, 1));
+    for count in [1, 2] {
+        units[3] = grouped_sps_schedule(&vps, &sps, count);
+        let seq = VvcSequenceHeader::inspect_bytes(units[3].payload().clone())
+            .parsed
+            .unwrap();
+        let timing = seq.timing_hrd.unwrap();
+        assert_eq!(video.general_timing_hrd.as_ref(), Some(&timing.general));
+        let s = &timing.sublayers[0];
+        assert_eq!(s.nal_schedules.len(), count as usize);
+        assert_eq!(s.vcl_schedules.len(), count as usize);
+        assert_ne!(s.nal_schedules[0], v.nal_schedules[0]);
+
+        let direct = VvcConfig::try_new(Some(vps.clone()), units[3].clone(), units[4].clone());
+        if count == 1 {
+            direct.unwrap();
+        } else {
+            assert!(matches!(
+                direct,
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "conflicting VPS and SPS general HRD parameters"
+                })
+            ));
+        }
+        for swapped in [false, true] {
+            let mut source = units.clone();
+            if swapped {
+                source.swap(2, 3);
+            }
+            let mut reader = VvcAccessUnitAssembler::default();
+            reader.push(source[2].clone(), 2).unwrap();
+            let second = reader.push(source[3].clone(), 3);
+            if count == 1 {
+                second.unwrap();
+            } else {
+                assert!(matches!(
+                    second,
+                    Err(VvcCodecError::InvalidPicture {
+                        reason: "inconsistent general HRD parameters in bitstream"
+                    })
+                ));
+            }
+            assert_eq!(physical(source).err(), (count == 2).then_some(3));
+        }
+    }
+}
+
 const DCI_ERROR: &str = "no DCI profile covers all constraints of this OLS";
 
 fn main_ten(level: u8, p: &mut [u8]) {
