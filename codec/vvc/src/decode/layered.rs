@@ -511,21 +511,10 @@ fn check_mixed_strps<T: Copy + Eq>(
         .iter()
         .flatten()
         .filter(|r| r.active && matches!(r.target, VvcReferenceTarget::ShortTerm(_)));
-    let first = local.clone().next().ok_or(DecodeError::MissingReference)?;
-    let active = base.chain(local);
-    // §8.5.2.12 (598)–(605). Each distance uses its own list and
-    // index. For unequal POCs, only accept the low-delay case with
-    // NoBackwardPredFlag set on both pictures.
-    let multiple = active.clone().any(|r| r.target != first.target);
     // Use the marking immediately before this PU. At EOB the consumer's
     // transition has already drained the DPB, including the producer.
     let retained = &earlier.last().expect("earlier ColPic").retained_references;
-    for binding in active {
-        if multiple
-            && !matches!(binding.target, VvcReferenceTarget::ShortTerm(p) if p < consumer.batch.poc)
-        {
-            return Err(DecodeError::Unsupported("inter-layer collocated picture"));
-        }
+    for binding in base.chain(local) {
         let id = binding.source.id().ok_or(DecodeError::MissingReference)?;
         if !retained.contains(&(id, false)) {
             return Err(DecodeError::MissingReference);
@@ -667,10 +656,10 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // an ILRP. Use the slot selected by §8.3.6, which can
                     // name the only direct layer or either of two. Check
                     // the producer's own STRPs before borrowing its grid.
-                    // Repeated references and all-past lists cannot form
-                    // a symmetric pair (§8.3.5). If the producer used
-                    // TMVP, native_strps checks its own ColPic slot.
-                    // Borrow its final motion field for this PU.
+                    // Each walker derives its own symmetric indices and
+                    // NoBackwardPredFlag from its active slots (§§8.3.5–6).
+                    // Borrow the final field. The consumer selects a list
+                    // and scales with both signed distances (§8.5.2.12).
                     if decode.mixed_prediction_lists
                         && decode.sampling.unshifted()
                         && picture.is_independent_layer()

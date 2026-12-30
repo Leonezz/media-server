@@ -7,6 +7,29 @@ pub const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
 pub const NATIVE_STRPS: &[u8] = include_bytes!("../vtm-ilrp-native-strps.vvc");
 pub const FUTURE_STRPS: &[u8] = include_bytes!("../vtm-ilrp-future-strps.vvc");
 
+pub fn unavailable_future_strp() -> Vec<u8> {
+    let mut data = FUTURE_STRPS.to_vec();
+    data[1236] |= 0x20; // ph_non_ref_pic_flag on upper POC 2 only.
+    data
+}
+
+// Original VTM 24.0, two 64×64 layers, QPs 33/24. A blend of two
+// moving textures gives a bidirectional ColPic at POC 1. Index N is
+// sh_collocated_from_l0_flag, hence the producing list for both MVPs.
+// Include the final upper L0 vector in 1/16 units and the display digest.
+pub const BIDIRECTIONAL_STRPS: [(&[u8], [i32; 2], &str); 2] = [
+    (
+        include_bytes!("../vtm-ilrp-bidir-l0.vvc"),
+        [32, 0],
+        "935586e35392111abde458a86514268d749ec0e23d4c566bbf6f1266a408da0a",
+    ),
+    (
+        include_bytes!("../vtm-ilrp-bidir-l1.vvc"),
+        [64, -32],
+        "87b8a94f70ca31f06a091a9fdbc2116cafb9168b08d2cf2cb507b7ee349f3bb0",
+    ),
+];
+
 const LEFT_WINDOW: [u8; 9] = [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88];
 
 const SHIFTED_WINDOW_X: [u8; 9] = [0x0a, 0x9e, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62];

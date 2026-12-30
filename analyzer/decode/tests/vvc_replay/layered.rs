@@ -1929,14 +1929,42 @@ fn mixed_ilrp_replay_recovers_with_the_independent_colpic() {
 }
 
 #[test]
-fn native_colpic_replay_keeps_the_layer_and_slot_after_a_future_reference() {
-    use codec_vvc::decode::DecodeError;
+fn bidirectional_colpic_replays_both_lists_and_the_reordered_successor() {
+    for (n, (data, [dx, dy], digest)) in gpm::BIDIRECTIONAL_STRPS.into_iter().enumerate() {
+        let clean = open("original.vvc", ended(data));
+        let s = open("reordered.vvc", ended(&without_hashes(data)));
+        let frames = assemblies(&s).unwrap().frames();
+        check_upper_displays(&s, &clean, 2, digest, &[1, 5, 3, 7], |i, units| {
+            if i == 5 {
+                assert_eq!(
+                    units.at(0, 0).unwrap().motion,
+                    SpatialMotion::Translational([
+                        spatial_vector(frames[1].record, 0, n as u8, dx, dy),
+                        spatial_vector(frames[3].record, 2, (1 - n) as u8, -dx, -dy),
+                    ])
+                );
+            } else if i == 7 {
+                assert_eq!(
+                    units.at(0, 0).unwrap().motion,
+                    SpatialMotion::Translational([
+                        spatial_vector(frames[5].record, 1, 0, 2 * dx, 2 * dy),
+                        None,
+                    ])
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn native_colpic_replay_recovers_after_an_unusable_future_strp() {
+    use codec_vvc::VvcCodecError;
     let clean = open("native.vvc", ended(gpm::NATIVE_STRPS));
     let session = open(
         "restart.vvc",
         ended(
             &[
-                without_hashes(gpm::FUTURE_STRPS),
+                without_hashes(&gpm::unavailable_future_strp()),
                 without_hashes(gpm::NATIVE_STRPS),
             ]
             .concat(),
@@ -1951,11 +1979,14 @@ fn native_colpic_replay_keeps_the_layer_and_slot_after_a_future_reference() {
         else {
             panic!("published PU {i}")
         };
-        assert_eq!(missing_prereq.frame_id(), frames[5].record);
-        assert_eq!(missing_prereq.stage(), "picture.preflight");
+        // Ordering rejects the complete POC 1 AU before preflight.
+        assert_eq!(missing_prereq.frame_id(), frames[4].record);
+        assert_eq!(missing_prereq.stage(), "picture.decode");
         assert!(matches!(
-            yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
-            Some(DecodeError::Unsupported("inter-layer collocated picture"))
+            yams_diagnostics::find_source::<VvcCodecError>(&missing_prereq),
+            Some(VvcCodecError::InvalidPicture {
+                reason: "invalid reference picture"
+            })
         ));
     }
     for i in [15, 9, 11, 13, 15] {
@@ -2031,6 +2062,19 @@ fn check_layered_displays(
     order: &[usize],
     check: impl Fn(usize, &dyn analyzer_playback::CodingUnits),
 ) {
+    check_upper_displays(s, s, 3, digest, order, check)
+}
+
+// The last coded PU in each AU is the upper layer. Compare every
+// display with a cold decode and the upper layer with VTM in output order.
+fn check_upper_displays(
+    s: &AnalysisSession,
+    control: &AnalysisSession,
+    layers: usize,
+    digest: &str,
+    order: &[usize],
+    check: impl Fn(usize, &dyn analyzer_playback::CodingUnits),
+) {
     let graph = s.presentation();
     let mut cursor = playback().video();
     let mut hash = Sha256::new();
@@ -2043,8 +2087,8 @@ fn check_layered_displays(
         else {
             panic!("missing reordered PU {i}")
         };
-        assert_eq!(image.planes, ready(&mut playback().video(), s, i));
-        if i % 3 != 2 {
+        assert_eq!(image.planes, ready(&mut playback().video(), control, i));
+        if !(i + 1).is_multiple_of(layers) {
             continue;
         }
         for plane in image.planes.as_u16().unwrap() {

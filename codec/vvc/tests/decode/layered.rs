@@ -6160,43 +6160,118 @@ fn an_independent_colpic_can_have_more_strps_than_its_consumer() {
 }
 
 #[test]
-fn native_colpic_scales_each_list_and_recovers_after_future_strps() {
-    let bad = without_suffix_sei(gpm::FUTURE_STRPS);
+fn a_future_strp_in_the_lower_colpic_reverses_the_upper_temporal_merge() {
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    let mut support = LayeredDecodeSupport::default();
+    for (i, au) in projected(gpm::FUTURE_STRPS).iter().enumerate() {
+        let steps = preflight(&mut support, au, &[2 * i, 2 * i + 1]);
+        let pics = decoder.decode(au).unwrap();
+        if i == 2 {
+            let base = &steps[0].batch.references[0];
+            let top = &steps[1].batch.references[0];
+            assert_eq!(steps[0].batch.poc, 1);
+            assert_eq!(base.lists[0][0].source.id(), Some(0));
+            assert_eq!(base.lists[0][1].source.id(), Some(2));
+            assert_eq!(base.lists[1][0].source.id(), Some(2));
+            assert_eq!(top.collocated.unwrap().id(), Some(4));
+            let map = pics[1].as_ref().unwrap().block_map().unwrap();
+            // At (32,16) the collocated L0[1] points to POC 2.
+            // The upper L0[0] points to POC 0, reversing (32,-48).
+            assert_eq!(
+                map.at(0, 12).unwrap().motion,
+                InterMotion::Translational([direct_vector(0)(-32, 48), None])
+            );
+            assert_eq!(
+                map.subblock_at(0, 16),
+                Some([direct_vector(0)(16, 0), None])
+            );
+            assert_eq!(
+                map.subblock_at(8, 16),
+                Some([direct_vector(0)(-32, 48), None])
+            );
+        }
+        verified(pics);
+    }
+}
+
+#[test]
+fn a_bidirectional_colpic_supplies_both_symmetric_mvps_and_the_next_picture() {
+    for (n, (data, [dx, dy], _)) in gpm::BIDIRECTIONAL_STRPS.into_iter().enumerate() {
+        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+        let mut support = LayeredDecodeSupport::default();
+        for (i, au) in projected(data).iter().enumerate() {
+            let steps = preflight(&mut support, au, &[2 * i, 2 * i + 1]);
+            let pics = decoder.decode(au).unwrap();
+            let refs = &steps[1].batch.references[0];
+            let map = pics[1].as_ref().unwrap().block_map().unwrap();
+            assert_eq!(steps[1].batch.poc, [0, 2, 1, 3][i]);
+            if i == 2 {
+                let upper = au.pictures().nth(1).unwrap();
+                assert_eq!(
+                    upper.slices()[0].collocated_reference(upper.picture_header()),
+                    Some((1 - n, 0))
+                );
+                assert_eq!(refs.collocated.unwrap().id(), Some(4));
+                assert_eq!(refs.lists[0][n].source.id(), Some(1));
+                assert_eq!(refs.lists[1][1 - n].source.id(), Some(3));
+                // N=0 reads (32,0) on L0. N=1 reads (-32,32) on L1,
+                // then adds symmetric differences (32,0) and (-32,0).
+                let mv = |slot: usize, poc, x, y| {
+                    Some(Translation {
+                        ref_idx: slot as u8,
+                        ..direct_vector(poc)(x, y).unwrap()
+                    })
+                };
+                assert_eq!(
+                    map.at(0, 0).unwrap().motion,
+                    InterMotion::Translational([mv(n, 0, dx, dy), mv(1 - n, 2, -dx, -dy)])
+                );
+            } else if i == 3 {
+                assert_eq!(refs.collocated.unwrap().id(), Some(5));
+                assert_eq!(
+                    map.at(0, 0).unwrap().motion,
+                    InterMotion::Translational([direct_vector(1)(2 * dx, 2 * dy), None])
+                );
+            }
+            verified(pics);
+        }
+    }
+}
+
+#[test]
+fn native_colpic_recovers_after_an_unusable_future_strp() {
+    let bad = without_suffix_sei(&gpm::unavailable_future_strp());
+    let future = bad[1].pictures().nth(1).unwrap();
+    assert_eq!(future.poc(), 2);
+    assert!(future.picture_header().prefix.ph_non_ref_pic_flag);
     let mut support = LayeredDecodeSupport::default();
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for (i, au) in bad[..2].iter().enumerate() {
         preflight(&mut support, au, &[i * 2, i * 2 + 1]);
         decoder.decode_without_block_maps(au).unwrap();
     }
-    let next = support
-        .advance(&bad[2], &[4, 5], |_, _| unreachable!())
-        .unwrap();
-    assert_eq!(next.batches[0].batch.poc, 1);
-    let refs = &next.batches[0].batch.references[0];
-    assert_eq!(refs.lists[0][0].source.id(), Some(0));
-    assert_eq!(refs.lists[1][0].source.id(), Some(2));
-    assert_eq!(
-        next.batches[1].batch.references[0].collocated.unwrap().id(),
-        Some(4)
-    );
-    for err in [
-        failure(next.support, Some(1)),
-        failure(decoder.decode(&bad[2]), Some(1)),
-    ] {
-        assert!(matches!(
-            err,
-            DecodeError::Unsupported("inter-layer collocated picture")
-        ));
-    }
-    let lost = support
-        .advance(&bad[3], &[6, 7], |_, _| unreachable!())
-        .unwrap();
-    for err in [
-        failure(lost.support, None),
+    assert!(matches!(
+        support.advance(&bad[2], &[4, 5], |_, _| unreachable!()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "invalid reference picture"
+        })
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&bad[2]), None),
+        DecodeError::Syntax(VvcCodecError::InvalidPicture {
+            reason: "invalid reference picture"
+        })
+    ));
+    assert!(matches!(
+        support.advance(&bad[3], &[6, 7], |_, _| unreachable!()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "missing initial CVSS AU"
+        })
+    ));
+    assert!(matches!(
         failure(decoder.decode(&bad[3]), None),
-    ] {
-        assert!(matches!(err, DecodeError::MissingReference));
-    }
+        DecodeError::MissingReference
+    ));
 
     // POC 0 has two different retained IDs. The lower ColPic uses
     // its own L1[2] while the consumer can still select its L1[3].
