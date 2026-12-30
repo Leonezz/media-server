@@ -294,6 +294,15 @@ impl OrderSyntax {
 }
 
 impl VvcPictureHeader {
+    /// §7.4.4.2 distinguishes the fixed luma filters from actual APS
+    /// references. The chroma ID is present iff Cb or Cr is enabled.
+    pub(super) fn references_alf_aps(&self, sh_luma: &[u8], sh_chroma: Option<u8>) -> bool {
+        !self.ph_alf_aps_id_luma.is_empty()
+            || self.ph_alf_aps_id_chroma.is_some()
+            || !sh_luma.is_empty()
+            || sh_chroma.is_some()
+    }
+
     /// §7.4.3.8. When per-picture control is enabled, the inferred value
     /// disables BDOF even if the tool is available at sequence level.
     pub(crate) fn bdof_disabled(&self, sps: &VvcSequenceHeader) -> bool {
@@ -997,12 +1006,7 @@ impl VvcSliceHeader {
                 cc_cr: [f.sh_alf_cc_cr_enabled_flag, f.sh_alf_cc_cr_aps_id],
             },
         )?;
-        if constraints.no_aps
-            && (!ph.ph_alf_aps_id_luma.is_empty()
-                || ph.ph_alf_aps_id_chroma.is_some()
-                || !sh_alf_aps_id_luma.is_empty()
-                || sh_alf_aps_id_chroma.is_some())
-        {
+        if constraints.no_aps && ph.references_alf_aps(&sh_alf_aps_id_luma, sh_alf_aps_id_chroma) {
             return Err(VvcCodecError::picture("gci_no_aps_constraint_flag"));
         }
         for &id in sh_alf_aps_id_luma.iter().chain(&ph.ph_alf_aps_id_luma) {

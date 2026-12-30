@@ -703,3 +703,162 @@ fn dci_aps_uses_its_own_sublayer_and_stays_in_its_ols() {
         }
     }
 }
+
+#[test]
+fn dci_intra_only_depends_on_the_actual_slice_type() {
+    let intra = |s: &mut [u8]| s[4] |= 0x10;
+    let input = sample(|_| {});
+    for (dci, fail) in [
+        (capability(&[intra]), true),
+        (capability(&[ten_bits, intra]), true),
+        (capability(&[intra, |_| {}]), false),
+    ] {
+        let mut reader = VvcAccessUnitAssembler::default();
+        reader.push(dci, 0).unwrap();
+        for (i, n) in input[..7].iter().enumerate() {
+            assert_eq!(reader.push(n.clone(), i + 1).unwrap().is_some(), i == 5);
+        }
+        let mut at = None;
+        let verdict = reader.finish_tracked(|&tag| at = Some(tag), Err, |_| {});
+        assert_eq!(verdict.is_err(), fail, "{:?}", verdict.err());
+        if fail {
+            assert_eq!(at, Some(6));
+        }
+    }
+}
+
+#[test]
+fn dci_per_ols_full_pps_and_slice_evidence_survives_extraction() {
+    let intra = |s: &mut [u8]| {
+        multilayer(s);
+        s[4] |= 0x10;
+    };
+    let rectangular = |s: &mut [u8]| {
+        multilayer(s);
+        s[7] |= 0x40;
+    };
+    for (count, dci, expected) in [
+        (13, capability(&[ten_bits, rectangular]), Some(12)),
+        (13, capability(&[rectangular, multilayer]), None),
+        (18, capability(&[ten_bits, intra]), Some(15)),
+        (18, capability(&[intra, multilayer]), None),
+    ] {
+        let mut input = first(GROUPED, count);
+        input.insert(2, dci);
+        let survey: VvcLayerSurvey = input.iter().map(VvcNalUnit::header).collect();
+        let mut split = VvcAccessUnitSplitter::default();
+        let mut groups = Vec::new();
+        for (i, n) in input.into_iter().enumerate() {
+            groups.extend(split.push(n, i).unwrap());
+        }
+        groups.extend(split.finish().unwrap());
+        let VvcOlsSelection::Layered(plan) = survey.select_ols(&groups[0], None, None).unwrap()
+        else {
+            panic!("expected grouped OLS")
+        };
+        let mut reader = plan.assembler().unwrap();
+        for group in groups {
+            for (n, tag) in plan.extract_au(group).unwrap() {
+                reader.push(n, tag).unwrap();
+            }
+        }
+        let mut at = None;
+        let result = reader.finish_tracked(|source| at = Some(*source.original()));
+        assert_eq!(
+            result.is_err(),
+            expected.is_some(),
+            "{count}: {:?}",
+            result.err()
+        );
+        if expected.is_some() {
+            assert_eq!(at, expected);
+            // The failed candidate set and the second layer's PPS
+            // must not survive a clean restart without a DCI.
+            for (nal, source) in plan
+                .extract_au(physical(first(GROUPED, 13)).unwrap())
+                .unwrap()
+            {
+                assert!(reader.push(nal, source).unwrap().is_none());
+            }
+            assert_eq!(
+                reader
+                    .finish_access_unit()
+                    .unwrap()
+                    .unwrap()
+                    .pictures()
+                    .len(),
+                2
+            );
+        }
+    }
+}
+
+#[test]
+fn dci_pps_evidence_is_checked_in_the_independently_selected_ols() {
+    let mut units = first(GROUPED, 13);
+    units.insert(
+        2,
+        capability(&[|s| {
+            multilayer(s);
+            s[7] |= 0x40;
+        }]),
+    );
+    let survey: VvcLayerSurvey = units.iter().map(VvcNalUnit::header).collect();
+    let source = physical(units).unwrap();
+    let plan = survey
+        .select(
+            &source,
+            Some(VvcOperatingPoint::try_new(0, 0).unwrap()),
+            None,
+        )
+        .unwrap();
+    let mut reader = plan.assembler().unwrap();
+    for (n, tag) in plan.extract_au(source.into_units()).unwrap() {
+        assert!(reader.push(n, tag).unwrap().is_none());
+    }
+    let mut at = None;
+    let verdict = reader.finish_tracked(|source| at = Some(*source.original()), Err, |_| {});
+    assert!(matches!(
+        verdict,
+        Err(VvcCodecError::InvalidPicture {
+            reason: "no DCI profile covers all constraints of this OLS"
+        })
+    ));
+    assert_eq!(at, Some(7));
+}
+
+#[test]
+fn dci_alf_references_are_checked_even_when_the_aps_is_out_of_band() {
+    let mut input = first(include_bytes!("../../../../../tests/vtm-act-alf.vvc"), 6);
+    let aps = input.remove(2);
+    assert_eq!(aps.header().nal_unit_type, VvcNaluType::PrefixApsNut);
+    for forbidden in [false, true] {
+        let mut reader = VvcAccessUnitAssembler::try_with_parameter_sets([&aps]).unwrap();
+        let ptl: fn(&mut [u8]) = if forbidden {
+            |s| {
+                s[2] = 0x42;
+                no_aps(s);
+            }
+        } else {
+            |s| s[2] = 0x42
+        };
+        let dci = capability(&[ptl]);
+        let mut units = input.clone();
+        units.insert(0, dci);
+        // No APS in the PU, no CCALF, LMCS or scaling lists in the SPS.
+        physical(units.clone()).unwrap();
+        for (i, n) in units.into_iter().enumerate() {
+            assert!(reader.push(n, i).unwrap().is_none());
+        }
+        let mut at = None;
+        let result = reader.finish_tracked(|&tag| at = Some(tag), Err, |_| {});
+        if forbidden {
+            assert!(result.is_err());
+            assert_eq!(at, Some(4));
+        } else {
+            let au = result.unwrap().unwrap();
+            let sh = &au.slices()[0];
+            assert!(!sh.sh_alf_aps_id_luma.is_empty() || sh.sh_alf_aps_id_chroma.is_some());
+        }
+    }
+}

@@ -544,12 +544,18 @@ impl SourceSequence {
         if !starts_cvs && self.layers == 0 {
             return Err(VvcCodecError::picture("missing initial CVSS AU"));
         }
+        // The private splitter of the layered assembler defers its DCI
+        // decision to the PU reader, where complete slice evidence exists.
+        // Public source splitting still checks every PU before extraction.
+        let mut profiles = self.selected.is_none().then_some(&mut self.profiles);
         // An individual layer's CLVSS does not reset other layers' SPSs.
         // Check the physical PU order before an OLS can discard any of them.
         if starts_cvs {
             self.sps_in_cvs = 0;
             self.formats = LayerFormats::default();
-            self.profiles.start_cvs(layers, &video.timing_ols);
+            if let Some(profiles) = &mut profiles {
+                profiles.start_cvs(layers, &video.timing_ols);
+            }
         } else if layers & !self.layers != 0
             || !same_vps_content(self.vps.as_ref(), video.vps.as_ref())
         {
@@ -622,9 +628,11 @@ impl SourceSequence {
                     if first_vcl {
                         self.formats.observe(pu).inspect_err(|_| at(tag))?;
                     }
-                    self.profiles
-                        .check_slice(&video.timing_ols, n, first_vcl, pu.immediate, pu.evidence)
-                        .inspect_err(|_| at(tag))?;
+                    if let Some(profiles) = &mut profiles {
+                        profiles
+                            .check_slice(&video.timing_ols, n, first_vcl, pu.immediate, pu.evidence)
+                            .inspect_err(|_| at(tag))?;
+                    }
                     first_vcl = false;
                     contents.observe_vcl(n.header(), !pu.mixed && !pu.immediate);
                     if !pu.mixed && kind != pu.kind {
@@ -643,13 +651,15 @@ impl SourceSequence {
                     }
                 } else {
                     check_non_vcl_header(n, pu.layer, pu.temporal_id).inspect_err(|_| at(tag))?;
-                    self.profiles
-                        .observe(
-                            &video.timing_ols,
-                            n,
-                            (pu.layer, pu.max_tid, pu.constraints.no_aps),
-                        )
-                        .inspect_err(|_| at(tag))?;
+                    if let Some(profiles) = &mut profiles {
+                        profiles
+                            .observe(
+                                &video.timing_ols,
+                                n,
+                                (pu.layer, pu.max_tid, pu.constraints.no_aps),
+                            )
+                            .inspect_err(|_| at(tag))?;
+                    }
                     sei.observe(group, index).inspect_err(|_| at(tag))?;
                     timing.push(
                         pu.start + index,

@@ -25,6 +25,7 @@ pub(in crate::access) struct Evidence {
     standalone: bool,
     multiple: bool,
     aps: bool,
+    inter: bool,
 }
 
 impl Evidence {
@@ -72,6 +73,16 @@ impl Evidence {
         self
     }
 
+    pub(in crate::access) fn slice(
+        mut self,
+        ph: &crate::access::VvcPictureHeader,
+        sh: &crate::access::VvcSliceHeader,
+    ) -> Self {
+        self.aps = ph.references_alf_aps(&sh.sh_alf_aps_id_luma, sh.sh_alf_aps_id_chroma);
+        self.inter = sh.slice_type() != crate::access::VvcSliceType::I;
+        self
+    }
+
     fn union(self, other: Self) -> Self {
         Self {
             enabled: self.enabled | other.enabled,
@@ -87,6 +98,7 @@ impl Evidence {
             standalone: self.standalone || other.standalone,
             multiple: self.multiple || other.multiple,
             aps: self.aps || other.aps,
+            inter: self.inter || other.inter,
         }
     }
 
@@ -102,6 +114,7 @@ impl Evidence {
             (!self.fields || c.fields)
                 && (!self.multilayer || c.multilayer)
                 && (!self.aps || !constraints.no_aps)
+                && (!self.inter || !constraints.intra_only)
                 && constraints.violation.is_none()
                 && constraints
                     .check_types(self.kinds, !self.standalone, !self.multiple)

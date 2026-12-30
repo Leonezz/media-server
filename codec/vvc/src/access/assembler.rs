@@ -181,6 +181,32 @@ impl Picture {
         self.next_address == self.config.picture().address_count()
     }
 
+    /// Feed the active PPS and each already parsed slice to the same
+    /// per-OLS decision, in NAL order, for either form of full assembly.
+    fn check_profile(
+        &self,
+        profiles: &mut DciProfiles,
+        nal: &VvcNalUnit,
+        next_slice: &mut usize,
+        immediate: bool,
+    ) -> VvcCodecResult<Option<&VvcSliceHeader>> {
+        let ols = self.config.operating_points().timing_ols();
+        if !nal.header().nal_unit_type.is_vcl() {
+            profiles.observe(ols, nal, self.config.inferred_aps_scope())?;
+            return Ok(None);
+        }
+        // Only accepted VCL units are kept, one for each appended slice.
+        let slice = self
+            .slices
+            .get(*next_slice)
+            .ok_or_else(|| VvcCodecError::picture("VCL without bound slice"))?;
+        let ph = self.picture_header();
+        let evidence = self.config.dci_evidence(immediate).slice(ph, slice);
+        profiles.check_slice(ols, nal, *next_slice == 0, immediate, evidence)?;
+        *next_slice += 1;
+        Ok(Some(slice))
+    }
+
     fn append(&mut self, slice: VvcSliceHeader) -> VvcCodecResult<()> {
         if slice.picture_address() != self.next_address {
             return Err(VvcCodecError::picture(
@@ -1236,8 +1262,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 picture.mixed(),
                 picture.picture_header().ph_recovery_poc_cnt,
             );
-            let evidence = picture.config.dci_evidence(immediate);
-            let mut first_vcl = true;
+            let mut next_slice = 0;
             let count = picture
                 .config
                 .sequence()
@@ -1288,21 +1313,14 @@ impl<T> VvcAccessUnitAssembler<T> {
                 if nal.must_discard() {
                     continue;
                 }
-                let vcl = nal.header().nal_unit_type.is_vcl();
-                let profile = if vcl {
-                    let check = self
-                        .dci
-                        .check_slice(ols, nal, first_vcl, immediate, evidence);
-                    first_vcl = false;
-                    check
-                } else {
-                    self.dci
-                        .observe(ols, nal, picture.config.inferred_aps_scope())
-                };
-                if let Err(error) = profile {
-                    at(tag);
-                    return Err(error);
-                }
+                let vcl =
+                    match picture.check_profile(&mut self.dci, nal, &mut next_slice, immediate) {
+                        Ok(slice) => slice.is_some(),
+                        Err(error) => {
+                            at(tag);
+                            return Err(error);
+                        }
+                    };
                 if vcl {
                     contents.observe_vcl(nal.header(), delayed_gdr);
                 } else {

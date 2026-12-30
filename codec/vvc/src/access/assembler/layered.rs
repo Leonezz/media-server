@@ -808,7 +808,20 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 at(&self.reader.units[index].1);
                 return Err(error);
             }
-            for slice in &picture.slices {
+            if starts_cvs && i == 0 {
+                self.reader.dci.start_cvs(
+                    au.cvs_layers,
+                    picture.config.operating_points().timing_ols(),
+                );
+            }
+            let mut next_slice = 0;
+            for (nal, tag) in &self.reader.units {
+                let Some(slice) = picture
+                    .check_profile(&mut self.reader.dci, nal, &mut next_slice, pu.immediate)
+                    .inspect_err(|_| at(tag))?
+                else {
+                    continue;
+                };
                 if i == 0 && slice.nal_unit_type.is_irap() && slice.slice_type() != VvcSliceType::I
                 {
                     return Err(VvcCodecError::picture("inter slice in first IRAP picture"));
