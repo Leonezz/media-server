@@ -9,12 +9,15 @@ use wire_codec::{
     ValueInfo, ValueKey, ValueStatus, ValueTable, WireSchema,
 };
 
-use crate::errors::{HevcCodecError, HevcCodecResult};
+use crate::{
+    errors::{HevcCodecError, HevcCodecResult},
+    params::HevcBitDepth,
+};
 
 /// Closed 2-bit ITU-T H.265 `general_profile_space` (`0..=3`).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-#[inspect(table = "hevc.profile_space", spec = media_standards::H265_V10, clause = "7.4.4")]
+#[inspect(table = "hevc.profile_space", spec = media_standards::H265_V11, clause = "7.4.4")]
 pub enum HevcProfileSpace {
     /// The profile space defined by this edition. The codec string omits its prefix.
     #[default]
@@ -56,7 +59,7 @@ impl HevcProfileSpace {
         self as u8
     }
 
-    /// Only profile space zero uses the profile assignments in H.265.
+    /// Only profile space zero uses the profile assignments in H.265 V11.
     #[inline]
     pub const fn defines_profile_idc(self) -> bool {
         matches!(self, Self::General)
@@ -92,7 +95,7 @@ impl From<HevcProfileSpace> for u8 {
 /// ITU-T H.265 `general_tier_flag` (`0` = Main tier, `1` = High tier).
 #[repr(u8)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-#[inspect(table = "hevc.tier", spec = media_standards::H265_V10, clause = "Annex A.4.1")]
+#[inspect(table = "hevc.tier", spec = media_standards::H265_V11, clause = "Annex A.4.1")]
 pub enum HevcTier {
     /// Main tier (L) is required below level 4. The zero flag is reserved at level 8.5.
     #[default]
@@ -115,7 +118,7 @@ impl HevcTier {
     }
 }
 
-/// Five-bit ITU-T H.265 `general_profile_idc` not assigned in V10 (`0` or `14..=31`).
+/// Five-bit ITU-T H.265 `general_profile_idc` not assigned in V11 (`0` or `15..=31`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct HevcOtherProfileIdc(u8);
 
@@ -133,7 +136,7 @@ impl From<HevcOtherProfileIdc> for u8 {
     }
 }
 
-/// Five-bit ITU-T H.265 `general_profile_idc`. A code alone does not establish
+/// Five-bit ITU-T H.265 V11 `general_profile_idc` in profile space zero. A code alone does not establish
 /// profile conformance, which may also depend on the layer and constraint flags.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HevcProfileIdc {
@@ -143,14 +146,18 @@ pub enum HevcProfileIdc {
     MainStillPicture,
     FormatRangeExtensions,
     HighThroughput,
+    /// Multiview Main or, from V11, Multiview Main 10.
     MultiviewMain,
+    /// Scalable Main or Scalable Main 10.
     ScalableMain,
     Main3d,
     ScreenContentCoding,
+    /// V10 also used code 10 for multiview format range extensions.
     ScalableFormatRangeExtensions,
     HighThroughputScreenContentCoding,
     MultiviewExtended,
     MultiviewExtended10,
+    MultiviewFormatRangeExtensions,
     Other(HevcOtherProfileIdc),
 }
 
@@ -171,6 +178,7 @@ impl HevcProfileIdc {
             11 => Self::HighThroughputScreenContentCoding,
             12 => Self::MultiviewExtended,
             13 => Self::MultiviewExtended10,
+            14 => Self::MultiviewFormatRangeExtensions,
             other => Self::Other(HevcOtherProfileIdc(other)),
         }
     }
@@ -201,6 +209,7 @@ impl HevcProfileIdc {
             Self::HighThroughputScreenContentCoding => 11,
             Self::MultiviewExtended => 12,
             Self::MultiviewExtended10 => 13,
+            Self::MultiviewFormatRangeExtensions => 14,
             Self::Other(o) => o.0,
         }
     }
@@ -213,15 +222,43 @@ impl HevcProfileIdc {
             Self::MainStillPicture => "Main Still Picture",
             Self::FormatRangeExtensions => "Format Range Extensions",
             Self::HighThroughput => "High Throughput",
-            Self::MultiviewMain => "Multiview Main",
-            Self::ScalableMain => "Scalable Main",
+            Self::MultiviewMain => "Multiview Main / Multiview Main 10",
+            Self::ScalableMain => "Scalable Main / Scalable Main 10",
             Self::Main3d => "3D Main",
             Self::ScreenContentCoding => "Screen Content Coding",
-            Self::ScalableFormatRangeExtensions => "Scalable Format Range Extensions",
+            Self::ScalableFormatRangeExtensions => {
+                "Scalable Format Range Extensions (also Multiview in V10)"
+            }
             Self::HighThroughputScreenContentCoding => "High Throughput Screen Content Coding",
             Self::MultiviewExtended => "Multiview Extended",
             Self::MultiviewExtended10 => "Multiview Extended 10",
+            Self::MultiviewFormatRangeExtensions => "Multiview Format Range Extensions",
             Self::Other(_) => "Other",
+        }
+    }
+
+    // H.265 V11 §7.4.4 requires the selected idc's own compatibility bit.
+    // Other bits can signal *additional* profiles and do not select this label.
+    const fn name_in(
+        self,
+        space: HevcProfileSpace,
+        compatibility: u32,
+        constraints: HevcConstraintFlags,
+    ) -> &'static str {
+        if !space.defines_profile_idc() {
+            return "Reserved profile space";
+        }
+        if !matches!(self, Self::MultiviewMain | Self::ScalableMain)
+            || compatibility & (1 << (31 - self.as_u8())) == 0
+        {
+            return self.name();
+        }
+        match (self, constraints.multilayer_main_limit()) {
+            (Self::MultiviewMain, Some(HevcBitDepth::BIT8)) => "Multiview Main",
+            (Self::MultiviewMain, Some(HevcBitDepth::BIT10)) => "Multiview Main 10",
+            (Self::ScalableMain, Some(HevcBitDepth::BIT8)) => "Scalable Main",
+            (Self::ScalableMain, Some(HevcBitDepth::BIT10)) => "Scalable Main 10",
+            _ => self.name(),
         }
     }
 }
@@ -242,24 +279,24 @@ impl InspectValues for HevcProfileIdc {
     const TABLE: &'static ValueTable = {
         use HevcProfileIdc as P;
         macro_rules! profile {
-            ($variant:ident, $summary:literal, $($clause:literal),+) => {
-                profile!(P::$variant.as_u8(), P::$variant.name(), $summary, $($clause),+)
-            };
-            ($id:expr, $label:expr, $summary:literal, $($clause:literal),+) => {
+            ($variant:ident, $summary:literal, $clause:literal $(, v10 = $historical:literal)?) => {
                 ValueInfo {
-                    key: ValueKey::Exact($id as u64),
-                    label: $label,
+                    key: ValueKey::Exact(P::$variant.as_u8() as u64),
+                    label: P::$variant.name(),
                     summary: Some($summary),
                     status: ValueStatus::Assigned,
-                    refs: &[$(media_standards::H265_V10.reference(RefRole::ValueTable, Some($clause))),+],
+                    refs: &[
+                        media_standards::H265_V11.reference(RefRole::ValueTable, Some($clause)),
+                        $(media_standards::H265_V10.reference(RefRole::Informative, Some($historical)),)?
+                    ],
                 }
             };
         }
         static TABLE: ValueTable = ValueTable::new(
             "hevc.profile_idc",
             &[
-                media_standards::H265_V10.reference(RefRole::ValueTable, Some("7.4.4")),
-                media_standards::H265_V10.reference(RefRole::ValueTable, Some("Annex A.2")),
+                media_standards::H265_V11.reference(RefRole::ValueTable, Some("7.4.4")),
+                media_standards::H265_V11.reference(RefRole::ValueTable, Some("Annex A.2")),
             ],
             &[
                 reserved_ptl(ValueKey::Exact(0)),
@@ -290,12 +327,12 @@ impl InspectValues for HevcProfileIdc {
                 ),
                 profile!(
                     MultiviewMain,
-                    "Multiview Main layer in an output operation point.",
-                    "Annex G.11.1.1"
+                    "In V11 the constraint flags distinguish Multiview Main and Multiview Main 10. V10 assigned this code only to Multiview Main.",
+                    "Annex G.11.1.1",
+                    v10 = "Annex G.11.1.1"
                 ),
                 profile!(
-                    P::ScalableMain.as_u8(),
-                    "Scalable Main / Scalable Main 10",
+                    ScalableMain,
                     "The bit-depth constraints distinguish the two scalable profiles.",
                     "Annex H.11.1.1"
                 ),
@@ -310,11 +347,10 @@ impl InspectValues for HevcProfileIdc {
                     "Table A.5"
                 ),
                 profile!(
-                    P::ScalableFormatRangeExtensions.as_u8(),
-                    "Multiview / scalable format range extensions",
-                    "The applicable multilayer extension and constraints select the profile.",
-                    "Annex G.11.1.2",
-                    "Annex H.11.1.2"
+                    ScalableFormatRangeExtensions,
+                    "V11 assigns this code to scalable format range extensions. V10 shared it with multiview format range extensions.",
+                    "Annex H.11.1.2",
+                    v10 = "Annex G.11.1.2"
                 ),
                 profile!(
                     HighThroughputScreenContentCoding,
@@ -324,14 +360,19 @@ impl InspectValues for HevcProfileIdc {
                 profile!(
                     MultiviewExtended,
                     "Multiview Extended layer in an output operation point.",
-                    "Annex G.11.1.1"
+                    "Annex G.11.1.2"
                 ),
                 profile!(
                     MultiviewExtended10,
                     "Multiview Extended 10 layer in an output operation point.",
-                    "Annex G.11.1.1"
+                    "Annex G.11.1.2"
                 ),
-                reserved_ptl(ValueKey::Range(14, 31)),
+                profile!(
+                    MultiviewFormatRangeExtensions,
+                    "V11 assigns this code to multiview format range extensions. The applicable constraint flags further qualify the profile.",
+                    "Annex G.11.1.3"
+                ),
+                reserved_ptl(ValueKey::Range(15, 31)),
             ],
         );
         &TABLE
@@ -371,6 +412,22 @@ pub struct HevcConstraintFlags([u8; 6]);
 impl HevcConstraintFlags {
     pub const ZERO: Self = Self([0; 6]);
     pub const MAX_U48: u64 = 0xFFFF_FFFF_FFFF;
+
+    // H.265 V11 §7.3.3, G.11.1.1 and H.11.1.1. For profile codes 6 and 7
+    // the four source flags precede nine constraints in this order:
+    // max 12/10/8 bits, max 4:2:2/4:2:0/monochrome, intra, one picture, lower rate.
+    // Match the complete indication. The limit need not equal the sample depth.
+    const fn multilayer_main_limit(self) -> Option<HevcBitDepth> {
+        const SHIFT: u32 = 48 - 4 - 9;
+        const MASK: u64 = (1 << 9) - 1;
+        const MAIN: u64 = 0b111_110_001;
+        const MAIN_10: u64 = 0b110_110_001;
+        match (self.as_u48() >> SHIFT) & MASK {
+            MAIN => Some(HevcBitDepth::BIT8),
+            MAIN_10 => Some(HevcBitDepth::BIT10),
+            _ => None,
+        }
+    }
 
     #[inline]
     pub const fn from_bytes(bytes: [u8; 6]) -> Self {
@@ -573,9 +630,9 @@ impl InspectValues for HevcLevel {
         static TABLE: ValueTable = ValueTable::new(
             "hevc.level_idc",
             &[
-                media_standards::H265_V10.reference(RefRole::ValueTable, Some("Annex A.4.1")),
-                media_standards::H265_V10.reference(RefRole::ValueTable, Some("Table A.8")),
-                media_standards::H265_V10.reference(RefRole::ValueTable, Some("Annex A.2")),
+                media_standards::H265_V11.reference(RefRole::ValueTable, Some("Annex A.4.1")),
+                media_standards::H265_V11.reference(RefRole::ValueTable, Some("Table A.8")),
+                media_standards::H265_V11.reference(RefRole::ValueTable, Some("Annex A.2")),
             ],
             &ENTRIES,
         );
@@ -645,7 +702,7 @@ wire_codec::value_table! {
 
 /// General HEVC profile, tier and level shared by hvcC, RFC 6381 and the RBSP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(spec = media_standards::H265_V10, syntax = "7.3.3", reference(spec = media_standards::ISO_14496_15_2022, role = informative, clause = "Annex E.3"))]
+#[wire(spec = media_standards::H265_V11, syntax = "7.3.3", reference(spec = media_standards::ISO_14496_15_2022, role = informative, clause = "Annex E.3"))]
 #[wire(name = "profile_tier_level")]
 #[wire_transient(
     prefix,
@@ -704,13 +761,15 @@ impl Default for HevcProfileTierLevel {
 }
 
 impl HevcProfileTierLevel {
+    /// The profile indication in this PTL. A name does not certify that the
+    /// full output operation point conforms or that a decoder supports it.
     #[inline]
     pub const fn profile_name(&self) -> &'static str {
-        if self.general_profile_space.defines_profile_idc() {
-            self.general_profile_idc.name()
-        } else {
-            "Reserved profile space"
-        }
+        self.general_profile_idc.name_in(
+            self.general_profile_space,
+            self.general_profile_compatibility_flags,
+            self.general_constraint_indicator_flags,
+        )
     }
 
     /// Format the canonical ISO/IEC 14496-15 Annex E.3 RFC 6381 codec parameter suffix
@@ -737,7 +796,7 @@ pub(crate) fn decode_profile_header(
 
 /// Conditional profile in profile_tier_level(). The level is independently optional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(spec = media_standards::H265_V10, syntax = "7.3.3")]
+#[wire(spec = media_standards::H265_V11, syntax = "7.3.3")]
 pub struct HevcSubLayerProfile {
     /// Two-bit sub-layer profile namespace. Only space zero defines profiles in this edition.
     #[wire(values = HevcProfileSpace)]
@@ -758,6 +817,16 @@ pub struct HevcSubLayerProfile {
 }
 
 impl HevcSubLayerProfile {
+    /// This temporal layer's own profile indication, independent of the general PTL.
+    #[inline]
+    pub const fn profile_name(&self) -> &'static str {
+        self.sub_layer_profile_idc.name_in(
+            self.sub_layer_profile_space,
+            self.sub_layer_profile_compatibility_flags,
+            self.sub_layer_constraint_flags,
+        )
+    }
+
     // General and temporal profiles share one bit layout, with different field names.
     fn decode(
         b: &mut impl BitCursor,
@@ -796,7 +865,7 @@ impl HevcSubLayerProfile {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
-#[wire(spec = media_standards::H265_V10, syntax = "7.3.3")]
+#[wire(spec = media_standards::H265_V11, syntax = "7.3.3")]
 pub struct HevcSubLayer {
     /// Optional 88-bit sub-layer profile and constraint syntax.
     #[wire(domain = Structure)]
@@ -809,7 +878,7 @@ pub struct HevcSubLayer {
 /// RBSP-only layer syntax. Empty slots count toward max_sub_layers_minus1.
 /// A decoder configuration record and a codec string carry just the general PTL.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Hash, WireSchema)]
-#[wire(spec = media_standards::H265_V10, syntax = "7.3.3")]
+#[wire(spec = media_standards::H265_V11, syntax = "7.3.3")]
 #[wire_scope(
     sub_layer_flags,
     doc = "Per-sub-layer presence flags indexed by sub-layer index (0..max_num_sub_layers_minus1), holding profile and level presence bits."
@@ -1141,17 +1210,122 @@ mod tests {
     }
 
     #[test]
-    fn extended_multiview_codes_survive_ptl_and_codec_strings() {
-        use crate::hvcc::HevcDecoderConfigurationRecord;
-        use HevcProfileIdc::{MultiviewExtended, MultiviewExtended10};
+    fn multilayer_main_names_require_a_complete_indication_for_the_selected_layer() {
+        // Independent PTL fragments. The selected profile's bit is 31 - idc
+        // on the wire and bit idc in the RFC 6381 hexadecimal component.
+        for (idc, compatibility, family, main, main_10) in [
+            (
+                6,
+                0x02,
+                "Multiview Main / Multiview Main 10",
+                "Multiview Main",
+                "Multiview Main 10",
+            ),
+            (
+                7,
+                0x01,
+                "Scalable Main / Scalable Main 10",
+                "Scalable Main",
+                "Scalable Main 10",
+            ),
+        ] {
+            let mut bytes = PTL.to_vec();
+            bytes[..11].copy_from_slice(&[idc, compatibility, 0, 0, 0, 0xbf, 0x88, 0, 0, 0, 0]);
+            bytes[14..25].copy_from_slice(&[idc, compatibility, 0, 0, 0, 0xbd, 0x88, 0, 0, 0, 0]);
+            let report = inspect(&bytes);
+            let ptl = report.parsed.unwrap();
+            assert_eq!(ptl.general.profile_name(), main);
+            assert_eq!(ptl.sub_layers()[0].profile.unwrap().profile_name(), main_10);
+            for path in [
+                "general_profile_idc",
+                "sub_layer_ptl[0].sub_layer_profile_idc",
+            ] {
+                let node = report.tree.find_by_path(path).unwrap();
+                assert_eq!(node.value_info().unwrap().label, family);
+                assert_eq!(node.meaning.as_deref(), Some(family));
+            }
+            let mut writer = MsbBitWriter::new();
+            ptl.write_rbsp(&mut writer);
+            assert_eq!(writer.into_vec(), bytes);
+            let mut swapped = bytes;
+            swapped.swap(5, 19);
+            let ptl = inspect(&swapped).parsed.unwrap();
+            assert_eq!(ptl.general.profile_name(), main_10);
+            assert_eq!(ptl.sub_layers()[0].profile.unwrap().profile_name(), main);
+            let mut general = ptl.general;
+            let suffix = format!("{idc}.{:X}.L120.BD.88", 1 << idc);
+            assert_eq!(general.rfc6381_suffix(), suffix);
+            assert_eq!(suffix.parse::<HevcProfileTierLevel>().unwrap(), general);
+            // Every other constraint must also match. Neither a lone max-8-bit
+            // flag nor an additional profile's compatibility bit selects a name.
+            for bit in [43, 42, 40, 39, 38, 37, 36, 35] {
+                general.general_constraint_indicator_flags =
+                    HevcConstraintFlags::from_u48(0xbd88_0000_0000 ^ (1 << bit));
+                assert_eq!(general.profile_name(), family);
+            }
+            general.general_constraint_indicator_flags = HevcConstraintFlags::ZERO;
+            assert_eq!(general.profile_name(), family);
+            general = ptl.general;
+            general.general_profile_compatibility_flags = 0x4000_0000;
+            assert_eq!(general.profile_name(), family);
+            general = ptl.general;
+            general.general_profile_space = HevcProfileSpace::A;
+            assert_eq!(general.profile_name(), "Reserved profile space");
+            assert_eq!(
+                general
+                    .rfc6381_suffix()
+                    .parse::<HevcProfileTierLevel>()
+                    .unwrap(),
+                general
+            );
+        }
+    }
 
-        for (idc, profile, name) in [
-            (12, MultiviewExtended, "Multiview Extended"),
-            (13, MultiviewExtended10, "Multiview Extended 10"),
+    #[test]
+    fn multilayer_codes_survive_ptl_and_codec_strings_across_editions() {
+        use crate::hvcc::HevcDecoderConfigurationRecord;
+        use HevcProfileIdc::{
+            MultiviewExtended, MultiviewExtended10, MultiviewFormatRangeExtensions,
+            ScalableFormatRangeExtensions,
+        };
+
+        // Hand-coded PTL fragments test the syntax and assigned family only.
+        // An output operation point is required for full conformance.
+        for (idc, profile, name, suffix) in [
+            (
+                10,
+                ScalableFormatRangeExtensions,
+                "Scalable Format Range Extensions (also Multiview in V10)",
+                "10.400.L120.BF.CC",
+            ),
+            (
+                12,
+                MultiviewExtended,
+                "Multiview Extended",
+                "12.1000.L120.B0",
+            ),
+            (
+                13,
+                MultiviewExtended10,
+                "Multiview Extended 10",
+                "13.2000.L120.B0",
+            ),
+            (
+                14,
+                MultiviewFormatRangeExtensions,
+                "Multiview Format Range Extensions",
+                "14.4000.L120.B0",
+            ),
         ] {
             let mut bytes = PTL.to_vec();
             bytes[0] = idc;
-            bytes[14] = idc;
+            bytes[1..5].copy_from_slice(&(1_u32 << (31 - idc)).to_be_bytes());
+            // §7.3.3 opens the extra constraints for idc 10. Codes 12–14
+            // alone do not signal that branch, even in V11.
+            let flags = if idc == 10 { [0xbf, 0xcc] } else { [0xb0, 0] };
+            bytes[5..7].copy_from_slice(&flags);
+            bytes[7..11].fill(0);
+            bytes.copy_within(..11, 14);
             let mut reader = MsbBitReader::new(&bytes);
             let ptl = HevcRbspProfileTierLevel::parse_rbsp(
                 &mut reader,
@@ -1162,9 +1336,6 @@ mod tests {
             assert_eq!(report.parsed.unwrap(), ptl);
             assert_eq!(reader.position_bits(), bytes.len() * 8);
             assert_eq!(ptl.general.profile_name(), name);
-            let mut other = ptl.general;
-            other.general_profile_space = HevcProfileSpace::A;
-            assert_eq!(other.profile_name(), "Reserved profile space");
             assert_eq!(ptl.general.general_profile_idc, profile);
             assert_eq!(profile.as_u8(), idc);
             assert_eq!(
@@ -1189,9 +1360,9 @@ mod tests {
             ptl.write_rbsp(&mut writer);
             assert_eq!(writer.into_vec(), bytes);
 
-            let suffix = format!("{idc}.6.L120.B0");
             let text = format!("hvc1.{suffix}");
             let parsed = text.parse::<HevcProfileTierLevel>().unwrap();
+            assert_eq!(ptl.general, parsed);
             assert_eq!(parsed.general_profile_idc, profile);
             assert_eq!(parsed.to_string(), suffix);
             assert_eq!(
@@ -1199,29 +1370,55 @@ mod tests {
                 parsed
             );
             let size = std::num::NonZeroU32::new(64).unwrap();
-            let sps = HevcSps::minimal_main(size, size, parsed);
+            let vps = HevcVps {
+                profile_tier_level: ptl.clone(),
+                ..Default::default()
+            };
+            let vps_bytes = vps.to_nalu().encode_to_bytes().unwrap();
+            assert_eq!(
+                HevcVps::inspect_bytes(vps_bytes.clone()).parsed.unwrap(),
+                vps
+            );
+            let mut sps = HevcSps::minimal_main(size, size, parsed);
+            sps.profile_tier_level = ptl;
+            let sps_bytes = sps.to_nalu().encode_to_bytes().unwrap();
+            assert_eq!(
+                HevcSps::inspect_bytes(sps_bytes.clone()).parsed.unwrap(),
+                sps
+            );
             let record = HevcDecoderConfigurationRecord::try_from_parameter_sets(
-                vec![],
-                vec![sps.to_nalu().encode_to_bytes().unwrap()],
+                vec![vps_bytes],
+                vec![sps_bytes],
                 vec![],
                 &sps,
             )
             .unwrap();
+            assert_eq!(record.profile_tier_level, parsed);
+            assert_eq!(record.profile_tier_level.profile_name(), name);
             let hvcc = record.encode_to_bytes().unwrap();
-            assert_eq!(hvcc[1], idc);
+            assert_eq!(hvcc[1..13], bytes[..12]);
+            let report = HevcDecoderConfigurationRecord::inspect_bytes(hvcc);
+            assert_eq!(report.parsed.unwrap(), record);
             assert_eq!(
-                HevcDecoderConfigurationRecord::inspect_bytes(hvcc)
-                    .parsed
-                    .unwrap(),
-                record
+                report
+                    .tree
+                    .find_by_path("general_profile_idc")
+                    .unwrap()
+                    .meaning
+                    .as_deref(),
+                Some(name)
             );
+            // A recognized code cannot override native reconstruction's sample-format checks.
+            assert!(sps.supports_reconstruction_format());
+            sps.bit_depth_chroma = HevcBitDepth::BIT10;
+            assert!(!sps.supports_reconstruction_format());
         }
         for idc in 0..=31 {
             let id = HevcProfileIdc::try_from(idc).unwrap();
             assert_eq!(id.as_u8(), idc);
             assert_eq!(
                 matches!(id, HevcProfileIdc::Other(_)),
-                matches!(idc, 0 | 14..=31)
+                matches!(idc, 0 | 15..=31)
             );
         }
         assert!(HevcProfileIdc::try_from(32).is_err());
@@ -1273,7 +1470,7 @@ mod tests {
         for idc in 0..32 {
             let profile = HevcProfileIdc::from_5bits(idc);
             let entry = profile.value_info().unwrap();
-            let status = if (1..=13).contains(&idc) {
+            let status = if (1..=14).contains(&idc) {
                 ValueStatus::Assigned
             } else {
                 ValueStatus::Reserved
@@ -1283,12 +1480,26 @@ mod tests {
             assert_eq!(profile.inspect_label().as_deref(), Some(entry.label));
         }
         assert!(HevcProfileIdc::TABLE.lookup(32).is_none());
-        for (idc, label) in [(12, "Multiview Extended"), (13, "Multiview Extended 10")] {
+        for (idc, clause, historical) in [
+            (6, "Annex G.11.1.1", Some("Annex G.11.1.1")),
+            (7, "Annex H.11.1.1", None),
+            (10, "Annex H.11.1.2", Some("Annex G.11.1.2")),
+            (12, "Annex G.11.1.2", None),
+            (13, "Annex G.11.1.2", None),
+            (14, "Annex G.11.1.3", None),
+        ] {
             let profile = HevcProfileIdc::from_5bits(idc);
-            assert_eq!(profile.name(), label);
             let entry = profile.value_info().unwrap();
-            assert_eq!(entry.label, label);
-            assert_eq!(entry.refs[0].clause, Some("Annex G.11.1.1"));
+            assert_eq!(entry.label, profile.name());
+            assert_eq!(
+                entry.refs[0],
+                media_standards::H265_V11.reference(RefRole::ValueTable, Some(clause))
+            );
+            assert_eq!(
+                entry.refs.get(1).copied(),
+                historical.map(|clause| media_standards::H265_V10
+                    .reference(RefRole::Informative, Some(clause)))
+            );
         }
 
         for idc in 0..=u8::MAX {
