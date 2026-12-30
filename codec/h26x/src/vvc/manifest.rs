@@ -226,6 +226,7 @@ impl VvcSeiPrefixIndication {
 struct PrefixReader<'a> {
     source: MsbBitReader<'a>,
     end: usize,
+    neural_id: Option<u32>,
 }
 
 impl PrefixReader<'_> {
@@ -278,6 +279,9 @@ impl BitRead for PrefixReader<'_> {
 impl BitCursor for PrefixReader<'_> {}
 
 impl super::neural::NeuralCursor for PrefixReader<'_> {
+    fn neural_id(&mut self, id: u32) {
+        self.neural_id = Some(id);
+    }
     fn position(&self) -> u32 {
         self.source.position_bits() as u32
     }
@@ -357,10 +361,11 @@ fn nesting_prefix(b: &mut PrefixReader<'_>, data: &[u8]) -> WireCodecResult<()> 
     Ok(())
 }
 
-pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<()> {
+pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecResult<Option<u32>> {
     let mut b = PrefixReader {
         source: MsbBitReader::new(data),
         end: bits as usize,
+        neural_id: None,
     };
     let kind = u32::from(target);
     let placement = if kind == super::nesting::DECODED_PICTURE_HASH {
@@ -398,11 +403,11 @@ pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecR
         VvcPayloadSyntax::PrefixIndication => indication_prefix(&mut b),
         VvcPayloadSyntax::ScalableNesting(_) => nesting_prefix(&mut b, data),
         VvcPayloadSyntax::DecodingUnitInfo => match super::VvcDecodingUnitInfo::index(&mut b) {
-            Ok(_) => return Ok(()), // The remaining syntax depends on the active BP.
+            Ok(_) => return Ok(None), // The remaining syntax depends on the active BP.
             Err(e) => Err(e),
         },
         VvcPayloadSyntax::Prefix(s) => match s.decode(&mut b) {
-            Ok(value) if value.ignores_remainder() => return Ok(()),
+            Ok(value) if value.ignores_remainder() => return Ok(None),
             parsed => parsed.map(drop),
         },
         VvcPayloadSyntax::MasteringDisplay => super::prefix::mastering_display(&mut b).map(drop),
@@ -411,7 +416,7 @@ pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecR
         VvcPayloadSyntax::DecodedPictureHash => {
             match super::VvcDecodedPictureHash::decode(&mut b) {
                 Ok(hash) if matches!(hash.hash(), super::VvcPictureHash::Reserved { .. }) => {
-                    return Ok(());
+                    return Ok(None);
                 }
                 parsed => parsed.map(drop),
             }
@@ -419,24 +424,24 @@ pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecR
         VvcPayloadSyntax::DependentRap | VvcPayloadSyntax::ConstrainedRasl => return Err(invalid),
         VvcPayloadSyntax::Filler => {
             return (bits.is_multiple_of(8) && data.iter().all(|&v| v == 0xff))
-                .then_some(())
+                .then_some(None)
                 .ok_or(invalid);
         }
         // D.9.2 allows a partial byte in the externally defined data
         // following the country code (and its extension) or the UUID.
         VvcPayloadSyntax::Registered => {
             return (bits == 8 || bits >= if data[0] == 0xff { 16 } else { 8 })
-                .then_some(())
+                .then_some(None)
                 .ok_or(invalid);
         }
-        VvcPayloadSyntax::Unregistered => return (bits >= 128).then_some(()).ok_or(invalid),
+        VvcPayloadSyntax::Unregistered => return (bits >= 128).then_some(None).ok_or(invalid),
         // Payloads requiring an external decoding context, and syntax we
         // do not interpret, retain their exact bits without inferring fields.
-        _ => return Ok(()),
+        _ => return Ok(None),
     };
     match result {
         Ok(()) | Err(WireCodecError::UnexpectedEof { .. }) if b.source.position_bits() == b.end => {
-            Ok(())
+            Ok(b.neural_id)
         }
         Err(e) if !matches!(e, WireCodecError::UnexpectedEof { .. }) => Err(e),
         _ => Err(invalid),

@@ -460,3 +460,87 @@ fn processing_order_nesting_scope_and_headers_survive_the_omitted_scalable_wrapp
         assert!(records.next().is_none());
     }
 }
+
+// H.274 §8.30.1.2. The samples use 23 (purpose and ID) and 7 (ID)
+// significant bits, with one bits filling the last octet.
+fn neural_stages(entries: &[(u16, u8, u8, Option<u32>)]) -> Vec<u8> {
+    let mut data = stages(
+        &entries
+            .iter()
+            .map(|&(t, s, w, _)| (t, s, w))
+            .collect::<Vec<_>>(),
+    );
+    data.pop();
+    for (i, &(kind, _, _, id)) in entries.iter().enumerate() {
+        if let Some(id) = id {
+            data[4 + i * 3] |= 1;
+            let mut b = MsbBitWriter::new();
+            let mut n = 0;
+            if kind == 210 {
+                b.write_bits(16, 1).unwrap();
+                n += 16;
+            }
+            if id != u32::MAX {
+                b.write_ue(id.into()).unwrap();
+                n += 1 + 2 * (id + 1).ilog2();
+            }
+            data.push((n - 1) as u8);
+            while !b.is_byte_aligned() {
+                b.write_bit(true)
+            }
+            data.extend(b.into_vec());
+        }
+    }
+    data.push(0x40);
+    data
+}
+
+#[test]
+fn processing_order_requires_a_later_activation_for_each_explicit_filter_id() {
+    let c = (210, 0, 0, Some(7));
+    let a = (211, 1, 4, Some(7));
+    let x = (211, 2, 4, Some(8));
+    let valid_order = |st: &[(u16, u8, u8, Option<u32>)]| {
+        let raw = frame_then_transfer(213, &neural_stages(st));
+        order(&valid(Prefix, &raw).0)
+    };
+    let v = valid_order(&[c, c, a, x]);
+    let ids = |o: &VvcSeiProcessingOrder| {
+        o.entries
+            .iter()
+            .map(|e| e.prefix.as_ref().and_then(|p| p.neural_filter_id()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&v), [Some(7), Some(7), Some(7), Some(8)]);
+    // A characteristics prefix can stop at the purpose. An unprefixed
+    // activation might still refer to this ID; it must occur later.
+    assert_eq!(
+        ids(&valid_order(&[(210, 0, 4, Some(u32::MAX)), x])),
+        [None, Some(8)]
+    );
+    assert_eq!(
+        ids(&valid_order(&[c, (211, 1, 4, None), x])),
+        [Some(7), None, Some(8)]
+    );
+    for entries in [
+        vec![c, x],
+        vec![c, (211, 0, 0, Some(7)), x],
+        vec![c, a, (210, 1, 4, Some(7)), x],
+        vec![c, (211, 0, 4, None), x],
+        vec![c, (210, 1, 4, Some(8)), x],
+    ] {
+        let payload = neural_stages(&entries);
+        malformed_field(
+            213,
+            &payload,
+            &format!(
+                "prefixes[{}].bits[6].po_sei_prefix_data_bit",
+                entries.len() - 1
+            ),
+            false,
+        );
+    }
+    let max = u32::MAX - 1;
+    let v = valid_order(&[(210, 0, 0, Some(max)), (211, 255, 0, Some(max))]);
+    assert_eq!(ids(&v), [Some(max), Some(max)]);
+}

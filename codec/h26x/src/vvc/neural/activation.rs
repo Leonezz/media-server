@@ -1,6 +1,8 @@
 //! H.274 §8.28.2. The number of flags can be checked against the target
 //! only after resolving its characteristics. It never exceeds 64 (§8.28.1.2).
-use super::{MAX_INPUTS, TextCursor, TextKind, VvcNeuralText, align, bounded, number, string};
+use super::{
+    MAX_INPUTS, NeuralCursor, TextCursor, TextKind, VvcNeuralText, align, bounded, number, string,
+};
 use std::sync::Arc;
 use wire_codec::{WireCodecError, WireCodecResult, WireSchema};
 
@@ -71,7 +73,7 @@ impl VvcNeuralFilterActivation {
             })
     }
 
-    pub(in crate::vvc) fn decode<B: TextCursor>(
+    pub(in crate::vvc) fn decode<B: NeuralCursor>(
         b: &mut B,
         pon: bool,
         budget: usize,
@@ -79,6 +81,7 @@ impl VvcNeuralFilterActivation {
     ) -> WireCodecResult<Arc<Self>> {
         let f = Self::F;
         let nnpfa_target_id = b.try_map_ue(f.nnpfa_target_id, number)?;
+        b.neural_id(nnpfa_target_id);
         let activation = if b.bit(f.nnpfa_cancel_flag)? {
             None
         } else {

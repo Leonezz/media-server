@@ -1,6 +1,6 @@
 //! H.274 §8.30.1. The declared processing chain and its preferred
 //! order do not imply that a decoder has executed any of its processes.
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 use wire_codec::{BitCursor, InspectLabel, WireCodecError, WireCodecResult, WireSchema};
 
 // The complete SeiProcessingOrderSeiList in H.266 V4 D.12.13.
@@ -155,9 +155,18 @@ pub struct VvcProcessingPrefix {
     pub po_num_bits_in_prefix_indication_minus1: u8,
     /// Packed MSB first. Unused low bits are zero here.
     pub po_sei_prefix_data_bit: Box<[u8]>,
+    // Derived while checking the bits above at their original cursor.
+    #[wire(skip)]
+    neural_id: Option<u32>,
 }
 
 impl VvcProcessingPrefix {
+    /// The complete nnpfc_id or nnpfa_target_id, if the prefix reaches it.
+    /// A purpose alone does not identify a particular neural filter.
+    pub fn neural_filter_id(&self) -> Option<u32> {
+        self.neural_id
+    }
+
     pub fn bit_len(&self) -> u16 {
         u16::from(self.po_num_bits_in_prefix_indication_minus1) + 1
     }
@@ -181,7 +190,12 @@ impl VvcProcessingPrefix {
                 .is_some_and(|(&a, &b)| (a ^ b) >> (8 - rest) == 0)
     }
 
-    fn decode(b: &mut impl BitCursor, kind: VvcProcessingType) -> WireCodecResult<Self> {
+    fn decode(
+        b: &mut impl BitCursor,
+        kind: VvcProcessingType,
+        mut on_id: impl FnMut(Option<u32>) -> WireCodecResult<()>,
+    ) -> WireCodecResult<Self> {
+        let mut neural_id = None;
         let f = Self::F;
         let minus1 = b.u8_bits(f.po_num_bits_in_prefix_indication_minus1, 8)?;
         let bits = u32::from(minus1) + 1;
@@ -191,7 +205,8 @@ impl VvcProcessingPrefix {
                 b.try_map_bit(f.po_sei_prefix_data_bit, |value| -> WireCodecResult<()> {
                     data[j as usize / 8] |= u8::from(value) << (7 - j % 8);
                     if j + 1 == bits {
-                        super::manifest::validate_prefix(kind as u16, &data, bits)?;
+                        neural_id = super::manifest::validate_prefix(kind as u16, &data, bits)?;
+                        on_id(neural_id)?;
                     }
                     Ok(())
                 })
@@ -210,6 +225,7 @@ impl VvcProcessingPrefix {
         Ok(Self {
             po_num_bits_in_prefix_indication_minus1: minus1,
             po_sei_prefix_data_bit: data.into_boxed_slice(),
+            neural_id,
         })
     }
 }
@@ -433,6 +449,58 @@ impl Stages {
     }
 }
 
+// H.274 §8.30.1.2. The first loop establishes all possible later
+// unprefixed activations. Prefixes then arrive in nondecreasing stage
+// order. One pending stage per distinct ID suffices, even for duplicates.
+#[derive(Default)]
+struct NeuralStages {
+    unrestricted: Option<u8>,
+    last_prefix: Option<usize>,
+    pending: BTreeMap<u32, u8>,
+}
+
+impl NeuralStages {
+    fn stage(&mut self, i: usize, e: &VvcProcessingEntry, has_prefix: bool) {
+        use VvcProcessingType::{NeuralFilterActivation, NeuralFilterCharacteristics};
+        match (e.po_sei_payload_type, has_prefix) {
+            (NeuralFilterActivation, false) => self.unrestricted = Some(e.po_sei_processing_order),
+            (NeuralFilterActivation | NeuralFilterCharacteristics, true) => {
+                self.last_prefix = Some(i)
+            }
+            _ => (),
+        }
+    }
+
+    fn observe(
+        &mut self,
+        i: usize,
+        e: &VvcProcessingEntry,
+        id: Option<u32>,
+    ) -> WireCodecResult<()> {
+        use VvcProcessingType::{NeuralFilterActivation, NeuralFilterCharacteristics};
+        let stage = e.po_sei_processing_order;
+        match (e.po_sei_payload_type, id) {
+            (NeuralFilterCharacteristics, Some(id))
+                if self.unrestricted.is_none_or(|v| v <= stage) =>
+            {
+                self.pending.insert(id, stage);
+            }
+            (NeuralFilterActivation, Some(id))
+                if self.pending.get(&id).is_some_and(|&v| v < stage) =>
+            {
+                self.pending.remove(&id);
+            }
+            _ => (),
+        }
+        if self.last_prefix == Some(i) && !self.pending.is_empty() {
+            return Err(WireCodecError::InvalidData(
+                "SPO has no later activation for the indicated neural filter ID",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl VvcSeiProcessingOrder {
     pub const PAYLOAD_TYPE: u32 = 213;
 
@@ -474,18 +542,22 @@ impl VvcSeiProcessingOrder {
         let last = u32::from(b.u8_bits(f.po_num_sei_msg_types_minus1, 7)?);
         let po_breadth_first_flag = b.bit(f.po_breadth_first_flag)?;
         let mut stages = Stages::default();
+        let mut neural = NeuralStages::default();
         let mut prefixes = 0u128;
         let mut entries = Vec::new();
         for i in 0..=last {
             let (entry, has_prefix) =
                 b.scope_indexed(f.entries, i, |b| stages.entry(b, i == last))?;
+            neural.stage(i as usize, &entry, has_prefix);
             prefixes |= u128::from(has_prefix) << i;
             entries.push(entry);
         }
         for (i, entry) in entries.iter_mut().enumerate() {
             if prefixes & (1u128 << i) != 0 {
                 entry.prefix = Some(b.scope_indexed(f.prefixes, i as u32, |b| {
-                    VvcProcessingPrefix::decode(b, entry.po_sei_payload_type)
+                    VvcProcessingPrefix::decode(b, entry.po_sei_payload_type, |id| {
+                        neural.observe(i, entry, id)
+                    })
                 })?);
             }
         }

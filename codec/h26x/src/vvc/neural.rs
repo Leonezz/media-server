@@ -167,6 +167,7 @@ impl VvcNeuralFilterCharacteristics {
             Ok(v)
         })?;
         let nnpfc_id = b.try_map_ue(f.nnpfc_id, number)?;
+        b.neural_id(nnpfc_id);
         let nnpfc_base_flag = b.bit(f.nnpfc_base_flag)?;
         let nnpfc_mode_idc = match octet(b, f.nnpfc_mode_idc)? {
             0 => VvcNeuralMode::Inline,
@@ -225,6 +226,8 @@ impl VvcNeuralFilterCharacteristics {
 /// D.9 uses the same parser with the prefix ending after a complete syntax
 /// element. An entire st(v) is one element but each b(8) stands on its own.
 pub(super) trait NeuralCursor: TextCursor {
+    /// An SPO prefix can end at this field. The full payload already stores it.
+    fn neural_id(&mut self, _id: u32) {}
     fn position(&self) -> u32;
     fn bitstream(&mut self, field: FieldSpec, len: Option<u32>) -> WireCodecResult<u32>;
     fn reserved(&mut self, scope: ScopeSpec, field: FieldSpec, len: u32) -> WireCodecResult<()>;
