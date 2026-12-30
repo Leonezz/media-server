@@ -2,8 +2,8 @@
 
 use bytes::Buf;
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectValues, StructSchema,
+    ValueInfo, ValueTable, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::errors::{SipFormatError, SipFormatResult};
@@ -67,7 +67,7 @@ pub enum GbPtzAction {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 enum CommandCode {
     Stop = 0x00,
@@ -89,6 +89,91 @@ enum CommandCode {
     CallPreset = 0x82,
     DeletePreset = 0x83,
 }
+
+// Tables A.4–A.11 also assign operations outside GbPtzAction. Describe these
+// on complete rejected octets. A.3.2 and A.3.3 prohibit opposing motions
+// on the same axis. Combined commands reuse the individual movement codes.
+wire_codec::value_table! {
+    CommandAssignments, "gb28181.ptz_command", media_standards::GB_T_28181_2022, "A.3",
+    [
+        (Exact(CommandCode::Stop as u64), Assigned, "Stop", "Stop pan, tilt and zoom."),
+        (Exact(CommandCode::PanRight as u64), Assigned, "PanRight", "Pan right."),
+        (Exact(CommandCode::PanLeft as u64), Assigned, "PanLeft", "Pan left."),
+        (Exact(0x03), Forbidden, "DirectionConflict", "Pan left and right are mutually exclusive."),
+        (Exact(CommandCode::TiltDown as u64), Assigned, "TiltDown", "Tilt down."),
+        (Exact(CommandCode::RightDown as u64), Assigned, "RightDown", "Pan right and tilt down."),
+        (Exact(CommandCode::LeftDown as u64), Assigned, "LeftDown", "Pan left and tilt down."),
+        (Exact(0x07), Forbidden, "DirectionConflict", "Pan left and right are mutually exclusive."),
+        (Exact(CommandCode::TiltUp as u64), Assigned, "TiltUp", "Tilt up."),
+        (Exact(CommandCode::RightUp as u64), Assigned, "RightUp", "Pan right and tilt up."),
+        (Exact(CommandCode::LeftUp as u64), Assigned, "LeftUp", "Pan left and tilt up."),
+        (Range(0x0B, 0x0F), Forbidden, "DirectionConflict", "The command selects opposing pan or tilt directions."),
+        (Exact(CommandCode::ZoomIn as u64), Assigned, "ZoomIn", "Zoom in."),
+        (Exact(CommandCode::ZoomIn as u64 | CommandCode::PanRight as u64), Assigned, "ZoomInPanRight", "Zoom in while moving right."),
+        (Exact(CommandCode::ZoomIn as u64 | CommandCode::PanLeft as u64), Assigned, "ZoomInPanLeft", "Zoom in while moving left."),
+        (Exact(0x13), Forbidden, "DirectionConflict", "Pan left and right are mutually exclusive."),
+        (Exact(CommandCode::ZoomIn as u64 | CommandCode::TiltDown as u64), Assigned, "ZoomInTiltDown", "Zoom in while moving down."),
+        (Exact(CommandCode::ZoomIn as u64 | CommandCode::RightDown as u64), Assigned, "ZoomInRightDown", "Zoom in while moving down and right."),
+        (Exact(CommandCode::ZoomIn as u64 | CommandCode::LeftDown as u64), Assigned, "ZoomInLeftDown", "Zoom in while moving down and left."),
+        (Exact(0x17), Forbidden, "DirectionConflict", "Pan left and right are mutually exclusive."),
+        (Exact(CommandCode::ZoomIn as u64 | CommandCode::TiltUp as u64), Assigned, "ZoomInTiltUp", "Zoom in while moving up."),
+        (Exact(CommandCode::ZoomIn as u64 | CommandCode::RightUp as u64), Assigned, "ZoomInRightUp", "Zoom in while moving up and right."),
+        (Exact(CommandCode::ZoomIn as u64 | CommandCode::LeftUp as u64), Assigned, "ZoomInLeftUp", "Zoom in while moving up and left."),
+        (Range(0x1B, 0x1F), Forbidden, "DirectionConflict", "The command selects opposing pan or tilt directions."),
+        (Exact(CommandCode::ZoomOut as u64), Assigned, "ZoomOut", "Zoom out."),
+        (Exact(CommandCode::ZoomOut as u64 | CommandCode::PanRight as u64), Assigned, "ZoomOutPanRight", "Zoom out while moving right."),
+        (Exact(CommandCode::ZoomOut as u64 | CommandCode::PanLeft as u64), Assigned, "ZoomOutPanLeft", "Zoom out while moving left."),
+        (Exact(0x23), Forbidden, "DirectionConflict", "Pan left and right are mutually exclusive."),
+        (Exact(CommandCode::ZoomOut as u64 | CommandCode::TiltDown as u64), Assigned, "ZoomOutTiltDown", "Zoom out while moving down."),
+        (Exact(CommandCode::ZoomOut as u64 | CommandCode::RightDown as u64), Assigned, "ZoomOutRightDown", "Zoom out while moving down and right."),
+        (Exact(CommandCode::ZoomOut as u64 | CommandCode::LeftDown as u64), Assigned, "ZoomOutLeftDown", "Zoom out while moving down and left."),
+        (Exact(0x27), Forbidden, "DirectionConflict", "Pan left and right are mutually exclusive."),
+        (Exact(CommandCode::ZoomOut as u64 | CommandCode::TiltUp as u64), Assigned, "ZoomOutTiltUp", "Zoom out while moving up."),
+        (Exact(CommandCode::ZoomOut as u64 | CommandCode::RightUp as u64), Assigned, "ZoomOutRightUp", "Zoom out while moving up and right."),
+        (Exact(CommandCode::ZoomOut as u64 | CommandCode::LeftUp as u64), Assigned, "ZoomOutLeftUp", "Zoom out while moving up and left."),
+        (Range(0x2B, 0x2F), Forbidden, "DirectionConflict", "The command selects opposing pan or tilt directions."),
+        (Range(0x30, 0x3F), Forbidden, "ZoomConflict", "Zoom in and out are mutually exclusive."),
+        (Exact(0x40), Assigned, "StopFocusIris", "Stop focus and iris control."),
+        (Exact(CommandCode::FocusFar as u64), Assigned, "FocusFar", "Focus farther away."),
+        (Exact(CommandCode::FocusNear as u64), Assigned, "FocusNear", "Focus nearer."),
+        (Exact(0x43), Forbidden, "LensConflict", "Near and far focus are mutually exclusive."),
+        (Exact(CommandCode::IrisOpen as u64), Assigned, "IrisOpen", "Open the iris."),
+        (Exact(CommandCode::IrisOpen as u64 | CommandCode::FocusFar as u64), Assigned, "IrisOpenFocusFar", "Open the iris and focus farther away."),
+        (Exact(CommandCode::IrisOpen as u64 | CommandCode::FocusNear as u64), Assigned, "IrisOpenFocusNear", "Open the iris and focus nearer."),
+        (Exact(0x47), Forbidden, "LensConflict", "Near and far focus are mutually exclusive."),
+        (Exact(CommandCode::IrisClose as u64), Assigned, "IrisClose", "Close the iris."),
+        (Exact(CommandCode::IrisClose as u64 | CommandCode::FocusFar as u64), Assigned, "IrisCloseFocusFar", "Close the iris and focus farther away."),
+        (Exact(CommandCode::IrisClose as u64 | CommandCode::FocusNear as u64), Assigned, "IrisCloseFocusNear", "Close the iris and focus nearer."),
+        (Range(0x4B, 0x4F), Forbidden, "LensConflict", "The command selects opposing focus or iris directions."),
+        (Exact(CommandCode::SetPreset as u64), Assigned, "SetPreset", "Store the current position."),
+        (Exact(CommandCode::CallPreset as u64), Assigned, "CallPreset", "Move to a stored position."),
+        (Exact(CommandCode::DeletePreset as u64), Assigned, "DeletePreset", "Remove a stored position."),
+        (Exact(0x84), Assigned, "AddCruisePoint", "Add a preset to a cruise route."),
+        (Exact(0x85), Assigned, "DeleteCruisePoint", "Delete a cruise point or the entire route when data two is zero."),
+        (Exact(0x86), Assigned, "SetCruiseSpeed", "Set the cruise speed."),
+        (Exact(0x87), Assigned, "SetCruiseDwell", "Set the cruise dwell time in seconds."),
+        (Exact(0x88), Assigned, "StartCruise", "Start cruising the selected route."),
+        (Exact(0x89), Assigned, "AutoScan", "Start scanning or set a boundary as selected by data two."),
+        (Exact(0x8A), Assigned, "SetScanSpeed", "Set the automatic scan speed."),
+        (Exact(0x8C), Assigned, "AuxiliaryOn", "Turn on the auxiliary switch or increment the analog setting."),
+        (Exact(0x8D), Assigned, "AuxiliaryOff", "Turn off the auxiliary switch or decrement the analog setting."),
+    ]
+}
+
+impl InspectValues for CommandCode {
+    const TABLE: &'static ValueTable = CommandAssignments::TABLE;
+}
+
+impl InspectLabel for CommandCode {
+    fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.value_info().map(|row| row.label.into())
+    }
+
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(*self as u64)
+    }
+}
+
 impl TryFrom<u8> for CommandCode {
     type Error = SipFormatError;
 
@@ -125,27 +210,33 @@ fn invalid(reason: &'static str) -> SipFormatError {
 /// octets also preserves unused arguments when a received word is relayed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name="gb_ptz_command", spec=media_standards::GB_T_28181_2022,syntax="Table A.3")]
-#[wire_transient(sync, hex, doc = "Fixed PTZ synchronization byte 0xA5.")]
+#[wire_transient(sync, domain = Fixed, hex, doc = "Fixed PTZ synchronization byte 0xA5.")]
 #[wire_scope(version_byte, doc = "Protocol version and its check nibble.")]
-#[wire_transient(version, doc = "The supported version is always zero.")]
-#[wire_transient(version_check, doc = "Check nibble of the fixed sync and version.")]
+#[wire_transient(version, domain = Fixed, doc = "The supported version is always zero.")]
+#[wire_transient(version_check, domain = Fixed, doc = "Check nibble of the fixed sync and version.")]
 #[wire_scope(
     data_three,
     doc = "Zoom speed and high address bits in the last data octet."
 )]
-#[wire_transient(checksum, hex, doc = "Modulo 256 sum of the first seven bytes.")]
+#[wire_transient(checksum, domain = Bytes, hex, doc = "Modulo 256 sum of the first seven bytes.")]
 pub struct GbPtzCommand {
     /// Low eight bits of the addressed device number.
+    #[wire(domain = Identifier)]
     address_low: u8,
     /// Direction, lens or auxiliary operation code.
+    #[wire(values = CommandCode)]
     command: CommandCode,
-    /// First operation argument, including horizontal speed for a pan.
+    /// Command-dependent first argument, such as horizontal or focus speed.
+    #[wire(domain = Contextual)]
     data_one: u8,
-    /// Second operation argument, including vertical speed for a tilt.
+    /// Command-dependent second argument, such as tilt speed, iris speed or preset number.
+    #[wire(domain = Contextual)]
     data_two: u8,
     /// Four-bit lens zoom speed.
+    #[wire(domain = Numeric)]
     zoom_speed: u8,
     /// High four bits of the device address.
+    #[wire(domain = Identifier)]
     address_high: u8,
 }
 

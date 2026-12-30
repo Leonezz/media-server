@@ -7,7 +7,63 @@ use sdp_formats::session::{
 };
 use wire_codec::{FieldSpec, InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
 
-use crate::errors::{SipFormatError, SipFormatResult};
+use crate::{
+    errors::{SipFormatError, SipFormatResult},
+    message::ascii_code,
+};
+
+const RTP_AVP: &str = "RTP/AVP";
+const TCP_RTP_AVP: &str = "TCP/RTP/AVP";
+const LIVE_PLAY: &str = "Play";
+
+wire_codec::value_table! {
+    SessionOperation, "gb28181.session_operation", media_standards::GB_T_28181_2022, "Annex G",
+    [
+        (Text("Download"), Assigned, "Download", "Download a recording."),
+        (Text(LIVE_PLAY), Assigned, "Play", "View a live stream."),
+        (Text("Playback"), Assigned, "Playback", "Play back a recording."),
+    ]
+}
+
+// Both TCP setup roles share one m= token. Neither role is implied by it.
+wire_codec::value_table! {
+    TransportProfile, "gb28181.transport_profile", media_standards::GB_T_28181_2022, "Annex G",
+    [
+        (Text(RTP_AVP), Assigned, "RTP/AVP", "RTP audio/video profile over UDP."),
+        (Text(TCP_RTP_AVP), Assigned, "TCP/RTP/AVP", "RTP audio/video profile over TCP."),
+    ]
+}
+
+wire_codec::value_table! {
+    TcpSetup, "gb28181.tcp_setup", media_standards::RFC4145, "4",
+    [
+        (Text("active"), Assigned, "Active", "Initiate the transport connection."),
+        (Text("actpass"), Assigned, "ActPass", "Offer either the active or the passive role."),
+        (Text("holdconn"), Assigned, "HoldConn", "Defer establishment of the transport connection."),
+        (Text("passive"), Assigned, "Passive", "Accept the transport connection."),
+    ]
+}
+
+// These keys follow the actual consumed prefixes, including the longer
+// forms used to enter the video and TCP setup branches.
+wire_codec::value_table! {
+    LinePrefix, "gb28181.sdp_line_prefix", media_standards::GB_T_28181_2022, "Annex G",
+    [
+        (Text("a="), Assigned, "Attribute", "Session or media attribute."),
+        (Text("a=setup:"), Assigned, "Setup", "Connection establishment role."),
+        (Text("b="), Assigned, "Bandwidth", "Proposed bandwidth."),
+        (Text("c="), Assigned, "Connection", "Network, address family and destination address."),
+        (Text("f="), Assigned, "Format", "GB/T 28181 media format description."),
+        (Text("m="), Assigned, "Media", "Media description and transport address."),
+        (Text("m=video "), Assigned, "Video", "Video or combined audio and video transport description."),
+        (Text("o="), Assigned, "Origin", "Originator and session identification."),
+        (Text("s="), Assigned, "SessionName", "Media operation requested by the session."),
+        (Text("t="), Assigned, "Timing", "Start and end of the requested media interval."),
+        (Text("u="), Assigned, "Uri", "URI of the requested recording."),
+        (Text("v="), Assigned, "Version", "SDP protocol version."),
+        (Text("y="), Assigned, "Ssrc", "GB/T 28181 decimal synchronization source."),
+    ]
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
 pub enum GbMediaTransport {
@@ -19,43 +75,50 @@ pub enum GbMediaTransport {
 impl GbMediaTransport {
     pub fn proto_str(self) -> &'static str {
         match self {
-            Self::Udp => "RTP/AVP",
-            Self::TcpPassive | Self::TcpActive => "TCP/RTP/AVP",
+            Self::Udp => RTP_AVP,
+            Self::TcpPassive | Self::TcpActive => TCP_RTP_AVP,
         }
     }
 }
 
 /// GB/T 28181 session description focused on live Play/Push negotiation.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "gb28181_sdp", spec = media_standards::GB_T_28181_2022, syntax = "Annex F")]
+#[wire(name = "gb28181_sdp", spec = media_standards::GB_T_28181_2022, syntax = "Annex G")]
 #[wire_scope(line, doc = "Single SDP description line.")]
-#[wire_transient(line_prefix, doc = "Single-character SDP field type prefix.")]
-#[wire_transient(padding, doc = "Whitespace between SDP tokens.")]
+#[wire_transient(line_prefix, values = LinePrefix, doc = "Consumed SDP prefix, including the media or attribute selector for video and setup lines.")]
+#[wire_transient(padding, domain = Reserved, doc = "Whitespace between SDP tokens.")]
 #[wire_transient(
-    tcp_setup,
-    doc = "Active or passive role encoded in the TCP transport variant."
+    tcp_setup, values = TcpSetup,
+    doc = "TCP connection role from a=setup. The GB/T 28181 profile uses active or passive."
 )]
 #[wire_opaque(line_value, doc = "SDP extension outside the GB/T 28181 live profile.")]
 pub struct Gb28181Sdp {
-    /// Session label in the s= line.
+    /// Requested media operation in the s= line.
+    #[wire(values = SessionOperation)]
     pub session_name: String,
     /// Originator username identifying the device or channel.
+    #[wire(domain = Identifier)]
     pub owner_id: String,
     /// Numeric unicast destination for live PS-RTP, without SIP brackets.
+    #[wire(domain = Identifier)]
     pub connection_ip: IpAddr,
     /// Video transport port.
+    #[wire(domain = Identifier)]
     pub media_port: u16,
-    /// Selected RTP payload type.
+    /// RTP payload type interpreted using the media section's negotiated mapping.
+    #[wire(domain = Negotiated)]
     pub payload_type: u8,
-    /// RTP profile and the negotiated TCP setup role, if any.
+    /// Transport profile from m=video. The TCP role is carried separately in a=setup.
+    #[wire(values = TransportProfile)]
     pub transport: GbMediaTransport,
-    /// Whether the peer advertises a send-only stream.
+    /// Direction attribute, true for sendonly and false for recvonly.
+    #[wire(values = sdp_formats::attributes::SDPAttribute)]
     pub is_sendonly: bool,
     /// Ten-digit GB/T 28181 synchronization source, including leading zeroes.
-    #[wire(rename = "ssrc_y")]
+    #[wire(rename = "ssrc_y", domain = Identifier)]
     pub ssrc: Option<String>,
-    /// Optional GB/T 28181 media format descriptor.
-    #[wire(rename = "media_f")]
+    /// Slash-delimited video and audio format description carried as one text field.
+    #[wire(rename = "media_f", domain = Text)]
     pub format_desc: Option<String>,
 }
 
@@ -111,7 +174,7 @@ impl Gb28181Sdp {
         is_sendonly: bool,
     ) -> Self {
         Self {
-            session_name: "Play".to_owned(),
+            session_name: LIVE_PLAY.to_owned(),
             owner_id: owner_id.into(),
             connection_ip,
             media_port,
@@ -275,14 +338,15 @@ impl TextInspect for Gb28181Sdp {
                     let port = word(lc, &mut v, 0);
                     media_port = lc.parse_uint_str(f.media_port, port, |_| invalid())?;
                     let profile = word(lc, &mut v, 1);
+                    let code = ascii_code::<C>(f.transport, profile);
                     is_tcp = lc
-                        .try_map_str(f.transport, profile, |token| {
-                            if token.is_empty() {
+                        .try_map_token(f.transport, profile, code, |_| {
+                            if profile.is_empty() {
                                 return Err(invalid());
                             }
-                            Ok(token)
+                            Ok(profile)
                         })?
-                        .eq_ignore_ascii_case("TCP/RTP/AVP");
+                        .eq_ignore_ascii_case(TCP_RTP_AVP);
                     let payload = word(lc, &mut v, 2);
                     if !payload.is_empty() {
                         payload_type = lc.parse_uint_str(f.payload_type, payload, |_| invalid())?;
@@ -300,10 +364,9 @@ impl TextInspect for Gb28181Sdp {
                     is_sendonly = lc.record_str(f.is_sendonly, &line[2..]) == "sendonly";
                 } else if let Some(setup) = line.strip_prefix("a=setup:") {
                     lc.record_str(f.line_prefix, &line[..8]);
-                    tcp_active = lc
-                        .record_str(f.tcp_setup, setup)
-                        .trim()
-                        .eq_ignore_ascii_case("active");
+                    let code = ascii_code::<C>(f.tcp_setup, setup.trim());
+                    lc.try_map_token(f.tcp_setup, setup, code, |_| Ok::<_, SipFormatError>(()))?;
+                    tcp_active = setup.trim().eq_ignore_ascii_case("active");
                 } else if let Some(raw) = line.strip_prefix("y=") {
                     lc.record_str(f.line_prefix, &line[..2]);
                     let body = raw.trim_start();
@@ -371,6 +434,61 @@ mod tests {
     use wire_codec::{BitHit, FieldRole, NodeStatus, SyntaxValue};
 
     use super::*;
+
+    #[test]
+    fn live_profile_codes_follow_tokens_even_when_the_model_falls_back() {
+        use wire_codec::{ValueDomain, ValueKey};
+
+        for (protocol, setup, parsed_transport, profile_code, role) in [
+            (
+                "tcp/rtp/avp",
+                " Active ",
+                GbMediaTransport::TcpActive,
+                Some("TCP/RTP/AVP"),
+                Some("active"),
+            ),
+            (
+                "TCP/RTP/AVP",
+                "future",
+                GbMediaTransport::TcpPassive,
+                Some("TCP/RTP/AVP"),
+                None,
+            ),
+            (
+                "X-PROFILE",
+                "passive",
+                GbMediaTransport::Udp,
+                None,
+                Some("passive"),
+            ),
+        ] {
+            let input = format!(
+                "s=Play\r\nc=IN IP4 127.0.0.1\r\nm=video 8000 {protocol} 96\r\na=setup:{setup}\r\na=recvonly\r\n"
+            );
+            let report = Gb28181Sdp::inspect_text(&input);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(parsed, Gb28181Sdp::parse(&input).unwrap());
+            assert_eq!(parsed.transport, parsed_transport);
+            let field = |path| report.tree.find_by_path(path).unwrap();
+            for (path, key) in [
+                ("line[0].session_name", Some("Play")),
+                ("line[2].line_prefix", Some("m=video ")),
+                ("line[2].transport", profile_code),
+                ("line[3].line_prefix", Some("a=setup:")),
+                ("line[3].tcp_setup", role),
+                ("line[4].is_sendonly", Some("recvonly")),
+            ] {
+                assert_eq!(
+                    field(path).value_info().map(|v| v.key),
+                    key.map(ValueKey::Text),
+                    "{path}"
+                );
+            }
+            assert_eq!(&input[field("line[3].tcp_setup").span.byte_range()], setup);
+            let pt = field("line[2].payload_type");
+            assert_eq!(pt.desc.semantics.domain, Some(ValueDomain::Negotiated));
+        }
+    }
 
     #[test]
     fn live_sdp_keeps_stored_fields_and_repeated_tokens_in_their_original_lines() {

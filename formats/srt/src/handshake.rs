@@ -14,13 +14,60 @@ use wire_codec::{
 
 use crate::{
     errors::{SrtFormatError, SrtFormatResult},
-    km::KmPayload,
+    km::{KmKeyLen, KmPayload},
 };
 
 pub const SRT_MAGIC_CODE: u16 = 0x4A17;
 pub const HS_BASE_CIF_LEN: usize = 48;
 pub const MAX_HS_EXTENSIONS: usize = 16;
 pub const MAX_STREAM_ID_BYTES: usize = 512;
+
+const HSV4: u32 = 4;
+const HSV5: u32 = 5;
+
+wire_codec::value_table! {
+    HandshakeVersion, "srt.handshake_version", media_standards::SRT_DRAFT_01, "3.2.1",
+    [
+        (Exact(HSV4 as u64), Assigned, "HSv4", "Legacy handshake format, also used for the initial caller induction."),
+        (Exact(HSV5 as u64), Assigned, "HSv5", "Integrated handshake with extension support."),
+        (Range(HSV5 as u64 + 1, u32::MAX as u64), Reserved, "Reserved", "Reserved for future handshake versions."),
+    ]
+}
+
+wire_codec::value_table! {
+    HandshakeEncryption, "srt.handshake_encryption", media_standards::SRT_DRAFT_01, "Table 2",
+    [
+        (Exact(0), Assigned, "NoEncryptionAdvertised", "The peer does not advertise an encryption key size."),
+        (Exact(KmKeyLen::Aes128.encryption_field() as u64), Assigned, "AES-128", "Advertise a 128-bit key."),
+        (Exact(KmKeyLen::Aes192.encryption_field() as u64), Assigned, "AES-192", "Advertise a 192-bit key."),
+        (Exact(KmKeyLen::Aes256.encryption_field() as u64), Assigned, "AES-256", "Advertise a 256-bit key."),
+    ]
+}
+
+// Table 5 assigns individual TLV types. Table 3 uses a separate bit per
+// extension family and must not be used to interpret these wire codes.
+const EXT_HSREQ: u16 = 1;
+const EXT_HSRSP: u16 = 2;
+pub(crate) const EXT_KMREQ: u16 = 3;
+pub(crate) const EXT_KMRSP: u16 = 4;
+const EXT_SID: u16 = 5;
+const EXT_CONGESTION: u16 = 6;
+const EXT_FILTER: u16 = 7;
+const EXT_GROUP: u16 = 8;
+
+wire_codec::value_table! {
+    HsExtensionType, "srt.handshake_extension_type", media_standards::SRT_DRAFT_01, "Table 5",
+    [
+        (Exact(EXT_HSREQ as u64), Assigned, "SRT_CMD_HSREQ", "Handshake capabilities from the initiator."),
+        (Exact(EXT_HSRSP as u64), Assigned, "SRT_CMD_HSRSP", "Handshake capabilities from the responder."),
+        (Exact(EXT_KMREQ as u64), Assigned, "SRT_CMD_KMREQ", "Key material request."),
+        (Exact(EXT_KMRSP as u64), Assigned, "SRT_CMD_KMRSP", "Key material response."),
+        (Exact(EXT_SID as u64), Assigned, "SRT_CMD_SID", "UTF-8 stream identifier."),
+        (Exact(EXT_CONGESTION as u64), Assigned, "SRT_CMD_CONGESTION", "Congestion controller selection."),
+        (Exact(EXT_FILTER as u64), Assigned, "SRT_CMD_FILTER", "Packet filter configuration."),
+        (Exact(EXT_GROUP as u64), Reserved, "SRT_CMD_GROUP", "Group membership for future multipath connections (3.2.1.4)."),
+    ]
+}
 
 /// HSv5 `extension_field` bit flags.
 pub mod hs_ext_flags {
@@ -271,17 +318,18 @@ pub fn decode_hs_string_words(raw: &[u8]) -> SrtFormatResult<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "srt_hsv5_capabilities", spec = media_standards::SRT_DRAFT_01)]
 pub struct HsV5Capabilities {
-    /// SRT protocol version encoded as `0x00XXYYZZ`.
-    #[wire(hex)]
+    /// SRT library version packed as 0x00MMmmpp (major, minor and patch numbers).
+    #[wire(hex, domain = Numeric)]
     pub srt_version: u32,
-    /// Bitmask of negotiated SRT capability flags.
-    #[wire(hex)]
+    /// Capability bits for timestamp-based delivery, key and retransmission support, transport mode and filtering.
+    #[wire(hex, domain = Bitmask, table = "Table 6",
+        note = "Bits 0–7 select TSBPD send, TSBPD receive, KK support, late drop, periodic NAK, retransmission indication, buffer mode and packet filtering. Bits 2 and 5 must be set. A clear bit 6 selects message mode.")]
     pub srt_flags: u32,
     /// Requested or negotiated receiver TSBPD latency in milliseconds.
-    #[wire(unit = "ms")]
+    #[wire(unit = "ms", domain = Numeric)]
     pub recv_tsbpd_delay_ms: u16,
     /// Requested or negotiated sender TSBPD latency in milliseconds.
-    #[wire(unit = "ms")]
+    #[wire(unit = "ms", domain = Numeric)]
     pub send_tsbpd_delay_ms: u16,
 }
 
@@ -326,15 +374,15 @@ impl InspectLabel for RedactedStreamId {
 /// HSv5 handshake extension TLV block.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "srt_hs_extension", variant_scopes, spec = media_standards::SRT_DRAFT_01)]
-#[wire_transient(ext_type, hex, doc = "16-bit handshake extension type identifier.")]
+#[wire_transient(ext_type, values = HsExtensionType, hex, doc = "16-bit handshake extension type identifier.")]
 #[wire_transient(
-    ext_len_words,
+    ext_len_words, domain = Numeric,
     unit = "words",
     doc = "Extension payload length in 32-bit words."
 )]
 #[wire_transient(
-    value,
-    doc = "Raw or word-reversed payload bytes of a handshake extension block."
+    value, domain = Contextual,
+    doc = "Extension type selects word-reversed UTF-8 for SID, congestion and filter, or raw bytes for group and unknown extensions."
 )]
 #[wire_scope(ext_body, doc = "Extension payload bounded by `ext_len_words`.")]
 pub enum HsExtension {
@@ -361,14 +409,14 @@ pub enum HsExtension {
 impl HsExtension {
     pub fn ext_type(&self) -> u16 {
         match self {
-            Self::HsReq(_) => 1,
-            Self::HsRsp(_) => 2,
-            Self::KmReq(_) => 3,
-            Self::KmRsp(_) => 4,
-            Self::StreamId(_) => 5,
-            Self::Congestion(_) => 6,
-            Self::Filter(_) => 7,
-            Self::Group(_) => 8,
+            Self::HsReq(_) => EXT_HSREQ,
+            Self::HsRsp(_) => EXT_HSRSP,
+            Self::KmReq(_) => EXT_KMREQ,
+            Self::KmRsp(_) => EXT_KMRSP,
+            Self::StreamId(_) => EXT_SID,
+            Self::Congestion(_) => EXT_CONGESTION,
+            Self::Filter(_) => EXT_FILTER,
+            Self::Group(_) => EXT_GROUP,
             Self::Unknown { ext_type, .. } => *ext_type,
         }
     }
@@ -379,7 +427,7 @@ impl HsExtension {
         let byte_len = usize::from(len_words) * 4;
         cursor.sub_bytes(Self::F.ext_body, byte_len, |sub| {
             let ext = match ext_type {
-                1 => {
+                EXT_HSREQ => {
                     if sub.remaining() != 12 {
                         return Err(SrtFormatError::InvalidExtension {
                             ext_type,
@@ -388,7 +436,7 @@ impl HsExtension {
                     }
                     Self::HsReq(sub.scope(Self::F.hs_req, HsV5Capabilities::decode_wire)?)
                 }
-                2 => {
+                EXT_HSRSP => {
                     if sub.remaining() != 12 {
                         return Err(SrtFormatError::InvalidExtension {
                             ext_type,
@@ -397,9 +445,9 @@ impl HsExtension {
                     }
                     Self::HsRsp(sub.scope(Self::F.hs_rsp, HsV5Capabilities::decode_wire)?)
                 }
-                3 => Self::KmReq(sub.scope(Self::F.km_req, KmPayload::decode_wire)?),
-                4 => Self::KmRsp(sub.scope(Self::F.km_rsp, KmPayload::decode_wire)?),
-                5 => {
+                EXT_KMREQ => Self::KmReq(sub.scope(Self::F.km_req, KmPayload::decode_wire)?),
+                EXT_KMRSP => Self::KmRsp(sub.scope(Self::F.km_rsp, KmPayload::decode_wire)?),
+                EXT_SID => {
                     let s = sub.scope(Self::F.stream_id, |c| {
                         c.try_map_bytes(Self::F.value, byte_len, |raw| {
                             let s = decode_hs_string_words(&raw)?;
@@ -433,19 +481,19 @@ impl HsExtension {
                     }
                     Self::StreamId(s)
                 }
-                6 => {
+                EXT_CONGESTION => {
                     let s = sub.scope(Self::F.congestion, |c| {
                         c.try_map_bytes(Self::F.value, byte_len, |raw| decode_hs_string_words(&raw))
                     })?;
                     Self::Congestion(s)
                 }
-                7 => {
+                EXT_FILTER => {
                     let s = sub.scope(Self::F.filter, |c| {
                         c.try_map_bytes(Self::F.value, byte_len, |raw| decode_hs_string_words(&raw))
                     })?;
                     Self::Filter(s)
                 }
-                8 => {
+                EXT_GROUP => {
                     let raw = sub.scope(Self::F.group, |c| c.bytes(Self::F.value, byte_len))?;
                     Self::Group(raw)
                 }
@@ -516,33 +564,38 @@ impl HsExtension {
 #[wire(name = "srt_handshake_cif", spec = media_standards::SRT_DRAFT_01)]
 pub struct HandshakeCif {
     /// Handshake format version (4 or 5).
+    #[wire(values = HandshakeVersion)]
     pub version: u32,
     /// Advertised or negotiated encryption key-length indicator.
-    #[wire(hex)]
+    #[wire(hex, values = HandshakeEncryption)]
     pub encryption_field: u16,
-    /// Bitmask of present HSv5 extensions or magic code `0x4A17` in induction responses.
-    #[wire(hex)]
+    /// The version and phase select the HSv4 induction value, HSv5 response magic or extension flags.
+    #[wire(hex, domain = Contextual, semantics = "4.3.1",
+        note = "Caller induction uses 2 and HSv5 listener induction uses 0x4A17. HSv5 conclusion bits 0–2 signal handshake, key material and configuration extensions.")]
     pub extension_field: u16,
     /// Initial data packet sequence number chosen by the sender.
+    #[wire(domain = Numeric)]
     pub initial_packet_seq: u32,
     /// Maximum transmission unit size in bytes.
-    #[wire(unit = "bytes")]
+    #[wire(unit = "bytes", domain = Numeric)]
     pub max_transmission_unit: u32,
     /// Maximum flow-control window size in packets.
-    #[wire(unit = "packets")]
+    #[wire(unit = "packets", domain = Numeric)]
     pub max_flow_window_size: u32,
     /// Handshake phase or rejection code.
     #[wire(values = HandshakeType, syntax = "3.2.1", semantics = "4.3")]
     pub handshake_type: HandshakeType,
     /// Sender's SRT socket identifier.
-    #[wire(hex)]
+    #[wire(hex, domain = Identifier)]
     pub srt_socket_id: u32,
     /// Stateless cookie value used during induction and conclusion.
-    #[wire(hex)]
+    #[wire(hex, domain = Identifier)]
     pub syn_cookie: u32,
     /// 16-byte peer IP address field encoded in 32-bit reversed word order.
+    #[wire(domain = Identifier)]
     pub peer_ip_raw: [u8; 16],
     /// Trailing HSv5 extension TLV blocks present in conclusion/agreement messages.
+    #[wire(domain = Structure)]
     pub extensions: Vec<HsExtension>,
 }
 
@@ -603,7 +656,7 @@ impl HandshakeCif {
             Ok::<_, SrtFormatError>(arr)
         })?;
         let mut extensions = Vec::new();
-        if version == 5
+        if version == HSV5
             && extension_field != 0
             && extension_field != SRT_MAGIC_CODE
             && !matches!(handshake_type, HandshakeType::Induction)

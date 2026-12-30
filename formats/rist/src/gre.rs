@@ -1,9 +1,11 @@
 //! VSF TR-06-2 GRE-over-UDP packet syntax (`0x88B5` keepalive, `0x88B6` reduced-overhead RTP/RTCP, `0xCCE0` VSF).
 
+use std::borrow::Cow;
+
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
-    WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectValues, StructSchema,
+    ValueInfo, ValueTable, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::errors::{RistFormatError, RistFormatResult};
@@ -20,7 +22,7 @@ pub const DEFAULT_KEEPALIVE_BODY: &[u8; 8] = &[0x02, 0x00, 0x00, 0x00, 0x00, 0x0
 
 /// TR-06-2:2023 §5.1 RIST versions understood by this receiver.
 /// RV=3 and RV=4 use the 2022 packet format but retain their wire codes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum RistVersion {
     Tr2020 = 0b000,
@@ -28,6 +30,33 @@ pub enum RistVersion {
     Tr2022 = 0b010,
     Compatible3 = 0b011,
     Compatible4 = 0b100,
+}
+
+// This edition does not assign specific versions to the future codes.
+// It does specify how receivers handle both classes, including rejected RVs.
+wire_codec::value_table! {
+    RistVersions, "rist.version", media_standards::VSF_TR_06_2, "5.1",
+    [
+        (Exact(RistVersion::Tr2020 as u64), Assigned, "TR-06-2:2020", "2020 format. Send H as zero and ignore it on reception."),
+        (Exact(RistVersion::Tr2021 as u64), Assigned, "TR-06-2:2021", "2021 format. H indicates the key length in PSK mode."),
+        (Exact(RistVersion::Tr2022 as u64), Assigned, "TR-06-2:2022", "2022 packet format."),
+        (Range(RistVersion::Compatible3 as u64, RistVersion::Compatible4 as u64), Unassigned, "Compatible", "Process the packet using the 2022 format."),
+        (Range(5, 7), Unassigned, "Incompatible", "The receiver discards the packet because the format is incompatible."),
+    ]
+}
+
+impl InspectValues for RistVersion {
+    const TABLE: &'static ValueTable = RistVersions::TABLE;
+}
+
+impl InspectLabel for RistVersion {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        self.value_info().map(|info| Cow::Borrowed(info.label))
+    }
+
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(*self as u64)
+    }
 }
 
 impl TryFrom<u8> for RistVersion {
@@ -82,6 +111,27 @@ impl PayloadKind {
     }
 }
 
+// The profile assigns meanings to these EtherTypes only. Other GRE protocols
+// remain distinguishable from the two deprecated experimental encapsulations.
+wire_codec::value_table! {
+    GreProtocol, "rist.gre_protocol", media_standards::VSF_TR_06_2, "5",
+    [
+        (Exact(GRE_PROTO_IPV4 as u64), Assigned, "IPv4", "Full Datagram Mode with an IPv4 header (5.3.1)."),
+        (Exact(0x888E), Assigned, "EAPOL", "EAP over LAN for tunnel authentication (Annex D)."),
+        (Exact(GRE_PROTO_KEEPALIVE as u64), Deprecated, "LegacyKeepAlive", "Legacy tunnel keep-alive encapsulation (5.6.3)."),
+        (Exact(GRE_PROTO_REDUCED_OVERHEAD as u64), Deprecated, "LegacyReducedOverhead", "Legacy reduced UDP header and payload (5.3.2)."),
+        (Exact(GRE_PROTO_VSF as u64), Assigned, "VSF", "A VSF packet header identifies the protocol and format (5.2)."),
+    ]
+}
+
+wire_codec::value_table! {
+    VsfProtocol, "rist.vsf_protocol", media_standards::VSF_TR_06_2, "5.2",
+    [
+        (Exact(0), Assigned, "RIST", "The subtype selects a RIST packet format."),
+        (Range(1, 0xFFFF), Reserved, "Reserved", "Reserved by the VSF for future protocols."),
+    ]
+}
+
 /// GRE-over-UDP encapsulation packet for RIST Main Profile.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -102,64 +152,76 @@ impl PayloadKind {
     reduced_overhead,
     doc = "Reduced-overhead inner UDP source and destination ports."
 )]
-#[wire_transient(resv0, doc = "Reserved bit following the checksum-present flag.")]
+#[wire_transient(resv0, domain = Reserved, doc = "Reserved bit following the checksum-present flag.")]
 #[wire_transient(
     resv1,
+    domain = Reserved,
     semantics = "5.1",
     doc = "Five reserved GRE bits preceding H and RV."
 )]
-#[wire_transient(version, doc = "GRE version zero, distinct from the RIST version.")]
+#[wire_transient(version, domain = Fixed, doc = "GRE version zero, distinct from the RIST version.")]
 #[wire_transient(
     checksum_resv,
+    domain = Reserved,
     doc = "Reserved 16-bit word following the GRE checksum."
 )]
 #[wire_transient(
     has_checksum,
+    domain = Flag,
     doc = "Indicates whether the optional checksum word is present."
 )]
 #[wire_transient(
     has_key,
+    domain = Flag,
     doc = "Indicates whether the optional 32-bit key field is present."
 )]
 #[wire_transient(
     has_seq,
+    domain = Flag,
     doc = "Indicates whether the optional 32-bit sequence number field is present."
 )]
 pub struct GrePacket {
     /// Raw H flag selecting 128-bit (0) or 256-bit (1) keys for PSK with nonzero RV.
     #[wire(
-        domain = Code, semantics = "5.1",
+        domain = Flag, semantics = "5.1",
         note = "With RV zero or outside PSK mode, send zero and ignore the received bit."
     )]
     pub h: bool,
     /// Three-bit RIST version (RV) carried in GRE bits 10–12.
     #[wire(
-        domain = Code, semantics = "5.1", constraint = "5.2",
+        values = RistVersion, semantics = "5.1", constraint = "5.2",
         note = "Senders using the VSF EtherType must not set RV to zero or one."
     )]
     pub rv: RistVersion,
     /// EtherType identifying the encapsulated payload or RIST extension.
-    #[wire(hex)]
+    #[wire(hex, values = GreProtocol, reference(spec = media_standards::VSF_TR_06_2, role = semantics, clause = "Annex D"))]
     pub protocol_type: u16,
     /// Optional ones-complement checksum over the GRE header and payload.
-    #[wire(hex)]
+    #[wire(hex, domain = Bytes)]
     pub checksum: Option<u16>,
-    /// Optional 32-bit GRE tunnel key.
-    #[wire(hex)]
+    /// GRE Key word carrying the nonce in a tunnel using a pre-shared key.
+    #[wire(hex, domain = Bytes, semantics = "7.2")]
     pub key: Option<u32>,
     /// Optional 32-bit GRE packet sequence number.
+    #[wire(domain = Numeric)]
     pub sequence_number: Option<u32>,
     /// VSF protocol type word present when `protocol_type` is `0xCCE0`.
-    #[wire(hex)]
+    #[wire(hex, values = VsfProtocol)]
     pub vsf_type: Option<u16>,
-    /// VSF protocol subtype word present when `protocol_type` is `0xCCE0`.
-    #[wire(hex)]
+    /// Packet format in the namespace selected by the preceding VSF Protocol Type.
+    #[wire(
+        hex, domain = Contextual, semantics = "5.2",
+        note = "Only for type 0 (RIST), 0 selects reduced overhead, 0x8000 keep-alive and 0x8001 future nonce announcement. Other RIST subtypes are reserved."
+    )]
     pub vsf_subtype: Option<u16>,
     /// Reduced-overhead inner UDP source port.
+    #[wire(domain = Identifier)]
     pub src_port: Option<u16>,
     /// Reduced-overhead inner UDP destination port.
+    #[wire(domain = Identifier)]
     pub dst_port: Option<u16>,
     /// Encapsulated packet payload bytes following the GRE and subheaders.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 

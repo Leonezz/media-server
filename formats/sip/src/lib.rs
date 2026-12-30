@@ -230,6 +230,63 @@ mod tests {
     }
 
     #[test]
+    fn ptz_assignments_distinguish_unsupported_conflicting_and_truncated_commands() {
+        use wire_codec::{NodeStatus, ValueDomain, ValueKey, ValueStatus, WireInspect};
+
+        // A.3.2, Table A.5 example 8 combines zoom out, tilt up and pan right.
+        for (code, label, supported) in [
+            (0x10, Some("ZoomIn"), true),
+            (0x29, Some("ZoomOutRightUp"), false),
+            (0x49, Some("IrisCloseFocusFar"), false),
+            (0x82, Some("CallPreset"), true),
+            (0x89, Some("AutoScan"), false),
+            (0x03, Some("DirectionConflict"), false),
+            (0x80, None, false),
+        ] {
+            let mut bytes = [0xA5, 0x0F, 1, code, 0, 1, 0, 0];
+            bytes[7] = ptz_checksum(&bytes[..7]);
+            let report = GbPtzCommand::inspect_slice(&bytes);
+            assert_eq!(report.parsed.is_ok(), supported);
+            assert_eq!(GbPtzCommand::from_bytes(&bytes).is_ok(), supported);
+            let command = report.tree.find_by_path("command").unwrap();
+            assert_eq!(command.value_info().map(|v| v.label), label);
+            if let Some(info) = command.value_info() {
+                assert_eq!(info.key, ValueKey::Exact(code.into()));
+                assert_eq!(
+                    info.status,
+                    if code == 0x03 {
+                        ValueStatus::Forbidden
+                    } else {
+                        ValueStatus::Assigned
+                    }
+                );
+            }
+            if supported {
+                let arg = report.tree.find_by_path("data_two").unwrap();
+                assert_eq!(arg.desc.semantics.domain, Some(ValueDomain::Contextual));
+            } else {
+                assert_eq!(command.status, NodeStatus::Invalid);
+            }
+        }
+        let short = GbPtzCommand::inspect_slice(&[0xA5, 0x0F, 1]);
+        assert!(short.parsed.is_err());
+        let command = short.tree.find_by_path("command").unwrap();
+        assert_eq!(command.status, NodeStatus::Truncated);
+        assert!(command.value_info().is_none());
+        let table = command.desc.semantics.values.unwrap();
+        // Each two-bit control pair may be idle or choose one direction.
+        for raw in 0u64..=0x4F {
+            let conflict = raw & 3 == 3 || raw & 0xC == 0xC || raw & 0x30 == 0x30;
+            let expected = if conflict {
+                ValueStatus::Forbidden
+            } else {
+                ValueStatus::Assigned
+            };
+            assert_eq!(table.lookup(raw).unwrap().status, expected, "0x{raw:02X}");
+        }
+    }
+
+    #[test]
     fn ptz_control_word_uses_one_checked_binary_and_embedded_grammar() {
         use bytes::{Buf, Bytes};
         use wire_codec::{BitHit, BitPos, NodeStatus, WireDecode, WireEncode, WireInspect};

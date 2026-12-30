@@ -883,12 +883,12 @@ impl SrtSessionEngine {
             SrtControlCif::KmRsp(km) => {
                 self.last_recv_at = now;
                 match km {
-                    KmPayload::Error(_) => {
+                    KmPayload::Error(status) => {
                         self.pending_km_refresh = None;
                         if let Some(ctx) = self.crypto.as_mut() {
                             ctx.abort_pending_key();
                         }
-                        return Err(SrtProtoError::Crypto("peer rejected KM refresh"));
+                        return Err(Self::km_response_error(status));
                     }
                     KmPayload::Message(msg) => {
                         let matches = self.pending_km_refresh.as_ref().is_some_and(|pending| {
@@ -918,6 +918,15 @@ impl SrtSessionEngine {
         }
     }
 
+    fn km_response_error(status: KmErrorCode) -> SrtProtoError {
+        match status {
+            KmErrorCode::Unsecured | KmErrorCode::NoSecret => SrtProtoError::Unsecure,
+            KmErrorCode::BadSecret => SrtProtoError::BadSecret,
+            KmErrorCode::BadCryptoMode => SrtProtoError::Crypto("incompatible peer crypto mode"),
+            KmErrorCode::Unknown(_) => SrtProtoError::Crypto("unknown KMRSP status"),
+        }
+    }
+
     fn verify_peer_km_rsp(&mut self, hs: &HandshakeCif) -> SrtProtoResult<()> {
         let Some(pass) = self.cfg.passphrase.clone() else {
             if self.cfg.require_encryption {
@@ -927,16 +936,15 @@ impl SrtSessionEngine {
             }
             return Ok(());
         };
-        let Some(KmPayload::Message(km)) = hs.km_rsp() else {
-            if matches!(hs.km_rsp(), Some(KmPayload::Error(_))) {
-                self.crypto = None;
-                self.state = SrtState::Closed;
-                return Err(SrtProtoError::BadSecret);
-            }
+        let km = match hs.km_rsp() {
+            Some(KmPayload::Message(km)) => Ok(km),
+            Some(KmPayload::Error(status)) => Err(Self::km_response_error(*status)),
+            None => Err(SrtProtoError::Unsecure),
+        }
+        .inspect_err(|_| {
             self.crypto = None;
             self.state = SrtState::Closed;
-            return Err(SrtProtoError::Unsecure);
-        };
+        })?;
         if km.cipher != self.cfg.cipher || km.key_len != self.cfg.key_len {
             self.crypto = None;
             self.state = SrtState::Closed;

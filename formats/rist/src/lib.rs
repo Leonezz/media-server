@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn gre_rist_version_preserves_compatible_codes_and_the_raw_h_flag() {
-        use wire_codec::{BitHit, BitPos, FieldRole, SyntaxValue};
+        use wire_codec::{BitHit, BitPos, FieldRole, InspectLabel, SyntaxValue, ValueDomain};
 
         for (flags, expected) in [
             (0x00, RistVersion::Tr2020),
@@ -177,6 +177,19 @@ mod tests {
                 let report = GrePacket::inspect_slice(&raw);
                 assert_eq!(report.parsed.unwrap(), packet);
                 assert_eq!((packet.h, packet.rv), (h, expected));
+                let rv = report.tree.find_by_path("flags_and_version.rv").unwrap();
+                assert_eq!(rv.value_info(), expected.value_info());
+                assert_eq!(
+                    rv.value_info().unwrap().label,
+                    match expected {
+                        RistVersion::Tr2020 => "TR-06-2:2020",
+                        RistVersion::Tr2021 => "TR-06-2:2021",
+                        RistVersion::Tr2022 => "TR-06-2:2022",
+                        RistVersion::Compatible3 | RistVersion::Compatible4 => "Compatible",
+                    }
+                );
+                let h_field = report.tree.find_by_path("flags_and_version.h").unwrap();
+                assert_eq!(h_field.desc.semantics.domain, Some(ValueDomain::Flag));
                 assert_contiguous(&report.tree, raw.len());
                 for (field, start, end, value) in [
                     ("h", 9, 10, SyntaxValue::Bool(h)),
@@ -220,6 +233,9 @@ mod tests {
             let rv = report.tree.find_by_path("flags_and_version.rv").unwrap();
             assert_eq!(rv.value, SyntaxValue::UInt(code));
             assert_eq!(rv.status, NodeStatus::Invalid);
+            let info = rv.value_info().unwrap();
+            assert_eq!(info.label, "Incompatible");
+            assert_eq!(info.status, wire_codec::ValueStatus::Unassigned);
             assert_eq!(rv.span.start, BitPos::new(1, 2));
             assert_eq!(rv.span.end, BitPos::new(1, 5));
             assert_eq!(report.tree.diagnostics[0].node_id, rv.id);
@@ -312,6 +328,82 @@ mod tests {
             let err = GrePacket::decode_exact(prefix).unwrap_err();
             let traced = GrePacket::inspect_slice(prefix).parsed.unwrap_err();
             assert_eq!(err.to_string(), traced.to_string());
+        }
+    }
+
+    #[test]
+    fn gre_code_spaces_distinguish_deprecated_reserved_and_unknown_values() {
+        use wire_codec::{ValueDomain, ValueKey, ValueStatus};
+
+        let old = GrePacket::inspect_slice(&[0, 0, 0x88, 0xb5]);
+        assert!(old.parsed.unwrap().is_keepalive());
+        let protocol = old.tree.find_by_path("protocol_type").unwrap();
+        assert_eq!(
+            protocol.value_info().unwrap().status,
+            ValueStatus::Deprecated
+        );
+        let other = GrePacket::inspect_slice(&[0, 0, 0x12, 0x34]);
+        assert_eq!(other.parsed.unwrap().protocol_type, 0x1234);
+        assert!(
+            other
+                .tree
+                .find_by_path("protocol_type")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+
+        for (kind, status) in [
+            (0u16, ValueStatus::Assigned),
+            (1, ValueStatus::Reserved),
+            (0xffff, ValueStatus::Reserved),
+        ] {
+            let [hi, lo] = kind.to_be_bytes();
+            let packet = GrePacket::inspect_slice(&[0, 0x10, 0xcc, 0xe0, hi, lo, 0x80, 1]);
+            assert_eq!(packet.parsed.unwrap().vsf_subtype, Some(0x8001));
+            let field = |path| packet.tree.find_by_path(path).unwrap();
+            assert_eq!(
+                field("protocol_type").value_info().unwrap().key,
+                ValueKey::Exact(0xcce0)
+            );
+            assert_eq!(
+                field("flags_and_version.resv1").desc.semantics.domain,
+                Some(ValueDomain::Reserved)
+            );
+            assert_eq!(
+                field("vsf_header.vsf_type").value_info().unwrap().status,
+                status
+            );
+            // Only type 0 defines 0x8001 as a future nonce announcement.
+            let subtype = field("vsf_header.vsf_subtype");
+            assert_eq!(subtype.desc.semantics.domain, Some(ValueDomain::Contextual));
+            assert!(subtype.value_info().is_none());
+        }
+        let short = GrePacket::inspect_slice(&[0, 0, 0x88]);
+        assert!(short.parsed.is_err());
+        assert!(
+            short
+                .tree
+                .find_by_path("protocol_type")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn range_nack_distinguishes_other_assigned_app_subtypes_from_unknowns() {
+        for (subtype, label) in [
+            (1, Some("EXTSEQ")),
+            (2, Some("EchoRequest")),
+            (3, Some("EchoResponse")),
+            (31, None),
+        ] {
+            let report = RistRangeNack::inspect_slice(&[0x80 | subtype, 204]);
+            assert!(report.parsed.is_err());
+            let node = report.tree.find_by_path("common_header.subtype").unwrap();
+            assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
+            assert_eq!(node.value_info().map(|v| v.label), label);
         }
     }
 

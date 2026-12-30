@@ -15,12 +15,16 @@ pub const WS_DISCOVERY_PORT: u16 = 3702;
 #[wire(spec=media_standards::WS_DISCOVERY_1_1,syntax="5.3")]
 pub struct ProbeMatch {
     /// Address of the discovered endpoint reference.
+    #[wire(domain = Identifier)]
     pub endpoint_address: String,
     /// Space-separated endpoint type names.
+    #[wire(domain = Structure)]
     pub types: Vec<String>,
     /// Advertised scopes, in discovery order.
+    #[wire(domain = Structure)]
     pub scopes: Vec<String>,
     /// Advertised transport addresses, in discovery order.
+    #[wire(domain = Structure)]
     pub xaddrs: Vec<String>,
 }
 
@@ -37,9 +41,9 @@ impl std::fmt::Debug for ProbeMatch {
 /// Parsed WS-Discovery `ProbeMatches` SOAP envelope.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "onvif_probe_matches", spec = media_standards::WS_DISCOVERY_1_1, syntax = "5.3")]
-#[wire_transient(declaration, doc = "XML declaration header.")]
-#[wire_transient(comment, doc = "XML comment node.")]
-#[wire_transient(token, doc = "XML markup or character data token.")]
+#[wire_transient(declaration, domain = Text, doc = "XML declaration header.")]
+#[wire_transient(comment, domain = Text, doc = "XML comment node.")]
+#[wire_transient(token, domain = Text, doc = "XML markup or character data token.")]
 #[wire_scope(
     envelope,
     doc = "SOAP 1.2 envelope enclosing WS-Discovery ProbeMatches."
@@ -47,9 +51,10 @@ impl std::fmt::Debug for ProbeMatch {
 #[wire_opaque(extension, doc = "Uninterpreted WS-Discovery extension element.")]
 pub struct ProbeMatchesDocument {
     /// Message ID that this response refers to.
+    #[wire(domain = Identifier)]
     pub relates_to: Option<String>,
     /// Individual WS-Discovery ProbeMatch entries.
-    #[wire(rename = "probe_match")]
+    #[wire(rename = "probe_match", domain = Structure)]
     pub matches: Vec<ProbeMatch>,
 }
 

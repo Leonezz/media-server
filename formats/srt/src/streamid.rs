@@ -13,11 +13,90 @@ use crate::{
 pub const STREAM_ID_PREFIX: &str = "#!::";
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[inspect(table = "srt.stream_mode", spec = media_standards::SRT_DRAFT_01, clause = "Appendix B.2")]
 pub enum SrtStreamMode {
+    /// The caller sends data to the listener.
+    #[inspect(value = "publish")]
     Publish,
+    /// The caller receives data from the listener, the default mode.
     #[default]
+    #[inspect(value = "request")]
     Request,
+    /// Data flows in both directions.
+    #[inspect(value = "bidirectional")]
     Bidirectional,
+}
+
+const HOST: &str = "h";
+const MODE: &str = "m";
+const RESOURCE: &str = "r";
+const SESSION: &str = "s";
+const TYPE: &str = "t";
+const USER: &str = "u";
+const STREAM: &str = "stream";
+
+// B.2 reserves other single letters. Extension names such as vendor_name
+// stay unassigned by this table even when the parser preserves their values.
+struct AccessKey;
+
+impl wire_codec::InspectValues for AccessKey {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
+
+        macro_rules! access_keys {
+            ($($letter:literal),+ $(,)?) => {
+                ValueTable::sorted([
+                    assigned(HOST, "Host", "Host serving the resource."),
+                    assigned(MODE, "Mode", "Direction of data transfer requested by the caller."),
+                    assigned(RESOURCE, "Resource", "Resource selected at the listener."),
+                    assigned(SESSION, "Session", "Temporary session identifier for verification."),
+                    assigned(TYPE, "Type", "Purpose of the connection."),
+                    assigned(USER, "User", "User or authorization name."),
+                    $(ValueInfo {
+                        key: ValueKey::Text($letter),
+                        label: "Reserved",
+                        summary: Some("Single-letter key reserved for future use."),
+                        status: ValueStatus::Reserved,
+                        refs: &[],
+                    },)+
+                ])
+            };
+        }
+
+        const fn assigned(
+            key: &'static str,
+            label: &'static str,
+            summary: &'static str,
+        ) -> ValueInfo {
+            ValueInfo {
+                key: ValueKey::Text(key),
+                label,
+                summary: Some(summary),
+                status: ValueStatus::Assigned,
+                refs: &[],
+            }
+        }
+
+        static TABLE: ValueTable = ValueTable::new(
+            "srt.access_key",
+            &[media_standards::SRT_DRAFT_01.reference(RefRole::ValueTable, Some("Appendix B.2"))],
+            &access_keys![
+                "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+                "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "a", "b", "c", "d", "e", "f",
+                "g", "i", "j", "k", "l", "n", "o", "p", "q", "v", "w", "x", "y", "z",
+            ],
+        );
+        &TABLE
+    };
+}
+
+wire_codec::value_table! {
+    ResourceType, "srt.resource_type", media_standards::SRT_DRAFT_01, "Appendix B.2",
+    [
+        (Text("auth"), Assigned, "Authorization", "Exchange of authorization data."),
+        (Text("file"), Assigned, "File", "File transfer with the file name in the resource field."),
+        (Text(STREAM), Assigned, "Stream", "Application-defined stream, the default connection purpose."),
+    ]
 }
 
 /// Unrecognized access-control fields are retained in input order. Only the
@@ -25,9 +104,11 @@ pub enum SrtStreamMode {
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "srt_stream_extension", spec = media_standards::SRT_DRAFT_01)]
 pub struct SrtStreamExtension {
-    /// Name of the additional access-control parameter.
+    /// Additional key, including reserved single letters and application-defined names.
+    #[wire(values = AccessKey)]
     key: String,
     /// Value associated with this parameter.
+    #[wire(domain = Opaque)]
     value: String,
 }
 
@@ -43,24 +124,30 @@ impl SrtStreamExtension {
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "srt_stream_id", spec = media_standards::SRT_DRAFT_01)]
 #[wire_scope(parameter, doc = "An ordered key=value access-control parameter.")]
-#[wire_transient(padding, doc = "Surrounding whitespace.")]
-#[wire_transient(prefix, doc = "Access-control prefix #!::.")]
-#[wire_transient(key, doc = "Selects the access-control field.")]
-#[wire_transient(equals, doc = "Key/value delimiter.")]
-#[wire_transient(comma, doc = "Parameter delimiter.")]
-#[wire_transient(stream, doc = "Only the literal stream resource type is supported.")]
+#[wire_transient(padding, domain = Reserved, doc = "Surrounding whitespace.")]
+#[wire_transient(prefix, domain = Fixed, doc = "Access-control prefix #!::.")]
+#[wire_transient(key, values = AccessKey, doc = "Selects the access-control field.")]
+#[wire_transient(equals, domain = Fixed, doc = "Literal '=' between a key and its value.")]
+#[wire_transient(comma, domain = Fixed, doc = "Literal ',' separating consecutive parameters.")]
+#[wire_transient(stream, values = ResourceType, doc = "Connection purpose specified by the t parameter.")]
 pub struct SrtStreamId {
     /// Name of the resource to publish or request.
+    #[wire(domain = Text)]
     pub resource: String,
     /// Requested access mode for the resource.
+    #[wire(values = SrtStreamMode)]
     pub mode: SrtStreamMode,
     /// User name for access to the resource.
+    #[wire(domain = Text)]
     pub username: Option<String>,
     /// Session identifier assigned by the application.
+    #[wire(domain = Identifier)]
     pub session_id: Option<String>,
     /// Virtual host for the requested resource.
+    #[wire(domain = Identifier)]
     pub host: Option<String>,
     /// Additional parameters in source order.
+    #[wire(domain = Structure)]
     pub extensions: Vec<SrtStreamExtension>,
 }
 
@@ -119,7 +206,7 @@ impl TextInspect for SrtStreamId {
                         .split_once('=')
                         .ok_or(SrtFormatError::InvalidStreamId("expected key=value pair"))?;
                     let field = match key {
-                        "r" | "m" | "u" | "s" | "h" | "t" => f.key,
+                        RESOURCE | MODE | USER | SESSION | HOST | TYPE => f.key,
                         _ => SrtStreamExtension::F.key,
                     };
                     pc.try_map_str(field, key, |key| {
@@ -133,12 +220,12 @@ impl TextInspect for SrtStreamId {
                     })?;
                     pc.record_str(f.equals, &pair[key.len()..key.len() + 1]);
                     match key {
-                        "r" => {
+                        RESOURCE => {
                             sid.resource = pc.try_map_redacted_str(f.resource, value, |s| {
                                 nonempty(s.trim_start_matches('/'), "empty resource")
                             })?
                         }
-                        "m" => {
+                        MODE => {
                             sid.mode = pc.try_map_str(f.mode, value, |s| match s {
                                 "publish" => Ok(SrtStreamMode::Publish),
                                 "request" => Ok(SrtStreamMode::Request),
@@ -146,25 +233,25 @@ impl TextInspect for SrtStreamId {
                                 _ => Err(SrtFormatError::InvalidStreamId("unknown mode value")),
                             })?
                         }
-                        "u" => {
+                        USER => {
                             sid.username =
                                 Some(pc.try_map_redacted_str(f.username, value, |s| {
                                     nonempty(s, "empty username")
                                 })?)
                         }
-                        "s" => {
+                        SESSION => {
                             sid.session_id =
                                 Some(pc.try_map_redacted_str(f.session_id, value, |s| {
                                     nonempty(s, "empty session_id")
                                 })?)
                         }
-                        "h" => {
+                        HOST => {
                             sid.host = Some(pc.try_map_redacted_str(f.host, value, |s| {
                                 nonempty(s, "empty host")
                             })?)
                         }
-                        "t" => pc.try_map_str(f.stream, value, |s| {
-                            (s == "stream")
+                        TYPE => pc.try_map_str(f.stream, value, |s| {
+                            (s == STREAM)
                                 .then_some(())
                                 .ok_or(SrtFormatError::UnsupportedStreamIdType)
                         })?,

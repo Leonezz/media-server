@@ -199,6 +199,52 @@ mod tests {
     }
 
     #[test]
+    fn profile_code_tables_use_xml_values_without_losing_source_spans() {
+        use wire_codec::{InspectLabel, ValueKey};
+
+        for (video, decoded, known) in [
+            ("H26&#52;", "H264", Some("H264")),
+            ("MPV4-ES", "MPV4-ES", Some("MPV4-ES")),
+            ("vendor-codec", "vendor-codec", None),
+        ] {
+            let xml = soap(&format!(
+                r#"<m:GetProfilesResponse xmlns:m="http://www.onvif.org/ver20/media/wsdl">
+                   <Profiles><Configurations>
+                   <VideoEncoder><Encoding>{video}</Encoding></VideoEncoder>
+                   <AudioEncoder><Encoding>mpeg4-generic</Encoding></AudioEncoder>
+                   </Configurations></Profiles></m:GetProfilesResponse>"#
+            ));
+            let report = SoapResponseEnvelope::inspect_text(&xml);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(SoapResponseEnvelope::parse(&xml).unwrap(), parsed);
+            let SoapResponseBody::Profiles(profiles) = parsed.body else {
+                panic!()
+            };
+            assert_eq!(profiles[0].video_encoding.as_deref(), Some(decoded));
+            let field = |path| report.tree.find_by_path(path).unwrap();
+            let version = field("profile_version");
+            assert_eq!(
+                version.value_info(),
+                MediaProfileVersion::ProfileT.value_info()
+            );
+            assert_eq!(
+                version.value_info().unwrap().key,
+                ValueKey::Text("Profile T")
+            );
+            let encoding = field("video_encoding");
+            assert_eq!(&xml[encoding.span.byte_range()], video);
+            assert_eq!(
+                encoding.value_info().map(|v| v.key),
+                known.map(ValueKey::Text)
+            );
+            assert_eq!(
+                field("audio_encoding").value_info().unwrap().key,
+                ValueKey::Text("mpeg4-generic")
+            );
+        }
+    }
+
+    #[test]
     fn media_profile_ignores_foreign_names_and_wrong_encoder_containers() {
         let ns = r#"xmlns:one="http://www.onvif.org/ver10/media/wsdl" xmlns:two="http://www.onvif.org/ver20/media/wsdl" xmlns:t="http://www.onvif.org/ver10/schema" xmlns:v="urn:vendor""#;
         for (service, version, fields) in [
@@ -371,7 +417,16 @@ mod tests {
         assert!(
             matches!(err,OnvifFormatError::SoapFault {subcode:Some(ref v),ref reason,..} if v=="ter:NotAuthorized" && reason=="PRIVATE")
         );
-        assert!(report.tree.find_by_path("fault.subcode").is_some());
+        let code = report.tree.find_by_path("fault.code").unwrap();
+        let table = code.desc.semantics.values.unwrap();
+        assert_eq!(table.lookup_text("Sender").unwrap().label, "Sender");
+        assert!(table.lookup_text("ter:NotAuthorized").is_none());
+        assert!(code.value_info().is_none(), "the QName stays redacted");
+        let subcode = report.tree.find_by_path("fault.subcode").unwrap();
+        assert_eq!(
+            subcode.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Contextual)
+        );
         let broken = soap(
             "<GetProfilesResponse><Profiles token='PRIVATE' token='second'/></GetProfilesResponse>",
         );
