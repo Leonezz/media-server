@@ -115,6 +115,21 @@ fn deferred_attack_carries_only_tones_signalled_in_both_frames() {
     }
     check(decode(&mut starting, sent)[1796], 883);
     check(decode(&mut released, sent)[1796], 0);
+
+    // Move the crossover up one band. The bit indices change but the
+    // three signalled QMF centers still match, in both directions.
+    let shifted = &[
+        0x80, 0, 0, 0x54, 0x20, 0x14, 0x47, 0x40, 0x17, 0x6c, 0x80, 0x10,
+    ];
+    for (before, after, expected) in [
+        (sent.as_slice(), shifted.as_slice(), 883),
+        (shifted.as_slice(), sent.as_slice(), 883),
+        (absent.as_slice(), shifted.as_slice(), 0),
+    ] {
+        let mut d = decoder(CONFIG);
+        decode(&mut d, before);
+        check(decode(&mut d, after)[1796], expected);
+    }
 }
 
 #[test]

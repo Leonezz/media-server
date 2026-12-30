@@ -353,6 +353,7 @@ fn coupled_inter_tes_fields_follow_the_output_that_was_shaped() {
                 let AudioChannels::Output(ch) = region.channels else {
                     panic!("the shared grid does not own per-channel shaping");
                 };
+                assert!(region.label.starts_with("SBR 0 "));
                 assert!(factors[ch].replace(value.as_str()).is_none());
                 assert_eq!(region.samples, 0..2048);
                 assert_eq!(region.sources[0].frame_id, FrameId(1));

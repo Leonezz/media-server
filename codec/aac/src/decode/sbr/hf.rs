@@ -132,15 +132,16 @@ impl Adjustment {
         let mut rows = self.generate(low, packet);
         let previous_attack = previous.is_some_and(|p| p.grid.attack == Some(p.grid.high.len()));
         let signalled = signalled_tones(packet);
-        let carried = signalled & previous.map_or(0, signalled_tones);
+        let onset = packet.grid.attack.unwrap_or(0);
+        let carried = if onset > 0 && signalled != 0 {
+            signalled & previous.map_or(0, signalled_tones)
+        } else {
+            0
+        };
         for (i, borders) in packet.grid.borders.windows(2).enumerate() {
             let time = borders[0]..borders[1];
             let attack = packet.grid.attack == Some(i) || (i == 0 && previous_attack);
-            let tones = if packet.grid.attack.is_some_and(|start| i < start) {
-                carried
-            } else {
-                signalled
-            };
+            let tones = if i < onset { carried } else { signalled };
             let levels = levels(&rows[time.clone()], packet, i, tones, attack);
             let smooth = packet.settings.extra2.is_some_and(|s| !s.bs_smoothing_mode);
             let interval = &mut rows[time];
