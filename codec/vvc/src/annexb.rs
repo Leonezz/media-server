@@ -23,7 +23,7 @@ const START_CODE_LEN: usize = 3;
 /// Annex B scanner and decode each bounded NAL independently.
 pub const MAX_ANNEX_B_UNITS: usize = 16_384;
 
-#[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
+#[derive(Clone, Debug, WireSchema)]
 #[wire(name = "byte_stream_nal_unit", spec = media_standards::H266_V4, syntax = "Annex B.2.1", semantics = "Annex B.2.2")]
 #[wire_transient(
     zero_byte,
@@ -51,6 +51,110 @@ pub struct VvcAnnexBUnit {
     /// NAL unit carried between the start code and any trailing zero bytes.
     #[wire(domain = Structure)]
     pub nal: VvcNalUnit,
+    // Record the physical extent separately from the caller-visible ranges.
+    #[wire(skip)]
+    origin: Option<Origin>,
+}
+
+// A packet has the same wire value in isolation and inside a larger
+// recording. The unconsumed suffix is evidence about its source only.
+impl PartialEq for VvcAnnexBUnit {
+    fn eq(&self, other: &Self) -> bool {
+        self.packet == other.packet && self.nal_range == other.nal_range && self.nal == other.nal
+    }
+}
+impl Eq for VvcAnnexBUnit {}
+
+#[derive(Clone, Copy, Debug)]
+struct Origin {
+    offset: usize,
+    bytes: u32,
+    nal_bytes: u32,
+    more: bool,
+}
+
+impl VvcAnnexBUnit {
+    /// Bind an already decoded NAL to one complete byte-stream packet.
+    /// Ranges are local to the packet. The offset is its physical start in
+    /// the stream. Include leading zeros in packet zero. The caller can
+    /// check a newly discovered AU boundary before binding this packet.
+    pub fn from_record(packet: &[u8], offset: usize, nal: VvcNalUnit) -> VvcCodecResult<Self> {
+        let max = MAX_RECORD_BYTES.min(usize::MAX - offset);
+        if packet.len() > max {
+            return Err(WireCodecError::LengthOverflow {
+                value: packet.len(),
+                max,
+            }
+            .into());
+        }
+        let invalid = |reason| VvcCodecError::AnnexB { offset, reason };
+        if !has_annexb_prefix(packet) {
+            return Err(invalid(VvcCodecError::EXPECTED_START_CODE));
+        }
+        let (range, nal_range) = find_annexb_nalu_ranges(packet)
+            .next()
+            .ok_or_else(|| invalid(VvcCodecError::EXPECTED_START_CODE))?;
+        if range.end != packet.len() || (offset != 0 && range.start != 0) {
+            return Err(invalid("expected one complete Annex B packet"));
+        }
+        if nal.header().requires_zero_byte(offset == 0)
+            && nal_range.start - range.start < VvcAnnexB::START_CODE_WITH_ZERO_BYTE_LEN
+        {
+            return Err(invalid(VvcCodecError::MISSING_REQUIRED_ZERO_BYTE));
+        }
+        let bytes = &packet[nal_range.clone()];
+        if bytes.strip_prefix(&nal.header().to_bytes()?) != Some(nal.payload().as_ref()) {
+            return Err(invalid("Annex B packet does not match the decoded NAL"));
+        }
+        Ok(Self::new(range, nal_range, nal, Some(offset), true, false))
+    }
+
+    fn new(
+        packet: Range<usize>,
+        nal_range: Range<usize>,
+        nal: VvcNalUnit,
+        base: Option<usize>,
+        first: bool,
+        more: bool,
+    ) -> Self {
+        // B.2.2 associates the complete byte-stream NAL unit, including
+        // any leading and trailing zeros, with its AU. All local sizes
+        // fit in u32 after the MAX_RECORD_BYTES check.
+        let start = if first { 0 } else { packet.start };
+        let origin = base.map(|base| Origin {
+            offset: base + start,
+            bytes: (packet.end - start) as u32,
+            nal_bytes: nal_range.len() as u32,
+            more,
+        });
+        Self {
+            packet,
+            nal_range,
+            nal,
+            origin,
+        }
+    }
+
+    pub(crate) fn extent(&self) -> Option<(Range<usize>, bool)> {
+        let origin = self.origin?;
+        let bytes = if origin.offset == 0 {
+            self.packet.end
+        } else {
+            self.packet.end.checked_sub(self.packet.start)?
+        };
+        let prefix = self.nal_range.start.checked_sub(self.packet.start)?;
+        if !matches!(
+            prefix,
+            START_CODE_LEN | VvcAnnexB::START_CODE_WITH_ZERO_BYTE_LEN
+        ) || self.nal_range.end > self.packet.end
+            || bytes != origin.bytes as usize
+            || self.nal_range.len() != origin.nal_bytes as usize
+            || self.nal.encoded_len() != self.nal_range.len()
+        {
+            return None;
+        }
+        Some((origin.offset..origin.offset + bytes, origin.more))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
@@ -234,18 +338,19 @@ impl VvcAnnexB {
         boundaries: Boundaries<'_>,
         prefixes: &mut AuPrefixes,
     ) -> VvcCodecResult<Self> {
+        let base = prefixes.consumed;
+        let length = boundaries.data.len();
+        let measured = boundaries.first_in_stream || base != 0;
         let (leading_zero_8bits, units) =
-            Self::read_stream(c, boundaries, prefixes, |sub, _, packet, nal_range| {
+            Self::read_stream(c, boundaries, prefixes, |sub, index, packet, nal_range| {
                 let nal = VvcNalUnit::decode_wire(sub)?;
-                Ok((
-                    nal.header(),
-                    nal.picture_header().is_some(),
-                    VvcAnnexBUnit {
-                        packet,
-                        nal_range,
-                        nal,
-                    },
-                ))
+                let first = index == 0;
+                let more = packet.end < length;
+                // Only the beginning of a stream can have leading zeros.
+                let known = measured && !(first && base != 0 && packet.start != 0);
+                let unit =
+                    VvcAnnexBUnit::new(packet, nal_range, nal, known.then_some(base), first, more);
+                Ok((unit.nal.header(), unit.nal.picture_header().is_some(), unit))
             })?;
         Ok(Self {
             leading_zero_8bits,

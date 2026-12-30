@@ -13,8 +13,10 @@ use crate::{
 };
 use std::sync::Arc;
 use wire_codec::{BitWrite, ByteReader, MsbBitWriter, WireCodecError, WireInspectWith};
+mod input;
 mod layered;
 mod repetition;
+pub use input::{VvcHrdInput, VvcTypeIIBytes};
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 pub(super) use repetition::{
     ActivePictures, AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting,
@@ -452,6 +454,7 @@ impl VvcAssemblyPosition {
 /// source tags. Only the assembler can construct an access unit.
 #[derive(Clone, Debug)]
 pub struct VvcAccessUnit<T = ()> {
+    type_ii_bytes: Option<input::Measurement>,
     sdi: SdiBinding,
     targets: PictureTargets,
     depth: DepthBindings,
@@ -785,6 +788,7 @@ impl<T> VvcAccessUnit<T> {
 
     pub fn without_sources(self) -> VvcAccessUnit<()> {
         VvcAccessUnit {
+            type_ii_bytes: self.type_ii_bytes,
             sdi: self.sdi,
             targets: self.targets,
             depth: self.depth,
@@ -942,6 +946,10 @@ impl<T> VvcAccessUnit<T> {
         // in full, as for the immutable configuration snapshot.
         (1 + usize::from(self.previous.is_some())) * 2 * size_of::<usize>()
             + allocation(&self.units)
+            + match &self.type_ii_bytes {
+                Some(input::Measurement::AnnexB(lengths)) => allocation(lengths),
+                _ => 0,
+            }
             + self.sdi.retained_heap_bytes()
             + self.targets.retained_heap_bytes()
             + self.depth.retained_heap_bytes()
@@ -1047,6 +1055,7 @@ pub struct VvcAccessUnitAssembler<T = ()> {
     operating: OperatingState,
     units: Vec<(VvcNalUnit, T)>,
     bytes: usize,
+    coverage: input::Coverage,
     sei: PuSei,
     standalone: Option<usize>,
     picture: Option<Picture>,
@@ -1070,6 +1079,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
             operating: OperatingState::default(),
             units: Vec::new(),
             bytes: 0,
+            coverage: input::Coverage::default(),
             sei: PuSei::default(),
             standalone: None,
             picture: None,
@@ -1164,6 +1174,8 @@ impl<T> VvcAccessUnitAssembler<T> {
 
     /// Push a complete NAL. A new picture boundary releases the preceding AU.
     /// Discarded NALs and their tags stay outside the logical picture.
+    /// The original stream format is unknown. Use [Self::push_input] for
+    /// complete inputs with an explicit Type II byte count.
     pub fn push(&mut self, nal: VvcNalUnit, source: T) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
         self.push_tracked(nal, source, |_| {})
     }
@@ -1176,8 +1188,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         source: T,
         at: impl FnOnce(&T),
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.push_inner(nal, source, at)
-            .inspect_err(|_| self.reset())
+        self.push_record(nal, input::Record::Unknown, source, at)
     }
 
     /// Release a preceding AU as soon as the next NAL proves its boundary,
@@ -1204,7 +1215,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                     || (kind.is_vcl() && next.picture_header().is_some())
             });
         if boundary {
-            self.flush(false, at, previous, terminal)
+            self.flush(input::Boundary::NextNal, at, previous, terminal)
                 .inspect_err(|_| self.reset())
         } else {
             Ok(None)
@@ -1230,7 +1241,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
         terminal: impl FnOnce(Option<&T>),
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.flush(true, at, previous, terminal)
+        self.flush(input::Boundary::End, at, previous, terminal)
             .inspect_err(|_| self.reset())
     }
 
@@ -1249,7 +1260,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         at: impl FnOnce(&T),
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.flush(false, at, previous, |_| {})
+        self.flush(input::Boundary::External, at, previous, |_| {})
             .inspect_err(|_| self.reset())
     }
 
@@ -1261,12 +1272,15 @@ impl<T> VvcAccessUnitAssembler<T> {
 
     fn flush(
         &mut self,
-        end_of_input: bool,
+        boundary: input::Boundary,
         at: impl FnOnce(&T),
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
         terminal: impl FnOnce(Option<&T>),
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
+        let end_of_input = boundary == input::Boundary::End;
         if self.units.is_empty() {
+            // A trusted boundary may close a run of discarded inputs.
+            let _ = self.coverage.finish(0, boundary);
             if end_of_input {
                 self.operating
                     .finish_cvs()
@@ -1536,6 +1550,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 terminal(vcl.map(|(_, source)| source));
             })?;
         }
+        let type_ii_bytes = self.coverage.finish(self.bytes, boundary);
         let units = self.commit_picture(&picture);
         let position = VvcAssemblyPosition(Arc::new(()));
         let depth = self.nesting.depth.clone();
@@ -1543,6 +1558,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             self.nesting.depth = DepthBindings::default();
         }
         Ok(Some(VvcAccessUnit {
+            type_ii_bytes,
             sdi: self.declarations.sdi.clone(),
             targets,
             depth,

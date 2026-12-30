@@ -5,7 +5,7 @@ use bytes::BytesMut;
 use codec_common::video::{VideoConfig, VideoFrameUnit};
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexBStream, VvcConfig,
-    access::{VvcHrdClock, VvcHrdTime},
+    access::{VvcHrdClock, VvcHrdInput, VvcHrdTime},
     output::{VvcOutputOrder, VvcPictureOutput},
 };
 use media_core::MediaFrame;
@@ -161,7 +161,9 @@ pub(super) fn read(input: &mut Input<'_>, pass: &mut Pass<'_>) -> ClientResult<b
             let nal_offset = offset + packet.nal_range.start;
             let mut at = nal_offset;
             let ready = assembler
-                .push_tracked(packet.nal, nal_offset, |&source| at = source)
+                .push_input_tracked(VvcHrdInput::AnnexB(packet), nal_offset, |&source| {
+                    at = source
+                })
                 .ctx(ClientError::RawInput, |e| {
                     frame!("raw.vvc_assemble", offset = at).with_reason(e.diagnostic())
                 })?;

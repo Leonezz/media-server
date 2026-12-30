@@ -15,9 +15,9 @@ use codec_av2::{
     seq::Av2ChromaFormat,
 };
 use codec_vvc::{
-    VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcApsType, VvcAssemblyPosition, VvcConfig,
-    VvcNalUnit, VvcNaluType, VvcRandomAccess, VvcSyntax,
-    access::{VvcFaceVideoContext, VvcNalContext, VvcTimingContext},
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexB, VvcAnnexBUnit, VvcApsType,
+    VvcAssemblyPosition, VvcConfig, VvcNalUnit, VvcNaluType, VvcRandomAccess, VvcSyntax,
+    access::{VvcFaceVideoContext, VvcHrdInput, VvcNalContext, VvcTimingContext},
     output::VvcPictureOutput,
 };
 use wire_codec::{
@@ -1887,6 +1887,7 @@ pub(crate) fn vvc_at(
             continue;
         }
         let id = frame.sub_units[0];
+        let packet = frame.byte_range.clone();
         let first = frame.index == 0;
         let short = frame.payload_range.start - frame.byte_range.start
             < VvcAnnexB::START_CODE_WITH_ZERO_BYTE_LEN;
@@ -1900,7 +1901,8 @@ pub(crate) fn vvc_at(
                 raw = RawVvc::default();
                 return Ok(None);
             }
-            raw.assembler.push(nal, id)
+            let record = VvcAnnexBUnit::from_record(&data[packet.clone()], packet.start, nal)?;
+            raw.assembler.push_input(VvcHrdInput::AnnexB(record), id)
         });
         match result {
             Ok(Some(au)) => raw.commit(draft, au),
