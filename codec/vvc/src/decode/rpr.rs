@@ -125,8 +125,10 @@ impl<'a> Sampler<'a> {
             let current =
                 super::layered::active_ilrp_poc(refs).ok_or(DecodeError::MissingReference)?;
             let target = refs.lists[list][index].target;
-            let VvcReferenceTarget::ShortTerm(col_poc) = target else {
-                return Err(DecodeError::InconsistentPicture);
+            let col_poc = match target {
+                VvcReferenceTarget::ShortTerm(poc) => poc,
+                VvcReferenceTarget::InterLayer { poc, .. } if poc == current => poc,
+                _ => return Err(DecodeError::InconsistentPicture),
             };
             let col = pictures.get(target, col_poc)?;
             let field = col
@@ -134,8 +136,14 @@ impl<'a> Sampler<'a> {
                 .motion_field
                 .as_deref()
                 .ok_or(DecodeError::MissingReference)?;
-            mixed_rpr_lists = walker.motion_field().is_long_term(current)
-                && (field.is_long_term(col_poc) || col.native_strps.is_some());
+            let current_lt = walker.motion_field().is_long_term(current);
+            let col_lt = field.is_long_term(col_poc);
+            // A same-AU ColPic has the same marked base as this PU.
+            // Never substitute a same-layer short-term field for it.
+            if matches!(target, VvcReferenceTarget::InterLayer { .. }) && !(current_lt && col_lt) {
+                return Err(DecodeError::InconsistentPicture);
+            }
+            mixed_rpr_lists = current_lt && (col_lt || col.native_strps.is_some());
         }
         Ok(Self {
             pictures,

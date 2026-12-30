@@ -1299,14 +1299,46 @@ fn mixed_history_replays_the_two_layers_and_the_following_colpic() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_after_an_unsupported_slot_or_colpic() {
+fn mixed_replay_resolves_the_direct_colpic_and_both_same_poc_references() {
+    for (case, hash) in gpm::RepeatedIlrp::DIRECT_COLPIC_VTM {
+        let shifted = matches!(case, gpm::RepeatedIlrp::DirectSbCol);
+        let s = open("direct-col.vvc", ended(&without_hashes(&case.chain())));
+        let frames = assemblies(&s).unwrap().frames();
+        let mv = |id: usize, poc, slot, x, y| spatial_vector(frames[id].record, poc, slot, x, y);
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
+            let expected = match i {
+                11 => {
+                    let sb = if shifted {
+                        [None, mv(9, 3, 0, 16, 0)]
+                    } else {
+                        [mv(8, 2, 0, 0, 0), mv(9, 3, 0, 0, 0)]
+                    };
+                    for (x, y) in [(16, 16), (28, 28)] {
+                        assert_eq!(units.subblock_at(x, y).unwrap().vectors, sb);
+                    }
+                    let dx = if shifted { 16 } else { 0 };
+                    [mv(9, 3, 14, dx - 4, 0), mv(10, 3, 14, dx, 4)]
+                }
+                14 => {
+                    let (dx0, dx1) = if shifted { (4, 16) } else { (0, 0) };
+                    [mv(11, 3, 0, dx0, 0), mv(12, 4, 0, dx1, 4)]
+                }
+                _ => return,
+            };
+            assert_eq!(
+                units.at(32, 32).unwrap().motion,
+                SpatialMotion::Translational(expected)
+            );
+        });
+    }
+}
+
+#[test]
+fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot() {
     use codec_vvc::decode::DecodeError;
-    for case in [
-        gpm::RepeatedIlrp::NativeFirst,
-        gpm::RepeatedIlrp::DirectColPic,
-    ] {
-        let bad = without_hashes(&case.chain());
-        let good = without_hashes(&gpm::RepeatedIlrp::OtherLayer.chain());
+    for (case, _) in gpm::RepeatedIlrp::DIRECT_COLPIC_VTM {
+        let bad = without_hashes(&gpm::RepeatedIlrp::NativeFirst.chain());
+        let good = without_hashes(&case.chain());
         let control = open("clean.vvc", ended(&good));
         let s = open("two-sources.vvc", ended(&[bad, good].concat()));
         let frames = assemblies(&s).unwrap().frames();

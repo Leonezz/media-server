@@ -849,6 +849,7 @@ pub enum RepeatedIlrp {
     OtherLayer,
     NativeFirst,
     DirectColPic,
+    DirectSbCol,
 }
 
 impl RepeatedIlrp {
@@ -868,6 +869,19 @@ impl RepeatedIlrp {
         ),
     ];
 
+    // VTM 24.0. The second stream displaces SbCol's centre from
+    // intra (24,24) to (24,8) with non-zero long-term motion.
+    pub const DIRECT_COLPIC_VTM: [(Self, &str); 2] = [
+        (
+            Self::DirectColPic,
+            "a2ed14395856fb8f825c22586c884c12c6f9ab030ce89f65ed96783a1d7be942",
+        ),
+        (
+            Self::DirectSbCol,
+            "5510d0726faccbb99c34f33a2361a58eda51f8256d825d5f03e94053f8b4c14a",
+        ),
+    ];
+
     pub fn chain(self) -> Vec<u8> {
         let mut current = vec![
             0xd4, 0x20, 0x83, 0xff, 0xff, 0xff, 0xf0, 0x87, 0xff, 0xff, 0xff, 0xf1, 0xe3, 0xdb,
@@ -881,7 +895,7 @@ impl RepeatedIlrp {
             Self::WeightLast => current[29..33].copy_from_slice(&[0x80, 0x01, 0x00, 0x02]),
             // Change ilrp_idx of L1[14] to layer 2 and realign the
             // header. The other slots and the CABAC payload are intact.
-            Self::OtherLayer | Self::NativeFirst | Self::DirectColPic => {
+            Self::OtherLayer | Self::NativeFirst | Self::DirectColPic | Self::DirectSbCol => {
                 current[11..40].copy_from_slice(&[
                     0xd4, 0x78, 0xf6, 0xdc, 0x00, 0x18, 0x00, 0x2c, 0x24, 0x80, 0xcc, 0xc0, 0xba,
                     0xc2, 0x48, 0x0c, 0xcc, 0x0b, 0xb0, 0x00, 0x20, 0x00, 0x10, 0x3e, 0xc0, 0xca,
@@ -891,7 +905,7 @@ impl RepeatedIlrp {
                     // Exchange L1[0] and L1[14] while keeping L0[0] as ColPic.
                     current[7..9].copy_from_slice(&[0x85, 0x7f]);
                     current[11] = 0xfc;
-                } else if matches!(self, Self::DirectColPic) {
+                } else if matches!(self, Self::DirectColPic | Self::DirectSbCol) {
                     // Keep both lists intact and choose L1[14] as ColPic.
                     current.splice(
                         13..40,
@@ -901,6 +915,16 @@ impl RepeatedIlrp {
                             0x2a, 0x03, 0x91, 0xbc,
                         ],
                     );
+                    if matches!(self, Self::DirectSbCol) {
+                        // Recode the A1 displacement and select SbCol (index 0).
+                        current.splice(
+                            52..,
+                            [
+                                0x91, 0xb7, 0xb5, 0x45, 0xff, 0xef, 0x40, 0xfe, 0x2d, 0x1a, 0xfc,
+                                0xb3, 0xf8, 0xc6, 0x7e, 0xef, 0x50,
+                            ],
+                        );
+                    }
                 }
             }
         }

@@ -299,8 +299,8 @@ pub(super) fn active_with_strp_tails<'a, S, T>(
 // §§8.3.2, 8.5.2.11 and 8.5.5.3. Temporal merge and SbCol use
 // slot zero of each list, one native STRP and one scaled ILRP.
 // Other slots can repeat the scaled picture or select a native
-// direct layer. ColPic must remain a same-layer STRP. AMVP and
-// weighting use each CU's actual list and index (§8.5.6.6.3).
+// direct layer. The plan checks ColPic's exact source and field.
+// AMVP and weighting use each CU's actual slot (§8.5.6.6.3).
 pub(super) fn mixed_rpr_lists<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
     refs: &crate::output::VvcSliceReferences<T>,
@@ -335,7 +335,7 @@ pub(super) fn mixed_rpr_lists<S, T>(
         .is_some_and(|s| s.constraints_active && s.translation.is_none())
         && direct_tools(picture)
         && (slot.is_none() || picture.config().sequence().sps_affine_enabled_flag)
-        && super::check_collocated_reference(slot, refs).is_ok_and(|col| col != Some(poc))
+        && super::check_collocated_reference(slot, refs).is_ok()
 }
 
 // §8.3.2, Note 2. Within and across lists, repeated active targets
@@ -488,22 +488,30 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // unscaled field with only real long-term references.
                     // The walker checks each selected list's marking during
                     // temporal and subblock candidate derivation.
-                    if (native || resampled)
+                    if (native || resampled || mixed)
                         && lower.len() == 1
                         && picture.config().picture().tile_count() == 1
                     {
-                        let unshifted = plans[source.index].0.sampling.unshifted()
+                        let unshifted = !mixed
+                            && plans[source.index].0.sampling.unshifted()
                             && active().all(|r| {
                                 (r.target.long_term()
                                     || matches!(r.target, VvcReferenceTarget::InterLayer { .. }))
                                     && r.source.id().is_some()
                                     && r.scale.is_some_and(|s| !s.constraints_active)
                             });
-                        // The other ILRP can be the scaled reference of
-                        // ColPic itself. Sampling it changes ColPic's pixels,
-                        // never its exported motion coordinates or marking.
+                        // Scaling ColPic's reference leaves its motion grid
+                        // native. With mixed lists require the same scaled
+                        // base in both pictures, including layer, PU and scale.
+                        // The single-source check below makes all active
+                        // ILRP bindings in ColPic equivalent.
+                        let shared_base = mixed
+                            && direct_tools(&picture.coded_picture())
+                            && active().next().is_some_and(|base| {
+                                refs.lists.iter().any(|list| list.first() == Some(base))
+                            });
                         if unshifted
-                            || ((!multiple || resampled)
+                            || ((!multiple || resampled || shared_base)
                                 && plans[source.index].1.len() == 1
                                 && resampled_ilrp_field(&picture.coded_picture(), lower))
                         {
