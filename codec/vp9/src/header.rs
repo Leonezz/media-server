@@ -7,7 +7,7 @@ use codec_vp8::vpcc::{
 };
 use wire_codec::{
     BitCursor, BitWrite, ByteCursor, ByteReader, InspectLabel, MsbBitReader, MsbBitWriter,
-    StructSchema, WireDecode, WireInspect, WireSchema, cicp::CicpColorPrimaries,
+    StructSchema, SyntaxValue, WireDecode, WireInspect, WireSchema, cicp::CicpColorPrimaries,
 };
 
 use crate::errors::{Vp9CodecError, Vp9CodecResult};
@@ -646,7 +646,7 @@ wire_codec::value_table! {
 )]
 pub struct Vp9FrameHeader {
     /// Decoded VP9 coding profile (0..=3) assembled from profile_low_bit and profile_high_bit.
-    #[wire(values = Vp9Profile)]
+    #[wire(derived, values = Vp9Profile)]
     pub profile: Vp9Profile,
     /// Decoded uncompressed header variant (show-existing, keyframe, intra-only, or interframe).
     #[wire(domain = Structure)]
@@ -868,6 +868,9 @@ impl FrameStart {
         let profile_low = u8::from(b.bit(f.profile_low_bit)?);
         let profile_high = u8::from(b.bit(f.profile_high_bit)?);
         let profile = Vp9Profile::try_from_u8((profile_high << 1) | profile_low)?;
+        b.computed(f.profile, || {
+            (SyntaxValue::UInt(profile.as_u8().into()), None)
+        });
         if profile == Vp9Profile::Profile3 {
             let _res = b.try_map_bit(f.reserved_zero, |bit| {
                 if bit {

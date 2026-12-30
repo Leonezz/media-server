@@ -87,7 +87,7 @@ pub struct Av1CodecConfigurationRecord {
     #[wire(values = Av1Tier)]
     pub seq_tier_0: Av1Tier,
     /// Sample bit depth (8, 10, or 12 bits) derived from the av1C high_bitdepth and twelve_bit flags.
-    #[wire(values = Av1BitDepth)]
+    #[wire(derived, values = Av1BitDepth)]
     pub bit_depth: Av1BitDepth,
     /// Flag indicating monochrome video with only a luma plane and no chroma planes.
     #[wire(domain = Flag)]
@@ -368,6 +368,9 @@ impl WireInspect for Av1CodecConfigurationRecord {
                 (true, true) => Av1BitDepth::Bit12,
                 (false, true) => unreachable!("validated above"),
             };
+            b.computed(f.bit_depth, || {
+                (SyntaxValue::UInt(bit_depth.as_u8().into()), None)
+            });
             let mono_chrome = b.bit(f.mono_chrome)?;
             let chroma_subsampling_x = b.bit(f.chroma_subsampling_x)?;
             let chroma_subsampling_y = b.bit(f.chroma_subsampling_y)?;

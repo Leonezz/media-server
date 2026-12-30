@@ -15,6 +15,8 @@ use syn::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ItemRole {
     Stored,
+    /// A stored member with zero-bit syntax, emitted through a ComputedSpec.
+    Derived,
     Transient,
     Opaque,
     Scope,
@@ -64,7 +66,7 @@ impl SchemaItem {
 
     fn role_tokens(&self) -> TokenStream2 {
         match self.role {
-            ItemRole::Stored => quote!(::wire_codec::FieldRole::Stored),
+            ItemRole::Stored | ItemRole::Derived => quote!(::wire_codec::FieldRole::Stored),
             ItemRole::Transient => quote!(::wire_codec::FieldRole::Transient),
             ItemRole::Opaque => quote!(::wire_codec::FieldRole::Opaque),
             ItemRole::Scope => quote!(::wire_codec::FieldRole::Scope),
@@ -82,7 +84,7 @@ impl SchemaItem {
                 quote!(::wire_codec::FieldSpec)
             }
             ItemRole::Scope => quote!(::wire_codec::ScopeSpec),
-            ItemRole::Computed => quote!(::wire_codec::ComputedSpec),
+            ItemRole::Computed | ItemRole::Derived => quote!(::wire_codec::ComputedSpec),
         }
     }
 
@@ -113,7 +115,9 @@ impl SchemaItem {
                 quote!(::wire_codec::FieldSpec::from_static(#desc_expr))
             }
             ItemRole::Scope => quote!(::wire_codec::ScopeSpec::from_static(#desc_expr)),
-            ItemRole::Computed => quote!(::wire_codec::ComputedSpec::from_static(#desc_expr)),
+            ItemRole::Computed | ItemRole::Derived => {
+                quote!(::wire_codec::ComputedSpec::from_static(#desc_expr))
+            }
         }
     }
 
@@ -148,6 +152,24 @@ fn valid_id(id: &str) -> bool {
     !id.trim().is_empty() && !id.contains(['@', '/'])
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum FieldAccess {
+    #[default]
+    Direct,
+    Derived,
+    Skip,
+}
+
+impl FieldAccess {
+    fn member_role(self) -> Option<ItemRole> {
+        match self {
+            Self::Direct => Some(ItemRole::Stored),
+            Self::Derived => Some(ItemRole::Derived),
+            Self::Skip => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FieldModifiers {
     rename: Option<String>,
@@ -156,7 +178,7 @@ struct FieldModifiers {
     doc: Option<String>,
     metadata: Metadata,
     id: Option<String>,
-    skip: bool,
+    access: FieldAccess,
 }
 
 fn apply_modifier_meta(mods: &mut FieldModifiers, meta: &Meta) -> syn::Result<()> {
@@ -171,12 +193,22 @@ fn apply_modifier_meta(mods: &mut FieldModifiers, meta: &Meta) -> syn::Result<()
                 mods.display = DisplayMode::Binary;
             } else if path.is_ident("fourcc") {
                 mods.display = DisplayMode::FourCc;
-            } else if path.is_ident("skip") {
-                mods.skip = true;
+            } else if path.is_ident("skip") || path.is_ident("derived") {
+                if mods.access != FieldAccess::Direct {
+                    return Err(Error::new_spanned(
+                        path,
+                        "choose only one of `derived` or `skip`",
+                    ));
+                }
+                mods.access = if path.is_ident("derived") {
+                    FieldAccess::Derived
+                } else {
+                    FieldAccess::Skip
+                };
             } else {
                 return Err(Error::new_spanned(
                     path,
-                    "unknown wire modifier (expected `hex`, `binary`, `fourcc`, `skip`, `rename = ...`, `unit = ...`, or `doc = ...`)",
+                    "unknown wire modifier (expected `hex`, `binary`, `fourcc`, `derived`, `skip`, `rename = ...`, `unit = ...`, or `doc = ...`)",
                 ));
             }
         }
@@ -258,8 +290,14 @@ fn field_modifiers(attrs: &[Attribute]) -> syn::Result<FieldModifiers> {
 
 fn variant_scope(variant: &syn::Variant) -> syn::Result<Option<SchemaItem>> {
     let mods = field_modifiers(&variant.attrs)?;
-    if mods.skip {
+    if mods.access == FieldAccess::Skip {
         return Ok(None);
+    }
+    if mods.access == FieldAccess::Derived {
+        return Err(Error::new_spanned(
+            variant,
+            "`derived` requires a stored member",
+        ));
     }
     if mods.unit.is_some() || !matches!(mods.display, DisplayMode::Default) {
         return Err(Error::new_spanned(
@@ -312,10 +350,10 @@ fn parse_extra_attr(attr: &Attribute, role: ItemRole) -> syn::Result<SchemaItem>
     for meta in iter {
         apply_modifier_meta(&mut mods, meta)?;
     }
-    if mods.skip {
+    if mods.access != FieldAccess::Direct {
         return Err(Error::new_spanned(
             attr,
-            "`skip` is only valid on fields and enum variants",
+            "`derived` is only valid on stored members and `skip` on members or variants",
         ));
     }
     let wire_name = mods.rename.unwrap_or_else(|| ident.to_string());
@@ -415,6 +453,9 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///   - `#[wire_opaque(ident, rename = "...", doc = "...")]`
 ///   - `#[wire_computed(ident, rename = "...", unit = "...", doc = "...")]`
 /// - Struct fields (named & tuple):
+///   - `#[wire(derived)]` keeps the stored member's descriptor and gives it
+///     a `ComputedSpec`. Emit its value with `computed` after all inputs succeed.
+///     It cannot be passed to a physical read.
 ///   - `#[wire(rename = "...", name = "...", hex, binary, fourcc, unit = "...", doc = "...", skip)]`
 #[proc_macro_derive(
     WireSchema,
@@ -547,14 +588,14 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
                 for field in &named.named {
                     let ident = field.ident.clone().unwrap();
                     let mods = field_modifiers(&field.attrs)?;
-                    if mods.skip {
+                    let Some(role) = mods.access.member_role() else {
                         continue;
-                    }
+                    };
                     let wire_name = mods.rename.unwrap_or_else(|| ident.to_string());
                     items.push(SchemaItem {
                         rust_ident: ident,
                         wire_name,
-                        role: ItemRole::Stored,
+                        role,
                         display: mods.display,
                         unit: mods.unit,
                         doc: mods.doc,
@@ -571,9 +612,9 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
                         continue;
                     }
                     let mods = field_modifiers(&field.attrs)?;
-                    if mods.skip {
+                    let Some(role) = mods.access.member_role() else {
                         continue;
-                    }
+                    };
                     let Some(name) = mods.rename else {
                         return Err(Error::new_spanned(
                             field,
@@ -589,7 +630,7 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
                     items.push(SchemaItem {
                         rust_ident,
                         wire_name: name,
-                        role: ItemRole::Stored,
+                        role,
                         display: mods.display,
                         unit: mods.unit,
                         doc: mods.doc,
@@ -1134,6 +1175,53 @@ mod tests {
         ] {
             assert!(parse_schema(&input).is_err());
         }
+    }
+
+    #[test]
+    fn derived_is_exclusive_to_stored_members() {
+        for input in [
+            parse_quote!(
+                struct S {
+                    #[wire(derived, skip)]
+                    value: u8,
+                }
+            ),
+            parse_quote!(
+                struct S {
+                    #[wire(skip, derived)]
+                    value: u8,
+                }
+            ),
+            parse_quote!(
+                struct S {
+                    #[wire(derived, derived)]
+                    value: u8,
+                }
+            ),
+            parse_quote!(
+                #[wire_transient(code, derived)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire_computed(code, derived)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(variant_scopes)]
+                enum E {
+                    #[wire(derived)]
+                    A,
+                }
+            ),
+        ] {
+            let error = parse_schema(&input).err().expect("invalid member modifier");
+            assert!(error.to_string().contains("derived"), "{error}");
+        }
+        let input = parse_quote!(
+            #[wire(local, doc = "Local derived values.")]
+            struct Values(#[wire(derived, local, name = "depth", doc = "Sample depth.")] u8);
+        );
+        assert!(parse_schema(&input).unwrap().items[0].role == ItemRole::Derived);
     }
 
     #[test]

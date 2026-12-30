@@ -434,7 +434,7 @@ impl From<Av1ChromaSamplePosition> for u8 {
 )]
 pub struct Av1ColorConfig {
     /// Sample bit depth (8, 10, or 12 bits) derived from seq_profile, high_bitdepth, and twelve_bit.
-    #[wire(values = Av1BitDepth)]
+    #[wire(derived, values = Av1BitDepth)]
     pub bit_depth: Av1BitDepth,
     /// Flag indicating monochrome video with a single luma plane and no chroma planes, omitted and inferred false in High profile.
     #[wire(domain = Flag)]
@@ -1006,6 +1006,9 @@ impl Av1SequenceHeader {
         } else {
             Av1BitDepth::Bit8
         };
+        b.computed(cf.bit_depth, || {
+            (SyntaxValue::UInt(bit_depth.as_u8().into()), None)
+        });
 
         let mono_chrome = if seq_profile == Av1Profile::High {
             false

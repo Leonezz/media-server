@@ -331,6 +331,30 @@ mod tests {
     }
 
     #[test]
+    fn av1c_publishes_depth_only_after_both_flags_are_valid() {
+        for (profile, flags, depth) in [(0, 0x0c, 8), (0, 0x4c, 10), (0x40, 0x6c, 12)] {
+            let raw = [0x81, profile, flags, 0];
+            let report = Av1CodecConfigurationRecord::inspect_slice(&raw);
+            let record = report.parsed.unwrap();
+            assert_eq!(
+                record,
+                Av1CodecConfigurationRecord::decode_exact(&raw[..]).unwrap()
+            );
+            assert_eq!(record.bit_depth.as_u8(), depth);
+            let node = report.tree.find_by_path("color_flags.bit_depth").unwrap();
+            assert_eq!(
+                node.value_info().unwrap().key,
+                wire_codec::ValueKey::Exact(depth.into())
+            );
+        }
+        for raw in [&[0x81, 0][..], &[0x81, 0, 0x2c, 0]] {
+            let report = Av1CodecConfigurationRecord::inspect_slice(raw);
+            assert!(report.parsed.is_err());
+            assert!(report.tree.find_by_path("color_flags.bit_depth").is_none());
+        }
+    }
+
+    #[test]
     fn av1c_sampling_matches_the_sequence_profile_without_config_obus() {
         use Av1BitDepth::*;
         use Av1Profile::*;
@@ -816,6 +840,12 @@ mod tests {
                 "5.1",
             ),
             (
+                "color_flags.bit_depth",
+                "color_config.bit_depth",
+                "bit_depth",
+                "10-bit",
+            ),
+            (
                 "color_flags.chroma_sample_position",
                 "color_config.chroma_sample_position",
                 "chroma_sample_position",
@@ -850,6 +880,21 @@ mod tests {
                     .unwrap()
             ));
         }
+        // The record spells both flags. Main profile omits twelve_bit in
+        // the sequence header. The stored depth does not consume either bit.
+        let config = "config_obus.av1_obu_stream.obu[0].sequence_header_obu.seq_bits.color_config";
+        for (prefix, two_flags) in [("color_flags", true), (config, false)] {
+            let field = |name| report.tree.find_by_path(&format!("{prefix}.{name}"));
+            let derived = field("bit_depth").unwrap();
+            assert_eq!(derived.role(), wire_codec::FieldRole::Stored);
+            assert_eq!(derived.coding, wire_codec::BitCoding::Computed);
+            assert_eq!(derived.span.wire_bits(), 0);
+            let high = field("high_bitdepth").unwrap();
+            assert_eq!(high.span.wire_bits(), 1);
+            let twelve = field("twelve_bit");
+            assert_eq!(twelve.is_some(), two_flags);
+            assert_eq!(derived.span.start, twelve.unwrap_or(high).span.end);
+        }
         let binary = report
             .tree
             .find_by_path("color_flags.seq_tier_0")
@@ -865,15 +910,6 @@ mod tests {
         assert_eq!(binary.key, wire_codec::ValueKey::Exact(1));
         assert_eq!(letter.key, wire_codec::ValueKey::Text("H"));
         assert_eq!((binary.label, letter.label), ("High", "High"));
-        assert_eq!(
-            text.tree
-                .find_by_path("bit_depth")
-                .unwrap()
-                .value_info()
-                .unwrap()
-                .label,
-            "10-bit"
-        );
         for (field, code, expected) in [
             ("color_primaries", 9, "BT.2020"),
             ("transfer_characteristics", 16, "PQ (SMPTE 2084)"),
