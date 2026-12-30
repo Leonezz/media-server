@@ -11,8 +11,8 @@ use wire_codec::{
 };
 
 // Table A.2. Also cap the implementation at these values for unconstrained level 15.5.
-const MAX_TILES: u32 = 990;
-const MAX_TILE_COLS: u32 = 30;
+pub(super) const MAX_TILES: u32 = 990;
+pub(super) const MAX_TILE_COLS: u32 = 30;
 pub(super) const MAX_SLICES: u32 = 1000;
 // §A.4.2: maximum picture height is floor(sqrt(8 * MaxLumaPs)).
 // Level 6.3 has MaxLumaPs = 80 216 064. At minimum CTU size (32),
@@ -133,7 +133,7 @@ impl VvcTileGrid {
         &self.rectangles
     }
 
-    fn columns(&self) -> u32 {
+    pub(super) fn columns(&self) -> u32 {
         self.num_tiles / self.row_heights.len() as u32
     }
 

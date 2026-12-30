@@ -2,6 +2,9 @@ use super::*;
 
 #[cfg(feature = "deep-analysis")]
 mod av2;
+#[cfg(feature = "deep-analysis")]
+#[path = "../../../../codec/vvc/tests/support/wpp.rs"]
+mod wpp;
 
 #[test]
 fn video_clocks_require_time_before_opening_the_input() {
@@ -1661,10 +1664,13 @@ fn vvc_leaf_units_are_paged_and_spatial_motion_precedes_dmvr() {
     assert_eq!(intra["motion"], "not_inter");
     assert!(intra["l0"].is_null() && intra["l1"].is_null());
 
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("wpp.vvc");
+    std::fs::write(&path, wpp::compliant_wpp()).unwrap();
     let wpp = report(&[
         "video",
         "pixel",
-        "../../codec/vvc/tests/vvenc-wpp.vvc",
+        path.to_str().unwrap(),
         "--picture",
         "0",
         "--xy",

@@ -1328,6 +1328,14 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .picture_header()
                 .ph_recovery_poc_cnt
                 .is_some_and(|n| n > 0);
+            let external_htid = matches!(
+                self.operating.external,
+                ExternalSelection::Exact(_)
+                    | ExternalSelection::Declared {
+                        highest_tid: Some(_),
+                        ..
+                    }
+            );
             let mut field = None;
             for (index, (nal, tag)) in self.units.iter().enumerate() {
                 if nal.must_discard() {
@@ -1342,6 +1350,14 @@ impl<T> VvcAccessUnitAssembler<T> {
                         }
                     };
                 if vcl {
+                    if next_slice == 1
+                        && let Err(error) = picture
+                            .config
+                            .check_selected_level(operating_point.highest_tid(), external_htid)
+                    {
+                        at(tag);
+                        return Err(error);
+                    }
                     contents.observe_vcl(nal.header(), delayed_gdr);
                 } else {
                     match contents.observe_fields(nal, (index, index), |_, info| {

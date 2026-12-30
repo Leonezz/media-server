@@ -574,7 +574,7 @@ fn tile_entry_offsets_and_implicit_boundaries_must_match_real_termination() {
 fn wavefront_and_cross_tile_filters_both_preserve_coding_units() {
     // Both sequences exercise CABAC EPBs. DecoderApp and FFmpeg agree
     // on the samples (vvenc_native_planes_match_ffmpeg_across_coding_tools).
-    let wpp = alongside(include_bytes!("../vvenc-wpp.vvc"), 512 * 1024);
+    let wpp = alongside(&super::wpp::compliant_wpp(), 512 * 1024);
     assert_eq!(wpp.len(), 3);
     for (pic, count) in wpp.iter().zip([581, 509, 512]) {
         assert_eq!(pic.block_map().unwrap().units().len(), count);

@@ -13,6 +13,7 @@ use crate::{
 };
 use std::sync::Arc;
 pub(super) mod dci;
+mod level;
 
 // One bit per enabled SPS/PPS tool, paired with its prohibiting GCI flag.
 // Keep the mapping in one place. An SPS can be borrowed by several layers
@@ -397,6 +398,7 @@ impl MultiLayerLimits {
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct BoundConstraints {
     pub single: Constraints,
+    levels: level::SingleLayer,
     pub evidence: dci::Evidence,
 }
 
@@ -411,12 +413,20 @@ impl BoundConstraints {
         // single-layer stream without a VPS or explicit SPS constraints.
         let mut bound = Self {
             single: Constraints::default(),
+            levels: level::SingleLayer::bound(s, pps),
             evidence: dci::Evidence::bound(s, pps),
         };
         if let Some(limits) = own {
             bound.single = bound.evidence.check(&limits);
         }
         bound
+    }
+
+    pub fn check_selected_level(&self, htid: u8, external: bool) -> VvcCodecResult<()> {
+        if let Some(reason) = self.levels.selected(htid, external) {
+            return Err(VvcCodecError::picture(reason));
+        }
+        Ok(())
     }
 
     pub fn for_picture(
@@ -427,7 +437,9 @@ impl BoundConstraints {
         mixed: bool,
     ) -> Constraints {
         let mut result = if rules.sps_in_scope(tid, immediate) {
-            self.single
+            let mut single = self.single;
+            single.violation = single.violation.or_else(|| self.levels.witnessed(tid));
+            single
         } else {
             Constraints::default()
         };

@@ -566,6 +566,14 @@ impl VvcConfig {
         )
     }
 
+    pub(super) fn check_selected_level(&self, htid: u8, external: bool) -> VvcCodecResult<()> {
+        // With a VPS the actual sublayers are checked at their VCL.
+        if self.vps().is_none() {
+            self.0.constraints.check_selected_level(htid, external)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn dci_evidence(&self, immediate: bool) -> super::constraints::dci::Evidence {
         self.0.constraints.evidence.picture(
             self.0.layer.all_independent,

@@ -28,6 +28,8 @@ mod rpr;
 mod slices;
 #[path = "decode/subpictures.rs"]
 mod subpictures;
+#[path = "support/wpp.rs"]
+mod wpp;
 
 const VTM: &[u8] = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
 // Generated with VVenC 1.14.0, --preset faster -t 1 --qp 28 -r 30,
@@ -924,6 +926,7 @@ fn monochrome_and_high_depth_predictions_keep_component_hashes_independent() {
 
 #[test]
 fn vvenc_native_planes_match_ffmpeg_across_coding_tools() {
+    let wpp = wpp::compliant_wpp();
     // VVenC 1.14.0 --preset faster -q 29 -r 24, synthetic samples.
     // FFmpeg rawvideo hashes, sorted by POC within each coded sequence,
     // cropped and without stride padding. The all-IDR stream starts a
@@ -958,7 +961,7 @@ fn vvenc_native_planes_match_ffmpeg_across_coding_tools() {
             "f813d838d9ee5ce7deef47d45eb11ad968fb5549acd51fb1c5554b89ced6319f",
         ),
         (
-            include_bytes!("vvenc-wpp.vvc").as_slice(),
+            wpp.as_slice(),
             3,
             10,
             VvcChromaFormat::Yuv420,

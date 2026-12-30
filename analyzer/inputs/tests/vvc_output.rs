@@ -631,14 +631,25 @@ fn a_structural_idr_over_the_decoder_limit_is_not_a_seek_candidate() {
     use vvc_fixture::{FIRST_END, VTM};
     use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader};
 
-    // Enable resolution changes and enlarge only the SPS maximum width.
-    // The VTM PPS still codes 128x96. The decoder budgets the full SPS.
+    // The PPS still codes 128x96. At level 6.3 the enlarged SPS maximum
+    // width is legal under Annex A but exceeds the decoder's own budget.
+    use codec_h26x::VvcLevelIdc;
     let annex = VvcAnnexB::decode_exact(&VTM[..FIRST_END]).unwrap();
     let sps = &annex.units()[1].nal;
     let mut reader = RbspBitReader::new(sps.payload().as_ref());
     let mut writer = MsbBitWriter::new();
     // FFmpeg trace_headers places sps_res_change_in_clvs_allowed_flag at bit 66.
-    let prefix = 66 - 16;
+    writer
+        .write_bits(24, reader.read_bits(24).unwrap())
+        .unwrap();
+    assert_eq!(
+        reader.read_bits(8).unwrap(),
+        u64::from(u8::from(VvcLevelIdc::L3_1))
+    );
+    writer
+        .write_bits(8, u64::from(u8::from(VvcLevelIdc::L6_3)))
+        .unwrap();
+    let prefix = 66 - 16 - 24 - 8;
     writer
         .write_bits(prefix, reader.read_bits(prefix).unwrap())
         .unwrap();
