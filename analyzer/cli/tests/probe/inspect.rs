@@ -1257,6 +1257,17 @@ fn usac_acelp_pitch_survives_a_partial_fixed_codebook() {
         .unwrap();
     assert_eq!(second["value"], 488);
     assert_eq!(second["span"]["bits"], json!([102, 102]));
+    for (key, expected, bit) in [
+        ("mean_energy_db", 18.0, 15),
+        ("pitch_gain", 0.012445, 96),
+        ("innovation_correction", 0.215546, 96),
+        ("innovation_gain", 2.670866, 96),
+    ] {
+        let row = rows.iter().find(|row| row["name"] == key).unwrap();
+        assert!((row["value"].as_f64().unwrap() - expected).abs() < 1e-5);
+        assert_eq!(row["span"]["bits"], json!([bit, bit]));
+        assert_eq!(row["span"]["media_bits"], json!([at + bit, at + bit]));
+    }
     let prediction: Vec<_> = rows
         .iter()
         .filter(|row| row["name"] == "lp_coefficient")
@@ -1280,11 +1291,17 @@ fn usac_acelp_pitch_survives_a_partial_fixed_codebook() {
     assert!(rows.iter().any(|r| r["name"] == "rank"
         && r["status"] == "Truncated"
         && r["span"]["bits"] == json!([75, 88])));
-    assert!(
-        !rows
-            .iter()
-            .any(|r| matches!(r["name"].as_str(), Some("index_value" | "pulse")))
-    );
+    assert!(!rows.iter().any(|r| matches!(
+        r["name"].as_str(),
+        Some(
+            "index_value"
+                | "pulse"
+                | "pitch_gain"
+                | "innovation_correction"
+                | "innovation_gain"
+                | "innovation_gain_unavailable"
+        )
+    )));
 }
 
 #[test]

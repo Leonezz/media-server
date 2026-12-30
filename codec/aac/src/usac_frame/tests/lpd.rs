@@ -256,7 +256,7 @@ fn acelp_uses_each_codebook_width_and_the_core_clock() {
             let LpdCoding::Acelp(division) = &lp.blocks[0].coding else {
                 panic!()
             };
-            assert_eq!(division.mean_energy, 3);
+            assert_eq!(u8::from(division.mean_energy), 3);
             assert_eq!(division.subframes.len(), absolute.len());
             let mut pos = 15;
             for (index, (&wide, sf)) in absolute.iter().zip(&division.subframes).enumerate() {
@@ -268,7 +268,7 @@ fn acelp_uses_each_codebook_width_and_the_core_clock() {
                 assert_eq!(sf.acb_index(), expected);
                 assert!(sf.ltp_filtering_flag);
                 assert_eq!(sf.icb_index.raw(), u64::MAX >> (64 - width));
-                assert_eq!(sf.gains, 127);
+                assert_eq!(u8::from(sf.gains), 127);
                 pos += if wide { 10 } else { 7 };
                 let start = pos;
                 let field = format!("acelp_coding[0].subframe[{index}].icb_index");
@@ -623,6 +623,128 @@ fn acelp_pitch_segments_and_reference_windows_use_quarter_samples() {
 }
 
 #[test]
+fn acelp_joint_gains_use_the_division_energy_and_sharpened_pulses() {
+    // Independent libxaac vectors. The zero 20-bit word represents
+    // positive pulses at 0, 1, 2, 3. A half sample rounds down, 3/4 up.
+    let cases = [
+        (0, 18, 0.012445, 0.215546, 6.515362),
+        (1, 30, 0.028326, 0.965442, 116.17823),
+        (50, 42, 0.638918, 4.863197, 2329.8096),
+        (127, 54, 1.296012, 9.684225, 18469.854),
+    ];
+    let mut w = MsbBitWriter::new();
+    w.write_bits(13, 0x1805).unwrap(); // previous FD, leading FAC
+    for (i, &(gain, ..)) in cases.iter().enumerate() {
+        w.write_bits(2, i as u64).unwrap();
+        for (width, pitch) in [(9, 2), (6, 3), (9, 3), (6, 2)] {
+            w.write_bits(width, pitch).unwrap();
+            w.write_bits(21, 0).unwrap(); // filtering and fixed codebook
+            w.write_bits(7, u64::from(gain)).unwrap();
+        }
+    }
+    finish_acelp(&mut w, false, 4);
+    let bytes = w.into_vec();
+    let cfg = &[0xd1, 0x08, 0];
+    let (frame, tree) = checked(cfg, &bytes);
+    let mut pos = 13;
+    for (i, (idx, db, pitch, correction, expected)) in cases.into_iter().enumerate() {
+        let LpdCoding::Acelp(a) = &lpd(&frame).blocks[i].coding else {
+            panic!()
+        };
+        let path = format!("acelp_coding[{i}]");
+        assert_eq!(u8::from(a.mean_energy), i as u8);
+        assert_eq!(a.mean_energy.db(), db);
+        span(&tree, &format!("{path}.mean_energy"), pos, pos + 2);
+        pos += 2;
+        let computed = |name: &str, at, value| {
+            let field = format!("{path}.{name}");
+            span(&tree, &field, at, at);
+            assert_eq!(tree.find_by_path(&field).unwrap().value, value);
+        };
+        computed(
+            "mean_energy_db",
+            pos,
+            wire_codec::SyntaxValue::UInt(db.into()),
+        );
+        for (j, sf) in a.subframes.iter().enumerate() {
+            assert_eq!(u8::from(sf.gains), idx);
+            assert_eq!(sf.gains.pitch_gain(), pitch);
+            assert_eq!(sf.gains.correction(), correction);
+            let x = sf.innovation(a.mean_energy).unwrap();
+            assert!((x.gain() / expected - 1.0).abs() < 0.000002);
+            assert_eq!(&x.samples()[..5], &[1.0, 0.7, 0.7, 0.7, -0.3]);
+            let delay = [34, 35, 35, 34][j];
+            assert_eq!(x.samples()[delay - 1], 0.0);
+            assert_eq!(x.samples()[delay], 0.85);
+            assert!((x.samples()[delay + 4] + 0.255).abs() < 1e-6);
+            pos += if j % 2 == 0 { 9 } else { 6 };
+            pos += 21;
+            span(&tree, &format!("{path}.subframe[{j}].gains"), pos, pos + 7);
+            pos += 7;
+            for (key, value) in [
+                ("pitch_gain", pitch),
+                ("innovation_correction", correction),
+                ("innovation_gain", x.gain()),
+            ] {
+                computed(
+                    &format!("subframe[{j}].{key}"),
+                    pos,
+                    wire_codec::SyntaxValue::Float(value.into()),
+                );
+            }
+        }
+    }
+    // The first pulse vector is complete, but only 3 of 7 gain bits fit.
+    let (_, partial) = rejected(cfg, &bytes[..6]);
+    let error = partial.get(partial.diagnostics[0].node_id).unwrap();
+    assert_eq!(
+        (error.name(), error.status),
+        ("gains", NodeStatus::Truncated)
+    );
+    assert_eq!(error.span.start.to_wire_bits(), 45);
+    assert_eq!(error.span.end.to_wire_bits(), 48);
+    assert!(partial.find_by_path("index_value").is_some());
+    for name in [
+        "pitch_gain",
+        "innovation_correction",
+        "innovation_gain",
+        "innovation_gain_unavailable",
+    ] {
+        assert!(partial.find_by_path(name).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn truncated_acelp_energy_does_not_assign_a_decibel_value() {
+    // Absent pre-roll followed by two LPD channels. The first mean
+    // energy starts at bit 15, leaving only one of its two bits.
+    let (_, tree) = rejected(ROLL, &[0xb0, 0x0b]);
+    let error = tree.get(tree.diagnostics[0].node_id).unwrap();
+    assert_eq!(
+        (error.name(), error.status),
+        ("mean_energy", NodeStatus::Truncated)
+    );
+    assert_eq!(error.span.start.to_wire_bits(), 15);
+    assert_eq!(error.span.end.to_wire_bits(), 16);
+    assert!(tree.find_by_path("mean_energy_db").is_none());
+    assert!(tree.find_by_path("subframe[0]").is_none());
+}
+
+#[test]
+fn acelp_short_pitch_feeds_back_earlier_sharpened_samples() {
+    let cfg = &[0xf8, 0, 0xbb, 0x81, 0x08, 0]; // 6 kHz core
+    let (frame, _) = checked(cfg, &pitch_frame(&[0; 4]));
+    let LpdCoding::Acelp(a) = &lpd(&frame).blocks[0].coding else {
+        panic!()
+    };
+    let x = a.subframes[0].innovation(a.mean_energy).unwrap();
+    for (i, amplitude) in [1.0, 0.85, 0.7225, 0.614125].into_iter().enumerate() {
+        assert!((x.samples()[16 * i] - amplitude).abs() < 1e-6);
+    }
+    assert!((x.gain() - 5.283221).abs() < 1e-5);
+}
+
+#[test]
 fn acelp_pitch_truncation_and_unavailable_clock_preserve_wire_evidence() {
     let bytes = pitch_frame(&[375, 1, 376, 63]);
     let cfg = &[0xd1, 0x08, 0];
@@ -648,6 +770,25 @@ fn acelp_pitch_truncation_and_unavailable_clock_preserve_wire_evidence() {
     assert_eq!(division.subframes[0].acb_index(), PitchIndex::Absolute(375));
     assert_eq!(division.subframes[1].acb_index(), PitchIndex::Relative(1));
     assert!(division.subframes.iter().all(|sf| sf.pitch_lag().is_none()));
+    assert!(
+        division
+            .subframes
+            .iter()
+            .all(|sf| sf.innovation(division.mean_energy).is_none())
+    );
+    for (name, count) in [
+        ("mean_energy_db", 4),
+        ("pitch_gain", 16),
+        ("innovation_correction", 16),
+        ("innovation_gain_unavailable", 16),
+        ("innovation_gain", 0),
+    ] {
+        assert_eq!(
+            tree.nodes.iter().filter(|n| n.name() == name).count(),
+            count,
+            "{name}"
+        );
+    }
     assert_eq!(
         tree.nodes
             .iter()

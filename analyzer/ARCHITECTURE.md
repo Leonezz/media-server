@@ -1365,7 +1365,12 @@ ACELP modes 0–5 expose four fixed-codebook track ranks per subframe.
 The 64-bit mode transmits all four section assignments before the ranks.
 The reader derives the complete word and signed pulse positions only
 after the last rank. Coincident pulses add algebraically in the unscaled
-64-sample excitation. This stage does not apply pitch sharpening or gains.
+64-sample excitation. The division supplies its mean energy in dB.
+Each complete joint gain index identifies a pitch gain and an innovation
+correction. When the pitch lag is known, the fixed-codebook pulses also
+yield a pre-emphasized, pitch-sharpened vector and its gain before
+smoothing. Unknown pitch leaves this last gain unresolved. The ordinary
+reader retains only the addresses and does not compute gain or energy.
 FAC and LPC share the inverse algebraic vector quantizer. Inspection
 keeps the transmitted codebook and Voronoi indices and exposes the
 eight signed RE8 coefficients at the end of each complete index. These
