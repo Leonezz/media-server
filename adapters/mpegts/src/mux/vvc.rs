@@ -687,12 +687,15 @@ impl VvcClock {
         index: usize,
         dts_ns: u64,
         pts_ns: u64,
-        dts: Timestamp33,
-        pts: Timestamp33,
-    ) -> Result<DecodePosition> {
+        base: u64,
+    ) -> Result<(DecodePosition, Timestamp33, Timestamp33)> {
         // Check in the actual PES timebase, where distinct nanosecond
         // instants can coincide. An omitted DTS is represented by PTS.
         let pid = self.pids[index].pid;
+        let (dts, pts) = self
+            .pes_clock
+            .mux(unit, dts_ns, pts_ns, base)
+            .map_err(|reason| unsupported(pid, reason))?;
         let half =
             nonnegative_ticks_to_ns(HALF_MODULO_33).expect("33-bit timestamp fits nanoseconds");
         if let Some((last, last_ticks, _)) = self.last_dts
@@ -714,14 +717,15 @@ impl VvcClock {
             || i128::from(dts.get()),
             |(_, last, extended)| extended + signed_mod33_diff(dts.get(), last.get()),
         );
-        self.pes_clock
-            .check(unit, dts, pts)
-            .map_err(|reason| unsupported(pid, reason))?;
         self.last_dts = Some((dts_ns, dts, decoded));
-        Ok(DecodePosition {
-            index,
-            decode: decoded * i128::from(PCR_EXTENSION_MOD),
-        })
+        Ok((
+            DecodePosition {
+                index,
+                decode: decoded * i128::from(PCR_EXTENSION_MOD),
+            },
+            dts,
+            pts,
+        ))
     }
 
     pub(super) fn initial(&self) -> bool {

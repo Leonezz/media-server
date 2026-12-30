@@ -1,7 +1,9 @@
 //! Sampling timestamps survive SPS changes even when decode order changes.
 use super::*;
 use bytes::BytesMut;
-use mpegts_adapter::{MpegTsMuxer, ns_to_ticks_mod33};
+use mpegts_adapter::{
+    DemuxTraceEvent, MpegTsDemuxConfig, MpegTsMuxer, MpegTsStreamDemuxEngine, ns_to_ticks_mod33,
+};
 use rtp_adapter::engine::RtpIngestFrame;
 
 const K1: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-bi-amvp.vvc");
@@ -12,17 +14,20 @@ fn receive(source: &[(&VvcAccessUnit, u32)], don: bool) -> (Vec<RtpIngestFrame>,
     receive_at(source, don, 5)
 }
 
+fn timed_track(tid: u8, don: bool) -> RtpTrackSpec {
+    let mut fmtp = format!("sprop-sublayer-id={tid}");
+    if don {
+        fmtp.push_str(";sprop-max-don-diff=1;sprop-depack-buf-bytes=65536");
+    }
+    RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, Some(&fmtp)).unwrap()
+}
+
 fn receive_at(
     source: &[(&VvcAccessUnit, u32)],
     don: bool,
     tid: u8,
 ) -> (Vec<RtpIngestFrame>, Vec<RtpError>) {
-    let mut fmtp = format!("sprop-sublayer-id={tid}");
-    if don {
-        fmtp.push_str(";sprop-max-don-diff=1;sprop-depack-buf-bytes=65536");
-    }
-    let spec =
-        RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, Some(&fmtp)).unwrap();
+    let spec = timed_track(tid, don);
     let mut tx = spec.packetizer(7, MTU).unwrap();
     let mut rx = receiver(&spec);
     rx.enable_packet_lineage();
@@ -69,13 +74,14 @@ fn stream(units: &[VvcAccessUnit], base: u32) -> impl Iterator<Item = (&VvcAcces
     })
 }
 
-fn mux(frames: &[RtpIngestFrame]) {
+fn mux(frames: &[RtpIngestFrame]) -> BytesMut {
     let mut mux = MpegTsMuxer::new(Default::default()).unwrap();
     let mut bytes = BytesMut::new();
     for f in frames {
         mux.push_frame(&f.frame, &mut bytes).unwrap();
     }
     assert!(!bytes.is_empty());
+    bytes
 }
 
 const TIMED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-hrd-6.vvc");
@@ -126,6 +132,88 @@ fn rtp_uses_the_bound_removal_schedule_for_vvc_decode_time() {
             }
             assert!(video.next().is_none());
             mux(&frames);
+        }
+    }
+}
+
+#[test]
+fn low_delay_vvc_uses_actual_removal_across_the_rtp_wrap() {
+    let units = assemble(include_bytes!(
+        "../../../../codec/vvc/tests/vtm-hrd-low-delay.vvc"
+    ));
+    // One 600 Hz tick spans 150 RTP samples. At 128 kbit/s the first
+    // 106 + 135 Type I bytes arrive one byte past AU 1's nominal removal.
+    // Only AU 1 slips. AU 2 instead has one tick of DPB output delay.
+    const TICK: u32 = 150;
+    const START: u32 = u32::MAX - 3 * TICK;
+    let times = [(0, 0), (4, 4), (6, 7), (9, 9), (12, 12), (15, 15), (18, 18)];
+    assert_eq!(units.len(), times.len());
+    // receive_at adds BASE to each relative sampling time.
+    let source = units
+        .iter()
+        .zip(times.map(|(_, pts)| START - BASE + pts * TICK))
+        .collect::<Vec<_>>();
+    for don in [false, true] {
+        let (frames, errors) = receive_at(&source, don, 0);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(frames[0].frame.is_sequence_header());
+        let mut pictures = frames.iter().filter(|f| !f.frame.is_sequence_header());
+        for (dts, pts) in times {
+            let f = pictures.next().unwrap();
+            assert_eq!(f.rtp_timestamp, Some(START.wrapping_add(pts * TICK)));
+            assert_eq!(
+                ns_to_ticks_mod33(f.frame.get_decode_timestamp_ns(), 0).get(),
+                u64::from(dts * TICK)
+            );
+            assert_eq!(
+                ns_to_ticks_mod33(f.frame.get_presentation_timestamp_ns(), 0).get(),
+                u64::from(pts * TICK)
+            );
+        }
+        assert!(pictures.next().is_none());
+        // PES keeps the nominal times across this handoff. The TS
+        // reader restores the decoder times before another RTP sender
+        // samples the media clock (RFC 9328 §4.1).
+        let bytes = mux(&frames);
+        let mut ts = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+            strict_eof: true,
+            ..Default::default()
+        });
+        let mut tx = timed_track(0, don).packetizer(7, MTU).unwrap();
+        let mut pictures = Vec::new();
+        let mut collect = |event: DemuxTraceEvent<'_>| {
+            if let DemuxTraceEvent::Frame(f) = event {
+                if f.frame.is_sequence_header() {
+                    tx.cache_config(f.frame).unwrap();
+                } else {
+                    pictures.push(f);
+                }
+            }
+        };
+        ts.push_bytes_traced(&bytes, &mut collect).unwrap();
+        ts.finish_eof_traced(&mut collect).unwrap();
+        assert_eq!(pictures.len(), times.len());
+        let mut first = None;
+        for (i, (picture, (dts, pts))) in pictures.into_iter().zip(times).enumerate() {
+            let nominal = i as u64 * 3 * u64::from(TICK);
+            assert_eq!(picture.dts_ticks_rel, nominal);
+            assert_eq!(
+                picture.pts_ticks_rel,
+                nominal + u64::from(i == 2) * u64::from(TICK)
+            );
+            assert_eq!(
+                ns_to_ticks_mod33(picture.frame.get_decode_timestamp_ns(), 0).get(),
+                u64::from(dts * TICK)
+            );
+            let stamp = picture.frame.get_presentation_timestamp_ns();
+            tx.begin_frame(picture.frame).unwrap();
+            let packets = take_packets(&mut tx, usize::MAX, usize::MAX, Some(stamp));
+            let base = *first.get_or_insert(packets[0].header.timestamp);
+            assert!(
+                packets
+                    .iter()
+                    .all(|p| p.header.timestamp.wrapping_sub(base) == pts * TICK)
+            );
         }
     }
 }

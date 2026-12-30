@@ -731,12 +731,22 @@ impl MpegTsMuxer {
             _ => return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec)),
         };
 
-        let pts = ns_to_ticks_mod33(pts_ns, self.config.base_timestamp_ticks);
-        let dts = if pts_ns != dts_ns {
-            Some(ns_to_ticks_mod33(dts_ns, self.config.base_timestamp_ticks))
+        let base = self.config.base_timestamp_ticks;
+        let (decode, dts, pts) = if let VideoFrameUnit::Vvc { unit } = payload {
+            // Obtain the nominal pair before preparing both the PES and
+            // its T-STD transmission window. The input frame stays actual.
+            let (decode, dts, pts) = self
+                .vvc_clock
+                .advance_clock(unit, index, dts_ns, pts_ns, base)?;
+            (Some(decode), dts, pts)
         } else {
-            None
+            (
+                None,
+                ns_to_ticks_mod33(dts_ns, base),
+                ns_to_ticks_mod33(pts_ns, base),
+            )
         };
+        let dts = (pts_ns != dts_ns).then_some(dts);
         let header = PesHeader::with_timestamps(
             stream_id::VIDEO_MIN + index as u8,
             au.len(),
@@ -746,15 +756,7 @@ impl MpegTsMuxer {
         )?;
         let start = out.len();
         self.maybe_emit_psi(dts_ns, is_keyframe, self.config.video_pid, out)?;
-        if let VideoFrameUnit::Vvc { unit } = payload {
-            let decode = self.vvc_clock.advance_clock(
-                unit,
-                index,
-                dts_ns,
-                pts_ns,
-                dts.unwrap_or(pts),
-                pts,
-            )?;
+        if let Some(decode) = decode {
             self.vvc_clock.account_other(out.len() - start)?;
             let (pid, cc, base_cc) = if let Some(temporal) = &mut self.vvc_temporal {
                 temporal.destination(index)

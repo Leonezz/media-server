@@ -1067,6 +1067,239 @@ fn au_timing_checks_the_emitted_pes_before_committing_any_pid() {
     }
 }
 
+const LOW_DELAY: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-hrd-low-delay.vvc");
+const TICK: u64 = 150; // 90 kHz / 600 Hz
+
+#[test]
+fn low_delay_vvc_uses_nominal_pes_and_actual_media_times() {
+    // VCL-only, 128 kbit/s and a 900/90000 s initial delay. AU 1's
+    // nominal removal is at 15 ms, exactly 240 bytes from the start.
+    // Move one byte of FD_NUT into Annex B framing, leaving both PTs
+    // and total size unchanged: 106 + 135 bytes becomes 106 + 134.
+    let mut on_time = LOW_DELAY.to_vec();
+    assert_eq!(&on_time[536..541], &[0xff, 0x80, 0, 0, 1]);
+    on_time[536..538].copy_from_slice(&[0x80, 0]);
+    // Also delay output of the same late AU by one additional tick.
+    let mut displayed = LOW_DELAY.to_vec();
+    assert_eq!(displayed[394], 0);
+    displayed[394] = 0x10;
+    for (units, second, wrong) in [
+        (access_units(LOW_DELAY), (4, 4), 3),
+        (access_units(on_time), (3, 3), 4),
+        (access_units(displayed), (4, 5), 3),
+    ] {
+        let times = [(0, 0), second, (6, 7), (9, 9), (12, 12), (15, 15), (18, 18)]
+            .map(|(d, p)| (d * TICK, p * TICK));
+        assert_eq!(units.len(), times.len());
+        for layout in [None, Some(plan(&[(BASE, 0, 0)]))] {
+            let mut mux = MpegTsMuxPlan::try_new(config(), layout).unwrap().muxer();
+            let mut out = BytesMut::new();
+            for (i, (unit, (dts, pts))) in units.iter().zip(times).enumerate() {
+                let conflict = match i {
+                    1 => Some((wrong * TICK, "VVC DTS")),
+                    2 => Some((dts, "VVC PTS")),
+                    _ => None,
+                };
+                if let Some((stamp, kind)) = conflict {
+                    let before = out.clone();
+                    let error = mux
+                        .push_frame(&video(unit, stamp, stamp), &mut out)
+                        .unwrap_err();
+                    assert!(
+                        matches!(error, MpegTsAdapterError::UnsupportedVvc { pid: BASE, reason } if reason.contains(kind)),
+                        "{error:?}"
+                    );
+                    assert_eq!(out, before);
+                }
+                mux.push_frame(&video(unit, pts, dts), &mut out).unwrap();
+            }
+            // Single-layer Main 10 level 2, no NAL HRD schedule.
+            assert_eq!(check_clock(&out, 1_500 * 1_100, 2_700_000), units.len());
+            let frames = demux(&out);
+            let mut pictures = frames
+                .iter()
+                .filter(|f| matches!(f.frame, MediaFrame::Video { .. }));
+            for (i, (unit, (media_dts, media_pts))) in units.iter().zip(times).enumerate() {
+                let frame = pictures.next().unwrap();
+                assert_eq!(
+                    frame.frame.get_decode_timestamp_ns(),
+                    ticks_to_ns_u64(media_dts.into()).unwrap()
+                );
+                assert_eq!(
+                    frame.frame.get_presentation_timestamp_ns(),
+                    ticks_to_ns_u64(media_pts.into()).unwrap()
+                );
+                let dts = i as u64 * 3 * TICK;
+                let pts = dts + (media_pts - media_dts);
+                assert_eq!((frame.dts_ticks_rel, frame.pts_ticks_rel), (dts, pts));
+                assert!(picture(frame).units().ends_with(unit.units()));
+                let h = &frame.vvc_source.as_ref().unwrap().pes[0].header;
+                assert_eq!(h.pts.unwrap().get(), (ORIGIN + pts) % (1 << 33));
+                assert_eq!(
+                    h.dts.map(|d| d.get()),
+                    (pts != dts).then_some((ORIGIN + dts) % (1 << 33))
+                );
+            }
+            assert!(pictures.next().is_none());
+            // A one-tick slip in the PES contradicts the nominal
+            // schedule, even when it matches the actual decoder time.
+            let (index, mut packet) = packets(&out)
+                .enumerate()
+                .filter(|(_, p)| p.pid.get() == BASE && p.payload_unit_start_indicator)
+                .nth(1)
+                .unwrap();
+            let (mut h, body) = PesHeader::decode_prefix(packet.payload.clone()).unwrap();
+            let why = if h.dts.is_some() {
+                "VVC PTS"
+            } else {
+                "VVC DTS"
+            };
+            h.pts = Some(mpegts_formats::Timestamp33::new_masked(
+                h.pts.unwrap().get() + TICK,
+            ));
+            let mut bytes = h.encode_to_bytes().unwrap().to_vec();
+            bytes.extend_from_slice(&body);
+            packet.payload = bytes.into();
+            out[index * TS_PACKET_LEN..(index + 1) * TS_PACKET_LEN]
+                .copy_from_slice(&packet.encode_to_bytes().unwrap());
+            check_received_timing_error(&out, BASE, why, 1);
+        }
+    }
+}
+
+#[test]
+fn a_low_delay_sps_alone_cannot_adjust_external_timestamps() {
+    // Remove the BP and PT messages, retaining SPS, VCL and filler.
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let mut units = Vec::new();
+    for item in VvcAnnexB::decode_exact(LOW_DELAY).unwrap().units() {
+        if item.nal.header().nal_unit_type != VvcNaluType::PrefixSeiNut {
+            units.extend(assembler.push(item.nal.clone(), ()).unwrap());
+        }
+    }
+    units.extend(assembler.finish().unwrap());
+    assert!(units[0].config().has_low_delay_hrd());
+    let mut mux = MpegTsMuxer::new(config()).unwrap();
+    let mut out = BytesMut::new();
+    for (unit, stamp) in units.iter().zip([0, 525]) {
+        mux.push_frame(&video(unit, stamp, stamp), &mut out)
+            .unwrap();
+    }
+    let frames = demux(&out);
+    let last = frames.last().unwrap();
+    assert_eq!(last.pts_ticks_rel, 525);
+    assert_eq!(
+        last.frame.get_presentation_timestamp_ns(),
+        ticks_to_ns_u64(525).unwrap()
+    );
+}
+
+#[test]
+fn initial_low_delay_preserves_audio_phase_across_zero_and_wrap() {
+    // At 128 kbit/s, 161 bytes miss the initial 10 ms deadline by
+    // one byte. AU 0 alone slips. Preserve the following media phase
+    // even if the first nominal DTS precedes the common audio origin.
+    let mut data = LOW_DELAY.to_vec();
+    let mut filler: Vec<_> = data.drain(437..538).collect();
+    filler.drain(5..48);
+    data.splice(327..327, filler);
+    let units = access_units(data);
+    for offset in [0, TICK, 2 * TICK] {
+        let mut mux = MpegTsMuxer::new(MpegTsMuxConfig {
+            base_timestamp_ticks: 0,
+            ..config()
+        })
+        .unwrap();
+        let mut out = BytesMut::new();
+        mux.push_frame(&audio_config(), &mut out).unwrap();
+        mux.push_frame(&aac(0), &mut out).unwrap();
+        for (i, (unit, dt)) in units.iter().zip([0, 2, 5, 8, 11, 14, 17]).enumerate() {
+            let dts = offset + dt * TICK;
+            let pts = dts + u64::from(i == 2) * TICK;
+            mux.push_frame(&video(unit, pts, dts), &mut out).unwrap();
+        }
+        assert_eq!(check_clock(&out, 1_500 * 1_100, 2_700_000), units.len());
+        let frames = demux(&out);
+        let audio = frames
+            .iter()
+            .find(|f| matches!(f.frame, MediaFrame::Audio { .. }))
+            .unwrap();
+        assert_eq!(audio.frame.get_decode_timestamp_ns(), 0);
+        let config = frames
+            .iter()
+            .find(|f| f.is_synthesized_config && f.pid.get() == BASE)
+            .unwrap();
+        assert_eq!(
+            config.frame.get_decode_timestamp_ns(),
+            ticks_to_ns_u64(offset.into()).unwrap()
+        );
+        let mut pics = frames
+            .iter()
+            .filter(|f| matches!(f.frame, MediaFrame::Video { .. }));
+        for (i, dt) in [0, 2, 5, 8, 11, 14, 17].into_iter().enumerate() {
+            let frame = pics.next().unwrap();
+            let h = &frame.vvc_source.as_ref().unwrap().pes[0].header;
+            let nominal = offset + (1 << 33) + i as u64 * 3 * TICK - TICK;
+            assert_eq!(h.dts.or(h.pts).unwrap().get(), nominal % (1 << 33));
+            assert_eq!(frame.dts_ticks_rel, nominal.saturating_sub(1 << 33));
+            assert_eq!(
+                frame.frame.get_decode_timestamp_ns(),
+                ticks_to_ns_u64((offset + dt * TICK).into()).unwrap()
+            );
+        }
+        assert!(pics.next().is_none());
+    }
+}
+
+#[test]
+fn a_fractional_low_delay_tick_is_not_rounded_before_the_pes_boundary() {
+    // 45_120 / 27 MHz = 150.4 PES ticks. Round 601.6 - 150.4 to 451
+    // once. Separate rounding would give 602 - 150. At 150.3 ticks
+    // a received PES at 450 is within one tick of 450.9. Re-recording
+    // its actual 600.3 must not compare a rounded 600 against 601.2.
+    for (slot, tick, media, wire) in [
+        ([0xc1, 0], 45_120u64, 4 * 45_120u64, 451u64),
+        ([0xc0, 0x88], 45_090, 450 * 300 + 45_090, 450),
+    ] {
+        let mut data = LOW_DELAY.to_vec();
+        assert_eq!(&data[118..120], &[0xbf, 0x20]);
+        data[118..120].copy_from_slice(&slot);
+        let units = access_units(data);
+        let mut mux = MpegTsMuxer::new(config()).unwrap();
+        let mut out = BytesMut::new();
+        mux.push_frame(&video(&units[0], 0, 0), &mut out).unwrap();
+        let mut late = video(&units[1], 0, 0);
+        late.set_presentation_timestamp_ns(media * 1_000 / 27);
+        late.set_decode_timestamp_ns(media * 1_000 / 27);
+        if tick == 45_090 {
+            // 600.15 differs from 601.2 by more than one PES tick.
+            // Both projections would round to 450 in the PES.
+            let mut invalid = late.clone();
+            invalid.set_presentation_timestamp_ns((600 * 300 + 45) * 1_000 / 27);
+            let before = out.clone();
+            assert!(matches!(mux.push_frame(&invalid, &mut out),
+                Err(MpegTsAdapterError::UnsupportedVvc { reason, .. })
+                    if reason.contains("VVC PTS conflicts with actual")));
+            assert_eq!(out, before);
+        }
+        mux.push_frame(&late, &mut out).unwrap();
+        let received = demux(&out);
+        let last = received.last().unwrap();
+        assert_eq!((last.dts_ticks_rel, last.pts_ticks_rel), (wire, wire));
+        assert_eq!(
+            last.frame.get_decode_timestamp_ns(),
+            (wire * 300 + tick) * 1_000 / 27
+        );
+
+        let mut recording = MpegTsMuxer::new(config()).unwrap();
+        let mut bytes = BytesMut::new();
+        for frame in received {
+            recording.push_frame(&frame.frame, &mut bytes).unwrap();
+        }
+        assert_eq!(demux(&bytes).last().unwrap().dts_ticks_rel, wire);
+    }
+}
+
 #[test]
 fn a_second_bp_cannot_reset_away_a_contradictory_increment() {
     // D.3.2: the PT advances six ticks from the previous T0 reference.

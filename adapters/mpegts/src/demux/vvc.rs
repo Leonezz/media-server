@@ -1374,7 +1374,28 @@ impl VvcStream {
                 self.elements[index].unsupported("no timestamp for the start of this access unit")
             );
         };
-        let Some((dts_ns, pts_ns)) = out.clock.video_time_ns(dts, pts)? else {
+        let header = &raw.pes[0].source.header;
+        let raw_pts = header
+            .pts
+            .expect("present AU time comes from the first PES");
+        let mut bind = || {
+            self.pes_clock
+                .demux(&unit, header.dts.unwrap_or(raw_pts), raw_pts)
+                .map_err(|reason| self.elements[index].unsupported(reason))
+        };
+        let media = if unit.config().has_low_delay_hrd() {
+            // A nominal timestamp in preroll can still yield an on-time
+            // picture. Resolve the AU's lateness before deciding to skip.
+            out.clock.video_time_after(dts, pts, bind()?)?
+        } else {
+            // A skipped ordinary AU never advances the bound HRD clock.
+            let media = out.clock.video_time_ns(dts, pts)?;
+            if media.is_some() {
+                bind()?;
+            }
+            media
+        };
+        let Some((dts_ns, pts_ns)) = media else {
             self.pes_clock = Default::default();
             return Ok(None);
         };
@@ -1384,13 +1405,6 @@ impl VvcStream {
         };
         let pts_ticks_rel = relative(pts)?;
         let dts_ticks_rel = relative(dts)?;
-        let header = &raw.pes[0].source.header;
-        let pts = header
-            .pts
-            .expect("present AU time comes from the first PES");
-        self.pes_clock
-            .check(&unit, header.dts.unwrap_or(pts), pts)
-            .map_err(|reason| self.elements[index].unsupported(reason))?;
         let after_discontinuity = std::mem::take(&mut self.recovering);
         let pes_header_ref = raw
             .pes
