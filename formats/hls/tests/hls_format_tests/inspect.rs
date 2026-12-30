@@ -1,6 +1,110 @@
 use super::*;
 
 #[test]
+fn compatibility_versions_share_the_same_thresholds_for_both_playlist_types() {
+    use wire_codec::{ValueKey, ValueStatus};
+
+    let master = MasterPlaylist::F
+        .version
+        .descriptor()
+        .semantics
+        .values
+        .unwrap();
+    let media = MediaPlaylist::F
+        .version
+        .descriptor()
+        .semantics
+        .values
+        .unwrap();
+    assert_eq!(master, media);
+    assert_eq!(master.entries().len(), 13);
+    for version in 1..=13 {
+        let row = master.lookup(version).unwrap();
+        assert_eq!(row.key, ValueKey::Exact(version));
+        assert_eq!(row.status, ValueStatus::Assigned);
+    }
+    for (raw, body, expected) in [
+        ("07", "#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8", Some(7)),
+        ("13", "#EXT-X-TARGETDURATION:1", Some(13)),
+        ("14", "#EXT-X-TARGETDURATION:1", None),
+    ] {
+        let source = format!("#EXTM3U\n#EXT-X-VERSION:{raw}\n{body}\n");
+        let report = HlsPlaylist::inspect_text(&source);
+        assert_eq!(report.parsed.unwrap(), parse_playlist(&source).unwrap());
+        let node = report.tree.find_by_path("version").unwrap();
+        assert_eq!(&source[node.span.byte_range()], raw);
+        assert_eq!(
+            node.value_info().map(|row| row.key),
+            expected.map(ValueKey::Exact)
+        );
+    }
+}
+
+#[test]
+fn method_assignments_are_independent_of_key_support_and_extension_tokens() {
+    use hls_formats::types::{EncryptionKey, KeyMethod};
+    use wire_codec::{InspectLabel, ValueDomain, ValueKey, ValueStatus};
+
+    for (token, expected) in [
+        ("NONE", KeyMethod::None),
+        ("AES-128", KeyMethod::Aes128),
+        ("SAMPLE-AES", KeyMethod::SampleAes),
+        ("SAMPLE-AES-CTR", KeyMethod::SampleAesCtr),
+        ("AES-256-GCM", KeyMethod::Other("AES-256-GCM".into())),
+    ] {
+        let uri = if token == "NONE" { "" } else { ",URI=\"key\"" };
+        let input = format!("#EXT-X-KEY:METHOD={token}{uri}");
+        let report = EncryptionKey::inspect_text(&input);
+        assert_eq!(report.parsed.unwrap().method, expected);
+        let node = report.tree.find_by_path("method").unwrap();
+        assert_eq!(&input[node.span.byte_range()], token);
+        assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Code));
+        let row = node.value_info().unwrap();
+        assert_eq!(row.key, ValueKey::Text(token));
+        assert_eq!(row.status, ValueStatus::Assigned);
+        assert_eq!(expected.value_info(), Some(row));
+        assert!(
+            node.semantics()
+                .refs()
+                .any(|r| { r.spec == &media_standards::HLS_2ND_22 && r.clause == Some("4.4.4.4") })
+        );
+    }
+
+    let input = r#"#EXT-X-KEY:METHOD=SAMPLE-AES-C,URI="key",KEYFORMAT="identity",IV=0x01,X-NEW=7"#;
+    let report = EncryptionKey::inspect_text(input);
+    let key = report.parsed.unwrap();
+    assert_eq!(key.method, KeyMethod::Other("SAMPLE-AES-C".into()));
+    assert!(key.method.value_info().is_none());
+    assert!(
+        report
+            .tree
+            .find_by_path("method")
+            .unwrap()
+            .value_info()
+            .is_none()
+    );
+    let format = report.tree.find_by_path("keyformat").unwrap();
+    assert_eq!(&input[format.span.byte_range()], "\"identity\"");
+    assert_eq!(format.value_info().unwrap().label, "identity");
+    let iv = report.tree.find_by_path("iv").unwrap();
+    assert_eq!(iv.desc.semantics.domain, Some(ValueDomain::Bytes));
+    assert!(
+        report
+            .tree
+            .find_by_path("unknown_attribute[0]")
+            .unwrap()
+            .is_opaque()
+    );
+    assert_eq!(report.tree.coverage().opaque_ranges, 1);
+
+    let bad = EncryptionKey::inspect_text("METHOD=AES-128,URI=\"k\",KEYFORMAT=identity");
+    assert!(bad.parsed.is_err());
+    let format = bad.tree.find_by_path("keyformat").unwrap();
+    assert_eq!(format.status, NodeStatus::Invalid);
+    assert!(format.value_info().is_none());
+}
+
+#[test]
 fn audio_channels_remain_quoted_and_traceable_on_muxed_renditions() {
     use wire_codec::BitHit;
 
