@@ -26,7 +26,7 @@ macro_rules! registration_note {
 // Compile a second, ordered view without reordering the public registry or
 // duplicating numeric assignments. Some profiles also define unassigned ranges.
 macro_rules! inspect_registry {
-    ($ty:ty, $id:literal, $spec:ident, $records:ident, |$row:ident| $entry:expr $(, $extra:expr)?) => {
+    ($ty:ty, $id:literal, $spec:ident, $records:ident, $($matching:ident,)? |$row:ident| $entry:expr $(, $extra:expr)?) => {
         impl wire_codec::InspectValues for $ty {
             const TABLE: &'static wire_codec::ValueTable = {
                 const EXTRA: &[wire_codec::ValueInfo] = inspect_registry!(@extra $($extra)?);
@@ -44,13 +44,21 @@ macro_rules! inspect_registry {
                         entries[i] = EXTRA[i - $records.len()];
                         i += 1;
                     }
-                    wire_codec::ValueTable::sorted(entries)
+                    entries
                 };
                 static TABLE: wire_codec::ValueTable =
-                    wire_codec::ValueTable::new($id, refs!($spec), &ENTRIES);
+                    inspect_registry!(@table [$($matching)?] $id, refs!($spec), ENTRIES);
                 &TABLE
             };
         }
+    };
+    (@table [] $id:expr, $refs:expr, $entries:expr) => {
+        wire_codec::ValueTable::new($id, $refs, &wire_codec::ValueTable::sorted($entries))
+    };
+    (@table [ascii_case_insensitive] $id:expr, $refs:expr, $entries:expr) => {
+        wire_codec::ValueTable::new_ascii_case_insensitive(
+            $id, $refs, &wire_codec::ValueTable::sorted_ascii_case_insensitive($entries)
+        )
     };
     (@extra) => { &[] };
     (@extra $extra:expr) => { $extra };
@@ -96,6 +104,10 @@ mod tests {
             let value = MediaTypeInfo::TABLE.lookup_text(item.mime_type).unwrap();
             assert_eq!(value.label, item.mime_type);
             assert_eq!(value.refs, item.refs);
+            assert_eq!(
+                MediaTypeInfo::TABLE.lookup_text(&item.mime_type.to_ascii_uppercase()),
+                Some(value)
+            );
         }
         for item in REGISTERED_RTP_HEADER_EXTENSIONS {
             let value = RtpHeaderExtensionInfo::TABLE.lookup_text(item.uri).unwrap();

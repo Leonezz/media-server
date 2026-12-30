@@ -1169,6 +1169,46 @@ fn content_type_assignments_use_xml_tokens_even_for_extension_variants() {
 }
 
 #[test]
+fn representation_mime_names_ignore_ascii_case_but_preserve_the_original_attribute() {
+    use wire_codec::{BitHit, SyntaxValue};
+
+    for (raw, decoded, registered) in [
+        ("video/mp4", "video/mp4", Some("video/mp4")),
+        ("ViDeO/Mp4", "ViDeO/Mp4", Some("video/mp4")),
+        ("AuDio&#47;Mp4", "AuDio/Mp4", Some("audio/mp4")),
+        ("video/X-New", "video/X-New", None),
+        (" video/mp4 ", " video/mp4 ", None),
+        ("video/mp4;abc=1", "video/mp4;abc=1", None),
+    ] {
+        let xml = format!(
+            r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet>
+              <Representation id="a" bandwidth="1" mimeType="{raw}"/>
+            </AdaptationSet></Period></MPD>"#
+        );
+        let report = Mpd::inspect_text(&xml);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, parse_mpd(&xml).unwrap());
+        let representation = &parsed.periods[0].adaptation_sets[0].representations[0];
+        assert_eq!(representation.mime_type.as_deref(), Some(decoded));
+        let node = report
+            .tree
+            .find_by_path("period[0].adaptation_sets[0].representations[0].mime_type")
+            .unwrap();
+        assert_eq!(&xml[node.span.byte_range()], raw);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        assert_eq!(node.value, SyntaxValue::Text(decoded.into()));
+        assert_eq!(
+            node.value_info().map(|row| row.key),
+            registered.map(ValueKey::Text),
+            "{raw}"
+        );
+    }
+}
+
+#[test]
 fn scheme_uri_lookup_collapses_xml_whitespace_without_rewriting_descriptor_strings() {
     use wire_codec::{BitHit, SyntaxValue};
 

@@ -8,7 +8,7 @@ use sdp_formats::{
 };
 
 wire_codec::value_table! {
-    FingerprintHash, "sdp.fingerprint.hash", media_standards::RFC8122, "5",
+    FingerprintHash, "sdp.fingerprint.hash", media_standards::RFC8122, "5", ascii_case_insensitive,
     [
         (Text("md2"), Assigned, "md2", "MD2 certificate digest."),
         (Text("md5"), Assigned, "md5", "MD5 certificate digest."),

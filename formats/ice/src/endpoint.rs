@@ -13,7 +13,7 @@ const STUN_PORT: u16 = 3478;
 const SECURE_STUN_PORT: u16 = 5349;
 
 #[derive(Clone, Copy, InspectLabel)]
-#[inspect(table = "ice.uri_scheme", spec = media_standards::RFC7065, clause = "3.1",
+#[inspect(table = "ice.uri_scheme", ascii_case_insensitive, spec = media_standards::RFC7065, clause = "3.1",
     reference(spec = media_standards::RFC7064, clause = "3.1"))]
 pub(super) enum Scheme {
     /// STUN service.
@@ -32,7 +32,7 @@ pub(super) enum Scheme {
 
 // The URI specifies the lower transport. Security is selected by the scheme.
 wire_codec::value_table! {
-    TransportParameter, "ice.transport_parameter", media_standards::RFC7065, "3.1",
+    TransportParameter, "ice.transport_parameter", media_standards::RFC7065, "3.1", ascii_case_insensitive,
     [
         (Text("tcp"), Assigned, "TCP", "Use TCP as the underlying transport."),
         (Text("udp"), Assigned, "UDP", "Use UDP as the underlying transport."),

@@ -34,7 +34,7 @@ pub struct Link {
 // RFC 8288 allows extension attributes. RFC 9725 §4.6 defines the two
 // authentication attributes used with the ice-server relation.
 wire_codec::value_table! {
-    LinkAttribute, "ice.link_attribute", media_standards::RFC8288, "3",
+    LinkAttribute, "ice.link_attribute", media_standards::RFC8288, "3", ascii_case_insensitive,
     [
         (Text("anchor"), Assigned, "Anchor", "Overrides the link context."),
         (Text("credential"), Assigned, "Credential", "Long-term credential of a TURN server user."),

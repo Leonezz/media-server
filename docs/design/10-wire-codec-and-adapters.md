@@ -296,6 +296,8 @@ pub enum FLVTagType {
 
 [主线语义查询](https://github.com/Leonezz/media-server/blob/50c3f0c744081556e987e36c67d883dd79f29398/wire/src/inspect/semantics.rs)中，`descriptor.resolve(None)` 可浏览静态定义，`node.value_info()` 查询本次完整码值，`node.semantics().sources()` 区分表项、值表、字段和声明结构的出处，`refs()` 用于去重展示。表中没有命中只说明未查到。完整读到但被拒绝的码仍可解释，截断的码不能拼值查表。
 
+文本码表默认精确匹配。协议按 ASCII 大小写不敏感的规则识别记号时，在所属枚举的 `#[inspect(table = …, ascii_case_insensitive, …)]` 或 `value_table!` 中显式声明 `ascii_case_insensitive`。声明和查询共用同一比较规则，编译时拒绝折叠后重复的键。节点保留实际拼写与原始字节范围，`value_info()` 返回登记表中的规范键。区分大小写的记号及未约定匹配规则的扩展保持精确匹配。
+
 `ValueStatus` 表示码表分配状态。`Assigned` 有指定含义，`Unspecified` 表示规范明定的“未指定”，`Reserved` 留作保留用途，`Forbidden` 表示规范明确禁止该取值，`Unassigned` 尚未分配，`Deprecated` 已弃用，`Private` 用于私有约定，`Dynamic` 需要动态绑定。解析器是否接受取决于适用规则，不能仅按状态名推断。例如动态 PT 可先读出编号，只有同一协商代次、同一媒体段的实际绑定才能确定编码。
 
 **用 `Semantics.domain` 指明字段怎样解释。** 复用已有声明能确定的取值类别。遇到下表中的例外，在原字段或产生它的宏上写 `#[wire(domain = ...)]`。这项声明不参与读写、校验或会话选择。

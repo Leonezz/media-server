@@ -514,21 +514,17 @@ impl fmt::Display for CandidateComponent {
     }
 }
 
-wire_codec::value_table! {
-    IceTransportCode, "ice.transport", media_standards::IANA_ICE, None,
-    [
-        (Text("TCP"), Assigned, "TCP", "ICE over TCP."),
-        (Text("UDP"), Assigned, "UDP", "ICE over UDP."),
-        (Text("tcp"), Assigned, "TCP", "ICE over TCP."),
-        (Text("udp"), Assigned, "UDP", "ICE over UDP."),
-    ]
-}
-
 /// RFC 8839 §5.1 / RFC 6544 §4.5 ICE Candidate transport protocol.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
+#[inspect(table = "ice.transport", ascii_case_insensitive, spec = media_standards::IANA_ICE)]
 pub enum CandidateTransport {
+    /// ICE over UDP.
+    #[inspect(value = "UDP", label = "UDP", spec = media_standards::RFC8839, clause = "5.1")]
     Udp,
+    /// ICE over TCP.
+    #[inspect(value = "TCP", label = "TCP", spec = media_standards::RFC6544, clause = "4.5")]
     Tcp,
+    #[inspect(none)]
     Other(String),
 }
 
@@ -615,7 +611,7 @@ impl fmt::Display for CandidateAddress {
 
 /// RFC 8839 §5.1 ICE Candidate type (`host`, `srflx`, `prflx`, `relay`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
-#[inspect(table = "ice.candidate_type", spec = media_standards::RFC8839, clause = "5.1")]
+#[inspect(table = "ice.candidate_type", ascii_case_insensitive, spec = media_standards::RFC8839, clause = "5.1")]
 pub enum CandidateType {
     /// Local interface address.
     #[inspect(value = "host")]
@@ -675,7 +671,7 @@ impl fmt::Display for CandidateType {
 
 /// RFC 6544 §4.5 TCP candidate role (`tcptype active | passive | so`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
-#[inspect(table = "ice.tcp_type", spec = media_standards::RFC6544, clause = "4.5")]
+#[inspect(table = "ice.tcp_type", ascii_case_insensitive, spec = media_standards::RFC6544, clause = "4.5")]
 pub enum CandidateTcpType {
     /// Initiates a TCP connection.
     #[inspect(value = "active")]
@@ -788,7 +784,7 @@ pub struct Candidate {
     #[wire(values = CandidateComponent)]
     pub component: CandidateComponent,
     /// Transport protocol token used by this candidate (such as udp or tcp).
-    #[wire(values = IceTransportCode)]
+    #[wire(values = CandidateTransport)]
     pub transport: CandidateTransport,
     /// 32-bit candidate priority combining type preference, local preference and component ID, used to compute pair priority.
     #[wire(domain = Numeric)]
@@ -1036,7 +1032,6 @@ impl SdpAttributeExtension for Candidate {
     }
 }
 
-impl wire_codec::InspectLabel for CandidateTransport {}
 impl wire_codec::InspectLabel for CandidateAddress {}
 
 impl wire_codec::TextInspect for Candidate {

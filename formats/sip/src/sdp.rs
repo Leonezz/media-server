@@ -7,10 +7,7 @@ use sdp_formats::session::{
 };
 use wire_codec::{FieldSpec, InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
 
-use crate::{
-    errors::{SipFormatError, SipFormatResult},
-    message::ascii_code,
-};
+use crate::errors::{SipFormatError, SipFormatResult};
 
 const RTP_AVP: &str = "RTP/AVP";
 const TCP_RTP_AVP: &str = "TCP/RTP/AVP";
@@ -27,7 +24,7 @@ wire_codec::value_table! {
 
 // Both TCP setup roles share one m= token. Neither role is implied by it.
 wire_codec::value_table! {
-    TransportProfile, "gb28181.transport_profile", media_standards::GB_T_28181_2022, "Annex G",
+    TransportProfile, "gb28181.transport_profile", media_standards::GB_T_28181_2022, "Annex G", ascii_case_insensitive,
     [
         (Text(RTP_AVP), Assigned, "RTP/AVP", "RTP audio/video profile over UDP."),
         (Text(TCP_RTP_AVP), Assigned, "TCP/RTP/AVP", "RTP audio/video profile over TCP."),
@@ -35,7 +32,7 @@ wire_codec::value_table! {
 }
 
 wire_codec::value_table! {
-    TcpSetup, "gb28181.tcp_setup", media_standards::RFC4145, "4",
+    TcpSetup, "gb28181.tcp_setup", media_standards::RFC4145, "4", ascii_case_insensitive,
     [
         (Text("active"), Assigned, "Active", "Initiate the transport connection."),
         (Text("actpass"), Assigned, "ActPass", "Offer either the active or the passive role."),
@@ -338,9 +335,8 @@ impl TextInspect for Gb28181Sdp {
                     let port = word(lc, &mut v, 0);
                     media_port = lc.parse_uint_str(f.media_port, port, |_| invalid())?;
                     let profile = word(lc, &mut v, 1);
-                    let code = ascii_code::<C>(f.transport, profile);
                     is_tcp = lc
-                        .try_map_token(f.transport, profile, code, |_| {
+                        .try_map_str(f.transport, profile, |profile| {
                             if profile.is_empty() {
                                 return Err(invalid());
                             }
@@ -364,9 +360,9 @@ impl TextInspect for Gb28181Sdp {
                     is_sendonly = lc.record_str(f.is_sendonly, &line[2..]) == "sendonly";
                 } else if let Some(setup) = line.strip_prefix("a=setup:") {
                     lc.record_str(f.line_prefix, &line[..8]);
-                    let code = ascii_code::<C>(f.tcp_setup, setup.trim());
-                    lc.try_map_token(f.tcp_setup, setup, code, |_| Ok::<_, SipFormatError>(()))?;
-                    tcp_active = setup.trim().eq_ignore_ascii_case("active");
+                    tcp_active = lc.try_map_token(f.tcp_setup, setup, setup.trim(), |role| {
+                        Ok::<_, SipFormatError>(role.eq_ignore_ascii_case("active"))
+                    })?;
                 } else if let Some(raw) = line.strip_prefix("y=") {
                     lc.record_str(f.line_prefix, &line[..2]);
                     let body = raw.trim_start();
@@ -485,6 +481,12 @@ mod tests {
                 );
             }
             assert_eq!(&input[field("line[3].tcp_setup").span.byte_range()], setup);
+            assert!(
+                matches!(&field("line[2].transport").value, SyntaxValue::Text(v) if v == protocol)
+            );
+            assert!(
+                matches!(&field("line[3].tcp_setup").value, SyntaxValue::Text(v) if v == setup.trim())
+            );
             let pt = field("line[2].payload_type");
             assert_eq!(pt.desc.semantics.domain, Some(ValueDomain::Negotiated));
         }

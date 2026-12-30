@@ -669,20 +669,16 @@ Content-Length: 120\r\n\r\n";
             version.value_info().unwrap().key,
             wire_codec::ValueKey::Text("RTSP/1.0")
         );
-        for (index, token) in [(0, "cseq"), (1, "X-Example")] {
+        for (index, token, code) in [(0, "cseq", Some("CSeq")), (1, "X-Example", None)] {
             let node = report
                 .tree
                 .find_by_path(&format!("header[{index}].header_name"))
                 .unwrap();
             assert_eq!(&text[node.span.byte_range()], token);
-            assert!(node.value_info().is_none());
-            assert!(
-                node.desc
-                    .semantics
-                    .values
-                    .unwrap()
-                    .lookup_text("CSeq")
-                    .is_some()
+            assert!(matches!(&node.value, wire_codec::SyntaxValue::Text(value) if value == token));
+            assert_eq!(
+                node.value_info().map(|row| row.key),
+                code.map(wire_codec::ValueKey::Text)
             );
         }
     }

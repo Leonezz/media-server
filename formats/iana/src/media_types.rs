@@ -392,6 +392,7 @@ inspect_registry!(
     "iana.media_type",
     IANA_MEDIA_TYPES,
     REGISTERED_MEDIA_TYPES,
+    ascii_case_insensitive, // RFC 6838 §4.2 applies to both the type and subtype.
     |row| ValueInfo {
         key: ValueKey::Text(row.mime_type),
         label: row.mime_type,
