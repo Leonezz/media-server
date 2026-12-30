@@ -1,4 +1,4 @@
-//! QMF harmonic transposition (ISO/IEC 23003-3:2020 §7.5.4).
+//! QMF harmonic transposition (ISO/IEC 23003-3:2020 §§7.5.4 and 7.5.5.5).
 //! The phase vocoder consumes two regular slots per step. Keep its
 //! double-resolution input window, unfinished sums and inverse-filter
 //! prefix separate from the envelope-adjusted SBR overlap.
@@ -14,25 +14,24 @@ use products::{Bin, Order};
 
 const WINDOW: usize = 12;
 const CENTER: usize = WINDOW / 2;
+// Vocoder delay does not double with the frame length in 4:1 mode.
+const LOOKAHEAD: usize = 32;
 const PITCH_UNITS: usize = 12;
 
-/// An in-band grid change needs two successive 32-row analysis blocks.
-/// The held block already starts with eight historical rows. Keep only
-/// the 24 older rows, and only the populated bands (9 or 12 KiB).
+/// To rebuild the preceding 64 vocoder rows after a grid change,
+/// the held frame supplies 32 rows plus its history. Retain only
+/// the missing rows and only the occupied analysis bands.
 pub(super) struct Prefix(Box<[C]>);
 
 impl Prefix {
-    pub(super) fn capture(rows: &[Row], bank: Bank) -> Option<Self> {
-        if !matches!(bank, Bank::Standard | Bank::Usac8To3) {
-            return None;
-        }
-        let h = bank.history();
+    pub(super) fn capture(rows: &[Row], bank: Bank) -> Self {
         let width = bank.analysis_bands();
-        let mut packed = Vec::with_capacity((rows.len() - 2 * h) * width);
-        for row in &rows[h..rows.len() - h] {
+        let older = &rows[rows.len() - LOOKAHEAD..rows.len() - bank.history()];
+        let mut packed = Vec::with_capacity(older.len() * width);
+        for row in older {
             packed.extend_from_slice(&row[..width]);
         }
-        Some(Self(packed.into_boxed_slice()))
+        Self(packed.into_boxed_slice())
     }
 
     fn expand(&self, bank: Bank, tail: &[Row]) -> Vec<Row> {
@@ -83,6 +82,10 @@ impl Transposer {
         input: BandInput<'_>,
     ) -> Vec<Row> {
         let history = bank.history();
+        // A 32-row frame reads the current analysis. In 4:1 mode pair
+        // the second half of the held frame with the first current half.
+        let (warm, held) = input.low[history..].split_at(LOOKAHEAD);
+        let live = &input.current[history..history + LOOKAHEAD];
         let transposer = match state {
             Some(old) if old.borders == borders => old,
             _ => {
@@ -91,28 +94,31 @@ impl Transposer {
                 // product into a different order. Restore the analysis
                 // window, then regenerate the held overlap in the new
                 // partition using the pitch signalled for that frame.
-                if let Some(prefix) = input.prefix {
-                    fresh.run(
-                        &prefix.expand(bank, &input.low[..history]),
-                        history,
-                        Operation::Prime { pitch: None },
-                    );
-                }
                 if let Some(previous) = input.previous {
                     let pitch = match previous.bands.patches() {
                         SbrPatches::Harmonic { pitch_in_bins, .. } => *pitch_in_bins,
                         SbrPatches::Conventional(_) => None,
                     };
-                    fresh.run(&input.low[history..], history, Operation::Prime { pitch });
+                    let preceding = input
+                        .prefix
+                        .map(|prefix| prefix.expand(bank, &input.low[..history]))
+                        .unwrap_or_default();
+                    fresh.run([&preceding, warm], bank, Operation::Prime { pitch });
                 }
                 state.insert(Box::new(fresh))
             }
         };
-        transposer.run(&input.current[history..], history, operation)
+        transposer.run([held, live], bank, operation)
     }
 
-    fn run(&mut self, rows: &[Row], history: usize, operation: Operation) -> Vec<Row> {
-        let slots = rows.len();
+    fn run(&mut self, parts: [&[Row]; 2], bank: Bank, operation: Operation) -> Vec<Row> {
+        let history = bank.history();
+        let units = if bank == Bank::Usac4To1 {
+            2 * PITCH_UNITS
+        } else {
+            PITCH_UNITS
+        };
+        let slots = parts[0].len() + parts[1].len();
         let (pitch, first) = match operation {
             Operation::Render { pitch } => (usize::from(pitch.unwrap_or(0)), 0),
             // Window i ends before history + 2*i + WINDOW. Discard
@@ -124,14 +130,16 @@ impl Transposer {
         };
         let mut gamma = std::mem::take(&mut self.gamma);
         gamma.reserve(slots / 2);
-        self.critical.process(rows, |row| gamma.push(*row));
+        for rows in parts.into_iter().filter(|v| !v.is_empty()) {
+            self.critical.process(rows, |row| gamma.push(*row));
+        }
         let mut result = Vec::with_capacity(history + slots + WINDOW - 2);
         result.extend_from_slice(&self.overlap);
         result.resize(self.overlap.len() + slots, SILENCE);
         let orders = [Order::Second, Order::Third, Order::Fourth];
         for (order, pair) in orders.into_iter().zip(self.borders.as_slice().windows(2)) {
             for k in pair[0]..pair[1] {
-                let bin = Bin::new(order, usize::from(k), pitch, PITCH_UNITS);
+                let bin = Bin::new(order, usize::from(k), pitch, units);
                 for (i, block) in gamma
                     .array_windows::<WINDOW>()
                     .take(slots / 2)
@@ -148,6 +156,65 @@ impl Transposer {
         self.gamma = gamma;
         self.overlap.copy_from_slice(&result[slots..]);
         result.truncate(history + slots);
+        if matches!(operation, Operation::Render { .. }) {
+            repeat_highest(self.borders, &mut result);
+        }
         result
+    }
+}
+
+// §7.5.5.5. Work from the top of the fourth-order patch, preserving
+// QMF parity for each run. A short final run may need to end one band
+// below the top. Copy before inverse filtering in the target noise band.
+fn repeat_highest(borders: HarmonicBorders, rows: &mut [Row]) {
+    let [_, _, from, top, rest @ ..] = borders.as_slice() else {
+        return;
+    };
+    let (from, top) = (usize::from(*from), usize::from(*top));
+    let mut target = top;
+    for &end in rest {
+        let end = usize::from(end);
+        while target < end {
+            // The checked partition guarantees at least two source bands.
+            let capacity = top - from - ((target ^ from) & 1);
+            let len = (end - target).min(capacity);
+            let limit = top - ((top ^ (target + len)) & 1);
+            for row in &mut *rows {
+                row.copy_within(limit - len..limit, target);
+            }
+            target += len;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mpeg4_configuration::sbr_header::{BandMode, BandParameters};
+
+    #[test]
+    fn repeated_intervals_match_parity_even_for_partial_runs() {
+        let grid = BandMode::Usac4To1
+            .derive(
+                88_200,
+                BandParameters {
+                    start: 8,
+                    stop: 13,
+                    crossover: 0,
+                    extra1: Default::default(),
+                },
+            )
+            .unwrap();
+        let borders = grid.harmonic_borders().unwrap();
+        assert_eq!(borders.as_slice(), &[11, 22, 31, 41, 54, 64]);
+        let original: Row = std::array::from_fn(|i| C::new(i as f64, -(i as f64)));
+        let mut rows = [original];
+        repeat_highest(borders, &mut rows);
+        let row = &rows[0];
+        assert_eq!(row[..41], original[..41]);
+        assert_eq!(row[41..51], original[31..41]);
+        assert_eq!(row[51..54], original[37..40]);
+        assert_eq!(row[54..63], original[32..41]);
+        assert_eq!(row[63], original[39]);
     }
 }

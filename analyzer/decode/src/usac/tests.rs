@@ -1149,8 +1149,8 @@ fn embedded_pvc_overlap_keeps_both_ranges_in_the_selected_access_unit() {
 
 #[test]
 fn harmonic_admission_distinguishes_a_known_limit_from_missing_history() {
-    // SBR info absent, harmonic patching explicitly selected. The 4:1
-    // clock alone rules out synthesis even without the inherited grid.
+    // Neither clock alone rules out harmonic synthesis. A dependent
+    // sample may still need the grid inherited from its predecessor.
     let dependent = &[0; 12][..];
     let quad = &[0xf9, 0x42, 0x01, 0x81, 0, 0x91, 0x20];
     let dual = &[0xf9, 0x46, 0x03, 0x61, 0, 0x8b, 0x20];
@@ -1158,9 +1158,17 @@ fn harmonic_admission_distinguishes_a_known_limit_from_missing_history() {
     let wide = &[0xf9, 0x4a, 0x05, 0x61, 0, 0x83, 0];
     let start = &[0x80, 0, 0x04, 0x10, 0, 0x02, 0x80, 0, 0x10, 0];
     for (asc, sample, limited) in [
-        (quad.as_slice(), dependent, true),
+        (quad.as_slice(), dependent, false),
         (dual.as_slice(), dependent, false),
         (wide.as_slice(), start.as_slice(), true),
+        // A 4:1 grid ending at 56 exceeds 6*k_x for k_x=9.
+        (
+            &[0xf9, 0x42, 0x01, 0x81, 0, 0x8d, 0x80],
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xb0, 0, 0, 0x50, 0, 0x02, 0,
+            ],
+            true,
+        ),
     ] {
         let s = file(&[(asc, &[sample])]);
         let id = FrameId(1);

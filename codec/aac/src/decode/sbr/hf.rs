@@ -325,7 +325,7 @@ impl Adjustment {
             SbrPatches::Conventional(patches) => {
                 // An explicit conventional AU can precede a harmonic AU.
                 // Advance the vocoder on the same clock with no pitch term.
-                if p.lookahead.is_some() && matches!(bank, Bank::Standard | Bank::Usac8To3) {
+                if p.lookahead.is_some() {
                     if let Some(borders) = frequencies.harmonic_borders() {
                         hbe::Transposer::advance(
                             &mut self.hbe,
