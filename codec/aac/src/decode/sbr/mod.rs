@@ -303,8 +303,7 @@ impl Channel {
         frame_index: u64,
     ) -> Vec<qmf::Row> {
         let slots = core.len() / channels / 32;
-        let kx = self.last.as_ref().map_or(32, |p| p.bands.range().start);
-        let low = self.analysis.split(core, channels, i, kx, bank);
+        let low = self.analysis.split(core, channels, i, bank);
         if let Some(p) = &self.last {
             self.adjustment.process(
                 &low,

@@ -59,6 +59,30 @@ impl DifferentialLayout {
     }
 }
 
+/// Constraints on each channel's first differential symbols. The syntax
+/// omits them on independent USAC frames. On a reset they are present
+/// and must select frequency coding (ISO/IEC 14496-4:2004/Amd.8:2005
+/// §6.6.17.1.2.1.4). Noise does not depend on envelope amplitude steps.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DifferentialStart {
+    Independent,
+    Frequency,
+    FrequencyEnvelope,
+    Explicit,
+}
+
+impl DifferentialStart {
+    pub(crate) fn explicit(reset: bool, prior: Option<bool>, coarse: Option<bool>) -> Self {
+        if reset {
+            Self::Frequency
+        } else if prior.zip(coarse).is_some_and(|(old, new)| old != new) {
+            Self::FrequencyEnvelope
+        } else {
+            Self::Explicit
+        }
+    }
+}
+
 /// Time differential flags in envelope order. An independent USAC frame
 /// omits the first flag of each nonempty list, inferring frequency coding.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -89,18 +113,42 @@ impl DifferentialCoding {
         b: &mut impl BitCursor,
         r: &mut R,
         layout: DifferentialLayout,
-        independent: bool,
+        start: DifferentialStart,
     ) -> Result<Self, R::Error> {
         let f = &Self::F;
         let mut bs_df_env = [false; grid::MAX_FIXED];
         let mut bs_df_noise = [false; MAX_NOISE_FLOORS];
         let (env, noise) = layout.lengths();
-        let first = usize::from(independent);
+        let first = usize::from(start == DifferentialStart::Independent);
         for (i, flag) in bs_df_env[..env].iter_mut().enumerate().skip(first) {
-            *flag = b.scope_indexed(f.envelope, i as u32, |b| r.flag(b, f.bs_df_env))?;
+            *flag = b.scope_indexed(f.envelope, i as u32, |b| {
+                let time = r.flag(b, f.bs_df_env)?;
+                if time && i == 0 && start != DifferentialStart::Explicit {
+                    return Err(r.invalid(
+                        b,
+                        f.bs_df_env,
+                        1,
+                        1,
+                        "SBR envelope cannot use time differences after a band or amplitude reset",
+                    ));
+                }
+                Ok(time)
+            })?;
         }
         for (i, flag) in bs_df_noise[..noise].iter_mut().enumerate().skip(first) {
-            *flag = b.scope_indexed(f.noise, i as u32, |b| r.flag(b, f.bs_df_noise))?;
+            *flag = b.scope_indexed(f.noise, i as u32, |b| {
+                let time = r.flag(b, f.bs_df_noise)?;
+                if time && i == 0 && start == DifferentialStart::Frequency {
+                    return Err(r.invalid(
+                        b,
+                        f.bs_df_noise,
+                        1,
+                        1,
+                        "SBR noise cannot use time differences after a band reset",
+                    ));
+                }
+                Ok(time)
+            })?;
         }
         Ok(Self {
             layout,

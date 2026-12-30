@@ -107,21 +107,15 @@ pub(super) struct Analysis {
 }
 
 impl Analysis {
-    /// The predictor and overlap rows precede this block. Retain the low
-    /// bands selected by the header active when the samples were decoded.
-    pub fn split(
-        &mut self,
-        pcm: &[f32],
-        channels: usize,
-        channel: usize,
-        kx: usize,
-        bank: Bank,
-    ) -> Vec<Row> {
+    /// The predictor and overlap rows precede this block. A new header
+    /// can raise the crossover while those rows are still in use. Keep
+    /// every analysis band until the current packet chooses its patches.
+    pub fn split(&mut self, pcm: &[f32], channels: usize, channel: usize, bank: Bank) -> Vec<Row> {
         let history = bank.history();
         let mut rows = Vec::with_capacity(history + pcm.len() / (32 * channels));
         self.delayed.resize(history, SILENCE);
         rows.extend_from_slice(&self.delayed);
-        self.transform(pcm, channels, channel, kx, Plan::bank(64, bank), &mut rows);
+        self.transform(pcm, channels, channel, Plan::bank(64, bank), &mut rows);
         self.delayed.copy_from_slice(&rows[rows.len() - history..]);
         rows
     }
@@ -129,14 +123,7 @@ impl Analysis {
     /// Without SBR the mono ELD core directly drives a full-width bank.
     pub(super) fn downmix(&mut self, pcm: &[f32], bands: usize) -> Vec<Row> {
         let mut rows = Vec::with_capacity(pcm.len() / bands);
-        self.transform(
-            pcm,
-            1,
-            0,
-            bands,
-            Plan::bank(bands * 2, Bank::Spatial),
-            &mut rows,
-        );
+        self.transform(pcm, 1, 0, Plan::bank(bands * 2, Bank::Spatial), &mut rows);
         rows
     }
 
@@ -145,7 +132,6 @@ impl Analysis {
         pcm: &[f32],
         channels: usize,
         channel: usize,
-        kx: usize,
         plan: &Plan,
         rows: &mut Vec<Row>,
     ) {
@@ -169,7 +155,7 @@ impl Analysis {
             }
             plan.fft.run(&input[..size], &mut bins[..size]);
             let mut low = SILENCE;
-            for k in 0..kx {
+            for k in 0..n {
                 low[k] = bins[k] * plan.analysis[k];
             }
             rows.push(low);
@@ -217,6 +203,22 @@ impl Synthesis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlap_keeps_analysis_bands_above_the_previous_crossover() {
+        let mut analysis = Analysis::default();
+        let mut core = [0.; 1024];
+        core[25 * 32 + 3] = 0.25;
+        let first = analysis.split(&core, 1, 0, Bank::Standard);
+        let next = analysis.split(&[0.; 1024], 1, 0, Bank::Standard);
+        let overlap = Bank::Standard.history();
+        assert_eq!(&next[..overlap], &first[first.len() - overlap..]);
+        // Raising kx from 13 to 15 exposes two more core bands in the
+        // six synthesis slots following the two predictor rows.
+        for band in 13..15 {
+            assert!(next[2..overlap].iter().any(|row| row[band].norm_sqr() > 1.));
+        }
+    }
 
     #[test]
     fn spatial_banks_preserve_phase_and_delay_at_both_widths() {
@@ -285,7 +287,7 @@ mod tests {
         ] {
             let mut pcm = [0.; 320];
             pcm[position] = 1. / 32768.;
-            let rows = Analysis::default().split(&pcm, 1, 0, 32, bank);
+            let rows = Analysis::default().split(&pcm, 1, 0, bank);
             let observed = rows[bank.history() + slot][band];
             // Analysis input 2^29, reference scales the transform by 1/128.
             let reference = C::new(f64::from(real), f64::from(imag)) / (1 << 21) as f64;

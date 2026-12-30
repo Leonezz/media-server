@@ -126,6 +126,99 @@ fn coupled_pair_shares_timing_and_keeps_two_signal_histories() {
 }
 
 #[test]
+fn dependent_band_changes_require_fresh_levels_and_preserve_the_core_overlap() {
+    let mut d = decoder(CONFIG);
+    let mut reference = decoder(CONFIG);
+    assert_eq!(decode(&mut d, START), decode(&mut reference, START));
+    // A failed crossover change cannot replace the old predictors.
+    let bad = Bytes::from_static(&[0x14, 0x80, 0x17, 0xd1, 0x72, 0x90, 0x08, 0x03, 0, 0, 0]);
+    assert!(matches!(
+        d.decode_pcm(bad),
+        Err(DecodeError::Syntax(AACCodecError::InvalidSyntax(_)))
+    ));
+    // Explicit (2, true, 2) is the configured default. A dependent
+    // in-band header can therefore reuse both sets of levels.
+    let same = d
+        .decode(Bytes::from_static(&[
+            0x14, 0x80, 0x17, 0xd1, 0x73, 0x80, 0xb3, 0x58, 0x38, 0, 0, 0, 0, 0, 0,
+        ]))
+        .unwrap();
+    assert_eq!(same.sbr[0].header, SbrHeaderSource::InBand);
+    assert_eq!(same.pcm, decode(&mut reference, REUSE));
+    let mut d = decoder(CONFIG);
+    decode(&mut d, START);
+    let raised = d
+        .decode(Bytes::from_static(&[
+            0x14, 0x80, 0x17, 0xd1, 0x72, 0x90, 0, 0x03, 0, 0x01, 0x60,
+        ]))
+        .unwrap();
+    assert_eq!(raised.sbr[0].kx, 15);
+    for (i, v) in [(62, 344), (204, 728), (310, 980), (383, 1116)] {
+        check(raised.pcm[i], v);
+    }
+}
+
+#[test]
+fn coupling_changes_predict_from_the_transmitted_indices() {
+    const PAIR: &[u8] = &[0x1b, 0x10, 0x20, 0x59, 0];
+    const COUPLED: &[u8] = &[
+        0x80, 0, 0, 0, 0, 0x01, 0x80, 0x01, 0, 0, 0x0a, 0x06, 0, 0x30, 0xc0, 0, 0x60, 0, 0,
+    ];
+    const SEPARATE: &[u8] = &[
+        0x80, 0, 0, 0, 0, 0x01, 0, 0, 0, 0x08, 0, 0, 0x30, 0, 0x02, 0x83, 0x06, 0, 0x03, 0, 0,
+    ];
+    // Both encodings of the second frame resolve to the same quantized
+    // symbols. No conversion to a left/right energy pair before prediction.
+    for (first, delta, absolute, middle, last) in [
+        (
+            COUPLED,
+            [
+                0, 0, 0, 0, 0, 0, 0x01, 0xe0, 0, 0, 0, 0, 0, 0, 0x18, 0, 0x0c, 0, 0,
+            ]
+            .as_slice(),
+            [
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0x08, 0, 0, 0x30, 0, 0x02, 0x83, 0x06, 0, 0x03, 0, 0,
+            ]
+            .as_slice(),
+            7,
+            -9,
+        ),
+        (
+            SEPARATE,
+            &[
+                0, 0, 0, 0, 0, 0x08, 0x3c, 0, 0, 0, 0, 0x03, 0, 0x01, 0x80, 0,
+            ],
+            &[
+                0, 0, 0, 0, 0, 0x08, 0, 0x01, 0, 0, 0x0a, 0x06, 0, 0x30, 0xc0, 0, 0x60, 0, 0,
+            ],
+            25,
+            -45,
+        ),
+    ] {
+        let mut d = decoder(PAIR);
+        let mut reference = decoder(PAIR);
+        assert_eq!(decode(&mut d, first), decode(&mut reference, first));
+        let actual = decode(&mut d, delta);
+        assert_eq!(actual, decode(&mut reference, absolute));
+        check(actual[804], 125);
+        check(actual[1397], middle);
+        check(actual[3929], last);
+        assert_eq!(decode(&mut d, first), decode(&mut reference, first));
+    }
+    // Balance 25 (fine step, reconstructed index 50) is above twice
+    // the pan midpoint but still fits the six-bit start value.
+    let first = decoder(PAIR)
+        .decode(Bytes::from_static(&[
+            0x80, 0, 0, 0, 0, 0x01, 0x80, 0x01, 0, 0, 0x0a, 0x0c, 0x80, 0x30, 0xc0, 0, 0x60, 0, 0,
+        ]))
+        .unwrap();
+    let energy = |i: usize| first.sbr[i].envelopes[0].energy[0];
+    assert_eq!(energy(0) / energy(1), 8192.);
+    check(first.pcm[1796], 79);
+    check(first.pcm[577], 1);
+}
+
+#[test]
 fn an_invalid_scale_cannot_commit_a_new_core_or_change_the_qmf_state() {
     let mut d = decoder(CONFIG);
     let mut reference = decoder(CONFIG);

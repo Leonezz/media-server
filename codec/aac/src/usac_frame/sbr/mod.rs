@@ -155,7 +155,9 @@ struct LastGrid {
 
 #[derive(Clone, Copy)]
 enum LastEnvelope {
-    Standard,
+    // Only the effective step matters for the next time difference.
+    // Keep the two sides separately, even when the current grid is shared.
+    Standard([Option<bool>; 2]),
     Pvc(Option<u8>),
 }
 
@@ -169,9 +171,12 @@ struct SbrContext<'a> {
 impl SbrPrefix {
     pub(super) fn history(&self) -> SbrHistory {
         let spectral = self.spectrum();
-        let grid = self.timing().and_then(|t| t.grids.first()).map(|g| {
+        let grid = self.timing().and_then(|t| {
+            let g = t.grids.first()?;
             let envelope = match g {
-                SbrGrid::Envelope(_) => LastEnvelope::Standard,
+                SbrGrid::Envelope(_) => LastEnvelope::Standard(
+                    [g, t.grids.get(1).unwrap_or(g)].map(|grid| grid.coarse(self.update)),
+                ),
                 SbrGrid::Pvc(_) => {
                     LastEnvelope::Pvc(spectral.and_then(|s| match s.payload.envelopes.first()? {
                         EnvelopeData::Pvc(pvc) => pvc.last_id(),
@@ -179,10 +184,10 @@ impl SbrPrefix {
                     }))
                 }
             };
-            LastGrid {
+            Some(LastGrid {
                 overhang: g.overhang(),
                 envelope,
-            }
+            })
         });
         SbrHistory {
             parameters: self.update.parameters(),

@@ -10,8 +10,8 @@ use super::{
 use crate::{
     decode::SbrReference,
     sbr::{
-        DifferentialCoding, DifferentialLayout, Harmonics, InverseFiltering, SbrScaleFactors,
-        ScaleKind, scale_order,
+        DifferentialCoding, DifferentialLayout, DifferentialStart, Harmonics, InverseFiltering,
+        SbrScaleFactors, ScaleKind, scale_order,
     },
 };
 
@@ -278,12 +278,21 @@ fn read_payload(
     }
     let mut flags = Vec::with_capacity(count);
     for (i, ch) in channels.iter().enumerate() {
+        // Keep the cold missing-header diagnosis. With a reference,
+        // a new SBR header starts frequency prediction anew. LD grids
+        // have a separate amplitude syntax from the FIXFIX exception.
+        let prior = previous(i);
+        let start = DifferentialStart::explicit(
+            header == SbrHeaderSource::InBand && prior.is_some(),
+            prior.map(|p| p.grid.coarse),
+            ch.grid.ld.is_none().then_some(ch.grid.coarse),
+        );
         flags.push(b.scope_indexed(f.sbr_dtdf, i as u32, |b| {
             DifferentialCoding::read(
                 b,
                 r,
                 DifferentialLayout::Envelopes(ch.grid.high.len()),
-                false,
+                start,
             )
         })?);
     }

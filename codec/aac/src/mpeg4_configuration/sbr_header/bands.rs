@@ -61,7 +61,7 @@ impl SbrHeader {
             start: self.bs_start_freq,
             stop: self.bs_stop_freq,
             crossover: self.bs_xover_band,
-            extra1: self.extra1,
+            extra1: self.extra1.unwrap_or_default(),
         }
     }
 }
@@ -114,7 +114,7 @@ pub(crate) struct BandParameters {
     pub start: u8,
     pub stop: u8,
     pub crossover: u8,
-    pub extra1: Option<BsHeaderExtra1>,
+    pub extra1: BsHeaderExtra1,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,11 +232,11 @@ impl BandMode {
         if k0 > self.max_crossover() {
             return Err(BandError::Start);
         }
-        let scale = p.extra1.map_or(2, |s| s.bs_freq_scale);
+        let scale = p.extra1.bs_freq_scale;
         if scale > 3 {
             return Err(BandError::Master);
         }
-        let alter = p.extra1.is_none_or(|s| s.bs_alter_scale);
+        let alter = p.extra1.bs_alter_scale;
         let quad = self == Self::Usac4To1;
         let steps = if scale == 0 {
             linear(k2 - k0, alter)
@@ -272,7 +272,7 @@ impl BandMode {
         }
         let mut low = vec![kx];
         low.extend(high.iter().skip(1 + high.len() % 2).step_by(2));
-        let density = p.extra1.map_or(2, |s| s.bs_noise_bands);
+        let density = p.extra1.bs_noise_bands;
         if density > 3 {
             return Err(BandError::Noise);
         }
@@ -428,7 +428,7 @@ mod tests {
             start,
             stop,
             crossover: 0,
-            extra1: None,
+            extra1: BsHeaderExtra1::default(),
         }
     }
 
@@ -461,20 +461,20 @@ mod tests {
         let quad = BandMode::Usac4To1;
         assert_eq!(quad.derive(48_000, params(15, 14)), Err(BandError::Start));
         let mut p = params(10, 11);
-        p.extra1 = Some(BsHeaderExtra1 {
+        p.extra1 = BsHeaderExtra1 {
             bs_freq_scale: 3,
             bs_alter_scale: true,
             bs_noise_bands: 1,
-        });
+        };
         p.crossover = 3; // Master borders start at 14, 15, 16, 18.
         assert_eq!(quad.derive(48_000, p), Err(BandError::Crossover));
         // A valid k0=3 with linear two-bin steps violates step <= k0 - 2.
         let mut p = params(0, 14);
-        p.extra1 = Some(BsHeaderExtra1 {
+        p.extra1 = BsHeaderExtra1 {
             bs_freq_scale: 0,
             bs_alter_scale: true,
             bs_noise_bands: 1,
-        });
+        };
         assert_eq!(quad.range(48_000, &p), Ok((3, 6)));
         assert_eq!(quad.derive(48_000, p), Err(BandError::Master));
         assert_eq!(quad.range(48_000, &params(0, 13)), Err(BandError::Range));
