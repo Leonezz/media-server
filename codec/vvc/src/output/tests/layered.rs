@@ -134,15 +134,7 @@ fn only_explicit_eob_releases_the_vtm_output_picture_lists() {
                     .pictures()
                     .map(|pu| (pu.layer_id().get(), pu.poc()))
                     .collect::<Vec<_>>();
-                for pu in order.observe_au(au, &ids).unwrap() {
-                    let batch = pu.batch;
-                    assert!(batch.discarded.is_empty());
-                    output.extend(batch.before);
-                    if batch.output == VvcPictureOutput::Immediate {
-                        output.push(pu.id);
-                    }
-                    output.extend(batch.after);
-                }
+                collect_displays(&mut output, order.observe_au(au, &ids).unwrap());
                 if !eob || i + 1 != aus.len() {
                     assert!(output.is_empty());
                 }
@@ -155,6 +147,57 @@ fn only_explicit_eob_releases_the_vtm_output_picture_lists() {
             }
         }
     }
+}
+
+fn collect_displays<T>(output: &mut Vec<T>, batches: Vec<VvcPictureOutputBatch<T>>) {
+    for pu in batches {
+        assert!(pu.batch.discarded.is_empty());
+        output.extend(pu.batch.before);
+        if pu.batch.output == VvcPictureOutput::Immediate {
+            output.push(pu.id);
+        }
+        output.extend(pu.batch.after);
+    }
+}
+
+#[test]
+fn capacity_is_checked_before_each_picture_even_inside_a_three_layer_au() {
+    // VTM 24, decoding order 0, 2, 1, 3. OLS 2 contains layers 0, 2 and
+    // 3, with only 2 and 3 output. Reorder limit 5 in both runs.
+    let point = VvcOperatingPoint::try_new(2, 0).unwrap();
+    let mut bytes = *include_bytes!("../../../tests/vtm-ilrp-chain-reordered.vvc");
+    let mut order = VvcLayeredOutputOrder::default();
+
+    // VPS dpb[1].dpb_max_dec_pic_buffering_minus1[0] at bits [350,355).
+    // Undo the one-bit capacity correction to the encoder's original 6.
+    bytes[44] ^= 0x20;
+    let short = projected_at(nals(&bytes), Some(point));
+    order.observe_au(&short[0], &[0, 1, 2]).unwrap();
+    order.observe_au(&short[1], &[3, 4, 5]).unwrap();
+    // §C.5.2.2: bumping POC 0 frees only its layer 2 buffer. Before
+    // storing POC 1 layer 3 the DPB is full again. Bumping layer 2
+    // of POC 1 frees no reference, forcing POC 2 out too early.
+    assert!(matches!(
+        order.observe_au(&short[2], &[6, 7, 8]),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "picture precedes a committed output"
+        })
+    ));
+    assert_eq!(order.retained_references().count(), 0);
+
+    bytes[44] ^= 0x20;
+    let mut units = nals(&bytes);
+    units.push(nal(VvcNaluType::EobNut, &[]));
+    let mut output = Vec::new();
+    for (i, au) in projected_at(units, Some(point)).iter().enumerate() {
+        let base = i * 3;
+        collect_displays(
+            &mut output,
+            order.observe_au(au, &[base, base + 1, base + 2]).unwrap(),
+        );
+    }
+    assert_eq!(output, [1, 2, 7, 8, 4, 5, 10, 11]);
+    assert_eq!(order.retained_references().count(), 0);
 }
 
 #[test]
