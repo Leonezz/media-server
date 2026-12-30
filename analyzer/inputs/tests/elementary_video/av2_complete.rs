@@ -728,12 +728,20 @@ fn second_ivf_record() -> analyzer_inputs::ExportRequest {
     .av2_annex_b(TrackId(0))
 }
 
+// §6.10.1 keeps this unrelated OPS 1 across a CLK. A suffix may
+// replace OPS 0 without restating the unused second point.
+fn with_other_point(tip: &[u8]) -> Vec<u8> {
+    let other = [8, 0x48, 9, 0, 0, 2, 0, 0x44, 0x40];
+    [&tip[..8], &other, &tip[8..86]].concat()
+}
+
 #[test]
 fn selected_annex_b_restarts_at_a_complete_physical_tu_and_keeps_the_original_end() {
     use analyzer_inputs::{ExportRange, export_sample_bytes};
     const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
     // Two CLKs, then a delta and TIP. Only M0 is selected.
     let raw = [&TIP[..86], TIP].concat();
+    let extra = with_other_point(TIP);
     let expected = [&TIP[..74], &TIP[86..100], &TIP[113..122]].concat();
     let options = complete()
         .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap());
@@ -751,6 +759,18 @@ fn selected_annex_b_restarts_at_a_complete_physical_tu_and_keeps_the_original_en
                 (2, &TIP[86..113]),
                 (3, &TIP[113..]),
             ]),
+            formats::IVF,
+            1,
+            FrameId(1),
+        ),
+        (
+            Bytes::from([extra.as_slice(), TIP].concat()),
+            formats::AV2_OBU,
+            7,
+            FrameId(11),
+        ),
+        (
+            ivf_records(&[(0, &extra), (1, TIP)]),
             formats::IVF,
             1,
             FrameId(1),
@@ -827,6 +847,107 @@ fn selected_annex_b_restarts_at_a_complete_physical_tu_and_keeps_the_original_en
 }
 
 #[test]
+fn selected_annex_b_suffix_restarts_each_present_stream_on_its_own_key() {
+    use analyzer_inputs::{ExportRange, export_sample_bytes};
+
+    // §7.3.1, §7.4.6. Both streams use the same MSDO and global OPS.
+    // Each restarts in its own TU before the next common P and TIP.
+    let both = include_bytes!("../../../../codec/av2/tests/data/avm-global-ops.obu");
+    let x0 = &both[..102];
+    let x1 = [&both[..27], &both[102..180]].concat();
+    let tail = [&both[180..194], &both[207..242], &both[250..]].concat();
+    let options = complete()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("31:1:0").unwrap());
+    // §7.3.2. Swap just the two sub_xlayer_id fields. AVM 1.0.0
+    // --num-streams=2 --all-layers --select-ops=1,0 yields the same
+    // per-stream pixels at cold entry as the tail of continuous playback.
+    let mut swapped0 = x0.to_vec();
+    swapped0[6] = 0x42;
+    swapped0[8] = 0;
+    let swapped1 = [&swapped0[..27], &x1[27..]].concat();
+    for (first, second, a, b) in [
+        (x0, &x1[..], &both[..90], &x1[..]),
+        (&x1, x0, &x1, &both[..90]),
+        (&swapped0, &swapped1, &swapped0[..90], &swapped1),
+    ] {
+        let suffix = [first, second, &both[180..]].concat();
+        let expected = [a, b, &tail].concat();
+        for (data, format, start) in [
+            (
+                Bytes::from([&both[..180], &suffix].concat()),
+                formats::AV2_OBU,
+                11,
+            ),
+            (
+                ivf_records(&[(0, &both[..180]), (1, &suffix)]),
+                formats::IVF,
+                1,
+            ),
+        ] {
+            let session = options
+                .open_source(ByteSource::from_bytes("staggered", data), format)
+                .unwrap();
+            let cut = ExportRange {
+                start_frame: start,
+                end_frame: session.frames.len() - 1,
+                snap_to_gop_idr: true,
+            };
+            let request = cut.av2_annex_b(TrackId(0));
+            assert_eq!(
+                session.export_plan(request).unwrap().total_bytes,
+                expected.len()
+            );
+            assert_eq!(
+                export_sample_bytes(&session, request).unwrap().as_ref(),
+                expected
+            );
+            assert!(session.export_plan(cut).is_err());
+        }
+    }
+    // Without a peer key the next shared TU still depends on the first
+    // pair. A swap *between* the two keys resets the same stream twice.
+    // Ending before the peer joins would leave a one-stream CMVS.
+    for suffix in [
+        x0.to_vec(),
+        [x0, &both[180..]].concat(),
+        [x0, &swapped1, &both[180..]].concat(),
+    ] {
+        let data = ivf_records(&[(0, &both[..180]), (1, &suffix)]);
+        let s = options
+            .open_source(ByteSource::from_bytes("missing peer", data), formats::IVF)
+            .unwrap();
+        let cut = second_ivf_record();
+        assert!(matches!(
+            s.export_plan(cut),
+            Err(AnalyzerError::InvalidRange(_))
+        ));
+        assert!(export_sample_bytes(&s, cut).is_err());
+    }
+
+    // X0 is absent at the cut. Its later CLK releases picture 2 from
+    // the excluded record, even though neither key reads an old reference.
+    let pending = include_bytes!("../../../../codec/av2/tests/data/avm-x-restart.obu");
+    let prefix = [&both[..27], &pending[11..544]].concat();
+    let data = ivf_records(&[(0, &prefix), (1, &x1), (2, x0)]);
+    let s = options
+        .open_source(ByteSource::from_bytes("late release", data), formats::IVF)
+        .unwrap();
+    assert_eq!(
+        s.presentation()
+            .displays_for_record(FrameId(2))
+            .next()
+            .unwrap()
+            .target,
+        Ok(PictureId(2))
+    );
+    let mut cut = second_ivf_record();
+    cut.range.end_frame = 2;
+    assert!(
+        matches!(s.export_plan(cut), Err(AnalyzerError::InvalidRange(reason)) if reason.contains("display"))
+    );
+}
+
+#[test]
 fn av2_selected_annex_b_preserves_prefixes_and_rejects_lossy_projections() {
     use analyzer_inputs::{ExportRange, export_sample_bytes};
     let tip = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
@@ -869,6 +990,15 @@ fn av2_selected_annex_b_preserves_prefixes_and_rejects_lossy_projections() {
             .map_or(0, |m| m.active.len())
     };
     assert_eq!([active(0), active(2), active(4)], [1, 0, 0]);
+    // A fresh OPS 0 permits a suffix despite the earlier OPS 1. Still
+    // compare the unfiltered metadata to catch the dropped cancellation.
+    let data = ivf_records(&[(0, &with_other_point(tip)), (1, &cancelled)]);
+    let selected = complete()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap())
+        .open_source(ByteSource::from_bytes("cancel", data), formats::IVF)
+        .unwrap();
+    assert!(matches!(selected.export_plan(second_ivf_record()),
+        Err(AnalyzerError::InvalidRange(reason)) if reason.contains("metadata")));
     assert!(
         deliver(cancelled, "0:0:0")
             .unwrap_err()

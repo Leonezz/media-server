@@ -10,7 +10,7 @@ use codec_av2::{
     },
     decode::ReconstructionHistory,
     frame::Av2FrameSources,
-    obu::Av2Obu,
+    obu::{Av2Obu, Av2ObuType},
 };
 use wire_codec::WireDecode;
 use yams_diagnostics::ResultExt;
@@ -100,18 +100,41 @@ pub(super) fn check_suffix(
     let &start = first.sub_units.first().ok_or_else(invalid)?;
     let key = index.for_unit(start).next().ok_or_else(invalid)?;
     let binding = index.av2_point_binding(start).ok_or_else(invalid)?;
-    if binding.replay_start != start
-        || key.group.start != start.0 as usize
-        || !matches!(
-            key.syntax,
-            FrameSyntax::Av2 {
-                access: Av2RandomAccess::Closed,
-                step: Av2DecodeStep::Restart,
-                ..
-            }
-        )
-    {
+    if key.group.start != start.0 as usize {
         return Err(invalid());
+    }
+    // A playback restart covers all active streams. §§7.3.1, 7.4.6 and
+    // AV2-ISOBMFF §3.3.5 allow the absent streams to join on later keys.
+    // Check the first retained instruction in each *present* X. Cold
+    // assembly still has to establish a closed entry from the full TU.
+    match key.syntax {
+        FrameSyntax::Av2 {
+            access: Av2RandomAccess::Closed,
+            step: Av2DecodeStep::Restart,
+            ..
+        } => {}
+        FrameSyntax::Av2 {
+            access: Av2RandomAccess::RequiresContext,
+            step: Av2DecodeStep::Continue,
+            ..
+        } if matches!(
+            index.requested_av2_operating_point(),
+            Some(Av2OperatingPoint::Global(_))
+        ) =>
+        {
+            let mut previous = None;
+            for instruction in index.for_unit(start) {
+                let FrameSyntax::Av2 { header, .. } = instruction.syntax else {
+                    return Err(invalid());
+                };
+                if previous.replace(header.xlayer_id()) != Some(header.xlayer_id())
+                    && header.obu_type != Av2ObuType::ClosedLoopKey
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        _ => return Err(invalid()),
     }
     // Only the exact sample description can supply earlier physical OBUs.
     // A moov at the end of the source can have larger byte offsets than mdat.
@@ -119,6 +142,12 @@ pub(super) fn check_suffix(
         id >= start
             || declaration.is_some_and(|d| session.sub_unit(id).is_some_and(|u| u.frame_id == d))
     };
+    // §6.10.1 allows unrelated OPS to persist across a CLK. The replay
+    // cursor conservatively keeps the whole bank; extraction requires the
+    // actual OPS and each instruction's resolved HLS and picture sources.
+    if !retained(binding.source) {
+        return Err(invalid());
+    }
     let graph = session.presentation();
     let records = session.track_frames(first.track_id);
     let begin = records.partition_point(|&id| id < first.id);

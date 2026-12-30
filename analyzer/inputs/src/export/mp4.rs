@@ -923,14 +923,18 @@ pub(super) fn plan(
         let (requested, last, _) = entries
             .within(range)
             .ok_or(AnalyzerError::InvalidTrackSelection)?;
-        // An explicit selection never widens a cut to borrow an earlier key.
-        let range = if point.is_some() {
+        // For an explicit point the requested suffix is either self-contained
+        // or rejected. The playback key and its preroll cover all streams,
+        // including an absent peer that will restart later (§3.3.5).
+        if point.is_some() {
             if entries.samples.last().map(|s| s.0) != Some(last) {
                 return Err(AnalyzerError::InvalidRange(
                     "AV2 layer extraction requires the end of the video track".into(),
                 ));
             }
-            if entries.samples.first().map(|s| s.0) != Some(requested) {
+            if entries.samples.first().map(|s| s.0) == Some(requested) {
+                check_av2_start(session, requested)?;
+            } else {
                 let (declaration, _) = av2_entry(session, requested)?;
                 super::av2::check_suffix(
                     session,
@@ -939,14 +943,12 @@ pub(super) fn plan(
                     checkpoint,
                 )?;
             }
-            output
         } else {
-            range
-        };
-        output.start_frame = match &linked {
-            Some(pair) => pair.start(session, entries, range, checkpoint)?,
-            None => entries.video_start(session, video, range, checkpoint)?,
-        };
+            output.start_frame = match &linked {
+                Some(pair) => pair.start(session, entries, range, checkpoint)?,
+                None => entries.video_start(session, video, range, checkpoint)?,
+            };
+        }
         let (first, ..) = entries
             .within(output)
             .ok_or(AnalyzerError::InvalidTrackSelection)?;
@@ -972,7 +974,9 @@ pub(super) fn plan(
         if let Some((id, group)) = check_av2_range(session, track, first, last)? {
             return Err(group_error(id, group));
         }
-        check_av2_start(session, first)?;
+        if point.is_none() {
+            check_av2_start(session, first)?;
+        }
         let (runs, _) = entries.av2_runs(first, last);
         let stream = Av2StreamPlan {
             evidence: Av2Evidence::select(session, runs, checkpoint)?,

@@ -661,12 +661,20 @@ fn selected_annex_b_suffix_uses_only_its_current_declaration_and_in_band_origins
     let bare = &TIP[42..86];
     let full = &TIP[2..86];
     let without_ops = [&TIP[2..8], &TIP[17..86]].concat();
+    // The first sample also declares OPS 1. The third redefines OPS 0
+    // and has no dependency on the other, still remembered point.
+    let extra = [
+        &TIP[2..8],
+        &[8, 0x48, 9, 0, 0, 2, 0, 0x44, 0x40],
+        &TIP[8..86],
+    ]
+    .concat();
     let expected = [&TIP[..74], &TIP[86..100], &TIP[113..122]].concat();
     for (entry, key, second, third, external) in [
         (config.clone(), bare, full, bare, true),
         (
             av2_entry(Au02, vec![7, 255]),
-            full,
+            &extra[..],
             &without_ops[..],
             full,
             false,
@@ -738,6 +746,41 @@ fn selected_annex_b_suffix_uses_only_its_current_declaration_and_in_band_origins
     assert_ne!(Some(current), s.mp4_av2_declaration(ids[0]));
     assert_eq!(s.export_plan(cut).unwrap().configurations(), &[current]);
     assert_eq!(export_sample_bytes(&s, cut).unwrap().as_ref(), &TIP[..74]);
+}
+
+#[test]
+fn selected_annex_b_suffix_checks_sparse_au02_keys_in_sample_order() {
+    // §3.3.5 concerns the layers present in the sample. Neither sparse
+    // key can discard the absent peer's history in continuous playback.
+    let x0 = &DUAL[2..102];
+    let x1 = [&DUAL[2..27], &DUAL[102..180]].concat();
+    for (first, second) in [(x0, &x1[..]), (&x1, x0)] {
+        let samples = [&DUAL[2..180], first, second, &DUAL[182..233], &DUAL[235..]];
+        let bytes = layered_bytes(av2_entry(Au02, vec![7, 255]), &samples, &[1, 2, 3], |_| {});
+        let s = open(&bytes, Some("31:1:0"), true).unwrap();
+        let ids = sample_ids(&s);
+        let mut cut = selected_stream(&s, TrackId(0));
+        cut.range.start_frame = ids[1].0 as usize;
+        let start = s.frame(ids[1]).unwrap().sub_units[0];
+        let binding = assemblies(&s).unwrap().av2_point_binding(start).unwrap();
+        assert!(binding.replay_start < start && binding.source >= start);
+        let plan = s.export_plan(cut).unwrap();
+        assert_eq!(plan.first_picture, Some(ids[1]));
+        assert_eq!(plan.output.start_frame, cut.range.start_frame);
+        let all = export_sample_bytes(&s, selected_stream(&s, TrackId(0))).unwrap();
+        let first_tu = [&DUAL[..90], &DUAL[102..180]].concat();
+        assert_eq!(
+            export_sample_bytes(&s, cut).unwrap().as_ref(),
+            all.strip_prefix(first_tu.as_slice()).unwrap()
+        );
+        // Starting one key later loses the other stream's actual producer.
+        cut.range.start_frame = ids[2].0 as usize;
+        assert!(matches!(
+            s.export_plan(cut),
+            Err(AnalyzerError::InvalidRange(_))
+        ));
+        assert!(export_sample_bytes(&s, cut).is_err());
+    }
 }
 
 #[test]
