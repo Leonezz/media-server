@@ -968,6 +968,31 @@ fn a_single_returning_channel_does_not_describe_the_whole_frame() {
 }
 
 #[test]
+fn active_tcx_does_not_hide_an_acelp_to_fd_transition() {
+    let asc = &[0xf9, 0x4c, 0x46, 0x20, 0x10, 0x02, 0x20, 0];
+    let mut first = MsbBitWriter::new();
+    first.write_bit(true);
+    zero_acelp(&mut first, AcelpStart::Initial);
+    first.write_bits(46, 0x0a44_0824_f1b6).unwrap(); // LONG_START
+    let mut second = MsbBitWriter::new();
+    second.write_bit(true);
+    returning_fd(&mut second);
+    second.write_bits(56, 0x008c_8b08_601f_b7f6).unwrap();
+    let s = file(&[(asc, &[&first.into_vec(), &second.into_vec()])]);
+    let audio = UsacDecoder::default().decode_audio(&s, FrameId(2)).unwrap();
+    let probe = audio.probe.unwrap();
+    assert!(
+        probe
+            .synthesis
+            .unwrap()
+            .transform
+            .contains("ACELP to inverse MDCT")
+    );
+    assert!(probe.regions[0].label.starts_with("USAC FD"));
+    assert!(probe.regions[1].label.starts_with("USAC TCX"));
+}
+
+#[test]
 fn sbr_summary_accounts_for_speech_and_transform_channels_together() {
     // Two single-channel elements with independent 2:1 SBR headers.
     let asc = &[
@@ -2482,6 +2507,60 @@ fn analysis_shows_stop_start_and_ends_short_overlap_before_zero_padding() {
             assert!(after.previous.is_none());
             assert_eq!(after.current.value as f32, output.samples[end]);
         }
+    }
+}
+
+#[test]
+fn a_mixed_pair_exposes_transform_windows_only_on_the_fd_side() {
+    let asc = &[0xf9, 0x4c, 0x46, 0x22, 0x04, 0];
+    // Same two channels in either order. The entire CPE is one source.
+    for (fd, au) in [
+        (
+            0,
+            [
+                0xaa, 0x46, 0x08, 0x24, 0xf1, 0xb6, 0x19, 0x16, 0x10, 0xc0, 0x3f, 0x6f, 0xec,
+            ],
+        ),
+        (
+            1,
+            [
+                0xc3, 0x22, 0xc2, 0x18, 0x07, 0xed, 0xfd, 0x94, 0x8c, 0x10, 0x49, 0xe3, 0x6c,
+            ],
+        ),
+    ] {
+        let stop = &[0x8e, 0x07, 0xda, 0x96, 0x00, 0x93, 0xc6, 0xda, 0xc2, 0xb0];
+        let s = file(&[(asc, &[&au, stop])]);
+        let output = UsacDecoder::default().decode_audio(&s, FrameId(1)).unwrap();
+        let probe = output.probe.as_ref().unwrap();
+        assert_eq!(probe.regions.len(), 2);
+        assert!(probe.regions[fd].label.starts_with("USAC FD"));
+        assert!(probe.regions[1 - fd].label.starts_with("USAC TCX"));
+        assert_eq!(probe.regions[0].sources, probe.regions[1].sources);
+        let analysis = output.analysis();
+        let window = |ch| analysis.region_page(Some(ch), Some(384), 0, 1).window;
+        assert!(window(1 - fd).is_none());
+        assert_eq!(
+            window(fd).unwrap().current.value as f32,
+            output.samples[2 * 384 + fd]
+        );
+
+        let next = UsacDecoder::default().decode_audio(&s, FrameId(2)).unwrap();
+        let next_probe = next.probe.as_ref().unwrap();
+        let window = next
+            .analysis()
+            .region_page(Some(fd), Some(480), 0, 1)
+            .window
+            .unwrap();
+        assert!(window.previous.is_some());
+        assert!(
+            next.analysis()
+                .region_page(Some(1 - fd), Some(480), 0, 1)
+                .window
+                .is_none()
+        );
+        let sources = &next_probe.regions[1 - fd].sources;
+        assert_eq!(sources.len(), 2);
+        assert_eq!(sources[1].bits, probe.regions[1 - fd].sources[0].bits);
     }
 }
 

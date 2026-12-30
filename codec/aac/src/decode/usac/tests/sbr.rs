@@ -393,6 +393,50 @@ fn coupled_prediction_checks_the_reconstructed_balance_domain() {
 }
 
 #[test]
+fn a_bad_right_balance_does_not_commit_a_mixed_pair_or_its_qmf_state() {
+    let config = &[0x1b, 0x10, 0x20, 0x59, 0];
+    // The left channel switches from LONG_START through TCX to
+    // LONG_STOP. The right channel keeps its FD overlap throughout.
+    let start = &[
+        0x85, 0x22, 0x04, 0x12, 0x78, 0xdb, 0x52, 0x00, 0x41, 0x27, 0x8d, 0xb0, 0x18, 0x00, 0x14,
+        0x80, 0x00, 0xd0, 0x96, 0x80, 0x3b, 0x20, 0x80, 0x10, 0x10, 0x00,
+    ];
+    let mixed = Bytes::from_static(&[
+        0xc3, 0x22, 0xc2, 0x18, 0x07, 0xed, 0xfd, 0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x06, 0x00,
+        0x04, 0x00, 0x00, 0x28, 0x18, 0x00, 0xc3, 0x00, 0x01, 0x80, 0x00,
+    ]);
+    let stop = &[
+        0x85, 0x26, 0x04, 0x12, 0x78, 0xdb, 0x52, 0x00, 0x41, 0x27, 0x8d, 0xb0, 0x18, 0x00, 0x14,
+        0x80, 0x00, 0xd0, 0x96, 0x80, 0x3b, 0x20, 0x80, 0x10, 0x10, 0x00,
+    ];
+    let mut d = decoder(config);
+    let mut control = decoder(config);
+    assert_eq!(decode(&mut d, start), decode(&mut control, start));
+
+    let mut invalid = mixed.to_vec();
+    // Absolute noise balance 26 is outside the reconstructed grid.
+    invalid[20..22].copy_from_slice(&[0x01, 0xa3]);
+    assert!(matches!(
+        d.decode(invalid.into()),
+        Err(DecodeError::SbrScale {
+            kind: SbrScaleKind::Noise,
+            channel: 1,
+            value: 26,
+            ..
+        })
+    ));
+    let selected = d.decode(mixed.clone()).unwrap();
+    assert_eq!(selected.pcm, control.decode_pcm(mixed).unwrap());
+    assert!(matches!(selected.channels[0].core, CoreEvidence::Lpd(_)));
+    assert!(matches!(selected.channels[1].core, CoreEvidence::Fd(_)));
+    assert_eq!(selected.sbr[0].bits, 103..208);
+    assert_eq!(selected.sbr[0].bits, selected.sbr[1].bits);
+    check(selected.pcm[2 * 1057], 1805);
+    check(selected.pcm[2 * 1057 + 1], 1754);
+    assert_eq!(decode(&mut d, stop), decode(&mut control, stop));
+}
+
+#[test]
 fn an_invalid_scale_cannot_commit_a_new_core_or_change_the_qmf_state() {
     let mut d = decoder(CONFIG);
     let mut reference = decoder(CONFIG);
