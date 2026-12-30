@@ -1,6 +1,7 @@
 //! ISO/IEC 23003-3:2020 Tables 56–61. The MPEG Surround payload starts at
 //! the next bit after eSBR. It has no separate length or byte alignment.
 mod parameters;
+mod prediction;
 mod tsd;
 pub use tsd::{TsdData, TsdPhase, TsdTransient};
 
@@ -8,7 +9,7 @@ use super::{AACCodecError, AACCodecResult, position};
 use crate::{
     codebook,
     mpeg4_configuration::usac_specific_config::{FrameLength, Mps212Config, TemporalShaping},
-    spatial::{Framing, Kind, ShapeData, Smoothing, SpatialInput, TemporalData},
+    spatial::{BandIndices, Framing, Kind, ShapeData, Smoothing, SpatialInput, TemporalData},
 };
 use parameters::ParameterLayout;
 pub use parameters::{
@@ -113,12 +114,43 @@ impl MpsFraming {
     }
 }
 
+/// Just the last set of each parameter, never entropy groups or AUs.
+#[derive(Clone, Default)]
+pub(super) struct MpsHistory {
+    cld: BandIndices,
+    icc: BandIndices,
+    ipd: BandIndices,
+}
+
 impl Mps212Data {
+    pub(super) fn history(&self, config: &Mps212Config) -> Option<MpsHistory> {
+        let bands = usize::from(config.bs_freq_res.bands());
+        let phase_bands = usize::from(config.phase_bands());
+        let last = |data: &MpsParameterData, kind, count| {
+            data.indices
+                .last()
+                .filter(|row| row.matches(kind, count))
+                .cloned()
+        };
+        Some(MpsHistory {
+            cld: last(&self.cld, Kind::Cld, bands)?,
+            icc: last(&self.icc, Kind::Icc, bands)?,
+            ipd: match &self.phase {
+                Some(phase) if config.bs_phase_coding => last(&phase.ipd, Kind::Ipd, phase_bands)?,
+                Some(_) => return None,
+                // An explicit phase-off frame resets IPD prediction.
+                None if config.bs_phase_coding => BandIndices::zeros(phase_bands),
+                None => BandIndices::MissingReference,
+            },
+        })
+    }
+
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
         config: &Mps212Config,
         length: FrameLength,
         independent: bool,
+        previous: Option<MpsHistory>,
         end: usize,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
@@ -137,20 +169,30 @@ impl Mps212Data {
         };
         let bs_independency_flag = independent || b.bit(f.bs_independency_flag)?;
         let layout = ParameterLayout {
-            count: framing.bs_param_slot.len(),
+            slots: &framing.bs_param_slot,
             independent: bs_independency_flag,
             residual: config.residual.is_some(),
         };
-        let mut data =
-            |field, kind| b.scope(field, |b| MpsParameterData::read(b, kind, bands, layout));
-        let cld = data(f.cld, Kind::Cld)?;
-        let icc = data(f.icc, Kind::Icc)?;
+        let previous = previous.unwrap_or_default();
+        let mut data = |field, kind, last| {
+            b.scope(field, |b| {
+                MpsParameterData::read(b, kind, bands, layout, last)
+            })
+        };
+        let cld = data(f.cld, Kind::Cld, &previous.cld)?;
+        let icc = data(f.icc, Kind::Icc, &previous.icc)?;
         let phase = if config.bs_phase_coding && b.bit(f.bs_phase_mode)? {
             Some(b.scope(f.phase, |b| {
                 let f = &MpsPhase::F;
                 let bs_opd_smoothing_mode = b.bit(f.bs_opd_smoothing_mode)?;
                 let ipd = b.scope(f.ipd, |b| {
-                    MpsParameterData::read(b, Kind::Ipd, config.phase_bands().into(), layout)
+                    MpsParameterData::read(
+                        b,
+                        Kind::Ipd,
+                        config.phase_bands().into(),
+                        layout,
+                        &previous.ipd,
+                    )
                 })?;
                 Ok::<_, AACCodecError>(MpsPhase {
                     bs_opd_smoothing_mode,
@@ -162,8 +204,8 @@ impl Mps212Data {
         };
         let mut smoothing = Vec::new();
         if config.bs_high_rate_mode {
-            smoothing.reserve(layout.count);
-            for i in 0..layout.count {
+            smoothing.reserve(layout.slots.len());
+            for i in 0..layout.slots.len() {
                 smoothing.push(b.scope_indexed(f.smoothing, i as u32, |b| {
                     Smoothing::read(b, &mut Usac, bands)
                 })?);

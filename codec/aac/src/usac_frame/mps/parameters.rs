@@ -2,19 +2,31 @@
 //! Keep differences in coding order even when no reference AU is available.
 use super::{AACCodecError, AACCodecResult, Usac};
 use crate::spatial::{
-    DataMode, Direction, Kind, Pcm, Quantizer, Scheme, SpatialInput, Stride, TimePairs, Vector,
+    BandIndices, DataMode, Direction, Kind, Pcm, Quantizer, Scheme, SpatialInput, Stride,
+    TimePairs, Vector,
 };
 use wire_codec::{InspectLabel, MsbBitCursor, WireSchema};
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="ec_data",spec=media_standards::ISO_23003_3_2020,syntax="Table 62",semantics="6.2.13.2")]
 #[wire_scope(set_mode, doc = "Mode in parameter-set order.")]
+#[wire_scope(resolved_set, doc = "One spatial parameter set in slot order.")]
+#[wire_scope(band, doc = "One full-resolution parameter band.")]
+#[wire_computed(index, doc = "Signed fine-scale index before dequantization.")]
+#[wire_computed(
+    missing_reference,
+    doc = "A required spatial predictor is unavailable."
+)]
 pub struct MpsParameterData {
     /// One mode per parameter set, before the grouped payloads.
     #[wire(values=DataMode, reference(spec=media_standards::ISO_23003_7_2022, clause="4.3.10.2.7",role=constraint))]
     pub bs_data_mode: Vec<DataMode>,
     /// Groups cover one or two New modes in order, skipping intervening modes.
     pub groups: Vec<MpsGroup>,
+    /// Fine-scale indices in slot order. Missing predictors do not erase
+    /// the entropy symbols or prevent later absolute sets from recovering.
+    #[wire(skip)]
+    pub indices: Vec<BandIndices>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -85,8 +97,8 @@ pub enum TimeReference {
 
 /// Restrictions shared by CLD, ICC and optional IPD in a single frame.
 #[derive(Clone, Copy)]
-pub(super) struct ParameterLayout {
-    pub(super) count: usize,
+pub(super) struct ParameterLayout<'a> {
+    pub(super) slots: &'a [u8],
     pub(super) independent: bool,
     pub(super) residual: bool,
 }
@@ -96,12 +108,14 @@ impl MpsParameterData {
         b: &mut impl MsbBitCursor,
         kind: Kind,
         bands: usize,
-        layout: ParameterLayout,
+        layout: ParameterLayout<'_>,
+        previous: &BandIndices,
     ) -> AACCodecResult<Self> {
         use DataMode::*;
         let f = &Self::F;
-        let mut modes = Vec::with_capacity(layout.count);
-        for i in 0..layout.count {
+        let count = layout.slots.len();
+        let mut modes = Vec::with_capacity(count);
+        for i in 0..count {
             modes.push(b.scope_indexed(f.set_mode, i as u32, |b| {
                 let mode = DataMode::read(b, &mut Usac, f.bs_data_mode)?;
                 if mode == New && bands == 0 {
@@ -112,7 +126,7 @@ impl MpsParameterData {
                         ),
                     ));
                 }
-                if (mode == Interpolate && (layout.residual || i + 1 == layout.count))
+                if (mode == Interpolate && (layout.residual || i + 1 == count))
                     || (layout.independent && i == 0 && matches!(mode, Keep | Interpolate))
                 {
                     return Err(b.field_error(
@@ -125,46 +139,72 @@ impl MpsParameterData {
                 Ok(mode)
             })?);
         }
-        // The pairing flag counts transmitted sets, not framing slots.
-        // For backwards prediction, an earlier Default set is already a
-        // reference even if it did not consume a coded group.
-        let mut coded = modes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &m)| (m == New).then_some(i));
+        // Only New modes consume a vector. Keep the second vector of a
+        // pair across intervening modes without using it as an early hold.
+        let mut pending = None;
         let mut groups = Vec::new();
-        while let Some(i) = coded.next() {
-            let allow_back = !layout.independent || i > 0;
-            groups.push(b.scope_indexed(f.groups, groups.len() as u32, |b| {
-                let field = MpsGroup::F.bs_data_pair;
-                let paired = b.bit(field)?;
-                if paired && coded.next().is_none() {
-                    return Err(b.field_error(
-                        field,
-                        AACCodecError::InvalidSyntax(
-                            "MPEG Surround pair lacks a second transmitted set",
-                        ),
-                    ));
+        let mut indices = Vec::with_capacity(count);
+        for (i, &mode) in modes.iter().enumerate() {
+            let last = indices.last().unwrap_or(previous);
+            let set = match mode {
+                Default => BandIndices::zeros(bands),
+                Keep | Interpolate => last.clone(),
+                New => {
+                    if let Some(second) = pending.take() {
+                        second
+                    } else {
+                        let allow_back = !layout.independent || i > 0;
+                        let group = b.scope_indexed(f.groups, groups.len() as u32, |b| {
+                            MpsGroup::read(b, kind, bands, allow_back, &modes[i + 1..])
+                        })?;
+                        // The bound applies to both vectors. Mark the completed
+                        // group, whose span is known only after leaving its scope.
+                        let (first, second) = group.resolve(kind, bands, last).map_err(|_| {
+                            b.field_error(
+                                f.groups,
+                                AACCodecError::InvalidSyntax(
+                                    "MPEG Surround parameter index outside quantizer",
+                                ),
+                            )
+                        })?;
+                        pending = second;
+                        groups.push(group);
+                        first
+                    }
                 }
-                MpsGroup::read_body(b, kind, bands, paired, allow_back)
-            })?);
+            };
+            indices.push(set);
+        }
+        super::prediction::interpolate(kind, &modes, layout.slots, previous, &mut indices);
+        for (i, set) in indices.iter().enumerate() {
+            b.scope_indexed(f.resolved_set, i as u32, |b| {
+                set.trace(b, f.band, f.index, f.missing_reference)
+            })?;
         }
         Ok(Self {
             bs_data_mode: modes,
             groups,
+            indices,
         })
     }
 }
 
 impl MpsGroup {
-    fn read_body(
+    fn read(
         b: &mut impl MsbBitCursor,
         kind: Kind,
         bands: usize,
-        paired: bool,
         allow_back: bool,
+        remaining: &[DataMode],
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
+        let paired = b.bit(f.bs_data_pair)?;
+        if paired && !remaining.contains(&DataMode::New) {
+            return Err(b.field_error(
+                f.bs_data_pair,
+                AACCodecError::InvalidSyntax("MPEG Surround pair lacks a second transmitted set"),
+            ));
+        }
         let bs_quant_coarse = b.bit(f.bs_quant_coarse)?;
         let bs_freq_res_stride = Stride::read(b, &mut Usac, f.bs_freq_res_stride)?;
         let n = bs_freq_res_stride.groups(bands);

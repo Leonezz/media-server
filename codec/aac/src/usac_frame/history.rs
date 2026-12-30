@@ -1,6 +1,7 @@
 //! Access-unit continuity is checked before looking up a channel.
 //! Never substitute the first channel for an unresolved second one.
 mod saved;
+use super::mps::MpsHistory;
 use super::sbr::SbrHistory;
 pub use saved::{SyntaxHistory, SynthesisHistory};
 
@@ -265,6 +266,24 @@ impl<'a> FrameContext<'a> {
             Reference::Saved(history) => history.slots.get(index)?.sbr.as_deref().cloned(),
             Reference::Parsed(frame) => match frame.elements.get(index)? {
                 FrameElement::Channel { sbr: Some(sbr), .. } => Some(sbr.history()),
+                _ => None,
+            },
+        }
+    }
+
+    pub(super) fn mps(self, index: usize) -> Option<MpsHistory> {
+        match self.previous? {
+            Reference::Saved(history) => history.slots.get(index)?.mps.as_deref().cloned(),
+            Reference::Parsed(frame) => match (
+                frame.elements.get(index)?,
+                self.config.elements().get(index)?,
+            ) {
+                (
+                    FrameElement::Channel {
+                        mps: Some(data), ..
+                    },
+                    Element::Pair(pair),
+                ) => data.history(pair.mps212_config.as_ref()?),
                 _ => None,
             },
         }

@@ -8,13 +8,12 @@ mod shaping;
 use super::{DecodeError, ExtensionPayload, Input};
 use crate::raw_data_block::low_delay::Spatial;
 pub use crate::spatial::{
-    DataMode, Direction, Framing, Pair, PairSequence, PairSymbol, Pcm, Scheme, ShapeRun, Single,
-    SmoothMode, Smoothing, Stride, TemporalData, Vector,
+    BandIndices, DataMode, Direction, Framing, Pair, PairSequence, PairSymbol, Pcm, Scheme,
+    ShapeRun, Single, SmoothMode, Smoothing, Stride, TemporalData, Vector,
 };
 use crate::spatial::{Kind, SpatialInput};
 pub use entropy::Differential;
 pub use parameters::{Encoding, Group, ParameterData};
-pub use prediction::BandIndices;
 pub(in crate::decode) use prediction::History;
 pub use shaping::FrameTail;
 use std::ops::Range;

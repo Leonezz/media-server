@@ -103,10 +103,7 @@ impl ParameterData {
             // first one and coincides with its left (held) endpoint.
             match modes[i] {
                 Default => {
-                    indices.push(BandIndices::Values {
-                        stride: Stride::All,
-                        bands: vec![0; bands].into_boxed_slice(),
-                    });
+                    indices.push(BandIndices::zeros(bands));
                     continue;
                 }
                 Keep | Interpolate => {
@@ -156,7 +153,9 @@ impl ParameterData {
             groups.push(group);
         }
         for (i, set) in indices.iter().enumerate() {
-            b.scope_indexed(f.resolved_set, i as u32, |b| set.trace(b))?;
+            b.scope_indexed(f.resolved_set, i as u32, |b| {
+                set.trace(b, f.band, f.index, f.missing_reference)
+            })?;
         }
         Ok(Self {
             bs_data_mode: modes,

@@ -30,9 +30,9 @@ pub use crate::sbr::{
     InverseFilterMode, InverseFiltering, NoiseBalance, NoiseLevel, SbrScaleFactors, SbrStart,
 };
 pub use crate::spatial::{
-    DataMode, Direction, Framing, Pair as MpsPair, PairSequence, PairSymbol, Pcm as MpsPcm, Scheme,
-    ShapeRun, Single as MpsSingle, SmoothMode, Smoothing, Stride, TemporalData, TimePairs,
-    Vector as MpsVector,
+    BandIndices, DataMode, Direction, Framing, Pair as MpsPair, PairSequence, PairSymbol,
+    Pcm as MpsPcm, Scheme, ShapeRun, Single as MpsSingle, SmoothMode, Smoothing, Stride,
+    TemporalData, TimePairs, Vector as MpsVector,
 };
 pub use crate::transform::{TransformShape, WindowSequence};
 use crate::{
@@ -246,6 +246,7 @@ impl UsacFrame {
                             config,
                             active.config.frame_length(),
                             usac_independency_flag,
+                            active.mps(index),
                             bits.end,
                         )
                         .map(Box::new)

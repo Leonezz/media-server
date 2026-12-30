@@ -1415,9 +1415,10 @@ and harmonic flags. A PVC vector replaces the ordinary envelopes. Its
 leading IDs remain unknown when their predecessor is unavailable.
 When the stereo configuration requires MPEG Surround, start Mps212Data
 at the first bit after the harmonics. CLD and ICC share the LD-MPS
-quantizers, Huffman vectors, direct indices and STP/GES syntax. Keep LD
-alignment, predictor reconstruction and rendering in the decoder. The USAC
-reader exposes coded values and resumes at the next bit without aligning.
+quantizers, Huffman vectors, direct indices, band expansion and STP/GES
+syntax. Each reader owns its references and set ordering. LD alignment
+and rendering stay in the decoder. USAC resumes at the next bit without
+aligning.
 With transient steering (TSD), retain the original position codeword and
 associate each phase with its selected time slot. The slot combinations
 are decoded in reverse order, while phases arrive in increasing time order.
@@ -1431,6 +1432,16 @@ Only new sets can be paired, even across omitted values. Frequency pairs
 use separate vectors. Time pairs share one codebook and, when either set
 uses frequency differences, two starting indices. Read the time reference
 before the low bits, then smoothing for every set before temporal shaping.
+
+Keep the entropy symbols in coding order. Resolve absolute indices in slot
+order and expose them as zero-bit fields under `resolved_set`. The compact
+history retains only the last fine-scale rows and their strides for the same
+configuration and element. An absent predictor leaves the affected row
+unresolved until an absolute set supplies a reference. A phase-off frame
+resets IPD to zero. Interpolation uses the two original endpoints in slot
+time and wraps phase across zero (ISO/IEC 23003-3:2020 §7.11.2.1).
+Replaying this history for inspection does not require spatial synthesis.
+
 Other extension families keep their declared payload spans.
 Fill and byte alignment are padding. An aligned AU can still contain opaque
 extensions. An extra full octet or malformed field damages only that sample.

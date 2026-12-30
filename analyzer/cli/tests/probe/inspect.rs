@@ -1073,6 +1073,47 @@ fn deep_usac_inspection_resolves_a_dependent_spectrum_at_its_original_offset() {
 
 #[cfg(feature = "deep-analysis")]
 #[test]
+fn deep_usac_inspection_recovers_held_spatial_bands_without_rendering_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usac-mps.m4a");
+    let asc = &[0xf9, 0x46, 0x43, 0x62, 0x04, 0x8b, 0x24, 0x40, 0, 0x80];
+    // A direct CLD 30 and coarse ICC 3, followed by two Keep modes.
+    let first = &[0x80, 0, 0, 0, 0, 1, 0xa0, 0, 0, 0, 0, 1, 0x9f, 0xdb, 0xf0][..];
+    let held = &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0x80][..];
+    let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, held])], None);
+    let at = source.windows(held.len()).rposition(|w| w == held).unwrap() * 8;
+    std::fs::write(&path, source).unwrap();
+    let report = json_status(
+        &[
+            "inspect",
+            path.to_str().unwrap(),
+            "--record",
+            "2",
+            "--layer",
+            "unit",
+            "--deep",
+            "--require-complete",
+        ],
+        0,
+    );
+    let rows = report["data"]["rows"].as_array().unwrap();
+    let field = |suffix: &str| {
+        rows.iter()
+            .find(|r| r["path"].as_str().is_some_and(|p| p.ends_with(suffix)))
+            .unwrap()
+    };
+    for (name, value, end) in [("cld", 15, 95), ("icc", 6, 97)] {
+        let mode = field(&format!("{name}.set_mode[0].bs_data_mode"));
+        assert_eq!(mode["span"]["media_bits"], json!([at + end - 2, at + end]));
+        let last = field(&format!("{name}.resolved_set[0].band[27].index"));
+        assert_eq!(last["value"], value);
+        assert_eq!(last["span"]["bits"], json!([end, end]));
+    }
+    assert!(!rows.iter().any(|r| r["name"] == "missing_reference"));
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
 fn deep_usac_inspection_checks_transitions_even_when_a_cold_read_aligns() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("usac-transition.m4a");

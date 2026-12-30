@@ -3,6 +3,9 @@
 mod books;
 mod entropy;
 mod parameters;
+mod prediction;
+pub use prediction::BandIndices;
+pub(crate) use prediction::{BandLayout, Prediction};
 mod temporal;
 
 pub use entropy::{Direction, Pair, PairSequence, PairSymbol, Scheme, Single, TimePairs, Vector};

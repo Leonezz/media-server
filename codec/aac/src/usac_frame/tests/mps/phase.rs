@@ -37,6 +37,10 @@ fn fine_phase_reads_low_bits_after_unsigned_differences_and_coarse_omits_them() 
             false, true, false, true, false, true, true, false, true, true
         ]]
     );
+    assert_eq!(
+        m.phase.as_ref().unwrap().ipd.indices[0].values().unwrap(),
+        [14, 13, 14, 9, 14, 7, 11, 6, 7, 5]
+    );
     span(&t, "bs_phase_mode", 99, 100);
     span(&t, "bs_opd_smoothing_mode", 100, 101);
     span(&t, "vectors[0].huff_part0", 109, 111);
@@ -101,6 +105,13 @@ fn temporal_differences_use_the_phase_lav_order_and_preserve_packed_escape_value
     span(&t, "bs_independency_flag", 92, 93);
     span(&t, "direction[0].diff_type", 106, 107);
     span(&t, "lav_idx", 108, 109);
+    // The preceding phase-off frame explicitly reset all phase predictors.
+    assert_eq!(
+        spatial(&frame).phase.as_ref().unwrap().ipd.indices[0]
+            .values()
+            .unwrap(),
+        [13, 7, 1, 12, 11, 8, 12, 10, 9, 15]
+    );
     span(&t, "escape_group[0].escape_pcm", 174, 178);
     span(&t, "lsb_set[0].lsb_band[9].bs_lsb", 223, 224);
     let config = UsacConfig::decode_exact(PHASE).unwrap();
