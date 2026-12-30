@@ -20,7 +20,7 @@ pub(in crate::decode) fn render_usac(
     frame: &UsacFrame,
     previous: &[Channel],
     core: &[f32],
-    evidence: bool,
+    evidence_inputs_back: Option<usize>,
 ) -> Result<Output, DecodeError> {
     let bank = match config.frame_length() {
         FrameLength::Sbr2To1 => qmf::Bank::Standard,
@@ -50,7 +50,7 @@ pub(in crate::decode) fn render_usac(
         // Only the LD grid uses a startup frame index.
         frame_index: 0,
     }
-    .render(previous, packets, core, evidence)
+    .render(previous, packets, core, evidence_inputs_back)
     .map_err(|super::NonFinite(channel)| DecodeError::NonFinite { channel })
 }
 
@@ -92,6 +92,8 @@ fn append_element(
     for (side, envelopes) in payload.envelopes.iter().enumerate() {
         // The balance channel shares timing and inverse filtering, but
         // retains its own differential predictors and sinusoidal flags.
+        let index = packets.len();
+        let prior = previous.get(index).and_then(|ch| ch.last.as_ref());
         let grid_index = if coupled { 0 } else { side };
         let (grid, rows) = match (&data.timing.grids[grid_index], envelopes) {
             (SbrGrid::Envelope(raw), EnvelopeData::Bands(rows))
@@ -111,13 +113,13 @@ fn append_element(
                     envelope,
                     payload.sinusoids[side].as_ref(),
                     bank,
+                    prior,
                     bit,
                 )?,
                 &[][..],
             ),
             _ => return Err(DecodeError::Layout),
         };
-        let index = packets.len();
         let mut packet = Packet::new(
             u8::try_from(index).map_err(|_| DecodeError::Layout)?,
             prefix.bits.clone(),
@@ -134,7 +136,6 @@ fn append_element(
             || vec![false; data.frequencies.grid(true).len() - 1],
             |s| s.harmonics.bs_add_harmonic.clone(),
         );
-        let prior = previous.get(index).and_then(|ch| ch.last.as_ref());
         let coding = |kind| Coding::new(packet.grid.coarse, coupled && side != 0, kind);
         packet.levels = reconstruct(
             coding(ScaleKind::Envelope),

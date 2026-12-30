@@ -88,6 +88,22 @@ impl Grid {
         self.borders.len() - 1
     }
 
+    /// Transposition follows t_E. The envelope borders are t_EPVC in
+    /// predictive mode, where adjustment stops at the nominal frame end.
+    pub(super) fn generation(&self) -> std::ops::Range<usize> {
+        match &self.coding {
+            EnvelopeCoding::Bands(_) => self.borders[0]..self.borders[self.count()],
+            EnvelopeCoding::Pvc(plan) => plan.generation.clone(),
+        }
+    }
+
+    pub(super) fn pvc(&self) -> Option<&pvc::Plan> {
+        match &self.coding {
+            EnvelopeCoding::Pvc(plan) => Some(plan),
+            EnvelopeCoding::Bands(_) => None,
+        }
+    }
+
     pub(super) fn source(&self, i: usize) -> EnvelopeSource {
         match &self.coding {
             EnvelopeCoding::Bands(bands) => EnvelopeSource::Bands {

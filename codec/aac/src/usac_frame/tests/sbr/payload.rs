@@ -314,6 +314,35 @@ fn pvc_distinguishes_a_missing_id_from_a_forbidden_continuation() {
 }
 
 #[test]
+fn an_ordinary_grid_must_resume_at_the_pvc_trailing_border() {
+    let config = &[0x1b, 0x08, 0x01, 0x59, 0];
+    let (previous, _) = checked(config, &[0x80, 0, 0x04, 0x16, 0x30, 0, 0x09, 0x90, 0x2c, 0]);
+    let (_, tree) = after(
+        config,
+        &previous,
+        &[0, 0, 0x02, 0, 0xb0, 0, 0x07, 0x80, 0, 0x70],
+    );
+    let lead = "sbr_grid[0].bs_var_bord_0";
+    span(&tree, lead, 34, 36);
+    // FIXFIX commits to zero at the class field. A VARFIX leading
+    // offset is only known after consuming the next two bits.
+    for (bytes, path, bit) in [
+        (
+            [0, 0, 0x02, 0, 0, 0, 0x3c, 0, 0x03, 0x80].as_slice(),
+            "sbr_grid[0].bs_frame_class",
+            32,
+        ),
+        (&[0, 0, 0x02, 0, 0x90, 0, 0x07, 0x80, 0, 0x70], lead, 34),
+    ] {
+        let t = rejected_after(config, &previous, bytes);
+        let node = t.find_by_path(path).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(t.diagnostics[0].node_id, node.id);
+        span(&t, path, bit, bit + 2);
+    }
+}
+
+#[test]
 fn pvc_sine_position_has_a_separate_presence_flag_and_no_start_code() {
     for (data, pos) in [
         (

@@ -143,6 +143,9 @@ struct Level {
     sine: f64,
 }
 
+// ISO/IEC 23003-3 §7.5.1.5 uses m relative to kx in G_Temp.
+// Keep the smoothing history in that domain across a PVC overhang,
+// where the crossover can move inside a single prediction frame.
 type Curve = [Level; 64];
 
 #[derive(Default, Clone)]
@@ -151,6 +154,7 @@ pub(super) struct Adjustment {
     noise_index: usize,
     phase: usize,
     tail: Vec<Row>,
+    tones: Tones,
     curves: Vec<Curve>,
     pvc: Option<Box<pvc::History>>,
 }
@@ -216,50 +220,72 @@ impl Adjustment {
         let slots = low.len() - bank.history();
         self.prepare(slots, packet, previous, frame_index);
         let mut rows = self.generate(low, bank, packet);
-        let signalled = signalled_tones(packet);
+        let generated = packet.grid.generation();
+        // A PVC tail has been transposed but has no gain yet. Only
+        // another PVC frame supplies predictions before the grid starts.
+        let overlap = pvc::Overlap::new(&packet.grid, previous);
+        if let Some(lead) = overlap {
+            let prefix = &mut rows[..lead.slots];
+            prefix.copy_from_slice(&self.tail);
+            if packet.grid.pvc().is_none() {
+                let kx = lead.packet.bands.range().start;
+                for row in prefix {
+                    row[kx..].fill(C::default());
+                }
+            }
+        }
         let (onset, previous_attack) = match &packet.grid.coding {
             EnvelopeCoding::Bands(_) => {
                 self.pvc = None;
                 let attack = previous.is_some_and(|p| p.grid.attack == Some(p.grid.count()));
-                (packet.grid.attack.unwrap_or(0), attack)
+                (Some(packet.grid.attack.unwrap_or(0)), attack)
             }
             EnvelopeCoding::Pvc(plan) => {
                 let bands = packet.bands.range();
                 if previous.is_none_or(|p| p.bands.range().start != bands.start) {
                     self.pvc = None;
                 }
-                packet.energy = plan.predict(&mut self.pvc, low, bank, bands);
-                (plan.onset.unwrap_or(packet.energy.len()), false)
+                packet.energy = plan.predict(&mut self.pvc, low, bank, bands, overlap);
+                (plan.onset, false)
             }
         };
-        let carried = if onset > 0 && signalled != 0 {
-            signalled & previous.map_or(0, signalled_tones)
-        } else {
-            0
-        };
+        let tones = Tones::new(packet, previous, onset);
         for (i, borders) in packet.grid.borders.windows(2).enumerate() {
             let time = borders[0]..borders[1];
             let attack = packet.grid.attack == Some(i) || (i == 0 && previous_attack);
-            let tones = if i < onset { carried } else { signalled };
-            let levels = levels(&rows[time.clone()], packet, i, tones, attack);
-            let smooth = packet.settings.extra2.is_some_and(|s| !s.bs_smoothing_mode);
+            let (controls, index, active) =
+                if let Some(lead) = overlap.filter(|o| time.start < o.slots) {
+                    let count = lead.packet.grid.count();
+                    (lead.packet, count - 1, self.tones.at(count + i))
+                } else {
+                    (&*packet, i, tones.at(i))
+                };
+            let levels = levels(
+                &rows[time.clone()],
+                controls,
+                index,
+                &packet.energy[i],
+                active,
+                attack,
+            );
+            let smooth = controls
+                .settings
+                .extra2
+                .is_some_and(|s| !s.bs_smoothing_mode);
             let interval = &mut rows[time];
-            let bands = packet.bands.range();
+            let bands = controls.bands.range();
             self.apply_gain_and_noise(interval, &levels, bands.clone(), attack, smooth);
             if let Some(mode) = packet.grid.source(i).inter_tes() {
                 inter_tes(interval, bands.clone(), mode);
             }
             self.add_tones(interval, &levels, bands);
         }
-        // Variable grids can extend into the next block by six rows
-        // (twelve at 4:1). Preserve them across a header change.
-        rows[..self.tail.len()].copy_from_slice(&self.tail);
-        let end = *packet
-            .grid
-            .borders
-            .last()
-            .expect("grid with two or more borders");
-        self.tail = rows[slots..end].to_vec();
+        // A conventional predecessor already adjusted its trailing rows.
+        if overlap.is_none() {
+            rows[..self.tail.len()].copy_from_slice(&self.tail);
+        }
+        self.tones = tones;
+        self.tail = rows[slots..generated.end].to_vec();
         rows
     }
 
@@ -270,7 +296,7 @@ impl Adjustment {
             row[start..].fill(C::default());
         }
         let mut predictors = [None; 32];
-        let time = p.grid.borders[0]..p.grid.borders[p.grid.count()];
+        let time = p.grid.generation();
         let gains = p.settings.preprocessing.then(|| {
             let k0 = usize::from(p.bands.frequencies().master()[0]);
             pre_gains(&rows[time.clone()], k0, bank)
@@ -314,18 +340,18 @@ impl Adjustment {
             self.curves.resize(4, *levels);
         }
         for row in rows {
-            for k in bands.clone() {
+            for (m, k) in bands.clone().enumerate() {
                 let Level {
                     mut gain,
                     mut noise,
                     sine,
-                } = levels[k];
+                } = levels[m];
                 if smooth && !attack {
                     gain *= WEIGHTS[0];
                     noise *= WEIGHTS[0];
                     for (prev, &weight) in self.curves.iter().zip(&WEIGHTS[1..]) {
-                        gain += weight * prev[k].gain;
-                        noise += weight * prev[k].noise;
+                        gain += weight * prev[m].gain;
+                        noise += weight * prev[m].noise;
                     }
                 }
                 row[k] *= gain;
@@ -341,8 +367,8 @@ impl Adjustment {
     }
 
     fn add_tones(&mut self, rows: &mut [Row], levels: &Curve, bands: Range<usize>) {
-        for k in bands {
-            let sine = levels[k].sine;
+        for (m, k) in bands.enumerate() {
+            let sine = levels[m].sine;
             if sine == 0. {
                 continue;
             }
@@ -357,6 +383,39 @@ impl Adjustment {
             }
         }
         self.phase = (self.phase + rows.len()) & 3;
+    }
+}
+
+// A PVC tone can start in this frame's transposed tail. Keep the
+// decision in the previous grid's time domain until those rows play.
+#[derive(Clone, Copy, Default)]
+struct Tones {
+    signalled: u64,
+    carried: u64,
+    onset: Option<usize>,
+}
+
+impl Tones {
+    fn new(packet: &Packet, previous: Option<&Packet>, onset: Option<usize>) -> Self {
+        let signalled = signalled_tones(packet);
+        let carried = if onset != Some(0) && signalled != 0 {
+            signalled & previous.map_or(0, signalled_tones)
+        } else {
+            0
+        };
+        Self {
+            signalled,
+            carried,
+            onset,
+        }
+    }
+
+    fn at(self, index: usize) -> u64 {
+        if self.onset.is_some_and(|start| index >= start) {
+            self.signalled
+        } else {
+            self.carried
+        }
     }
 }
 
@@ -413,24 +472,25 @@ fn inter_tes(rows: &mut [Row], bands: Range<usize>, mode: InterTesMode) {
     }
 }
 
-fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve {
+fn levels(rows: &[Row], p: &Packet, i: usize, energy: &[f64], tones: u64, attack: bool) -> Curve {
     let mut target = [0.; 64];
     let mut measured = [0.; 64];
     let mut result = [Level::default(); 64];
+    let kx = p.bands.range().start;
     for k in p.bands.range() {
         measured[k] = rows.iter().map(|row| row[k].norm_sqr()).sum::<f64>() / rows.len() as f64;
     }
-    let noise = &p.noise[usize::from(i >= p.grid.middle)];
+    let noise = p.noise_floor(i);
     let grid = p.bands.frequencies().grid(p.grid.high(i));
     // PVC predicts one target per QMF bin. The transmitted low-resolution
     // grid still governs tone mapping and frequency averaging.
     match p.grid.coding {
         EnvelopeCoding::Bands(_) => {
-            for (bounds, &energy) in grid.windows(2).zip(&p.energy[i]) {
+            for (bounds, &energy) in grid.windows(2).zip(energy) {
                 target[bounds[0] as usize..bounds[1] as usize].fill(energy);
             }
         }
-        EnvelopeCoding::Pvc(_) => target[p.bands.range()].copy_from_slice(&p.energy[i]),
+        EnvelopeCoding::Pvc(_) => target[p.bands.range()].copy_from_slice(energy),
     }
     for bounds in grid.windows(2) {
         let k = bounds[0] as usize..bounds[1] as usize;
@@ -456,7 +516,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
             } else {
                 signal
             };
-            result[j] = Level {
+            result[j - kx] = Level {
                 gain: (adjusted / (1. + measured[j])).sqrt(),
                 noise: residual.sqrt(),
                 sine: if tones & (1 << j) != 0 {
@@ -476,7 +536,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
         let limit = ((power / raw).sqrt() * ceiling).min(1e5);
         let mut delivered = 1e-12;
         for k in range.clone() {
-            let v = &mut result[k];
+            let v = &mut result[k - kx];
             if v.gain > limit {
                 v.noise *= limit / v.gain;
                 v.gain = limit;
@@ -487,7 +547,7 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
             }
         }
         let boost = (power / delivered).sqrt().min(1.584893192);
-        for v in &mut result[range] {
+        for v in &mut result[range.start - kx..range.end - kx] {
             v.gain *= boost;
             v.noise *= boost;
             v.sine *= boost;

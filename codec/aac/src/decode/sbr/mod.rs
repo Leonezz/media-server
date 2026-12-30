@@ -17,7 +17,7 @@ use crate::mpeg4_configuration::sbr_header::{BandParameters, BsHeaderExtra2, Sbr
 use crate::sbr::InverseFilterMode;
 use crate::usac_frame::InterTesMode;
 
-use super::{DecodeError, qmf, syntax::Input};
+use super::{DecodeError, WindowInput, qmf, syntax::Input};
 pub use grid::LowDelayGrid;
 use grid::{EnvelopeCoding, Grid};
 pub use ps::{PsEnvelope, PsEvidence};
@@ -95,6 +95,27 @@ pub enum SbrHeaderSource {
     PreviousFrame,
 }
 
+/// QMF rows whose generation started in the preceding PVC frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PvcOverlap {
+    pub slots: usize,
+    pub input: WindowInput,
+    pub signal: PvcSignal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PvcSignal {
+    /// Current predictions combined with the preceding controls.
+    Predicted {
+        high_bands: Vec<u8>,
+        low_bands: Vec<u8>,
+        noise_bands: Vec<u8>,
+        harmonic: Vec<bool>,
+    },
+    /// The next conventional envelope starts after these rows.
+    LowOnly { kx: u8 },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SbrEvidence {
     pub channel: u8,
@@ -110,6 +131,7 @@ pub struct SbrEvidence {
     pub high_bands: Vec<u8>,
     pub low_bands: Vec<u8>,
     pub noise_bands: Vec<u8>,
+    pub pvc_overlap: Option<PvcOverlap>,
     pub envelopes: Vec<Envelope>,
     pub inverse_filter: Vec<InverseFilterMode>,
     pub harmonic: Vec<bool>,
@@ -202,8 +224,42 @@ impl Packet {
         }
     }
 
-    pub(super) fn evidence(&self, frame_slots: usize) -> SbrEvidence {
+    // One source for noise selection in the renderer and probe.
+    fn noise_floor(&self, i: usize) -> &[f64] {
+        &self.noise[usize::from(i >= self.grid.middle)]
+    }
+
+    pub(super) fn evidence(
+        &self,
+        frame_slots: usize,
+        previous: Option<(&Self, usize)>,
+    ) -> SbrEvidence {
+        let overlap = previous.and_then(|(packet, inputs_back)| {
+            pvc::Overlap::new(&self.grid, Some(packet)).map(|o| (o, inputs_back))
+        });
         SbrEvidence {
+            pvc_overlap: overlap.map(|(o, inputs_back)| {
+                let frequencies = o.packet.bands.frequencies();
+                PvcOverlap {
+                    slots: o.slots,
+                    input: WindowInput {
+                        inputs_back,
+                        bits: o.packet.bits.clone(),
+                    },
+                    signal: if self.grid.pvc().is_some() {
+                        PvcSignal::Predicted {
+                            high_bands: frequencies.grid(true).to_vec(),
+                            low_bands: frequencies.grid(false).to_vec(),
+                            noise_bands: frequencies.noise_borders().to_vec(),
+                            harmonic: o.packet.harmonics.clone(),
+                        }
+                    } else {
+                        PvcSignal::LowOnly {
+                            kx: frequencies.grid(true)[0],
+                        }
+                    },
+                }
+            }),
             frame_slots,
             channel: self.channel,
             bits: self.bits.clone(),
@@ -223,10 +279,15 @@ impl Packet {
                     slots: self.grid.borders[i]..self.grid.borders[i + 1],
                     source: self.grid.source(i),
                     energy: values.iter().map(|&x| x as f32).collect(),
-                    noise: self.noise[usize::from(i >= self.grid.middle)]
-                        .iter()
-                        .map(|&x| x as f32)
-                        .collect(),
+                    noise: match overlap {
+                        Some((o, _)) if self.grid.borders[i] < o.slots => {
+                            o.packet.noise_floor(o.packet.grid.count() - 1)
+                        }
+                        _ => self.noise_floor(i),
+                    }
+                    .iter()
+                    .map(|&x| x as f32)
+                    .collect(),
                 })
                 .collect(),
             inverse_filter: self.invf.clone(),
@@ -468,7 +529,8 @@ pub(super) fn render(
         mode,
         frame_index,
     }
-    .render(previous, packets, core, evidence)
+    // AAC and ELD measurements only address the current input.
+    .render(previous, packets, core, evidence.then_some(0))
     .map_err(|NonFinite(channel)| DecodeError::NonFinite {
         channel: channel as u8,
     })
@@ -497,7 +559,9 @@ impl Synthesis {
         previous: &[Channel],
         packets: Vec<Packet>,
         core: &[f32],
-        evidence: bool,
+        // None skips measurements. On a cold USAC pre-roll the preceding
+        // frame is embedded in this input, so its distance is zero.
+        evidence_inputs_back: Option<usize>,
     ) -> Result<Output, NonFinite> {
         let Self {
             channels,
@@ -521,8 +585,9 @@ impl Synthesis {
             let rows = next.subbands(old, core, channels, i, bank, frame_index);
             // PVC obtains target energies from the actual analysis samples.
             if let Some(p) = &mut next.last {
-                if evidence {
-                    output.evidence.push(p.evidence(slots));
+                if let Some(inputs_back) = evidence_inputs_back {
+                    let prior = old.and_then(|c| c.last.as_ref()).map(|p| (p, inputs_back));
+                    output.evidence.push(p.evidence(slots, prior));
                 }
                 // Only quantized levels and the grouped PVC history are
                 // predictors. Release per-bin targets before retaining the AU.

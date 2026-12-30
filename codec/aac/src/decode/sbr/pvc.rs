@@ -4,7 +4,7 @@
 mod books;
 
 use super::{
-    EnvelopeCoding, EnvelopeSource, Grid,
+    EnvelopeCoding, EnvelopeSource, Grid, Packet,
     qmf::{Bank, Row},
 };
 use crate::{
@@ -85,7 +85,26 @@ pub(super) struct Plan {
     weights: &'static [f64],
     ids: [u8; SLOTS],
     first: usize,
+    pub(super) generation: Range<usize>,
+    /// Slot relative to the first prediction, possibly in the next AU.
     pub(super) onset: Option<usize>,
+}
+
+/// §§7.5.1.4–5. The previous PVC frame owns the leading rows before
+/// t_E(0). Only a PVC successor has target energies on those rows.
+/// QMF row numbers are relative to the current frame.
+#[derive(Clone, Copy)]
+pub(super) struct Overlap<'a> {
+    pub(super) packet: &'a Packet,
+    pub(super) slots: usize,
+}
+
+impl<'a> Overlap<'a> {
+    pub(super) fn new(grid: &Grid, previous: Option<&'a Packet>) -> Option<Self> {
+        let slots = grid.generation().start;
+        let packet = previous?;
+        (slots != 0 && packet.grid.pvc().is_some()).then_some(Self { packet, slots })
+    }
 }
 
 impl Plan {
@@ -95,11 +114,9 @@ impl Plan {
         envelope: &PvcEnvelope,
         tones: Option<&SbrSinusoids>,
         bank: Bank,
+        previous: Option<&Packet>,
         bit: usize,
     ) -> Result<Grid, DecodeError> {
-        if timing.bs_var_len_hf != crate::usac_frame::PvcLength::Zero {
-            return Err(DecodeError::Layout);
-        }
         // Table 103. Switching window or model does not reset the history.
         static W16: LazyLock<[f64; 16]> = LazyLock::new(window);
         static W12: LazyLock<[f64; 12]> = LazyLock::new(window);
@@ -116,9 +133,16 @@ impl Plan {
         for (slot, id) in ids.iter_mut().zip(envelope.ids()) {
             *slot = id.ok_or(DecodeError::MissingHistory { bit })?;
         }
-        // t_EPVC starts after the already adjusted tail when entering
-        // PVC from ordinary SBR. A fresh filterbank has no such tail.
-        let first = usize::from(timing.start.unwrap_or(0));
+        // t_E follows the preceding trailing border. t_EPVC starts at
+        // zero unless conventional SBR already adjusted the leading rows.
+        let start = usize::from(timing.start.unwrap_or(0));
+        let rate = bank.envelope_rate();
+        let generation = start * rate..usize::from(timing.end()) * rate;
+        let first = if previous.and_then(|p| p.grid.pvc()).is_some() {
+            0
+        } else {
+            start
+        };
         let split = match timing.bs_noise_position {
             0 => SLOTS,
             v => usize::from(v),
@@ -126,16 +150,17 @@ impl Plan {
         let onset = tones
             .and_then(|t| t.bs_sinusoidal_position)
             .map(usize::from)
-            .filter(|&t| t < SLOTS)
+            .filter(|&t| t < usize::from(timing.end()))
             .map(|t| t - first);
         Ok(Grid {
             ld: None,
-            borders: (first..=SLOTS).map(|t| t * bank.envelope_rate()).collect(),
+            borders: (first..=SLOTS).map(|t| t * rate).collect(),
             coding: EnvelopeCoding::Pvc(Self {
                 predictor,
                 weights,
                 ids,
                 first,
+                generation,
                 onset,
             }),
             coarse: false,
@@ -158,18 +183,25 @@ impl Plan {
         low: &[Row],
         bank: Bank,
         bands: Range<usize>,
+        overlap: Option<Overlap<'_>>,
     ) -> Vec<Vec<f64>> {
         let rate = bank.envelope_rate();
+        let kx = bands.start;
         let mut energies = Vec::with_capacity(SLOTS - self.first);
         for t in self.first..SLOTS {
             let start = 2 + t * rate;
-            let current = grouped(&low[start..start + rate], bands.start);
+            let current = grouped(&low[start..start + rate], kx);
             let state = history.get_or_insert_with(|| Box::new(History([current; SLOTS])));
             let smoothed = state.push(current, self.weights);
             let id = self.ids[t];
+            // The current vector also supplies the targets on a
+            // carried grid. Expand it to the width used by those rows.
+            let width = overlap
+                .filter(|o| t * rate < o.slots)
+                .map_or(bands.len(), |o| o.packet.bands.range().len());
             energies.push(match self.predictor {
-                PvcModel::EightGroups => books::MODE_1.predict(id, smoothed, rate, bands.len()),
-                PvcModel::SixGroups => books::MODE_2.predict(id, smoothed, rate, bands.len()),
+                PvcModel::EightGroups => books::MODE_1.predict(id, smoothed, rate, width),
+                PvcModel::SixGroups => books::MODE_2.predict(id, smoothed, rate, width),
             });
         }
         energies

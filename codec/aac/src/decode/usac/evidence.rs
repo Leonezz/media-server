@@ -78,7 +78,7 @@ impl Decoder {
 pub(super) struct Capture {
     pub(super) sbr: Vec<SbrEvidence>,
     channels: Vec<ChannelEvidence>,
-    inputs_back: usize,
+    pub(super) inputs_back: usize,
 }
 
 impl Capture {

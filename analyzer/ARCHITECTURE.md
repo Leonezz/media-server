@@ -1451,17 +1451,29 @@ conventional patching. Each affected channel retains its overlapped
 block until the next successful decode. Startup
 without pre-roll feeds silence to the low bands. Current SBR envelopes,
 tones and noise still drive the high bands.
-For a single-channel element with a fixed trailing border, PVC modes 1
-and 2 predict each slot's QMF energies from the channel's low-band
+For a single-channel element, PVC modes 1 and 2 predict each slot's
+QMF energies from the channel's low-band
 history. Resolve vector reuse in the syntax reader. Update the power
 history only in the analysis path, resetting it when the crossover changes
 or conventional envelopes intervene. The probe reports the effective ID,
 smoothing length and per-bin targets on the output clock. Preserve any
-adjusted leading overlap from conventional SBR. PVC updates noise but leaves
+adjusted leading overlap from conventional SBR. In PVC, transposition
+follows `t_E` and can extend one to three slots beyond the nominal frame.
+Gain adjustment follows `t_EPVC` and stops at the nominal end. Successive
+PVC frames use the new predictions on those retained rows with the previous
+frequency grid, final noise floor and sinusoid timing. The probe maps both
+inputs, including a predecessor embedded in the same physical sample.
+Index smoothed gains and noise relative to the high-band start, so a
+crossover change within a prediction frame retains the same smoothing
+coordinates. The first ordinary grid after PVC must resume at the
+preceding trailing border. Until that point neither frame supplies
+high-band targets. Synthesize only the retained low bands and show
+this interval separately from the new grid in the probe.
+PVC updates noise but leaves
 the last transmitted envelope levels intact. A channel that can switch
 models retains those levels by high-resolution band index until ordinary
-envelopes replace them or the decoder resets. Reject a variable PVC
-end border or active harmonic transposition before publishing PCM.
+envelopes replace them or the decoder resets. Reject active harmonic
+transposition before publishing PCM.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
 reader. The index marks complete, independent FD pre-roll points. Ingestion
 requires increasing presentation timestamps at the same microsecond

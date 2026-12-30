@@ -2,8 +2,8 @@
 //! path. Syntax inspection can use these without linking the filterbank.
 use super::{
     ChannelPrefix, CoreElement, CoreMode, Extension, FdChannel, FrameContext, FrameElement,
-    FrameEnd, Patching, PvcLength, SbrChannels, SbrGrid, SbrPrefix, SecondChannel, UsacConfig,
-    UsacFrame, extension::PreRoll,
+    FrameEnd, Patching, SbrChannels, SbrPrefix, SecondChannel, UsacConfig, UsacFrame,
+    extension::PreRoll,
 };
 use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType, StereoConfig};
 use thiserror::Error;
@@ -21,8 +21,6 @@ pub enum UnsupportedTool {
     ConfigurationChange,
     #[error("pre-roll crossfade")]
     Crossfade,
-    #[error("predictive vector coding with a trailing variable border")]
-    PvcVariableBorder,
     #[error("harmonic SBR transposition")]
     HarmonicSbr,
     #[error("more than {limit} conventional SBR patches")]
@@ -62,7 +60,6 @@ impl Diagnostic for SynthesisLimit {
                     UnsupportedTool::FragmentedPreRoll => "fragmented_pre_roll",
                     UnsupportedTool::ConfigurationChange => "configuration_change",
                     UnsupportedTool::Crossfade => "crossfade",
-                    UnsupportedTool::PvcVariableBorder => "pvc_variable_border",
                     UnsupportedTool::HarmonicSbr => "harmonic_sbr",
                     UnsupportedTool::SbrPatchCount { limit } => {
                         return Some(reason!("aac.usac.sbr_patch_limit", bit, limit));
@@ -132,14 +129,6 @@ impl SbrPrefix {
                 | SbrChannels::Separate([Patching::Harmonic(_), _] | [_, Patching::Harmonic(_)])
         ) {
             return Some(UnsupportedTool::HarmonicSbr);
-        }
-        if self.timing().is_some_and(|timing| {
-            timing
-                .grids
-                .iter()
-                .any(|grid| matches!(grid, SbrGrid::Pvc(p) if p.bs_var_len_hf != PvcLength::Zero))
-        }) {
-            return Some(UnsupportedTool::PvcVariableBorder);
         }
         self.spectrum()?
             .frequencies
