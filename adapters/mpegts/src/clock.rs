@@ -1,11 +1,15 @@
 //! 33-bit 90 kHz PTS/DTS modular unwrapping, signed B-frame CTS preservation,
 //! and 27 MHz PCR conversions.
 
+use codec_vvc::{
+    VvcAccessUnit, VvcCodecError,
+    access::{VvcHrdClock, VvcHrdTime},
+};
 use mpegts_formats::{PCR_TICKS_27MHZ_MOD, Pcr, Timestamp33};
 
 use crate::errors::{MpegTsAdapterError, MpegTsAdapterResult};
 
-use mpeg2_formats::{MODULO_33, TIMESCALE, signed_mod33_diff};
+use mpeg2_formats::{HALF_MODULO_33, MODULO_33, TIMESCALE, ns_to_ticks_mod33, signed_mod33_diff};
 pub const PCR_TIMESCALE: u64 = 27_000_000;
 const SUB_SAMPLE_TOLERANCE_TICKS: i128 = 90; // 1 ms at 90 kHz
 const MAX_NEGATIVE_PREROLL_TICKS: i128 = 2 * TIMESCALE as i128; // 2 s at 90 kHz
@@ -32,6 +36,200 @@ pub fn ticks_to_ns_u64(rel_ticks: i128) -> MpegTsAdapterResult<u64> {
         return Ok(0);
     }
     mpeg2_formats::nonnegative_ticks_to_ns(rel_ticks).ok_or(MpegTsAdapterError::TimestampOutOfRange)
+}
+
+/// H.222.0 §2.4.3.7 timestamps the *nominal* removal and output.
+/// H.266 (1608) may shift the decoder's actual removal, and hence
+/// (1610)'s output, by the same number of ClockTicks for this AU.
+#[derive(Clone, Default)]
+pub(crate) struct VvcPesClock(Option<std::sync::Arc<VvcTiming>>);
+
+#[derive(Clone, Default)]
+struct VvcTiming {
+    clock: VvcHrdClock,
+    // Only the mux has a media input. Keep its actual origin in the
+    // original timebase, independent of the emitted nominal PES origin.
+    media_origin_ns: Option<u64>,
+    last_dts: Option<Timestamp33>,
+    elapsed: i128,
+}
+
+impl VvcTiming {
+    fn check_media(
+        origin: u64,
+        dts_ns: u64,
+        pts_ns: u64,
+        actual: VvcHrdTime,
+    ) -> Result<(), &'static str> {
+        // The source may have independently rounded PES/RTP timestamps.
+        // Allow one 90 kHz tick in their difference plus the <1 ns loss
+        // in projecting it to integer nanoseconds. Rounding again to PES
+        // ticks here could reject a correctly demuxed fractional delay.
+        let scale = i128::from(actual.time_scale);
+        let tick = i128::from(actual.num_units_in_tick) * 1_000_000_000;
+        let tolerance = scale * 1_000_000_000 / i128::from(TIMESCALE) + scale;
+        let agrees = |stamp: u64, delay: u64| {
+            let elapsed = i128::from(stamp) - i128::from(origin);
+            (elapsed * scale - i128::from(delay) * tick).abs() <= tolerance
+        };
+        if !agrees(dts_ns, actual.removal) {
+            return Err("VVC DTS conflicts with actual CPB removal time");
+        }
+        if !agrees(pts_ns, actual.output) {
+            return Err("VVC PTS conflicts with actual DPB output time");
+        }
+        Ok(())
+    }
+
+    fn check_pes(
+        &mut self,
+        dts: Timestamp33,
+        pts: Timestamp33,
+        time: VvcHrdTime,
+    ) -> Result<(), &'static str> {
+        // A shared media origin may move when renditions pair. Accumulate
+        // exact modular differences on the ordered PID group instead.
+        if let Some(last) = self.last_dts {
+            self.elapsed += signed_mod33_diff(dts.get(), last.get());
+        }
+        self.last_dts = Some(dts);
+        // The origin and each timestamp may round separately. Allow at
+        // most one tick of error in their difference, without drift.
+        let scale = i128::from(time.time_scale);
+        let tick = i128::from(time.num_units_in_tick) * i128::from(TIMESCALE);
+        let agrees =
+            |stamp: i128, delay: u64| (stamp * scale - i128::from(delay) * tick).abs() <= scale;
+        if !agrees(self.elapsed, time.removal) {
+            return Err("VVC DTS conflicts with nominal CPB removal time");
+        }
+        let output = self.elapsed + signed_mod33_diff(pts.get(), dts.get());
+        if !agrees(output, time.output) {
+            return Err("VVC PTS conflicts with nominal DPB output time");
+        }
+        Ok(())
+    }
+}
+
+/// A nominal VVC timestamp can precede the media origin by more than
+/// the permitted preroll until its AU supplies the HRD adjustment.
+pub(crate) enum Preroll {
+    CheckNow,
+    AwaitHrd,
+}
+
+/// Exact late-arrival adjustment in fractional 90 kHz ticks.
+#[derive(Clone, Copy)]
+pub(crate) struct VvcLateness {
+    ticks: i128,
+    scale: i128,
+}
+
+impl VvcLateness {
+    const ZERO: Self = Self { ticks: 0, scale: 1 };
+
+    fn new(actual: VvcHrdTime, nominal: VvcHrdTime, initial: u64) -> Result<Self, &'static str> {
+        // Each timeline is relative to its own first removal. Add back
+        // AU 0's lateness to retain phase against other PIDs.
+        let late = i128::from(actual.removal) + i128::from(initial) - i128::from(nominal.removal);
+        if late == 0 {
+            return Ok(Self::ZERO);
+        }
+        let ticks = late * i128::from(actual.num_units_in_tick) * i128::from(TIMESCALE);
+        let scale = i128::from(actual.time_scale);
+        if !(0..HALF_MODULO_33 * scale).contains(&ticks) {
+            return Err("ambiguous VVC low-delay clock adjustment");
+        }
+        Ok(Self { ticks, scale })
+    }
+
+    fn nominal(self, ns: u64, base: u64) -> Timestamp33 {
+        if self.ticks == 0 {
+            return ns_to_ticks_mod33(ns, base);
+        }
+        // Subtract before rounding. At AU 0 this can precede the media
+        // origin. Stay signed up to the final wrap onto the PES timeline.
+        let divisor = 1_000_000_000 * self.scale;
+        let time = i128::from(ns) * i128::from(TIMESCALE) * self.scale - 1_000_000_000 * self.ticks;
+        let ticks = (time + divisor / 2).div_euclid(divisor);
+        Timestamp33::new_masked((ticks + i128::from(base)).rem_euclid(MODULO_33) as u64)
+    }
+}
+
+impl VvcPesClock {
+    fn next<T>(
+        &mut self,
+        unit: &VvcAccessUnit<T>,
+    ) -> Result<Option<(VvcTiming, VvcHrdTime)>, &'static str> {
+        let mut next = self.0.as_deref().cloned().unwrap_or_default();
+        let mut time = next.clock.observe(unit);
+        // Joining a new independent sequence can change the HRD model,
+        // or end a previous sequence's in-band clock altogether.
+        if self.0.is_some() && time.is_err() && unit.can_start_stream() {
+            let mut fresh = VvcTiming::default();
+            let first = fresh.clock.observe(unit);
+            if matches!(time, Err(VvcCodecError::Unsupported { .. })) || matches!(first, Ok(None)) {
+                time = first;
+                next = fresh;
+            }
+        }
+        match time {
+            Ok(Some(time)) => Ok(Some((next, time))),
+            // External arrival schedules and a partial BP give no
+            // independent evidence against the PES clock. Never bridge
+            // the resulting gap with a stale predictor.
+            Ok(None) | Err(VvcCodecError::Unsupported { .. }) => {
+                self.0 = None;
+                Ok(None)
+            }
+            Err(VvcCodecError::InvalidPicture { reason }) => Err(reason),
+            Err(_) => Err("invalid VVC HRD timing"),
+        }
+    }
+
+    pub(crate) fn mux<T>(
+        &mut self,
+        unit: &VvcAccessUnit<T>,
+        dts_ns: u64,
+        pts_ns: u64,
+        base: u64,
+    ) -> Result<(Timestamp33, Timestamp33), &'static str> {
+        let Some((mut next, actual)) = self.next(unit)? else {
+            return Ok((
+                ns_to_ticks_mod33(dts_ns, base),
+                ns_to_ticks_mod33(pts_ns, base),
+            ));
+        };
+        let nominal = next.clock.nominal_time().expect("observed HRD time");
+        let initial = next.clock.initial_lateness();
+        let late = VvcLateness::new(actual, nominal, initial)?;
+        let origin = *next.media_origin_ns.get_or_insert(dts_ns);
+        // When the two origins and both times agree, the existing PES
+        // check below already checks the unmodified input timestamps.
+        if initial != 0 || late.ticks != 0 {
+            VvcTiming::check_media(origin, dts_ns, pts_ns, actual)?;
+        }
+        let dts = late.nominal(dts_ns, base);
+        let pts = late.nominal(pts_ns, base);
+        next.check_pes(dts, pts, nominal)?;
+        self.0 = Some(std::sync::Arc::new(next));
+        Ok((dts, pts))
+    }
+
+    pub(crate) fn demux<T>(
+        &mut self,
+        unit: &VvcAccessUnit<T>,
+        dts: Timestamp33,
+        pts: Timestamp33,
+    ) -> Result<VvcLateness, &'static str> {
+        let Some((mut next, actual)) = self.next(unit)? else {
+            return Ok(VvcLateness::ZERO);
+        };
+        let nominal = next.clock.nominal_time().expect("observed HRD time");
+        next.check_pes(dts, pts, nominal)?;
+        let late = VvcLateness::new(actual, nominal, next.clock.initial_lateness())?;
+        self.0 = Some(std::sync::Arc::new(next));
+        Ok(late)
+    }
 }
 
 /// Shared timeline state unwrapping 33-bit 90 kHz timestamps across video/audio PIDs
@@ -167,6 +365,20 @@ impl TsClockUnwrapper {
         pts: Timestamp33,
         dts: Option<Timestamp33>,
     ) -> MpegTsAdapterResult<Option<(i128, i128, u64, u64)>> {
+        let (dts, pts) = self.unwrap_video_ticks(pts, dts, Preroll::CheckNow)?;
+        Ok(self
+            .video_time_ns(dts, pts)?
+            .map(|(dn, pn)| (dts, pts, dn, pn)))
+    }
+
+    /// Commit the wrap anchor in decoding order. A caller waiting for
+    /// an AU delimiter may need to project these ticks in a later epoch.
+    pub(crate) fn unwrap_video_ticks(
+        &mut self,
+        pts: Timestamp33,
+        dts: Option<Timestamp33>,
+        preroll: Preroll,
+    ) -> MpegTsAdapterResult<(i128, i128)> {
         let pts_raw = pts.get();
         let dts_raw = dts.map_or(pts_raw, Timestamp33::get);
 
@@ -194,31 +406,68 @@ impl TsClockUnwrapper {
             }
         };
 
-        let mut origin = self.origin_ticks.expect("initialized above");
-        let mut dts_rel = dts_abs - origin;
-        let mut pts_rel = pts_abs - origin;
-        if dts_rel < -MAX_NEGATIVE_PREROLL_TICKS || pts_rel < -MAX_NEGATIVE_PREROLL_TICKS {
+        let origin = self.origin_ticks.expect("initialized above");
+        let first = dts_abs.min(pts_abs);
+        if first - origin < -MAX_NEGATIVE_PREROLL_TICKS {
+            // Do not rebase a provisional audio origin on a nominal
+            // timestamp outside the window. The actual time is checked
+            // by video_time_after once the complete AU is available.
+            if matches!(preroll, Preroll::CheckNow) {
+                return Err(MpegTsAdapterError::TimestampOutOfRange);
+            }
+        } else if !self.anchored && first - origin < -SUB_SAMPLE_TOLERANCE_TICKS {
+            self.origin_ticks = Some(first);
+        }
+        self.anchored = true;
+        Ok((dts_abs, pts_abs))
+    }
+
+    pub(crate) fn video_time_ns(
+        &self,
+        dts: i128,
+        pts: i128,
+    ) -> MpegTsAdapterResult<Option<(u64, u64)>> {
+        self.video_time_after(dts, pts, VvcLateness::ZERO)
+    }
+
+    pub(crate) fn video_time_after(
+        &self,
+        dts: i128,
+        pts: i128,
+        late: VvcLateness,
+    ) -> MpegTsAdapterResult<Option<(u64, u64)>> {
+        let origin = self
+            .origin_ticks
+            .ok_or(MpegTsAdapterError::TimestampOutOfRange)?;
+        // A nominal timestamp can be in preroll while the actual picture
+        // is on time. Apply preroll policy only after the HRD adjustment.
+        let relative = |stamp: i128| {
+            stamp
+                .checked_sub(origin)
+                .and_then(|v| v.checked_mul(late.scale))
+                .and_then(|v| v.checked_add(late.ticks))
+                .ok_or(MpegTsAdapterError::TimestampOutOfRange)
+        };
+        let dts_rel = relative(dts)?;
+        let pts_rel = relative(pts)?;
+        if dts_rel.min(pts_rel) < -MAX_NEGATIVE_PREROLL_TICKS * late.scale {
             return Err(MpegTsAdapterError::TimestampOutOfRange);
         }
-        if !self.anchored
-            && (dts_rel < -SUB_SAMPLE_TOLERANCE_TICKS || pts_rel < -SUB_SAMPLE_TOLERANCE_TICKS)
-        {
-            origin = origin.min(dts_abs).min(pts_abs);
-            self.origin_ticks = Some(origin);
-            self.anchored = true;
-            dts_rel = dts_abs - origin;
-            pts_rel = pts_abs - origin;
-        } else if pts_rel < -SUB_SAMPLE_TOLERANCE_TICKS {
+        if pts_rel < -SUB_SAMPLE_TOLERANCE_TICKS * late.scale {
             return Ok(None);
         }
-        let dts_ns = if dts_rel < -SUB_SAMPLE_TOLERANCE_TICKS {
-            0
-        } else {
-            ticks_to_ns_u64(dts_rel)?
+        let ns = |stamp: i128| {
+            if late.ticks == 0 {
+                return ticks_to_ns_u64(stamp.max(0));
+            }
+            let scaled = stamp
+                .max(0)
+                .checked_mul(1_000_000_000)
+                .ok_or(MpegTsAdapterError::TimestampOutOfRange)?;
+            u64::try_from(scaled / (i128::from(TIMESCALE) * late.scale))
+                .map_err(|_| MpegTsAdapterError::TimestampOutOfRange)
         };
-        let pts_ns = ticks_to_ns_u64(pts_rel)?;
-        self.anchored = true;
-        Ok(Some((dts_abs, pts_abs, dts_ns, pts_ns)))
+        Ok(Some((ns(dts_rel)?, ns(pts_rel)?)))
     }
 
     /// Unwrap a `(pts, optional dts)` pair into `(dts_ticks_abs, pts_ticks_abs, dts_ns, pts_ns)`.

@@ -15,8 +15,8 @@ use crate::{
             stats::spawn_stats_sink,
         },
         sources::{
-            flv::spawn_flv_source,
-            mp4::{Mp4SourceConfig, is_mp4_file_path, spawn_mp4_source_with_selection},
+            Destination, FileInput, FileSource,
+            mp4::is_mp4_file_path,
             protocol::{ProtocolPullConfig, PullPurpose, spawn_pull_with_selection},
             synthetic::spawn_synthetic_source,
         },
@@ -30,10 +30,37 @@ fn is_url(s: &str) -> bool {
 }
 
 pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<PipelineReport> {
+    let cancel = CancellationToken::new();
+    with_ctrl_c(&cancel, execute_inner(global, args, cancel.clone())).await
+}
+
+async fn execute_inner(
+    global: GlobalOpts,
+    args: PipeArgs,
+    cancel: CancellationToken,
+) -> ClientResult<PipelineReport> {
     enum Output {
         Stats(&'static str),
         Push(PreparedTarget),
         Recording(FileOutput),
+    }
+    let local_path =
+        (!is_url(&args.input) && args.input != "synthetic").then_some(args.input.as_str());
+    FileInput::check_options(
+        "--in-format",
+        args.in_format,
+        local_path,
+        args.input_rate,
+        args.ivf_pts_as_dts,
+    )?;
+    if matches!(
+        args.in_format,
+        Some(FileInputFormat::Ivf | FileInputFormat::Vvc | FileInputFormat::Av2)
+    ) && args.in_protocol.is_some()
+    {
+        return Err(ClientError::InvalidArgument(
+            "IVF, VVC and AV2 inputs require a local regular file".into(),
+        ));
     }
     let pull_target = is_url(&args.input)
         .then(|| {
@@ -44,6 +71,13 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             )
         })
         .transpose()?;
+    if args.in_format == Some(FileInputFormat::Ts)
+        && (pull_target.is_some() || args.input == "synthetic")
+    {
+        return Err(ClientError::InvalidArgument(
+            "--in-format ts requires a local file or stdin ('-')".into(),
+        ));
+    }
     let outputs = args
         .outputs
         .iter()
@@ -60,6 +94,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             })
         })
         .collect::<ClientResult<Vec<_>>>()?;
+
     validate_timeout("connect_timeout", global.connect_timeout)?;
     validate_timeout("idle_timeout", global.idle_timeout)?;
     if let Some(d) = args.duration {
@@ -67,18 +102,35 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
     }
     let input =
         (args.input != "synthetic" && pull_target.is_none()).then(|| Path::new(&args.input));
-    let use_mp4 = input.is_some()
-        && match args.in_format {
-            Some(FileInputFormat::Mp4) => true,
-            Some(FileInputFormat::Flv) => false,
-            None => args.input != "-" && is_mp4_file_path(&args.input),
-        };
+    let format = args.in_format.unwrap_or_else(|| {
+        if Path::new(&args.input)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ts"))
+        {
+            FileInputFormat::Ts
+        } else if input.is_some() && args.input != "-" && is_mp4_file_path(&args.input) {
+            FileInputFormat::Mp4
+        } else {
+            FileInputFormat::Flv
+        }
+    });
+    let use_mp4 = input.is_some() && format == FileInputFormat::Mp4;
     if !use_mp4 && (args.video_track.is_some() || args.audio_track.is_some()) {
         return Err(ClientError::InvalidArgument(
             "--video-track and --audio-track require MP4 input (use --in-format mp4 for stdin)"
                 .into(),
         ));
     }
+    let plan = FileInput::plan(
+        format,
+        args.input_rate,
+        args.ivf_pts_as_dts,
+        outputs.iter().filter_map(|output| match output {
+            Output::Stats(_) => None,
+            Output::Recording(file) => Some(Destination::File(file.format())),
+            Output::Push(t) => Some(Destination::Push(&t.endpoint)),
+        }),
+    )?;
     let tap = prepare_outputs(
         input,
         outputs.iter().filter_map(|output| match output {
@@ -88,7 +140,6 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
         global.tap_out.as_deref(),
     )?;
 
-    let cancel = CancellationToken::new();
     let setup_guard = cancel.clone().drop_guard();
     let needs_selection = outputs
         .iter()
@@ -128,36 +179,17 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
             cancel.clone(),
             purpose,
         )?
-    } else if use_mp4 {
-        let mut cenc_keys = mp4_adapter::cenc::CencKeyRing::default();
-        for k in &global.cenc_keys {
-            cenc_keys.insert(k.clone());
-        }
-        let (selection, tracks) = needs_selection
-            .then(|| tokio::sync::watch::channel(None))
-            .unzip();
-        let source = spawn_mp4_source_with_selection(
-            Mp4SourceConfig {
-                input: args.input.clone(),
-                loop_input: args.loop_input,
-                pace: args.pace,
-                video_track: args.video_track,
-                audio_track: args.audio_track,
-                cenc_keys,
-                include_subtitles: global.pull_subtitles,
-            },
-            cancel.clone(),
-            selection,
-        )?;
-        (source, tracks)
     } else {
-        let source = spawn_flv_source(
-            args.input.clone(),
-            args.loop_input,
-            args.pace,
-            cancel.clone(),
-        )?;
-        (source, None)
+        FileSource {
+            plan,
+            input: args.input,
+            loop_input: args.loop_input,
+            pace: args.pace,
+            video_track: args.video_track,
+            audio_track: args.audio_track,
+        }
+        .spawn(&global, cancel.clone(), needs_selection)
+        .await?
     };
 
     let sinks = outputs
@@ -179,7 +211,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
                     simulcast: args.synthetic.simulcast.clone(),
                     moq_underlay: args.moq_underlay,
                     moq_publish_mode: args.moq_publish_mode,
-                    keyframe_tx: source.keyframe_tx.clone(),
+                    source: source.capabilities.clone(),
                 };
                 spawn_protocol_push_sink(push_cfg, tap.producer(SessionRole::Push)?, cancel.clone())
             }
@@ -188,15 +220,7 @@ pub async fn execute(global: GlobalOpts, args: PipeArgs) -> ClientResult<Pipelin
 
     let tap = tap.start()?;
     let _ = setup_guard.disarm();
-    let pipeline = run_with_tap(
-        source,
-        sinks,
-        args.duration,
-        args.max_frames,
-        cancel.clone(),
-        tap,
-    );
-    with_ctrl_c(&cancel, pipeline).await
+    run_with_tap(source, sinks, args.duration, args.max_frames, cancel, tap).await
 }
 
 pub async fn run(global: GlobalOpts, args: PipeArgs) -> ClientResult<()> {
@@ -250,6 +274,8 @@ mod tests {
                 out_format: None,
                 in_protocol: None,
                 out_protocol: None,
+                ivf_pts_as_dts: None,
+                input_rate: None,
                 loop_input: false,
                 pace: PaceMode::Asap,
                 video_track: None,

@@ -109,6 +109,10 @@ pub enum ClientError {
     #[error("http-fmp4 client error: {0}")]
     HttpFmp4(#[from] httpfmp4_client::errors::HttpFmp4ClientError),
 
+    #[context]
+    #[error("local MPEG-TS input failed")]
+    TsInput,
+
     #[error("mpegts client error: {0}")]
     MpegTs(#[from] mpegts_client::errors::MpegTsClientError),
 
@@ -190,6 +194,14 @@ pub enum ClientError {
     NoFlvMedia { filtered: u64 },
     #[error("no compatible MPEG-TS media frames")]
     NoTsMedia,
+
+    #[context]
+    #[error("local AV2 IVF input failed")]
+    IvfInput,
+
+    #[context]
+    #[error("local elementary video input failed")]
+    RawInput,
 
     #[context]
     #[error("local MP4 input failed")]
@@ -412,6 +424,9 @@ impl ClientError {
             }
             Self::HttpFlv(error) => error.diagnostic_or("client.httpflv"),
             Self::HttpFmp4(error) => error.diagnostic_or("client.httpfmp4"),
+            Self::IvfInput(error) => error.diagnostic_or("ivf.input"),
+            Self::RawInput(error) => error.diagnostic_or("raw.input"),
+            Self::TsInput(error) => error.diagnostic_or("mpegts.input"),
             Self::MpegTs(error) => error.diagnostic_or("client.mpegts"),
             Self::MpegTsAdapter(error) => error.diagnostic_or("client.mpegts_adapter"),
             Self::Cmaf(error) => error.diagnostic_or("client.cmaf"),

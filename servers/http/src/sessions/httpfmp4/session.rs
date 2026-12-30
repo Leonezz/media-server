@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use codec_common::video::VideoCodecCommon;
 use futures::Stream;
 use thiserror::Error;
 use tokio_util::bytes::Bytes;
@@ -270,40 +271,63 @@ impl HttpFmp4Session {
             }
         };
 
-        // A snapshot can name the codec before we have seen its sample entry.
-        // Prepare the available header prefix on the very muxer the body will
-        // own. Do not wait for late configuration or consume the first sample.
-        for _ in 0..MAX_FRAMES {
-            let frame = match pending.pop_front() {
-                Some(frame) => frame,
-                None => match subscription.try_recv() {
-                    Ok(Some(frame)) => frame,
-                    Ok(None) | Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Failed(error)) => {
-                        self.obs.close("lookahead_failed");
-                        return Err(error.into());
+        let mut primed = Vec::new();
+        let mut accepted = Vec::new();
+        if has_video
+            && let Some(start) = pending
+                .iter()
+                .position(|frame| frame.video_codec_id() == Some(VideoCodecCommon::AV2))
+        {
+            for frame in pending.drain(..=start) {
+                match engine.push_frame_traced(&frame) {
+                    Ok(trace) if trace.accepted || frame.video_codec_id().is_none() => {
+                        if trace.accepted {
+                            accepted.push(frame);
+                        }
+                        primed.extend(trace.into_chunks());
                     }
-                },
-            };
-            if check_late_video && MuxProfile::Continuous.rejects_video_frame(&frame) {
-                self.obs.close("no_compatible_tracks");
-                return Err(HttpFmp4SessionError::NoCompatibleTracks);
-            }
-            if !frame.is_sequence_header() && !frame.is_metadata() {
-                pending.push_front(frame);
-                break;
-            }
-            match engine.push_frame_traced(&frame) {
-                Ok(trace) => {
-                    // Without samples neither init nor buffered emsgs can flush.
-                    debug_assert!(trace.all_chunks().next().is_none());
-                    if trace.accepted {
-                        self.obs.on_frame_observed(&frame);
+                    _ => {
+                        self.obs.close("no_compatible_tracks");
+                        return Err(HttpFmp4SessionError::NoCompatibleTracks);
                     }
                 }
-                Err(error) => {
-                    self.obs.close("mux_init_failed");
-                    return Err(error.into());
+            }
+        } else {
+            // A snapshot can name the codec before we have seen its sample entry.
+            // Prepare the available header prefix on the very muxer the body will
+            // own. Do not wait for late configuration or consume the first sample.
+            for _ in 0..MAX_FRAMES {
+                let frame = match pending.pop_front() {
+                    Some(frame) => frame,
+                    None => match subscription.try_recv() {
+                        Ok(Some(frame)) => frame,
+                        Ok(None) | Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Failed(error)) => {
+                            self.obs.close("lookahead_failed");
+                            return Err(error.into());
+                        }
+                    },
+                };
+                if check_late_video && MuxProfile::Continuous.rejects_late_video(&frame) {
+                    self.obs.close("no_compatible_tracks");
+                    return Err(HttpFmp4SessionError::NoCompatibleTracks);
+                }
+                if !frame.is_sequence_header() && !frame.is_metadata() {
+                    pending.push_front(frame);
+                    break;
+                }
+                match engine.push_frame_traced(&frame) {
+                    Ok(trace) => {
+                        // Without samples neither init nor buffered emsgs can flush.
+                        debug_assert!(trace.all_chunks().next().is_none());
+                        if trace.accepted {
+                            accepted.push(frame);
+                        }
+                    }
+                    Err(error) => {
+                        self.obs.close("mux_init_failed");
+                        return Err(error.into());
+                    }
                 }
             }
         }
@@ -317,6 +341,9 @@ impl HttpFmp4Session {
             has_video,
             has_audio,
         );
+        for frame in &accepted {
+            self.obs.on_frame_observed(frame);
+        }
 
         Ok(HttpFmp4BodyStream {
             expiry,
@@ -325,7 +352,8 @@ impl HttpFmp4Session {
                 shutdown: None,
             },
             flush_due: None,
-            first_buffered_at: None,
+            first_buffered_at: (engine.pending_samples() > 0).then(tokio::time::Instant::now),
+            primed,
             engine,
             subscription: Some(subscription),
             check_late_video,
@@ -341,6 +369,7 @@ pub struct HttpFmp4BodyStream {
     flush_due: Option<Pin<Box<tokio::time::Sleep>>>,
     first_buffered_at: Option<tokio::time::Instant>,
     engine: Fmp4StreamMuxEngine,
+    primed: Vec<Fmp4EmittedChunk>,
     subscription: Option<LiveSubscription>,
     check_late_video: bool,
     pending: VecDeque<MediaFrame>,
@@ -404,6 +433,12 @@ impl Stream for HttpFmp4BodyStream {
         if this.subscription.is_none() {
             return Poll::Ready(None);
         }
+        if !this.primed.is_empty() {
+            let chunks = std::mem::take(&mut this.primed);
+            if let Some(bytes) = this.emit(&chunks) {
+                return Poll::Ready(Some(Ok(bytes)));
+            }
+        }
 
         for _ in 0..32 {
             this.sync_flush_timer();
@@ -453,7 +488,7 @@ impl Stream for HttpFmp4BodyStream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(Some(frame)))
                     if this.check_late_video
-                        && MuxProfile::Continuous.rejects_video_frame(&frame) =>
+                        && MuxProfile::Continuous.rejects_late_video(&frame) =>
                 {
                     this.teardown("no_compatible_tracks");
                     return Poll::Ready(Some(Err(HttpFmp4SessionError::NoCompatibleTracks)));

@@ -17,8 +17,8 @@ use wire_codec::WireDecode;
 
 use crate::{
     demux::{
-        DemuxTracks, IndexedTracks, MAX_IN_MEMORY_BOX_BYTES, Mp4DemuxConfig, Mp4FileInfo,
-        PendingFragment, discard_box_payload, read_bounded_to_end, read_box_payload,
+        DemuxTracks, FileProfile, IndexedTracks, MAX_IN_MEMORY_BOX_BYTES, Mp4DemuxConfig,
+        Mp4FileInfo, PendingFragment, discard_box_payload, read_bounded_to_end, read_box_payload,
     },
     errors::{Mp4AdapterError, Mp4AdapterResult},
 };
@@ -47,18 +47,19 @@ impl<R: Read> Read for CountingReader<R> {
     }
 }
 
-fn read_movie(reader: &mut impl Read, header: BoxHeader) -> Mp4AdapterResult<MovieBox> {
+fn read_movie(reader: &mut impl Read, header: BoxHeader) -> Mp4AdapterResult<(MovieBox, Bytes)> {
     let len = header
         .payload_size
         .ok_or_else(|| Mp4AdapterError::InvalidFragment("open-ended moov in stream".into()))?;
     let bytes = read_box_payload(reader, FourCC::MOOV, len)?;
-    Ok(MovieBox::decode_exact(bytes)?)
+    Ok((MovieBox::decode_exact(bytes.clone())?, bytes))
 }
 
 /// Sequential fMP4 / CMAF or fast-start MP4 demuxer for non-seekable input.
 pub struct Fmp4StreamDemuxer<R> {
     reader: CountingReader<R>,
     config: Mp4DemuxConfig,
+    profile: FileProfile,
     file_info: Mp4FileInfo,
     diagnostics: crate::demux::DemuxDiagnostics,
     queued: VecDeque<MediaFrame>,
@@ -70,8 +71,8 @@ pub struct Fmp4StreamDemuxer<R> {
 impl<R: Read> Fmp4StreamDemuxer<R> {
     pub fn open(inner: R, config: Mp4DemuxConfig) -> Mp4AdapterResult<Self> {
         let mut reader = CountingReader::new(inner);
-        let mut ftyp: Option<FileTypeBox> = None;
-        let mut moov: Option<MovieBox> = None;
+        let mut profile = None;
+        let mut initialization = None;
 
         while let Some(header) = BoxHeader::read_from_reader(&mut reader)? {
             if header.box_type == FourCC::FTYP || header.box_type == FourCC::STYP {
@@ -79,11 +80,14 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                     Mp4AdapterError::InvalidFragment("open-ended ftyp/styp in stream".into())
                 })?;
                 let bytes = read_box_payload(&mut reader, header.box_type, len)?;
-                if ftyp.is_none() {
-                    ftyp = Some(FileTypeBox::decode_exact(bytes)?);
+                if profile.is_none() || header.box_type == FourCC::FTYP {
+                    profile = Some(FileProfile::new(
+                        header.box_type,
+                        &FileTypeBox::decode_exact(bytes)?,
+                    ));
                 }
             } else if header.box_type == FourCC::MOOV {
-                moov = Some(read_movie(&mut reader, header)?);
+                initialization = Some(header);
                 break;
             } else if header.box_type == FourCC::MOOF {
                 return Err(Mp4AdapterError::MissingMoov);
@@ -100,12 +104,14 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
             }
         }
 
-        let moov = moov.ok_or(Mp4AdapterError::MissingMoov)?;
-        let brand = ftyp.map(|f| f.major_brand.to_string());
+        let header = initialization.ok_or(Mp4AdapterError::MissingMoov)?;
+        let profile = profile.unwrap_or_default();
+        let start = reader.position() - header.header_size;
+        let (moov, bytes) = read_movie(&mut reader, header)?;
         // mvex announces fragments even when no moof has arrived yet. Empty
         // sample tables alone do not turn a flat movie into a live source.
-        let (tracks, file_info, startup_frames, indexed) = if moov.has_mvex() {
-            let (tracks, info, frames) = DemuxTracks::open_stream(&moov, &config, brand)?;
+        let (mut tracks, file_info, startup_frames, indexed) = if moov.has_mvex() {
+            let (tracks, info, frames) = DemuxTracks::open_stream(&moov, &config, profile)?;
             (tracks, info, frames, None)
         } else {
             let IndexedTracks {
@@ -114,16 +120,18 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                 startup_frames,
                 video_samples,
                 audio_samples,
-            } = DemuxTracks::open_indexed(&moov, &config, brand, false, None, |_, _| Ok(None))?;
+            } = DemuxTracks::open_indexed(&moov, &config, profile, false, None, |_, _| Ok(None))?;
             let indexed = ForwardSamples::new(video_samples, audio_samples, reader.position())?;
             (tracks, file_info, startup_frames, Some(indexed))
         };
+        tracks.bind_records(&moov, &bytes, start, header.header_size);
         let mut diagnostics = crate::demux::DemuxDiagnostics::default();
         diagnostics.init(&file_info);
 
         Ok(Self {
             reader,
             config,
+            profile,
             file_info,
             diagnostics,
             queued: VecDeque::from(startup_frames),
@@ -148,6 +156,16 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
 
     /// Read the next sample in decode order, or `Ok(None)` at EOF.
     pub fn next_frame(&mut self) -> Mp4AdapterResult<Option<MediaFrame>> {
+        let frame = self
+            .read_next()
+            .inspect_err(|_| self.tracks.invalidate_av2())?;
+        if frame.is_none() {
+            self.file_info.check_av2_media()?;
+        }
+        Ok(frame)
+    }
+
+    fn read_next(&mut self) -> Mp4AdapterResult<Option<MediaFrame>> {
         if let Some(frame) = self.queued.pop_front() {
             return Ok(Some(frame));
         }
@@ -186,17 +204,21 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                 return Ok(None);
             };
 
-            if header.box_type == FourCC::MOOV {
-                // Track IDs, descriptions and defaults belong to one initialization.
-                // Do not publish any of the replacement until selection succeeds.
-                let moov = read_movie(&mut self.reader, header)?;
-                let (tracks, info, frames) = DemuxTracks::open_stream(
-                    &moov,
-                    &self.config,
-                    self.file_info.major_brand.clone(),
-                )?;
-                self.diagnostics.init(&info);
+            if header.box_type == FourCC::FTYP {
+                let len = header.payload_size.ok_or_else(|| {
+                    Mp4AdapterError::InvalidFragment("open-ended ftyp in stream".into())
+                })?;
+                let bytes = read_box_payload(&mut self.reader, FourCC::FTYP, len)?;
+                self.profile = FileProfile::new(FourCC::FTYP, &FileTypeBox::decode_exact(bytes)?);
+            } else if header.box_type == FourCC::MOOV {
+                self.file_info.check_av2_media()?;
+                // Bind the replacement's records before publishing any track state.
+                let (moov, bytes) = read_movie(&mut self.reader, header)?;
+                let (mut tracks, info, frames) =
+                    DemuxTracks::open_stream(&moov, &self.config, self.profile)?;
+                tracks.bind_records(&moov, &bytes, box_start, header.header_size);
                 self.tracks = tracks;
+                self.diagnostics.init(&info);
                 self.file_info = info;
                 self.queued = frames.into();
             } else if header.box_type == FourCC::MOOF {
@@ -265,7 +287,7 @@ impl<R: Read> Fmp4StreamDemuxer<R> {
                 )?;
                 self.queued = frames.into();
                 return Ok(());
-            } else if matches!(header.box_type, FourCC::MOOF | FourCC::MOOV) {
+            } else if matches!(header.box_type, FourCC::MOOF | FourCC::MOOV | FourCC::FTYP) {
                 return Err(Mp4AdapterError::TruncatedFragment { offset });
             } else {
                 let is_open_ended = header.payload_size.is_none();

@@ -365,6 +365,7 @@ impl RecordProducer<'_, Av1> {
         obu.header.extension.map(|e| PictureLayer {
             temporal: e.temporal_id.get(),
             spatial: e.spatial_id.get(),
+            extended: None,
         })
     }
 

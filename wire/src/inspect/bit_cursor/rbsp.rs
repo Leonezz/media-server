@@ -7,7 +7,7 @@ use crate::{
     inspect::tree::{BitOrder, BitPos, FieldSpec, record_escape_sorted},
 };
 
-use super::{BitCursor, InspectBitReader, RbspBitCursor, TracedBitSource};
+use super::{BitCursor, InspectBitReader, RbspBitCursor, RbspByteCursor, TracedBitSource};
 
 /// Owned zero-copy streaming RBSP bit reader over [`Bytes`] or `&[u8]` tracking `0x03` escape offsets.
 #[derive(Debug, Clone)]
@@ -270,30 +270,96 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
     }
 }
 
-impl InspectBitReader<OwnedRbspBitReader<&[u8]>> {
-    /// Temporarily limit reads to the next `len` *unescaped* bytes. The
-    /// cursor is not rewound or advanced on return. If the declared length
-    /// exceeds the input, field reads report truncation at the physical EOF.
-    /// Retain the zero run across boundaries, including an escape immediately
-    /// before the first byte of the next field.
-    pub fn with_rbsp_bytes<T>(
-        &mut self,
-        len: usize,
-        read: impl FnOnce(&mut Self) -> WireCodecResult<T>,
-    ) -> WireCodecResult<T> {
+// Both borrowed SEI readers and byte-cursor-owned NAL readers can restrict
+// their view to a prefix without copying or unescaping the payload.
+trait EbspView: AsRef<[u8]> {
+    fn prefix(&self, len: usize) -> Self;
+}
+
+impl EbspView for &[u8] {
+    fn prefix(&self, len: usize) -> Self {
+        &self[..len]
+    }
+}
+
+impl EbspView for Bytes {
+    fn prefix(&self, len: usize) -> Self {
+        self.slice(..len)
+    }
+}
+
+impl<B: AsRef<[u8]>> OwnedRbspBitReader<B> {
+    fn limit_bytes(&mut self, len: usize) -> WireCodecResult<B>
+    where
+        B: EbspView,
+    {
         if !self.is_byte_aligned() {
             return Err(WireCodecError::InvalidData("unaligned RBSP byte region"));
         }
-        let original = self.source.ebsp;
-        let mut probe = OwnedRbspBitReader::new(original);
-        probe.next_idx = self.source.next_idx;
-        probe.zeros_run = self.source.zeros_run;
+        let mut probe = OwnedRbspBitReader::new(self.ebsp.as_ref());
+        probe.next_idx = self.next_idx;
+        probe.zeros_run = self.zeros_run;
         for _ in 0..len {
             if probe.pull_next_rbsp_byte().is_none() {
                 break;
             }
         }
-        self.source.ebsp = &original[..probe.next_idx];
+        let bounded = self.ebsp.prefix(probe.next_idx);
+        Ok(std::mem::replace(&mut self.ebsp, bounded))
+    }
+}
+
+impl<B: EbspView> RbspByteCursor for OwnedRbspBitReader<B> {
+    fn rbsp_position(&self) -> u32 {
+        self.logical_bits_read()
+    }
+
+    fn rbsp_data_bits(&self) -> WireCodecResult<Option<u32>> {
+        let mut probe = OwnedRbspBitReader::new(self.ebsp.as_ref());
+        probe.next_idx = self.next_idx;
+        probe.zeros_run = self.zeros_run;
+        let mut n = u32::from(self.bits_left);
+        let trailing = self.cur_byte.trailing_zeros();
+        let mut last_one = (trailing < n).then(|| n - trailing - 1);
+        while let Some(byte) = probe.pull_next_rbsp_byte() {
+            n = n.checked_add(8).ok_or(WireCodecError::LengthOverflow {
+                value: self.ebsp.as_ref().len(),
+                max: (u32::MAX / 8) as usize,
+            })?;
+            if byte != 0 {
+                last_one = Some(n - byte.trailing_zeros() - 1);
+            }
+        }
+        Ok(last_one)
+    }
+
+    fn with_rbsp_bytes<T, E: From<WireCodecError>>(
+        &mut self,
+        len: usize,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let original = self.limit_bytes(len)?;
+        let result = read(self);
+        self.ebsp = original;
+        result
+    }
+}
+
+impl<B: EbspView> RbspByteCursor for InspectBitReader<OwnedRbspBitReader<B>> {
+    fn rbsp_position(&self) -> u32 {
+        self.source.rbsp_position()
+    }
+
+    fn rbsp_data_bits(&self) -> WireCodecResult<Option<u32>> {
+        self.source.rbsp_data_bits()
+    }
+
+    fn with_rbsp_bytes<T, E: From<WireCodecError>>(
+        &mut self,
+        len: usize,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let original = self.source.limit_bytes(len)?;
         let result = read(self);
         self.source.ebsp = original;
         result

@@ -6,13 +6,122 @@ pub use clock::ClockTime;
 mod user_data;
 pub use user_data::UserData;
 pub mod vui;
+mod vvc;
+pub use vvc::acquisition::{
+    VvcCameraExponent, VvcExtrinsicParameters, VvcExtrinsicRow, VvcExtrinsicView,
+    VvcIntrinsicParameters, VvcIntrinsicView, VvcMultiviewAcquisitionInfo, VvcRotationElement,
+};
+pub use vvc::ai_usage::{
+    VvcAiRestriction, VvcAiUsageContext, VvcAiUsageEntry, VvcAiUsageRef,
+    VvcAiUsageRestrictionsRequest, VvcAiUsageSummary,
+};
+pub use vvc::annotated_regions::{
+    VvcAnnotatedRegions, VvcAnnotatedRegionsRef, VvcRegionBox, VvcRegionBoxUpdate,
+    VvcRegionChanges, VvcRegionFormat, VvcRegionLabel, VvcRegionLabels, VvcRegionObject,
+    VvcRegionSummary, VvcRegionUpdate,
+};
+pub use vvc::colour_transform::{
+    VvcColourTransform, VvcColourTransformInfo, VvcColourTransformSignal,
+};
+pub use vvc::depth::{
+    VvcDepthElement, VvcDepthExponent, VvcDepthParameter, VvcDepthRepresentationInfo,
+    VvcDepthRepresentationType,
+};
+pub use vvc::encoder_optimization::{
+    VvcEncoderOptimizationInfo, VvcObjectOptimization, VvcOptimizationMethod,
+    VvcOptimizationPurpose, VvcPrivacyMethod, VvcProtectedInformation, VvcSpatialResampling,
+};
+pub use vvc::face::{
+    VvcEnhancementMatrices, VvcEnhancementMatrixDelta, VvcEnhancementMatrixElement,
+    VvcEnhancementMatrixLayout, VvcEnhancementMatrixSize, VvcFaceChromaKey,
+    VvcFaceChromaKeyPurpose, VvcFaceKeypoint, VvcFaceKeypointDelta, VvcFaceKeypointLayout,
+    VvcFaceKeypoints, VvcFaceMatrices, VvcFaceMatrixDelta, VvcFaceMatrixDescriptor,
+    VvcFaceMatrixElement, VvcFaceMatrixLayout, VvcFaceMatrixType, VvcFacePointData,
+    VvcFacePrediction, VvcFacePupils, VvcFaceValues, VvcFaceVideoLayout, VvcFaceVideoPredictor,
+    VvcFaceVideoSignal, VvcGenerativeEnhancementFaceVideo, VvcGenerativeFaceVideo, VvcMatrixData,
+};
+pub use vvc::film_grain::{
+    VvcFilmGrainBlending, VvcFilmGrainCharacteristics, VvcFilmGrainColour, VvcFilmGrainComponent,
+    VvcFilmGrainExtension, VvcFilmGrainInterval, VvcFilmGrainModel, VvcFilmGrainSignal,
+    VvcFilmGrainSize,
+};
+pub use vvc::image_format::{
+    VvcIccSpecification, VvcIccVersion, VvcImageFormatMetadata, VvcImageFormatRef,
+    VvcImageFormatSummary, VvcImageMetadataData, VvcImageMetadataPayload, VvcImageMetadataType,
+};
+pub use vvc::modality::{VvcModalityInfo, VvcModalityType, VvcWavelengthRange};
+pub use vvc::neural::{
+    VvcNeuralActivation, VvcNeuralActivationExtension, VvcNeuralBitstream, VvcNeuralColour,
+    VvcNeuralColourFormat, VvcNeuralComplexity, VvcNeuralFilterActivation,
+    VvcNeuralFilterCharacteristics, VvcNeuralFormat, VvcNeuralMetadata, VvcNeuralMode,
+    VvcNeuralPadding, VvcNeuralProperties, VvcNeuralResampling, VvcNeuralScanType, VvcNeuralSignal,
+    VvcNeuralSpatialOffsets, VvcNeuralTensor, VvcNeuralTensorFormat, VvcNeuralTensorOrder,
+    VvcNeuralText,
+};
+pub use vvc::object_mask::{
+    VvcObjectMask, VvcObjectMaskBounds, VvcObjectMaskInfo, VvcObjectMaskLabels,
+    VvcObjectMaskPicture, VvcObjectMaskRect, VvcObjectMaskRef, VvcObjectMaskSummary,
+    VvcObjectMasks,
+};
+pub use vvc::omni::{
+    VvcCubemapCoefficients, VvcCubemapFace, VvcCubemapFaceIndex, VvcCubemapGuardBand,
+    VvcCubemapMapping, VvcCubemapPacking, VvcCubemapRotation, VvcGeneralizedCubemapProjection,
+    VvcOmniViewport, VvcOmniViewportId, VvcOmnidirectionalKind, VvcPackedRegion,
+    VvcRegionGuardBand, VvcRegionTransform, VvcRegionWisePacking, VvcViewportRegion,
+};
+pub use vvc::packed_regions::{
+    VvcPackedRegionsInfo, VvcPriOrigin, VvcPriRatio, VvcPriRectangle, VvcPriRegion, VvcPriTarget,
+};
+pub use vvc::prefix::{
+    VvcAlphaChannel, VvcAlphaSignal, VvcAlphaUse, VvcAlternativeTransfer, VvcAmbientViewing,
+    VvcConstituentFrame, VvcContentColourVolume, VvcContentPrimary, VvcDisplayOrientation,
+    VvcDisplayTransform, VvcEquirectangularProjection, VvcExtendedDrap, VvcExtendedSar,
+    VvcFieldInfo, VvcFrameFieldInfo, VvcFrameInfo, VvcFramePacking, VvcGuardBand, VvcGuardBandType,
+    VvcPackingGrid, VvcPackingId, VvcPackingParameters, VvcPackingType, VvcParameterSetsInclusion,
+    VvcPhaseIndication, VvcPictureStructure, VvcSampleAspectRatio, VvcShutterDuration,
+    VvcShutterInterval, VvcShutterLayers, VvcSourceScanType, VvcSphereRotation, VvcStereoViews,
+};
+pub use vvc::processing::{
+    VvcProcessingComplexity, VvcProcessingEntry, VvcProcessingParameterType, VvcProcessingPrefix,
+    VvcProcessingSuitability, VvcProcessingType, VvcSeiProcessingOrder,
+};
+pub use vvc::processing_nesting::{
+    VvcProcessingChild, VvcProcessingDetail, VvcProcessingMessage, VvcProcessingNeural,
+    VvcProcessingOrderNesting, VvcProcessingSignal,
+};
+pub use vvc::signed_content::{
+    VvcSignatureRange, VvcSignedContentHash, VvcSignedContentIgnore,
+    VvcSignedContentInitialization, VvcSignedContentMode, VvcSignedContentSelection,
+    VvcSignedContentSignal, VvcSignedContentStart, VvcSignedContentVerification,
+};
+pub use vvc::text_description::{
+    VvcDescriptionString, VvcTextContent, VvcTextDescriptionInfo, VvcTextDescriptionRef,
+    VvcTextDescriptionSignal, VvcTextOperation, VvcTextPurpose, VvcTextStrings,
+};
+pub use vvc::{
+    VvcAuxiliaryId, VvcLayerRole, VvcMultiviewViewPosition, VvcScalabilityDimensionInfo,
+    VvcSdiLayer,
+};
+pub use vvc::{
+    VvcBufferingPeriod, VvcComponents, VvcDecodedPictureHash, VvcDecodingUnitDelays,
+    VvcDecodingUnitInfo, VvcDecodingUnitLayout, VvcDecodingUnitPrefix, VvcDependentRap,
+    VvcDisplayUpdate, VvcDuHrd, VvcInitialCpb, VvcLevelIdc, VvcManifestDescription,
+    VvcManifestEntry, VvcNestingTargets, VvcPictureHash, VvcPictureHashes, VvcPictureTiming,
+    VvcPictureTimingLayout, VvcPictureTimingPayload, VvcPtAlternative, VvcPtAlternativeCpb,
+    VvcPtDecodingUnit, VvcPtDuCpb, VvcPtSublayer, VvcScalableNesting, VvcSei, VvcSeiDeclaration,
+    VvcSeiIssue, VvcSeiManifest, VvcSeiMessages, VvcSeiOrigins, VvcSeiPayload, VvcSeiPrefix,
+    VvcSeiPrefixIndication, VvcSeiProjection, VvcSeiTiming, VvcSeiTimingGroup,
+    VvcSourceCharacteristic, VvcSourceIntervals, VvcSourcePictureTiming, VvcSourceSublayer,
+    VvcSubpictureLevel, VvcSubpictureLevelInfo, VvcSubpictureLevelSummary, VvcTimingLayout,
+};
+pub use vvc::{VvcHashMethod, VvcHashSignal};
 
 use std::{borrow::Cow, ops::Range};
 
 use wire_codec::{
-    BitCursor, BitRead, BitSpan, ByteCursor, ByteReader, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec,
-    InspectBitReader, InspectLabel, InspectReport, InspectValues, RbspBitCursor, RefRole,
-    SyntaxTree, SyntaxValue, ValueInfo, ValueKey, ValueStatus, ValueTable, WireCodecError,
+    BitCursor, BitRead, BitSpan, ByteReader, DEFAULT_MAX_WIRE_FRAME_LEN, FieldSpec,
+    InspectBitReader, InspectLabel, InspectReport, InspectValues, RbspBitCursor, RbspByteCursor,
+    RefRole, SyntaxTree, SyntaxValue, ValueInfo, ValueKey, ValueStatus, ValueTable, WireCodecError,
     WireCodecResult, WireSchema, inspect::OwnedRbspBitReader, inspect_rbsp,
 };
 
@@ -484,7 +593,7 @@ pub enum SeiSyntax<T> {
 pub struct DisplayPrimary {
     #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 x chromaticity coordinate of mastering display primary c.",
-    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    note = "H.274 specifies x only for code values 5..=37000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -495,7 +604,7 @@ pub struct DisplayPrimary {
     pub display_primaries_x: u16,
     #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 y chromaticity coordinate of mastering display primary c.",
-    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    note = "H.274 specifies y only for code values 5..=42000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -520,7 +629,7 @@ pub struct MasteringDisplay {
     pub display_primaries: [DisplayPrimary; 3],
     #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 x chromaticity coordinate of the mastering display white point.",
-    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    note = "H.274 specifies x only for code values 5..=37000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -531,7 +640,7 @@ pub struct MasteringDisplay {
     pub white_point_x: u16,
     #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 y chromaticity coordinate of the mastering display white point.",
-    note = "16-bit unsigned integer in increments of 0.00002 (range 0..=50000).",
+    note = "H.274 specifies y only for code values 5..=42000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -542,7 +651,7 @@ pub struct MasteringDisplay {
     pub white_point_y: u16,
     #[wire(domain = Numeric, unit = "0.0001 cd/m^2",
     doc = "Nominal maximum luminance of the mastering display.",
-    note = "32-bit unsigned value in units of 0.0001 cd/m^2; must exceed min_display_mastering_luminance.",
+    note = "H.274 specifies the maximum only for code values 50000..=100000000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -553,7 +662,7 @@ pub struct MasteringDisplay {
     pub max_display_mastering_luminance: u32,
     #[wire(domain = Numeric, unit = "0.0001 cd/m^2",
     doc = "Nominal minimum luminance of the mastering display.",
-    note = "32-bit unsigned value in units of 0.0001 cd/m^2; must be less than max_display_mastering_luminance.",
+    note = "H.274 specifies the minimum only for codes 1..=50000. Both bounds cannot be 50000.",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -589,6 +698,47 @@ pub struct ContentLight {
     reference(spec = media_standards::H274_V4, clause = "8.10.2", role = semantics)
 )]
     pub max_pic_average_light_level: u16,
+}
+
+fn h274_xy(x: u16, y: u16) -> (Option<u16>, Option<u16>) {
+    (
+        (5..=37_000).contains(&x).then_some(x),
+        (5..=42_000).contains(&y).then_some(y),
+    )
+}
+
+impl DisplayPrimary {
+    /// H.274 §8.9.2 CIE 1931 (x, y) in units of 1/50000, independently specified.
+    pub fn h274_xy(&self) -> (Option<u16>, Option<u16>) {
+        h274_xy(self.display_primaries_x, self.display_primaries_y)
+    }
+}
+
+impl MasteringDisplay {
+    /// H.274 §8.9.2 white point (x, y) in units of 1/50000.
+    pub fn h274_white_point(&self) -> (Option<u16>, Option<u16>) {
+        h274_xy(self.white_point_x, self.white_point_y)
+    }
+
+    /// H.274 §8.9.2 (minimum, maximum) in units of 1/10000 cd/m².
+    /// Each absent bound is unspecified by this message.
+    pub fn h274_luminance(&self) -> (Option<u32>, Option<u32>) {
+        let min = self.min_display_mastering_luminance;
+        let max = self.max_display_mastering_luminance;
+        (
+            (1..=50_000).contains(&min).then_some(min),
+            (50_000..=100_000_000).contains(&max).then_some(max),
+        )
+    }
+}
+
+impl ContentLight {
+    /// H.274 §8.10.2 (MaxCLL, MaxFALL) bounds in cd/m². Zero omits only that bound.
+    pub fn upper_bounds(&self) -> (Option<u16>, Option<u16>) {
+        let max = self.max_content_light_level;
+        let average = self.max_pic_average_light_level;
+        ((max != 0).then_some(max), (average != 0).then_some(average))
+    }
 }
 
 #[derive(WireSchema)]
@@ -754,136 +904,7 @@ pub enum SeiError {
     Cancelled,
 }
 
-/// H.266 V4 D.2.1 assigns different payload syntaxes to the two SEI NAL types.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VvcSei {
-    Prefix,
-    Suffix,
-}
-
-impl VvcSei {
-    /// Consume one bounded SEI EBSP. Both paths validate the entire envelope,
-    /// even if the optional syntax tree runs out of space.
-    pub fn read<C: ByteCursor>(self, c: &mut C, field: FieldSpec) -> Result<(), SeiError> {
-        let start = c.current_byte_offset() as u32;
-        let ebsp = c.remaining_bytes(field);
-        let parse = |b: &mut SeiReader<'_>| {
-            read_sei(b, &ebsp, &[], SeiMode::Vvc(self), |c, h| {
-                match self.syntax(h.kind) {
-                    VvcPayloadSyntax::Registered => {
-                        codec_video_metadata::registered(c)?;
-                    }
-                    VvcPayloadSyntax::Unregistered => {
-                        user_data::unregistered(c, h.size)?;
-                    }
-                    VvcPayloadSyntax::MasteringDisplay => {
-                        mastering_display(c)?;
-                    }
-                    VvcPayloadSyntax::ContentLight => {
-                        content_light(c)?;
-                    }
-                    VvcPayloadSyntax::Other(_) => {}
-                }
-                Ok(SeiRemainder::Opaque)
-            })
-        };
-        if C::TRACING {
-            let report = inspect_rbsp(Sei::<()>::SCHEMA.root, &ebsp, parse);
-            c.mount_subtree_here(start, report.tree);
-            report.parsed
-        } else {
-            wire_codec::decode_rbsp(&ebsp, parse)
-        }
-    }
-
-    fn syntax(self, kind: u32) -> VvcPayloadSyntax {
-        use VvcSei::{Prefix, Suffix};
-        // H.266 V4 D.2.1. Retain the payload bytes for recognized syntaxes
-        // without a context-free decoder, as well as for reserved_message().
-        VvcPayloadSyntax::Other(Some(match (self, kind) {
-            (Prefix, 0) => "buffering_period",
-            (Prefix, 1) => "pic_timing",
-            (_, 3) => "filler_payload",
-            (_, 4) => return VvcPayloadSyntax::Registered,
-            (_, 5) => return VvcPayloadSyntax::Unregistered,
-            (Prefix, 19) => "film_grain_characteristics",
-            (Prefix, 45) => "frame_packing_arrangement",
-            (Prefix, 47) => "display_orientation",
-            (Prefix, 56) => "green_metadata",
-            (Prefix, 129) => "parameter_sets_inclusion_indication",
-            (Prefix, 130) => "decoding_unit_info",
-            (Suffix, 132) => "decoded_picture_hash",
-            (_, 133) => "scalable_nesting",
-            (Prefix, 137) => return VvcPayloadSyntax::MasteringDisplay,
-            (Prefix, 142) => "colour_transform_info",
-            (Prefix, 144) => return VvcPayloadSyntax::ContentLight,
-            (Prefix, 145) => "dependent_rap_indication",
-            (Prefix, 147) => "alternative_transfer_characteristics",
-            (Prefix, 148) => "ambient_viewing_environment",
-            (Prefix, 149) => "content_colour_volume",
-            (Prefix, 150) => "equirectangular_projection",
-            (Prefix, 153) => "generalized_cubemap_projection",
-            (Prefix, 154) => "sphere_rotation",
-            (Prefix, 155) => "regionwise_packing",
-            (Prefix, 156) => "omni_viewport",
-            (Prefix, 165) => "alpha_channel_info",
-            (Prefix, 168) => "frame_field_info",
-            (Prefix, 177) => "depth_representation_info",
-            (Prefix, 179) => "multiview_acquisition_info",
-            (Prefix, 180) => "multiview_view_position",
-            (Prefix, 200) => "sei_manifest",
-            (Prefix, 201) => "sei_prefix_indication",
-            (Prefix, 202) => "annotated_regions",
-            (Prefix, 203) => "subpic_level_info",
-            (Prefix, 204) => "sample_aspect_ratio_info",
-            (Prefix, 205) => "shutter_interval_info",
-            (Prefix, 206) => "extended_drap_indication",
-            (Prefix, 207) => "constrained_rasl_encoding_indication",
-            (Prefix, 208) => "scalability_dimension_info",
-            (Prefix, 209) => "vdi_sei_envelope",
-            (_, 210) => "nn_post_filter_characteristics",
-            (_, 211) => "nn_post_filter_activation",
-            (Prefix, 212) => "phase_indication",
-            (Prefix, 213) => "sei_processing_order",
-            (_, 214) => "processing_order_nesting",
-            (_, 215) => "encoder_optimization_info",
-            (Prefix, 216) => "source_picture_timing_info",
-            (_, 217) => "object_mask_info",
-            (Prefix, 218) => "modality_info",
-            (Prefix, 219) => "text_description",
-            (Prefix, 220) => "digitally_signed_content_initialization",
-            (_, 221) => "digitally_signed_content_selection",
-            (Suffix, 222) => "digitally_signed_content_verification",
-            (Suffix, 223) => "generative_face_video",
-            (Suffix, 224) => "generative_enhancement_face_video",
-            (Prefix, 225) => "ai_usage_restrictions_request",
-            (Prefix, 226) => "packed_regions_info",
-            (Prefix, 227) => "image_format_metadata",
-            _ => "reserved_message",
-        }))
-    }
-}
-
-#[derive(Clone, Copy)]
-enum VvcPayloadSyntax {
-    Registered,
-    Unregistered,
-    MasteringDisplay,
-    ContentLight,
-    Other(Option<&'static str>),
-}
-
-impl VvcPayloadSyntax {
-    fn label(self) -> Option<&'static str> {
-        Some(match self {
-            Self::Registered => "user_data_registered_itu_t_t35",
-            Self::Unregistered => "user_data_unregistered",
-            Self::MasteringDisplay => "mastering_display_colour_volume",
-            Self::ContentLight => "content_light_level_info",
-            Self::Other(name) => return name,
-        })
-    }
-}
+const MAX_SEI_MESSAGES: usize = 4096;
 
 enum SeiMode<'a> {
     Vvc(VvcSei),
@@ -897,10 +918,12 @@ enum SeiMode<'a> {
 pub fn visit_sei(
     ebsp: &[u8],
     cancelled: &mut dyn FnMut() -> bool,
-    visit: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
+    mut visit: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
 ) -> Result<(), SeiError> {
     wire_codec::decode_rbsp(ebsp, |c| {
-        read_sei(c, ebsp, &[], SeiMode::Visit(cancelled), visit)
+        read_sei(c, ebsp, &[], SeiMode::Visit(cancelled), |c, h| {
+            payload(c, h, true, &mut visit)
+        })
     })
 }
 
@@ -936,7 +959,7 @@ fn collect_sei<T>(
     mut decode: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiSyntax<T>>,
 ) -> Result<Sei<T>, SeiError> {
     let mut messages = Vec::new();
-    read_sei(c, ebsp, extra_names, SeiMode::Collect, |c, header| {
+    let mut collect = |c: &mut SeiReader<'_>, header: SeiPayload| {
         let start = c.logical_bits_read();
         let mut remainder = SeiRemainder::Opaque;
         let data = match header.kind {
@@ -960,6 +983,9 @@ fn collect_sei<T>(
             data,
         });
         Ok(remainder)
+    };
+    read_sei(c, ebsp, extra_names, SeiMode::Collect, |c, h| {
+        payload(c, h, true, &mut collect)
     })?;
     Ok(Sei { messages })
 }
@@ -969,7 +995,7 @@ fn read_sei(
     ebsp: &[u8],
     extra_names: &[(u32, &'static str)],
     mut mode: SeiMode<'_>,
-    mut decode: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
+    mut read_payload: impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<()>,
 ) -> Result<(), SeiError> {
     check_ebsp_len(ebsp.len()).map_err(SeiError::Limit)?;
     // A byte-aligned message cannot start at the final stop bit. Find the
@@ -992,7 +1018,7 @@ fn read_sei(
         // Visiting uses constant space. Each message consumes at least two
         // bytes of the bounded RBSP, even for an empty payload.
         match &mut mode {
-            SeiMode::Collect if index == 4096 => {
+            SeiMode::Collect if index as usize == MAX_SEI_MESSAGES => {
                 return Err(
                     WireCodecError::InvalidData("SEI message inspection limit exceeded").into(),
                 );
@@ -1017,7 +1043,7 @@ fn read_sei(
             let start = c.logical_bits_read();
             let result = c.with_rbsp_bytes(size as usize, |c| {
                 c.scope(Sei::<()>::F.payload, |c| {
-                    payload(c, kind, size, vvc.is_none(), &mut decode)
+                    read_payload(c, SeiPayload { kind, size })
                 })
             });
             at_boundary = c.is_byte_aligned() && (c.logical_bits_read() - start) / 8 == size;
@@ -1050,13 +1076,13 @@ fn read_sei(
 
 fn payload(
     c: &mut SeiReader<'_>,
-    kind: u32,
-    size: u32,
+    header: SeiPayload,
     sps_timing: bool,
-    decode: &mut impl FnMut(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
+    decode: impl FnOnce(&mut SeiReader<'_>, SeiPayload) -> WireCodecResult<SeiRemainder>,
 ) -> WireCodecResult<()> {
     let start = c.logical_bits_read();
-    let parsed = decode(c, SeiPayload { kind, size });
+    let SeiPayload { kind, size } = header;
+    let parsed = decode(c, header);
     // The streaming reader has already consumed all available bits and
     // attached the diagnostic to the field that ran out of data. Do not
     // synthesize an extra empty tail for the declared-but-missing bytes.
@@ -1146,6 +1172,19 @@ fn trailing_bits(c: &mut Bits<'_>, alignment: u32) -> WireCodecResult<()> {
 
 // Each 0xff extends the type or size by 255. Keep one field even for very
 // long runs and never allocate a buffer proportional to a declared size.
+fn read_extended_value(source: &mut impl BitRead) -> WireCodecResult<u32> {
+    let mut sum = 0u32;
+    loop {
+        let byte = source.read_u8(8)?;
+        sum = sum
+            .checked_add(u32::from(byte))
+            .ok_or(WireCodecError::VarIntOverflow("SEI"))?;
+        if byte != 0xff {
+            return Ok(sum);
+        }
+    }
+}
+
 fn extended_value(
     c: &mut Bits<'_>,
     field: FieldSpec,
@@ -1154,21 +1193,10 @@ fn extended_value(
 ) -> WireCodecResult<u32> {
     c.byte_field(
         field,
-        |source| {
-            let mut sum = 0u32;
-            loop {
-                let byte = source.read_u8(8)?;
-                sum = sum
-                    .checked_add(u32::from(byte))
-                    .ok_or(WireCodecError::VarIntOverflow("SEI"))?;
-                if byte != 0xff {
-                    return Ok(sum);
-                }
-            }
-        },
+        |source| read_extended_value(source),
         |&value, _| {
             let label = if let Some(vvc) = vvc {
-                vvc.syntax(value).label()
+                Some(vvc.label(value))
             } else if field == SeiPayload::F.kind {
                 match value {
                     0 => Some("buffering_period"),
@@ -1278,9 +1306,9 @@ fn payload_extension(c: &mut Bits<'_>, mut remaining: u32) -> WireCodecResult<()
     marker
 }
 
-fn mastering_display(c: &mut Bits<'_>) -> WireCodecResult<MasteringDisplay> {
+fn mastering_display<C: BitCursor>(c: &mut C) -> WireCodecResult<MasteringDisplay> {
     let f = MasteringDisplay::F;
-    let primary = |c: &mut Bits<'_>, index| {
+    let primary = |c: &mut C, index| {
         c.scope_indexed(f.display_primaries, index, |c| -> WireCodecResult<_> {
             Ok(DisplayPrimary {
                 display_primaries_x: c.u16_bits(DisplayPrimary::F.display_primaries_x, 16)?,
@@ -1297,7 +1325,7 @@ fn mastering_display(c: &mut Bits<'_>) -> WireCodecResult<MasteringDisplay> {
     })
 }
 
-fn content_light(c: &mut Bits<'_>) -> WireCodecResult<ContentLight> {
+fn content_light(c: &mut impl BitCursor) -> WireCodecResult<ContentLight> {
     let f = ContentLight::F;
     Ok(ContentLight {
         max_content_light_level: c.u16_bits(f.max_content_light_level, 16)?,
@@ -1731,13 +1759,14 @@ mod tests {
         );
     }
 
+    pub(super) const HDR10_PLUS: &[u8] = &[
+        0xb5, 0, 0x3c, 0, 1, 4, 1, 0x40, 0, 0x1f, 0x41, 0x86, 0xa0, 0x9c, 0x40, 0x3a, 0x98, 0x13,
+        0x88, 8, 0x28, 0x2e, 0xe2, 0xfa, 0x71, 0, 0x40, 0x4c, 0x80, 0xe1, 8, 0xc8, 0x96, 0x24, 0,
+    ];
+
     #[test]
     fn truncated_dynamic_hdr_stops_before_the_next_sei_even_if_the_next_byte_fits() {
-        let data = [
-            0xb5, 0, 0x3c, 0, 1, 4, 1, 0x40, 0, 0x1f, 0x41, 0x86, 0xa0, 0x9c, 0x40, 0x3a, 0x98,
-            0x13, 0x88, 8, 0x28, 0x2e, 0xe2, 0xfa, 0x71, 0, 0x40, 0x4c, 0x80, 0xe1, 8, 0xc8, 0x96,
-            0x24, 0,
-        ];
+        let data = HDR10_PLUS;
         for end in 6..=data.len() {
             let mut raw = vec![4, end as u8];
             raw.extend_from_slice(&data[..end]);

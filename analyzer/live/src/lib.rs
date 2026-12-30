@@ -11,6 +11,21 @@ pub use errors::{CaptureFailure, CaptureIssue, LiveCaptureError, LiveCaptureResu
 
 /// Extends the file readers with manifests and recordings captured by clients.
 pub struct Recordings;
+
+impl Recordings {
+    /// A codec-specific request must go through the validating file reader.
+    /// Ordinary opens still support manifests and captured recordings.
+    pub fn with_options(
+        options: &analyzer_inputs::InputOptions,
+    ) -> &dyn analyzer_core::RecordingReader {
+        if *options != analyzer_inputs::InputOptions::default() {
+            options
+        } else {
+            &Self
+        }
+    }
+}
+
 impl analyzer_core::RecordingReader for Recordings {
     fn open(
         &self,
@@ -32,8 +47,11 @@ impl analyzer_core::RecordingReader for Recordings {
 
 #[cfg(test)]
 mod tests {
+    use analyzer_core::RecordingReader;
     use analyzer_inputs::{DecoderParameters, Movie, MovieInventory};
     mod audio;
+    #[path = "../../../../codec/vvc/tests/support/du.rs"]
+    mod du;
     mod mp4_http;
     mod mp4_inventory;
     mod mpegts;
@@ -63,6 +81,20 @@ mod tests {
     use tokio_util::bytes::Bytes;
 
     use super::*;
+
+    #[test]
+    fn explicit_av2_end_is_forwarded_only_to_recording_readers() {
+        let options = analyzer_inputs::InputOptions::default().with_av2_complete_stream();
+        let reader = Recordings::with_options(&options);
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../inputs/tests/svt-av2.ivf"
+        ));
+        let session = reader.open(path, &mut ()).unwrap();
+        let assembly = analyzer_inputs::ingest::elementary::assemblies(&session).unwrap();
+        assert!(assembly.av2_complete_stream());
+        assert!(reader.pair(path, path, &mut ()).unwrap().is_none());
+    }
 
     fn sample_flv() -> Bytes {
         let demo_sess =
@@ -117,6 +149,76 @@ mod tests {
             bytes.extend_from_slice(&data);
         }
         bytes.into()
+    }
+
+    #[test]
+    fn av2_live_config_and_samples_join_their_physical_mp4_sources() {
+        use analyzer_inputs::demo::{Av2SampleEntryKind::*, build_av2_mp4};
+        use client_utils::tap::MemoryTap;
+        use httpfmp4_client::engine::HttpFmp4DemuxEngine;
+        use media_core::sample::SamplePayload;
+
+        for entry in [Av02, Au02] {
+            let bytes = build_av2_mp4(entry, true);
+            let mut demux = HttpFmp4DemuxEngine::new(Default::default());
+            let mut tap = MemoryTap::new();
+            let mut frames = Vec::new();
+            let now = Instant::now();
+            for chunk in bytes.chunks(7) {
+                demux.push_bytes(chunk, now, &mut tap, &mut frames).unwrap();
+            }
+            demux.finish_eof().unwrap();
+            assert_eq!(frames.iter().filter(|i| !i.frame.is_metadata()).count(), 4);
+            for tap_first in [true, false] {
+                let mut acc =
+                    accumulator::LiveSessionAccumulator::new("live", analyzer_inputs::formats::MP4);
+                for source in [tap_first, !tap_first] {
+                    if source {
+                        for (at, event) in tap.snapshot() {
+                            acc.push_tap_event(at, event);
+                        }
+                    } else {
+                        for item in &frames {
+                            acc.push_media_frame(item.clone());
+                        }
+                    }
+                }
+                let session = acc.snapshot().unwrap();
+                assert_eq!(session.source.as_slice(), bytes.as_ref());
+                let delivered = session
+                    .frames
+                    .iter()
+                    .filter(|f| session.mp4_record(f.id).unwrap().delivered)
+                    .collect::<Vec<_>>();
+                assert_eq!(delivered.len(), 4, "{entry:?}, tap first {tap_first}");
+                let config = delivered[0];
+                let meta = session.mp4_record(config.id).unwrap();
+                assert_eq!(config.kind, analyzer_core::FrameKind::Config);
+                assert_eq!(
+                    matches!(meta.source.payload, SamplePayload::InBand),
+                    entry == Au02
+                );
+                assert_eq!(config.byte_range.is_empty(), entry == Au02);
+                for sample in &delivered[1..] {
+                    let record = session.mp4_record(sample.id).unwrap();
+                    assert_eq!(record.config, Some(config.id));
+                    assert_eq!(record.source.generation, meta.source.generation);
+                }
+                let times = session
+                    .presentation()
+                    .displays()
+                    .iter()
+                    .map(|d| {
+                        session
+                            .display_time(d.id)
+                            .unwrap()
+                            .checked_micros()
+                            .unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(times, [0, 40_000, 80_000]);
+            }
+        }
     }
 
     #[test]
@@ -388,10 +490,10 @@ mod tests {
         std::fs::write(&segment, &bytes[start..]).unwrap();
         std::fs::write(&movie, &bytes).unwrap();
         for (first, second) in [(&init, &segment), (&segment, &init)] {
-            let (media, combined) =
-                analyzer_inputs::Inputs::try_open_mp4_pair(first, second, &mut ())
-                    .unwrap()
-                    .unwrap();
+            let (media, combined) = analyzer_inputs::Inputs
+                .pair(first, second, &mut ())
+                .unwrap()
+                .unwrap();
             assert_eq!(media, segment);
             assert_eq!(combined.source.file_position(0), Some((init.as_path(), 0)));
             assert_eq!(combined.source.file_position(start), Some((media, 0)));
@@ -400,12 +502,14 @@ mod tests {
             assert_eq!(combined.source.as_slice(), bytes.as_ref());
         }
         assert!(
-            analyzer_inputs::Inputs::try_open_mp4_pair(&init, &movie, &mut ())
+            analyzer_inputs::Inputs
+                .pair(&init, &movie, &mut ())
                 .unwrap()
                 .is_none()
         );
         assert!(
-            analyzer_inputs::Inputs::try_open_mp4_pair(&segment, &movie, &mut ())
+            analyzer_inputs::Inputs
+                .pair(&segment, &movie, &mut ())
                 .unwrap()
                 .is_none()
         );
@@ -671,11 +775,27 @@ mod tests {
         for (i, group) in [0..7, 7..10, 10..13, 13..15].into_iter().enumerate() {
             let frame = &index.frames()[i];
             assert_eq!(frame.group, group);
-            let FrameSyntax::Vvc { poc_lsb, .. } = frame.syntax else {
+            let FrameSyntax::Vvc { poc_lsb, poc, .. } = frame.syntax else {
                 panic!()
             };
             assert_eq!(usize::from(poc_lsb), [0, 1, 2, 0][i]);
+            assert_eq!(poc, Some(i32::from(poc_lsb)));
+            let refs = session.picture_references(frame.record).unwrap();
+            assert_eq!(refs.poc, i64::from(poc_lsb));
+            assert_eq!(refs.dpb.marking.is_random_access_reset(), i == 0 || i == 3);
+            assert!(
+                refs.slots().copied().eq((0..usize::from(poc_lsb))
+                    .rev()
+                    .map(|j| Some(index.frames()[j].record)))
+            );
             let picture = graph.picture(PictureId(i as u32)).unwrap();
+            let event = graph.first_display_for_picture(picture.id).unwrap();
+            assert_eq!(event.trigger, picture.producer);
+            assert_eq!(session.display_clock_record(event.id), Some(frame.record));
+            assert_eq!(
+                session.display_time(event.id),
+                session.frame_time(frame.record)
+            );
             let action = graph.action(picture.producer).unwrap();
             assert_eq!(
                 action.configuration,
@@ -698,7 +818,221 @@ mod tests {
             let packets = session.packets_of(frame.record);
             assert_eq!(packets.len(), frame.group.len());
             assert!(packets.iter().all(|p| p.protocol == "RTP(00000001)"));
+            assert!(index.external_vvc_config(frame).is_none());
         }
+    }
+
+    fn capture_vvc_aggregations(sdp: &'static str, groups: &[&[&[u8]]]) -> AnalysisSession {
+        use rtp_formats::codec::vvc::{VvcDonMode, VvcRtpPacket, VvcRtpPayload};
+        use std::io::Write;
+        use wire_codec::{WireDecodeWith, WireEncode};
+
+        let payloads = groups
+            .iter()
+            .map(|group| {
+                let units = group
+                    .iter()
+                    .map(|&raw| {
+                        let single =
+                            VvcRtpPacket::decode_with_exact(raw, VvcDonMode::InOrder).unwrap();
+                        let VvcRtpPayload::Single(nal) = single.payload else {
+                            panic!()
+                        };
+                        nal
+                    })
+                    .collect();
+                VvcRtpPacket {
+                    donl: None,
+                    payload: VvcRtpPayload::Aggregation(units),
+                }
+                .encode_to_bytes()
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        capture_interleaved(sdp, 1, move |socket| {
+            for (i, payload) in payloads.iter().enumerate() {
+                let len = u16::try_from(12 + payload.len()).unwrap();
+                socket.write_all(&[b'$', 0]).unwrap();
+                socket.write_all(&len.to_be_bytes()).unwrap();
+                socket.write_all(&[0x80, 0xe0, 0, i as u8 + 1]).unwrap();
+                socket
+                    .write_all(&(90_000 + i as u32 * 3_000).to_be_bytes())
+                    .unwrap();
+                socket.write_all(&1u32.to_be_bytes()).unwrap();
+                socket.write_all(payload).unwrap();
+            }
+        })
+    }
+
+    #[test]
+    fn rtsp_vvc_picture_timing_keeps_the_original_nal_layout_across_aggregations() {
+        use analyzer_inputs::{EntityAnchor, ingest::elementary::assemblies, inspect_lineage_node};
+
+        const DU: &[u8] = &du::compliant_du();
+        let units = wire_codec::nalu::find_annexb_nalu_ranges(DU)
+            .map(|(_, payload)| &DU[payload])
+            .collect::<Vec<_>>();
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=vtm\r\nt=0 0\r\na=control:*\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H266/90000\r\n\
+                   a=fmtp:96 level-id=255;sprop-sps=AHkACwL/gABAIECCNQBfRG6IRohCZGYTZWMECCeANFxERES+IiJdRERLuIiJckRES5YiIlzRERLniIit+T8v+X9S/uX8kv5ZfzS/nl/ES+oiX3ES+SIl8sRL5oiXzxENf9a1rWta1rWta1rcf2uxiQANu6ABm/zA9iE24AMNQAYagAw1ABhqABhqADDUAGGoAMNQgA==;sprop-pps=AIEAACBAggfy5CAb7IWWWAg=\r\n\
+                   a=control:video\r\n";
+        let s = capture_vvc_aggregations(sdp, &[&units[2..10], &units[10..]]);
+        let index = assemblies(&s).unwrap();
+        assert_eq!(index.frames().len(), 2);
+        for (picture, offset) in index.frames().iter().zip([1, 0]) {
+            let frame = s.frame(picture.record).unwrap();
+            assert_eq!(s.packets_of(frame.id).len(), 1);
+            let id = frame.sub_units[offset];
+            let stack = s.resolve_lineage(EntityAnchor::SubUnit(id));
+            let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+            assert_eq!(view.raw_bytes.as_ref(), &DU[208..218]);
+            let node = view
+                .tree
+                .find_by_path("pic_timing.pt_dpb_output_delay")
+                .unwrap();
+            assert_eq!(node.span.byte_range(), 5..8);
+            assert_eq!(node.span.effective_bits, 9);
+            assert_eq!(view.tree.ebsp_escapes, [6]);
+            for (delta, bytes) in [(1, 222..231), (4, 257..264)] {
+                let id = frame.sub_units[offset + delta];
+                let lineage = s.resolve_lineage(EntityAnchor::SubUnit(id));
+                let dui = inspect_lineage_node(&s, lineage.active_node().unwrap()).unwrap();
+                assert_eq!(dui.raw_bytes.as_ref(), &DU[bytes]);
+                let delay = dui
+                    .tree
+                    .find_by_path("dui_du_cpb_removal_delay_increment")
+                    .unwrap();
+                assert_eq!(delay.span.effective_bits, 7);
+                assert_eq!(
+                    delay.span.start,
+                    wire_codec::BitPos::new(4, if delta == 1 { 1 } else { 3 })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rtsp_vvc_sdp_and_aggregation_keep_declared_sets_separate_from_coded_nals() {
+        use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
+        use wire_codec::WireEncode;
+
+        const VTM: &[u8] = include_bytes!("../../inputs/tests/vtm.vvc");
+        // Only the DESCRIBE SDP carries the VTM SPS and PPS. One aggregation
+        // packet contains an entire picture, including the AUD and suffix SEI.
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=vtm\r\nt=0 0\r\na=control:*\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H266/90000\r\n\
+                   a=fmtp:96 sprop-sps=AHkADQIzgABAIEDCNQBfRG6IRohSZGYTZWMECCeANFxERES+IiJdRERLuIiJckRES5YiIlzRERLniIit+T8v+X9S/uX8kv5ZfzS/nl/ES+oiX3ES+SIl8sRL5oiXzxENf9a1rWta1rWta1rcf2uxiBA=;sprop-pps=AIEAACBAwikIAIHshZZYgA==\r\n\
+                   a=control:video\r\n";
+        let nals = [
+            &VTM[4..7],
+            &VTM[148..162],
+            &VTM[166..187],
+            &VTM[190..306],
+            &VTM[309..364],
+            &VTM[368..371],
+            &VTM[374..404],
+            &VTM[407..462],
+        ];
+        let session = capture_vvc_aggregations(sdp, &[&nals[..5], &nals[5..]]);
+        let index = assemblies(&session).unwrap();
+        assert_eq!(index.frames().len(), 2);
+        assert_eq!(session.sub_units.len(), nals.len());
+        let first = index.external_vvc_config(&index.frames()[0]).unwrap();
+        assert_eq!(first.sps().encode_to_vec().unwrap(), &VTM[11..124]);
+        assert_eq!(first.pps().encode_to_vec().unwrap(), &VTM[128..144]);
+        for (i, group) in [0..5, 5..8].into_iter().enumerate() {
+            let frame = &index.frames()[i];
+            assert_eq!(frame.group, group);
+            assert!(matches!(
+                frame.syntax,
+                FrameSyntax::Vvc {
+                    parameters: None,
+                    ..
+                }
+            ));
+            assert!(std::ptr::eq(
+                index.external_vvc_config(frame).unwrap(),
+                first
+            ));
+            assert_eq!(session.packets_of(frame.record).len(), 1);
+            let sample = session.frame(frame.record).unwrap();
+            let expected = nals[group.clone()].concat();
+            assert_eq!(
+                session
+                    .sample_bytes(sample, expected.len())
+                    .unwrap()
+                    .as_ref(),
+                expected
+            );
+            for (unit, &raw) in session.sub_units.range(group.clone()).zip(&nals[group]) {
+                assert_eq!(
+                    session
+                        .source
+                        .slice_bytes(unit.byte_range.clone())
+                        .unwrap()
+                        .as_ref(),
+                    raw
+                );
+            }
+            let refs = session.picture_references(frame.record).unwrap();
+            assert_eq!(refs.poc, i as i64);
+            assert_eq!(refs.slices[0].sub_unit_id.0, [3, 6][i]);
+        }
+    }
+
+    #[test]
+    fn rtsp_vvc_aggregation_preserves_a_standalone_picture_header_and_both_slices() {
+        use analyzer_core::SubUnitId;
+        use analyzer_inputs::ingest::elementary::assemblies;
+
+        // Same two-slice IDR framing vector as the raw elementary test.
+        // The entropy bytes delimit the two slices, not a reconstruction.
+        const VTM: &[u8] = include_bytes!("../../inputs/tests/vtm.vvc");
+        let mut sps = VTM[11..124].to_vec();
+        sps[3] = 0x0b;
+        sps[8] |= 0x80;
+        sps[20] &= 0xef;
+        let nals: [&[u8]; 6] = [
+            &VTM[4..7],
+            &sps,
+            &[
+                0, 0x81, 0, 0, 0x20, 0x40, 0xc2, 0x07, 0xd2, 0x53, 0x08, 0x01,
+            ],
+            &[0, 0x99, 0x88, 0x01, 0x80],
+            &[0, 0x41, 0x09, 0xe0, 0xab, 0xcd, 0xef, 0x80],
+            &[0, 0x41, 0x49, 0xe0, 0xef, 0xab, 0xcd, 0x80],
+        ];
+        let sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=vtm\r\nt=0 0\r\na=control:*\r\n\
+                   m=video 0 RTP/AVP 96\r\na=rtpmap:96 H266/90000\r\na=control:video\r\n";
+        let session = capture_vvc_aggregations(sdp, &[&nals]);
+        let index = assemblies(&session).unwrap();
+        assert_eq!(index.frames().len(), 1);
+        let frame = &index.frames()[0];
+        assert_eq!(frame.group, 0..6);
+        assert_eq!(frame.coded, 3..6);
+        assert!(index.external_vvc_config(frame).is_none());
+        assert_eq!(session.packets_of(frame.record).len(), 1);
+        let expected = nals.concat();
+        let record = session.frame(frame.record).unwrap();
+        assert_eq!(
+            session
+                .sample_bytes(record, expected.len())
+                .unwrap()
+                .as_ref(),
+            expected
+        );
+        let action = session
+            .presentation()
+            .action_for_unit(SubUnitId(3))
+            .unwrap();
+        assert_eq!(action.units, [SubUnitId(3), SubUnitId(4), SubUnitId(5)]);
+        let refs = session.picture_references(frame.record).unwrap();
+        assert!(
+            refs.slices
+                .iter()
+                .map(|s| s.sub_unit_id)
+                .eq([SubUnitId(4), SubUnitId(5)])
+        );
     }
 
     #[test]

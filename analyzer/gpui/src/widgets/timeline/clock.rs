@@ -59,6 +59,12 @@ impl Cursor {
 
     fn command(self, tab: &SessionState) -> Option<AppCommand> {
         let anchor = self.target(tab)?;
+        if self.audio.is_none()
+            && let Some(point) = tab.presentation_lanes().video?.hit(self.time)
+            && point.display.is_some()
+        {
+            return point.video_step(&tab.session)?.command(&tab.session);
+        }
         Some(if matches!(anchor, EntityAnchor::TrackTime { .. }) {
             AppCommand::OpenInView {
                 view: analyzer_app::AnalysisView::Audio,

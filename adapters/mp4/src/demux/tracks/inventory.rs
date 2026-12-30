@@ -1,6 +1,7 @@
 //! Interpret one physically located track without requiring other tracks
 //! or descriptions to be playable. The caller owns the raw index.
 use bytes::Bytes;
+use codec_av2::assembly::Av2TemporalUnit;
 use codec_common::video::{ParameterEffect, ParameterEvent, ParameterPhase, ParameterSetsRef};
 use codec_h264::slice::AvcParameterSets;
 use codec_hevc::slice::HevcParameterSets;
@@ -8,9 +9,11 @@ use media_core::{
     MediaFrame,
     sample::{SamplePayload, SampleSource, SourceSpan},
 };
-use mp4_formats::boxes::{MovieBox, TrackBox};
+use mp4_formats::boxes::{Av2AlphaRole, MovieBox, TrackBox};
 
-use super::{SampleContext, SelectedTrack, decode_description, record_spans, track_defaults};
+use super::{
+    SampleContext, SampleEvidence, SelectedTrack, decode_description, record_spans, track_defaults,
+};
 use crate::{
     errors::{Mp4AdapterError, Mp4AdapterResult},
     fragment::TrackFragmentDefaults,
@@ -22,7 +25,22 @@ pub struct SampleInterpreter {
     track: SelectedTrack,
 }
 
+/// Delivery may need a single transport configuration even when the file
+/// carries a valid multi-layer TU. A disagreement with the sample entry
+/// is separate from both an unsupported projection and damaged OBU data.
+pub enum Av2SampleProjection {
+    File,
+    PropertyConflict(Box<Mp4AdapterError>),
+    Transport {
+        source: SampleSource,
+        configuration: Option<Box<(SampleSource, MediaFrame)>>,
+    },
+}
+
 pub struct InterpretedSample {
+    /// A sample-entry violation retained solely for inspection. The codec
+    /// context remains usable for parsing later dependent pictures.
+    pub visual_error: Option<Box<Mp4AdapterError>>,
     pub configuration: Option<(SampleSource, MediaFrame)>,
     pub source: SampleSource,
     pub frame: MediaFrame,
@@ -160,11 +178,14 @@ impl SampleParameters {
 impl SampleInterpreter {
     /// Keep the original one-based stsd numbering. Each unavailable slot
     /// has its own error and never substitutes a neighboring entry.
+    /// `box_start` and the offsets passed in `IndexedSample` name the
+    /// same byte source, even for captures interleaving several streams.
     pub fn new(
         movie: &MovieBox,
         track: &TrackBox,
         payload: &[u8],
         header_size: u64,
+        box_start: u64,
     ) -> (Self, Vec<Option<Mp4AdapterError>>) {
         let (frag, index) = track_defaults(movie, track, true);
         let empty_keys = crate::cenc::CencKeyRing::default();
@@ -214,11 +235,75 @@ impl SampleInterpreter {
         );
         state.needs_configuration |= initial.is_none();
         state.records = record_spans(track, payload, header_size);
+        state.record_base = box_start;
         (Self { track: state }, errors)
     }
 
+    /// Project an inspected clear AV2 TU without decoding it a second time.
+    /// The caller owns the file assembler across all samples of this entry,
+    /// including after a TU can no longer use a single transport configuration.
+    /// File and PropertyConflict preserve the original TU and do not
+    /// activate a transport configuration.
+    pub fn project_av2(
+        &mut self,
+        unit: Av2TemporalUnit,
+        sample: IndexedSample,
+        span: SourceSpan,
+    ) -> Mp4AdapterResult<(Av2TemporalUnit, Av2SampleProjection)> {
+        let slot = self
+            .track
+            .frag
+            .description_slot(sample.sample_description_index)?;
+        let Some(DecodedTrackConfig::Av2 {
+            content,
+            has_nclx,
+            pixi,
+            ..
+        }) = self.description(sample.sample_description_index)
+        else {
+            return Ok((unit, Av2SampleProjection::File));
+        };
+        let project = || {
+            crate::av2::single_layer_config(&unit, pixi.as_ref(), Av2AlphaRole::Colour)?;
+            crate::av2::resolved_content(&unit, *content, *has_nclx)
+        };
+        let unit = match project() {
+            Err(Mp4AdapterError::UnsupportedCodec(_)) => {
+                return Ok((unit, Av2SampleProjection::File));
+            }
+            Err(error) => {
+                return Ok((unit, Av2SampleProjection::PropertyConflict(Box::new(error))));
+            }
+            Ok(Some(ci)) => unit.with_external_content(ci)?,
+            Ok(None) => unit,
+        };
+        let dts = u64::try_from(sample.dts_ns.max(0)).map_err(|_| {
+            Mp4AdapterError::InvalidSampleTable("sample DTS exceeds u64 nanoseconds".into())
+        })?;
+        let changed = self.track.needs_configuration || slot != self.track.active_slot;
+        let emit = self.track.activate_av2(&unit, changed)?;
+        let configuration = self
+            .track
+            .finish_description(slot, emit, dts)?
+            .and_then(|frame| Some((self.track.config_source()?, frame)));
+        let source = self.track.source(SamplePayload::Data {
+            span,
+            clock: sample.clock,
+        });
+        Ok((
+            unit,
+            Av2SampleProjection::Transport {
+                source,
+                configuration: configuration.map(Box::new),
+            },
+        ))
+    }
+
     /// Keep the edit in source ticks for decoders that refine the PCM clock.
-    pub fn presentation_edit(&self) -> Option<crate::timeline::PresentationEdit> {
+    /// An unsupported edit still permits inspection of physical samples.
+    pub fn presentation_edit(
+        &self,
+    ) -> Result<Option<crate::timeline::PresentationEdit>, crate::timeline::MediaEditError> {
         self.track.edit
     }
 
@@ -253,10 +338,24 @@ impl SampleInterpreter {
     /// A lost or uninterpretable sample can contain in-band updates. Keep
     /// the previous generation for history only, until a new valid sample.
     pub fn invalidate(&mut self) {
-        self.track.needs_configuration = true;
+        self.track.invalidate();
     }
 
     pub fn interpret(
+        &mut self,
+        raw: Bytes,
+        sample: IndexedSample,
+        span: SourceSpan,
+        timeline_shift_ns: i128,
+    ) -> Mp4AdapterResult<InterpretedSample> {
+        let result = self.try_interpret(raw, sample, span, timeline_shift_ns);
+        if result.is_err() && self.track.av2.is_some() {
+            self.track.invalidate();
+        }
+        result
+    }
+
+    fn try_interpret(
         &mut self,
         raw: Bytes,
         sample: IndexedSample,
@@ -277,13 +376,13 @@ impl SampleInterpreter {
         let mut candidate = self.track.clone();
         // Container declarations are kept separately, never promoted to
         // codec evidence. Use exactly the player's validated sample mapping.
-        let mut parameters = None;
+        let mut evidence = SampleEvidence::default();
         let (config, frames) = candidate.build_frame(
             raw,
             sample,
             timeline_shift_ns,
             SampleContext {
-                parameter_output: Some(&mut parameters),
+                inspection: Some(&mut evidence),
                 ..Default::default()
             },
         )?;
@@ -297,10 +396,11 @@ impl SampleInterpreter {
         });
         self.track = candidate;
         Ok(InterpretedSample {
+            visual_error: evidence.visual_error,
             configuration,
             source,
             frame,
-            parameters,
+            parameters: evidence.parameters,
         })
     }
 }

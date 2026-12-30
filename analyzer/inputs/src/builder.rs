@@ -92,13 +92,19 @@ impl SessionBuilder {
             && s.source.len() == source.len()
     }
 
-    fn build_diagnostics(
+    fn prepare_publication(
         &self,
-        draft: &IngestDraft,
+        draft: &mut IngestDraft,
         base: Option<&AnalysisSession>,
     ) -> (SnapshotVec<DiagnosticIssue>, bool) {
         let mut diagnostics = base.map(|s| s.diagnostics.clone()).unwrap_or_default();
-        let mut stable = true;
+        // Consume changes only after successful indexing. A cancelled
+        // append must leave the previous revision and this marker intact.
+        let changed = draft
+            .container_configs
+            .video_assembly
+            .take_vvc_colour_change();
+        let mut stable = !changed.is_some_and(|id| base.is_some_and(|s| s.frame(id).is_some()));
         for issue in &self.issues[diagnostics.len()..] {
             let linked = link_issue(issue.clone(), draft);
             if let Some(s) = base
@@ -287,7 +293,7 @@ impl SessionBuilder {
             .builtin()
             .expect("published by this builder")
             .clone();
-        let (diagnostics, stable) = self.build_diagnostics(draft, base);
+        let (diagnostics, stable) = self.prepare_publication(draft, base);
         let session = self.publish(source, draft.clone(), index, diagnostics, base, stable);
         self.published = Some(session.clone());
         Ok(Some(session))
@@ -329,7 +335,7 @@ impl SessionBuilder {
                 return Err(error);
             }
         };
-        let (diagnostics, stable) = self.build_diagnostics(draft, base);
+        let (diagnostics, stable) = self.prepare_publication(draft, base);
         let session = self.publish(source, draft.clone(), index, diagnostics, base, stable);
         self.published = Some(session.clone());
         Ok(session)
@@ -365,7 +371,7 @@ impl SessionBuilder {
             .as_ref()
             .filter(|s| Self::can_extend(s, &source, &draft));
         let index = self.index_records(&source, &mut draft, base, observer, true)?;
-        let (diagnostics, stable) = self.build_diagnostics(&draft, base);
+        let (diagnostics, stable) = self.prepare_publication(&mut draft, base);
         Ok(self.publish(source, draft, index, diagnostics, base, stable))
     }
 
@@ -410,7 +416,8 @@ impl SessionBuilder {
                 self.format,
                 source,
                 frame,
-                draft.container_configs.mp4.frames.get(&frame.id),
+                draft,
+                &index.navigation.presentation,
             );
         }
         Ok(index)

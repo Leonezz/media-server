@@ -152,7 +152,7 @@ impl Editor {
     pub fn hint(&self) -> String {
         match self.mode {
             Mode::Locate => {
-                "#11   90ms   0x2E7BEB.1   slice_type   pixel:326,325   sample:912,0   packet:2"
+                "#11   90ms   picture:1   display:2   0x2E7BEB.1   slice_type   pixel:326,325   sample:912,0"
                     .into()
             }
             Mode::Filter => r#"frame.type == "key"   ·   empty clears the query"#.into(),
@@ -289,6 +289,9 @@ pub(super) fn locate(tab: &SessionState, query: &str) -> Result<AppCommand, Stri
 fn entity(tab: &SessionState, query: &str) -> Result<AppCommand, &'static str> {
     let query = query.trim();
     let session = &tab.session;
+    if let Some((location, _)) = tab.video_location(query) {
+        return Ok(AppCommand::Locate(location));
+    }
     if let Some(ms) = query
         .strip_suffix("ms")
         .or_else(|| query.strip_prefix("pts:"))
@@ -343,6 +346,32 @@ fn entity(tab: &SessionState, query: &str) -> Result<AppCommand, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_destinations_select_the_producer_or_the_exact_output() {
+        use analyzer_core::presentation::{DisplayEventId, PictureId};
+        use analyzer_playback::VideoSelection;
+        let ivf = include_bytes!("../../inputs/tests/svt-av2.ivf");
+        let raw = [&ivf[44..286], &ivf[298..]].concat();
+        let session = analyzer_inputs::Inputs::from_bytes("sample.av2", raw.into(), None).unwrap();
+        let (mut engine, _) =
+            analyzer_app::WorkspaceEngine::new(vec![("svt".into(), None, session)]);
+        for (query, record, expected) in [
+            ("picture:1", 4, VideoSelection::Picture(PictureId(1))),
+            ("display:1", 6, VideoSelection::Display(DisplayEventId(1))),
+            ("display:2", 6, VideoSelection::Display(DisplayEventId(2))),
+        ] {
+            let command = locate(engine.active_tab(), query).unwrap();
+            engine.reduce(command);
+            let tab = engine.active_tab();
+            assert_eq!(tab.analysis_view, analyzer_app::AnalysisView::Video);
+            assert_eq!(tab.selection.selected_frame, Some(FrameId(record)));
+            assert_eq!(tab.decode_selection, expected);
+        }
+        for query in ["0ms", "display:3", "picture:99", "display:##0"] {
+            assert!(locate(engine.active_tab(), query).is_err(), "{query}");
+        }
+    }
 
     #[test]
     fn edits_whole_graphemes_and_rejects_oversize_or_multiline_paste() {

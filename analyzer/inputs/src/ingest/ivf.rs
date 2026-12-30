@@ -1,8 +1,10 @@
 use crate::index::BuiltinSession;
-use ivf_formats::{IvfFrameHeader, IvfHeader, IvfHeaderError};
+use codec_av2::assembly::{Av2PresentationAnchors, Av2TemporalUnit};
+use ivf_formats::{AV2_FOURCC, IvfFrameHeader, IvfHeader, IvfHeaderError};
 use wire_codec::{ByteReader, WireCodecError, WireDecode};
 use yams_diagnostics::ResultExt;
 
+use super::elementary::Av2End;
 use crate::video;
 use crate::{
     errors::AnalyzerResult,
@@ -67,6 +69,119 @@ impl IvfRecords {
     }
 }
 
+/// A DKIF timestamp describes a record. Only compare it to an AV2
+/// presentation when the original TU occupies that entire record, even
+/// after selection. This does not bind the recording's display clock.
+#[derive(Default)]
+pub(super) struct Av2Clock(std::collections::BTreeMap<u8, Av2PresentationAnchors<Option<FrameId>>>);
+
+impl Av2Clock {
+    pub(super) fn observe(
+        &mut self,
+        draft: &mut IngestDraft,
+        id: FrameId,
+        full: &Av2TemporalUnit,
+        unit: &Av2TemporalUnit,
+    ) {
+        let ivf = &draft.container_configs.ivf;
+        let Some(header) = ivf.header.as_ref() else {
+            return;
+        };
+        let base = header.time_base();
+        let record = &draft.frames[id.0 as usize];
+        let at = (record.payload_range.start == full.obus()[0].offset
+            && record.sub_units.len() == full.obus().len()
+            && full
+                .obus()
+                .last()
+                .is_some_and(|o| o.range().end == record.payload_range.end))
+        .then_some(id);
+        if unit.ends_previous_multistream() {
+            self.0.clear();
+        }
+        // §7.6. Reassign every old physical X, including streams absent
+        // from the TU that first declares their logical identities.
+        let mut physical = unit
+            .initial_stream_assignment()
+            .map(|_| std::mem::take(&mut self.0));
+        let mut conflict = None;
+        for group in unit.extended_layers() {
+            let first = &group[0];
+            let x = first.header().xlayer_id();
+            let stream = first.stream_id();
+            let previous = match &mut physical {
+                Some(old) => old.remove(&x),
+                None => self.0.get(&stream).copied(),
+            }
+            .unwrap_or_default();
+            let Some((next, mut outputs)) = previous.advance(unit, x, at) else {
+                continue;
+            };
+            self.0.insert(stream, next);
+            if at.is_none() || conflict.is_some() {
+                continue;
+            }
+            conflict = outputs.find_map(|(frame, reference)| {
+                // §E.5.7. No prior RAP need exist for the first presentation.
+                // An incomplete RAP is an unknown anchor, not zero ticks.
+                let base = base?;
+                let anchor = reference.flatten()?;
+                frame.display_timing()?;
+                let ticks = ivf.records[id.0 as usize]
+                    .timestamp
+                    .checked_sub(ivf.records[anchor.0 as usize].timestamp);
+                // A known negative interval cannot equal an unsigned
+                // tick count. Keep it distinct from a missing anchor.
+                let source = frame.temporal_point_conflict(
+                    ticks.map(u128::from),
+                    base.numerator,
+                    base.denominator,
+                )?;
+                Some((Some(anchor), source.payload_range()?.start))
+            });
+        }
+        if let Some(old) = physical {
+            for (x, previous) in old {
+                if let Some(stream) = unit.successor_stream_id(x)
+                    && let Some((next, _)) = previous.advance(unit, x, None)
+                {
+                    self.0.insert(stream, next);
+                }
+            }
+        }
+        // Different counts from the same RAP cannot agree on a single
+        // instant, even when the unit of either clock is unknown.
+        if let Some((anchor, offset)) = conflict.or_else(|| {
+            at?;
+            let source = unit.coincident_temporal_point_conflict()?;
+            Some((None, source.payload_range()?.start))
+        }) {
+            let issues = &mut draft.container_configs.issues;
+            issues.push(crate::DiagnosticIssue {
+                evidence: None,
+                id: crate::DiagnosticId(issues.len() as u32),
+                severity: crate::DiagnosticSeverity::Warning,
+                code: "IVF_AV2_TEMPORAL_POINT".into(),
+                title: "AV2 temporal point differs from the IVF record clock".into(),
+                detail: match anchor {
+                    Some(anchor) => format!(
+                        "The temporal point at byte {offset} disagrees with the IVF presentation interval from record {} to record {}.",
+                        anchor.0, id.0,
+                    ),
+                    None => format!(
+                        "The temporal point at byte {offset} conflicts with another output at the same instant in IVF record {}.", id.0,
+                    ),
+                },
+                packet_id: record.packet_ids.first().copied(),
+                frame_id: Some(id),
+                timestamp_ms: draft.frame_times.get(&id).and_then(|time| time.checked_micros()).map(|us| us / 1000),
+                measured_ms: None,
+                threshold_ms: None,
+            });
+        }
+    }
+}
+
 /// Ingest an IVF container (`DKIF` file header + 12-byte frame headers) carrying AV1/AV2/VP8/VP9.
 pub fn ingest_ivf(source: &ByteSource) -> AnalyzerResult<IngestDraft> {
     ingest_ivf_observed(source, &mut ())
@@ -84,11 +199,22 @@ pub(crate) fn read(
     observer: &mut dyn crate::IndexObserver,
     bindings: video::Bindings,
 ) -> AnalyzerResult<IngestDraft> {
+    read_at(source, observer, bindings, crate::InputOptions::default())
+}
+
+pub(crate) fn read_at(
+    source: &ByteSource,
+    observer: &mut dyn crate::IndexObserver,
+    bindings: video::Bindings,
+    options: crate::InputOptions,
+) -> AnalyzerResult<IngestDraft> {
+    let end = options.av2_end();
+    let point = options.av2_operating_point();
     let bytes = source.as_slice();
     let header = match IvfHeader::decode(&mut ByteReader::from_slice(bytes)) {
         Ok(header) => header,
         Err(IvfHeaderError::Wire(WireCodecError::UnexpectedEof { .. }))
-            if bytes.starts_with(b"DKIF") =>
+            if end == Av2End::Recording && point.is_none() && bytes.starts_with(b"DKIF") =>
         {
             return Ok(IngestDraft {
                 container_header_range: Some(0..bytes.len()),
@@ -103,7 +229,6 @@ pub(crate) fn read(
         }
     };
     // SVT-AV2 0.1 writes AV02 and a sequence of Annex B OBUs per IVF record.
-    const AV2_FOURCC: &[u8; 4] = b"AV02";
     let codec = match &header.fourcc {
         b"AV01" => bindings.identify(VideoCodecCommon::AV1),
         AV2_FOURCC => bindings.identify(VideoCodecCommon::AV2),
@@ -111,6 +236,16 @@ pub(crate) fn read(
         b"VP90" => bindings.identify(VideoCodecCommon::VP9),
         other => CodecKind::Unknown(String::from_utf8_lossy(other).into_owned()),
     };
+    if point.is_some() && codec != crate::codecs::AV2 {
+        return Err(crate::AnalyzerError::UnsupportedFormat(
+            "AV2 operating point requires an AV02 IVF recording".into(),
+        ));
+    }
+    if end == Av2End::Bitstream && codec != crate::codecs::AV2 {
+        return Err(crate::AnalyzerError::UnsupportedFormat(
+            "Complete AV2 requires an AV02 IVF recording".into(),
+        ));
+    }
     let width = u32::from(header.width);
     let height = u32::from(header.height);
     let time_base = header.time_base();
@@ -144,12 +279,12 @@ pub(crate) fn read(
     draft.container_configs.video = bindings;
     draft.container_configs.ivf.header = Some(header);
     let mut av2 = (codec == crate::codecs::AV2).then(|| {
-        draft.container_configs.video_track = Some(super::elementary::capabilities(&codec));
+        draft.container_configs.video_track = Some(super::elementary::capabilities());
         // The container declaration is available through ivf_header(). Use
         // only the selected and cropped codec dimensions for the track.
         draft.tracks[0].width = None;
         draft.tracks[0].height = None;
-        super::elementary::Av2Index::default()
+        super::elementary::Av2Index::new(&mut draft, options)
     });
     let mut gop_index = 0u32;
     let mut track = video::Track::default();
@@ -162,6 +297,11 @@ pub(crate) fn read(
         })?;
         let mut reader = ByteReader::from_slice(&bytes[offset..]);
         let Ok(frame) = IvfFrameHeader::decode(&mut reader) else {
+            if end == Av2End::Bitstream || point.is_some() {
+                return Err(crate::AnalyzerError::InvalidRange(format!(
+                    "Incomplete IVF frame header at byte {offset}"
+                )));
+            }
             let index = draft.packets.len();
             draft.packets.push(PacketRecord {
                 id: PacketId(index as u32),
@@ -181,6 +321,11 @@ pub(crate) fn read(
         let payload_start = bytes.len() - reader.remaining();
         let declared_end = payload_start.saturating_add(frame.frame_size as usize);
         let truncated = declared_end > bytes.len();
+        if truncated && (end == Av2End::Bitstream || point.is_some()) {
+            return Err(crate::AnalyzerError::InvalidRange(format!(
+                "Incomplete IVF frame payload at byte {payload_start}"
+            )));
+        }
         let payload_end = declared_end.min(bytes.len());
         let frame_range = offset..payload_end;
         let payload_range = payload_start..payload_end;
@@ -311,7 +456,7 @@ pub(crate) fn read(
     }
 
     if let Some(assembler) = av2 {
-        assembler.finish(&mut draft);
+        assembler.finish(&mut draft)?;
     }
     Ok(draft)
 }

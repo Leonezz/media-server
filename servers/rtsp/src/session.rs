@@ -1,6 +1,7 @@
 //! Drive RTSP framing, the media source and transport readiness on one task.
 use std::{io, net::SocketAddr, time::Instant};
 
+use rtp_formats::codec::vvc::VvcSendMode;
 use rtp_session::clock::ClockAnchor;
 use server_utils::auth::AdmissionService;
 use server_utils::auth::{AuthorizedRequest, DescribeIntent, PublishIntent};
@@ -29,7 +30,7 @@ use crate::{
 
 mod control;
 mod udp;
-use udp::UdpTracks;
+use udp::{RecordingEdge, UdpTracks};
 
 const TCP_READ_SCRATCH_LEN: usize = 16 * 1024;
 // FIN also means a client finished sending a pipeline and is awaiting replies.
@@ -105,6 +106,7 @@ impl RoleRelease {
 pub struct RtspSession<IO = TcpStream> {
     center: StreamCenterHandle,
     playback: Playback,
+    vvc_send_mode: VvcSendMode,
     reader: ReadHalf<IO>,
     writer: OutboundWriter<WriteHalf<IO>>,
     peer_addr: SocketAddr,
@@ -138,6 +140,7 @@ where
         Self {
             center,
             playback: Playback::default(),
+            vvc_send_mode: VvcSendMode::IN_ORDER,
             reader,
             writer: OutboundWriter::new(writer),
             peer_addr,
@@ -157,6 +160,12 @@ where
 
     pub fn with_playback(mut self, playback: Playback) -> Self {
         self.playback = playback;
+        self
+    }
+
+    /// Apply only to locally generated DESCRIBE and PLAY tracks.
+    pub fn with_vvc_send_mode(mut self, mode: VvcSendMode) -> Self {
+        self.vvc_send_mode = mode;
         self
     }
 
@@ -320,11 +329,7 @@ where
                 }
                 res = self.udp_tracks.receive(udp_scratch) => {
                     let (track_index, is_rtcp, len) = res?;
-                    if let Some(event) = self.engine.handle_udp_datagram(
-                        engine_now(), track_index, is_rtcp, &udp_scratch[..len],
-                    )? {
-                        self.handle_engine_event(event).await?;
-                    }
+                    self.receive_udp(track_index, is_rtcp, &udp_scratch[..len]).await?;
                 }
                 outcome = poll_role_channel(&mut self.role, can_pull_play, egress_batch) => match outcome? {
                     RolePollOutcome::PlayBatch(0) => {
@@ -395,7 +400,49 @@ where
         Ok(())
     }
 
+    async fn drain_recording_udp(&mut self, edge: RecordingEdge) -> RtspServerResult<()> {
+        if self.engine.mode() == crate::engine::RtspEngineMode::Recording {
+            let now = engine_now();
+            let packets = self.udp_tracks.recording_tail(edge);
+            const PACKETS_PER_TURN: usize = 16;
+            for (i, packet) in packets.iter().enumerate() {
+                if i != 0 && i.is_multiple_of(PACKETS_PER_TURN) {
+                    tokio::task::yield_now().await;
+                }
+                let frames =
+                    self.engine
+                        .record_udp(now, packet.index, packet.rtcp, &packet.data)?;
+                self.publish_ingress(frames).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn receive_udp(
+        &mut self,
+        track_index: usize,
+        is_rtcp: bool,
+        data: &[u8],
+    ) -> RtspServerResult<()> {
+        if is_rtcp && self.engine.mode() == crate::engine::RtspEngineMode::Recording {
+            self.drain_recording_udp(RecordingEdge::Control(track_index))
+                .await?;
+            let frames = self
+                .engine
+                .record_udp(engine_now(), track_index, true, data)?;
+            return self.publish_ingress(frames).await;
+        }
+        if let Some(event) =
+            self.engine
+                .handle_udp_datagram(engine_now(), track_index, is_rtcp, data)?
+        {
+            self.handle_engine_event(event).await?;
+        }
+        Ok(())
+    }
+
     async fn finish_recording(&mut self) -> RtspServerResult<()> {
+        self.drain_recording_udp(RecordingEdge::Finish).await?;
         loop {
             let (frames, finished) = self.engine.finish_recording(engine_now());
             self.publish_ingress(frames).await?;

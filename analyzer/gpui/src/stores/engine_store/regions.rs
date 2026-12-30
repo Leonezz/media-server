@@ -218,7 +218,7 @@ mod tests {
             frame_id,
             decode_gen: tab.decode_gen,
             mode: DecodeMode::Video(store.active_channel_view()),
-            action: tab.decode_action,
+            selection: tab.decode_selection,
         };
         let session = tab.session.clone();
         store.decode.enqueue(key, session, None);
@@ -335,7 +335,7 @@ mod tests {
                 frame_id: FrameId(3),
                 decode_gen: DecodeGen(2),
                 mode: DecodeMode::Video(ChannelView::Rgb),
-                action: None,
+                selection: Default::default(),
             },
             source: SourceId::allocate(),
             revision: 4,

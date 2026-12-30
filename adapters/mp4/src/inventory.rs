@@ -1,12 +1,19 @@
 //! Read-only ISO BMFF track inventory independent of playback track selection and decoders.
 
+mod visual;
+pub use visual::{
+    SampleSapDescription, SampleSapGroup, SampleSapGroups, SampleVisualGroups, SapGroupError,
+    VisualDescription, VisualGroupDefaults, VisualSampleGroups,
+};
+
 use std::ops::Range;
 
 use bytes::Bytes;
 use mp4_formats::{
     boxes::{
-        HandlerType, MovieBox, SampleEntry, SampleGroupDescriptionBox, TrackBox, TrackFragmentBox,
-        TrackHeaderFlags, VisualSampleEntryHeader,
+        Av2AlphaBinding, Av2AlphaRole, HandlerType, MovieBox, SampleEntry,
+        SampleGroupDescriptionBox, TrackBox, TrackFragmentBox, TrackHeaderFlags,
+        VisualSampleEntryHeader,
     },
     descriptors::ObjectTypeIndication,
     errors::{Mp4FormatError, Mp4FormatResult},
@@ -37,7 +44,10 @@ impl From<HandlerType> for Mp4TrackKind {
         match handler {
             HandlerType::Video => Self::Video,
             HandlerType::Audio => Self::Audio,
-            HandlerType::Hint | HandlerType::Meta | HandlerType::Other(_) => Self::Unknown,
+            HandlerType::AuxiliaryVideo
+            | HandlerType::Hint
+            | HandlerType::Meta
+            | HandlerType::Other(_) => Self::Unknown,
         }
     }
 }
@@ -89,6 +99,13 @@ pub enum Mp4TrackCodec {
 /// Why a discovered MP4 track has no indexed media samples or cannot be played.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Mp4TrackCapabilityReason {
+    /// The auxiliary video handler is intentionally non-presenting.
+    AuxiliaryVideo,
+    /// A single-track demuxer cannot present either member independently.
+    Av2Alpha {
+        role: Av2AlphaRole,
+        valid: bool,
+    },
     Encrypted {
         sample_entry: FourCC,
         original_format: Option<FourCC>,
@@ -158,6 +175,8 @@ pub struct Mp4TrackInventory {
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
     pub encrypted: bool,
+    /// Structural linkage in MovieBox order, independent of decoder support.
+    pub av2_alpha: Option<Av2AlphaBinding>,
     pub capabilities: Mp4TrackCapabilities,
     pub box_spans: Mp4TrackBoxSpans,
 }
@@ -228,6 +247,7 @@ impl Mp4MoovTrackInventory {
                 .entries
                 .into_iter()
                 .find_map(|entry| entry.error)
+                .or(item.reference_error)
                 .or(item.error)
             {
                 return Err(error.into());
@@ -341,12 +361,13 @@ fn inventory_moov_tracks_with(
     moov: &MovieBox,
     spans: &[Mp4TrackBoxSpans],
 ) -> Vec<Mp4TrackInventory> {
+    let alpha = moov.av2_alpha();
     moov.tracks
         .iter()
         .enumerate()
         .map(|(index, trak)| {
             let box_spans = spans.get(index).cloned().unwrap_or_default();
-            inventory_single_track(moov, trak, box_spans)
+            inventory_single_track(moov, trak, box_spans, alpha.get(index).cloned())
         })
         .collect()
 }
@@ -372,6 +393,7 @@ fn inventory_single_track(
     moov: &MovieBox,
     trak: &TrackBox,
     box_spans: Mp4TrackBoxSpans,
+    av2_alpha: Option<Av2AlphaBinding>,
 ) -> Mp4TrackInventory {
     let track_id = trak.tkhd.track_id;
     let flags = Mp4TrackFlags::from_raw(trak.tkhd.full_header.flags);
@@ -430,6 +452,16 @@ fn inventory_single_track(
                 code: "mp4.non_local_data".into(),
             }),
         )
+    } else if let Some(binding) = &av2_alpha
+        && !encrypted
+    {
+        (
+            false,
+            Some(Mp4TrackCapabilityReason::Av2Alpha {
+                role: binding.role,
+                valid: binding.issue.is_none(),
+            }),
+        )
     } else {
         classify_capability(
             kind,
@@ -464,6 +496,7 @@ fn inventory_single_track(
         sample_rate,
         channels,
         encrypted,
+        av2_alpha,
         capabilities: Mp4TrackCapabilities {
             discovered: true,
             indexed: false,
@@ -527,7 +560,7 @@ fn classify_sample_entry_codec(
         SampleEntry::Hevc { .. } => Mp4TrackCodec::Hevc,
         SampleEntry::Vvc { .. } => Mp4TrackCodec::Vvc,
         SampleEntry::Av1 { .. } => Mp4TrackCodec::Av1,
-        SampleEntry::Av2 { .. } => Mp4TrackCodec::Av2,
+        SampleEntry::Av2 { .. } | SampleEntry::PreservedAv2(_) => Mp4TrackCodec::Av2,
         SampleEntry::Vp8 { .. } => Mp4TrackCodec::Vp8,
         SampleEntry::Vp9 { .. } => Mp4TrackCodec::Vp9,
         SampleEntry::Opus { .. } => Mp4TrackCodec::Opus,
@@ -608,6 +641,7 @@ fn declared_track_duration_ticks(trak: &TrackBox, sample_count: u32) -> Option<u
 
 fn visual_header(entry: &SampleEntry) -> Option<&VisualSampleEntryHeader> {
     match entry {
+        SampleEntry::PreservedAv2(source) => visual_header(source.entry()),
         SampleEntry::ProRes { visual, .. }
         | SampleEntry::Avc { visual, .. }
         | SampleEntry::Hevc { visual, .. }
@@ -718,6 +752,7 @@ fn reason_for_entry_error(
         SampleEntry::ProRes { .. }
         | SampleEntry::Vvc { .. }
         | SampleEntry::Av2 { .. }
+        | SampleEntry::PreservedAv2(_)
         | SampleEntry::Unknown { .. } => Mp4TrackCapabilityReason::UnsupportedSampleEntry {
             fourcc: entry.format(),
         },
@@ -755,6 +790,9 @@ fn classify_capability(
                 original_format,
             }),
         );
+    }
+    if handler == HandlerType::AuxiliaryVideo {
+        return (false, Some(Mp4TrackCapabilityReason::AuxiliaryVideo));
     }
     if kind == Mp4TrackKind::Unknown {
         return (

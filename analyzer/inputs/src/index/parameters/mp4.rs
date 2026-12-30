@@ -319,6 +319,7 @@ mod tests {
                             sample: m.sample,
                             epoch: m.binding.and_then(|b| b.discontinuity),
                             description: m.description,
+                            exclude_clock: false,
                         },
                         &mut graph,
                     )

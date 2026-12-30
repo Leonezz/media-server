@@ -271,7 +271,9 @@ impl TapMpegTsPackets {
             })
             .collect();
         let is_vvc = df.is_vvc();
-        let source = if let Some(mut source) = df.vvc_source.take() {
+        let source = if let (Some(mut source), Some(config_generation)) =
+            (df.vvc_source.take(), df.vvc_config_generation)
+        {
             for pes in &mut source.pes {
                 // A short optional field may share a buffer with the start of
                 // the payload. Retain and charge exactly the header bytes.
@@ -282,6 +284,8 @@ impl TapMpegTsPackets {
             }
             Some(TapFrameSource::MpegTsVvc(Box::new(TapVvcSource {
                 pid: df.pid.get(),
+                physical_pid: df.physical_pid.get(),
+                config_generation,
                 discontinuity_sequence: self.discontinuity_sequence,
                 after_discontinuity: df.after_discontinuity,
                 pts_ticks_rel: df.pts_ticks_rel,
@@ -290,9 +294,14 @@ impl TapMpegTsPackets {
                 framed_slices: std::mem::take(&mut df.framed_slices),
                 source: *source,
             })))
-        } else if is_vvc && df.is_synthesized_config {
+        } else if is_vvc
+            && df.is_synthesized_config
+            && let Some(config_generation) = df.vvc_config_generation
+        {
             Some(TapFrameSource::MpegTsVvcConfig {
                 pid: df.pid.get(),
+                physical_pid: df.physical_pid.get(),
+                config_generation,
                 discontinuity_sequence: self.discontinuity_sequence,
                 after_discontinuity: df.after_discontinuity,
             })

@@ -1,6 +1,10 @@
 //! A location always identifies its coordinate system. A pending request
 //! follows its original track even if the user inspects another track.
-use analyzer_core::{EntityAnchor, FrameId, InspectTarget, TrackId};
+use analyzer_core::{
+    AnalysisEntity, AnalysisKey, EntityAnchor, FrameId, InspectTarget, TrackId,
+    presentation::{DisplayEventId, PictureId},
+};
+use analyzer_playback::VideoSelection;
 use wire_codec::NodeId;
 
 use super::SessionState;
@@ -24,6 +28,7 @@ pub enum TimeMatch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Location {
     Record(FrameId),
+    Video(AnalysisKey),
     Time(TimeTarget),
     Byte {
         domain: ByteDomain,
@@ -41,6 +46,33 @@ pub enum Location {
 }
 
 impl SessionState {
+    /// Resolve a picture at its producer or a display at its trigger. The key
+    /// retains the snapshot identity until the user confirms the destination.
+    pub fn video_location(&self, query: &str) -> Option<(Location, crate::VideoPin)> {
+        let (kind, number) = query.trim().split_once(':')?;
+        let number = number.trim();
+        let id = number.strip_prefix('#').unwrap_or(number).parse().ok()?;
+        let selection = match kind {
+            "picture" => VideoSelection::Picture(PictureId(id)),
+            "display" => VideoSelection::Display(DisplayEventId(id)),
+            _ => return None,
+        };
+        let frame = self
+            .session
+            .presentation()
+            .action(selection.action(&self.session)?)?
+            .record;
+        let pin = crate::VideoPin { frame, selection };
+        Some((Location::Video(pin.analysis_key(&self.session)?), pin))
+    }
+
+    pub fn timed_display(&self, target: TimeTarget) -> Option<crate::VideoStep> {
+        let lane = self.timeline_model.presentation.track(target.track)?;
+        let point = lane.hit(target.pts_ms.checked_mul(1_000)?)?;
+        point.display?;
+        point.video_step(&self.session)
+    }
+
     /// Select a track with actual presentation timestamps. Config records
     /// and fabricated display spacing on raw streams do not establish a clock.
     pub fn time_target(&self, pts_ms: i64) -> Option<TimeTarget> {
@@ -52,12 +84,7 @@ impl SessionState {
             .iter()
             .filter(|t| kind.is_none_or(|kind| t.kind == kind))
             .filter(|t| active.is_none_or(|id| t.id == id))
-            .filter(|t| {
-                self.session
-                    .nearest_presentation(t.id, pts_ms)
-                    .and_then(|id| self.session.frame_time(id))
-                    .is_some()
-            })
+            .filter(|t| self.timeline_model.presentation.track(t.id).is_some())
             .min_by_key(|t| {
                 (
                     Some(t.id) != preferred,
@@ -91,8 +118,10 @@ impl SessionState {
                 TimeMatch::Outside
             };
         }
-        lane.hit(time)
-            .map_or(TimeMatch::Gap, |p| TimeMatch::Nearest(p.id))
+        lane.hit(time).map_or(TimeMatch::Gap, |p| {
+            let record = p.video_step(&self.session).map_or(p.id, |step| step.id);
+            TimeMatch::Nearest(record)
+        })
     }
 
     pub fn byte_location(&self, offset: usize) -> Option<Location> {
@@ -130,9 +159,20 @@ impl SessionState {
     }
 
     pub(crate) fn locate(&mut self, location: Location) -> Vec<AppEffect> {
+        let mut analysis = None;
         let location = match location {
             Location::Time(target) => match self.resolve_time(target) {
-                TimeMatch::Nearest(id) => Location::Record(id),
+                TimeMatch::Nearest(id) => {
+                    if let Some(step) = self.timed_display(target) {
+                        analysis = step.analysis_key(&self.session);
+                        if analysis.is_none()
+                            && !step.selection.is_record_preview(&self.session, step.id)
+                        {
+                            return Vec::new();
+                        }
+                    }
+                    Location::Record(id)
+                }
                 TimeMatch::Gap => {
                     return self.open_in_view(
                         AnalysisView::Audio,
@@ -159,11 +199,24 @@ impl SessionState {
         let before = self.current_position();
         let mut effects = vec![];
         match location {
+            Location::Video(key)
+                if matches!(
+                    key.entity,
+                    AnalysisEntity::Picture(_) | AnalysisEntity::Display(_)
+                ) && self.session.resolve_analysis(key).is_some() =>
+            {
+                self.analysis_view = AnalysisView::Video;
+                effects = self.select_analysis(key, false);
+            }
             Location::Record(id) if self.session.frame(id).is_some() => {
                 if self.analysis_view == AnalysisView::Overview {
                     self.analysis_view = AnalysisView::Timing;
                 }
-                if self.selection.anchor != EntityAnchor::Frame(id) {
+                if let Some(key) = analysis {
+                    effects = self.select_analysis(key, false);
+                } else if self.selection.anchor != EntityAnchor::Frame(id)
+                    || self.selection.analysis.is_some()
+                {
                     effects = self.select_anchor(EntityAnchor::Frame(id), false);
                 }
                 if self.analysis_view == AnalysisView::Bitstream {

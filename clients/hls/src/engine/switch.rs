@@ -3,10 +3,10 @@
 use std::time::{Duration, Instant};
 
 use super::{
-    HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, MediaPlaylist,
-    SampleProgress, Step, Url,
+    HlsAction, HlsPullEngine, HlsPullMode, HlsTrackRole, HlsTrackState, ManifestCodecs,
+    MasterTargets, MediaPlaylist, SampleProgress, Step, Url,
     playlist::{TrackPlan, compute_trailing_msn, parts_at, prefix_duration},
-    resolve_master_targets, strip_hls_query,
+    strip_hls_query,
 };
 use crate::errors::HlsClientResult;
 
@@ -14,6 +14,7 @@ pub(super) struct PendingVariant {
     preference: Option<String>,
     primary: Url,
     audio: Option<Url>,
+    codecs: ManifestCodecs,
     subtitles: Option<super::selection::SubtitleRendition>,
     phase: Phase,
 }
@@ -61,25 +62,21 @@ impl HlsPullEngine {
             self.preferred_layer = layer;
             return false;
         };
-        let (primary, audio) = match resolve_master_targets(layer.as_deref(), master_url, master) {
+        let MasterTargets {
+            primary,
+            audio,
+            codecs,
+            subtitles,
+        } = match self.resolve_master_targets(layer.as_deref(), master_url, master) {
             Ok(targets) => targets,
             Err(error) => {
                 self.layer_failures.record("hls.resolve", &error);
                 return false;
             }
         };
-        let subtitles = if self.pull_subtitles {
-            match super::resolve_subtitle_rendition(layer.as_deref(), master_url, master) {
-                Ok(subtitles) => subtitles,
-                Err(error) => {
-                    self.layer_failures.record("hls.resolve", &error);
-                    return false;
-                }
-            }
-        } else {
-            None
-        };
-        if self.primary.media_url.as_ref() == Some(&primary) && !self.changes_audio(audio.as_ref())
+        if self.primary.media_url.as_ref() == Some(&primary)
+            && self.primary.codecs == codecs
+            && !self.changes_audio(audio.as_ref())
         {
             self.preferred_layer = layer;
             self.commit_subtitles(subtitles);
@@ -89,6 +86,7 @@ impl HlsPullEngine {
             preference: layer,
             primary,
             audio,
+            codecs,
             subtitles,
             phase: Phase::Ready,
         });
@@ -260,6 +258,8 @@ impl HlsPullEngine {
                 };
                 let mut track =
                     self.prepare_track(role, pending.primary.clone(), &self.primary, media);
+                track.codecs = pending.codecs;
+                track.demux.set_manifest_codecs(track.codecs);
                 if let SwitchBoundary::AfterSegment(msn) = boundary {
                     track.mark_segment_consumed(msn);
                 }
@@ -426,18 +426,18 @@ impl HlsPullEngine {
 
     fn commit_variant(
         &mut self,
-        mut primary: PreparedTrack,
+        primary: PreparedTrack,
         change_audio: bool,
         audio: Option<PreparedTrack>,
     ) {
         self.queue
             .retain(|step| !change_audio && step.role() == Some(HlsTrackRole::Audio));
-        primary.track.inherit_demux(&mut self.primary);
-        self.primary = primary.track;
+        let previous = std::mem::replace(&mut self.primary, primary.track);
+        self.primary.inherit_demux(previous);
         self.commit_plan(primary.plan);
         if change_audio {
             self.audio = audio.map(|mut audio| {
-                if let Some(old) = &mut self.audio {
+                if let Some(old) = self.audio.take() {
                     audio.track.inherit_demux(old);
                 }
                 self.commit_plan(audio.plan);
@@ -461,10 +461,14 @@ impl HlsTrackState {
                     .is_some())
     }
 
-    fn inherit_demux(&mut self, old: &mut Self) {
+    fn inherit_demux(&mut self, mut old: Self) {
         std::mem::swap(&mut self.demux, &mut old.demux);
+        if self.codecs != old.codecs {
+            // Retain counters but never reuse an init bound to a different CODECS declaration.
+            self.demux.adopt(old.demux);
+        }
         if self.media_url == old.media_url {
-            self.ts_tail = std::mem::take(&mut old.ts_tail);
+            self.ts_tail = old.ts_tail;
             self.demux.reset_transport();
         } else if self.demux.is_mpegts() {
             self.demux.reset_rendition();

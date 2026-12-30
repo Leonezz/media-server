@@ -9,6 +9,9 @@ authors.workspace = true
 [lib]
 crate-type = ["lib"]
 
+[features]
+udp = ["dep:socket2"]
+
 [dependencies]
 rand = { workspace = true }
 rand_core = { workspace = true }
@@ -16,3 +19,4 @@ hmac = { workspace = true }
 md-5 = { workspace = true }
 sha1 = { workspace = true }
 sha2 = { workspace = true }
+socket2 = { workspace = true, optional = true }

@@ -8,7 +8,7 @@ mod sample;
 pub use pixi::{Av2PixelChannel, Av2PixelInformationBox, PixelChannelId, PixelSubsampling};
 pub use sample::{Av2Sample, CmafAv2Sequence};
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use bytes::{Buf, Bytes};
 
@@ -21,10 +21,11 @@ use wire_codec::{
     WireDecode, WireDecodeWith, WireEncode, WireInspect, WireInspectWith, WireSchema,
 };
 
+use super::SampleEntry;
 use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
-    header::finish_exact_sub,
+    header::{BoxHeader, finish_exact_sub},
 };
 
 const VERSION: u8 = 0;
@@ -32,7 +33,97 @@ const VERSION_BITS: u32 = 4;
 const PROFILE_BITS: u32 = 5;
 const LEVEL_BITS: u32 = 5;
 const TIER_BITS: u32 = 1;
-const MAX_CONFIG_OBUS: usize = u8::MAX as usize + 1;
+const AV2C_HEADER_BYTES: usize = 2;
+
+/// One complete clear AV2 entry, including its original box header. Only
+/// fully interpreted child boxes are eligible for byte-preserving copies.
+#[derive(WireSchema)]
+#[wire(name = "av2_source_entry", spec = media_standards::AV2_ISOBMFF_20261221, syntax = "3.2.1")]
+pub struct Av2SourceEntry {
+    /// Bounded sample entry box including any extended size.
+    #[wire(domain = Structure, spec = media_standards::ISO_14496_12_2026, syntax = "4.2.2")]
+    header: BoxHeader,
+    /// Validated av02 or au02 visual properties and decoder record.
+    #[wire(domain = Structure)]
+    entry: SampleEntry,
+    #[wire(skip)]
+    payload: Bytes,
+}
+
+impl Av2SourceEntry {
+    pub fn entry(&self) -> &SampleEntry {
+        &self.entry
+    }
+}
+
+impl fmt::Debug for Av2SourceEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Av2SourceEntry")
+            .field("header", &self.header)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Av2SourceEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header && self.payload == other.payload
+    }
+}
+
+impl Eq for Av2SourceEntry {}
+
+impl WireInspect for Av2SourceEntry {
+    type Error = Mp4FormatError;
+    const SCHEMA: &'static StructSchema = &Self::SCHEMA;
+
+    fn decode_wire<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<Self> {
+        let (header, kind) = c.scope(Self::F.header, |c| {
+            let h = BoxHeader::decode_child(c)?;
+            let kind = Av2SampleEntryKind::from_fourcc(h.box_type).ok_or_else(|| {
+                c.field_error(
+                    BoxHeader::F.box_type,
+                    Mp4FormatError::InvalidField {
+                        box_type: FourCC::STSD,
+                        field: "box_type",
+                        reason: "expected a clear AV2 sample entry".into(),
+                    },
+                )
+            })?;
+            Ok::<_, Mp4FormatError>((h, kind))
+        })?;
+        let (payload, entry) =
+            c.sub_bytes_with_raw(Self::F.entry, header.child_payload_len()?, |sub| {
+                let entry = SampleEntry::read_av2(sub, kind, true)?;
+                finish_exact_sub(sub)?;
+                Ok::<_, Mp4FormatError>(entry)
+            })?;
+        Ok(Self {
+            header,
+            entry,
+            payload,
+        })
+    }
+}
+
+impl WireDecode for Av2SourceEntry {
+    type Error = Mp4FormatError;
+
+    fn decode<B: Buf + Clone>(reader: &mut ByteReader<B>) -> Mp4FormatResult<Self> {
+        Self::decode_wire(reader)
+    }
+}
+
+impl WireEncode for Av2SourceEntry {
+    type Error = Mp4FormatError;
+
+    fn encode(&self, writer: &mut ByteWriter<'_>) -> Mp4FormatResult<()> {
+        writer.transaction(|w| {
+            self.header.encode(w)?;
+            w.write_slice(&self.payload);
+            Ok(())
+        })
+    }
+}
 
 /// The entry and configuration code form a pair, never two independent choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
@@ -136,17 +227,24 @@ pub struct OutOfBandAv2CodecConfigurationBox {
 }
 
 impl OutOfBandAv2CodecConfigurationBox {
-    pub fn try_new(obus: Vec<Av2Obu>) -> Mp4FormatResult<Self> {
-        if !(1..=MAX_CONFIG_OBUS).contains(&obus.len()) {
+    /// Validate the eight-bit count-minus-one before copying any payloads.
+    pub fn validate_count(count: usize) -> Mp4FormatResult<()> {
+        const MAX_CONFIG_OBUS: usize = u8::MAX as usize + 1;
+        if !(1..=MAX_CONFIG_OBUS).contains(&count) {
             return Err(Mp4FormatError::InvalidField {
                 box_type: FourCC::AV2C,
                 field: "config_obus_count_minus1",
-                reason: format!("expected 1 to {MAX_CONFIG_OBUS} OBUs, got {}", obus.len()),
+                reason: format!("expected 1 to {MAX_CONFIG_OBUS} OBUs, got {count}"),
             });
         }
-        let mut order = sample::ObuOrder::default();
+        Ok(())
+    }
+
+    pub fn try_new(obus: Vec<Av2Obu>) -> Mp4FormatResult<Self> {
+        Self::validate_count(obus.len())?;
+        let mut check = sample::RecordCheck::configuration();
         for (index, obu) in obus.iter().enumerate() {
-            order.config(obu, index)?;
+            check.config(obu, index)?;
         }
         Ok(Self { obus })
     }
@@ -161,20 +259,36 @@ impl WireInspect for OutOfBandAv2CodecConfigurationBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<Self> {
+        Self::read(c, false)
+    }
+}
+
+fn nonzero_unused(box_type: FourCC) -> Mp4FormatError {
+    Mp4FormatError::InvalidField {
+        box_type,
+        field: "unused",
+        reason: "a byte-preserving AV2 copy requires zero unused bits".into(),
+    }
+}
+
+impl OutOfBandAv2CodecConfigurationBox {
+    fn read(c: &mut impl ByteCursor, preserve: bool) -> Mp4FormatResult<Self> {
         let total = c.remaining();
         let f = Self::F;
         c.msb_fields::<1, _, _, Mp4FormatError, _>(f.header, |b| {
             version(b, f.version, FourCC::AV2C)?;
-            b.u8_bits(f.unused, u8::BITS - VERSION_BITS)?;
+            if b.u8_bits(f.unused, u8::BITS - VERSION_BITS)? != 0 && preserve {
+                return Err(b.field_error(f.unused, nonzero_unused(FourCC::AV2C)));
+            }
             Ok(())
         })?;
         let count = usize::from(c.u8(f.config_obus_count_minus1)?) + 1;
         let mut obus = Vec::with_capacity(count.min(c.remaining() / 2));
-        let mut order = sample::ObuOrder::default();
+        let mut check = sample::RecordCheck::configuration();
         for index in 0..count {
             let obu = c.scope_indexed(f.obus, index as u32, |c| {
                 let obu = read_obu(c, FourCC::AV2C, index as u32, total - c.remaining())?;
-                order.config(&obu, index)?;
+                check.config(&obu, index)?;
                 Ok::<_, Mp4FormatError>(obu)
             })?;
             obus.push(obu);
@@ -236,10 +350,18 @@ impl WireInspect for InBandAv2CodecConfigurationBox {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<Self> {
+        Self::read(c, false)
+    }
+}
+
+impl InBandAv2CodecConfigurationBox {
+    fn read(c: &mut impl ByteCursor, preserve: bool) -> Mp4FormatResult<Self> {
         let f = Self::F;
         c.msb_fields::<2, _, _, Mp4FormatError, _>(f.fields, |b| {
             version(b, f.version, FourCC::AU2C)?;
-            b.bit(f.unused)?;
+            if b.bit(f.unused)? && preserve {
+                return Err(b.field_error(f.unused, nonzero_unused(FourCC::AU2C)));
+            }
             let max_profile_idc = b
                 .try_map_bits(f.max_profile_idc, PROFILE_BITS, |v| {
                     Av2Profile::try_from(v as u8)
@@ -276,7 +398,8 @@ impl WireEncode for InBandAv2CodecConfigurationBox {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Configuration {
-    OutOfBand(OutOfBandAv2CodecConfigurationBox),
+    // A source entry and its remux plan share the parsed parameter bank.
+    OutOfBand(Arc<OutOfBandAv2CodecConfigurationBox>),
     InBand(InBandAv2CodecConfigurationBox),
 }
 
@@ -338,7 +461,7 @@ impl Av2CodecConfiguration {
     pub const fn first_obu_offset(&self) -> Option<usize> {
         match &self.record {
             // One version/unused octet followed by config_obus_count_minus1.
-            Configuration::OutOfBand(_) => Some(2),
+            Configuration::OutOfBand(_) => Some(AV2C_HEADER_BYTES),
             Configuration::InBand(_) => None,
         }
     }
@@ -359,7 +482,7 @@ impl TryFrom<OutOfBandAv2CodecConfigurationBox> for Av2CodecConfiguration {
     fn try_from(record: OutOfBandAv2CodecConfigurationBox) -> Mp4FormatResult<Self> {
         Ok(Self {
             original: record.encode_to_bytes()?,
-            record: Configuration::OutOfBand(record),
+            record: Configuration::OutOfBand(Arc::new(record)),
         })
     }
 }
@@ -372,17 +495,27 @@ impl WireInspectWith<Av2SampleEntryKind> for Av2CodecConfiguration {
         c: &mut C,
         kind: Av2SampleEntryKind,
     ) -> Mp4FormatResult<Self> {
+        Self::read(c, kind, false)
+    }
+}
+
+impl Av2CodecConfiguration {
+    pub(super) fn read(
+        c: &mut impl ByteCursor,
+        kind: Av2SampleEntryKind,
+        preserve: bool,
+    ) -> Mp4FormatResult<Self> {
         let field = match kind {
             Av2SampleEntryKind::Av02 => Self::F.av2c,
             Av2SampleEntryKind::Au02 => Self::F.au2c,
         };
         let (original, record) = c.sub_bytes_with_raw(field, c.remaining(), |sub| {
             let record = match kind {
-                Av2SampleEntryKind::Av02 => {
-                    Configuration::OutOfBand(OutOfBandAv2CodecConfigurationBox::decode_wire(sub)?)
-                }
+                Av2SampleEntryKind::Av02 => Configuration::OutOfBand(Arc::new(
+                    OutOfBandAv2CodecConfigurationBox::read(sub, preserve)?,
+                )),
                 Av2SampleEntryKind::Au02 => {
-                    Configuration::InBand(InBandAv2CodecConfigurationBox::decode_wire(sub)?)
+                    Configuration::InBand(InBandAv2CodecConfigurationBox::read(sub, preserve)?)
                 }
             };
             finish_exact_sub(sub)?;

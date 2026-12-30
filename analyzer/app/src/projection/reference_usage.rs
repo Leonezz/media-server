@@ -1,12 +1,15 @@
 //! Direct prediction use in one decoded picture. Keep candidate order in
 //! the session index and keep these measurements with the decoded preview.
 
+mod coding_units;
+pub use coding_units::{ReferenceProbe, SlotObservation};
+
 use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
 use analyzer_core::{
-    FrameId, PictureReferences,
+    FrameId, PictureReferences, ReferenceSource, SliceReferences,
     model::{MotionVector, PictureGeometry, Prediction, PredictionCell, SampleRows},
 };
 use analyzer_playback::reconstruction::Component;
@@ -20,13 +23,27 @@ pub struct ReferenceSlot {
 }
 
 impl ReferenceSlot {
-    pub fn target(self, picture: &PictureReferences) -> Option<FrameId> {
-        *picture
+    /// Both UIs present the current slice's L0 slots followed by L1.
+    pub fn at_ordinal(
+        slice: usize,
+        refs: &SliceReferences,
+        ordinal: usize,
+    ) -> Option<(Self, ReferenceSource)> {
+        let first = refs.lists[0].len();
+        let list = usize::from(ordinal >= first);
+        let index = if list == 0 { ordinal } else { ordinal - first };
+        Some((Self { slice, list, index }, refs.source(list, index)?))
+    }
+
+    pub fn source(self, picture: &PictureReferences) -> Option<ReferenceSource> {
+        picture
             .slices
             .get(self.slice)?
-            .lists
-            .get(self.list)?
-            .get(self.index)?
+            .source(self.list, self.index)
+    }
+
+    pub fn target(self, picture: &PictureReferences) -> Option<FrameId> {
+        self.source(picture)?.frame_id()
     }
 
     /// A zero vector is observed use. An absent motion map cannot certify
@@ -424,33 +441,9 @@ impl ReferenceUsage {
         {
             return None;
         }
-        let mut targets = BTreeMap::new();
-        let slices = picture
-            .into_iter()
-            .flat_map(|p| p.slices.iter())
-            .map(|slice| SliceUsage {
-                colour_plane_id: slice.colour_plane_id,
-                total: VisibleArea::default(),
-                slots: slice.lists.each_ref().map(|list| {
-                    list.iter()
-                        .map(|id| {
-                            id.map(|frame| {
-                                targets.insert(frame, VisibleArea::default());
-                                SlotUsage {
-                                    frame,
-                                    used: VisibleArea::default(),
-                                }
-                            })
-                        })
-                        .collect()
-                }),
-            })
-            .collect::<Vec<_>>();
-        let mut usage = (!targets.is_empty()).then_some(Self {
-            slices,
-            targets,
-            total: VisibleArea::default(),
-        });
+        let mut usage = picture
+            .map(Self::for_picture)
+            .filter(|u| !u.targets.is_empty());
         let mut stats = PredictionStats::default();
 
         // A joint grid contributes each visible cell once. With independent
@@ -483,7 +476,13 @@ impl ReferenceUsage {
                 |site, area| {
                     stats.observe(site.mode, site.motion);
                     if let Some(refs) = &mut usage
-                        && refs.observe(site.slice_index, site.motion, area).is_none()
+                        && refs
+                            .observe(
+                                site.slice_index,
+                                site.motion.map(|m| m.map(MotionVector::slot)),
+                                area,
+                            )
+                            .is_none()
                     {
                         // Keep complete grid counts but publish no partial slots.
                         usage = None;
@@ -494,19 +493,44 @@ impl ReferenceUsage {
         (!cancelled()).then_some((stats, usage))
     }
 
-    fn observe(
-        &mut self,
-        slice: usize,
-        motion: [Option<MotionVector>; 2],
-        area: u64,
-    ) -> Option<()> {
+    fn for_picture(picture: &PictureReferences) -> Self {
+        let mut targets = BTreeMap::new();
+        let slices = picture
+            .slices
+            .iter()
+            .map(|slice| SliceUsage {
+                colour_plane_id: slice.colour_plane_id,
+                total: VisibleArea::default(),
+                slots: slice.lists.each_ref().map(|list| {
+                    list.iter()
+                        .map(|id| {
+                            id.map(|frame| {
+                                targets.insert(frame, VisibleArea::default());
+                                SlotUsage {
+                                    frame,
+                                    used: VisibleArea::default(),
+                                }
+                            })
+                        })
+                        .collect()
+                }),
+            })
+            .collect();
+        Self {
+            slices,
+            targets,
+            total: VisibleArea::default(),
+        }
+    }
+
+    fn observe(&mut self, slice: usize, slots: [Option<usize>; 2], area: u64) -> Option<()> {
         let slice = self.slices.get_mut(slice)?;
         self.total.add_cell(area);
         slice.total.add_cell(area);
         let mut previous = None;
-        for (list, mv) in motion.into_iter().enumerate() {
-            let Some(mv) = mv else { continue };
-            let slot = slice.slots[list].get_mut(mv.slot())?.as_mut()?;
+        for (list, index) in slots.into_iter().enumerate() {
+            let Some(index) = index else { continue };
+            let slot = slice.slots[list].get_mut(index)?.as_mut()?;
             slot.used.add_cell(area);
             if previous != Some(slot.frame) {
                 self.targets.get_mut(&slot.frame)?.add_cell(area);
@@ -540,9 +564,9 @@ impl ReferenceUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use analyzer_core::{PictureDetails, SliceKind, SliceReferences, SubUnitId, model::BlockRect};
+    use analyzer_core::{PictureDetails, SliceKind, SubUnitId, model::BlockRect};
 
-    fn picture() -> PictureReferences {
+    pub(super) fn picture() -> PictureReferences {
         PictureReferences {
             color: None,
             dpb: Default::default(),
@@ -558,6 +582,7 @@ mod tests {
                 slice_type: SliceKind::B,
                 colour_plane_id: None,
                 dependent: false,
+                generated: Box::default(),
                 lists: [
                     vec![None, Some(FrameId(2)), Some(FrameId(2))],
                     vec![Some(FrameId(2)), Some(FrameId(3))],
@@ -601,6 +626,54 @@ mod tests {
                 _ => [None; 2],
             },
         })
+    }
+
+    #[test]
+    fn generated_slots_keep_their_list_positions_but_have_no_comparison_target() {
+        use analyzer_core::GeneratedReference;
+
+        let mut picture = picture();
+        let refs = &mut picture.slices[0];
+        refs.lists = [vec![None, Some(FrameId(2))], vec![None, None]];
+        refs.generated = Box::new([
+            GeneratedReference {
+                list: 0,
+                slot: 0,
+                poc: -2,
+            },
+            GeneratedReference {
+                list: 1,
+                slot: 0,
+                poc: 3,
+            },
+        ]);
+        for (ordinal, expected) in [
+            ReferenceSource::Generated { poc: -2 },
+            ReferenceSource::Coded(FrameId(2)),
+            ReferenceSource::Generated { poc: 3 },
+            ReferenceSource::Missing,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (slot, source) = ReferenceSlot::at_ordinal(0, &picture.slices[0], ordinal).unwrap();
+            assert_eq!((slot.list, slot.index), (ordinal / 2, ordinal % 2));
+            assert_eq!(source, expected);
+            assert_eq!(slot.source(&picture), Some(expected));
+            assert_eq!(slot.target(&picture), expected.frame_id());
+        }
+        assert!(ReferenceSlot::at_ordinal(0, &picture.slices[0], 4).is_none());
+        let choose = |p: &PictureReferences| ReferenceSlot::for_comparison(p, Some(0), None);
+        assert_eq!(
+            choose(&picture),
+            Some(ReferenceSlot {
+                slice: 0,
+                list: 0,
+                index: 1
+            })
+        );
+        picture.slices[0].lists[0][1] = None;
+        assert_eq!(choose(&picture), None);
     }
 
     #[test]

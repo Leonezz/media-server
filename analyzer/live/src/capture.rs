@@ -1857,6 +1857,63 @@ mod tests {
     }
 
     #[test]
+    fn rtsp_vvc_declarations_charge_their_snapshot_without_physical_nals() {
+        use rtp_formats::codec::vvc::{RtpVvcFmtp, VvcDonMode, VvcRtpPacket, VvcRtpPayload};
+        use wire_codec::WireDecodeWith;
+
+        let raw = include_bytes!("../../inputs/tests/vtm.vvc");
+        let nal = |range: Range<usize>| {
+            let packet = VvcRtpPacket::decode_with_exact(&raw[range], VvcDonMode::InOrder).unwrap();
+            let VvcRtpPayload::Single(unit) = packet.payload else {
+                panic!()
+            };
+            unit
+        };
+        let cfg = RtpVvcFmtp {
+            sprop_sps: vec![nal(11..124)],
+            sprop_pps: vec![nal(128..144)],
+            ..Default::default()
+        }
+        .to_declarative_video_config()
+        .unwrap()
+        .unwrap();
+        let bytes = size_of_val(&cfg) + cfg.retained_heap_bytes();
+        let input = || SequencedMediaFrame {
+            frame_seq: 0,
+            received_at: Instant::now(),
+            frame: MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(cfg.clone().into()),
+                layer_id: None,
+            },
+        };
+        assert_eq!(Input::Frame(input()).cost(), (bytes, 1));
+        for (max_bytes, max_records, accepts) in
+            [(bytes - 1, 1, false), (bytes, 0, false), (bytes, 1, true)]
+        {
+            let feed = Feed::new(
+                analyzer_inputs::formats::RTSP,
+                CaptureLimits {
+                    max_bytes,
+                    max_records,
+                },
+                0,
+            );
+            assert_eq!(feed.try_push(Input::Frame(input())), accepts);
+            assert_eq!(
+                feed.inbox.lock().unwrap().pending.len(),
+                usize::from(accepts)
+            );
+        }
+        let mut live = LiveSessionAccumulator::new("vvc", analyzer_inputs::formats::RTSP);
+        live.push_media_frame(input());
+        let session = live.snapshot().unwrap();
+        assert!(session.source.as_slice().is_empty());
+        assert!(session.sub_units.is_empty());
+        assert_eq!(session.frames.len(), 1);
+    }
+
+    #[test]
     fn supplied_hvcc_consumes_bytes_and_a_subunit_in_the_capture_budget() {
         use codec_common::video::{HevcVideoConfig, VideoConfig};
         use wire_codec::WireDecode;

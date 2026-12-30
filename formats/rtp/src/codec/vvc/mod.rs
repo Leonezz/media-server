@@ -1,14 +1,18 @@
-//! RFC 9328 H.266 RTP payloads. Transport accepts transmission order only.
-//! Explicit DONL is supported by the syntax reader and writer for inspection.
+//! RFC 9328 H.266 RTP payloads. Decoding order by default, with bounded
+//! interleaved reception and opt-in first-slice prioritization.
 
 mod binding;
+mod interleaving;
+mod operating;
 mod packet;
 mod parameters;
 mod transport;
 
 pub use binding::{RtpVvcBufferItem, RtpVvcPacketizer, RtpVvcSequencer};
+pub use interleaving::RtpVvcApsSource;
+pub use operating::RtpVvcBinding;
 pub use packet::{VvcDonMode, VvcFragment, VvcRtpPacket, VvcRtpPayload};
-pub use parameters::{RtpVvcFmtp, VvcInteropConstraints};
+pub use parameters::{RtpVvcFmtp, VvcInterleaving, VvcInteropConstraints, VvcSendMode};
 pub use transport::{VvcDepacketizer, VvcPacketizer};
 
 use crate::errors::{RtpError, RtpResult};

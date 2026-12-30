@@ -17,8 +17,10 @@ pub enum ReassemblyError {
     ByteLimit { limit: usize, bytes: usize },
     #[error("RTP access unit exceeds {limit} packets ({packets} received)")]
     PacketLimit { limit: usize, packets: usize },
-    #[error("{codec} fragment unfinished at RTP marker {sequence}")]
+    #[error("{codec} fragment unfinished at RTP sequence {sequence}")]
     UnfinishedFragment { codec: &'static str, sequence: u16 },
+    #[error("{codec} access unit missing RTP marker after sequence {sequence}")]
+    MissingMarker { codec: &'static str, sequence: u16 },
     #[error("unexpected {codec} fragment at RTP sequence {sequence}")]
     FragmentMismatch { codec: &'static str, sequence: u16 },
     #[error("discarding suffix of access unit rejected at RTP sequence {sequence}")]
@@ -221,11 +223,20 @@ pub enum RtpError {
     #[error("invalid VVC NAL unit: {0}")]
     Vvc(#[from] codec_vvc::VvcCodecError),
     #[cfg(feature = "codecs")]
-    #[error("VVC RTP interleaving requires a depacketization buffer")]
+    #[error("unsupported or incomplete VVC RTP interleaving policy")]
     VvcInterleavingUnsupported,
+    #[cfg(feature = "codecs")]
+    #[error("VVC RTP needs at least {required} de-packetization bytes, declared {declared}")]
+    VvcDepackBufferTooSmall { required: usize, declared: usize },
     #[cfg(feature = "codecs")]
     #[error("unsupported VVC RTP configuration: {0}")]
     VvcConfiguration(&'static str),
+    #[cfg(feature = "codecs")]
+    #[error("inconsistent or out-of-range VVC RTP presentation timestamp")]
+    VvcPresentationTime,
+    #[cfg(feature = "codecs")]
+    #[error("waiting for a random access picture after a VVC RTP clock discontinuity")]
+    VvcClockNeedsRefresh,
     #[cfg(feature = "codecs")]
     #[context]
     #[error("AV1 RTP sequence failed")]
@@ -330,6 +341,9 @@ impl Diagnostic for RtpError {
                 ReassemblyError::UnfinishedFragment { codec, sequence } => {
                     reason!("rtp.unfinished_fragment", codec, sequence)
                 }
+                ReassemblyError::MissingMarker { codec, sequence } => {
+                    reason!("rtp.missing_marker", codec, sequence)
+                }
                 ReassemblyError::FragmentMismatch { codec, sequence } => {
                     reason!("rtp.fragment_mismatch", codec, sequence)
                 }
@@ -416,7 +430,15 @@ impl Diagnostic for RtpError {
             #[cfg(feature = "codecs")]
             Self::VvcInterleavingUnsupported => reason!("rtp.vvc_interleaving_unsupported"),
             #[cfg(feature = "codecs")]
+            Self::VvcDepackBufferTooSmall { required, declared } => {
+                reason!("rtp.vvc_depack_buffer", required, declared)
+            }
+            #[cfg(feature = "codecs")]
             Self::VvcConfiguration(feature) => reason!("rtp.vvc_configuration", feature),
+            #[cfg(feature = "codecs")]
+            Self::VvcPresentationTime => reason!("rtp.vvc_presentation_time"),
+            #[cfg(feature = "codecs")]
+            Self::VvcClockNeedsRefresh => reason!("rtp.vvc_clock_needs_refresh"),
             #[cfg(feature = "codecs")]
             Self::Av1SequenceFailed(ref e) => e.diagnostic_or("rtp.av1_sequence"),
             #[cfg(feature = "codecs")]

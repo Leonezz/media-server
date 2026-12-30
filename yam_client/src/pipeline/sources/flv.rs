@@ -143,6 +143,6 @@ pub fn spawn_flv_source(
         stop,
         rx,
         task,
-        keyframe_tx: None,
+        capabilities: Default::default(),
     })
 }

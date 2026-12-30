@@ -13,14 +13,18 @@ use crate::{
 use wire_codec::crc::crc32_mpeg2;
 
 mod descriptor;
+mod temporal;
 mod vvc;
+mod vvc_program;
 
 use descriptor::{DescriptorLocation, HierarchyIndices};
 pub use descriptor::{HierarchyDescriptor, HierarchyType, TsDescriptor};
+pub use temporal::VvcTemporalPlan;
 pub use vvc::{
     VvcClock, VvcClockRatio, VvcHdrWcg, VvcStreamType, VvcTemporalRange, VvcTimingAndHrdDescriptor,
     VvcTimingInfo, VvcVideoDescriptor, VvcVideoProperties,
 };
+pub use vvc_program::{VvcProgram, VvcProgramCheck, VvcProgramElement, VvcTemporalObservations};
 
 pub mod table_id {
     pub const PAT: u8 = 0x00;
@@ -698,7 +702,7 @@ impl PmtSection {
         Ok(crc32_mpeg2(&buf))
     }
 
-    fn write_without_crc(&self, w: &mut ByteWriter<'_>) -> MpegTsFormatResult<()> {
+    fn section_lengths(&self) -> MpegTsFormatResult<(usize, usize)> {
         let mut prog_desc_len = 0usize;
         for d in &self.program_descriptors {
             prog_desc_len += d.encoded_len_at(DescriptorLocation::Program)?;
@@ -724,6 +728,11 @@ impl PmtSection {
                 max: MAX_PAT_PMT_SECTION_LEN,
             });
         }
+        Ok((section_length, prog_desc_len))
+    }
+
+    fn write_without_crc(&self, w: &mut ByteWriter<'_>) -> MpegTsFormatResult<()> {
+        let (section_length, prog_desc_len) = self.section_lengths()?;
         w.write_u8(self.table_id);
         w.write_u16_be(0xB000 | (section_length as u16));
         w.write_u16_be(self.program_number);
@@ -755,6 +764,15 @@ impl WireInspect for PmtSection {
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
+        Self::read_section(c, None)
+    }
+}
+
+impl PmtSection {
+    fn read_section<C: ByteCursor>(
+        c: &mut C,
+        mut origins: Option<&mut vvc_program::ProgramOrigins>,
+    ) -> MpegTsFormatResult<Self> {
         let f = Self::F;
         let mut raw_header = [0u8; 3];
         let peeked_header = c.peek_up_to(&mut raw_header);
@@ -869,6 +887,9 @@ impl WireInspect for PmtSection {
                     stream_idx,
                     |st| -> MpegTsFormatResult<PmtStream> {
                         let sf = PmtStream::F;
+                        if let Some(origins) = origins.as_deref_mut() {
+                            origins.stream(st.current_byte_offset());
+                        }
                         let stream_type = st.u8(sf.stream_type)?;
                         let elementary_pid = st.msb_fields::<2, _, _, _, _>(sf.pid_bits, |b| {
                             let _res = b.u8_bits(sf.reserved_1, 3)?;
@@ -904,11 +925,17 @@ impl WireInspect for PmtSection {
                                             sf.descriptor,
                                             didx,
                                             |d| {
-                                                TsDescriptor::decode_at(
+                                                let start = d.current_byte_offset();
+                                                let value = TsDescriptor::decode_at(
                                                     d,
                                                     DescriptorLocation::Elementary(stream_type),
                                                     &mut layers,
-                                                )
+                                                )?;
+                                                if let Some(origins) = origins.as_deref_mut() {
+                                                    origins
+                                                        .descriptor(start, d.current_byte_offset());
+                                                }
+                                                Ok::<_, MpegTsFormatError>(value)
                                             },
                                         )?);
                                         didx += 1;

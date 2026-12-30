@@ -223,7 +223,7 @@ impl FieldRegistry {
                         key: "frame.missing_refs",
                         category: FieldCategory::Frame,
                         value_type: FieldValueType::Int,
-                        description: "Unavailable active L0/L1 slots across slices, excluding skipped leading pictures",
+                        description: "Unresolved active L0/L1 slots across slices, excluding generated references and skipped leading pictures",
                         example: "frame.missing_refs > 0",
                         enum_values: &[],
                     },

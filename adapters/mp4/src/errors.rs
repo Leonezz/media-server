@@ -25,6 +25,45 @@ pub enum Mp4AdapterError {
     #[error("av1 codec error: {0}")]
     Av1(#[from] codec_av1::errors::Av1CodecError),
 
+    #[context(from = codec_av2::errors::Av2CodecError, diagnostic)]
+    #[error("AV2 temporal unit assembly failed")]
+    Av2,
+
+    #[error("invalid AV2 manifest codec at list index {index}")]
+    InvalidAv2Codec {
+        index: usize,
+        #[source]
+        source: wire_codec::TextFieldError,
+    },
+
+    #[error("AV2 manifest declaration does not match the selected video track {track_id:?}")]
+    Av2ManifestMismatch { track_id: Option<u32> },
+
+    #[error("AV2 file is missing the av02 brand in ftyp")]
+    MissingAv2Brand,
+
+    #[error("AV2 sample does not match its active decoder parameters or presentation properties")]
+    Av2ConfigurationMismatch,
+
+    #[error(
+        "AV2 output {actual_width}x{actual_height} exceeds the sample entry's {width}x{height} maximum"
+    )]
+    Av2SampleDimensions {
+        width: u16,
+        height: u16,
+        actual_width: u32,
+        actual_height: u32,
+    },
+
+    #[error("AV2 sample sync declaration disagrees with its random access point")]
+    Av2SyncMismatch,
+
+    #[error("AV2 temporal points at the same presentation time disagree at offset {offset}")]
+    Av2TemporalPointConflict { offset: usize },
+
+    #[error("AV2 dependent sample does not follow the last committed temporal unit")]
+    Av2Discontinuity,
+
     #[error("vp8 codec error: {0}")]
     Vp8(#[from] codec_vp8::errors::Vp8CodecError),
 
@@ -199,6 +238,36 @@ impl Diagnostic for Mp4AdapterError {
             Self::H264(ref error) => return error.diagnostic(),
             Self::Hevc(ref error) => return error.diagnostic(),
             Self::Av1(ref error) => return error.diagnostic(),
+            Self::Av2(ref error) => return error.diagnostic(),
+            Self::InvalidAv2Codec { index, ref source } => {
+                return source.diagnostic().map(|r| r.field("codec_index", index));
+            }
+            Self::Av2ManifestMismatch { track_id } => {
+                let reason = reason!("mp4.av2_manifest_mismatch");
+                match track_id {
+                    Some(id) => reason.field("track_id", id),
+                    None => reason,
+                }
+            }
+            Self::MissingAv2Brand => reason!("mp4.missing_av2_brand"),
+            Self::Av2ConfigurationMismatch => reason!("mp4.av2_config_mismatch"),
+            Self::Av2SampleDimensions {
+                width,
+                height,
+                actual_width,
+                actual_height,
+            } => reason!(
+                "mp4.av2_sample_dimensions",
+                width,
+                height,
+                actual_width,
+                actual_height
+            ),
+            Self::Av2SyncMismatch => reason!("mp4.av2_sync_mismatch"),
+            Self::Av2TemporalPointConflict { offset } => {
+                reason!("mp4.av2_temporal_point_conflict", offset)
+            }
+            Self::Av2Discontinuity => reason!("mp4.av2_input_discontinuity"),
             Self::Vp8(ref error) => return error.diagnostic(),
             Self::InvisibleVp8Sample => reason!("mp4.invisible_vp8_sample"),
             Self::Aac(ref error) => return error.diagnostic(),

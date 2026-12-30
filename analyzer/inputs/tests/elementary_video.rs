@@ -27,6 +27,11 @@ use wire_codec::{SyntaxValue, WireEncode};
 const VVC: &[u8] = include_bytes!("vtm.vvc");
 const IVF: &[u8] = include_bytes!("svt-av2.ivf");
 
+#[path = "elementary_video/av2_complete.rs"]
+mod av2_complete;
+#[path = "elementary_video/av2_inspection.rs"]
+mod av2_inspection;
+
 fn raw_av2() -> Bytes {
     // Independent record boundaries in the SVT file. The second record
     // contains two temporal delimiters, so record and frame counts differ.
@@ -65,23 +70,30 @@ fn view(s: &AnalysisSession, anchor: EntityAnchor) -> InspectView {
     inspect_lineage_node(s, lineage.active_node().unwrap()).unwrap()
 }
 
-fn without_decoder(s: &AnalysisSession, codec: CodecKind, samples: usize) {
+fn check_video_track(s: &AnalysisSession, codec: CodecKind, samples: usize) {
     let track = TrackId(0);
     assert_eq!(s.tracks.len(), 1);
     assert_eq!(s.tracks[0].codec, codec);
     let caps = s.track_capabilities(track).unwrap();
     assert!(caps.discovered && caps.demux_supported && caps.syntax_inspectable);
-    assert!(!caps.preview_compatible);
+    assert_eq!(caps.preview_compatible, samples > 0);
     assert_eq!(caps.indexed, samples > 0);
-    assert_eq!(
-        caps.reason,
-        Some(TrackCapabilityReason::NoPreviewDecoder { codec })
-    );
+    if samples == 0 {
+        assert!(matches!(
+            caps.reason,
+            Some(TrackCapabilityReason::PreviewLimit(_))
+        ));
+    } else {
+        assert_eq!(caps.reason, None);
+    }
     assert_eq!(s.indexed_samples(track), samples);
     assert!(s.nearest_decode_time(0).is_none());
     for frame in &s.frames {
         assert!(!frame.is_corrupted, "{}", frame.summary);
-        assert!(!record_preview_compatible(s, frame));
+        assert_eq!(
+            record_preview_compatible(s, frame),
+            matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+        );
         assert!(s.decode_time_us(frame.id).is_none());
         assert!(frame.duration_ms.is_none());
         if s.format != formats::IVF {
@@ -91,11 +103,64 @@ fn without_decoder(s: &AnalysisSession, codec: CodecKind, samples: usize) {
     }
 }
 
+#[path = "elementary_video/vvc_projection.rs"]
+mod vvc_projection;
+
+#[test]
+fn vvc_multiview_camera_fields_keep_their_escaped_offsets_in_the_first_au() {
+    use wire_codec::{BitHit, BitPos};
+
+    // VTM 24.0 picture, with SDI, shared intrinsics for two views and
+    // reversed view positions. The 31-bit skew mantissa crosses 00 00 03.
+    let prefix = [
+        0, 0, 0, 1, 0, 0xb9, 208, 4, 6, 0, 0x21, 0xa0, 179, 12, 0x95, 0x82, 9, 0xfe, 0, 0x0c, 0x1b,
+        0xee, 0, 0, 3, 0, 0x30, 180, 1, 0x4b, 0x80,
+    ];
+    let stream = [&VVC[..187], &prefix, &VVC[187..]].concat();
+    let session =
+        Inputs::from_bytes("views.vvc", stream.into(), Some(Path::new("views.vvc"))).unwrap();
+    check_video_track(&session, codecs::VVC, 3);
+    let unit = &session.sub_units[5];
+    assert_eq!(unit.byte_range, 191..187 + prefix.len());
+    let packet = view(&session, EntityAnchor::Packet(PacketId(5)));
+    let bare = view(&session, EntityAnchor::SubUnit(unit.id));
+    assert!(packet.error_message.is_none(), "{:?}", packet.error_message);
+    assert!(bare.error_message.is_none(), "{:?}", bare.error_message);
+    for (field, offset, bits, value) in [
+        ("layer[1].sdi_layer_id", BitPos::new(6, 3), 6, 3),
+        (
+            "intrinsic.view[0].mantissa_skew_factor",
+            BitPos::new(17, 4),
+            31,
+            0x7000_0001,
+        ),
+        ("view[1].view_position", BitPos::new(25, 6), 1, 0),
+    ] {
+        let direct = bare
+            .tree
+            .find_by_path(field)
+            .unwrap_or_else(|| panic!("{field}"));
+        let nested = packet
+            .tree
+            .find_by_path(field)
+            .unwrap_or_else(|| panic!("{field}"));
+        assert_eq!(direct.value, SyntaxValue::UInt(value));
+        assert_eq!(direct.span.start, offset);
+        assert_eq!(direct.span.effective_bits, bits);
+        assert_eq!(nested.value, direct.value);
+        assert_eq!(nested.span, direct.span.shifted_bytes(4));
+        assert_eq!(
+            packet.tree.node_at_bit(nested.span.start),
+            BitHit::Node(nested.id)
+        );
+    }
+}
+
 #[test]
 fn vvc_mounts_each_nal_at_its_real_annex_b_offset() {
     let s = Inputs::from_bytes("unknown.bin", Bytes::from_static(VVC), None).unwrap();
     assert_eq!(s.format, formats::VVC_ANNEX_B);
-    without_decoder(&s, codecs::VVC, 3);
+    check_video_track(&s, codecs::VVC, 3);
     assert_eq!(s.tracks[0].width.zip(s.tracks[0].height), Some((128, 96)));
     let expected = [
         (0, 4, 20),
@@ -138,6 +203,26 @@ fn vvc_mounts_each_nal_at_its_real_annex_b_offset() {
         assert_eq!(header.span.effective_bits, 5);
         let bare = view(&s, EntityAnchor::SubUnit(unit.id));
         assert_eq!(bare.raw_bytes.as_ref(), &VVC[payload..end]);
+        assert!(bare.error_message.is_none(), "{:?}", bare.error_message);
+        let field = match i {
+            1 => "sps_sao_enabled_flag",
+            2 => "pps_cabac_init_present_flag",
+            3 | 4 => "aps_extension_flag",
+            5 => "sh_qp_delta",
+            8 | 11 => "ph_pic_order_cnt_lsb",
+            _ => "nal_unit_type",
+        };
+        let nested = packet.tree.find_by_path(field).unwrap();
+        let direct = bare.tree.find_by_path(field).unwrap();
+        assert_eq!(
+            nested.span,
+            direct.span.shifted_bytes((payload - start) as u32)
+        );
+        assert_eq!(nested.value, direct.value);
+        assert!(bare.tree.find_by_path("missing_context").is_none());
+        if i == 5 {
+            assert_eq!(direct.value, SyntaxValue::Int(-6));
+        }
         assert_eq!(
             bare.tree
                 .find_by_path("nal_unit_type")
@@ -159,7 +244,7 @@ fn vvc_mounts_each_nal_at_its_real_annex_b_offset() {
     let graph = s.presentation();
     assert_eq!(index.frames().len(), 3);
     assert_eq!(graph.pictures().len(), 3);
-    assert!(graph.displays().is_empty());
+    assert_eq!(graph.displays().len(), 3);
     assert_eq!(graph.configurations().len(), 1);
     let config = &graph.configurations()[0];
     // VvcConfig orders APS by (type, id), so ALF precedes LMCS even
@@ -184,7 +269,11 @@ fn vvc_mounts_each_nal_at_its_real_annex_b_offset() {
         assert_eq!(assembled.record, FrameId(slice as u32));
         assert_eq!(assembled.display_size, Some((128, 96)));
         let FrameSyntax::Vvc {
-            access, poc_lsb, ..
+            access,
+            poc_lsb,
+            poc,
+            output,
+            ..
         } = assembled.syntax
         else {
             panic!()
@@ -198,6 +287,24 @@ fn vvc_mounts_each_nal_at_its_real_annex_b_offset() {
             }
         );
         assert_eq!(poc_lsb, i as u16);
+        assert_eq!(poc, Some(i as i32));
+        assert_eq!(output, PictureOutput::Immediate);
+        let refs = s.picture_references(assembled.record).unwrap();
+        assert_eq!(refs.poc, i as i64);
+        assert_eq!(refs.slices[0].sub_unit_id, SubUnitId(slice as u32));
+        assert!(
+            refs.slices[0].lists[0]
+                .iter()
+                .copied()
+                .eq((0..i).rev().map(|prior| Some(index.frames()[prior].record)))
+        );
+        assert!(refs.slices[0].lists[1].is_empty());
+        assert!(
+            s.reference_dependents(assembled.record)
+                .iter()
+                .copied()
+                .eq((i + 1..3).map(|next| index.frames()[next].record))
+        );
         assert_eq!(
             s.frames[slice].kind,
             if i == 0 {
@@ -216,13 +323,15 @@ fn vvc_mounts_each_nal_at_its_real_annex_b_offset() {
         assert_eq!(action.record, assembled.record);
         assert_eq!(action.configuration, Some(config.id));
         assert_eq!(action.kind, ActionKind::Reconstruct(PictureId(i as u32)));
-        assert_eq!(graph.pictures()[i].output, PictureOutput::Unknown);
+        assert_eq!(graph.pictures()[i].output, PictureOutput::Immediate);
+        assert_eq!(graph.displays()[i].target, Ok(PictureId(i as u32)));
+        assert!(s.display_time(graph.displays()[i].id).is_none());
         assert!(
             s.action_spans(action.id)
                 .map(|s| s.range)
                 .eq([s.sub_units[slice].byte_range.clone()])
         );
-        assert_eq!(graph.has_display(assembled.record), None);
+        assert_eq!(graph.has_display(assembled.record), Some(true));
     }
 }
 
@@ -231,7 +340,7 @@ fn vvc_a_new_ph_with_a_missing_pps_keeps_the_preceding_au_and_invalidates_histor
     let mut invalid = VVC[187..306].to_vec();
     // The embedded PH refers to PPS 1. No AUD intervenes between pictures.
     invalid[5] = (invalid[5] & 0xf8) | 2;
-    let bytes = [&VVC[..364], &invalid, &VVC[371..404], VVC].concat();
+    let bytes = [&VVC[..364], &[0], &invalid, &VVC[371..404], VVC].concat();
     let s = Inputs::from_bytes("repair.vvc", bytes.into(), Some(Path::new("repair.vvc"))).unwrap();
     let index = assemblies(&s).unwrap();
     assert_eq!(index.frames().len(), 4);
@@ -242,6 +351,88 @@ fn vvc_a_new_ph_with_a_missing_pps_keeps_the_preceding_au_and_invalidates_histor
     assert_eq!(s.presentation().configurations().len(), 2);
     assert_eq!(s.presentation().configurations()[1].units[0], SubUnitId(10));
     assert_eq!(s.frames[14].kind, FrameKind::VideoKey);
+    let orphan = view(&s, EntityAnchor::SubUnit(SubUnitId(7)));
+    assert!(orphan.error_message.is_none());
+    let missing = s
+        .diagnostics
+        .iter()
+        .find(|d| d.frame_id == Some(FrameId(7)) && d.code == "VVC_ASSEMBLY_UNRESOLVED")
+        .expect("the absent declaration is distinct from malformed syntax");
+    assert_eq!(missing.packet_id, Some(PacketId(7)));
+    assert_eq!(missing.severity, DiagnosticSeverity::Warning);
+    assert!(missing.detail.contains("vvc.missing_parameter_set"));
+    assert_eq!(
+        orphan
+            .tree
+            .find_by_path("ph_pic_parameter_set_id")
+            .unwrap()
+            .value,
+        SyntaxValue::UInt(1)
+    );
+    assert_eq!(
+        orphan
+            .tree
+            .find_by_path("missing_context")
+            .unwrap()
+            .span
+            .wire_bits(),
+        0
+    );
+    assert!(orphan.tree.find_by_path("ph_pic_order_cnt_lsb").is_none());
+    let repaired = view(&s, EntityAnchor::SubUnit(SubUnitId(14)));
+    assert!(repaired.tree.find_by_path("sh_qp_delta").is_some());
+}
+
+#[test]
+fn vvc_inspection_rejects_an_unrelated_frame_or_a_forged_backing() {
+    use analyzer_inputs::{ByteBacking, inspect::inspect_target_bytes};
+    let s = Inputs::from_bytes("selected.vvc", Bytes::from_static(VVC), None).unwrap();
+    let unit = &s.sub_units[5];
+    let correct = s.source.slice_bytes(unit.byte_range.clone()).unwrap();
+    let changed = {
+        let mut bytes = correct.to_vec();
+        bytes[10] ^= 1;
+        Bytes::from(bytes)
+    };
+    let inspect = |frame, backing| {
+        inspect_target_bytes(&s, targets::VVC_NALU, "selected", backing, Some(frame)).unwrap()
+    };
+    let assembled = |bytes| ByteBacking::Reassembled {
+        bytes,
+        source_ranges: vec![unit.byte_range.clone()],
+    };
+    let direct = inspect(unit.frame_id, assembled(correct.clone()));
+    assert!(direct.tree.find_by_path("sh_qp_delta").is_some());
+    for invalid in [
+        inspect(unit.frame_id, assembled(changed)),
+        inspect(FrameId(8), assembled(correct.clone())),
+        inspect(
+            unit.frame_id,
+            ByteBacking::Decoded {
+                bytes: correct.clone(),
+            },
+        ),
+        inspect(
+            unit.frame_id,
+            ByteBacking::Reassembled {
+                bytes: correct,
+                source_ranges: vec![190..200, 200..306],
+            },
+        ),
+    ] {
+        assert!(invalid.error_message.is_none());
+        assert!(invalid.tree.find_by_path("missing_context").is_some());
+        assert!(invalid.tree.find_by_path("sh_qp_delta").is_none());
+    }
+    let damaged = inspect(
+        unit.frame_id,
+        ByteBacking::Decoded {
+            bytes: Bytes::from_static(&[0, 0x41]),
+        },
+    );
+    assert!(damaged.error_message.is_some());
+    assert!(damaged.tree.find_by_path("nal_unit_type").is_some());
+    assert!(damaged.tree.find_by_path("missing_context").is_none());
 }
 
 #[test]
@@ -361,25 +552,132 @@ fn vvc_requires_a_complete_slice_grid_and_only_marks_the_proven_idr() {
         let incomplete = parse(bytes.clone());
         assert!(incomplete.presentation().pictures().is_empty());
         assert!(incomplete.frames.iter().all(|f| f.kind == FrameKind::Unit));
+        let uncommitted = view(&incomplete, EntityAnchor::SubUnit(SubUnitId(3)));
+        assert!(uncommitted.tree.find_by_path("missing_context").is_some());
         append(&mut bytes, kind, &last);
         let s = parse(bytes);
         let graph = s.presentation();
         assert_eq!(graph.pictures().len(), 1);
         let index = assemblies(&s).unwrap();
         assert_eq!(index.frames()[0].coded, 2..5);
+        let ph = view(&s, EntityAnchor::SubUnit(SubUnitId(2)));
+        assert!(ph.tree.find_by_path("ph_pic_order_cnt_lsb").is_some());
+        for id in [3, 4] {
+            let slice = view(&s, EntityAnchor::SubUnit(SubUnitId(id)));
+            assert!(slice.error_message.is_none(), "{:?}", slice.error_message);
+            assert_eq!(
+                slice.tree.find_by_path("sh_slice_address").unwrap().value,
+                SyntaxValue::UInt(u64::from(id - 3))
+            );
+            assert!(
+                slice
+                    .tree
+                    .find_by_path("sh_entry_point_offset_minus1")
+                    .is_some()
+            );
+            assert!(slice.tree.find_by_path("ph_pic_order_cnt_lsb").is_none());
+        }
         assert!(
             matches!(index.frames()[0].syntax, FrameSyntax::Vvc { access: actual, .. } if actual == access)
         );
         let action = graph.action_for_unit(SubUnitId(2)).unwrap();
         assert_eq!(action.record, FrameId(3));
         assert_eq!(action.units, [SubUnitId(2), SubUnitId(3), SubUnitId(4)]);
+        let refs = s.picture_references(action.record).unwrap();
+        assert!(
+            refs.slices
+                .iter()
+                .map(|slice| slice.sub_unit_id)
+                .eq([SubUnitId(3), SubUnitId(4)])
+        );
+        assert!(s.picture_references(FrameId(2)).is_none());
+        assert!(s.picture_references(FrameId(4)).is_none());
+        if access == VvcRandomAccess::Gdr {
+            assert_eq!(graph.pictures()[0].output, PictureOutput::Hidden);
+            assert!(graph.displays().is_empty());
+        } else {
+            assert_eq!(graph.pictures()[0].output, PictureOutput::Immediate);
+            assert_eq!(graph.displays().len(), 1);
+        }
         assert_eq!(s.picture_continuation(FrameId(3)), Some(FrameId(4)));
+        assert_eq!(s.presentation_end_record(FrameId(3)), FrameId(4));
         let key = access == VvcRandomAccess::Idr;
         assert_eq!(s.frames[3].kind == FrameKind::VideoKey, key);
+        // A cold CRA or GDR can start decoder replay. The GDR itself
+        // still has no display output, and only the IDR marks a keyframe.
+        assert_eq!(s.nearest_restart_before(FrameId(4)), Some(FrameId(3)));
         assert_eq!(
-            s.nearest_restart_before(FrameId(4)),
-            key.then_some(FrameId(3))
+            index.frames()[0].reconstruction_supported,
+            access != VvcRandomAccess::Gdr
         );
+    }
+}
+
+#[test]
+fn vvc_preserves_ignored_and_application_nals_without_attributing_a_false_slice() {
+    let raw = [
+        &VVC[..187],
+        &[0, 0, 0, 1, 0, 0xe1, 0x80],
+        &[0, 0, 0, 1, 0x40, 0x41, 0x80],
+        &VVC[187..306],
+        &[0, 0, 0, 1, 0, 0xf1, 0x80],
+        &VVC[306..],
+    ]
+    .concat();
+    let s = Inputs::from_bytes("metadata.vvc", raw.into(), None).unwrap();
+    check_video_track(&s, codecs::VVC, 3);
+    let first = &assemblies(&s).unwrap().frames()[0];
+    assert_eq!(first.group, 0..10);
+    assert_eq!(first.coded, 7..8);
+    assert_eq!(first.record, FrameId(7));
+    assert_eq!(s.frames[7].kind, FrameKind::VideoKey);
+    assert_eq!(
+        s.picture_references(first.record).unwrap().slices[0].sub_unit_id,
+        SubUnitId(7)
+    );
+    for (id, field) in [
+        (5, "unspecified_payload"),
+        (6, "discarded_payload"),
+        (8, "unspecified_payload"),
+    ] {
+        let packet = view(&s, EntityAnchor::Packet(PacketId(id)));
+        assert!(packet.error_message.is_none());
+        let payload = packet.tree.find_by_path(field).unwrap();
+        assert_eq!(payload.span.byte_range(), 6..7);
+        assert_eq!(packet.raw_bytes[6], 0x80);
+        assert!(s.presentation().action_for_unit(SubUnitId(id)).is_none());
+    }
+}
+
+#[test]
+fn vvc_missing_zero_at_a_later_au_keeps_the_previous_picture_and_marks_its_wire_prefix() {
+    for extra in [&[][..], &[0, 0, 1, 0, 0xe9, 0x80]] {
+        let good = [&VVC[..364], &[0], extra, &VVC[371..]].concat();
+        let s = Inputs::from_bytes("valid.vvc", good.into(), None).unwrap();
+        check_video_track(&s, codecs::VVC, 3);
+        let bad = [&VVC[..364], extra, &VVC[371..], VVC].concat();
+        let s = Inputs::from_bytes("damaged.vvc", bad.into(), None).unwrap();
+        let index = assemblies(&s).unwrap();
+        assert_eq!(index.frames().len(), 4);
+        assert_eq!(index.frames()[0].group, 0..7);
+        assert_eq!(s.frames[5].kind, FrameKind::VideoKey);
+        assert!(s.frames[7].is_corrupted);
+        assert!(s.packets[7].summary.contains("zero_byte"));
+        let packet = view(&s, EntityAnchor::Packet(PacketId(7)));
+        assert!(
+            packet
+                .error_message
+                .as_deref()
+                .is_some_and(|e| e.contains("zero_byte"))
+        );
+        let field = packet
+            .tree
+            .find_by_path("start_code_prefix_one_3bytes")
+            .unwrap();
+        assert_eq!(field.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(field.span.byte_range(), 0..3);
+        let bare = view(&s, EntityAnchor::SubUnit(SubUnitId(7)));
+        assert!(bare.error_message.is_none());
     }
 }
 
@@ -510,8 +808,8 @@ fn av2_links_the_same_three_temporal_units_to_raw_obus_and_two_ivf_records() {
     let ivf = Inputs::from_bytes("source.ivf", Bytes::from_static(IVF), None).unwrap();
     assert_eq!(s.format, formats::AV2_OBU);
     assert_eq!(ivf.format, formats::IVF);
-    without_decoder(&s, codecs::AV2, 3);
-    without_decoder(&ivf, codecs::AV2, 2);
+    check_video_track(&s, codecs::AV2, 3);
+    check_video_track(&ivf, codecs::AV2, 2);
     assert_eq!(s.tracks[0].width.zip(s.tracks[0].height), Some((128, 96)));
     assert_eq!(
         ivf.tracks[0].width.zip(ivf.tracks[0].height),
@@ -683,7 +981,7 @@ fn headers_and_unconfigured_pictures_remain_physical_records() {
         (ivf_records(&[(33, &raw[..24])]), "seq.ivf", codecs::AV2),
     ] {
         let session = Inputs::from_bytes(name, bytes, Some(Path::new(name))).unwrap();
-        without_decoder(&session, codec, 0);
+        check_video_track(&session, codec, 0);
         assert!(assemblies(&session).unwrap().frames().is_empty());
         assert!(session.presentation().actions().is_empty());
         assert!(session.frames.iter().all(|f| f.kind == FrameKind::Unit));
@@ -707,22 +1005,28 @@ fn av2_binds_the_selected_multi_frame_header_and_keeps_frame_size_overrides_loca
     // 60×40. Only the fourth picture overrides the latter with 32×24.
     let mfh = obu(Av2ObuType::MultiFrameHeader, &[0xee, 0xe7, 0xe5, 0xe2]);
     let replacement = obu(Av2ObuType::MultiFrameHeader, &[0xee, 0xe7, 0x64, 0xe2]);
-    let key = obu(Av2ObuType::ClosedLoopKey, &[0xa3, 0x04, 0x1f, 0x2c]);
-    let next = obu(Av2ObuType::RegularTileGroup, &[0xa4, 0x12, 0x87, 0xcb]);
-    let smaller = obu(
-        Av2ObuType::RegularTileGroup,
-        &[0xa6, 0x12, 0x8f, 0x97, 0x1f, 0x2c],
+    let key = obu(
+        Av2ObuType::ClosedLoopKey,
+        &[0xa3, 0x04, 0x0f, 0x80, 0x00, 0x00, 0xb0],
     );
+    // The five immediate pictures share an output interval. Keep order_hint
+    // increasing from 4 through 8 across the MFH replacement and override.
+    let regular = |payload: &'static [u8]| obu(Av2ObuType::RegularTileGroup, payload);
+    let next = regular(&[0xa4, 0x16, 0x83, 0xe0, 0x00, 0x00, 0xb0]);
+    let updated = regular(&[0xa4, 0x1a, 0x83, 0xe0, 0x00, 0x00, 0xb0]);
+    let smaller = regular(&[0xa6, 0x1e, 0x8f, 0x97, 0x0f, 0x80, 0x00, 0x00, 0xb0]);
+    let restored = regular(&[0xa4, 0x22, 0x83, 0xe0, 0x00, 0x00, 0xb0]);
     let first = [&raw[..24], &mfh, &key].concat();
     let inherited = [td, &next].concat();
-    let changed = [td, &replacement, &next].concat();
+    let changed = [td, &replacement, &updated].concat();
     let resized = [td, &smaller].concat();
+    let after_override = [td, &restored].concat();
     let input = ivf_records(&[
         (0, &first),
         (1, &inherited),
         (2, &changed),
         (3, &resized),
-        (4, &inherited),
+        (4, &after_override),
     ]);
     let s = Inputs::from_bytes("sizes.ivf", input, None).unwrap();
     let header = s.ivf_header().unwrap();
@@ -731,6 +1035,7 @@ fn av2_binds_the_selected_multi_frame_header_and_keeps_frame_size_overrides_loca
     let index = assemblies(&s).unwrap();
     let graph = s.presentation();
     assert_eq!(index.frames().len(), 5);
+    assert_eq!(graph.displays().len(), 5);
     assert_eq!(graph.configurations().len(), 2);
     for (i, size) in [(64, 48), (64, 48), (60, 40), (32, 24), (60, 40)]
         .into_iter()
@@ -742,6 +1047,20 @@ fn av2_binds_the_selected_multi_frame_header_and_keeps_frame_size_overrides_loca
         let mfh = SubUnitId(if i < 2 { 2 } else { 7 });
         assert_eq!(config.units, [SubUnitId(1), mfh]);
         let unit = s.sub_units[frame.coded.start].id;
+        let syntax = view(&s, EntityAnchor::SubUnit(unit));
+        assert_eq!(syntax.error_message, None);
+        assert_eq!(
+            syntax.tree.find_by_path("order_hint").unwrap().value,
+            SyntaxValue::UInt(4 + i as u64)
+        );
+        assert_eq!(
+            syntax.tree.find_by_path("base_q_idx").unwrap().value,
+            SyntaxValue::UInt(124)
+        );
+        assert_eq!(
+            syntax.tree.find_by_path("frame_width_minus_1").is_some(),
+            i == 3
+        );
         let action = graph.action_for_unit(unit).unwrap();
         assert_eq!(action.configuration, Some(config.id));
         assert_eq!(
@@ -787,7 +1106,7 @@ fn av2_discards_stale_state_and_recovers_at_a_verified_sequence() {
     // still have complete physical OBUs. Only a fresh header restores them.
     let bytes = [&raw[..242], &raw[..2], &raw[242..], &raw[..242]].concat();
     let s = Inputs::from_bytes("reset.av2", bytes.into(), Some(Path::new("reset.av2"))).unwrap();
-    without_decoder(&s, codecs::AV2, 2);
+    check_video_track(&s, codecs::AV2, 2);
     let index = assemblies(&s).unwrap();
     assert_eq!(index.frames().len(), 2);
     assert_eq!(index.frames()[0].group, 0..3);
@@ -817,19 +1136,37 @@ fn a_deferred_av2_header_error_points_to_the_coded_obu_and_preserves_the_next_de
     );
     assert_eq!(s.frames[2].kind, FrameKind::Unit);
     assert!(!s.sub_units[3].label.contains("assembly"));
+    let errors: Vec<_> = s
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == DiagnosticSeverity::Error)
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    let error = errors[0];
+    assert_eq!(error.code, "AV2_ASSEMBLY_INVALID");
+    assert_eq!(error.frame_id, Some(FrameId(2)));
+    assert_eq!(error.packet_id, Some(PacketId(2)));
+    assert_eq!(error.timestamp_ms, None);
+    assert!(error.detail.contains("av2.frame_header"));
+    let range = &s.sub_units[2].byte_range;
+    assert!(
+        error
+            .detail
+            .contains(&format!("{}..{}", range.start, range.end))
+    );
     assert_eq!(assemblies(&s).unwrap().frames().len(), 1);
     assert_eq!(assemblies(&s).unwrap().frames()[0].group, 3..6);
     assert_eq!(s.frames[5].kind, FrameKind::VideoKey);
 }
 
 #[test]
-fn av2_distinguishes_hidden_reconstruction_from_an_unresolved_show_existing_slot() {
+fn av2_resolves_a_show_existing_slot_to_its_hidden_reconstruction() {
     let raw = raw_av2();
     // SVT sequence 0. A regular intra-only frame, no immediate or implicit
     // output, order hint 4 and refresh slot 2. The SEF selects that slot.
     let hidden = obu(
         Av2ObuType::RegularTileGroup,
-        &[0xe0, 0x12, 0xac, 0xaa, 0x80],
+        &[0xe0, 0x12, 0x83, 0xe0, 0x00, 0x00, 0xb0],
     );
     let sef = obu(Av2ObuType::RegularSef, &[0xd6]);
     let bytes = [&raw[..242], &raw[..2], &hidden, &sef].concat();
@@ -858,23 +1195,34 @@ fn av2_distinguishes_hidden_reconstruction_from_an_unresolved_show_existing_slot
     let graph = s.presentation();
     assert_eq!(graph.pictures().len(), 2);
     assert_eq!(graph.pictures()[1].output, PictureOutput::Hidden);
-    assert_eq!(graph.displays().len(), 1);
+    assert_eq!(graph.displays().len(), 2);
     assert_eq!(graph.has_display(FrameId(4)), Some(false));
-    assert_eq!(graph.has_display(FrameId(5)), None);
-    assert_eq!(s.frames[5].kind, FrameKind::Unit);
+    assert_eq!(graph.has_display(FrameId(5)), Some(true));
+    // A hidden producer is still independent of the explicit SEF at #5.
+    assert_eq!(s.presentation_end_record(FrameId(4)), FrameId(4));
+    assert_eq!(s.frames[5].kind, FrameKind::VideoDelta);
     let show = graph.action_for_unit(SubUnitId(5)).unwrap();
     assert_eq!(show.kind, ActionKind::ShowExisting { slot: 2 });
-    assert!(show.display.is_none());
+    assert_eq!(
+        graph.display(show.display.unwrap()).unwrap().target,
+        Ok(PictureId(1))
+    );
+    assert_eq!(
+        index.av2_sources(SubUnitId(5)),
+        Some(&codec_av2::frame::Av2FrameSources::ShowExisting(SubUnitId(
+            4
+        )))
+    );
     assert!(s.diagnostics.is_empty(), "{:?}", s.diagnostics);
 
-    // A hidden reconstruction cannot suppress the unresolved instruction
-    // sharing its IVF timestamp, or a preceding unassembled frame.
+    // A hidden reconstruction cannot suppress the instruction sharing its
+    // IVF timestamp, or a preceding unassembled frame.
     let start = [&raw[..2], &hidden].concat();
     let together = [start.as_slice(), &sef].concat();
     let split = ivf_records(&[(0, &raw[..242]), (9, &start), (11, &sef)]);
     let orphan = [&raw[24..242], &raw[..24], &hidden].concat();
     for (input, expected) in [
-        (ivf_records(&[(0, &raw[..242]), (9, &together)]), None),
+        (ivf_records(&[(0, &raw[..242]), (9, &together)]), Some(true)),
         (split, Some(false)),
         (ivf_records(&[(9, &orphan), (11, &sef)]), None),
     ] {
@@ -887,18 +1235,25 @@ fn av2_distinguishes_hidden_reconstruction_from_an_unresolved_show_existing_slot
         assert_eq!(graph.has_display(record), expected);
         let show = graph.actions().last().unwrap();
         assert_eq!(show.kind, ActionKind::ShowExisting { slot: 2 });
-        assert!(show.display.is_none());
-        assert_eq!(graph.has_display(show.record), None);
+        assert_eq!(
+            graph.display(show.display.unwrap()).unwrap().target,
+            Ok(picture.id)
+        );
+        assert_eq!(graph.has_display(show.record), Some(true));
     }
 }
 
 #[test]
 fn av2_fragmented_coded_inputs_exclude_ivf_headers_and_intervening_padding() {
-    let mut first = raw_av2()[..242].to_vec();
+    let mut first = raw_av2()[..24].to_vec();
     assert_eq!(first[23], 0xa1);
     first[23] = 0xb1; // two tile columns
+    first.extend(obu(
+        Av2ObuType::ClosedLoopKey,
+        &[0xe6, 0x00, 0x03, 0xe0, 0x00, 0x08, 0xb0], // tile 0
+    ));
     let padding = obu(Av2ObuType::Padding, &[]);
-    let tail = obu(Av2ObuType::ClosedLoopKey, &[0x39]); // continuation, tile 1 only
+    let tail = obu(Av2ObuType::ClosedLoopKey, &[0x38, 0xb0]); // tile 1
     let second = [padding.as_slice(), &tail].concat();
     let input = ivf_records(&[(90, &first), (11, &second)]);
     let s = Inputs::from_bytes("tiles.ivf", input.clone(), None).unwrap();
@@ -909,13 +1264,13 @@ fn av2_fragmented_coded_inputs_exclude_ivf_headers_and_intervening_padding() {
     assert!(matches!(
         index.frames()[0].syntax,
         FrameSyntax::Av2 {
-            access: Av2RandomAccess::RequiresContext,
+            access: Av2RandomAccess::Closed,
             ..
         }
     ));
     let graph = s.presentation();
     assert_eq!(graph.pictures().len(), 1);
-    assert_eq!(s.frames[0].kind, FrameKind::VideoDelta);
+    assert_eq!(s.frames[0].kind, FrameKind::VideoKey);
     assert_eq!(s.frames[1].kind, FrameKind::Unit);
     let start = graph.action_for_unit(SubUnitId(2)).unwrap();
     assert_eq!(start.units, [SubUnitId(2), SubUnitId(4)]);
@@ -924,10 +1279,21 @@ fn av2_fragmented_coded_inputs_exclude_ivf_headers_and_intervening_padding() {
     assert!(
         s.action_spans(start.id)
             .map(|s| s.range)
-            .eq([68..286, 298 + padding.len()..input.len()])
+            .eq([68..77, 91..95])
     );
+    let continuation = view(&s, EntityAnchor::SubUnit(SubUnitId(4)));
+    assert_eq!(continuation.error_message, None);
+    assert_eq!(continuation.raw_bytes.as_ref(), tail.as_slice());
+    let start_tile = continuation
+        .tree
+        .find_by_path("tile_group_obu.tg_start")
+        .unwrap();
+    assert_eq!(start_tile.value, SyntaxValue::UInt(1));
+    assert_eq!(start_tile.span.start.to_wire_bits(), 19);
+    av2_inspection::assert_opaque_tiles(&continuation.tree, &[(1, 3..4)]);
     assert_eq!(s.action_last_record(start.id), Some(FrameId(1)));
     assert_eq!(s.picture_continuation(FrameId(0)), Some(FrameId(1)));
+    assert_eq!(s.presentation_end_record(FrameId(0)), FrameId(1));
     assert_eq!(s.frame_time(FrameId(0)).unwrap().ticks, 90);
     assert_eq!(s.frame_time(FrameId(1)).unwrap().ticks, 11);
     assert_eq!(s.display_time(start.display.unwrap()), None);
@@ -1002,6 +1368,18 @@ fn weak_or_conflicting_evidence_does_not_hijack_legacy_formats() {
     }
     assert_eq!(detect_format(&av2, None), formats::AV2_OBU);
     assert_ne!(detect_format(&av2[..2], None), formats::AV2_OBU);
+    let x = include_bytes!("../../../codec/av2/tests/data/avm-x-restart.obu");
+    let waiting = &x[523..544];
+    let header = &x[544..577];
+    assert_ne!(detect_format(waiting, None), formats::AV2_OBU);
+    assert_ne!(
+        detect_format(&[waiting, &header[2..]].concat(), None),
+        formats::AV2_OBU
+    );
+    assert_eq!(
+        detect_format(&[waiting, header].concat(), None),
+        formats::AV2_OBU
+    );
     assert_ne!(detect_format(&VVC[..13], None), formats::VVC_ANNEX_B);
     assert_eq!(
         detect_format(IVF, Some(Path::new("recording.av2"))),
@@ -1213,6 +1591,52 @@ fn terminated_zero_length_recovers_at_the_next_obu_in_raw_and_ivf() {
 }
 
 #[test]
+fn av2_timecode_preserves_physical_clock_sources_across_reordered_records() {
+    use codec_av2::metadata::Av2MetadataType;
+    // 30000/1001 clock. Only the key declares 01:15:20. The second and
+    // third TUs carry just n_frames = 2 and 1, in decoding order.
+    let timing = [11, 0x60, 4, 0, 0, 3, 0xe9, 0, 0, 0x75, 0x30, 0xa4];
+    let full = [9, 0x20, 0x22, 4, 4, 0, 0x28, 0x78, 0x40, 0x80];
+    let first = [&IVF[44..68], &timing, &full, &IVF[68..286]].concat();
+    let next = |range: std::ops::Range<usize>, time: [u8; 3]| {
+        [&[1, 8, 7, 0x20, 0x22, 4][..], &time, &[0x80], &IVF[range]].concat()
+    };
+    let second = next(300..530, [0, 1, 0]);
+    let third = next(532..551, [0, 0, 0x80]);
+    let data = ivf_records(&[(0, &first), (2, &second), (1, &third)]);
+    let s = Inputs::from_bytes("time.ivf", data.clone(), None).unwrap();
+    let index = assemblies(&s).unwrap();
+    assert_eq!(index.frames().len(), 3, "{:?}", s.diagnostics);
+    let mut ticks = Vec::new();
+    for (i, frame) in index.frames().iter().enumerate() {
+        let metadata = index
+            .av2_metadata(SubUnitId(frame.coded.start as u32))
+            .unwrap();
+        assert_eq!(metadata.updates, metadata.active);
+        assert!(metadata.hashes.is_empty());
+        let declared = &metadata.updates[0];
+        assert_eq!(declared.kind, Av2MetadataType::Timecode);
+        assert_eq!(
+            s.sub_unit(declared.obu).unwrap().frame_id,
+            FrameId(i as u32)
+        );
+        let (clock, fields) = metadata.timecode.as_ref().unwrap();
+        assert_eq!(
+            (clock.hours_value, clock.minutes_value, clock.seconds_value),
+            (1, 15, 20)
+        );
+        ticks.push(clock.clock_timestamp.unwrap());
+        for source in fields {
+            assert_eq!(s.sub_unit(source.obu).unwrap().frame_id, FrameId(0));
+            assert!(!source.inherited && !source.external);
+            let range = source.payload.clone().unwrap();
+            assert_eq!(&data[range], &full[4..9]);
+        }
+    }
+    assert!(ticks[0] < ticks[2] && ticks[2] < ticks[1]);
+}
+
+#[test]
 fn av2_index_limit_preserves_the_unexamined_tail_without_claiming_damage() {
     let limit = Av2ObuStream::MAX_OBUS as usize;
     // AV2 global padding with no payload. The original record has three OBUs.
@@ -1225,7 +1649,21 @@ fn av2_index_limit_preserves_the_unexamined_tail_without_claiming_damage() {
     assert!(!s.frames[0].is_corrupted && !s.frames[1].is_corrupted);
     assert_eq!(s.frames[0].sub_units.len(), limit + 1);
     assert_eq!(s.frames[1].sub_units.len(), 4);
-    assert_eq!(s.diagnostics.len(), 1);
+    // The omitted tail invalidates the assembly history. Both later TUs
+    // reference that lost sequence, without establishing a corrupt record.
+    assert_eq!(s.diagnostics.len(), 3);
+    for (i, range) in [300..530, 532..551].into_iter().enumerate() {
+        let issue = &s.diagnostics[i + 1];
+        assert_eq!(issue.code, "AV2_ASSEMBLY_UNRESOLVED");
+        assert_eq!(issue.severity, DiagnosticSeverity::Warning);
+        assert_eq!(issue.frame_id, Some(FrameId(1)));
+        assert_eq!(issue.packet_id, Some(PacketId(1)));
+        assert!(issue.detail.contains(&format!(
+            "{}..{} (av2.missing_sequence)",
+            range.start + padding.len(),
+            range.end + padding.len()
+        )));
+    }
     let issue = &s.diagnostics[0];
     assert_eq!(issue.code, "IVF_UNIT_LIMIT");
     assert_eq!(issue.severity, DiagnosticSeverity::Warning);

@@ -132,7 +132,7 @@ fn display_uses_the_indexed_signal_even_when_the_container_disagrees() {
     let request = Request::new(&session, FrameId(1)).unwrap();
     let color = request.color();
     assert_eq!(
-        color.mapping(),
+        color.mapping().unwrap(),
         analyzer_playback::DisplayMapping::Bt2020Hlg
     );
     assert_eq!(color.container().unwrap().transfer, Some(16));
@@ -170,7 +170,7 @@ fn matroska_keeps_container_color_and_restarts_at_a_codec_state_record() {
     let request = Request::new(&session, FrameId(1)).unwrap();
     assert!(request.color().conflicting());
     assert_eq!(
-        request.color().mapping(),
+        request.color().mapping().unwrap(),
         analyzer_playback::DisplayMapping::Bt2020Hlg
     );
     let first = request.plan(None, &mut || false).unwrap();

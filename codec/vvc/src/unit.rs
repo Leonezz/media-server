@@ -18,6 +18,11 @@ use wire_codec::{
     unparsed_rbsp_bits,
     doc = "Unparsed syntax following the context-free prefix, including trailing bits."
 )]
+#[wire_computed(
+    missing_context,
+    local,
+    doc = "The prerequisite for parsing beyond this NAL prefix is unavailable."
+)]
 #[wire_scope(rbsp, doc = "RBSP syntax after removing emulation prevention bytes.")]
 #[wire_opaque(
     discarded_payload,
@@ -95,6 +100,35 @@ impl VvcNalUnit {
         self.unparsed_rbsp_bits
     }
 
+    /// H.266 §§7.4.2.2 and 7.4.3.6. Keep the physical NAL inspectable,
+    /// but remove these units before interpreting access-unit syntax.
+    /// Application-defined UNSPEC NALs are still part of the ordered AU.
+    pub fn must_discard(&self) -> bool {
+        matches!(self.syntax(), VvcSyntax::Discarded)
+            || matches!(self.syntax(), VvcSyntax::Aps(a) if matches!(a.aps_params_type, VvcApsType::Reserved(_)))
+    }
+
+    /// H.266 V4 §D.2.2, Note 5 and §C.6 step 3. Direct BP, PT, DUI and SLI
+    /// messages can apply to the entire OLS regardless of their NAL layer.
+    pub(crate) fn unconstrained_layer(&self) -> bool {
+        use VvcNaluType::*;
+        matches!(
+            self.header.nal_unit_type,
+            OpiNut | DciNut | VpsNut | AudNut | EobNut
+        ) || matches!(self.syntax(), VvcSyntax::Sei(messages) if messages.has_ols_timing())
+    }
+
+    pub(crate) fn validate_ols_count(&self, count: usize) -> VvcCodecResult<()> {
+        match self.syntax() {
+            VvcSyntax::Opi(opi) if opi.opi_ols_idx.is_some_and(|i| i as usize >= count) => {
+                return Err(VvcCodecError::picture("unknown VPS output layer set"));
+            }
+            VvcSyntax::Sei(messages) => messages.validate_ols_count(count)?,
+            _ => (),
+        }
+        Ok(())
+    }
+
     /// Returns the declared ID in the namespace of this parameter set type.
     /// An APS ID is meaningful only together with its APS type.
     pub fn parameter_set_id(&self) -> Option<u8> {
@@ -117,7 +151,7 @@ impl VvcNalUnit {
     }
 
     fn read_rbsp(
-        b: &mut impl RbspBitCursor,
+        b: &mut impl wire_codec::RbspByteCursor,
         kind: VvcNaluType,
     ) -> VvcCodecResult<(VvcSyntax, u32)> {
         use VvcNaluType::*;
@@ -162,6 +196,13 @@ impl VvcNalUnit {
                 return Err(WireCodecError::InvalidData("no VVC RBSP grammar for NAL type").into());
             }
         };
+        Self::finish_prefix(b, prefix)
+    }
+
+    pub(crate) fn finish_prefix(
+        b: &mut impl RbspBitCursor,
+        prefix: VvcSyntax,
+    ) -> VvcCodecResult<(VvcSyntax, u32)> {
         // §7.4.2.1: even an opaque suffix needs a logical one. An escape
         // protecting a final cabac_zero_word cannot supply the stop bit.
         let has_stop = b.has_rbsp_stop_bit();
@@ -174,13 +215,25 @@ impl VvcNalUnit {
     }
 
     fn read_payload<C: ByteCursor>(c: &mut C, header: VvcNaluHeader) -> VvcCodecResult<Self> {
+        let (payload, (syntax, unparsed_rbsp_bits)) = Self::bounded_payload(c, |sub| {
+            Self::payload_syntax(sub, header, |_| None, |_| None)
+        })?;
+        Ok(Self {
+            header,
+            payload,
+            syntax,
+            unparsed_rbsp_bits,
+        })
+    }
+
+    pub(crate) fn bounded_payload<C: ByteCursor, T>(
+        c: &mut C,
+        parse: impl FnOnce(&mut C::Sub) -> VvcCodecResult<T>,
+    ) -> VvcCodecResult<(Bytes, T)> {
         // Enforce the shared H.26x byte budget before coalescing a
         // segmented EBSP into a contiguous buffer.
         codec_h26x::check_ebsp_len(c.remaining())?;
-        let (payload, (syntax, unparsed_rbsp_bits)) =
-            c.sub_bytes_with_raw(Self::F.payload, c.remaining(), |sub| {
-                Self::payload_syntax(sub, header)
-            })?;
+        let (payload, value) = c.sub_bytes_with_raw(Self::F.payload, c.remaining(), parse)?;
         // §7.4.2.1 constrains the original NAL bytes, independently of which
         // prefix was parsed. A terminal 00 00 03 can protect a cabac_zero_word.
         if let Some(offset) = wire_codec::ebsp::invalid_nal_ebsp_byte(&payload) {
@@ -191,17 +244,19 @@ impl VvcNalUnit {
                 },
             ));
         }
-        Ok(Self {
-            header,
-            payload,
-            syntax,
-            unparsed_rbsp_bits,
-        })
+        Ok((payload, value))
     }
 
-    fn payload_syntax<C: ByteCursor>(
+    pub(crate) fn payload_syntax<C: ByteCursor>(
         c: &mut C,
         header: VvcNaluHeader,
+        timing: impl Fn(u32) -> Option<codec_h26x::VvcTimingLayout>,
+        face: impl Fn(
+            u32,
+        ) -> Option<(
+            codec_h26x::VvcFaceVideoSignal,
+            codec_h26x::VvcFaceVideoPredictor,
+        )>,
     ) -> VvcCodecResult<(VvcSyntax, u32)> {
         let f = &Self::F;
         let len = c.remaining();
@@ -241,8 +296,15 @@ impl VvcNalUnit {
                 } else {
                     codec_h26x::VvcSei::Suffix
                 };
-                placement.read(c, f.payload)?;
-                Ok((VvcSyntax::Sei, 0))
+                let messages = placement.read_in_layer_with_layouts(
+                    c,
+                    f.payload,
+                    header.nuh_layer_id.get(),
+                    header.temporal_id(),
+                    timing,
+                    face,
+                )?;
+                Ok((VvcSyntax::Sei(messages.into()), 0))
             }
             t if t.is_unspecified() => {
                 c.remaining_bytes(f.unspecified_payload);

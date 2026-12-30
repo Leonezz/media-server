@@ -25,8 +25,8 @@ use crate::{
     },
     errors::{ClientError, ClientResult},
     pipeline::{
-        MediaSinkHandle, SinkCompletion, SinkKind, SinkReport, spawn_cancel_bridge,
-        validate_timeout, with_controls,
+        MediaSinkHandle, SingleTrack, SinkCompletion, SinkKind, SinkReport, SourceCapabilities,
+        spawn_cancel_bridge, validate_timeout, with_controls,
     },
     tap::ClientTap,
     target::{
@@ -57,7 +57,7 @@ pub struct ProtocolPushConfig {
     pub simulcast: Vec<SimulcastSpec>,
     pub moq_underlay: MoqUnderlayChoice,
     pub moq_publish_mode: MoqPublishModeChoice,
-    pub keyframe_tx: Option<mpsc::Sender<Option<String>>>,
+    pub source: SourceCapabilities,
 }
 
 pub fn spawn_protocol_push_sink(
@@ -137,7 +137,7 @@ fn spawn_push_sink<T: WireTap + Clone + Sync>(
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let report = RtspClient::new(client_cfg)
                     .with_tap(tap)
-                    .push_target(target, &mut frame_rx, Some(&mut ctrl_rx), cfg.keyframe_tx)
+                    .push_target(target, &mut frame_rx, Some(&mut ctrl_rx), cfg.source.keyframe_tx)
                     .await?;
                 Ok(SinkReport {
                     kind: "rtsp-push".into(),
@@ -199,7 +199,7 @@ fn spawn_push_sink<T: WireTap + Clone + Sync>(
                     .collect();
                 let probe = WhipProbe {
                     simulcast_layers: layers,
-                    keyframe_request_tx: cfg.keyframe_tx,
+                    keyframe_request_tx: cfg.source.keyframe_tx,
                     ..Default::default()
                 };
                 let report = with_controls(
@@ -249,7 +249,7 @@ fn spawn_push_sink<T: WireTap + Clone + Sync>(
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
                 let client = MoqClient::new(client_cfg).with_tap(tap);
                 let report = client.push_target(
-                    target, frame_rx, Some(ctrl_rx), cfg.keyframe_tx,
+                    target, frame_rx, Some(ctrl_rx), cfg.source.keyframe_tx,
                 ).await?;
                 Ok(SinkReport {
                     kind: kind.into(),
@@ -264,13 +264,19 @@ fn spawn_push_sink<T: WireTap + Clone + Sync>(
             Endpoint::Cmaf(ref url) => {
                 let mut http = build_http_config(&cfg.global)?;
                 http.connect_timeout = cfg.global.connect_timeout;
-                let client_cfg = CmafClientConfig {
+                let mut client_cfg = CmafClientConfig {
                     session,
                     http,
                     write_stall_timeout: cfg.global.idle_timeout,
                     extra_headers: parse_headers(&cfg.global.headers)?,
                     ..Default::default()
                 };
+                // Waiting for an absent config can buffer an entire short file.
+                match cfg.source.single_track {
+                    Some(SingleTrack::Video) => client_cfg.mux.expect_audio = false,
+                    Some(SingleTrack::Audio) => client_cfg.mux.expect_video = false,
+                    None => {}
+                }
                 let (ctrl_tx, mut ctrl_rx) = mpsc::channel(4);
                 let _stopper =
                     spawn_cancel_bridge(cancel, hard_cancel, ctrl_tx, ClientControl::Stop);
@@ -419,7 +425,7 @@ fn spawn_push_sink<T: WireTap + Clone + Sync>(
     });
 
     Ok(MediaSinkHandle {
-        tx: frame_tx,
+        tx: frame_tx.into(),
         task,
         kind: SinkKind::Network {
             abort: abort_handle,

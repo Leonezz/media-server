@@ -117,6 +117,11 @@ pub enum MpegTsAdapterError {
 pub type MpegTsAdapterResult<T> = Result<T, MpegTsAdapterError>;
 
 impl MpegTsAdapterError {
+    /// An AV2 track has no MPEG-TS mapping, regardless of the PID layout.
+    pub fn is_unmapped_av2(&self) -> bool {
+        matches!(self, Self::UnsupportedVideoCodec(VideoCodecCommon::AV2))
+    }
+
     pub fn is_truncated(&self) -> bool {
         matches!(self, Self::TruncatedAtEof { .. })
             || matches!(self, Self::Format(err) if err.is_truncated())

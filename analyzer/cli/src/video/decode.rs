@@ -1,10 +1,12 @@
 use analyzer_core::{
     AnalysisSession,
     model::{BlockRect, MotionVector, SampleRows},
-    presentation::{ActionKind, PictureOutput},
+    presentation::PictureOutput,
 };
 use analyzer_playback::{
-    BlockMap, ChannelView, DecodeState, DecodedVideoFrame, PictureHashCheck, regions::Displacement,
+    BlockMap, ChannelView, DecodeState, DecodedVideoFrame, PictureHashCheck, VideoSelection,
+    model::{CodingUnit, SpatialMotion, SpatialSubblock, SpatialTranslation},
+    regions::Displacement,
 };
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
 use serde_json::{Value, json};
@@ -17,35 +19,28 @@ pub(crate) fn decode(
     s: &AnalysisSession,
     target: Target,
 ) -> Result<(DecodedVideoFrame, Option<analyzer_playback::FrameError>), ProbeError> {
-    if let Some(id) = target.action {
-        let graph = s.presentation();
-        let action = graph
-            .action(id)
-            .ok_or(ProbeError::Unavailable("unknown decode action"))?;
-        // The preview API can only select one display per action.
-        // Do not fall through to a different picture from the same trigger.
-        if let Some(picture) = target.picture
-            && graph
+    let selection = match (target.action, target.display, target.picture) {
+        (None, _, _) => VideoSelection::for_record(s, target.record),
+        (_, Some(display), _) => VideoSelection::Display(display),
+        (_, _, Some(picture)) => {
+            if s.presentation()
                 .picture(picture)
-                .is_some_and(|p| p.output == PictureOutput::Implicit)
-            && graph.first_display_for_picture(picture).is_some()
-        {
+                .is_some_and(|p| p.output == PictureOutput::Hidden)
+            {
+                return Err(ProbeError::Unavailable(
+                    "hidden picture has no preview, use video refs or select a --display",
+                ));
+            }
+            VideoSelection::Picture(picture)
+        }
+        _ => {
             return Err(ProbeError::Unavailable(
-                "implicit display is indexed without preview support, use query displays",
+                "no resolved picture for this selection",
             ));
         }
-        if action.display.is_none() {
-            let hidden = matches!(action.kind, ActionKind::Reconstruct(id)
-                if graph.picture(id).is_some_and(|p| p.output == PictureOutput::Hidden));
-            return Err(ProbeError::Unavailable(if hidden {
-                "hidden picture has no preview, use video refs or select a --display"
-            } else {
-                "no confirmed display for this picture, use query pictures to inspect the index"
-            }));
-        }
-    }
+    };
     let mut cursor = analyzer_decode::playback().video();
-    match cursor.decode_selection(s, target.record, target.action, || false) {
+    match cursor.decode_selection(s, target.record, selection, || false) {
         DecodeState::Ready(frame) => Ok((frame, None)),
         DecodeState::CorruptedBestEffort { frame, reason } => Ok((frame, Some(reason))),
         DecodeState::Undecodable { missing_prereq, .. } => Err(missing_prereq.into()),
@@ -54,6 +49,10 @@ pub(crate) fn decode(
 
 pub(crate) fn picture_hash(check: &PictureHashCheck) -> Value {
     match check {
+        PictureHashCheck::Frame { method, matches } => {
+            let status = if *matches { "verified" } else { "mismatch" };
+            json!({"method":method,"status":status,"scope":"frame"})
+        }
         PictureHashCheck::Compared { method, .. } => {
             let components = check
                 .components()
@@ -83,6 +82,45 @@ pub(crate) fn picture_hash(check: &PictureHashCheck) -> Value {
     }
 }
 
+/// A delayed display retains the producing picture's declaration. An
+/// explicit show-existing instruction can carry its own declaration.
+pub(crate) fn report_picture_hash(
+    report: &mut Report,
+    info: &mut Value,
+    session: &AnalysisSession,
+    target: Target,
+    frame: &DecodedVideoFrame,
+    side: Option<&str>,
+) {
+    let Some(check) = &frame.picture_hash else {
+        return;
+    };
+    info["picture_hash"] = picture_hash(check);
+    if check.is_verified() {
+        return;
+    }
+    let code = match check {
+        PictureHashCheck::Frame { .. } | PictureHashCheck::Compared { .. } => {
+            "picture_hash_mismatch"
+        }
+        PictureHashCheck::Unsupported { .. } => "picture_hash_unsupported",
+        PictureHashCheck::Invalid(_) => "picture_hash_invalid",
+        PictureHashCheck::Incomplete(_) => "picture_hash_incomplete",
+        PictureHashCheck::Limit(_) => "picture_hash_budget_exceeded",
+    };
+    let record = target
+        .display
+        .and_then(|id| session.display_clock_record(id))
+        .unwrap_or(target.record);
+    let mut detail = json!({"code":code, "record":record,
+        "origin_record":target.origin(session), "trigger_record":target.record,
+        "picture":target.picture.map(|id|id.0), "display":target.display.map(|id|id.0)});
+    if let Some(side) = side {
+        detail["side"] = side.into();
+    }
+    report.partial(detail);
+}
+
 pub(super) fn run(
     s: &AnalysisSession,
     target: Target,
@@ -102,24 +140,17 @@ pub(super) fn run(
     };
     let mut report = target.report(s, command);
     let mut info = json!({"width":frame.width(),"height":frame.height(),"source_bit_depth":frame.source_bit_depth(),
-        "preview_bit_depth":8,"layout":frame.layout(),"matrix":format!("{:?}",frame.matrix()),
+        "preview_bit_depth":8,"layout":frame.layout(),"matrix":frame.matrix().map(|m|format!("{m:?}")),
         "color":{"coded":frame.color.coded(),"container":frame.color.container(),
-            "effective":frame.color.effective(),"conflict":frame.color.conflicting(),"mapping":frame.color.mapping()},
-        "pts_us":s.frame(target.record).and_then(|f|crate::selection::Clock::Pts.read(s,f)),
+            "effective":frame.color.effective(),"conflict":frame.color.conflicting(),"mapping":frame.mapping()},
+        "pts_us":target.pts_us(s),
+        "picture_output":target.picture.and_then(|id|s.presentation().picture(id)).map(|p|p.output),
         "geometry":frame.blocks.as_ref().map(|b|b.picture_geometry())});
-    if let Some(check) = &frame.picture_hash {
-        info["picture_hash"] = picture_hash(check);
-        if !check.is_verified() {
-            let code = match check {
-                PictureHashCheck::Compared { .. } => "picture_hash_mismatch",
-                PictureHashCheck::Unsupported { .. } => "picture_hash_unsupported",
-                PictureHashCheck::Invalid(_) => "picture_hash_invalid",
-                PictureHashCheck::Incomplete(_) => "picture_hash_incomplete",
-                PictureHashCheck::Limit(_) => "picture_hash_budget_exceeded",
-            };
-            report.partial(json!({"code":code,"record":target.record}));
-        }
+    if let Some(error) = &frame.block_error {
+        info["block_error"] = json!({"record":error.frame_id(),"stage":error.stage(),
+            "reason":error.diagnostic().map(|reason|reason.code())});
     }
+    report_picture_hash(&mut report, &mut info, s, target, &frame, None);
     let allow_write = !strict
         || (damage.is_none()
             && frame
@@ -142,6 +173,11 @@ pub(super) fn run(
     match q.operation {
         Operation::Frame => {
             if q.output.is_some() {
+                if frame.matrix().is_none() {
+                    return Err(ProbeError::Unavailable(
+                        "pixel channel declarations do not define an RGB image",
+                    ));
+                }
                 report.data["written"] = false.into();
             }
             if let Some(path) = &q.output
@@ -149,7 +185,11 @@ pub(super) fn run(
             {
                 let mut png = Vec::new();
                 PngEncoder::new(&mut png).write_image(
-                    &frame.to_rgba(ChannelView::Rgb),
+                    &frame
+                        .to_rgba(ChannelView::Rgb)
+                        .ok_or(ProbeError::Unavailable(
+                            "pixel channel declarations do not define an RGB image",
+                        ))?,
                     frame.width(),
                     frame.height(),
                     ExtendedColorType::Rgba8,
@@ -173,6 +213,9 @@ pub(super) fn run(
                 "cr":color.then_some(h.v_bins.as_slice())});
         }
         Operation::Blocks | Operation::Motion => {
+            if let Some(error) = &frame.block_error {
+                return Err(error.clone().into());
+            }
             let blocks = frame.blocks.as_ref().ok_or(ProbeError::Unavailable(
                 "decoder did not capture a block map",
             ))?;
@@ -185,7 +228,38 @@ pub(super) fn run(
                     "picture has no independent component grid",
                 ));
             }
-            report.data = block_rows(blocks.for_component(component), q)?;
+            let map = blocks.for_component(component);
+            if let Some(units) = map.coding_units() {
+                let motion = q.operation == Operation::Motion;
+                let mut geometric = false;
+                let mut missing = false;
+                let project = |(cu, point): (CodingUnit, Option<(u32, u32)>)| {
+                    let cell = point.and_then(|(x, y)| units.subblock_at(x, y));
+                    geometric |= cu.motion == SpatialMotion::Geometric;
+                    missing |= cu.motion == SpatialMotion::Subblock && cell.is_none();
+                    coding_unit(cu, cell)
+                };
+                report.data = if let Some((x, y)) = q.xy {
+                    let cu = units
+                        .at(x, y)
+                        .ok_or(ProbeError::Unavailable("no coding unit at this location"))?;
+                    q.page.collect_with([(cu, q.xy)], project)
+                } else {
+                    let crop = map.picture_geometry().crop;
+                    let rows = units.visible().flat_map(|cu| coding_rows(cu, crop, motion));
+                    q.page.collect_with(rows, project)
+                };
+                if motion && geometric {
+                    report.partial(json!({"code":"non_uniform_spatial_motion"}));
+                }
+                if motion && missing {
+                    report.partial(json!({"code":"unverified_subblock_motion"}));
+                }
+            } else if let Some(leaves) = map.av2_blocks() {
+                super::av2::rows(leaves, q, &mut report)?;
+            } else {
+                report.data = block_rows(map, q)?;
+            }
         }
         Operation::Pixel | Operation::Trace => {
             super::samples::probe(s, target, &frame, q, &mut report)?
@@ -198,6 +272,70 @@ pub(super) fn run(
 
 pub(super) fn vector(v: Displacement) -> Value {
     json!({"delta":v.delta,"denominator":v.denominator.get()})
+}
+
+fn spatial(mv: SpatialTranslation) -> Value {
+    let mut row = json!({"slot":mv.slot, "reference":mv.source.frame_id(), "poc":mv.poc,
+        "delta":[mv.dx_16,mv.dy_16],"denominator":16});
+    if let analyzer_core::ReferenceSource::Generated { poc } = mv.source {
+        row["generated_poc"] = poc.into();
+    }
+    row
+}
+
+// Only the motion listing expands a subblock CU. Skip cropped cells before
+// paginating, and defer vector lookup and JSON construction to this page.
+fn coding_rows(
+    cu: CodingUnit,
+    crop: BlockRect,
+    motion: bool,
+) -> impl Iterator<Item = (CodingUnit, Option<(u32, u32)>)> {
+    let r = cu.coded_rect;
+    let side = SpatialSubblock::SIDE;
+    let expand = motion && cu.motion == SpatialMotion::Subblock;
+    let columns = r.width / side;
+    let count = if expand {
+        columns * (r.height / side)
+    } else {
+        1
+    };
+    (0..count).filter_map(move |i| {
+        if !expand {
+            return Some((cu, None));
+        }
+        let x = r.x + (i % columns) * side;
+        let y = r.y + (i / columns) * side;
+        (x + side > crop.x
+            && x < crop.x + crop.width
+            && y + side > crop.y
+            && y < crop.y + crop.height)
+            .then_some((
+                cu,
+                Some((x.saturating_sub(crop.x), y.saturating_sub(crop.y))),
+            ))
+    })
+}
+
+pub(super) fn coding_unit(cu: CodingUnit, cell: Option<SpatialSubblock>) -> Value {
+    let (kind, vectors) = match cu.motion {
+        SpatialMotion::NotInter => ("not_inter", [None; 2]),
+        SpatialMotion::Translational(vectors) => ("translational", vectors),
+        SpatialMotion::Geometric => ("geometric", [None; 2]),
+        SpatialMotion::Subblock => ("subblock", cell.map_or([None; 2], |c| c.vectors)),
+    };
+    let mut row = json!({"rect":cu.rect,"unit":cu.rect,"coded_rect":cu.coded_rect,
+        "grid":cu.ctu,"address":cu.ctu_address,"unit_id":cu.unit_id,"slice":cu.slice_index,
+        "mode":cu.mode.label(),"qp_y":cu.qp_y,"slice_qp_y":cu.slice_qp_y,
+        "skip":cu.skip,"merge":cu.merge,"intra_mode":cu.intra_mode,
+        "cu_act_enabled_flag":cu.cu_act_enabled_flag,"mts_idx":cu.mts_idx,
+        "qt_depth":cu.qt_depth,"mtt_depth":cu.mtt_depth,
+        "motion":kind,"motion_stage":"spatial_pre_dmvr",
+        "l0":vectors[0].map(spatial),"l1":vectors[1].map(spatial)});
+    if let Some(cell) = cell {
+        row["motion_rect"] = json!(cell.rect);
+        row["motion_coded_rect"] = json!(cell.coded_rect);
+    }
+    row
 }
 
 fn motion(v: Option<MotionVector>) -> Value {

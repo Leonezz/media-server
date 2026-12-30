@@ -300,6 +300,43 @@ mod tests {
     }
 
     #[test]
+    fn vpcc_checked_interchange_preserves_every_reserved_matrix_in_the_iso_range() {
+        use wire_codec::{BitHit, SyntaxValue, ValueStatus, WireInspect};
+
+        for code in 12..=u8::MAX {
+            let raw = [0, 31, 0x82, 1, 1, code, 0, 0];
+            let parsed = VpCodecConfigurationRecord::decode_exact(&raw[..]).unwrap();
+            assert!(matches!(
+                parsed.matrix_coefficients,
+                VpMatrixCoefficients::FutureReserved(v) if v.get() == code
+            ));
+            assert_eq!(parsed.encode_to_vec().unwrap(), raw);
+            let report = VpCodecConfigurationRecord::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap(), parsed);
+            let matrix = report.tree.find_by_path("matrixCoefficients").unwrap();
+            assert_eq!(matrix.span.byte_range(), 5..6);
+            assert_eq!(matrix.value, SyntaxValue::UInt(u64::from(code)));
+            assert_eq!(
+                report.tree.node_at_bit(matrix.span.start),
+                BitHit::Node(matrix.id)
+            );
+            assert_eq!(matrix.value_info().unwrap().status, ValueStatus::Reserved);
+            let full = parsed.into_full_box().encode_to_bytes().unwrap();
+            for codec in [VpCodec::Vp8, VpCodec::Vp9] {
+                assert_eq!(parsed.encode_vpcc(codec).unwrap(), full);
+                for data in [full.clone(), full.slice(4..)] {
+                    for result in [
+                        VpCodecConfigurationRecord::decode_vpcc_flexible(&data, codec),
+                        VpCodecConfigurationRecord::inspect_vpcc_flexible(data, codec).parsed,
+                    ] {
+                        assert_eq!(result.unwrap(), parsed);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn vpcc_keeps_declared_cicp_codes_through_fallback_rejection_and_truncation() {
         use wire_codec::{BitHit, NodeStatus, SyntaxValue, ValueStatus, WireInspect};
         let input = [0, 31, 0x82, 0, 0, 1, 0, 0];

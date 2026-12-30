@@ -13,4 +13,4 @@ crate-type = ["lib"]
 codec-video-metadata = { workspace = true }
 media-standards = { workspace = true }
 thiserror = { workspace = true }
-wire-codec = { workspace = true }
+wire-codec = { workspace = true, features = ["language"] }

@@ -28,8 +28,8 @@ fn neighborhood(
         let y = pixel
             .y
             .checked_add_signed((i / LENS_SIDE) as i32 - radius)?;
-        let sample = frame.probe_pixel(x, y)?;
-        Some(u32::from_be_bytes([0, sample.r, sample.g, sample.b]))
+        let [r, g, b] = frame.probe_pixel(x, y)?.rgb?;
+        Some(u32::from_be_bytes([0, r, g, b]))
     })
 }
 
@@ -83,24 +83,28 @@ fn picture_format(frame: &DecodedVideoFrame) -> String {
 }
 
 fn color_conversion(frame: &DecodedVideoFrame) -> String {
-    let matrix = frame.matrix();
-    let mut text = if matrix.full_range() {
-        t!("pixel_rgb_full", matrix = matrix.label())
+    let mut text = if let (Some(matrix), Some(mapping)) = (frame.matrix(), frame.mapping()) {
+        let mut text = if matrix.full_range() {
+            t!("pixel_rgb_full", matrix = matrix.label())
+        } else {
+            t!("pixel_rgb", matrix = matrix.label())
+        }
+        .into_owned();
+
+        match mapping {
+            analyzer_playback::DisplayMapping::Matrix => {}
+            analyzer_playback::DisplayMapping::Approximate => {
+                text.push_str(&t!("pixel_rgb_approximate"))
+            }
+            _ => {
+                text.push_str(" · ");
+                text.push_str(mapping.label());
+            }
+        }
+        text
     } else {
-        t!("pixel_rgb", matrix = matrix.label())
-    }
-    .into_owned();
-    let mapping = frame.color.mapping();
-    match mapping {
-        analyzer_playback::DisplayMapping::Matrix => {}
-        analyzer_playback::DisplayMapping::Approximate => {
-            text.push_str(&t!("pixel_rgb_approximate"))
-        }
-        _ => {
-            text.push_str(" · ");
-            text.push_str(mapping.label());
-        }
-    }
+        "RGB —".into()
+    };
     if frame.color.conflicting() {
         text.push_str(&t!("pixel_rgb_conflict"));
     }
@@ -108,7 +112,6 @@ fn color_conversion(frame: &DecodedVideoFrame) -> String {
 }
 
 fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: InspectorLayout) -> Div {
-    let swatch = u32::from_be_bytes([0, pixel.r, pixel.g, pixel.b]);
     let wide = layout.content >= 420.;
     let side = (layout.content * 0.23).clamp(50., 86.);
     let values = [pixel.luma_y, pixel.chroma_u, pixel.chroma_v];
@@ -148,6 +151,10 @@ fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: Inspect
                     .child(headline(value)),
             )
         });
+    let Some([r, g, b]) = pixel.rgb else {
+        return planes;
+    };
+    let swatch = u32::from_be_bytes([0, r, g, b]);
     let color = readout("probe-rgb", format!("RGB ≈ #{swatch:06X}"))
         .flex()
         .items_center()
@@ -174,7 +181,7 @@ fn sample_readout(frame: &DecodedVideoFrame, pixel: PixelSample, layout: Inspect
                 .flex_col()
                 .gap_1()
                 .child(color)
-                .child(note(format!("RGB ≈ {}, {}, {}", pixel.r, pixel.g, pixel.b)))
+                .child(note(format!("RGB ≈ {r}, {g}, {b}")))
                 .child(note(format!(
                     "{} × {} · {} · {} bit",
                     frame.width(),
@@ -197,17 +204,14 @@ pub(crate) fn color_details(
     let frame = services.engine.read(cx).active_decode_state()?.frame()?;
     let (x, y) = services.viewport.read(cx).video.probe()?;
     let pixel = frame.probe_pixel(x, y)?;
-    let mut fields = vec![
-        (
-            t!("stage_resolution"),
-            format!("{} × {}", frame.width(), frame.height()),
-        ),
-        (
-            "RGB ≈".into(),
-            format!("{}, {}, {}", pixel.r, pixel.g, pixel.b),
-        ),
-    ];
-    if frame.matrix() != YuvMatrix::Identity
+    let mut fields = vec![(
+        t!("stage_resolution"),
+        format!("{} × {}", frame.width(), frame.height()),
+    )];
+    if let Some([r, g, b]) = pixel.rgb {
+        fields.push(("RGB ≈".into(), format!("{r}, {g}, {b}")));
+    }
+    if frame.matrix().is_some_and(|m| !m.is_identity())
         && let Some((u, v)) = frame.component_point(Component::Cb, (x, y))
     {
         fields.push((t!("inspector_chroma_pos"), format!("({u}, {v})")));
@@ -367,15 +371,12 @@ impl StageContributor for BlockEvidenceContributor {
             return Vec::new();
         };
         let vp = services.viewport.read(cx);
-        let item = if frame
-            .blocks
-            .as_ref()
-            .is_some_and(|m| m.motion_grid().is_some())
-        {
+        let item = if let Some(probe) = frame.blocks.as_ref().and_then(blocks::overlay_probe) {
             blocks::buttons(
                 services,
                 &vp.video,
                 vp.stage_size.get().width < crate::design::metrics().small * 69.,
+                probe,
             )
             .into_any_element()
         } else if frame.blocks.as_ref().is_some_and(|m| m.regions().is_some()) {
@@ -444,11 +445,32 @@ impl StageContributor for BlockEvidenceContributor {
             );
             return Some(content.children(candidates()).into_any_element());
         };
+        if let Some(blocks) = map.av2_blocks() {
+            let Some((x, y)) = video.probe() else {
+                return Some(
+                    group()
+                        .child(note(t!("video_av2_pin_help")))
+                        .into_any_element(),
+                );
+            };
+            frame.probe_pixel(x, y)?;
+            let Some(block) = blocks.at(x, y) else {
+                return Some(
+                    group()
+                        .child(note(t!("pixel_no_blocks")))
+                        .into_any_element(),
+                );
+            };
+            return Some(blocks::av2::inspect(services, store, block).into_any_element());
+        }
         let Some((x, y)) = video.probe() else {
             let overview = match store.active_prediction_stats().filter(|s| s.cells > 0) {
                 Some(stats) => Some(blocks::picture_summary(stats, video.blocks, layout)),
                 None if map.motion_grid().is_some() => {
                     Some(group().child(note(t!("inspector_incomplete"))))
+                }
+                None if map.coding_units().is_some() => {
+                    Some(group().child(note(t!("video_pin_help"))))
                 }
                 None => None,
             };
@@ -512,6 +534,11 @@ impl StageContributor for BlockEvidenceContributor {
             }
         } else if map.motion_grid().is_some() {
             content = content.child(group().child(note(t!("inspector_incomplete"))));
+        }
+        if let Some(units) = map.coding_units()
+            && let Some(cu) = units.at(x, y)
+        {
+            content = content.child(blocks::coding_units::inspect(cu, units.subblock_at(x, y)));
         }
         if let Some(region) = map.region_at(x, y)
             && (map.motion_grid().is_none() || map.regions().is_some())

@@ -86,7 +86,10 @@ impl PictureDecoder for Vp8Decoder {
         cancelled: impl FnMut() -> bool,
         blocked: &mut Option<FrameId>,
     ) -> Result<DecodedVideoFrame, FrameError> {
-        if matches!(purpose, DecodePurpose::Preview(Some(_))) {
+        if matches!(
+            purpose,
+            DecodePurpose::Preview(Some(_)) | DecodePurpose::Display(_) | DecodePurpose::Picture(_)
+        ) {
             PictureTarget::display(session, target.id, purpose)
                 .map_err(|e| e.at(target.id, "vp8.select"))?;
         }
@@ -194,9 +197,9 @@ impl Vp8Decoder {
             .filter(|u| u.kind == analyzer_inputs::units::VP8_FRAME && u.frame_id == id)
             .ok_or("Missing VP8 payload")?;
         let capture = match selected {
-            Some(Request::Display(DecodePurpose::Preview(_))) if action.display.is_some() => {
-                CaptureMode::Samples
-            }
+            Some(Request::Display(
+                DecodePurpose::Preview(_) | DecodePurpose::Display(_) | DecodePurpose::Picture(_),
+            )) if action.display.is_some() => CaptureMode::Samples,
             Some(Request::Display(DecodePurpose::Analysis)) if action.display.is_some() => {
                 CaptureMode::Blocks
             }

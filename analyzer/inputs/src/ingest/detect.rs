@@ -54,6 +54,10 @@ fn av2_obu(bytes: &[u8]) -> bool {
     if first.header().obu_type != Av2ObuType::TemporalDelimiter {
         return false;
     }
+    // A cut can start while a sibling X layer is still waiting for its
+    // first access point (§7.4.6). Only accept a sequence header before
+    // frame data in its own temporal unit, within the same probe budget.
+    let mut before_frame = true;
     for _ in 1..PROBE_UNITS {
         let (obu, tail) = match Av2Obu::decode_prefix(rest) {
             Ok(record) => record,
@@ -65,11 +69,13 @@ fn av2_obu(bytes: &[u8]) -> bool {
             }
             Err(_) => return false,
         };
-        if obu.sequence_header().is_some() {
+        if before_frame && obu.sequence_header().is_some() {
             return true;
         }
-        if obu.header().obu_type == Av2ObuType::TemporalDelimiter || obu.starts_frame() {
-            return false;
+        if obu.header().obu_type == Av2ObuType::TemporalDelimiter {
+            before_frame = true;
+        } else if obu.starts_frame() {
+            before_frame = false;
         }
         rest = tail;
     }

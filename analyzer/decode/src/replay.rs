@@ -2,7 +2,9 @@
 //! provider owns its decoder and chooses the action at which to stop.
 use analyzer_core::{
     AnalysisSession, ByteBacking, FrameId, InspectView, MediaFrame, SourceId, SubUnit, TrackId,
-    presentation::{ActionKind, DecodeAction, DecodeActionId, PictureId, Sample},
+    presentation::{
+        ActionKind, DecodeAction, DecodeActionId, DisplayEventId, PictureId, PictureOutput, Sample,
+    },
 };
 use analyzer_playback::{DecodePurpose, FrameError, MAX_ANALYSIS_RECORDS};
 
@@ -13,6 +15,40 @@ pub(super) mod region;
 
 fn same_timeline(a: &Sample, b: &Sample) -> bool {
     a.track == b.track && a.description == b.description && a.epoch == b.epoch
+}
+
+// A record can straddle a TU boundary (e.g. padding then delimiter).
+// Require coverage by committed groups on the same container timeline.
+fn av2_fragment(
+    session: &AnalysisSession,
+    record: &MediaFrame,
+    key: Option<Sample>,
+    current: Option<Sample>,
+) -> bool {
+    if record.codec != analyzer_inputs::codecs::AV2
+        || session.format != analyzer_inputs::formats::IVF
+        || !matches!((key, current), (Some(a), Some(b)) if b.configuration.is_none() && same_timeline(&a, &b))
+        || session
+            .presentation()
+            .actions_for_record(record.id)
+            .next()
+            .is_some()
+    {
+        return false;
+    }
+    let Some(index) = analyzer_inputs::ingest::elementary::assemblies(session) else {
+        return false;
+    };
+    let mut covered = 0;
+    for &unit in &record.sub_units {
+        if unit.0 as usize >= covered {
+            let Some(group) = index.replay_units(unit) else {
+                return false;
+            };
+            covered = group.end;
+        }
+    }
+    covered != 0
 }
 
 pub(super) fn same_stream(a: &Sample, b: &Sample) -> bool {
@@ -68,6 +104,7 @@ fn continuous(a: Option<Sample>, b: Option<Sample>) -> bool {
 pub(super) struct PictureTarget {
     /// Absent for a reference replay, including a hidden producer.
     pub trigger: Option<DecodeActionId>,
+    pub event: Option<DisplayEventId>,
     pub picture: PictureId,
     pub producer: DecodeActionId,
     pub record: FrameId,
@@ -83,6 +120,27 @@ impl PictureTarget {
     ) -> Result<Self, VideoIssue> {
         let graph = s.presentation();
         let event = match purpose {
+            DecodePurpose::Picture(picture) => {
+                let target = Self::reconstruction(s, picture)?;
+                if target.record != id
+                    || graph
+                        .picture(picture)
+                        .is_none_or(|p| p.output == PictureOutput::Hidden)
+                {
+                    return Err(
+                        "The selected picture is hidden or belongs to another record".into(),
+                    );
+                }
+                // A user-requested reconstruction needs the producer's pixels.
+                // Only an internal reference probe has no render action.
+                return Ok(Self {
+                    trigger: Some(target.producer),
+                    ..target
+                });
+            }
+            DecodePurpose::Display(display) => graph
+                .display(display)
+                .filter(|event| graph.action(event.trigger).is_some_and(|a| a.record == id)),
             DecodePurpose::Preview(Some(action)) => {
                 let action = graph
                     .action(action)
@@ -90,11 +148,12 @@ impl PictureTarget {
                     .ok_or("The selected action does not belong to this record")?;
                 action.display.and_then(|event| graph.display(event))
             }
-            _ => graph.displays_for_record(id).last(),
+            _ => graph.default_display(id),
         }
         .ok_or("No display for this selection. Hidden pictures only update decoder state")?;
         let mut target = Self::reconstruction(s, event.target?)?;
         target.trigger = Some(event.trigger);
+        target.event = Some(event.id);
         Ok(target)
     }
 
@@ -111,6 +170,7 @@ impl PictureTarget {
             .record;
         Ok(Self {
             trigger: None,
+            event: None,
             picture,
             producer,
             record,
@@ -284,6 +344,18 @@ impl Seek<'_> {
                 ReplayGoal::UnitSyntax { through } => target.id.max(through) >= limit,
                 ReplayGoal::Picture(DecodePurpose::Analysis) | ReplayGoal::BestEffortPreview => {
                     target.id >= limit
+                        || (configuration == Configuration::PerUnit
+                            && analyzer_inputs::ingest::elementary::assemblies(session)
+                                .is_some_and(|index| {
+                                    track
+                                        .range(first..end)
+                                        .flat_map(|&id| index.for_record(id))
+                                        .filter_map(|f| f.group.clone().next_back())
+                                        .filter_map(|i| {
+                                            session.sub_unit(analyzer_core::SubUnitId(i as u32))
+                                        })
+                                        .any(|u| u.frame_id >= limit)
+                                }))
                         || track
                             .range(first..end)
                             .flat_map(|&id| session.presentation().actions_for_record(id))
@@ -390,11 +462,24 @@ impl Seek<'_> {
                     && record.kind == analyzer_core::FrameKind::Config
                     && current.is_none();
                 if record.codec != target.codec
-                    || (!header && !configuration.accepts(key_sample, current))
+                    || (!header
+                        && !configuration.accepts(key_sample, current)
+                        && !(configuration == Configuration::PerUnit
+                            && av2_fragment(session, record, key_sample, current)))
                 {
                     return Err(
                         "Reference crosses a track, configuration or discontinuity boundary".into(),
                     );
+                }
+                // An excluded MP4 sample is still a physical key or delta.
+                // Charge it to the replay window and enforce continuity above.
+                // The next selected picture replays its syntax, without pixels.
+                if id != target.id
+                    && record.codec == analyzer_inputs::codecs::AV2
+                    && analyzer_inputs::ingest::elementary::assemblies(session)
+                        .is_some_and(|i| i.excluded_av2_sample(session.format, record))
+                {
+                    return Ok(true);
                 }
                 if id == target.id
                     && let Some(fork) = fork

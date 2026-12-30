@@ -941,6 +941,7 @@ fn stsd_all_seven_sample_entries_and_full_moov_roundtrip() {
         tracks: vec![TrackBox {
             tkhd: TrackHeaderBox::default_video(1, 1280, 720, 1000),
             tref: None,
+            trgr: None,
             edts: Some(EditBox {
                 elst: Some(EditListBox {
                     full_header: FullBoxHeader::new(0, 0),
@@ -1799,6 +1800,7 @@ fn inspect_full_multi_track_moov_syntax_tree() {
             TrackBox {
                 tkhd: TrackHeaderBox::default_video(1, 1280, 720, 2000),
                 tref: None,
+                trgr: None,
                 edts: Some(EditBox {
                     elst: Some(EditListBox {
                         full_header: FullBoxHeader::new(0, 0),
@@ -1874,6 +1876,7 @@ fn inspect_full_multi_track_moov_syntax_tree() {
             TrackBox {
                 tkhd: TrackHeaderBox::default_audio(2, 2000),
                 tref: None,
+                trgr: None,
                 edts: None,
                 mdia: MediaBox {
                     mdhd: MediaHeaderBox {
@@ -3480,6 +3483,7 @@ fn build_oversized_three_track_moov(ctts_count: usize, use_co64: bool) -> (bytes
         TrackBox {
             tkhd: TrackHeaderBox::default_audio(track_id, 2000),
             tref: None,
+            trgr: None,
             edts: None,
             mdia: MediaBox {
                 mdhd: MediaHeaderBox {
@@ -3579,6 +3583,7 @@ fn build_oversized_three_track_moov(ctts_count: usize, use_co64: bool) -> (bytes
             TrackBox {
                 tkhd: TrackHeaderBox::default_video(1, 1280, 720, 2000),
                 tref: None,
+                trgr: None,
                 edts: None,
                 mdia: MediaBox {
                     mdhd: MediaHeaderBox {

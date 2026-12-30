@@ -91,7 +91,7 @@
 | **HTTP-FLV / Enhanced FLV 直播拉流** | `flv-formats`<br>`flv-adapter`<br>`http-server`<br>`GET /live_stream/v1/{app}/{stream}.flv` | • 基于 HTTP 分块流式传输（Chunked Transfer）下发 FLV Header、音视频 Sequence Header（`avcC` / `hvcC` / `vpcC` / `av1C` / `AudioSpecificConfig` / `OpusHead`）、缓存 GOP 关键帧序列与实时 Legacy / Enhanced FLV Tag<br>• `flv` 指定标准、增强或带 ModEx 时间戳的增强封装 | • **Adobe Flash Video File Format Specification v10.1**<br>• **Veovera Enhanced RTMP / FLV v1 / v2**<br>• **IETF RFC 9110** (*HTTP Semantics*)<br>• **IETF RFC 9112** (*HTTP/1.1 Chunked Transfer Coding*) |
 | **CMAF 推流与 HTTP-fMP4 拉流** | `mp4-formats`、`mp4-adapter`、`http-server` | 输入带初始化段的分片 MP4。按流配置和可解码边界提供连续 HTTP-fMP4 输出，支持在 Studio 中上传、播放和检查会话 | ISO BMFF、CMAF、MSE |
 | **HLS / LL-HLS 与 MPEG-DASH** | `hls-formats`、`dash-formats`、`http-server` | 默认共用 CMAF 分片窗口，分别观测清单和媒体请求。另提供 MPEG-TS HLS 和 ISO BMFF Live DASH 两个完整分片入口，用于兼容 MP3 等非 CMAF 组合 | HLS、MPEG-DASH、CMAF |
-| **RTSP 1.0 / 2.0 推流与拉流** | `rtsp-formats`<br>`rtsp-server`<br>`TCP :8554` | • 推流：`OPTIONS` → `ANNOUNCE`（SDP 解析）→ `SETUP` → `RECORD` → `TEARDOWN`<br>• 拉流：`OPTIONS` → `DESCRIBE`（SDP 生成）→ `SETUP` → `PLAY` → `TEARDOWN`<br>• 全编码 SDP `a=rtpmap` / `a=fmtp` 协商与 RTP 收发：覆盖 `H264`、`H265`、`H266`（单层 VVC）、`VP8`、`VP9`、`AV1`、`mpeg4-generic`（`AAC-hbr`）与 `opus`<br>• 同时支持 **TCP Interleaved（`$` 通道交织）** 与 **UDP 单播** 双模式承载 RTP/RTCP。单播 UDP 可由双端协商 `rtcp-mux` 扩展，未协商时使用独立端口。支持 `Range`（`NPT` / `SMPTE` / `UTC`）与 `RTP-Info` 头解析 | • **IETF RFC 2326** (*Real Time Streaming Protocol — RTSP 1.0*)<br>• **IETF RFC 7826** (*Real-Time Streaming Protocol Version 2.0*)<br>• **IETF RFC 3986** (*URI Generic Syntax*) |
+| **RTSP 1.0 / 2.0 推流与拉流** | `rtsp-formats`<br>`rtsp-server`<br>`TCP :8554` | • 推流：`OPTIONS` → `ANNOUNCE`（SDP 解析）→ `SETUP` → `RECORD` → `TEARDOWN`<br>• 拉流：`OPTIONS` → `DESCRIBE`（SDP 生成）→ `SETUP` → `PLAY` → `TEARDOWN`<br>• SDP `a=rtpmap` / `a=fmtp` 协商与 RTP 收发：覆盖 `H264`、`H265`、`H266`（单层 VVC）、`VP8`、`VP9`、`AV1`、`mpeg4-generic`（`AAC-hbr`）与 `opus`<br>• 同时支持 **TCP Interleaved（`$` 通道交织）** 与 **UDP 单播** 双模式承载 RTP/RTCP。单播 UDP 可由双端协商 `rtcp-mux` 扩展，未协商时使用独立端口。支持 `Range`（`NPT` / `SMPTE` / `UTC`）与 `RTP-Info` 头解析 | • **IETF RFC 2326** (*Real Time Streaming Protocol — RTSP 1.0*)<br>• **IETF RFC 7826** (*Real-Time Streaming Protocol Version 2.0*)<br>• **IETF RFC 3986** (*URI Generic Syntax*) |
 | **WebRTC HTTP 信令接入（WHIP）与拉流（WHEP）** | `http-server`<br>`webrtc-server`<br>`TCP :8000`（信令）<br>`UDP/TCP :8080`（媒体） | • 标准 HTTP `POST` SDP Offer/Answer 协商，返回 `201 Created`、会话资源 `Location`、`ETag` 与 `Link: <turn/stun>; rel="ice-server"` 头<br>• 支持 `H264`、`H265`、`VP8`、`VP9`、`AV1` 视频及 Opus、PCMU、PCMA、G.722、可选的 MPEG4-GENERIC AAC-hbr 音频，按 Payload Type 和 `fmtp` 匹配及带内序列参数集实时提取<br>• 通过路径定位流（`/webrtc/v1/whip/{app}/{stream}`、`/webrtc/v1/whep/{app}/{stream}`）<br>• 支持 `PATCH`（`application/trickle-ice-sdpfrag`）增量候选注入、保留原媒体会话的 **ICE Restart** 及 `DELETE` 会话销毁 | • **IETF RFC 9725** (*WebRTC-HTTP Ingestion Protocol — WHIP*)<br>• **IETF `draft-ietf-wish-whep`** (*WebRTC HTTP Egress Protocol — WHEP*)<br>• **IETF RFC 8829** (*JSEP: JavaScript Session Establishment Protocol*)<br>• **IETF RFC 8840** (*Trickle ICE SDP Fragmentation*) |
 | **IETF Media over QUIC（MoQ）推拉流** | `moq-formats`<br>`moq-proto`<br>`moq-adapter`<br>`moq-server`<br>`UDP :4443` | • 同一 UDP 端口接入原生 QUIC（仅 ALPN `moqt-23`）和 WebTransport（ALPN `h3`，默认路径 `/moq`，应用协议 `moqt-23`）。WebTransport 要求协商 DATAGRAM 和扩展 CONNECT。草案 17 要求可靠流重置，服务端也识别浏览器明确声明的草案 02 和 07<br>• 双端各用一条单向控制流发送 `SETUP`。每个请求使用独立双向流，更新与响应复用原请求流。支持订阅、逐轨和命名空间发布、按前缀发现命名空间和轨道、轨道状态查询<br>• 媒体采用 MSF-02 Catalog 和 LOC-05 对象。MSF 实时发布使用子组流，Fill 和独立 FETCH 使用带请求 ID 的 FETCH 流。独立的 MOQT 对象中继也支持数据报<br>• `/rest/v1/server-info` 提供当前证书指纹，供可信本地连接固定证书 | [MOQT-23](https://www.ietf.org/archive/id/draft-ietf-moq-transport-23.html)<br>[MSF-02](https://www.ietf.org/archive/id/draft-ietf-moq-msf-02.html)<br>[LOC-05](https://www.ietf.org/archive/id/draft-ietf-moq-loc-05.html)<br>[WebTransport-17](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html) |
 
@@ -118,7 +118,7 @@
 | :--- | :--- | :--- | :--- |
 | **RTP / RTCP 核心会话与传输统计** | `rtp-formats`<br>`rtp-session` | • RTP 固定头、CSRC、扩展头、Padding 编解码，16-bit 序列号回绕（ROC）与扩展序列号解算<br>• RTCP 复合包解析与生成：`SR`（Sender Report，含 NTP↔RTP 时间戳映射）、`RR`（Receiver Report）、`SDES`（`CNAME`）、`BYE`、`APP`<br>• 精确实现区间丢包率计算、到达间隔抖动（Interarrival Jitter）平滑估算及 RTCP 发送定时器重评估（Timer Reconsideration）<br>• 支持单端口 RTP/RTCP 复用（`a=rtcp-mux`）与 `SSRC` / `ssrc-group`（`FID` / `SIM`）源属性协商 | • **IETF RFC 3550** (*RTP: A Transport Protocol for Real-Time Applications*, §6.3, Appendix A.1 / A.3 / A.8)<br>• **IETF RFC 5761** (*Multiplexing RTP Data and Control Packets on a Single Port*)<br>• **IETF RFC 5576** (*Source-Specific Media Attributes in SDP*) |
 | **RTP 头部扩展体系** | `rtp-formats`<br>`webrtc-formats` | • 同时支持 One-Byte（`0xBEDE`）与 Two-Byte（`0x1000`）RTP 头部扩展读写与动态 `a=extmap` URI 映射<br>• 已内置 `sdes:mid`、`sdes:rtp-stream-id`（RID）、`sdes:repaired-rtp-stream-id`（RTX 修复流关联）、`transport-wide-cc` 包级传输序号及 `abs-send-time`（6.18 固定点绝对发送时间） | • **IETF RFC 8285** (*A General Mechanism for RTP Header Extensions*)<br>• **IETF RFC 8843** (*BUNDLE — `sdes:mid`*)<br>• **IETF RFC 8852** (*RTP Stream Identifier Source Description — `rtp-stream-id`*)<br>• **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** |
-| **RTP 视音频净荷封装与解封装** | `rtp-formats`<br>`rtp-adapter` | • **H.264**：完整支持 Single NALU、聚合包（`STAP-A`、`STAP-B`、`MTAP16`、`MTAP24`）与分片单元（`FU-A`、`FU-B`），支持 `profile-level-id`、`packetization-mode` 与 `sprop-parameter-sets` 解析生成<br>• **H.265 / HEVC**：完整支持 Single NALU（`0..=47`）、聚合包（`AP`, Type `48`）、分片单元（`FU`, Type `49`）与 `PACI`（Type `50`），支持 `profile-space` / `profile-id` / `tier-flag` / `level-id` / `sprop-vps` / `sprop-sps` / `sprop-pps` SDP `fmtp` 编解码<br>• **H.266 / VVC** 支持 `H266/90000`、单 NAL、聚合包与分片，按动态 PT 关联参数集和 profile、tier、level。仅交付单层、无解码顺序重排的码流<br>• **VP8**：完整支持 1–6 字节扩展载荷描述符（`X` / `N` / `S` / `PID`、7/15-bit `PictureID`、`TL0PICIDX`、`TID`/`Y`/`KEYIDX`）、分片重组与丢包帧边界保护，支持 `max-fr` / `max-fs` `fmtp` 参数<br>• **VP9**：完整支持 Non-Flexible（`F=0`）与 Flexible（`F=1`，`1..=3` 项 `P_DIFF`）双模式描述符、时空层头（`TID`/`U`/`SID`/`D`）与 Scalability Structure（`SS`）编解码，支持 `profile-id` / `max-fr` / `max-fs` `fmtp` 参数<br>• **AV1**：完整支持 1 字节 `Aggregation Header`（`Z | Y | W | N`）、显式计数（`W=1..=3`）与 `leb128()` 动态长度（`W=0`）多 OBU 聚合及跨 RTP 包 OBU 分片重组，支持 `profile` / `level-idx` / `tier` `fmtp` 参数<br>• **AAC**：支持 `mpeg4-generic`（`AAC-hbr` 高码率模式）AU-headers-length / AU-header 多帧聚合与分片解封装<br>• **Opus**：支持 Opus RTP 载荷打包检视及全量 RFC 7587 `fmtp` 强类型双向协商（`maxplaybackrate`、`sprop-maxcapturerate`、`maxaveragebitrate`、`ptime`/`minptime`/`maxptime`、`stereo`/`sprop-stereo`、`cbr`、`useinbandfec`、`usedtx`） | • **IETF RFC 6184** (*RTP Payload Format for H.264 Video*)<br>• **IETF RFC 7798** (*RTP Payload Format for High Efficiency Video Coding — HEVC*)<br>• **IETF RFC 9328** (*RTP Payload Format for VVC*)<br>• **IETF RFC 7741** (*RTP Payload Format for VP8 Video*)<br>• **IETF RFC 9628** (*RTP Payload Format for VP9 Video*)<br>• **AOMedia RTP Payload Format for AV1 v1.0**<br>• **IETF RFC 3640** (*RTP Payload Format for Transport of MPEG-4 Elementary Streams*)<br>• **IETF RFC 7587** (*RTP Payload Format for the Opus Speech and Audio Codec*) |
+| **RTP 视音频净荷封装与解封装** | `rtp-formats`<br>`rtp-adapter` | • **H.264**：完整支持 Single NALU、聚合包（`STAP-A`、`STAP-B`、`MTAP16`、`MTAP24`）与分片单元（`FU-A`、`FU-B`），支持 `profile-level-id`、`packetization-mode` 与 `sprop-parameter-sets` 解析生成<br>• **H.265 / HEVC**：完整支持 Single NALU（`0..=47`）、聚合包（`AP`, Type `48`）、分片单元（`FU`, Type `49`）与 `PACI`（Type `50`），支持 `profile-space` / `profile-id` / `tier-flag` / `level-id` / `sprop-vps` / `sprop-sps` / `sprop-pps` SDP `fmtp` 编解码<br>• **H.266 / VVC** 支持 `H266/90000`、单 NAL、聚合包与分片，按动态 PT 关联参数集和 profile、tier、level。单层接收按协商的解码顺序号（DON）重排，发送支持顺序发送或将首个切片提前一个 NAL<br>• **VP8**：完整支持 1–6 字节扩展载荷描述符（`X` / `N` / `S` / `PID`、7/15-bit `PictureID`、`TL0PICIDX`、`TID`/`Y`/`KEYIDX`）、分片重组与丢包帧边界保护，支持 `max-fr` / `max-fs` `fmtp` 参数<br>• **VP9**：完整支持 Non-Flexible（`F=0`）与 Flexible（`F=1`，`1..=3` 项 `P_DIFF`）双模式描述符、时空层头（`TID`/`U`/`SID`/`D`）与 Scalability Structure（`SS`）编解码，支持 `profile-id` / `max-fr` / `max-fs` `fmtp` 参数<br>• **AV1**：完整支持 1 字节 `Aggregation Header`（`Z \| Y \| W \| N`）、显式计数（`W=1..=3`）与 `leb128()` 动态长度（`W=0`）多 OBU 聚合及跨 RTP 包 OBU 分片重组，支持 `profile` / `level-idx` / `tier` `fmtp` 参数<br>• **AAC**：支持 `mpeg4-generic`（`AAC-hbr` 高码率模式）AU-headers-length / AU-header 多帧聚合与分片解封装<br>• **Opus**：支持 Opus RTP 载荷打包检视及全量 RFC 7587 `fmtp` 强类型双向协商（`maxplaybackrate`、`sprop-maxcapturerate`、`maxaveragebitrate`、`ptime`/`minptime`/`maxptime`、`stereo`/`sprop-stereo`、`cbr`、`useinbandfec`、`usedtx`） | • **IETF RFC 6184** (*RTP Payload Format for H.264 Video*)<br>• **IETF RFC 7798** (*RTP Payload Format for High Efficiency Video Coding — HEVC*)<br>• **IETF RFC 9328** (*RTP Payload Format for VVC*)<br>• **IETF RFC 7741** (*RTP Payload Format for VP8 Video*)<br>• **IETF RFC 9628** (*RTP Payload Format for VP9 Video*)<br>• **AOMedia RTP Payload Format for AV1 v1.0**<br>• **IETF RFC 3640** (*RTP Payload Format for Transport of MPEG-4 Elementary Streams*)<br>• **IETF RFC 7587** (*RTP Payload Format for the Opus Speech and Audio Codec*) |
 | **丢包检测、乱序重排与重传恢复（NACK / RTX / PLI / FIR）** | `rtp-formats`<br>`webrtc-server` | • **上行入站（WHIP）**：基于 `RtpTrivialSequencer` 乱序重排缓冲与 `LossDetector` 间隙追踪生成周期性 RTCP Generic `NACK` 位图；支持 `video/rtx` 关联流（`a=fmtp:... apt=<pt>` + `a=ssrc-group:FID` 或 `repaired-rtp-stream-id`）OSN 原包恢复；遇关键帧丢失或首帧缺失主动发送 `PLI` / `FIR`<br>• **下行出站（WHEP）**：维护每轨道 RTP 历史发送环形缓存，收到客户端 `NACK` 后优先通过协商的 `RTX` SSRC/PT 重传，未协商 RTX 时自动回退原流重传 | • **IETF RFC 4585** (*Extended RTP Profile for RTCP-Based Feedback — RTP/AVPF: Generic NACK & PLI*)<br>• **IETF RFC 4588** (*RTP Retransmission Payload Format — RTX*)<br>• **IETF RFC 5104** (*Codec Control Messages in RTP/AVPF — FIR*) |
 | **带宽评估反馈（TWCC / REMB）与 MoQ 慢消费者防堆积控制** | `rtp-formats`<br>`webrtc-server`<br>`moq-server` | • **WebRTC 上行**：记录每个入站 RTP 包的传输层序号与微秒级到达时刻，周期构造 **TWCC**（Run Length Chunk / 1-bit & 2-bit Status Vector Chunk + Recv Delta）及 **REMB** 反馈包驱动推流端拥塞控制器<br>• **WebRTC 下行**：解析拉流端发回的 TWCC / REMB 反馈实时提取对端带宽估计并暴露至监控面板<br>• **MoQ 下行** 优先发送控制消息和目录，音频优先于视频。按发送方向的 Track Alias 分别限制待完成的视频组数，超过 `max_pending_video_groups` 时重置该别名下的陈旧组。正常结束时等待在途子组、FETCH 和终止消息排空 | • **IETF `draft-holmer-rmcat-transport-wide-cc-extensions-01`** (*Transport-Wide Congestion Control*)<br>• **IETF `draft-alvestrand-rmcat-remb-03`** (*RTCP Message for Receiver Estimated Maximum Bitrate*)<br>• **IETF RFC 9000** (*QUIC Stream Prioritization & `RESET_STREAM`*, §2.3, §4.5, §19.4) |
 | **WebRTC 多层联播（Simulcast）与媒体轨道语义（MSID）** | `webrtc-formats`<br>`webrtc-server`<br>`stream-center`<br>`http-server` | • 支持 WHIP 推流端 `a=rid` + `a=simulcast:recv ...` 多空间层协商，基于 RTP `sdes:rtp-stream-id`（及 `repaired-rtp-stream-id`）独立维护每层解包器、GOP 缓存与 PLI 目标路由<br>• WHEP 拉流端可通过 HTTP API（`PATCH/DELETE /webrtc/v1/resource/{session_id}/layer`）动态选择目标层：中枢自动向目标层请求关键帧、在新层 IDR 到达前平滑保持当前层输出，并在切换瞬间重写 RTP Sequence Number、Timestamp 与 Marker 位保持解码器连续无花屏<br>• 支持会话级 `a=msid-semantic` 与媒体级 `a=msid` 协商、入站提取与跨中枢至 WHEP Answer 透传 | • **IETF RFC 8851** (*RTP Payload Format Restrictions — `a=rid`*)<br>• **IETF RFC 8853** (*Using Simulcast in SDP and RTP Sessions — `a=simulcast`*)<br>• **IETF RFC 8852** (*RTP Stream Identifier Source Description*)<br>• **IETF RFC 8830** (*WebRTC MediaStream Identification in SDP — `msid`*) |
@@ -143,11 +143,11 @@
 | :--- | :--- | :--- | :--- |
 | **H.264 / AVC 视频语法与位流引擎** | `codec-h264`<br>`codec-common`<br>`wire-codec` | • Annex-B（`0x000001` / `0x00000001`）起始码零拷贝切分、流式零分配 RBSP 防竞争字节（`0x000003`）位级读取（`RbspBitReader`）与加壳（`MsbBitWriter::into_ebsp_bytes`）、通用变长编码（`ue(v)` / `se(v)` / `te(v)` / `uvlc()` / `ns(n)` / `su(n)`）<br>• 完整解析与生成 `SPS`（含分辨率宏块换算、帧率提取、色度格式）、`PPS`、`SPS Extension`、`Scaling Lists`、`VUI`（Video Usability Information）及 `HRD`（Hypothetical Reference Decoder）参数<br>• 完整实现 `AVCDecoderConfigurationRecord`（`avcC` 长度前缀格式）与 Annex-B 双向无损互转 | • **ITU-T Rec. H.264** / **ISO/IEC 14496-10** (*Advanced Video Coding*)<br>• **ISO/IEC 14496-15** (*Carriage of NAL Unit Structured Video in ISOBMFF*) |
 | **H.265 / HEVC 视频语法与配置记录** | `codec-hevc`<br>`codec-common` | • 2 字节 NAL Unit Header（6-bit `HevcNaluType`、`HevcLayerId`、非零 3-bit `HevcTemporalIdPlus1`）与零拷贝 `HevcNalUnit` RBSP 解转义<br>• 完整解析与生成 `profile_tier_level()`、`HevcVps`、`HevcSps`（含 `conformance_window` 裁剪宽高换算与 `HevcBitDepth` 校验）及 `HevcPps`<br>• 读写 `HEVCDecoderConfigurationRecord`（`hvcC`），可查询长度前缀、并行模式、色度格式、恒定帧率与 NAL 类型码表，支持 `hvc1.*` / `hev1.*` RFC 6381 参数串双向解析 | • **ITU-T Rec. H.265** / **ISO/IEC 23008-2** (*High Efficiency Video Coding*)<br>• **ISO/IEC 14496-15:2024 §8.3.2.1**（配置记录）<br>• **ISO/IEC 14496-15:2022 Annex E.3**（编码字符串）<br>• **IETF RFC 6381** |
-| **H.266 / VVC** | `codec-vvc`<br>`codec-h26x` | Annex B 与 NAL 头、单层参数集、HRD 时序、图像头和切片头。按生效配置组装访问单元，保留防竞争字节和原始切片范围。未实现 CABAC 和像素重建 | [ITU-T H.266（01/2026）](https://www.itu.int/rec/T-REC-H.266-202601-I/en) §7、Annex B |
+| **H.266 / VVC** | `codec-vvc`<br>`codec-h26x` | 解析 Annex B、VPS / SPS / PPS / APS、图像头、切片头、SEI 与 HRD 时序。按生效配置组装访问单元，保留防竞争字节与切片范围。支持单层与多层输出层集提取、参考列表、显示顺序和[受限的原生画面重建](#vvc-av2) | [ITU-T H.266（01/2026）](https://www.itu.int/rec/T-REC-H.266-202601-I/en) §7、§8、Annex B、C、D |
 | **VP8 视频帧头、算术熵解码与 `vpcC`** | `codec-vp8`<br>`codec-common` | • RFC 6386 §7.3 布尔算术熵解码器（`Vp8BoolDecoder`）、§9.1–§9.2 3 字节未压缩帧标签、关键帧起始码（`0x9D 0x01 0x2A`）、14-bit 尺寸与上采样比例、`color_space` / `clamping_type` O(1) 零分配检视与零拷贝 `Vp8Frame` 分区切片<br>• 完整实现 WebM / ISO-BMFF `VPCodecConfigurationRecord`（8 字节裸 `vpcC` 与 12 字节 `VpcCFullBox` 自适应解析生成） | • **IETF RFC 6386** (*VP8 Data Format and Decoding Guide*)<br>• **WebM VP Codec ISO Media File Format Binding (`vpcC` v1)** |
 | **VP9 未压缩头、Superframe 与 `vp09.*`** | `codec-vp9`<br>`codec-common` | • VP9 Bitstream Spec §6.2 未压缩帧头解析与生成（Profile 0–3、8/10/12-bit、`ShowExistingFrame` / `KeyFrame` / `IntraOnly` / `InterFrame`、色彩空间至 CICP 三元组映射、编码尺寸与渲染尺寸）<br>• Annex B Superframe 索引零拷贝拆包（`split_superframe`）与打包（`pack_superframe`），以及 `vp09.PP.LL.DD...` WebCodecs 参数串双向解析 | • **WebM VP9 Bitstream & Decoding Process Specification (v0.6)**<br>• **WebM VP Codec ISO Media File Format Binding**<br>• **IETF RFC 6381** |
 | **AV1 OBU 流、序列头与 `av1C`** | `codec-av1`<br>`codec-common` | • AV1 §5.3 Open Bitstream Unit（`Av1ObuHeader`、可选扩展头 `temporal_id`/`spatial_id`、`leb128()` 长度定界）零拷贝流式切分与重封装<br>• AV1 §5.5 `sequence_header_obu()` 与 `color_config()` 跨字段规范校验解析与生成，Temporal Unit 关键帧快速检视<br>• AV1-ISOBMFF v1.3.0 `AV1CodecConfigurationRecord`（`av1C`）及 `av01.<profile>.<level><tier>.<bitDepth>...` RFC 6381 参数串双向解析。参数串缺省尾部表示 4:2:0、BT.709 和有限范围。显式 `02.02.02` 保留未指定的色彩描述。生成时优先使用样本条目的 `nclx`，否则读取序列头的声明和范围 | • **AOMedia AV1 Bitstream & Decoding Process Specification v1.0.0**<br>• **AOMedia AV1 Codec ISO Media File Format Binding v1.3.0**<br>• **IETF RFC 6381** |
-| **AV2 码流检查** | `codec-av2` | 保留 OBU 原始长度和载荷，解析层标识、序列头、跨帧头、元数据外层和帧头的受支持分支。按时间单元关联有效参数、编码帧和输出指令，保守判断独立起播条件 | [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) §5、§7、Annex B |
+| **AV2** | `codec-av2` | 解析 OBU、序列头、多帧头、内容解释、帧头与分块组。按时间单元关联参考槽、编码画面、隐式输出和已有画面的再次显示（SEF）。支持[受限的原生画面重建](#vvc-av2)和[实验性 MP4 封装](#av2-isobmff) | [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) §5、§7、Annex B |
 | **AAC（MPEG-4 Audio）全规格配置解析** | `codec-aac`<br>`codec-common` | • 完整解析与序列化 `AudioSpecificConfig`，覆盖全部标准 Audio Object Types（AAC Main / LC / SSR / LTP、SBR / HE-AAC、PS / HE-AAC v2、ER-AAC-ELD 等）<br>• 子配置完备支持：`GASpecificConfig`、`ProgramConfigElement`、`ELDSpecificConfig`、`SSCSpecificConfig`、`TTSSpecificConfig`、`CELPSpecificConfig`、`HVXCSpecificConfig`、`DSTSpecificConfig`、`ALSSpecificConfig`、`SLSSpecificConfig`、`StructuredAudioSpecificConfig`、`ErrorProtectionSpecificConfig` | • **ISO/IEC 14496-3** (*Information technology — Coding of audio-visual objects — Part 3: Audio*) |
 | **Opus 规范级包帧、多声道头与容器封装** | `codec-opus`<br>`codec-common` | • RFC 6716 §3.1 32 项闭合 `OpusTocConfig`、§3.2 `Code 0..=3`（CBR/VBR、双字节帧长编码、多字节 Padding、120ms 时长上限校验）零拷贝 `OpusPacket` 与 O(1) `OpusPacketSummary`、§4.2.3 SILK LBRR 带内 FEC 与 DTX 检测<br>• RFC 7845 `OpusHead`（Q7.8 定点增益、Family 0 单/双声道、Family 1 `1..=8` 声道 Vorbis 环绕声布局、RFC 8486 Family 2/3 ACN/SN3D 与 S16LE Q15 投影矩阵 Ambisonics、Family 255 离散声道）与 `OpusTags`（含 `R128_TRACK_GAIN` / `R128_ALBUM_GAIN`）<br>• 完整实现 ISO-BMFF `OpusSpecificBox`（`dOps` 大端封装）与 `OpusHead` 无损互转 | • **IETF RFC 6716** (*Definition of the Opus Audio Codec*)<br>• **IETF RFC 7845** (*Ogg Encapsulation for the Opus Audio Codec*)<br>• **IETF RFC 8486** (*Ambisonics in an Ogg Opus Container*)<br>• **Xiph.Org Opus in ISO Base Media File Format (`dOps`)** |
 | **CICP 色彩空间、容器格式与会话描述** | `wire-codec`<br>`amf-formats`<br>`flv-formats`<br>`sdp-formats`<br>`moq-formats`<br>`iana-formats` | • **CICP 色彩码点**：强类型实现 ITU-T H.273 `CicpColorPrimaries`、`CicpTransferCharacteristics` 与 `CicpMatrixCoefficients`（严格拒绝规范保留禁用码点）<br>• **AMF0 / AMF3**：完整支持 Number、Boolean、String、Object、ECMA Array、Strict Array、Date、XML、ByteArray 等类型编解码<br>• **FLV & Enhanced FLV**：传统 Audio/Video/ScriptData Tag、Enhanced FLV 多编码 FourCC（`hvc1`/`av01`/`vp09`/`vp08`/`Opus`/`mp4a`）、`Multitrack`、`ModEx` 纳秒偏移及加密元数据头<br>• **SDP**：会话级与媒体级描述（`v=`、`o=`、`s=`、`c=`、`t=`、`m=`、`a=`）及可扩展强类型属性注册表（`SDPAttrManager`）<br>• **MSF & LOC**：MOQ Streaming Format JSON Catalog 生成解析、LOC 头部 TLV 扩展（含视频帧标记与音频电平扩展）及 WebCodecs 编解码器注册表字符串全编码互转 | • **ITU-T Rec. H.273** / **ISO/IEC 23091-2** (*CICP*)<br>• **Adobe AMF0 / AMF3 Specifications**<br>• **Adobe FLV v10.1** & **Veovera Enhanced RTMP v1/v2** & **IETF RFC 2630**<br>• **IETF RFC 8866** (*SDP*, obsoletes RFC 4566)<br>• **IETF RFC 5234** (*ABNF*) & **IETF RFC 5322**<br>• **IETF `draft-ietf-moq-msf`** & **`draft-ietf-moq-loc`**<br>• **IETF RFC 9626** & **IETF RFC 6464**<br>• **W3C WebCodecs Codec Registry** & **IANA Numbers** |
@@ -158,7 +158,7 @@
 
 `streamcenter` 作为协议无关的核心发布/订阅（Pub/Sub）媒体总线，提供以下实时处理能力：
 
-1. **多 GOP 关键帧回溯缓存（`GopGroup`）**：按视频关键帧（IDR）边界切分并保留最近 `N` 个完整 GOP 及最新音视频 Sequence Header，新订阅者接入实现首屏秒开；同时在 GOP 队列超限时自动裁剪旧 GOP 防止慢消费者内存膨胀。
+1. **多 GOP 关键帧回溯缓存（`GopGroup`）**：按各视频编码确认的独立起播边界切分，保留最近 `N` 个完整 GOP 及最新音视频配置供新订阅者回放。队列超限时裁剪旧 GOP。
 2. **音视频时间戳交织与漂移自愈（`MixQueue`）**：对乱序到达的音频与视频流按单调时间戳重排交织，并在检测到推流端时间戳跳变或音画偏移超限（默认阈值 `500ms`）时自动平滑校准。
 3. **关键帧请求冷却限流（PLI Cooldown）**：汇总下游 WebRTC WHEP 与 MoQ 订阅者的关键帧请求，按最小冷却窗口向上游 WHIP / MoQ 推流源转发，防止海量观众同时进房引发“关键帧风暴”。
 4. **Simulcast 多层中枢调度**：在同一流标识下并行维护多条 RID 空间层轨道与独立 GOP 缓存，支持下游按层订阅与运行期关键帧对齐无缝切层。
@@ -174,10 +174,10 @@
 | SRT / RIST | 推拉 | H.264 / HEVC / 单层 VVC | AAC / Opus / MP3 / AC-3 | 使用 MPEG-TS。RIST 支持 Simple 和 Main 两种配置 |
 | WebRTC | WHIP 推流、WHEP 拉流 | `V_ALL` | Opus / G.711 / G.722 / AAC-LC | 按 SDP 协商，支持 Simulcast 选层。AAC 使用 MPEG4-GENERIC、AAC-hbr，浏览器互通优先使用 Opus |
 | MoQ | 推拉 | `V_ALL` | AAC / Opus | 浏览器需通过 WebTransport 协商 `moqt-23` 并支持对应的 WebCodecs 编解码器 |
-| CMAF | 推流 | `V_ALL` | AAC / Opus / AC-3 | 上传包含初始化段的分片 MP4 |
+| CMAF | 推流 | `V_ALL` / 单纹理流 AV2（实验性） | AAC / Opus / AC-3 | 上传含初始化段的分片 MP4。AV2 还需首个有效视频样本 |
 | HTTP-FLV | 拉流 | `V_ALL` | AAC / Opus / MP3 / AC-3 / E-AC-3 | 默认增强模式。传统模式需 H.264 及可由传统标签表示的音频 |
-| HTTP-fMP4 | 拉流 | `V_ALL` | AAC / Opus / MP3 / AC-3 / E-AC-3 | MP4 适配器支持的样本类型见 [track.rs](../adapters/mp4/src/track.rs) |
-| HLS、DASH 默认入口 | 拉流 | `V_ALL` | AAC / Opus / AC-3 | 两者共享 CMAF 分片窗口。DASH 音视频分开声明，按轨道生成初始化段和媒体段 |
+| HTTP-fMP4 | 拉流 | `V_ALL` / 单纹理流 AV2（实验性） | AAC / Opus / MP3 / AC-3 / E-AC-3 | 连续返回初始化段和媒体分片。AV2 直接从初始化段和样本取配置 |
+| HLS、DASH 默认入口 | 拉流 | `V_ALL` / 单纹理流 AV2（实验性） | AAC / Opus / AC-3 | 两者共享 CMAF 分片窗口。DASH 音视频分开声明，按轨道生成初始化段和媒体段。AV2 还须核对所选清单项的编码声明 |
 | HLS MPEG-TS | 拉流 | H.264 / HEVC / 单层 VVC | AAC / MP3 / Opus / AC-3 | `index-ts.m3u8`，完整明文 TS 分片。播放器需支持相应 PMT 和音频格式 |
 | DASH ISO BMFF Live | 拉流 | `V_ALL` | AAC / Opus / MP3 / AC-3 | `manifest-isoff.mpd`，完整明文分片。MPEG-1、MPEG-2 Layer III 分别声明为 `mp4a.6b`、`mp4a.69` |
 
@@ -186,11 +186,46 @@
 - **MP3**　默认 CMAF 路径拒绝 MP3。可选用上表的 TS 或 ISO BMFF 入口。若 MP3 分片首帧通过 `main_data_begin` 借用前一段的字节，解码需保留前段数据，DASH 清单会省略该音频适配集的 `startWithSAP="1"`。视频轨独立判断。启用 CMAF 内容加密时，这两个明文入口不会出现在 `/rest/v1/server-info` 的 `http_media.playback` 中，也不能直接请求以绕过加密。播放器对裸 MP3 的支持不能保证它能解复用 MP4 内的 MP3。
 - **VP8 / VP9**　读取 v1.0 配置记录时兼容未指定的 `level=0`。增强封装缺少尺寸时，从可验证的编码帧恢复。VP9 轨道逐帧核对超级帧内的配置，整个样本通过检查后才能切换带内配置。文件 MP4 可用多份样本描述表示配置切换，固定初始化段的输出遇到无法表示的变更会显式失败。
 
-VVC 的 RTSP 端点使用 RFC 9328 的 `H266/90000`，可经 TCP 交错通道或 UDP 传输。要求动态 PT、单层和顺序发送。非零 `sprop-max-don-diff`、依赖 SSRC 专属参数集的会话及未支持的分层模式会被拒绝。此支持范围不延伸到 WebRTC、RTMP、HTTP-FLV、MoQ 或 CMAF。
+#### VVC 的 RTSP 和 MPEG-TS 路径
 
-MPEG-TS 读写支持单层 VVC（PMT `0x33`）。SRT 与 RIST 推拉、本地文件读写和 HLS 的 `index-ts.m3u8` 输出共用同一个 MPEG-TS 适配器。Studio 内置的 hls.js 无法从 TS 解复用 VVC。可选择仅音频或使用支持 VVC 的外部播放器。`0x34` 子画面子比特流只识别，不交付。HLS 输入可使用 TS 读取器，服务端 HLS/DASH 的 CMAF 输出仍受 MP4 写入能力限制。AV2 仅在文件分析路径提供支持。
+- **RTSP 传输。** 单层 VVC 使用 RFC 9328 的动态载荷类型和 `H266/90000`，支持单 NAL、聚合包（AP）和分片单元（FU）。`yam_client` 的 `--rtsp-transport tcp` 选择 RTSP 的 `$` 交错通道，`--rtsp-transport udp` 选择 UDP 单播。两者都可以传输按解码顺序发送或交织发送的 VVC 载荷。
+- **接收顺序。** SDP 中 `sprop-max-don-diff` 缺省或为零时按序接收。值为 1 至 32,767 时须同时声明非零的 `sprop-depack-buf-bytes`，本地上限为 8 MiB。接收端先重组完整 NAL，再按解码顺序号（DON）重排。超出缓冲上限或依赖 SSRC 专属参数集时拒绝交付。丢包、损坏或未收齐的访问单元会中断参考链，接收端要等到可独立解码的 IDR 才恢复交付。按序接收时，切换采样时刻或 SSRC、输入结束和匹配的 RTCP BYE 也会报告缺少结束标记或未收完的分片。
+- **接收时钟。** 按 [RFC 9328 §4.1](https://www.rfc-editor.org/rfc/rfc9328.html#section-4.1)，RTP 时间戳决定画面的显示时刻。接收端按 DON 或传输顺序组装访问单元。若首幅能绑定所选时间子层的缓冲周期（BP）和画面时序（PT），接收端用它们确定首次显示延迟，按实际 CPB 移除时刻分配 DTS，无需等待重排窗口填满。后续画面的 PTS 间隔始终来自 RTP。若时序证据中断或不再适用，接收端保留已确定的时间原点，用剩余采样时刻安排解码。录制到 MPEG-TS 时仍会独立检查与码流时钟的冲突。
+- **没有可用的起始 BP/PT 时**，接收端按所选时间子层的 `dpb_max_num_reorder_pics`（记为 `K`）缓存最初的 `K + 1` 幅，最多 32 MiB。第一份有效配置可以立即用于 DESCRIBE。接收端按这段采样时刻的跨度预留显示延迟，再按解码顺序分配递增的本地 DTS，无法由此还原发送端原始 DTS。短流在 EOF 或匹配的 RTCP BYE 时排空。
+- **窗口变化与恢复。** 同一 SSRC 切换 SPS 时保留采样时钟。重排深度增加且需要缓冲时，在上次 DTS 和最早待用 PTS 之间分配解码时刻。深度降低时，立即按新上限校验。切换 SSRC 时只交付旧源已组装完整的画面。重复、相差半圈或超出重排窗口的采样时刻会触发诊断，后续等待随机访问画面恢复。
+- **音视频交付。** RTSP 服务端接收 RECORD 和客户端接收 PLAY 时，若已建立一条 H266 视频轨和一条音频轨，两轨按各自的 DTS 交错交付。同一时刻先交付视频，配置先于依赖它的样本。暂时领先的一轨最多等待 1 秒，队列上限为 128 帧和 32 MiB（含包来源）。达到上限或对端轨道排空时，先交付已排好的样本。迟到的轨道可继续参与交错，已写入的 TS 时钟不会回退。匹配的 RTCP BYE 会排空已完成的访问单元，尚在等待补包的音频沿用原期限。正常 EOF 排空两轨，主动取消则放弃待交付样本。
+- **UDP 尾包。** 收到独立端口的 RTCP 时，服务端接收推流会先读取同轨已排队的 RTP。客户端拉流只对通过校验、含 BYE 的独立控制报文这样处理，常规报告不触发排空。复用端口按原顺序处理。正常 EOF 或 TEARDOWN 时，服务端对数据端口和独立控制端口分别最多再读 128 和 16 个数据报，每类最多 256 KiB。客户端在 TCP 正常结束时停止出站写入，读取各轨已排队的数据。客户端每次处理独立 BYE 或 EOF 时最多额外暂存 4,096 个数据报和 4 MiB 载荷，超限时先交付已接收的前缀，再报告错误。两端都不等待尚未到达的包。
+- **选层声明。** [RTP 轨道绑定](../formats/rtp/src/codec/vvc/operating.rs)将 `sprop-sublayer-id` 作为 TemporalId 上限。`sprop-ols-id` 需要能从 VPS 确认所选输出层集只含一个可独立解码的层。带外参数集和实际发送的 NAL 都要符合声明。即使 SDP 未指定选层，发送端也会核对带内 OPI 对后续画面的限制。Rust 调用方可用 `VvcSendMode::with_ols_id` 和 `with_sublayer_id` 指定发送约束。发送方需提供已满足约束的码流。
+- **发送顺序。** 客户端推流和服务端分发默认都按解码顺序发送。Rust 调用方可分别设置 [`RtspClientEngineConfig.vvc_send_mode`](../clients/rtsp/src/engine.rs) 和 [`RtspServer::with_vvc_send_mode`](../servers/rtsp/src/server.rs)。[`VvcSendMode::slice_first(bytes)`](../formats/rtp/src/codec/vvc/parameters.rs) 只把同一访问单元的首个切片及其全部分片移到相邻前缀 NAL 之前，声明的最大 DON 差为 1。缓冲容量须能容纳实际重排数据。命令行没有这个开关。
+- **取消发送。** 在 `RtpEgressTrackEngine` 交出第一包前取消，可用原时间戳重试。若已交出部分分片且尚未发出结束标记，下一幅须为独立 IDR，换算到 90 kHz 并计入切层偏移后还要与未完成的画面有不同的 RTP 时间戳。
+- **MPEG-TS。** 单层 VVC 使用 PMT `0x33`，按访问单元分隔符（AUD）定界。读写器可处理跨 PES 的画面，写出时按需补入 AUD 和参数集。SRT、RIST Simple / Main 和本地 TS 复用同一适配器。客户端可以从外部 HLS 媒体清单拉取[普通 TS 分片或低延迟部分分片](../clients/hls/tests/ts_hls_e2e.rs)。画面跨分片时延续重组，遇到不连续标记时丢弃尚未定界的尾部。[Analyzer 的 HTTP-TS 和 HLS 抓取](../analyzer/live/src/tests/mpegts.rs)保留各个源包、PES 及 NAL 的对应关系。同一空间层也可以分多个 PID 传输。基础流用 `0x33`，附加时间子集用 `0x34`。接收端按 [PMT 层级关系](../formats/mpegts/src/psi/vvc_program.rs)确定归属，各 PID 独立组帧后按 DTS 合并。PMT 中的 VVC 定时和 HRD 描述符覆盖本 PID 的最高时间层及其依赖的所有低层。接收端核对 VPS 或 SPS 给出的时钟。声明使用 HRD 管理时，还要求有适用的带内 NAL 缓冲期和画面定时消息。能从缓冲期和图像时序 SEI 推出整幅画面的移除与显示时刻时，收发两端都按同一个起点核对 PES 的 DTS 和 PTS。接收端按原始 33 位时间戳跨回绕核算，音视频起点对齐不会改变核对结果。起点与时间戳分别取整时，允许相对时间偏差最多一个 90 kHz 刻度，逐帧累计的偏差仍受此限制。层级有歧义、时间层不符或需要跨空间层合并时拒绝交付。Rust 封装器可用 [`VvcTemporalPlan`](../formats/mpegts/src/psi/temporal.rs) 分配从零开始、连续且互不重叠的 TemporalId 范围。通过 [`MpegTsMuxPlan::try_new`](../adapters/mpegts/src/mux.rs) 把计划交给 SRT 或 RIST 的客户端推流配置 `mux` 或服务端分发配置 `egress_mux`。默认只用一个视频 PID。显式指定时间层计划后，视频轨仅接受符合计划的 VVC。服务端可通过 `index-ts.m3u8` 输出完整明文 TS 分片，供支持 VVC 的播放器使用。Studio 内置的 hls.js 无法从 TS 解复用 VVC。HLS 和 DASH 的默认 CMAF 入口仍受 MP4 写入能力限制。
+- **HLS 参数分片。** HLS 拉取 MPEG-TS 时，只有 H.264 或 HEVC 参数集的分片在解复用器接受参数后即可继续。客户端保留配置，等相应画面到达再交付，不补造画面或时间戳。404 和空响应仍可重试。已消费 TS 包却没有得到有效参数或媒体的分片按缺段处理，`Ordered` 返回错误，`Live` 跳过并恢复。
+- **SRT 和 RIST 播放中断。** 默认单 PID 和显式计划下，服务端遇到无法按时送出的 VVC 画面会结束本次订阅，节点记录 `mux_failed`。这能防止丢失参考画面后继续发送依赖帧。过期音频仍可单独跳过。SRT 客户端可能只看到正常 EOF，RIST 没有对应的带内错误或 EOF。可查看服务端日志和 `yams_mpegts_mux_failures_total` 计数，按 `protocol`（`srt`、`rist`）和 `outcome`（`closed`、`skipped`）区分。每次运行中封装失败计一次，预检拒绝不计入。
+- **容器限制。** 项目尚未取得 ISO/IEC 14496-15:2024 正文，未实现 VVC 的 MP4 样本映射。录制请选择 `.ts`。VVC 暂不能走 MP4、CMAF、HTTP-fMP4、服务端 HLS / DASH、WebRTC、RTMP、HTTP-FLV 或 MoQ。
 
-HLS 拉取 MPEG-TS 时，只有 H.264 或 HEVC 参数集的分片在解复用器接受参数后即可继续。客户端保留配置，等相应画面到达再交付，不补造画面或时间戳。404 和空响应仍可重试。已消费 TS 包却没有得到有效参数或媒体的分片按缺段处理，`Ordered` 返回错误，`Live` 跳过并恢复。
+<a id="av2-isobmff"></a>
+
+#### AV2 的实验性 MP4 和直播路径
+
+文件读写和直播适配采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。两种样本项都要求 `ftyp` 声明 `av02` 品牌。每个样本恰好包含一个完整时间单元，可以有多幅画面。多帧头（MFH）随样本携带。样本内不放时间分隔符、填充或内容解释（CI）OBU。可表达的色彩、位深和像素宽高比写入容器。文件检查、MP4 剪辑和 Annex B 提取支持同轨多个扩展层（X）和嵌入层（M），按当前有效声明识别主层。复用同一样本项时保留各流的引用和显示历史。切换样本项时只交接待显示画面，按原逻辑流和生产画面的时间戳交付，不跨配置借用参考图。无法映射的元数据和 AV2 加密轨道不受支持。
+
+**直播和客户端录制**使用一条视频轨，接收一条位于 X0 的纹理流。可包含多个嵌入层和时间层。每个时间单元写成一个样本，各层共用该样本的 DTS、CTS 和时长。嵌入层可在不同样本中交替出现，样本项使用序列声明的最大宽高。直接写在样本项里的颜色和像素属性始终属于该条目中最先确定的最低层。不能在后续样本中改绑到更低层。切换条目时重新核验参数来源和层绑定。多嵌入层要求各层码流内的有效颜色一致，不能用容器颜色补齐其他层，也不接收需要为各层单独传递的色度位置或像素宽高比。多扩展层、透明度和深度图仍需走文件路径。
+
+| 样本项 | 解码配置 | 选择方式 |
+| --- | --- | --- |
+| `av02` | `av2C` 提供带外序列头，带内副本须逐字节一致并遵守排列顺序 | MP4、fMP4、CMAF 推流和服务端分发的默认写法 |
+| `au02` | `au2C` 声明 profile、level 和 tier 上限，实际序列头在带内提供 | Rust 封装器可用 `new_with_av2_entry` 指定 `Av2SampleEntryKind::Au02`。直播使用 [`Fmp4StreamMuxConfig.av2_entry`](../adapters/mp4/src/live.rs) 或 [`CmafSegmenterConfig.av2_entry`](../adapters/mp4/src/cmaf.rs)。命令行没有样本项开关 |
+
+- **起播与变更。** 写出新样本描述需要能独立起播的闭环关键帧和已知的画面尺寸。普通 MP4 可在满足条件时切换描述。连续 fMP4 输出遇到已有初始化段无法表达的新配置时报错。CMAF 推流要在首个 AV2 视频样本验证通过后才发布，只有初始化段无法开流。CMAF 同一轨道的 profile、单画面标志、level、tier、色度格式、位深和初始显示延迟须保持一致。
+- **选择分片。** HTTP-fMP4 可直接拉流。YAMS 拉取 HLS / LL-HLS 时读取主播放列表中所选变体的 `CODECS`，拉取 DASH 时先读所选 `Representation` 的 `codecs`，缺省时继承 `AdaptationSet`。其中须有且仅有一个与该视频轨全部样本描述匹配的 AV2 声明，例如 `av02.0000M`。也接受带有单个编码和完整 CICP 三元组的描述符，例如 `desc.codec=av02.0000M+colr=1.13.1`。色彩声明必须与实际轨道相符。描述符中要求额外视图、图层或子采样处理的组合不可用。`av02` 需要能从 `av2C` 唯一确定序列，`au02` 按 `au2C` 的上限匹配。仅提供 HLS 媒体播放列表、声明缺失或重复、使用保留值或不支持的描述符扩展、与初始化段不符时均会被[清单校验](../adapters/mp4/src/track/manifest.rs)拒绝。
+- **文件中的访问点。** Analyzer 按每个样本在原轨道或分片中的位置读取 `sap ` 分组。层标识须能在该样本找到目标，操作点标识须对应当时生效的操作点集。即使当前样本不属于该组，也检查映射中声明的标识。映射或标识无效时报告 `MP4_AV2_SAP`，保留可读的画面和原始时间，拒绝导出含该错误的区间。分组本身不能把普通帧变成起播点。
+- **保留访问点分组。** 导出普通 MP4 时，按选段内的实际成员重建 `sap ` 分组，颜色轨与透明度轨分别处理。分片中的默认成员和紧凑映射会展开为普通映射，未加入的样本保持空缺。若分片指定的层或操作点在选段内其他样本中不存在，整段无法共用一张映射表，可缩短选段或提取裸流。未知标识方法、未定义的访问点类型及单层视频的层间依赖标记不能写入新表。
+- **逐样本画幅。** Analyzer 解析普通和分片 MP4 中的像素宽高比组 `pasr` 和净孔径组 `casg`（ISO/IEC 14496-12:2026 §§8.9、10.9–10.10）。`pasr` 给出水平、垂直间距，`casg` 给出宽、高及中心偏移的原始分子和分母。检查器保留编码画面坐标，不据此缩放或裁切像素。若同一轨道的任一样本项已用 `pasp` 或 `clap` 固定对应属性，包括未选到的样本项，冲突会阻止依赖该属性的导出。 AV2 在未分配组的样本上也跟踪同一逻辑流。重编号后若新的最低层属于另一条流，后续重新指定画幅的样本会报告 `MP4_AV2_INVALID`，不会将原属性转交给另一层。
+- **查找画幅来源。** `query records`（未指定 `--select`）、`query pictures`、`query displays`、`capabilities --record` 和 `inspect` 可报告 `mp4_visual_groups`。其中 `record` 指向属性所属样本，`fragment_local` 区分分片和轨道描述表，`index` 从 1 起。延迟显示沿用原画面的样本，显式重显采用重显指令的样本。同一记录触发多次显示时，默认预览与缩略图检查最后一次显示，`video pixel --display` 可单独检查每次显示。遇到不支持的分组、轨道声明冲突或透明度关联问题时，分别检查 `unsupported`、`track_conflict` 和 `alpha_issue`。
+- **保留画幅。** 对可导出的 AV2 片段，普通 MP4 重新编号所需描述并重建样本分组。双轨合成按实际对应的颜色与透明度画面比较画幅，等值分数可用，错位时拒绝合成。裸流不能保留这些分组，需要保留时请选择 MP4。
+- **像素通道。** AV2 样本项的 `pixi` 通道声明可以比通用视频配置更详细。普通 MP4 剪辑可以原样保留有效的第四颜色分量和未使用通道，包括带独立透明度轨的颜色图。若通用媒体帧会丢失第四颜色、未使用、深度或透明度的通道标识，推流时会拒绝转换。Analyzer 按每张画面实际使用的直接层处理这些声明。首次出现多流声明（MSDO）时，已有的参考图、待显示画面和样本项属性跟随原 X 层转入对应的逻辑流。若声明未列出该层，或它已不符合直接层条件，Analyzer 保留诊断，不把属性转给编号相同的其他流。若 `pixi` 将颜色图中的分量标为未使用、深度或第四颜色，仍可用 `video pixel` 指定 `--record`、`--picture` 或 `--display` 读取原始采样。桌面画布按 P0、P1、P2 标记可用平面，默认显示 P0。此时 `preview.rgb`、`frame.matrix` 和 `frame.color.mapping` 均为 `null`，不生成 RGB 缩略图或 PNG。已确认用途的独立单色辅助图可按灰度查看。颜色和透明度声明冲突的轨道仍按无效关联处理。
+- **文件中的透明度轨。** 按草案 §3.5.1.1，独立的 `auxv` 轨用 `cdsc` 指向颜色轨，样本项的 `pixi` 只有一个通道，`channel_idc` 为 5。Analyzer 可将支持的单色透明度轨与颜色轨配对，按显示时间合成预览。两轨须有相同的解码节奏，画面尺寸、像素宽高比和显示变换须匹配。允许两轨独立重排或再次显示画面。无法确定唯一配对、显示时间不匹配或缺少所需画面时，保留可检查的轨道信息，禁止丢弃透明度后继续导出。
+- **协议限制。** 项目尚未采用 AV2 的 RTP 载荷标准，无法通过 `AV2/90000` 协商 RTSP 或 WebRTC。AV2 也不支持 MPEG-TS、RTMP、HTTP-FLV 或 MoQ。
 
 ---
 
@@ -230,11 +265,46 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 | --- | --- | --- |
 | 在没有直播源的电脑上检查媒体管线 | `./yam_client --format json pipe -i synthetic -o stats --max-frames 60` | `frames_forwarded` 和第一个接收端的 `frames_consumed` 均为 60。包含音频和视频，不能据此推断解码质量或网络延迟 |
 | 检测已知视频流 | `./yam_client --format json pull "$STREAM_URL" --protocol httpflv --duration 10s --min-video-frames 1 --max-ttff-ms 3000` | 先将 `STREAM_URL` 设为可访问的播放地址；`http://` 与 `https://` 地址必须显式传 `--protocol`（可选 `httpflv`、`httpfmp4`、`httpts`、`hls`、`dash`、`whep`、`onvif`，HTTPS 还可选 `moq-wt`）。首个媒体帧到达时间和视频帧总数是两个独立条件，纯音频源应改用 `--min-audio-frames` |
+| 从 MPEG-TS 推送 VVC | `./yam_client push rtsp://127.0.0.1:8554/live/demo --source ts --input source.ts` | 使用接收端实际监听的 RTSP 地址。输入可含分布在多个 PID 的时间层，输出仍为单层 VVC |
 | 检查并录制 VVC | `./yam_client pull "$RTSP_URL" --duration 10s --expect-video vvc --min-video-frames 1 -o capture.ts` | 使用可拉取的单层 VVC RTSP 地址。用 `yams-probe info capture.ts --format json` 检查接收的轨道和样本 |
+| 通过 CMAF 推送 AV2 | `./yam_client push http://127.0.0.1:8000/cmaf/v1/live/av2 --protocol cmaf --source mp4 --input sample-av2.mp4` | 先启动服务并准备符合[封装要求](#av2-isobmff)且时长足够的单纹理流 AV2 文件。在推流期间用另一终端拉取 |
+| 检查并录制 AV2 | `./yam_client pull http://127.0.0.1:8000/fmp4/v1/live/av2.mp4 --protocol httpfmp4 --duration 10s --expect-video av2 --min-video-frames 1 -o capture-av2.mp4` | 同时检查编码和视频帧数。用 `yams-probe info capture-av2.mp4 --verbose --format json` 核对编码和轨道 |
 | 生成本地测试文件 | `./yam_client pipe -i synthetic -o sample.mp4 -o sample.m4s --duration 3s` | 一次写出 MP4 和分片 MP4。请在空目录运行，避免与已有文件冲突 |
 | 检查本机 YAMS Server 跨协议分发 | `./yam_client --format json matrix --ingest rtmp --egress httpflv,rtsp` | 先用示例配置启动 Server。自动发现端口、推流、拉流和清理，核对 `passed` 为 2 且 `failed` 为 0。任意用例失败，命令以非零状态退出 |
 | 从直播录制分析样本 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 10s -o capture.flv` | 确认源编码可封装为 FLV，结束后用桌面 Analyzer 打开或运行 `./yams-probe doctor capture.flv` |
 | 追查客户端交付过程 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 5s --tap-out trace.jsonl` | 用新的文件名保存脱敏事件。拉流结束后[按会话反查帧与传输单元](#反查客户端交付事件) |
+
+`push --source ts` 和 `pipe --in-format ts` 可以从文件或标准输入读取 MPEG-TS。`pipe` 对本地文件识别 `.ts` 扩展名，显式格式优先。运行 `./yam_client pipe -i - --in-format ts -o copy.ts < source.ts` 可将输入解复用后重新封装。支持 188、192 和 204 字节包，按节目表选择首个匹配节目的音视频轨和相关的 VVC 时间层。向 RTSP 推送时，如果节目表已声明 VVC 和音频，客户端会在探测总期限内等待两条轨的实际配置。只更换音频 PID 时仍按原视频的解码时钟交织。连续计数中断、同步丢失和结尾截断会报错。当节目时钟（PCR）到达解码时间（DTS），且语法、参考配置和各层顺序能确认画面完整时，解复用器可交付已按声明长度收齐的 VVC 画面。未声明 PES 长度时，还要求已建立配置、PES 从带时间戳的访问单元分隔符（AUD）开始，并在接收到该 PES 后观察到适用的 PCR。低延迟 HRD 允许后续数据迟到时仍须等待。音频不会因读入超时而越过正在组装的视频。正常读到文件末尾时排空其余完整画面。标准输入不能循环播放，TS 输入不接受 MP4 轨道编号或解密选项。
+
+本地 VVC Annex B 和带长度前缀的 AV2 OBU 文件需要同时指定输入格式和速率。用 `--input-rate NUM[/DEN]` 给出每秒访问单元（VVC AU）或时间单元（AV2 TU）的数量，分子和分母为正整数。文件扩展名只用于提示。`--fps` 用于合成源，`--ivf-pts-as-dts` 仅供 IVF 使用。
+
+```sh
+./yam_client pipe -i clip.vvc --in-format vvc --input-rate 30000/1001 -o out.ts -o stats
+./yam_client push rtsp://127.0.0.1:8554/live/vvc --source vvc --input clip.vvc --input-rate 30
+./yam_client pipe -i clip.obu --in-format av2 --input-rate 25 -o out.mp4 -o out.m4s -o stats
+./yam_client push http://127.0.0.1:8000/cmaf/v1/live/av2 --protocol cmaf --source av2 --input clip.obu --input-rate 25
+```
+
+- **VVC** 要求从可独立起播的 IDR 开始，单个独立层，每个 AU 输出一幅完整帧。可录制 MPEG-TS 或通过 RTSP、SRT、RIST 发布。输入速率须与所选操作点声明的固定显示间隔一致。若缓冲期（BP）和图像时序（PT）SEI 给出了当前操作点的时间，客户端以第一幅的实际移除时刻为零点，按 HRD 的时钟刻度核对每个 DTS 和按显示顺序排列的 PTS，保留不足整帧的延迟。选择较低时间子层时，客户端按该层直接给出的值、BP 增量表或从相邻高层推导的值计算 AU 移除时刻，并计入该层的显示偏移。写入 MPEG-TS 时，如果接收端无法从码流推断出源端选择的操作点，封装器会在编码序列开始时补齐操作点信息（OPI），保留原有扩展位。同一序列中的后续 CRA 或 GDR 不会重置这项选择。标记分段边界后，如果新段从这样的画面起播，封装器会重发同一份 OPI。跨序列继承的 `opi_htid_plus1=0` 不会变成当前序列的显式限制。如果首份 OPI 迟至后续 CRA 或 GDR 才出现，封装器按序列开始时选定的最高时间层补齐缺项或收窄更宽的声明，保证分段起播与连续播放选层一致。相邻缓冲期的所选时间子层和 BP 最高时间子层都必须保持不变。后续 BP 声明的移除时间增量必须和当前 PT 一致，计算基准是此前最近一幅可作参考的时间层 0 画面，跳过 RADL 和 RASL。有足够的级别和时序信息时，客户端还会核对缓冲期起点及相邻移除时刻允许的 AU 字节数。检查附录 A 的最小压缩比时，NAL 调度计入所有保留的 NAL，只有 VCL 调度时计入切片、独立图像头和填充。两者都保留防竞争字节，不计起始码。检查附录 C 的缓冲区占用时，NAL 调度还要计入 Annex B 定界字节。对于单层、仅时间层 0、单个 VCL 缓冲区且以整幅为单位的低延迟流，客户端还会按每幅实际字节数计算到达时间和缓冲区占用。数据迟到时，实际移除与显示时间按整刻度一起顺延。MPEG-TS 的 PES 记录标称 DTS 和 PTS，解复用时按每幅的迟到量恢复媒体时间，首幅的迟到量也会计入，以保持音视频的相对位置。显示间隔按解码图像缓冲区实际释放画面的顺序检查，跳过不显示的画面。遇到重排时，分析器将间隔错误定位到后一幅显示画面的 PT。码流结束标记可以触发这项检查，单纯读到文件末尾不会强制释放仍在等待的画面。缺少必需的 PT、依赖外部到达时刻或与输入速率冲突时，预检会拒绝输出。循环播放还会检查两轮接缝。没有显式时序时，才将所有 PTS 延后保证 PTS 不早于 DTS 所需的最少整数帧。
+- **AV2** 要求从闭合随机访问点开始，按时间分隔符划分 TU。单条纹理流可以有多个嵌入层，分层时须保持配置稳定。支持延迟显示和显式重显。同一 TU 的全部输出必须在显示顺序中连续、共用一个时间戳。声明 `frame_presentation_time` 时，客户端按该流的随机访问点和显示顺序核对时间。随机访问点本身及其前导画面使用前一个随机访问点作基准。不能用文件速率覆盖解码器模型或冲突的显式时间。可录制 MP4、fMP4 或通过 CMAF 发布。
+- 两种文件都支持 `stats` 和 `discard`。输入必须是可重读的普通文件。客户端先按解码顺序建立显示索引，最多保存 16,777,216 个单元。录制或发布前还会用目标封装器预检完整文件，`--max-frames` 只限制实际交付。`--loop` 从同一时钟原点计算每轮边界，并预检首尾衔接。预检不解码像素，也不能预知对端协商结果。
+
+`push --source ivf` 和 `pipe --in-format ivf` 可读取包含一条 AV2 纹理流的 `AV02` IVF 文件。IVF 只提供 PTS。确认解码顺序与显示顺序相同后，用 `--ivf-pts-as-dts N` 指定 DTS 等于 PTS，并给出最后一条记录持续的 IVF 时钟刻度数。其余记录的时长按相邻 PTS 之差计算。下例假定末条记录持续一个刻度。
+
+```sh
+./yam_client pipe -i clip.ivf --in-format ivf --ivf-pts-as-dts 1 -o out.mp4 -o out.m4s -o stats
+./yam_client push http://127.0.0.1:8000/cmaf/v1/live/av2 --protocol cmaf --source ivf --input clip.ivf --ivf-pts-as-dts 1
+```
+
+客户端在打开输出前检查整份文件，要求从闭合随机访问点开始，PTS 严格递增。每条记录以一个时间分隔符开头，每个出现的嵌入层各有一幅立即显示的画面。多嵌入层或多时间层输入须保持解码配置稳定，IVF 宽高要与序列最大宽高一致。隐藏帧、重排、重显、解码器模型或换算后时长为零的记录会报错。输入必须是可重读的普通文件。`stats` 和 `discard` 按纳秒检查时间戳。写 MP4、fMP4 或推送 CMAF 时，视频以第一幅为原点，按源时基直接换算为 90 kHz 刻度。`--loop` 会预检所有可达的舍入相位。单层输入写入普通 MP4 时可在闭合随机访问点更换可表示的配置，分片和 CMAF 输出要求配置稳定。
+
+AV2 内容解释元数据声明固定显示间隔（`equal_picture_interval`）时，客户端按原始有理数校验相邻时间单元的间隔，同一时间单元内的多幅画面只计一次。单次播放可以另设末条记录时长。循环播放时，本轮末条记录到下一轮首条记录也必须满足声明。例如源时基为 1/72000 秒、帧率为 24000/1001 时，循环应使用 `--ivf-pts-as-dts 3003`。
+
+同一条 AV2 纹理流在一个时间单元内不能声明互相矛盾的显示时间点。客户端按 IVF 原始刻度核对显示时间。输出 MP4、fMP4 或 CMAF 时，若移除内容解释元数据会使有效的显示时间点、解码器模型或时间码失去时钟单位，写出前会报错。已取消的时间点和不显示画面上的无效时间点可以随样本保留。
+
+每路录制队列最多等待 128 帧，16 MiB 的字节预算包括正在写入的帧。队列持续阻塞 5 秒会报错。Unix 上输出到管道、套接字或终端时可取消阻塞写入。普通文件写入在帧间检查取消。
+
+`push --source mp4` 读取 MP4 或 fMP4 文件。合成源不生成 VVC 或 AV2，请用上面的文件输入参数。`pull --expect-video vvc` 可检查 RTSP 或 MPEG-TS 输入。`pull --expect-video av2` 可检查 HTTP-fMP4、使用分片 MP4 的 HLS 和 DASH 输入。录制 AV2 时选择 `.mp4` 或 `.m4s`。输出 MP4 时，视频样本的解码时长优先取相邻 DTS 之差。末样本有源时长时保留该时长，画面显示的结束时间则取决于 PTS 和时长。使用 `--loop` 重播 MP4 时，循环间隔按所选轨道的实际样本区间计算。
 
 推流可选 RTMP、RTSP、WHIP、CMAF、MoQ、SRT、RIST 和 GB/T 28181 设备模拟。拉流可选 RTMP、RTSP、WHEP、HTTP-FLV、HTTP-fMP4、HTTP-TS、UDP-TS、RTP-TS、HLS、DASH、MoQ、SRT、RIST 和 ONVIF。WebSocket 可承载 FLV 或 fMP4 拉流。`http://` 与 `https://` 地址不做路径或扩展名猜测，必须显式传 `--protocol`（`pipe` 中分别使用 `--in-protocol`、`--out-protocol`）；`rtmp(s)://`、`rtsp(s)://`、`udp://`、`rtp://`、`srt://`、`rist://`、`sip://`、`onvif://`、`moqt://`、`moq://`、`quic://`、`wt://` 直接由 URL scheme 确定。具体参数以 `./yam_client push --help`、`./yam_client pull --help` 和 `./yam_client pipe --help` 为准。不要把带凭据的地址贴到公开报告中。
 
@@ -428,7 +498,7 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 #### 从命令行查询索引
 
-先用 `capabilities` 查看当前构建的文件读取器、本地清单、直播协议和编码分析器。加文件名可以检查具体轨道的索引、预览限制和选中记录。`info` 的统计范围是整份输入，`--track` 只筛选轨道列表。轨道和记录编号从 0 开始，`--record`（也接受 `--frame`）使用全局记录号，`--sub-unit` 是记录内序号。`source_track_id` 仅表示容器里的编号。
+先用 `capabilities` 查看当前构建的文件读取器、本地清单、直播协议和编码分析器。加文件名可以检查具体轨道的索引、预览限制和选中记录。对 VVC 和 AV2，`capabilities --record` 的 `decode` 表示能否启动该记录的解码检查，`preview` 给出 `video frame --record` 默认选择的画面、来源和显示时间。记录可能释放其他记录的画面，二者的可用性可能不同。MP4 视频与辅助视频可合并正常速度、按两种原始时基精确相接的媒体编辑。分片文件未声明 `mehd` 时，最后一项时长为零可延续到后续分片。AV2 画面被 MP4 编辑列表排除时，默认记录预览不会绕过剪辑去显示它。仍可用 `--picture` 检查编码图，或用 `--display` 指定索引中的显示事件。`preview.status` 只做预检，实际像素与哈希以解码结果为准。`info` 的统计范围是整份输入，`--track` 只筛选轨道列表。轨道和记录编号从 0 开始，`--record`（也接受 `--frame`）使用全局记录号，`--sub-unit` 是记录内序号。`source_track_id` 仅表示容器里的编号。
 
 ```bash
 ./yams-probe capabilities --format json
@@ -569,8 +639,9 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 - `--xy` 是可见亮度平面上的零基坐标。`samples` 给出可见画面的原位深分量值，`native` 提供已捕获的重建证据。`preview` 保留分量的高 8 位，RGB 和 PNG 由原位深样本转换到 8 位。样片该点的 Y 为 80，预测值为 80，残差为 0。直方图按各自的可见平面计数。64 个区间共用相同的高 6 位索引，`native_bin_width` 给出原位深下的区间宽度，`bin_width` 给出 8 位预览下的宽度。
 - `frame.color` 分别给出码流及其解码配置 `coded`、容器 `container` 和实际采用的 `effective`。MP4 的 `nclx` 只补齐缺失或标为未指定的字段，明确声明不一致时 `conflict` 为真。`mapping` 记录 RGB 预览采用的转换，`approximate` 表示当前只能近似显示。
-- `--mode candidates` 读取 AVC / HEVC 的参考列表。用 `--mode used` 检查解码后实际使用的参考，`--direction users` 反查依赖当前图像的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
+- `--mode candidates` 读取 AVC / HEVC / VVC 的参考列表。对 AVC、HEVC、VVC 和 AV2，可用 `--mode used` 检查解码时实际选择的参考，用 `--direction users` 反查依赖当前画面的使用者。扫描有范围限制，未能验证的部分见 `coverage` 和 `diagnostics`。
 - MP4 和 Matroska 中采用帧场自适应编码的 AVC 轨道，可用 `query pictures` 和 `query displays` 查看重建与显示顺序。分开存放的两场只占一个画面编号。用 `video frame` 选择首场记录、`--picture` 或 `--display`。次场的 `capabilities --record` 通过 `continuation_of` 标出首场，仍能单独检查原始切片。`doctor --decode` 按整幅画面计数，缺少互补场时报告 `missing_prerequisite`。
+- VVC 和 AV2 的 `video trace` 可沿已验证的输入追踪至多三层。用 `--xy` 指定可见亮度坐标，`--component` 选择 `y`、`cb` 或 `cr`。VVC 支持未缩放、无环路滤波干预的平移 Skip 和无残差 AMVP。单列表可含显式权重，双列表仅支持无 DMVR 或 BDOF 细化的默认平均。双向节点列出两路高精度插值结果，合并后再舍入。AV2 支持整幅不活动 BRU 各分量的同位置复制，也支持所选分量无残差且无环路滤波的单参考或双参考平移。单参考缩放平移记为 `av2_scaled_translation`。单参考局部或全局仿射预测记为 `av2_affine_prediction`。同一亮度块的各分量可能使用不同的内核。`matrix` 保留原始六个模型参数，`unit_origin` 给出本分量内核的起点。`affine_8x8` 报告四个剪切参数 `shear`，`extended_4x4` 报告两轴的 1/64 相位、1/1024 步长和左闭右开的参考范围 `bounds`。仿射系数每轴按 128 归一化，超出可见窗口的参考样本不会以边界值代替。等权平均和楔形掩码混合均支持两路局部仿射、两路全局仿射，或一路全局仿射与一路平移。仿射输入记为 `av2_compound_affine`，平移输入记为 `av2_compound_translation`。`ref_list` 始终表示实际列表顺序，`interpolated` 是各路带符号的 Q4 插值结果（最低位代表 1/16 样本单位）。`current_size` 和 `reference_size` 分别给出当前图与参考图补边前的亮度尺寸。分析器据此校验两路的缩放步长，再按各自的读取值和两轴系数复算，按权重合并后统一舍入和限幅。双参考平移的两路均记为 `av2_compound_translation`，普通平均、非等权复合预测（CWP）、楔形掩码和亮度差值掩码允许一路或两路缩放，隐式边界掩码要求两路均未缩放。只有实际缩放的输入才在 `scale` 中给出当前图和参考图未填充的亮度尺寸、所选分量的预测块起点和尺寸，以及以 1/1024 参考分量采样间距计的块起点 `start_1024`（含相位舍入偏置）与步长 `step_1024`。沿两轴从块起点按步长定位，原始运动矢量仍为缩放前的值。`reference_extent` 是延拓使用的含填充参考平面尺寸。双参考须由解码器确认所选分量的实际融合方式，不支持运动细化。`wedge_mask` 给出楔形索引（0 至 67）、反向标志和所选分量的两路权重，权重之和为 64。色度直接使用对应分量的掩码，无需读取亮度。零权重分支仍列出实际读取位置，递归止于该分支。亮度差值掩码用两路未舍入的插值结果计算，`difference_mask` 记录该路权重、分母 64 和是否反向（`inverted`）。即使一路权重为零，计算掩码仍需两路亮度预测，追踪会沿两路的有效抽头展开。色度追踪先列出两路色度输入，再按行列出决定掩码的亮度输入对，`mask_at` 标明对应的编码亮度坐标。4:2:0、4:2:2 和 4:4:4 分别需要 4、2 和 1 个亮度点，每点占用一次额外探测预算。先按反向标志处理每个亮度权重，再对这些权重取平均并舍入。零权重色度输入保留读取证据，依赖标为 `loaded_only`。亮度证据不完整时不输出色度推断。使用 CWP 时，`cwp` 记录该路有符号权重、分母 16 和来源。显式选择记为 `explicit`，从 Skip 候选继承记为 `skip_candidate`。权重可为 −4 和 20，负权路也参与追踪。隐式边界掩码按两路延拓前的整数位置决定权重，仅一路在界内时只取该路，否则各占一半。`implicit_mask` 记录该路权重与分母 2。使用隐式边界掩码时，零权路保留原始滤波系数和读取位置，所有边标为 `loaded_only` 并停止递归。两路按 `ref_list` 0、1 保留各自的局部引用序号、参考槽与读取，`interpolated` 以 `fractional_bits` 标明小数位，合并后再舍入。平移限 8 位或 10 位亮度及 4:2:0、4:2:2、4:4:4 色度。色度须归属单个亮度叶块。平移预测支持亮度叶块至 256×256。缩放步长从整块起点连续推进，跨过 64 样本边界时不重新舍入。分块执行的双参考预测按所选位置报告实际的平均或隐式边界融合。差值掩码支持至 256×256 的亮度叶块，楔形掩码的上限是 64×64。分数和缩放平移支持常规、平滑、锐化和双线性插值。`phase_16` 以当前分量的 1/16 采样间距表示两轴相位。每轴有符号系数按 64 归一化，零权重读取标为 `loaded_only`，递归时跳过，包括缩放八抽头路径在纵向零相位时预读的其余行。原始运动矢量以 1/8 亮度样本为单位，`component_denominators` 分别给出横纵方向每个色度样本对应的单位数。边缘延拓时同时报告请求坐标和实际读取位置。显示颗粒或裁剪窗口外不可见的来源会使该点无法核实。未能验证的输入不会记为零。用 `--require-complete` 检查整条追踪路径。
 - VP8、VP9 和 AV1 可以用 `--picture` 选择重建图像，或用 `--display` 选择显示事件。隐藏图像仍能查引用关系。三者支持输出当前采样点的直接输入，AVC / HEVC 可继续追踪最多三层。查看 `capabilities --codec vp9 --format json` 中的 `motion_model` 和 `max_trace_depth`。
 - 输出文件须使用新路径。遇到同名文件、输入文件或它们的链接时，命令保留已有内容并返回错误。损坏的图像可能仍有可用预览。`video frame --require-complete` 会报告损坏并跳过 PNG 写入，`data.written` 为 `false`，退出码为 5。
 
@@ -631,6 +702,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - `streams` 按媒体种类和出现顺序并排显示轨道属性。多轨文件可显式指定 `--left-track` 和 `--right-track`。`--left-init` 和 `--right-init` 各自提供初始化分片。
 - `timing` 在同类媒体中按 PTS、DTS 或实际到达时间找最近记录，偏差为右侧减左侧，单位为微秒。等距时取记录号较小者。不会自动平移两份文件的时间原点。超过 `--tolerance` 的行保留偏差并标为未匹配。无时钟的输入可选 `--align record` 按相同全局记录号精确匹配。
 - `fields` 和 `frames` 可显式选两条记录，省略右侧文件表示在同一份输入内比较。也可提供两份输入，仅指定左侧记录，让右侧按时钟匹配。上例通过路径后缀匹配 `body.slice_header.slice_type`，值从 6 变为 5。若切片正文仍有未解释的位，整份报告为 `partial`。只有缺少字段的一侧已完整解析时才能判定 `left_only` 或 `right_only`，否则该字段为 `unavailable`。字段比较保留各自的位坐标，支持 `--deep` 和 `--changes-only`。每侧最多比较 10,000 个语法节点，可用 `--layer` 和 `--path` 缩小范围。隐藏的文本、原始字节范围或不完整的字段不会被判定为相等。
+- `frames` 默认按实际显示的 PTS 匹配。左侧记录一次释放多幅画面时取最后一次显示，右侧在所选轨道的所有显示中寻找最近的一次。等距时优先取提供时钟的记录号较小者，再按触发记录号和显示编号排序。`--tolerance` 约束这两次显示的时间差。显式指定右侧记录或选择 DTS、到达时间、记录号时仍按记录配对。JSON 的 `left_frame` 与 `right_frame` 分别列出触发记录、画面来源、显示编号、PTS 和已有的画面哈希校验结果。即使像素相同，任一侧声明的哈希未通过校验也会标明对应侧并报告不完整，`--require-complete` 返回 5。
 - `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。位深相同时，`native_difference` 同时报告原始样本的差异。位深不同时该字段为 `null`，`native_comparison` 为 `bit_depth_mismatch`，此时只有 8 位 `difference` 可比。遇到重复时间段时，`compare audio` 可用 `--left-record` 和 `--right-record` 分别指定两边的起始音频包。
 
 #### 一次索引，多项分析
@@ -743,7 +815,7 @@ JSON
 
 没有明确格式提示时，H.264 / HEVC Annex B 裸流探测只在开头 64 KiB、最多 32 个 NAL 单元内查找可解析的序列参数集（SPS）。两种编码都匹配或都缺少依据时保留未知格式。截取的片段如果只有切片，可以用 `.h264` 或 `.h265` 扩展名指定解析器，画面重建仍需要有效参数集。
 
-从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳的输入按记录顺序每秒预览 10 张画面。在音频视图按空格则可试听选区。
+从 `master` 构建的桌面版支持在视频和音频视图中分别选轨。视频单画面下按空格可静音预览，暂停后检查当前画面。没有时间戳时，预览以每张画面 100 毫秒的间隔推进，同一记录触发的多次显示可分别定位。在音频视图按空格则可试听选区。
 
 [MPEG-PS](../analyzer/inputs/src/ingest/mpegps.rs) 优先采用当前节目流映射表（PSM）的编码声明。没有声明时，在重组视频访问单元后按流 ID 确认 AVC 或 HEVC。声明的编码不受支持或缺少可靠依据时，保留视频轨道和原始包，不生成视频样本。`yams-probe info recording.ps --verbose --format json` 可查看流 ID 和限制原因。
 
@@ -751,19 +823,189 @@ JSON
 
 [Ogg](../analyzer/inputs/src/ingest/ogg.rs) 可以查看页、跨页包、逻辑流和 Opus 头，按 48 kHz 的采样位置裁掉预跳过和尾部填充。链式文件的每一段都建立独立轨道。Vorbis、FLAC 等其他映射只提供包和轨道信息。记录必须从逻辑流起始页开始。校验失败、缺页、续包不完整或包超过 16 MiB 时会报错。缺少结束标记但包完整时可打开，`info --verbose --format json` 中的 `eos_page` 为空。
 
-**VVC 与 AV2 的画面索引和支持范围**
+<a id="vvc-av2"></a>
 
-用 `yams-probe info 文件名 --verbose --format json` 查看轨道，或用 `yams-probe inspect 文件名 --record 0 --layer unit --explain` 查询首条记录的位范围和规范来源。
+**VVC 与 AV2 的画面索引和预览**
 
-- [VVC](../codec/vvc/src/lib.rs) 接受 `.vvc`、`.h266` 和 `.266`。无扩展名时，在前 64 KiB 内最多检查 32 个 Annex B 单元，跳过应丢弃的 NAL。发现可解析的 VVC SPS 时，还会检查同一范围内是否存在可解析的 AVC 或 HEVC SPS，以免误判。起始码、尾部零字节与 NAL 载荷分别定位。组帧时按 SPS、PPS 和 APS 解析图像头与切片头，记录生效参数的原始位置。只有已核对的单层 IDR 可以作为回放起点。CRA、GDR 保留各自类型。
-- [AV2](../codec/av2/src/lib.rs) 接受 `.av2`、`.av2obu` 和 FourCC 为 `AV02` 的 IVF。对共用的 `.obu` 扩展名，检测到 AV2 时间分隔符及可解析的序列头时选择 AV2。片段缺少这些信息时请使用 `.av2`。裸流的序列头仅给出宽高上限，尺寸取自能够确定输出大小的画面。IVF 保留容器声明的尺寸和时钟，一条记录可能含多个时间单元。
-- AV2 长度前缀完整但值为零时，只标记这段前缀损坏，继续检查下一单元。若长度前缀不完整或声明范围越界，保留当前记录的剩余字节，不在载荷中猜测下一边界。每条 AV2 IVF 记录最多检查 16,384 个 OBU。超限时会报告 `IVF_UNIT_LIMIT` 警告，尾部可按原始字节查看，下一条记录重新计数。
-- 裸流仍逐 NAL 或 OBU 建立物理记录。用 `yams-probe query pictures 文件名 --record 记录号` 检查画面与组成单元。画面可能跨多条记录，一条 IVF 记录也可能对应多个画面。`indexed_samples` 统计已索引样本。无显示事件时，`output` 区分隐式输出、隐藏和未知状态。裸流不根据图像顺序推算时间戳，导出选区也不会补写缺失的参数集。
-- 用 `yams-probe query displays 文件名` 查看显示顺序。AV2 从闭环关键帧开始，在单层、每个时间单元一幅编码画面、常规帧至多更新一个参考槽的范围内，按帧头和参考槽状态确认隐式输出。一次指令可能触发多幅画面显示。`inspect --picture` 定位原始编码数据，`inspect --display` 定位触发显示的指令。历史中断或仅到达文件末尾时，缺少触发依据的画面仍保持待确认。MP4 延迟显示沿用原编码样本的合成时间，IVF 记录的时间戳不分配给单幅 AV2 画面。
-- MPEG-TS 中的 VVC 画面可以跨 PES，分析器保留每段与原始 TS 包的对应关系。MP4 的 `vvc1`、`vvi1` 和 Matroska 的 `V_MPEGI/ISO/VVC` 可识别轨道、时间和样本范围。保留原始 `vvcC` 或 CodecPrivate，不推断 NAL 长度宽度。
-- RTSP 实时采集按 VVC 访问单元索引画面，保留画面对应的 RTP 包和重组后的 NAL。NAL 的字节坐标属于重组媒体，不能直接当作网络包内偏移。只有带内参数具备可追溯的媒体字节，单独由 SDP 提供的参数不会生成虚构的文件位置。
-- AV2 的 MP4 文件检查采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。`av02` 从 `av2C` 读取外带配置，`au02` 配合 `au2C` 使用带内参数。每个样本定界一个时间单元，样本中不应再插入时间分隔符。未实现的外带参数组合会报告 `MP4_AV2_UNRESOLVED`，无法确认起播条件的样本不会标为关键帧。
-- 两种编码都没有原生预览解码器，不能用通用 MP4 写入器转封装。画面和切片的结构检查不验证熵编码内容或重建像素。
+用 `yams-probe info 文件名 --verbose --format json` 核对轨道和样本数。用 `inspect 文件名 --record 0 --layer unit --explain` 查看首条记录的位范围和规范来源。下表列出各输入能保留的信息。
+
+| 输入 | 识别和定位 |
+| --- | --- |
+| VVC Annex B | `.vvc`、`.h266`、`.266`。自动探测在前 64 KiB 内最多检查 32 个单元，跳过应丢弃的 NAL，查找有效 VVC SPS 并排除 AVC / HEVC SPS 冲突。起始码、尾部零字节与载荷分别定位 |
+| VVC MPEG-TS / RTSP | TS 可跨 PES 组帧，各段关联到原始 TS 包。RTSP 按访问单元索引并关联 RTP 包。重组后的 NAL 有自己的字节坐标，只有带内参数可定位到媒体字节，单由 SDP 提供的配置没有文件偏移 |
+| VVC MP4 / Matroska | `vvc1`、`vvi1`、`V_MPEGI/ISO/VVC` 仅保留轨道、时间、样本范围和原始 `vvcC` 或 CodecPrivate。无法据此推断 NAL 长度宽度或重建画面 |
+| AV2 OBU / IVF | 带长度前缀的裸流用 `.av2` 或 `.av2obu`。共用扩展名 `.obu` 的探测从 AV2 时间分隔符开始，在前 64 KiB、最多 32 个 OBU 内查找位于本时间单元首幅画面之前的序列头。序列头只给出尺寸上限，画面提供实际尺寸。`AV02` IVF 保留容器尺寸和记录时钟，一条记录可以有多个时间单元 |
+| AV2 MP4 / fMP4 | 按[实验性样本项](#av2-isobmff)绑定每个样本的带内与带外参数。无法解析的依赖和非法样本分别报告 `MP4_AV2_UNRESOLVED`、`MP4_AV2_INVALID`。无法确认独立起播时不标为关键帧 |
+
+AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查。前缀截断或声明范围越界时保留当前记录的剩余字节，不在载荷中猜测下一边界。每条 IVF 记录最多检查 16,384 个 OBU，超限时报告 `IVF_UNIT_LIMIT` 并保留原始尾部，下一条记录重新计数。
+
+**定位画面。** 裸流逐 NAL 或 OBU 建立物理记录。用 `query pictures` 查组成一幅画面的单元和生效配置编号，用 `query displays` 查显示顺序。`inspect --picture` 定位原始编码数据，`inspect --display` 定位触发显示的指令。按显示编号检查像素时，解码器会回到产生该画面的编码数据。一条记录触发多次显示时，仅指定 `--record` 预览会选最后一次显示。桌面端可在定位框或命令面板输入 `picture:1` 或 `display:2`。这些编号从零开始。裸流不根据顺序生成时间戳，AV2 IVF 的记录时钟也不分配给单幅画面。MP4 隐式输出沿用原编码样本的合成时间。
+
+原生重建使用 [oxideav-h266](https://github.com/Leonezz/oxideav-h266/tree/yams/vvc-conformance) 和 [rav2d](https://github.com/Leonezz/rav2d/tree/yams/av2-conformance)。[工作区清单](../Cargo.toml) 固定两个仓库的完整提交号。首次构建需要获取这些 Git 依赖。
+
+**VVC 选层。** [Annex B 读取器](../analyzer/inputs/src/ingest/elementary/vvc_projection.rs) 默认依照 OPI 和 VPS 选择输出层集（OLS）和最高时间层，在新的编码视频序列开始时重新核对选择。多层 OLS 中，每层画面单独建立索引。可以追踪层间参考、参考图像缩放和不参与显示的参考层。被排除的单元仍保留原始位置。选层前会校验原始访问单元的时间层、图像头与切片归属，并核对直接关联画面的 SEI 层号。前缀 SEI 对应后面的 VCL，后缀 SEI 对应前面的 VCL。可伸缩嵌套消息按自身声明选层。
+
+**VVC 补充增强信息（SEI）。** 选层前先按 H.266 D.2.2 检查同一 SEI NAL 内的消息组合。填充消息只能与填充消息共存，直接时序消息只能与直接时序消息共存。若所有输出层集共用图像时序（PT），则 PT 必须直接发送，所在 NAL 只能包含 PT。对该条款限制重复的消息，同一图像单元内同类型、同内容的载荷最多出现四次。直接和嵌套消息合计，跨 NAL 比较去转义后的载荷，单个图像单元最多检查 32,768 条受限消息。同一访问单元内，规范要求内容一致的图层消息若作用于同一层或重叠子图，也须逐字节相同。此检查覆盖直接和嵌套消息，最多展开 65,536 个目标关联。
+
+[缓冲周期（BP）](../codec/h26x/src/vvc/buffering.rs)保留各时间子层中 NAL 和 VCL 的初始移除延迟、偏移及备选值。组帧时按生效的 SPS 和 VPS 核对时域层数、HRD 标志和调度数量。能确定生效的 HRD 表时，以 90 kHz 时钟分别核对默认和备选初始延迟能否落在对应的缓冲时长内。具有独立 HRD 的子图不套用整层的数值上限。在同一编码视频序列（CVS）中，延迟字段宽度须保持一致，指向同一 OLS、子图、时间层和调度项的初始延迟与偏移之和也须保持一致。解码单元信息（DUI）的索引按适用的 VCL 单元核对，选层排除的图像和非 VCL 消息不计入间距。
+
+[图像时序（PT）](../codec/h26x/src/vvc/picture_timing.rs)的字段长度由作用于相同输出层集和子图的 BP 决定。同一规则也用于[解码单元信息（DUI）](../codec/h26x/src/vvc/dui.rs)。检查器会显示能确定布局的移除延迟、输出延迟、备选时序与解码单元信息。组帧时核对 PT 声明的解码单元数、DUI 索引和末单元的移除延迟增量，并检查作用范围重合的显式输出延迟。若缺少 BP、替换它的消息无法解析，或多个目标的字段布局不一致，检查器保留原始载荷。所选输出层集的整幅 BP 载荷损坏时，分析器以 `VVC_BUFFERING_PERIOD_INVALID` 告警标出原始 NAL 和载荷在 RBSP 内的字节位置，保留可解码画面。单层码流有明确的 HRD 参数、整幅 BP 仍然有效却缺少必需的 PT 时，分析器在当前画面的首个切片报告时序错误。选层把嵌套消息提到外层后，检查视图仍指向输入中的原始位置。这些延迟不用于替代外部时间戳。后缀 SEI 中的载荷类型 0、1、130 和 203 是保留消息。它们仍参与按类型号执行的组合和选层检查，不会建立或清除 BP，也不提供时序值。
+
+对独立层，分析器按 H.266 附录 A 和 C 分别核对解码顺序的移除间隔和实际显示顺序的输出间隔。只在解码图像缓冲区确定要输出时检查对应画面。原始输入在清空缓冲区之前截断时，尚未输出的画面保留为待定。若后续画面或流结束标志才暴露错误，诊断仍指向原始 PT。
+
+[假想码流调度器](../codec/vvc/src/access/timing/removal/hss.rs)按 H.266 附录 C 核对单层 T0 的访问单元。普通时延下，VCL 和 NAL 两类各支持一份 CBR 或 VBR 调度。两者同时声明时分别核对，越界诊断指向最先超出限制的原始 NAL。连续 BP 保留上一访问单元的最终到达时间。低延迟模式支持连续的单个 VCL 缓冲区，迟到只修正本次实际移除和输出时间，后续名义时刻不顺延。
+
+Type I 统计 VCL、独立图像头和填充 NAL。Type II 按[输入表示](../codec/vvc/src/access/assembler/input.rs)计数，裸 NAL 流只计 NAL 字节，Annex B 流还计入原始起始码和边界零字节。[MPEG-TS 复用](../adapters/mpegts/src/mux/vvc.rs)按实际写出的 Annex B 重新核对完整表示，计入新增的访问单元分隔符、参数集和起始码。分段时分别检查独立起播和连续播放，连续时钟沿用上一段的缓冲周期。原始边界不明时不推算 Type II 字节数，仍可独立核对 Type I。若某段调度缺少证据或变码率历史超过预算，`VvcHrdClock::cpb_occupancy_complete()` 返回 `false`，时钟可继续提供已确定的移除时间。
+
+同一 VVC 码流重发的 DCI 必须逐字节一致。每个编码视频序列（CVS）内，每个输出层集（OLS）都要能选出一条 DCI 档次声明，同时满足已核实的通用约束。检查包括位深、色度格式、场序列、多层编码、参数集、实际片类型和 ALF 参数集引用。对已识别的档次，还会按 H.266 附录 A 核对 SPS 所用工具和输出层集，包括帧内编码和静止图像的限制。级别检查按实际出现的时间子层和输出层集核对图像尺寸、解码图像缓冲区及每个访问单元的切片和瓦片数。已知 HRD 调度表时，同一条 DCI 档次声明还要同时满足访问单元和解码单元所需的码率与缓冲区容量。若保留码位于同一层级（tier）的两个已定义级别之间，保留原始码值，以较高级别的能力作为上界。若声明只允许一个访问单元（AU），同一 AU 中的多层画面或多个片只计一次。迟到的 DCI 也要符合此前的码流，不能把不同声明的许可拼在一起。
+
+场序列和 VUI 指明扫描方式混用的序列须提供帧场信息（FFI）。组帧时按目标层核对图像结构和扫描方式。在输出层集和固定帧率条件明确时，检查整幅帧的显示周期是否为 PT 周期的整数倍。若输出层的帧信息齐全，最短周期应与 PT 相等。场配对按每层的实际输出顺序检查，先出场和后出场应为不同的奇偶场。重排或跨层嵌套导致错误延迟暴露时，Analyzer 将诊断标在原始 SEI 上。仅文件结束不能证明队列中最后一场缺少配对。
+
+依赖随机访问点（DRAP）和扩展依赖随机访问点（EDRAP）只适用于时间层 0 的 `TRAIL` 图像。组帧时按前缀 SEI 的实际目标核对图层和子图，即使随后会滤掉该层也会检查。按实际生效的参考列表检查同层引用，以及后续画面能否跨越访问点引用更早的画面。EDRAP 标识符在各自关联的 IRAP 区间内生效，列入例外的画面自身所需的依赖也必须在列表中。仅凭这些声明不能从该图独立开始解码。
+
+受约束 RASL 编码指示（CREI，H.266 §D.10.2）须从编码视频序列起始访问单元（CVSS AU）的首幅图出现，约束持续到该序列结束。受约束的 RASL 图须禁用解码端运动向量细化（DMVR）和参考图环绕寻址。选作同位参考的图在解码顺序上不能早于关联的 CRA。重建时还会逐块检查 P、B 条带使用的跨分量线性模型（CCLM），包括局部独立的色度树。CCLM 限制不适用于 I 条带。
+
+可伸缩嵌套消息（H.266 §D.6.2）在同一 CVS 内须使用一致的子图标识位宽。同一条消息指向的多子图层须声明相同的子图数量，选择的数量不能超过这一上限。单子图层按整图处理。
+
+[可伸缩维度信息（SDI）](../codec/h26x/src/vvc/multiview.rs)列出各层的视图标识和辅助层关联。[多视图采集信息（MAI）](../codec/h26x/src/vvc/acquisition.rs)给出相机内参和外参，多视图位置（MVP）给出视图排列。检查器会保留共用内参的原始字段和各视图的独立字段。选层前按 H.274 §8.19 至 §8.21 核对声明次序、视图数量和序列内重复内容。若输入已裁去部分层，无法观察到的前序声明仍为未知。
+
+`query pictures` 和 `query displays` 按图像来源报告 SDI 和[深度表示信息（DRI）](../codec/h26x/src/vvc/depth.rs)。`vvc_sdi.aux_id` 为层角色码，辅助层用 `auxiliary` 区分透明度（`alpha`）、深度（`depth`）、对象掩码（`object_mask`）、未指定、保留和冲突。辅助图像可按编号单独检查，不增加默认播放步数，也不自动合成。按 H.274 §8.22，每条生效的 DRI 替换该层的整份声明。`vvc_depth` 给出表示类型、近远深度、视差范围、参考视图和非线性模型点数；缺省分量为 `null`，没有可用声明时省略该对象。逐点值见 `inspect`。两种声明的 `source` 都保留原始 `record`、`unit_id` 和 `rbsp_byte`。最后一项从去掉 NAL 头与防竞争字节后的 RBSP 起点算到消息载荷，即使选层提取把嵌套消息提升到了外层，仍可定位原消息。
+
+**VVC 显示属性。** 用 `query pictures` 和 `query displays` 区分画面携带的更新与显示顺序中实际生效的声明。带 `_update` 后缀的字段指向原始消息。选层后生效的消息可能来自另一份副本，也可能由较早显示的画面持续生效。此时查对应对象的 `source`。只覆盖部分子图的声明不能代表整图，会标为 `unknown`。
+
+- `vvc_display_orientation` 给出逆时针旋转角度和旋转后是否水平镜像。`vvc_vui_aspect_ratio` 指向活动 SPS 或配置记录。`vvc_sample_aspect_ratio` 报告样本宽高比信息（SARI）。`vvc_sample_size` 是单个样本的宽高比 `[宽, 高]`，在 SARI 取消或缺席时使用 VUI。声明存在但无法确定比例时为 `null`。画面尚未输出或没有两类声明时，省略这个字段。查询和像素检查保留原画面坐标。
+- `vvc_alternative_transfer` 给出优选传递特性。查询按解码顺序跟踪该声明和 `vvc_shutter_interval`（快门时长）。快门时长为画面所属时间层的 `ticks / time_scale` 秒。被选层过滤的消息可保留原始位置，不能作为该层生效值的来源。
+- `vvc_mastering_display` 给出母版显示器的三原色、白点和亮度范围，`vvc_ambient_viewing` 给出环境照度和光源色度。两者从声明所在画面开始生效。坐标除以 50,000，亮度和照度分别除以 10,000 得到 cd/m² 和 lx。`vvc_content_light` 中的 `max_cll_cd_m2` 和 `max_fall_cd_m2` 分别是像素亮度与帧平均亮度的上限，适用于同层整个编码视频层序列（CLVS），包括声明之前的画面。未指定的分量显示为 `null`。
+- `vvc_content_colour_volume_status` 只判定选层后保留下来的内容颜色体积声明，区分适用（`applicable`）、应忽略（`ignored`）或范围不明（`unknown`）。`vvc_content_colour_volume` 按显示顺序给出原色坐标和亮度的规范整数值。解析时计入 H.274 §8.14.1 的两个保留位。
+- `vvc_modality` 区分可见光、红外和紫外等画面。波长端点以十进制字符串记录飞米数，未指定的端点为 `null`。红外和紫外画面的预览忽略 VUI 的色度原色、传递特性、矩阵和全范围标志。仍可查阅 SPS 原值，查询也会保留选层后可用的独立传递特性声明。
+- `vvc_image_format` 给出显示时生效的图像元数据条目数、其中的保留类型数和详情省略标记。用 `vvc_image_format_update` 定位原始声明，在语法树中查看内联内容或 URI。分析器不会访问 URI。
+- `vvc_ai_usage` 概括画面携带的 AI 使用限制请求，包括条目数和是否存在保留值。用 `vvc_ai_usage_update` 追溯原始类别、上下文位掩码和 SEI 排除标志。请求缺失或某位未设置均不代表授权。
+- `vvc_packed_regions_carrier` 定位当前画面单元携带的首条打包区域消息，`vvc_packed_regions_update` 定位以当前层为目标的消息。可伸缩嵌套时两者可能不同。按显示顺序生效的 `vvc_packed_regions` 区分声明、取消和范围不完整，列出承载层、区域数、关联层及其中实际出现在当前访问单元的层。预览保留原始画面，不拼接区域。
+- `vvc_colour_transform_updates` 列出本访问单元的颜色变换声明，`vvc_colour_transforms` 给出显示时的状态、持续标志和来源。按编号列出各个变换，不推断应用顺序。预览不套用变换表。`vvc_phase_indication` 分别给出水平和垂直相位的分子和分母，画面尺寸改变后按裁剪后的采样网格查找适用声明。
+- `vvc_encoder_optimization` 给出编码优化的目的、方法和重采样前的图像尺寸等信息。`pic_quant` 取当前显示画面的量化值，`source_picture_indicated` 只在当前画面本身有明确声明时为真，不能据此把其余画面都判作插值帧。
+- `vvc_source_picture_timing` 描述源画面之间的时间关系。`matches_output` 为真时沿用输出间隔。否则 `interval.direction` 指示相对上一幅或下一幅符合条件的输出画面，`signed_ticks` 则按时间反转标志确定符号，以十进制字符串保留完整乘积。除以 `time_scale` 可得秒数。查询不改写播放 PTS。
+- `vvc_frame_packing` 报告帧打包方式、视图解释、自包含标志和采样网格。空间打包时，`grid_position_16ths` 用十六分之一个采样间距表示两幅子画面的有效位置。时序交替时，`signalled_constituent` 保留声明的初始相位，`constituent` 按本层实际输出顺序推进。只有形成完整的一对时，`paired_with_previous` 才指向前一幅图的图片编号、记录和来源单元。取消、未知或未输出的图像不会产生配对。
+- VVC 全景视频按 H.274 §8.15 分别报告等距柱状投影（`vvc_equirectangular_projection`）、广义立方体投影（`vvc_generalized_cubemap_projection`）、球面旋转（`vvc_sphere_rotation`）、区域打包（`vvc_regionwise_packing`）和视口（`vvc_omni_viewport`）。带 `_update` 的字段指向本图声明；有效状态在图像输出时按层、帧打包方式和投影条件确定，`source` 指向实际生效的 NAL 与 RBSP 载荷位置。角度字段 `*_degrees_q16` 除以 65536 得到度数。可用 `inspect` 查看各区域的完整几何和保护带。预览保留原始平面图像，不执行全景重投影。
+- `vvc_film_grain` 报告胶片颗粒特征的声明、持续和取消状态。`vvc_alpha_channel` 给出透明度的用途、位深、透明与不透明端点以及递增和裁剪标志。在 SDI 关联的透明度层上，`vvc_alpha_samples` 列出关联主层及这批样本何时被替换、结束或仍在等待。检查这些元数据时不向 VVC 图像添加胶片颗粒，也不合成透明度。
+
+**画面哈希声明。** `yams-probe query picture-hashes input.vvc` 分页列出每幅编码画面的解码图像哈希消息（DPH，132）。`--record` 选择生成画面的记录，`source` 指回携带声明的原始 NAL 和 RBSP 字节。`view` 为 `physical` 或 `selected` 时，`nal_index` 与 `rbsp_byte` 使用对应访问单元内的坐标。两份列表完全一致时只列一份，标为 `both`。`scope` 区分整图、唯一子画面和指定子画面，`subpicture_ids` 保留原始顺序。保留算法显示原始编号和 `ignored_reserved_method`。对已知算法，`component_check` 的 `matches` 或 `mismatch` 只表示分量数与目标 SPS 是否相符。`pixels_checked` 固定为 `false`。要检查实际重建样本，请用深度分析构建运行 `yams-probe doctor input.vvc --decode`，查看 `coverage.decode.picture_hashes`。
+
+**参数集包含声明。** `query pictures` 和 `query displays` 在有相应证据时分别列出原始和所选视图的 `vvc_picture_hash_declarations`、`vvc_selected_picture_hash_declarations` 计数，以及 `vvc_parameter_sets_inclusion`、`vvc_selected_parameter_sets_inclusion`。其中 `self_contained_signalled` 表示在该层当前编码层视频序列（CLVS）的解码顺序中，迄今是否收到适用于整幅画面的肯定声明（PSII，129）。本帧的 `psii_self_contained_clvs_flag` 为 0 时不撤销此前的声明。没有整图声明时该字段为 `null`，仅覆盖子画面的消息仍保留局部来源。该标志不能保证任意一幅画面都能独立解码。
+
+**签名声明。** `yams-probe query signed-content input.vvc` 按生产图片列出初始化（DSCI，220）、子流选择（DSCS，221）与验证消息（DSCV，222）。`view` 区分物理和选层记录，`source` 指回原始 NAL 与 RBSP 字节。关联为 `declared` 时，`aus_ago` 表示本次初始化距当前 AU 的解码顺序间隔。缺少上下文或选层改变验证范围时标为 `unknown`，忽略的声明标为 `ignored`。签名长度为字节数。查询只报告码流声明，`signature_checked` 固定为 `false`，不访问密钥地址，也不能证明视频真实性。
+
+**生成式人脸视频。** `yams-probe query face-video input.vvc` 按生产画面列出 GFV（223）和增强消息 GEFV（224）。`source` 指回原始 NAL 和逻辑 RBSP 字节，`association` 说明增强消息能否与同一图片单元的 GFV 配对。检查预测字段时看 `decoding_base`，其中 `aus_ago` 按解码顺序计数。检查显示效果所需的声明时看 `kind=effective`，`base_source`、`fusion_source` 和 `translator_source` 按显示顺序确定。重排可能使它们指向解码顺序中更晚的记录。相同实例的重复声明各有来源，生效时只计一次。历史预算不足时返回 `kind=history`、`state=omitted` 和实例数。查询不输出网络地址或模型数据，也不生成画面。
+
+**神经网络后处理滤镜。** 用 `yams-probe query neural-filters input.vvc` 查看滤镜特性（NNPFC，类型 210）、激活和取消（NNPFA，类型 211）。`view` 区分原始声明和选层结果，`source` 保留原始 NAL 与 RBSP 偏移。只检查一个生产记录时可加 `--record N`。分析器不下载模型，也不执行滤镜。
+
+- `target_known` 表示按解码顺序能为整幅图确定声明。激活更新时，目标取自首个 VCL 之前的最近一次更新。重复的基础声明不会改变首次声明的适用起点。
+- `kind=effective` 按显示顺序计算，归在实际产生画面的记录下。`source` 指向 211，`base_source` 和 `update_source` 分别指向基础声明和所选更新。取消在当前画面报告一次。后续 210 更新即使来自不显示的画面，也按 POC 限定先前更新的适用区间。持续激活超出可证区间时，诊断指向最初的 211。
+- 覆盖范围或历史不足时返回 `unknown`。文字描述和滤镜共用 64 MiB 的历史快照预算，未能保留的快照会标出 `omitted` 和条目数。原始声明仍可查。
+
+**处理顺序。** `yams-probe query processing-orders input.vvc` 按画面分页列出[处理顺序](../codec/h26x/src/vvc/processing.rs)（SPO，类型 213）和[嵌套容器](../codec/h26x/src/vvc/processing_nesting.rs)（PON，类型 214）。`record` 是产生画面的记录，`source` 指向原始消息。原始与选层结果相同时，`view` 为 `both`。不同时分别列出 `physical` 和 `selected`，各自的 `nal_index` 和 `rbsp_byte` 按对应访问单元计。选层展开嵌套消息时，`source.rbsp_byte` 仍指向原容器内的位置。`whole_picture` 表明消息能否覆盖整幅画面。用 `query pictures` 中的 `vvc_processing_updates` 查看原始声明数。
+
+`order` 行给出 `po_id` 和 `ignored`。无法按 H.274 第四版读取的声明记为 `invalid_order`，不推断 ID。`nesting` 仅表明存在容器。解析器按目标 ID、阶段、消息类型和可选的比特前缀核对已有证据。每个访问单元最多计入 65,536 个目标和条目，忽略项和仅适用于子图的声明也计入。处理链匹配和跨图保留的记录分别另设 98,816 项上限，可容纳一个同时用满 256 个目标、每个目标 128 个条目和 256 条嵌套消息的容器。Analyzer 不执行后处理链，容器内的子消息也不会直接改写普通画面属性。
+
+**文字描述。** 用 `yams-probe query text-descriptions input.vvc` 分页查看。按产生画面的记录筛选，`update` 行列出本地声明和取消操作，`effective` 行给出显示时仍生效的用途与文字 ID。相同 ID 在不同用途和层中各自生效。取消整类时 `text_id` 为 `null`。局部覆盖或声明冲突可产生 `unknown`，保留来源但不代选文字。快照超出预算时返回 `history` 行、`omitted` 状态和条目数。用 `source` 中的记录、NAL 编号和 RBSP 字节位置回查原文和语言标签。摘要不展开翻译文本，在 `query pictures` 和 `query displays` 中，`vvc_text_updates` 是本地更新数量，`vvc_text_descriptions` 给出显示时的条目统计。标签 URI 保留原始拼写，遵照 [RFC 4151 §3](https://www.rfc-editor.org/rfc/rfc4151.html#section-3) 接受未来的命名方式。
+
+**对象标注。** `yams-probe query annotations input.vvc` 按产生画面的记录筛选、分页，列出有效的遮罩平面（`mask_plane`）、遮罩（`mask`）、标签编号（`label`）和对象（`object`）。标签定义、对象引用的标签和边界框可分别追溯到不同的消息。用 `source` 中的 `record`、`unit_id`、`rbsp_byte` 定位消息，`update` 是消息内从 0 起的更新序号。边界框保留原始值，横纵坐标和尺寸分别乘 `SubWidthC`、`SubHeightC` 可换算为亮度样本。可选的 `partial` 和 `confidence` 也保留码流值。查询不展开标签文本。
+
+画面查询中的 `vvc_regions_update` 和 `vvc_omi_update` 标记本图携带的更新。图像实际输出时才按显示顺序应用标注区域和对象遮罩信息（H.274 V4 §§8.18、8.33），在 `vvc_regions` 和 `vvc_omi` 区分生效、取消、状态未知或遮罩消息被忽略。后续画面触发输出时，结果仍归原画面。检查胶片颗粒特性消息（§8.5）时，可查看各分量的强度区间和模型系数，解码器会用该图的有效色度格式与位深检查系数。预览不合成 VVC 胶片颗粒。
+
+[子图级别信息（SLI）](../codec/h26x/src/vvc/subpicture.rs)按输出层集生效。检查器核对声明的时域子层、参考级别和子图比例，并用实际画面引用的 SPS 检查子图数量和独立处理标志。一个编码视频序列（CVS）内出现的 SLI 必须从首个访问单元开始，后续副本的内容必须一致。进入新序列时，若目标层集不变且没有新声明，仍会用新画面的参数核对原声明。
+
+[SEI 清单与前缀指示](../codec/h26x/src/vvc/manifest.rs)按 H.266 D.8 和 D.9 解析。使用这两类消息中的任一类时，首个访问单元须含有该类消息。清单在同一 CVS 内保持不变。后续可新增前缀目标类型，同一目标的重复声明须逐字节一致。若有清单，前缀目标需列在清单内，说明值为 1 至 3。保留说明值对应的指示不参与内容比较。检查覆盖选层前的直接和嵌套消息，跨访问单元保留的不同声明合计最多 64 MiB。能独立解析的前缀会核对字段边界，依赖其他时序消息的部分保留原始位串。
+
+同层 4:2:0 P 切片可在同一列表中选择原尺寸或重采样的短期参考。只声明仿射光流细化（PROF）不会阻止平移预测。部分单瓦片、单树画面还支持帧间与平面帧内联合预测（CIIP）。开启波前并行处理（WPP）时，合并候选与平面预测遵守相同的上行可用范围。使用显式加权时，先按实际选中槽位的权重处理帧间样本，再与平面预测混合。部分单瓦片 P 切片也可混用原尺寸和缩放参考做仿射预测，光流细化仅作用于符合条件的原尺寸块。若同位画面有帧间运动，暂不处理依赖时域候选的仿射合并。
+
+[多层预览](../codec/vvc/src/decode/layered.rs)会先解码同一访问单元内必需的下层画面，再重建上层。支持部分逐层引用的三层码流，包括重采样和同层短期参考。每步都按参考列表查找指定的直接下层。若上层只声明中间层为直接参考，不能用画面顺序计数（POC）相同的基层代替。依赖后缀 APS 时会[从原始访问单元开始重放](../analyzer/decode/tests/vvc_replay/layered.rs)。组内有画面失败时，整组不交付。
+
+- 单瓦片、单 B 切片的部分 4:2:0 画面可直接引用两个下层，包括需要分别重采样的参考。按实际列表和槽位选择参考、缩放窗口和亮度、色度权重。运动历史与去块滤波也区分同一 POC 的不同层。支持部分几何分区（GPM）和帧间帧内联合预测（CIIP）。GPM 混合两个分区时不用相邻块的显式权重，CIIP 先得到加权帧间预测，再与帧内预测混合。
+- 启用时域运动预测时，同位画面（ColPic）须具有兼容的原始几何尺寸。另一张参考可以缩放。同层短期参考与缩放的直接下层参考混用时，多个活动槽可以指向同一张下层画面。在部分 B 片中，后续槽位还可以引用另一张原尺寸的直接下层画面。此时同位画面可以是同层短期参考，也可以是同一访问单元中的原尺寸直接下层画面。当上层同时直接引用基层和中间层，中间层又使用缩放参考时，两层必须指向同一幅基层画面且缩放参数一致。若上层只直接引用中间层并混用同层短期参考，中间层的活动槽可全部指向同一幅原尺寸基层画面。此时按中间层自身的参考绑定读取运动场。当中间层或上层只用层间参考时，两张列表都没有可用的短期参考。即使序列允许对称运动向量差（SMVD），编码单元也不会携带该标志。独立层提供同位画面时，若两层各自的同层短期参考都早于当前画面，两层可使用不同的参考列表。解码器按实际列表和槽位计算时域距离，逐一核对参考画面是否仍在缓冲区。两张列表中的短期参考全在过去，或所有活动槽只指向同一张同层短期参考时，无法组成对称参考对。此时保留两张列表各自的运动向量差。独立层自身也可使用时域运动矢量预测（TMVP），须核对它选定的同位槽和实际来源，上层再使用它重建后的运动场。每个编码单元按实际选择的列表和槽位取权重，历史运动候选和去块滤波用层号与 POC 共同区分参考。若上层只引用层间画面，而同位画面只使用短期参考或没有活动参考，就没有可用的长期运动候选。符合条件时，上层可使用中间层的原始运动网格，即使中间层曾从基层重采样。子块时域预测（SbTMVP）按每个子块的方向和参考槽核对运动场。
+- 对等尺寸直接下层，支持部分四参数和六参数仿射预测，包括空间构造、相邻块继承和显式运动矢量预测。解码器核对控制点、逐格运动场和画面头的光流细化（PROF）开关。只引用一个重采样下层时，支持部分仿射和显式加权组合。两张列表分别引用等尺寸画面与重采样下层时，部分 4:2:0 B 切片可按列表执行仿射、几何分区和帧间帧内联合预测。等尺寸参考可以来自直接下层或本层更早的画面。构造仿射候选时，解码器按参考列表和槽位核对同位运动。短期参考按时间距离缩放，长期参考保留原始运动。PROF 仅对允许细化的等尺寸参考生效。部分多切片重采样画面可分别指定亮度与色度的样本自适应偏移（SAO），按切片控制自适应环路滤波（ALF）。无法核实同位运动场或候选来源时，仍可检查语法与引用。
+
+本地 VVC Annex B 文件可用 `--vvc-operating-point OLS:HTID` 选层。OLS 是输出层集索引（0 至 256），HTID 是保留的最高 TemporalId（0 至 6）。实际取值还需满足码流约束，所选层集或时间层不存在时会报错。直播和 TS 输入不接受这个选项。
+
+- `yams-probe` 的文件命令可指定一次该选项，不能与 `--init` 或 `--demo` 同用。比较两份文件时分别用 `--left-vvc-operating-point` 和 `--right-vvc-operating-point`。
+- 从仓库根目录启动桌面版可用 `./target/release/yams-analyzer --vvc-operating-point 1:0 codec/vvc/tests/vtm-ols.vvc`。选层对启动时传入的文件生效，之后在窗口中另开文件会恢复默认选择。
+- Rust 调用方使用 [`InputOptions::with_vvc_operating_point`](../analyzer/inputs/src/model.rs)。
+
+**VVC 的参考与输出。** [解码图像缓冲区（DPB）](../codec/vvc/src/output.rs) 依据画面顺序计数（POC）、每个切片的长短期参考列表和重排限制确定显示顺序。码流结束单元（EOB）可触发剩余输出。单独的序列结束单元（EOS）或文件读完都不会触发剩余画面显示。
+
+- 独立起播标记要求配置齐全且不依赖更早后缀 APS 的 IDR。解码器还可从满足刷新条件的 CRA 或 GDR 重放。从 CRA 冷启动时跳过关联的 RASL。[同层长期参考](../codec/vvc/tests/decode/long_term.rs)按切片的列表和槽位绑定。若多个画面的 POC 低位相同，按码流给出的高位周期区分。GDR 恢复期间按 H.266 §8.3.4 为允许生成的同层短期和长期参考图填充中性样本，恢复前的画面不显示。需生成层间或重采样参考图时拒绝重建。若依赖先前的后缀 APS，须从提供它的访问单元开始重放。
+- 预检确认画面或参考缓冲区超过重建上限，或当前组合暂不支持时，`yams-probe video frame` 在 `picture.preflight` 报告首次拒绝的记录和原因。查询同组或后续依赖画面时仍指向该记录。下一处可独立重放的起点可恢复解码。语法、参考列表和已有的显示事件仍可查询。
+- [原生解码样本](../codec/vvc/tests/decode.rs)覆盖单色、4:2:0、4:2:2 和 4:4:4 各自的 8、10、12 位组合。每种组合都用 VTM 24.0 生成的 64×64 低延迟序列逐平面对照 IDR 和后续两幅 P 画面。行解码按各分量的实际采样间距划分变换块。最大亮度变换尺寸和最大跳过变换尺寸同为 32 时，解码器按每个有残差的亮度变换块读取跳过标志。4:2:0 帧内画面采用单树或双树分区时，解码器按编码块保留水平和垂直差分脉冲编码调制（BDPCM）标志，供各变换块重建及色度去块使用。波前行起点会重置运动候选历史，限制对上一行右上方编码块的引用。仿射预测及子块合并还受所选解码路径限制。帧间亮度块可显式选择多重变换（MTS），常规和重采样参考均按水平、垂直各自的变换类型重建。即便片头要求常规残差编码，实际跳过变换的块也不读取 MTS 索引。4:4:4 画面支持自适应颜色变换（ACT），包括只有部分分量带残差的块。常规预测和参考重采样共用残差重建路径，按当前块的 ACT 标志及序列指定的颜色空间选择缩放矩阵。`video blocks` 和 `video pixel` 的编码块记录、终端及桌面检查器显示实际的 `cu_act_enabled_flag` 和 `mts_idx`。索引 0 表示没有显式选用其他变换，仍可能使用隐式 MTS。PPS 启用图内混合 NAL 类型、预测需要不可用的参考像素或历史不完整时，重建会中断，直到出现新的有效刷新点。[参考图像重采样](../codec/vvc/src/decode/rpr.rs)支持部分缩放窗口、分辨率变化、双向预测和显式加权组合。需要生成的缺失参考图不参与重采样。[波前解码](../codec/vvc/src/decode/recovery/rows.rs)支持部分单片和多片 I、P、B 画面。[4:4:4 波前多瓦片样本](../codec/vvc/tests/decode/blocks/native_tiles.rs)覆盖单矩形片、单树、最大 64×64 编码树单元及最大 32×32 变换块的组合。一个瓦片横向分成多个通宽切片时，[跨片滤波](../codec/vvc/tests/decode/slices.rs)可处理部分去块偏移、采样点自适应偏移（SAO）和参考列表不同的组合。水平接缝使用下方切片的去块参数。[多瓦片 I、P、B 画面](../codec/vvc/tests/decode/blocks/native_tiles.rs)可在原始参考分辨率下重建。跨瓦片滤波关闭时，预测仍可读取参考图其他瓦片内的样本。开启跨瓦片滤波时，原生解码路径也能记录编码块、所属切片及各块使用的参考。切换 PPS 时，关闭采集或用尽编码块预算仍沿用同一组参考图像。
+- [子图像](../codec/vvc/tests/decode/subpictures.rs)按片头中的 ID 匹配区域，支持非连续编号和横向或纵向分区。对按独立画面处理的区域，`video trace` 会把越界的插值采样点限制在相应分量的边界内，用 `extended_from` 保留请求坐标，`at` 给出实际读取位置。跨子图像滤波由单独的标志控制。独立层按整图解码时，每个编码树块使用所属片的滤波参数。若序列启用 ALF，普通多片画面也支持逐片设置去块偏移、SAO、ALF 与跨分量 ALF。熵解码和滤波共用该片的 ALF 参数集顺序与分量开关，包括波前并行（WPP）的行起点。多个子图像仍要求各占一个矩形片。按列分别重建的独立层也按原始编码树块所属片选择 ALF 和 SAO。参考图像重采样时，瓦片内的横向分片遵守片边界滤波开关。
+- 多瓦片的 ALF 和跨分量 ALF 会按画面网格收集各瓦片的控制信息，再按边界设置滤波。支持按图覆盖分区约束、亮度和色度量化组、I 片亮度与色度双树，以及部分 I、P、B 片的自适应环路滤波（ALF）和跨分量 ALF。最大亮度变换尺寸为 32 时，部分单树和双树 I 片可按变换顺序重建较大的编码单元，包括跨多个瓦片的画面。对于按整列独立解码的部分 I 片，亮度映射与色度缩放（LMCS）沿用原始编码单元的邻域，再按切片和瓦片边界执行去块、SAO、ALF 与跨分量 ALF。块图保留原始编码分区。子块时域运动预测（SbTMVP）会核对并行合并区域的邻块可用性和实际运动场。若层间参考要求修正同一编码单元内不同的子块运动，解码器会以 1/16 亮度样本精度核对运动场，去块滤波使用原始分区边界。三层画面中，部分等尺寸的直接层间参考还支持四参数与六参数仿射预测，包括由空间角点构造的合并候选。无法精确表示的运动仍会中断重建。码流含解码图像哈希 SEI 时，`doctor --decode` 可对裁剪前的分量平面核对 MD5、CRC 或校验和。结果见 `coverage.decode.picture_hashes`，不一致时报告 `PICTURE_HASH_MISMATCH`。
+
+**AV2 的参考与输出。** [帧头解析](../codec/av2/src/frame/info.rs)跟踪预测和全局运动、量化与分段、变换和滤波参数、分块布局及后续分块组。一个时间单元可包含多幅编码画面，一幅画面可同时刷新多个参考槽。[输出跟踪](../codec/av2/src/assembly/output.rs)按逻辑流分别维护参考槽和待显示队列。时间层依赖决定可见参考槽，展开后的顺序提示值和嵌入层编号共同决定层内输出次序。层配置、操作点和图集声明均保留原始位置。
+
+- 对 AV2 Annex B、`AV02` IVF 或 AV2 MP4 录制文件，`yams-probe` 和 `yams-analyzer` 可用 `--av2-operating-point X:OPS:INDEX` 选择[操作点](../codec/av2/src/assembly/selection.rs)。X 为 0 至 30 时指定本地操作点集所在的扩展层，31 表示全局操作点集。OPS 是 0 至 15 的集标识，INDEX 是从 0 开始的点序号，最高为 6。选择需要有效的声明和对应的参考链。指定的操作点缺失时会报告错误。比较两份文件时分别使用 `--left-av2-operating-point` 和 `--right-av2-operating-point`。
+- 初始化段与媒体段分开保存时，可用 `yams-probe query displays media.m4s --init init.mp4`，比较时用 `--left-init`、`--right-init`。桌面端可按任意顺序同时打开两个文件。命令行的 `--init` 只能指定初始化段。识别出配对后，选层与完整码流选项作用于组合输入，配对错误会一次性报告。阅读原始字段时仍可区分两个文件及各自的偏移。
+- MP4 选层按输入的 AV2 轨道逐一验证。每次切换样本条目，都从该条目的配置和样本重新取得操作点集。外带声明、带内声明和允许重复的副本均保留实际文件位置。交织的其它轨道不会参与当前轨道的解码。被完全滤掉的样本仍保留原始单元，时钟和随机访问标记按原始样本检查。
+- 选层后，`query pictures` 和 `query displays` 按所选画面编号，JSON 的 `source.av2_operating_point` 标明请求，行内 `av2_operating_point_set` 给出生效声明的单元号和记录号。可用 `inspect --record` 查看被跳过的原始帧头。选层后默认导出要求覆盖从第一条到最后一条记录，逐字节保留全部层和轨道。分开保存的 MP4 会按初始化段、媒体段的顺序复制到同一文件。选层时不支持选轨重封装。如需只提取所选层，或从独立起播点截取一段完整的时间单元，可使用 [Annex B 导出](#av2-annex-b)。
+- 从多流录制片段开始预览时，各扩展层分别等待自己的随机访问点。已起播的流可以继续输出。等待期间的 OBU 仍可检查。即使等待和起播发生在同一条 IVF 记录内，也按时间单元顺序回放。单流片段可保留缺少历史的画面供诊断，这些画面不能充当后续流的起播依据。
+- 一条指令可触发多幅画面显示。显示已有帧（SEF）可再次显示参考槽中的画面，无需生成第二幅重建图像。遇到历史中断、顺序冲突或不支持的层依赖时停止推导。仅到达文件末尾不会强行输出等待中的画面。
+- [完整码流的最后一批显示](../analyzer/inputs/tests/elementary_video/av2_complete.rs)需要由调用者确认输入完整。对本地 AV2 裸流、`AV02` IVF 或[包含初始化信息和全部样本的 AV2 MP4](../analyzer/inputs/src/ingest/mp4/av2.rs)，给 `yams-probe` 或 `yams-analyzer` 加上 `--av2-complete-stream`。比较两个文件时用 `--left-av2-complete-stream`、`--right-av2-complete-stream` 分别声明。索引检查记录边界、引用历史和输出顺序，遇到截断或无法解析的依赖会中止。要校验实际像素，仍需运行解码检查。
+- 声明成功时 JSON 来源包含 `av2_complete_stream: true`。结尾追加的显示在 `query displays` 中标为 `release: "end_of_bitstream"`。`record`、`action` 指向该轨最后一条有效画面指令，供跳转使用。按规范丢弃的前导画面仍可检查，即使位于文件末尾也不会成为显示触发点。`origin_record` 指向生产该画面的记录。文件尾没有独立的 DTS 或到达时间，也不会从 IVF 记录借用画面 PTS。MP4 沿用生产画面的样本时钟。普通打开、直播和 VVC 不采用这条结束规则。
+- MP4 的声明适用于文件内的所有 AV2 轨，包括独立的透明度轨。每条轨分别检查样本总数和引用历史。文件可以包含多个媒体分片，只有读完全部分片才处理结尾。仅有初始化段、缺少匹配的初始化段、存在多份初始化信息或 AV2 轨中途缺样本时会拒绝声明。选层后，显示时间仍来自原始样本。如果两次显示之间的间隔超过诊断阈值，可能因选层收到时间间隔警告。
+- [原生像素重建](../codec/av2/src/decode.rs)使用[单独维护的 rav2d](https://github.com/Leonezz/rav2d/tree/yams/av2-conformance)，由工作区 [Cargo.toml](../Cargo.toml) 固定到完整提交号。支持 8 位和 10 位单色、4:2:0、4:2:2 和 4:4:4。独立扩展层按 MSDO 逻辑流分别解码，同一流的嵌入层可共享参考槽并进行跨尺寸预测。4:2:2、4:4:4 及跨尺寸嵌入层画面的原始样本 MD5 可省略。若有声明，解码器会在应用颗粒前校验全部分量。首份声明也可以出现在显式重显指令上，校验失败时不交付该次显示。保留的哈希算法会标为未验证，即使同一画面的 MD5 通过也不能通过 `--require-complete`。已知摘要不匹配时优先报告不匹配。
+- 重建使用实际选中的参考列表、全局运动和量化矩阵，包括自定义权重。也支持 CCSO 和 Wiener 滤波。Switch 和 RAS 按原生语法选择参考槽和刷新范围。顺序解码时，开环关键帧（OLK）可在不同时间层和嵌入层保留前导画面的参考。若某条流从 OLK 或随机访问切换帧（RAS）开始且参数齐全，Analyzer 可以从这里预览。按 AV2 §7.3.9.1，同一时间单元可在起播画面前提供不显示的闭环或开环关键帧。它们必须占据顺序解码时的原参考槽。即使只有后续画面使用某项长期参考，起播时也须提供全部声明的参考。RAS 之前还可以有普通帧、Bridge、常规 TIP 或低层重显，前提是这些画面所需的参考都在同一时间单元内。Analyzer 会从空参考缓冲区重放，检查尺寸、排序和预测所需的参考槽。独立交织的扩展层可分开重放各自的操作点更新和不引用全局配置的局部层配置。隐藏画面可参与重建，但不会作为预览输出。若同层重显指令（SEF）显示了隐藏关键帧，解码器按正常显示顺序处理。仅从 OLK 起播时跳过这条流前导画面的重建和显示，仍可检查其原始字节和参数来源。其他流继续使用自己的参考图和显示队列。流编号变更时，起播状态跟随逻辑流。只有所有已起播的流都能在同一时间单元独立重建时，才可从这里重启整组预览。单独的 OLK 和 RAS 仍不能替代封装或完整码流所需的闭环关键帧。层数按同一编码视频序列内实际出现的嵌入层标识统计，序列头占用第 0 层。多个分块组在送入解码器时合并，原始位置仍可检查。多帧头可覆盖尺寸、分段表和分块网格。[桥接帧](../codec/av2/src/decode/bridge.rs)可从已验证的参考槽重建，结果可供普通预测和后续桥接使用。Switch 或 RAS 限制参考后，仍可按桥接语法读取保留的像素。受限槽不能直接用于重显、推导帧尺寸或充当主参考帧。支持向后参考更新（BRU）的整帧复用、分块激活和局部更新。解码器先还原完整显示顺序，计算相对距离时才按规范限幅到 ±127。无法保留分块边界或缺少所需参考历史时停止重建。
+- 用 `--picture` 检查合成胶片颗粒前的重建样本。用 `--display` 查看显示事件时，Analyzer 先裁剪，再按显示指令选用的模型和种子在副本上合成颗粒。SEF 可添加、替换或移除颗粒，参考图像保持原样。多个逻辑流交换 X 层编号时，颗粒模型跟随原来的流。解码器按实际选用的模型核对色度格式和层依赖，未选用的其他模型不影响本次显示。
+- [帧元数据](../analyzer/inputs/src/ingest/elementary/av2_metadata.rs)记录声明、更新、取消和继承的来源。时间码的时、分、秒可分别追溯到不同的 OBU。码流携带解码帧哈希时，`doctor --decode` 会按声明核对重建或显示时的整帧、分量 MD5。显示已有帧时单独核验本次显示。整帧通过但某个分量不符时仍报告 `PICTURE_HASH_MISMATCH`。
+
+**验证像素。** 桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 使用[原生 Rust 解码器](../analyzer/decode/src/elementary.rs)。两种编码都可预览、导出 PNG、读取原位深分量和直方图。VVC 可用 `video blocks` 检查受支持画面的亮度叶编码单元，用 `video motion` 查看平移预测的 L0/L1 参考槽和运动矢量。仿射和 SbTMVP 进一步列出各 4×4 格点，保留所属编码单元和裁剪后的可见区域。矢量以 1/16 亮度样本为单位，取自重采样和解码端细化前的运动场。几何分区只标出模式。某些画面可重建像素但无法生成块图，具体原因见 `block_error`。AV2 的 `video blocks` 和 `video motion` 按原始生产帧返回亮度叶块，重显沿用生产帧的块图。可查看裁剪前后的范围、超级块、瓦片及其所在 OBU、分段、量化索引和预测模式。参考项保留排名、刷新前的槽号和来源单元。平移量以缩放前的 1/8 亮度样本为单位。无法用单一平移表示时，`translation` 为 `null`，不等同于零运动。整图 TIP 等没有编码叶块的画面仍可预览。查询实际参考时，整图 TIP 会列出两幅插值来源。普通画面只在编码块实际使用 TIP 时才计入这两幅来源。两种编码均支持 `video refs --mode used`。VVC 用可见亮度区域统计每张参考图的覆盖面积，指向同一张图的重叠区域只计一次。AV2 用 `picture` 和 `reference_picture` 区分同一记录中的不同画面，不报告面积。无法核实引用时，`--require-complete` 会让命令失败。序列声明的最大宽高每边不得超过 16,888，亮度样本数不得超过 35,651,584，参考缓存另有总量限制。轻量构建仍可查索引、语法和 VVC 候选参考。
+
+以下示例在仓库根目录执行。前四条只读取索引和参考列表，其余命令需要启用解码器。
+
+```bash
+./target/release/yams-probe query displays analyzer/inputs/tests/svt-av2.ivf --record 1 --format json
+./target/release/yams-probe query displays codec/av2/tests/data/avm-mlayer-tip.obu --av2-operating-point 0:0:0 --format json
+./target/release/yams-probe query displays codec/av2/tests/data/avm-order-resize.obu --av2-complete-stream --format json
+./target/release/yams-probe query pictures codec/vvc/tests/vtm-ols.vvc --vvc-operating-point 1:0 --format json
+./target/release/yams-probe video refs codec/vvc/tests/vvenc-b.vvc --display 0 --mode candidates
+./target/release/yams-probe video refs codec/vvc/tests/vvenc-cu.vvc --picture 2 --mode used --require-complete --format json
+./target/release/yams-probe video refs analyzer/inputs/tests/svt-av2.ivf --picture 1 --mode used --direction users --require-complete --format json
+./target/release/yams-probe video pixel analyzer/inputs/tests/svt-av2.ivf --display 2 --xy 0,0 --format json
+./target/release/yams-probe video blocks analyzer/inputs/tests/svt-av2.ivf --picture 0 --xy 64,0 --format json
+./target/release/yams-probe video motion analyzer/inputs/tests/svt-av2.ivf --display 2 --format json
+./target/release/yams-probe video pixel analyzer/inputs/tests/vtm.vvc --picture 0 --xy 8,8 --format json
+./target/release/yams-probe video blocks analyzer/inputs/tests/vtm.vvc --picture 1 --require-complete
+./target/release/yams-probe video motion analyzer/inputs/tests/vtm.vvc --display 1 --xy 0,0
+```
+
+AV2 样例的记录 1 依次显示画面 2 和画面 1。选择显示事件 2 可查到画面 1 左上角的亮度值 72。`vtm-ols.vvc` 的 OLS 1 选中层 ID 3。可在 `source.vvc_operating_point` 核对请求的选层参数，在结果行的 `spatial` 查看实际层 ID。`vvenc-b.vvc` 的显示事件 0 对应画面 3。`vtm.vvc` 指定位置的 10 位 Y、Cb、Cr 值分别是 64、196、437。
+
+**AV2 辅助图。** 裸流、IVF 和 MP4 按每条指令实际选用的层配置识别辅助图。默认播放、按记录或时间选帧以及缩略图只跟随主画面。`yams-probe query pictures` 标注重建图所属的角色，`query displays` 标注显示指令的角色，两者在重显时可以不同。`auxiliary` 可为 `alpha`、`depth`、`segmentation` 或 `gain_map`。未指定和保留的类型分别标作 `unspecified`、`reserved`，并在 `auxiliary_type` 保留原始码值。局部与全局声明矛盾时标作 `conflicting`。可按 `--display` 或 `--picture` 单独查看可解码的辅助图。单色深度图和分割图可按灰度预览。对多分量深度图和分割图，`video pixel` 保留原始分量，`preview.rgb` 为 `null`，`video frame` 拒绝写出彩色图像。只有满足 MP4 配对条件的 Alpha 图可为主画面提供透明度。
+
+**AV2 内嵌透明度。** 对 `av02` 样本项，Analyzer 按 `av2C` 的层配置和 `pixi` 识别颜色与透明度。对 `au02`，则跟踪样本中实际生效的层配置。预览按显示指令配对，透明度取自遮罩画面的亮度平面。`yams-probe query displays` 的 `alpha_display` 指向对应遮罩，遮罩行的 `auxiliary` 为 `alpha`。显式重显和它同时释放的旧画面可以使用不同遮罩。显式选择 AV2 操作点时，只在保留的输出中匹配颜色和遮罩。被排除的层不会造成歧义，未选层的原始记录仍可检查。关联不明确、缺少对应输出或不能确认像素对齐时，合成预览会失败。用 `--picture` 仍可单独检查可解码的原始画面。已有 `au02` 的内嵌透明度层可随原样本一起复制，部分播放器会忽略这些层。`av02` 的内嵌透明度需要逐层 `pixi` 和容器关联，当前采用的 ISOBMFF 版次无法写出，导出 MP4 会在创建文件前拒绝。若无需保留容器中的画幅等样本属性，可改用 AV2 裸流保留各层。
+
+**导出。** 提取裸流选区会保留原始单元，不补写参数集。AV2 可用 `yam_client` 录制或转封装为符合上述约束的 MP4。Analyzer 的 [MP4 裁剪导出](../analyzer/inputs/src/export/mp4.rs)保留已验证的 `av02` 或 `au02` 样本项、压缩样本和合成时间偏移。首个视频样本和切换样本项后的首帧都必须是闭环随机访问点。同一样本项内的配置更新仍须符合该项声明的限制。多层剪辑从选中的关键帧逐个校验时间单元，保留所有层的压缩数据，包括未显示的参考画面。即使只预览一层，任一层缺参考、跨初始化段或样本时间不连续都会阻止导出。
+
+选择已配对的 AV2 颜色轨会自动带上透明度轨。导出时保留两条轨道各自的合成时间和两者共同的可见区间。时间选区会包含触发延迟显示所需的样本，必要时回溯到两轨均可重放的位置。预检会按选区的实际起点换算目标时钟。如果两个解码时间在目标时基下合为同一刻，或者合成偏移无法表示，将在创建文件前报错。
+
+<a id="av2-annex-b"></a>
+
+**按操作点提取 AV2 裸流。** 对 AV2 裸流或 AV02 IVF，指定操作点，选区须覆盖完整的时间单元，第一单元须能独立起播。例如，仓内的双层样本有 12 条记录（`0..12` 不含终点），以下命令提取其中一个操作点。
+
+```bash
+yams-probe extract codec/av2/tests/data/avm-mlayer-tip.obu --records 0..12 --av2-operating-point 0:0:0 --av2-complete-stream --av2-annex-b -o layer.obu
+```
+
+起点必须是时间分隔符（TD）所在单元的开头。全局操作点的多个 X 层可以在不同时间单元分别用闭环关键帧（CLK）重新起播。提取器按实际使用的配置、参考图和显示来源检查依赖，不会自动往前找关键帧。选中的画面若还依赖切点前的参数或参考图，或需在切点后显示切点前的画面，会拒绝导出。`--av2-complete-stream` 声明的是整个输入已完整结束。若提前结束选区，须包含最后一个时间单元的所有原始记录，包括随后会被筛掉的层，且所选画面都已显示或明确不输出。只有到达真正的流尾，才会释放队列中仍待显示的画面。
+
+[提取器](../analyzer/inputs/src/export/av2.rs) 按原顺序保留选中的 OBU 字节，去掉 IVF 包头和时间戳。写文件前将保留画面的有效元数据与原图逐一比较，再按普通码流重新装配，核对参考、颜色和显示顺序。例如，被移除的层若取消了保留层沿用的声明，提取器会拒绝导出。空时间单元、缺失的关键帧或多流声明仅剩一个 X 层都会导致拒绝。加上 `--dry-run` 可预检，`output.records` 统计输入记录，`file_bytes` 给出输出长度。
+
+对 MP4 同时使用这三个选项时，首个选中的视频样本须能独立起播。若未取到该轨最后一个视频样本，选区结束时同样不能有待显示的画面。提取器先按当前样本项恢复带外配置，再按操作点筛选。多条视频轨可用 `--video-track` 指定目标。内嵌透明度须能与颜色画面唯一配对，操作点若只保留其中一方会被拒绝。输出保留独立的颜色和透明度画面，不合成图像，也不带容器时钟。
+
+**从 MP4 提取 AV2 裸流。** 桌面导出对话框和 `yams-probe extract --av2-annex-b` 都能从一个未加密的 AV2 视频轨生成带长度前缀的 OBU 流。选区必须包含可独立起播的首帧。多条视频轨用 `--video-track` 指定从零开始的轨道编号。输出不含音频和容器时间戳。默认会回溯到可起播位置，`--no-snap-idr` 要求从指定位置开始。
+
+```bash
+yams-probe extract input.mp4 --av2-annex-b --from 0ms --to 120ms --clock dts --dry-run
+yams-probe extract input.mp4 --av2-annex-b --from 0ms --to 120ms --clock dts -o clip.av2
+```
+
+[`--dry-run`](../analyzer/cli/src/extract.rs) 与实际写出使用同一套[选区与逐样本校验](../analyzer/inputs/src/export/mp4.rs)，预先报告输出记录数和字节数。按草案 §3.4.1，一个裸流的全部样本必须来自同一个样本项。关联透明度轨、缺失样本、样本尺寸超出声明、依赖尚不支持的样本组或无法在裸流保留的容器属性时拒绝导出。仍可在索引中检查可解析的样本和错误来源。
 
 本地读取和裁剪导出有各自的格式限制。ProRes 可在分析器中查看和解码，暂不支持写回 MP4 裁剪片段或通过服务器转推。E-AC-3 的文件封装和协议范围见上方编码表，能否预览还取决于子流与解码工具。
 
@@ -772,7 +1014,7 @@ JSON
 - [硬件预览](../analyzer/videotoolbox/src/lib.rs)　macOS 桌面端对可定位的 MP4、MOV、Matroska 和 WebM 视频样本尝试 VideoToolbox 硬解和 Metal 转色、缩放。可尝试 AVC、HEVC、AV1、VP9 和常规 ProRes。带透明度的 ProRes 必须取得独立的 Alpha 平面。支持范围取决于设备、码流配置和实际输出平面。播放和缩略图只接收已确认帧号的 BGRA 图像。单张缩略图遇到像素数不超过 640 × 360 的 AVC IDR 或可独立起播的 HEVC 关键帧时，先尝试原生解码以节省硬件初始化时间。批量请求和依赖其他帧的预览继续优先尝试硬解。暂停检查优先用原生解码，只有硬件能出图时会标记“仅显示画面”。遇到不支持的采样、色彩转换或硬件故障时会尝试原生解码。可用 `cargo build -p analyzer-gpui --no-default-features` 构建不含硬解后端的桌面端。
 - [可选的 GStreamer 硬解](../analyzer/gstreamer/src/lib.rs)　Linux 桌面可用 `cargo build -p analyzer-gpui --features linux-desktop,gstreamer-video`，Windows 目标用 `--features gstreamer-video`。构建需 GStreamer 1.20 或更高版本的开发库（含 App 和 Video），运行需对应动态库和硬解插件。用 `gst-inspect-1.0` 查看 Linux 的 `vah264dec`、`vah265dec` 或 Windows 的 `d3d11h264dec`、`d3d11h265dec`。只尝试有完整配置和重放起点的 AVC、HEVC 4:2:0 视频，读取 NV12 或 P010 系统内存并转成 BGRA。每批最多保留八张显示图，要求设备传回每帧的原始时间标记。插件缺失、缺帧、时间标记不唯一或画面格式不符时，整批放弃并尝试原生解码。Linux 和 Windows 默认构建均不引入 GStreamer，macOS 桌面仍直接使用 VideoToolbox。
 
-- [色彩和动态范围](../analyzer/playback/src/color.rs)　原生预览、RGB 取样、缩略图和 PNG 共用色彩转换。BT.2020 PQ / HLG 按 1,000 cd/m² 参考峰值映射到 100 cd/m² 的 SDR 预览，超出参考峰值的高光会截断。支持 BT.2020 SDR 和 Display P3 转 sRGB，超出目标色域的颜色会裁剪。恒定亮度 BT.2020、ICtCp 或不完整的 HDR 声明只给出近似预览。分量值、直方图和重建证据保留原始精度。
+- [色彩和动态范围](../analyzer/playback/src/color.rs)　原生预览、RGB 取样、缩略图和 PNG 共用色彩转换。BT.2020 PQ / HLG 按 1,000 cd/m² 参考峰值映射到 100 cd/m² 的 SDR 预览，超出参考峰值的高光会截断。支持 BT.2020 SDR 和 Display P3 转 sRGB，超出目标色域的颜色会裁剪。限幅 sRGB（CICP 1/13/0）在三平面均为全分辨率、位深 8 至 16 位且声明无冲突时，按 G、B、R 的限幅范围逐分量展开。恒定亮度 BT.2020、ICtCp 或不完整的 HDR 声明只给出近似预览。分量值、直方图和重建证据保留原始精度。
 
 - [H.264 画面与预测](../analyzer/decode/src/avc.rs)　支持 8 至 14 位单色以及各分量等位深的 4:2:0、4:2:2 和 4:4:4 画面，可检查多切片、CABAC 和 CAVLC、帧内与帧间预测、残差及去块滤波。支持 Baseline 和 Extended 中 CAVLC 的 7 种灵活宏块排序（FMO）布局，可按组寻址并解析乱序切片。锁定像素可追溯到所属切片、切片组和已记录的宏块语法。支持允许场编码的序列中的独立帧、按帧或按场混合编码宏块对的 MBAFF 帧，以及互补场。Annex B 中相邻的互补场共用一个显示时间。MP4 和 Matroska 可将两场存放在同一样本或同轨相邻的两个样本中。分开存放时保留两组字节位置、时间戳和切片，按首场时间显示一次。在界面选择次场时仍能查看整幅画面。两场可使用不同的 PPS，`avc3` 的带内更新保留在原样本。更换样本描述、时间线中断、序列不兼容、损坏或文件结束会中断配对。上下场按原始行序交织显示，点选可区分参考场和实际取样行。4:4:4 独立颜色平面分别重建并维护各自的预测和去块信息。选择分量时可查看该平面的切片、宏块、权重和参考取样，默认查看第一平面。缺少配对场、分场长期参考、不能按整帧执行的参考标记和联合编码时分量位深不一致的彩色画面仍保留可解析的语法和原始字节。
 
@@ -984,18 +1226,18 @@ media-server/
 ├── adapters/                  # 跨协议媒体帧桥接适配层
 │   ├── mp4/                   #   mp4-adapter: MP4 与分片 MP4 的媒体映射与 CMAF 分片
 │   ├── flv/                   #   flv-adapter: MediaFrame <-> Legacy & Enhanced FLV Tag 互转
-│   ├── rtp/                   #   rtp-adapter: MediaFrame <-> RTP (H.264/HEVC/VP8/VP9/AV1/AAC/Opus) 封包解包
+│   ├── rtp/                   #   rtp-adapter: MediaFrame <-> RTP (H.264/HEVC/VVC/VP8/VP9/AV1/AAC/Opus) 封包解包
 │   └── moq/                   #   moq-adapter: Sans-I/O MediaFrame <-> MSF Catalog + LOC Object 全编码互转
 ├── wire/                      # wire-codec: 零拷贝字节/位流读写器、单遍长度回填、CICP 码点与 RFC 4571 帧定界
 ├── codec/                     # 规范级零 I/O 视音频编解码语法与位流库
 │   ├── common/                #   codec-common: 通用视音频配置、时间戳与多编码元数据抽象
 │   ├── h264/                  #   codec-h264: H.264 NALU / RBSP / SPS / PPS / VUI / HRD / avcC
 │   ├── hevc/                  #   codec-hevc: ITU-T H.265 2B NALU / PTL / VPS / SPS / PPS / hvcC / hvc1.*
-│   ├── vvc/                   #   codec-vvc: H.266 Annex B / 参数集 / 单层访问单元
+│   ├── vvc/                   #   codec-vvc: H.266 Annex B / OLS / 访问单元 / DPB / 原生重建
 │   ├── vp8/                   #   codec-vp8: RFC 6386 布尔熵解码 / 帧头与分区检视 / vpcC v1 & FullBox
 │   ├── vp9/                   #   codec-vp9: VP9 §6.2 未压缩头 / Annex B Superframe / vp09.* 参数串
 │   ├── av1/                   #   codec-av1: AV1 OBU / leb128 / sequence_header_obu / av1C / av01.* 参数串
-│   ├── av2/                   #   codec-av2: AV2 Annex B / 帧头 / 时间单元与参数绑定
+│   ├── av2/                   #   codec-av2: AV2 OBU / 时间单元 / 参考与输出 / 原生重建
 │   ├── aac/                   #   codec-aac: MPEG-4 AudioSpecificConfig 全规格解析
 │   └── opus/                  #   codec-opus: RFC 6716 TOC & Code 0..3 / SILK LBRR / RFC 7845 OpusHead & OpusTags / RFC 8486 Ambisonics / dOps
 ├── formats/                   # 纯协议报文格式与 Sans-I/O 编解码层
@@ -1007,7 +1249,7 @@ media-server/
 │   ├── rtmp/                  #   rtmp-formats: RTMP 握手、Chunk 与控制/命令消息
 │   ├── rtsp/                  #   rtsp-formats: RTSP 1.0 / 2.0 报文与传输头解析
 │   ├── sdp/                   #   sdp-formats: RFC 8866 SDP 核心解析与扩展注册框架
-│   ├── rtp/                   #   rtp-formats: RTP / RTCP / 头部扩展 / H.264 / HEVC / VP8 / VP9 / AV1 / AAC / Opus / RTX / TWCC / REMB
+│   ├── rtp/                   #   rtp-formats: RTP / RTCP / 头部扩展 / H.264 / HEVC / VVC / VP8 / VP9 / AV1 / AAC / Opus / RTX / TWCC / REMB
 │   ├── webrtc/                #   webrtc-formats: WebRTC SDP 扩展（ICE / DTLS / BUNDLE / MSID / RID / Simulcast）
 │   ├── stun/                  #   stun-formats: RFC 8489 / RFC 5780 / RFC 8445 STUN 报文与完整性校验
 │   ├── turn/                  #   turn-formats: RFC 8656 / RFC 8016 TURN 属性与 ChannelData 报文
@@ -1452,7 +1694,7 @@ jaeger_url = http://127.0.0.1:16686
 | [RFC 9114](https://www.rfc-editor.org/rfc/rfc9114) | HTTP/3 | `moq-formats`, `moq-server` |
 | [RFC 9204](https://www.rfc-editor.org/rfc/rfc9204) | QPACK: Field Compression for HTTP/3 | `moq-formats` |
 | [RFC 9297](https://www.rfc-editor.org/rfc/rfc9297) | HTTP Datagrams and the Capsule Protocol | `moq-formats`, `moq-server` |
-| [RFC 9328](https://www.rfc-editor.org/rfc/rfc9328) | RTP Payload Format for Versatile Video Coding (VVC) | `rtp-formats` |
+| [RFC 9328](https://www.rfc-editor.org/rfc/rfc9328) | RTP Payload Format for Versatile Video Coding (VVC) | `rtp-formats`, `rtp-adapter`, `rtsp-client`, `rtsp-server` |
 | [RFC 9626](https://www.rfc-editor.org/rfc/rfc9626) | Video Frame Marking RTP Header Extension | `moq-formats` (LOC header extension) |
 | [RFC 9628](https://www.rfc-editor.org/rfc/rfc9628) | RTP Payload Format for VP9 Video | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
 | [RFC 9725](https://www.rfc-editor.org/rfc/rfc9725) | WebRTC-HTTP Ingestion Protocol (WHIP) | `http-server`, `ice-formats`, `webrtc-client`, `webrtc-server` |
@@ -1481,14 +1723,14 @@ jaeger_url = http://127.0.0.1:16686
 | [ITU-T H.222.0 (08/2023)](https://www.itu.int/rec/T-REC-H.222.0-202308-S/en) | Systems, Table 2-34 and §§2.6.129–132, 2.23 | `mpegts-formats`, `mpegts-adapter` |
 | [Matroska Codec Mappings draft 22](https://www.ietf.org/archive/id/draft-ietf-cellar-codec-22.html#section-3.3.10) | VVC CodecID | `matroska-formats`, `analyzer-inputs` |
 | [MP4RA Codecs](https://mp4ra.org/registered-types/codecs) / [Sample Entry Boxes](https://mp4ra.org/registered-types/sample-entry-boxes) | VVC sample entry and box identifiers | `mp4-formats` |
-| [AV2-ISOBMFF draft 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs) | AV2 Codec ISO Media File Format Binding | `mp4-formats` |
+| [AV2-ISOBMFF draft 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs) | AV2 Codec ISO Media File Format Binding (experimental) | `mp4-formats`, `mp4-adapter`, `analyzer-inputs` |
 | [MPEG w25891](https://www.mpeg.org/wp-content/uploads/mpeg_meetings/153_OnLine/w25891.zip) | Proposed extended PixelInformationBox syntax (§12.1.10) | `mp4-formats` |
-| [ITU-T H.266 (01/2026)](https://www.itu.int/rec/T-REC-H.266-202601-I/en) | Versatile video coding (Annex B, parameter sets and picture assembly) | `codec-vvc`, `codec-h26x` |
+| [ITU-T H.266 (01/2026)](https://www.itu.int/rec/T-REC-H.266-202601-I/en) | Versatile video coding (Annex B, operating points, picture assembly, reference lists and output order) | `codec-vvc`, `codec-h26x`, `analyzer-decode` |
 | **ITU-T Rec. H.273** / **ISO/IEC 23091-2** | Coding-Independent Code Points (CICP) for Video Signal Type Identification | `wire-codec`, `codec-vp8`, `codec-vp9`, `codec-av1` |
 | **ISO/IEC 14496-15** | Carriage of NAL Unit Structured Video in the ISO Base Media File Format (`avcC`, `hvcC`, Annex E.3) | `codec-h264`, `codec-hevc`, `flv-adapter`, `moq-adapter` |
 | **ISO/IEC 14496-3** | Coding of Audio-Visual Objects — Part 3: Audio (MPEG-4 AAC) | `codec-aac`, `codec-common` |
 | **AOMedia AV1 v1.0.0** | AV1 Bitstream & Decoding Process Specification (`OBU`, `sequence_header_obu`) | `codec-av1`, `codec-common` |
-| [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) | AV2 Bitstream & Decoding Process Specification (Annex B, OBU and sequence headers) | `codec-av2` |
+| [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) | AV2 Bitstream & Decoding Process Specification (Annex B, frame tools, tile groups, references and output) | `codec-av2`, `analyzer-decode` |
 | [AOMedia AV1-ISOBMFF v1.3.0](https://aomediacodec.github.io/av1-isobmff/v1.3.0.html) | AV1 Codec ISO Media File Format Binding (`AV1CodecConfigurationRecord` / `av1C` & `av01.*`) | `codec-av1`, `flv-adapter`, `mp4-adapter`, `moq-adapter` |
 | **AOMedia RTP AV1 v1.0** | RTP Payload Format for AV1 (Aggregation Header, OBU Elements & `fmtp`) | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
 | **WebM VP9 v0.6** | VP9 Bitstream & Decoding Process Specification (§6.2 Uncompressed Header & Annex B Superframes) | `codec-vp9`, `codec-common` |

@@ -65,6 +65,12 @@ impl Diagnostic for FrameError {
 #[error(transparent)]
 pub struct BlockError(Arc<FrameError>);
 
+impl From<BlockError> for FrameError {
+    fn from(error: BlockError) -> Self {
+        Arc::unwrap_or_clone(error.0)
+    }
+}
+
 impl BlockError {
     #[track_caller]
     pub fn new(

@@ -1,6 +1,6 @@
 //! The native chooser and retries keep the exact confirmed snapshot. Recheck
 //! every open path for every attempt, including files opened after a failure.
-use analyzer_core::AnalysisSession;
+use analyzer_core::{AnalysisSession, export::ExportTarget};
 use rust_i18n::t;
 
 use super::*;
@@ -9,6 +9,17 @@ use crate::layout::export_dialog;
 pub(super) struct SaveRequest {
     session: Arc<AnalysisSession>,
     export: Export,
+}
+
+fn clip_name(session: &AnalysisSession, request: analyzer_core::ExportRequest) -> Option<String> {
+    let format = match request.target {
+        ExportTarget::Av2AnnexB(_) => analyzer_inputs::formats::AV2_OBU,
+        ExportTarget::Source | ExportTarget::Mp4(_) => session.format,
+    };
+    Some(format!(
+        "slice_{}_{}.{}",
+        request.range.start_frame, request.range.end_frame, format.profile.extension?
+    ))
 }
 
 impl EngineStore {
@@ -96,7 +107,7 @@ impl EngineStore {
         }
         let suggested = match &export {
             Export::Slice(range) => {
-                let Some(ext) = session.format.profile.extension else {
+                let Some(name) = clip_name(&session, *range) else {
                     self.finish_export(
                         task_id,
                         Notice::new(|locale| t!("save_unsupported", locale = locale)),
@@ -106,10 +117,7 @@ impl EngineStore {
                     );
                     return;
                 };
-                format!(
-                    "slice_{}_{}.{}",
-                    range.range.start_frame, range.range.end_frame, ext
-                )
+                name
             }
             Export::Report => format!("{}_doctor.md", tab.title.replace([' ', '/', ':'], "_")),
             Export::Dependencies(graph) => {
@@ -287,6 +295,31 @@ mod tests {
     use super::*;
     use analyzer_app::PreparedSession;
     use analyzer_inputs::{ExportRange, demo};
+
+    #[test]
+    fn clip_name_follows_the_confirmed_export_target() {
+        use analyzer_inputs::MovieInventory as _;
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "source.mp4",
+            demo::build_edited_av2_mp4(&[(120, 0)], false),
+            None,
+        )
+        .unwrap();
+        let track = session.mp4_av2_tracks().next().unwrap().id;
+        let range = ExportRange {
+            start_frame: 1,
+            end_frame: 3,
+            snap_to_gop_idr: true,
+        };
+        assert_eq!(
+            clip_name(&session, range.into()).as_deref(),
+            Some("slice_1_3.mp4")
+        );
+        assert_eq!(
+            clip_name(&session, range.av2_annex_b(track)).as_deref(),
+            Some("slice_1_3.av2")
+        );
+    }
 
     #[test]
     fn update_restart_allows_open_sources_but_waits_for_writes_even_after_tab_close() {

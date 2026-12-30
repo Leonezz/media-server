@@ -2,8 +2,9 @@
 //! select a subset. Neither delivery nor codec admission owns this index.
 use crate::Movie;
 use crate::index::BuiltinSession;
+use analyzer_core::presentation::DisplayEventId;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
     sync::Arc,
 };
@@ -14,13 +15,13 @@ use media_core::sample::{SamplePayload, SampleSource, SourceSpan};
 use mp4_adapter::{
     demux::{Mp4BoxLocation, SampleInterpreter, declared_duration},
     errors::Mp4AdapterError,
-    fragment::{TrackFragmentDefaults, TrackSample, index_fragment_with_durations},
-    inventory::{Mp4TrackInventory, inventory_moov_tracks},
+    fragment::{TrackFragmentDefaults, TrackSample, index_fragment_with_visual_groups},
+    inventory::{Mp4TrackInventory, VisualGroupDefaults, inventory_moov_tracks},
     timeline::{index_track_samples, ticks_to_ns},
     track::DecodedTrackConfig,
 };
 use mp4_formats::{
-    boxes::{HandlerType, TrackExtendsBox, moov::MovieInventory as Moov},
+    boxes::{Av2AlphaRole, HandlerType, TrackExtendsBox, moov::MovieInventory as Moov},
     fourcc::FourCC,
     header::BoxHeader,
 };
@@ -35,8 +36,8 @@ use super::{
 use crate::{
     AnalysisSession, AnalyzerResult, ByteSource, CodecKind, DiagnosticId, DiagnosticIssue,
     DiagnosticSeverity, FrameId, FrameKind, IndexObserver, IndexPhase, MediaFrame, MediaTrack,
-    PacketId, TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackId,
-    TrackKind, ingest::IngestDraft,
+    PacketId, SubUnitId, TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags,
+    TrackId, TrackKind, ingest::IngestDraft,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,13 +55,201 @@ pub struct SampleSync {
     pub explicit: bool,
 }
 
+impl From<&TrackSample> for SampleSync {
+    fn from(sample: &TrackSample) -> Self {
+        Self {
+            is_sync: sample.sample.is_sync,
+            explicit: sample.flags_explicit,
+        }
+    }
+}
+
 pub trait MovieInventory {
+    /// Includes mixed-description tracks. The clip planner verifies the
+    /// selected sample range and its actual description at each switch.
+    fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack>;
+    /// A linked track requires its counterpart even when the declaration is damaged.
+    fn mp4_av2_alpha(&self, track: TrackId) -> Option<&super::Mp4Av2Alpha>;
+    /// AV2-ISOBMFF §3.5.1.2 evidence at the original composition sample.
+    fn mp4_av2_embedded_alpha(&self, sample: FrameId) -> Option<&super::Mp4Av2EmbeddedAlpha>;
+    /// Resolve an embedded plane by its composition instruction. The trigger
+    /// alone cannot identify the mask of a delayed presentation.
+    fn mp4_av2_plane(&self, display: DisplayEventId) -> super::Mp4Av2Plane;
+    /// Match the displayed colour sample to its opacity plane only when
+    /// both samples' visual properties can be applied by the preview.
+    fn mp4_av2_preview_alpha(&self, colour: FrameId) -> Option<FrameId>;
+    /// Mask for the default preview of a visible record, or for the
+    /// reconstruction itself when it has no local release.
+    fn mp4_av2_default_alpha(&self, record: FrameId) -> Option<FrameId>;
     fn mp4_box_position(&self, packet: PacketId) -> Option<Mp4BoxPosition>;
     fn mp4_descriptions(&self, id: TrackId) -> &[Mp4Description];
     fn mp4_description(&self, id: FrameId) -> Option<&Mp4Description>;
 }
 
+impl super::Mp4Records {
+    pub(crate) fn paired_clip_end(&self, track: TrackId, end: FrameId) -> FrameId {
+        self.av2_alpha
+            .get(&track)
+            .map_or(end, |link| link.clip_end(end))
+    }
+
+    pub(crate) fn is_paired_auxiliary(&self, track: TrackId) -> bool {
+        self.av2_alpha.get(&track).is_some_and(|link| {
+            link.role == Av2AlphaRole::Auxiliary
+                && link.valid
+                && link.related_tracks.iter().any(|id| {
+                    self.av2_alpha
+                        .get(id)
+                        .is_some_and(super::Mp4Av2Alpha::paired)
+                })
+        })
+    }
+}
+
 impl MovieInventory for AnalysisSession {
+    fn mp4_av2_alpha(&self, track: TrackId) -> Option<&super::Mp4Av2Alpha> {
+        self.builtin()?.container_configs.mp4.av2_alpha.get(&track)
+    }
+
+    fn mp4_av2_embedded_alpha(&self, sample: FrameId) -> Option<&super::Mp4Av2EmbeddedAlpha> {
+        self.builtin()?
+            .container_configs
+            .mp4
+            .embedded_alpha
+            .get(&sample)?
+            .binding()
+    }
+
+    fn mp4_av2_plane(&self, display: DisplayEventId) -> super::Mp4Av2Plane {
+        use super::Mp4Av2Plane::*;
+        use analyzer_core::presentation::AuxiliaryPlane;
+        let graph = self.presentation();
+        let Some(action) = graph.display_instruction(display) else {
+            return Independent;
+        };
+        let association = self
+            .builtin()
+            .and_then(|s| s.container_configs.mp4.embedded_alpha.get(&action.record));
+        if let Some(role) = graph.auxiliary_plane(display) {
+            if role == AuxiliaryPlane::Alpha
+                && association.is_some_and(|link| link.binding().is_none())
+            {
+                return MissingOrAmbiguousOpacity;
+            }
+            return Auxiliary(role);
+        }
+        let Some(association) = association else {
+            return Independent;
+        };
+        let Some(binding) = association.binding() else {
+            return MissingOrAmbiguousOpacity;
+        };
+        let Some(first) = action.units.first() else {
+            return MissingOrAmbiguousOpacity;
+        };
+        if !binding.colour.contains(first) {
+            return Independent;
+        }
+        // The physical association covers the complete sample. Only an explicit
+        // AV2 §F.3.2 exclusion can remove a candidate from this presentation.
+        let assembly = crate::ingest::elementary::assemblies(self);
+        let unique = |members: &[SubUnitId]| {
+            let mut kept = members
+                .iter()
+                .copied()
+                .filter(|&id| !assembly.is_some_and(|index| index.av2_point_excludes(id)));
+            let first = kept.next()?;
+            kept.next().is_none().then_some(first)
+        };
+        if !binding.aligned_raster
+            || self
+                .mp4_record(action.record)
+                .is_none_or(|r| r.status != Mp4DescriptionStatus::Supported)
+            || unique(&binding.colour) != Some(*first)
+            || self.mp4_av2_alpha(action.track).is_some()
+            || matches!(
+                self.track_capabilities(action.track)
+                    .and_then(|c| c.reason.as_ref()),
+                Some(TrackCapabilityReason::UnsupportedEssentialGroup { .. })
+            )
+            || self.mp4_visual_group_conflict(action.track).is_some()
+            || self
+                .mp4_visual_groups(action.record)
+                .is_some_and(|g| g.unsupported.is_some())
+            || self
+                .mp4_video_projection(action.record)
+                .is_some_and(|edit| !edit.has_visible_interval())
+        {
+            return MissingOrAmbiguousOpacity;
+        }
+        // §3.5.1.2 may identify multiple ALPHA_AUX layers for one view.
+        // Only this sample's output instructions can resolve a sparse mask.
+        let Some(alpha) = unique(&binding.opacity) else {
+            return MissingOrAmbiguousOpacity;
+        };
+        // ISO/IEC 14496-12 §§10.9–10.10 assign pasr and casg to the
+        // sample. A differently sized mask cannot be aligned by changing
+        // the aspect ratio or cropping the composed picture.
+        let size = |a| assembly?.for_action(a)?.display_size;
+        graph
+            .action_for_unit(alpha)
+            .filter(|mask| {
+                mask.record == action.record && size(action).is_some_and(|s| size(mask) == Some(s))
+            })
+            .and_then(|a| graph.instruction_display(a.id))
+            .filter(|e| {
+                graph.auxiliary_plane(e.id) == Some(AuxiliaryPlane::Alpha)
+                    && self.display_clock_record(e.id) == Some(action.record)
+            })
+            .map_or(MissingOrAmbiguousOpacity, |event| Colour {
+                opacity: event.id,
+            })
+    }
+
+    fn mp4_av2_preview_alpha(&self, colour: FrameId) -> Option<FrameId> {
+        let track = self.frame(colour)?.track_id;
+        let link = self.mp4_av2_alpha(track)?;
+        if link.visual_issue(colour).is_some() {
+            return None;
+        }
+        let mask = link.auxiliary_sample(colour)?;
+        let auxiliary = self.frame(mask)?.track_id;
+        // Keep the physical pair for inspection and range-specific export
+        // diagnostics even when its visual mapping prevents composition.
+        let supported = |track, id| {
+            self.mp4_video_projection(id)
+                .is_none_or(super::Mp4VideoProjection::has_visible_interval)
+                && self.mp4_visual_group_conflict(track).is_none()
+        };
+        (supported(track, colour) && supported(auxiliary, mask)).then_some(mask)
+    }
+
+    fn mp4_av2_default_alpha(&self, record: FrameId) -> Option<FrameId> {
+        // Only an explicit display selection can start on a decode-only
+        // sample outside an edit and use a visible picture it released.
+        if self
+            .mp4_video_projection(record)
+            .is_some_and(|edit| !edit.has_visible_interval())
+        {
+            return None;
+        }
+        let colour = match self.presentation().default_display(record) {
+            Some(event) => self.display_clock_record(event.id)?,
+            None => record,
+        };
+        self.mp4_av2_preview_alpha(colour)
+    }
+
+    fn mp4_av2_tracks(&self) -> impl Iterator<Item = &crate::MediaTrack> {
+        self.tracks.iter().filter(|track| {
+            track.kind == crate::TrackKind::Video
+                && self
+                    .mp4_descriptions(track.id)
+                    .iter()
+                    .any(|d| d.codec == crate::codecs::AV2)
+        })
+    }
+
     fn mp4_box_position(&self, packet: PacketId) -> Option<Mp4BoxPosition> {
         self.builtin()?
             .container_configs
@@ -89,6 +278,25 @@ impl MovieInventory for AnalysisSession {
     }
 }
 
+pub(super) fn sap_issue(
+    draft: &mut IngestDraft,
+    packet: PacketId,
+    frame: Option<FrameId>,
+    track: u32,
+    error: mp4_adapter::inventory::SapGroupError,
+) {
+    issue(
+        draft,
+        packet,
+        frame,
+        "MP4_AV2_SAP",
+        format!(
+            "Track {track}, {}[{}]. {}",
+            error.box_type, error.index, error.reason
+        ),
+    );
+}
+
 pub(super) fn issue(
     draft: &mut IngestDraft,
     packet: PacketId,
@@ -109,6 +317,7 @@ pub(super) fn issue(
                 | "MP4_UNSUPPORTED_TRACKS"
                 | "MP4_MISSING_INIT"
                 | "MP4_EAC3_PARTIAL_SAMPLE"
+                | "MP4_FTYP_BUDGET"
                 | "MP4_AV2_UNRESOLVED"
         ) {
             DiagnosticSeverity::Warning
@@ -141,6 +350,8 @@ fn map_inventory_reason(
 ) -> TrackCapabilityReason {
     use mp4_adapter::inventory::Mp4TrackCapabilityReason as R;
     match reason {
+        R::AuxiliaryVideo => super::alpha::auxiliary_reason(),
+        R::Av2Alpha { role, valid } => super::alpha::reason(*role, *valid),
         R::Encrypted {
             sample_entry,
             original_format,
@@ -199,11 +410,18 @@ fn media_track(
         mp4_adapter::inventory::Mp4TrackKind::Unknown => TrackKind::Unknown,
     };
     let codec = description::map_inventory_codec(&inv.codec, video);
-    let name = if kind == TrackKind::Unknown {
-        "Unknown track"
-    } else {
-        codec.short_name()
-    };
+    let name =
+        if inv.av2_alpha.as_ref().is_some_and(|b| {
+            b.role == mp4_formats::boxes::Av2AlphaRole::Auxiliary && b.issue.is_none()
+        }) {
+            "AV2 alpha"
+        } else if inv.handler_fourcc == FourCC::AUXV.0 {
+            "Auxiliary video"
+        } else if kind == TrackKind::Unknown {
+            "Unknown track"
+        } else {
+            codec.short_name()
+        };
     let label = track_label(name, inv.track_id, init_packet);
     MediaTrack {
         id,
@@ -249,19 +467,50 @@ fn media_track(
     }
 }
 
+#[derive(Clone, Copy)]
+struct MediaExtent {
+    packet: PacketId,
+    start: u64,
+    payload: u64,
+    end: u64,
+}
+
+impl MediaExtent {
+    fn contains(&self, item: &TrackSample) -> bool {
+        let sample = item.sample;
+        sample.file_offset >= self.payload
+            && sample
+                .file_offset
+                .checked_add(u64::from(sample.size))
+                .is_some_and(|n| n <= self.end)
+    }
+}
+
+struct PendingSample {
+    ready_at: u64,
+    order: usize,
+    item: TrackSample,
+}
+
 #[derive(Default)]
 pub struct Mp4Stream {
     indexer: Mp4Indexer,
     stream: Option<PacketId>,
+    // Only the latest explicit ftyp scopes the following initialization.
+    // Check it once, when an AV2 entry actually needs its brand.
+    pending_ftyp: Option<(PacketId, Range<usize>)>,
     init: Option<PacketId>,
     epoch: Option<u64>,
     defaults: HashMap<u32, TrackFragmentDefaults>,
+    visual_groups: HashMap<u32, VisualGroupDefaults>,
     readers: HashMap<u32, SampleInterpreter>,
     non_local: HashSet<(u32, u32)>,
     opaque_parameter_slots: HashSet<(u32, u32)>,
     trex: Vec<TrackExtendsBox>,
     fragment: Option<PacketId>,
-    pending: Vec<(usize, TrackSample)>,
+    pending: Vec<PendingSample>,
+    // Only backward references need to remember an earlier mdat. Never hold sample bytes.
+    earlier: BTreeMap<u64, Option<MediaExtent>>,
     shift: Option<i128>,
     trailing_gaps: HashSet<u32>,
     flat_senc:
@@ -279,10 +528,10 @@ impl Mp4Stream {
         payload: Bytes,
         epoch: Option<u64>,
     ) -> AnalyzerResult<()> {
-        self.finish(draft);
         *self = Self {
             epoch,
             stream: self.stream,
+            pending_ftyp: self.pending_ftyp.take(),
             ..Self::default()
         };
         let inventory = match Moov::read(payload.clone()) {
@@ -295,6 +544,7 @@ impl Mp4Stream {
         self.init = Some(init);
         let movie = inventory.movie;
         let metadata = inventory_moov_tracks(&movie);
+        super::alpha::index(draft, init, &inventory.tracks, &metadata);
         let first_track = draft.tracks.len();
         let mut supported = false;
         let packet_range = draft.packets[init.0 as usize].byte_range.clone();
@@ -313,14 +563,28 @@ impl Mp4Stream {
         for item in inventory.tracks {
             let id = TrackId(draft.tracks.len() as u32);
             let track_id = item.header.as_ref().map(|h| h.track_id);
+            if let Some(error) = item.reference_error {
+                issue(
+                    draft,
+                    init,
+                    None,
+                    "MP4_INVALID_TRACK_REFERENCE",
+                    format!("Track {}. {}", id.0, reason(&error)),
+                );
+            }
             let mut descriptions = Vec::with_capacity(item.entries.len());
             let trak = item.movie_index.map(|i| &movie.tracks[i]);
             let handler = trak.map(|t| t.mdia.hdlr.handler_type);
             let mut avc_hevc_only = !item.entries.is_empty();
             let (reader, failures) = match trak {
                 Some(track) => {
-                    let (reader, errors) =
-                        SampleInterpreter::new(&movie, track, &payload, header_size);
+                    let (reader, errors) = SampleInterpreter::new(
+                        &movie,
+                        track,
+                        &payload,
+                        header_size,
+                        packet_range.start as u64,
+                    );
                     (Some(reader), errors)
                 }
                 None => (None, Vec::new()),
@@ -328,6 +592,11 @@ impl Mp4Stream {
             for (slot, extent) in item.entries.into_iter().enumerate() {
                 let index = slot as u32 + 1;
                 let entry = trak.and_then(|t| t.mdia.minf.stbl.stsd.entries.get(slot));
+                if entry.is_some_and(super::av2::uses_av2)
+                    && let Some((packet, payload)) = self.pending_ftyp.take()
+                {
+                    super::av2::check_brand(draft, bytes, packet, payload)?;
+                }
                 let decoded = reader.as_ref().and_then(|r| r.description(index));
                 let (codec, admission) = description::classify(
                     &extent,
@@ -522,6 +791,7 @@ impl Mp4Stream {
                     track.channels = Some(cfg.streams()[0].channels().into());
                 }
             }
+            super::alpha::restrict(&mut track, draft.container_configs.mp4.av2_alpha.get(&id));
             draft.tracks.push(track);
             draft
                 .container_configs
@@ -573,12 +843,14 @@ impl Mp4Stream {
                     break;
                 }
             }
-            if let Some(edit) = reader.presentation_edit() {
-                draft
-                    .container_configs
-                    .mp4
-                    .edits
-                    .insert((init, track_id), edit);
+            super::edits::register_video_edit(draft, init, &movie, trak);
+            if trak.mdia.hdlr.handler_type == HandlerType::Audio {
+                super::edits::register_audio_edit(
+                    draft,
+                    init,
+                    track_id,
+                    reader.presentation_edit(),
+                );
             }
             self.defaults.insert(track_id, reader.defaults().clone());
             let table = &trak.mdia.minf.stbl;
@@ -605,9 +877,28 @@ impl Mp4Stream {
                         frame,
                     },
                     None,
+                    None,
                 )?;
             }
+            let mut groups = matches!(
+                trak.mdia.hdlr.handler_type,
+                HandlerType::Video | HandlerType::AuxiliaryVideo
+            )
+            .then(|| {
+                let defaults = VisualGroupDefaults::new(table);
+                let groups = defaults.samples(table);
+                self.visual_groups.insert(track_id, defaults);
+                groups
+            });
+            if let Some(kind) = groups.as_ref().and_then(|g| g.track_conflict()) {
+                draft
+                    .container_configs
+                    .mp4
+                    .visual_group_conflicts
+                    .insert(id, kind);
+            }
             let count = table.stsz.sample_count() as usize;
+            let mut table_fault = groups.as_ref().and_then(|g| g.sap_error());
             if count > ((512 * 1024 * 1024) / size_of::<TrackSample>()).saturating_sub(flat.len()) {
                 issue(
                     draft,
@@ -619,6 +910,10 @@ impl Mp4Stream {
             } else {
                 match index_track_samples(trak, movie.mvhd.timescale) {
                     Ok(samples) => {
+                        if !samples.is_empty() {
+                            table_fault = None;
+                        }
+                        super::edits::bind_samples(draft, init, track_id, &samples);
                         flat.extend(samples.into_iter().enumerate().map(|(source_row, sample)| {
                             TrackSample {
                                 track_id,
@@ -626,8 +921,10 @@ impl Mp4Stream {
                                 sample,
                                 flags_explicit: table.stss.is_some(),
                                 after_gap: false,
+                                visual_group: groups.as_mut().and_then(|g| g.next_sample()),
+                                sap: groups.as_ref().and_then(|g| g.sample_sap()),
                             }
-                        }))
+                        }));
                     }
                     Err(err) => issue(
                         draft,
@@ -637,6 +934,11 @@ impl Mp4Stream {
                         format!("Track {track_id}. {}", reason(&err)),
                     ),
                 }
+            }
+            // Table errors survive an empty or unusable sample index. For
+            // indexed samples we bind the error to their physical records.
+            if let Some(error) = table_fault {
+                sap_issue(draft, init, None, track_id, error);
             }
             self.readers.insert(track_id, reader);
         }
@@ -702,11 +1004,29 @@ impl Mp4Stream {
             }
             self.shift = Some(-first);
         }
-        // Consume only the newly reachable suffix at each mdat. This also
-        // handles multiple mdats and a single outlier pointing past EOF.
-        self.pending = samples.into_iter().enumerate().collect();
+        // A later sample on the same track may be physically earlier. Do not
+        // commit it until every predecessor can be resolved or proved missing.
+        let mut through = HashMap::<u32, u64>::new();
+        self.pending = samples
+            .into_iter()
+            .enumerate()
+            .map(|(order, item)| {
+                let offset = item.sample.file_offset;
+                let bound = through.entry(item.track_id).or_default();
+                if offset < *bound {
+                    self.earlier.insert(offset, None);
+                } else {
+                    *bound = offset;
+                }
+                PendingSample {
+                    ready_at: *bound,
+                    order,
+                    item,
+                }
+            })
+            .collect();
         self.pending
-            .sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.sample.file_offset));
+            .sort_unstable_by_key(|s| std::cmp::Reverse(s.ready_at));
     }
 
     fn invalidate(&mut self, track_id: u32) {
@@ -716,7 +1036,7 @@ impl Mp4Stream {
         if let Some(init) = self.init
             && let Some(state) = self.indexer.tracks.get_mut(&(init, track_id))
         {
-            state.invalidate();
+            state.break_timeline();
         }
     }
 
@@ -724,7 +1044,7 @@ impl Mp4Stream {
         for (id, reader) in &mut self.readers {
             reader.invalidate();
             if let Some(state) = self.indexer.tracks.get_mut(&(init, *id)) {
-                state.invalidate();
+                state.break_timeline();
             }
         }
         for defaults in self.defaults.values_mut() {
@@ -732,34 +1052,123 @@ impl Mp4Stream {
         }
     }
 
-    /// Complete a fragment without manufacturing samples for missing bytes.
-    pub fn finish(&mut self, draft: &mut IngestDraft) -> bool {
-        let changed = !self.pending.is_empty();
-        if let Some((_, first)) = self.pending.last()
-            && let Some(packet) = self.fragment.or(self.init)
-        {
+    /// Resolve each track in decode order. At a real boundary an unresolved
+    /// predecessor is a gap, even when its offset is beyond the entire file.
+    fn release(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        current: Option<MediaExtent>,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<()> {
+        let Some(init) = self.init else { return Ok(()) };
+        let mut ready = if let Some(extent) = current {
+            for (_, source) in self.earlier.range_mut(extent.payload..extent.end) {
+                *source = Some(extent);
+            }
+            let first = self.pending.partition_point(|s| s.ready_at >= extent.end);
+            self.pending.split_off(first)
+        } else {
+            std::mem::take(&mut self.pending)
+        };
+        ready.sort_unstable_by_key(|s| s.order);
+        let mut missing = 0;
+        let mut first_missing = None;
+        let mut missing_group_fault = None;
+        for (index, queued) in ready.into_iter().enumerate() {
+            if index.is_multiple_of(128) {
+                observer.checkpoint(IndexPhase::Reading {
+                    offset: current.map_or(bytes.len(), |e| {
+                        draft.packets[e.packet.0 as usize].byte_range.start
+                    }),
+                    bytes: bytes.len(),
+                })?;
+            }
+            let item = queued.item;
+            let source = current.filter(|e| e.contains(&item)).or_else(|| {
+                self.earlier
+                    .get(&item.sample.file_offset)
+                    .copied()
+                    .flatten()
+                    .filter(|e| e.contains(&item))
+            });
+            let Some(source) = source else {
+                missing += 1;
+                // A sample outside mdat has no frame ID. Retain the first
+                // independent mapping error with the missing extent batch.
+                if missing_group_fault.is_none()
+                    && let Some(groups) = &item.sap
+                    && let Some(track) = self.indexer.tracks.get(&(init, item.track_id))
+                    && let Some(index) = item.sample.sample_description_index.checked_sub(1)
+                    && draft
+                        .container_configs
+                        .mp4
+                        .descriptions
+                        .get(&track.id)
+                        .and_then(|descriptions| descriptions.get(index as usize))
+                        .is_some_and(|d| d.codec == crate::codecs::AV2)
+                    && let Err(error) = groups.validate_av2(None)
+                {
+                    missing_group_fault = Some((item.track_id, error));
+                }
+                self.next_encryption(item.track_id);
+                self.invalidate(item.track_id);
+                first_missing.get_or_insert(item);
+                continue;
+            };
+            if item.after_gap {
+                self.invalidate(item.track_id);
+            }
+            let span = SourceSpan {
+                offset: item.sample.file_offset - source.start,
+                size: item.sample.size,
+            };
+            // Keep the original syntax row across DTS sorting, deferred mdat
+            // resolution and any configuration records inserted by publish.
+            let source_row = item.source_row;
+            let frame = self.publish(draft, bytes, init, source.packet, item, span)?;
+            if let Some(moof) = self.fragment {
+                draft
+                    .container_configs
+                    .mp4
+                    .publish_duration(moof, source_row, frame);
+            }
+        }
+        if let Some((track, error)) = missing_group_fault {
+            sap_issue(draft, self.fragment.unwrap_or(init), None, track, error);
+        }
+        if let Some(first) = first_missing {
             issue(
                 draft,
-                packet,
+                current.map(|e| e.packet).or(self.fragment).unwrap_or(init),
                 None,
                 "MP4_SAMPLE_RANGE",
                 format!(
                     "{} sample(s) lack a complete mdat extent. First track {}, offset {}, size {}.",
-                    self.pending.len(),
-                    first.track_id,
-                    first.sample.file_offset,
-                    first.sample.size
+                    missing, first.track_id, first.sample.file_offset, first.sample.size
                 ),
             );
-            self.trailing_gaps
-                .extend(self.pending.iter().map(|(_, s)| s.track_id));
         }
-        self.pending.clear();
+        Ok(())
+    }
+
+    /// Complete a fragment without manufacturing samples for missing bytes.
+    pub fn finish(
+        &mut self,
+        draft: &mut IngestDraft,
+        bytes: &ByteSource,
+        observer: &mut dyn IndexObserver,
+    ) -> AnalyzerResult<bool> {
+        let changed = !self.pending.is_empty();
+        if changed {
+            self.release(draft, bytes, None, observer)?;
+        }
+        self.earlier.clear();
         for track in std::mem::take(&mut self.trailing_gaps) {
             self.invalidate(track);
         }
         self.fragment = None;
-        changed
+        Ok(changed)
     }
 
     /// Process the exact captured box. Logical offsets are those of this
@@ -833,9 +1242,16 @@ impl Mp4Stream {
         }
         let payload = || bytes.slice_bytes(range.start + header.header_size as usize..range.end);
         match header.box_type {
-            FourCC::MOOV => self.open(draft, bytes, packet, payload()?, epoch)?,
+            FourCC::FTYP => {
+                self.pending_ftyp =
+                    Some((packet, range.start + header.header_size as usize..range.end));
+            }
+            FourCC::MOOV => {
+                self.finish(draft, bytes, observer)?;
+                self.open(draft, bytes, packet, payload()?, epoch)?;
+            }
             FourCC::MOOF => {
-                self.finish(draft);
+                self.finish(draft, bytes, observer)?;
                 let Some(init) = self.init else {
                     issue(
                         draft,
@@ -856,28 +1272,41 @@ impl Mp4Stream {
                 self.fragment = Some(packet);
                 self.frag_senc.clear();
                 let durations = &mut draft.container_configs.mp4.durations;
-                match index_fragment_with_durations(
+                match index_fragment_with_visual_groups(
                     payload()?,
                     offset,
                     &mut self.defaults,
                     &self.trex,
+                    &self.visual_groups,
                     |binding, layout| durations.observe(init, packet, binding, layout),
                 ) {
-                    Ok(index) => {
-                        if let Ok(moof) =
-                            mp4_formats::boxes::MovieFragmentBox::decode_exact(payload()?)
-                        {
-                            for traf in moof.trafs {
-                                if let Some(senc) = traf.senc {
-                                    let iv_size = draft
-                                        .container_configs
-                                        .mp4
-                                        .cenc_tracks
-                                        .get(&(init, traf.tfhd.track_id))
-                                        .map_or(8, |c| c.per_sample_iv_size);
-                                    if let Ok(entries) = senc.parse_entries(iv_size) {
-                                        self.frag_senc.insert(traf.tfhd.track_id, entries.into());
-                                    }
+                    Ok((index, moof)) => {
+                        for (source, kind) in index.visual_group_conflicts {
+                            if let Some(track) = self.indexer.tracks.get(&(init, source)) {
+                                draft
+                                    .container_configs
+                                    .mp4
+                                    .visual_group_conflicts
+                                    .insert(track.id, kind);
+                            }
+                        }
+                        for traf in moof.trafs {
+                            let source = traf.tfhd.track_id;
+                            if traf.truns.iter().all(|run| run.sample_count == 0)
+                                && let Some(defaults) = self.visual_groups.get(&source)
+                                && let Some(error) = defaults.fragment(&traf).sap_error()
+                            {
+                                sap_issue(draft, packet, None, source, error);
+                            }
+                            if let Some(senc) = traf.senc {
+                                let iv_size = draft
+                                    .container_configs
+                                    .mp4
+                                    .cenc_tracks
+                                    .get(&(init, traf.tfhd.track_id))
+                                    .map_or(8, |c| c.per_sample_iv_size);
+                                if let Ok(entries) = senc.parse_entries(iv_size) {
+                                    self.frag_senc.insert(traf.tfhd.track_id, entries.into());
                                 }
                             }
                         }
@@ -962,7 +1391,6 @@ impl Mp4Stream {
                 }
             }
             FourCC::MDAT => {
-                let Some(init) = self.init else { return Ok(()) };
                 let Some(end) = offset.checked_add(range.len() as u64) else {
                     issue(
                         draft,
@@ -973,61 +1401,29 @@ impl Mp4Stream {
                     );
                     return Ok(());
                 };
-                let first = self
-                    .pending
-                    .partition_point(|(_, s)| s.sample.file_offset >= end);
-                let mut available = self.pending.split_off(first);
-                available.sort_unstable_by_key(|(order, _)| *order);
-                for (index, (_, item)) in available.into_iter().enumerate() {
-                    if index.is_multiple_of(128) {
-                        observer.checkpoint(IndexPhase::Reading {
-                            offset: range.start,
-                            bytes: bytes.len(),
-                        })?;
-                    }
-                    let sample = item.sample;
-                    if sample.file_offset < offset + header.header_size
-                        || sample
-                            .file_offset
-                            .checked_add(u64::from(sample.size))
-                            .is_none_or(|n| n > end)
-                    {
-                        issue(
-                            draft,
-                            packet,
-                            None,
-                            "MP4_SAMPLE_RANGE",
-                            format!(
-                                "Track {}, offset {}, size {} outside mdat payload {}..{}",
-                                item.track_id,
-                                sample.file_offset,
-                                sample.size,
-                                offset + header.header_size,
-                                end
-                            ),
-                        );
-                        self.invalidate(item.track_id);
-                        continue;
-                    }
-                    if item.after_gap {
-                        self.invalidate(item.track_id);
-                    }
-                    let span = SourceSpan {
-                        offset: sample.file_offset - offset,
-                        size: sample.size,
-                    };
-                    let frame = self.publish(draft, bytes, init, packet, item, span)?;
-                    if let Some(moof) = self.fragment {
-                        draft
-                            .container_configs
-                            .mp4
-                            .publish_duration(moof, item.source_row, frame);
-                    }
-                }
+                let extent = MediaExtent {
+                    packet,
+                    start: offset,
+                    payload: offset + header.header_size,
+                    end,
+                };
+                self.release(draft, bytes, Some(extent), observer)?;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    fn next_encryption(
+        &mut self,
+        track_id: u32,
+    ) -> Option<mp4_formats::boxes::cenc::SampleEncryptionEntry> {
+        let entries = if self.fragment.is_some() {
+            &mut self.frag_senc
+        } else {
+            &mut self.flat_senc
+        };
+        entries.get_mut(&track_id)?.pop_front()
     }
 
     fn publish(
@@ -1040,15 +1436,7 @@ impl Mp4Stream {
         span: SourceSpan,
     ) -> AnalyzerResult<FrameId> {
         let track_id = item.track_id;
-        let senc_entry = if self.fragment.is_some() {
-            self.frag_senc
-                .get_mut(&track_id)
-                .and_then(|q| q.pop_front())
-        } else {
-            self.flat_senc
-                .get_mut(&track_id)
-                .and_then(|q| q.pop_front())
-        };
+        let senc_entry = self.next_encryption(track_id);
         let mut sample = item.sample;
         let edit = (sample.dts_ns, sample.pts_ns);
         let shift = self.shift.unwrap_or_default();
@@ -1058,16 +1446,27 @@ impl Mp4Stream {
         let raw = bytes.slice_bytes(range.clone())?;
         let packets: Vec<_> = self.fragment.into_iter().chain([packet]).collect();
         let reader = self.readers.get_mut(&track_id).expect("resolved track");
-        let id = self.indexer.tracks[&(init, track_id)].id;
+        let track = self
+            .indexer
+            .tracks
+            .get_mut(&(init, track_id))
+            .expect("resolved track");
+        let id = track.id;
         let desc = sample
             .sample_description_index
             .checked_sub(1)
             .and_then(|slot| draft.container_configs.mp4.descriptions[&id].get(slot as usize));
+        if draft
+            .container_configs
+            .video_assembly
+            .requires_av2_history()
+            && desc.is_some_and(|d| d.codec != crate::codecs::AV2)
+        {
+            track.non_av2_samples += 1;
+        }
         let status = desc.map_or(Mp4DescriptionStatus::Invalid, |d| d.status);
-        let sync = SampleSync {
-            is_sync: sample.is_sync,
-            explicit: item.flags_explicit,
-        };
+        let sync = SampleSync::from(&item);
+        let color = desc.and_then(|d| d.color);
         let mut failure = None;
         // A local fallback may retain diagnostic samples. Only the shared
         // interpreter can commit the generation used by the delivery tap.
@@ -1086,6 +1485,7 @@ impl Mp4Stream {
                                 packets: packets.clone(),
                             },
                             None,
+                            None,
                         )?;
                     }
                     let frame_id = self.indexer.push(
@@ -1098,16 +1498,9 @@ impl Mp4Stream {
                             frame: parsed.frame,
                             packets,
                         },
+                        Some(&item),
                         parsed.parameters,
                     )?;
-                    let record = draft
-                        .container_configs
-                        .mp4
-                        .frames
-                        .get_mut(&frame_id)
-                        .expect("just inserted");
-                    record.sync = Some(sync);
-                    record.edited_ns = Some(edit);
                     check_sample(draft, reader, packet, frame_id, item);
                     return Ok(frame_id);
                 }
@@ -1119,7 +1512,9 @@ impl Mp4Stream {
             .unwrap_or_else(|| CodecKind::Unknown("Unknown".into()));
         let local = desc.and_then(|d| d.local.clone());
         let missing = desc.is_none();
-        reader.invalidate();
+        if !matches!(local, Some(description::Local::Av2(_))) {
+            reader.invalidate();
+        }
         let state = self
             .indexer
             .tracks
@@ -1135,12 +1530,17 @@ impl Mp4Stream {
                 .get(c)
                 .is_some_and(|r| r.source.description_index == sample.sample_description_index)
         });
-        if state.config.is_some() && config.is_none() {
+        let previous_av2 = if state.config.is_some() && config.is_none() {
             // Do not revive a file-local binding after an opaque stsd slot.
+            let previous = state.av2.take();
             state.invalidate();
-        } else if local.is_none() {
-            state.video.invalidate();
-        }
+            previous
+        } else {
+            if local.is_none() {
+                state.video.invalidate();
+            }
+            None
+        };
         let record = Mp4Record {
             init,
             duration_omitted: false,
@@ -1148,6 +1548,7 @@ impl Mp4Stream {
             status,
             edited_ns: Some(edit),
             delivered: false,
+            gap_before: false,
             inspection_only: failure.is_some(),
             discontinuity_sequence: self.epoch,
             source: SampleSource {
@@ -1162,6 +1563,7 @@ impl Mp4Stream {
             config: config.map(|(_, c)| c),
             dts_ns: sample.dts_ns.clamp(0, u64::MAX.into()) as u64,
             pts_ns: sample.pts_ns.clamp(0, u64::MAX.into()) as u64,
+            av2_direct_layer: None,
             audible_samples: None,
             presentation: None,
         };
@@ -1190,8 +1592,9 @@ impl Mp4Stream {
                             kind: FrameKind::Unit,
                             damaged: false,
                         },
-                        location,
-                        &desc,
+                        (location, &desc, color),
+                        previous_av2,
+                        (reader, sample, span, &item),
                     )?;
                     check_sample(draft, reader, packet, frame_id, item);
                     Ok(frame_id)
@@ -1299,8 +1702,15 @@ impl Mp4Stream {
                 .cenc_samples
                 .insert(frame_id, entry);
         }
+        super::edits::index_timing(draft, &record, &mut frame);
         draft.container_configs.mp4.insert(frame_id, record, None);
         draft.frames.push(frame);
+        if draft.frames[index].codec == crate::codecs::AV2
+            && let Some(groups) = &item.sap
+            && let Err(error) = groups.validate_av2(None)
+        {
+            sap_issue(draft, packet, Some(frame_id), track_id, error);
+        }
         if let Some(error) = failure {
             issue(
                 draft,
@@ -1339,6 +1749,22 @@ fn check_sample(
     let track_id = item.track_id;
     let file_offset = item.sample.file_offset;
     let frame = &draft.frames[frame_id.0 as usize];
+    if frame.codec == crate::codecs::AV2
+        && let Some(groups) = item.sap
+    {
+        draft
+            .container_configs
+            .mp4
+            .sap_groups
+            .insert((frame.track_id, frame_id), groups);
+    }
+    if let Some(groups) = item.visual_group {
+        draft
+            .container_configs
+            .mp4
+            .visual_groups
+            .insert((frame.track_id, frame_id), groups);
+    }
     if frame.is_corrupted {
         reader.invalidate();
         issue(
@@ -1374,12 +1800,33 @@ pub(super) fn index_file(
 ) -> AnalyzerResult<()> {
     // The first physical box identifies the stream, even when we need
     // a trailing moov to interpret the samples in an earlier mdat.
+    let require_history = draft
+        .container_configs
+        .video_assembly
+        .requires_av2_history();
+    let multiple_inits = boxes.iter().filter(|b| b.box_type == FourCC::MOOV).count() > 1;
+    if require_history && (multiple_inits || first_init.is_none()) {
+        return Err(crate::AnalyzerError::InvalidRange(
+            "An AV2 operating point or complete stream requires exactly one movie initialization"
+                .into(),
+        ));
+    }
     let stream = PacketId(0);
     let mut input = Mp4Stream {
         stream: Some(stream),
         ..Default::default()
     };
     if let Some(init) = first_init {
+        if let Some(i) = boxes[..init.0 as usize]
+            .iter()
+            .rposition(|b| b.box_type == FourCC::FTYP)
+        {
+            let loc = &boxes[i];
+            input.pending_ftyp = Some((
+                PacketId(i as u32),
+                loc.payload_start as usize..loc.end as usize,
+            ));
+        }
         input.index_box(draft, bytes, init, None, observer)?;
     }
     let first_orphan = first_init.and_then(|init| {
@@ -1388,6 +1835,11 @@ pub(super) fn index_file(
             .position(|b| b.box_type == FourCC::MOOF)
     });
     if let Some(i) = first_orphan {
+        if require_history {
+            return Err(crate::AnalyzerError::InvalidRange(
+                "An AV2 movie fragment precedes its initialization".into(),
+            ));
+        }
         issue(
             draft,
             PacketId(i as u32),
@@ -1405,8 +1857,10 @@ pub(super) fn index_file(
         if first_init.is_some_and(|id| {
             packet > id
                 || (loc.box_type == FourCC::MDAT && first_orphan.is_none_or(|orphan| i < orphan))
-        }) && matches!(loc.box_type, FourCC::MOOV | FourCC::MOOF | FourCC::MDAT)
-        {
+        }) && matches!(
+            loc.box_type,
+            FourCC::FTYP | FourCC::MOOV | FourCC::MOOF | FourCC::MDAT
+        ) {
             input.index_box(draft, bytes, packet, None, observer)?;
         } else {
             // The scan already established the extent. Do not give a
@@ -1424,10 +1878,11 @@ pub(super) fn index_file(
                 .insert(packet, position);
         }
     }
-    input.finish(draft);
-    if boxes.iter().any(|b| b.box_type == FourCC::MOOF)
-        || boxes.iter().filter(|b| b.box_type == FourCC::MOOV).count() > 1
-    {
+    input.finish(draft, bytes, observer)?;
+    if require_history {
+        super::av2::finish_file(draft, input.indexer)?;
+    }
+    if boxes.iter().any(|b| b.box_type == FourCC::MOOF) || multiple_inits {
         draft.container_configs.mp4.declared_duration_ns = None;
     }
     Ok(())

@@ -57,7 +57,11 @@ impl CmafSegmenter {
         let elapsed = dts.saturating_sub(first);
         let projected = elapsed.saturating_add(next.track.step_ns());
         let ceiling = cfg.max_segment_duration_ns > 0 && projected > cfg.max_segment_duration_ns;
-        let overrun = cfg.max_segment_duration_ns > 0 && elapsed > cfg.max_segment_duration_ns;
+        // A hard cut still has lookahead when the buffered video already
+        // reaches the next DTS. A real source gap always starts a new run.
+        let overrun = cfg.max_segment_duration_ns > 0
+            && elapsed > cfg.max_segment_duration_ns
+            && !(matches!(next.track, Track::Video { .. }) && mux.video_tail_covers(dts));
         let gap = (sample.gap_before || overrun) && !self.peer_covers(next);
         if gap || ceiling || full {
             return Cut::Segment { gap };

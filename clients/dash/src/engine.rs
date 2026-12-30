@@ -17,7 +17,11 @@ use httpfmp4_client::{
     },
 };
 use media_core::{MediaFrame, StreamMetadata, TimedStreamEvent};
-use mp4_adapter::{demux::Mp4FileInfo, live::Fmp4StreamDemuxConfig, track::MpegAudioDeclaration};
+use mp4_adapter::{
+    demux::Mp4FileInfo,
+    live::Fmp4StreamDemuxConfig,
+    track::{ManifestCodecs, MpegAudioDeclaration},
+};
 use mp4_formats::{boxes::SegmentIndexBox, fourcc::FourCC, header::BoxHeader};
 use tokio_util::bytes::Bytes;
 use url::Url;
@@ -157,6 +161,7 @@ impl DashTrackState {
     }
 
     fn commit_schedule(&mut self, schedule: TrackSchedule) {
+        self.demux.set_manifest_codecs(schedule.codecs);
         self.demux.select_dash_mpeg_audio(schedule.mpeg_audio);
         self.schedule = schedule;
     }
@@ -180,6 +185,7 @@ impl DashTrackState {
 /// The demuxer and buffered samples stay owned by the active track.
 #[derive(Clone, Default)]
 struct TrackSchedule {
+    codecs: ManifestCodecs,
     committed_init_url: Option<Url>,
     mpeg_audio: Option<MpegAudioDeclaration>,
     consumed_segments: HashSet<u64>,
@@ -791,6 +797,13 @@ impl DashPullEngine {
         {
             return Err(DashClientError::EncryptedStream);
         }
+        let codecs =
+            self.manifest_codecs(DashTrackRole::Primary, primary_sb.aset, primary_sb.rep)?;
+        if let Some(audio) = &audio_sb {
+            self.manifest_codecs(DashTrackRole::Audio, audio.aset, audio.rep)?;
+        }
+        self.primary.schedule.codecs = codecs;
+        self.primary.demux.set_manifest_codecs(codecs);
         self.manifest_url = Some(fetched_url.clone());
         self.static_seen = true;
         self.mpd_remaining_budget = MAX_MANIFEST_EXPANDED_SEGMENTS;

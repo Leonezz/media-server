@@ -11,7 +11,7 @@ use std::ops::Range;
 use wire_codec::{WireEncode, WireFrame};
 use yams_diagnostics::ResultExt;
 
-use super::{ExportRange, ExportRequest, ExportTracks, mp4};
+use super::{ExportRange, ExportRequest, mp4};
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, ByteSource, FrameId, FrameKind, InputFormat,
     MediaFrame, SnapshotVec, SubUnitKind,
@@ -72,20 +72,31 @@ impl ExportIndex {
         format: InputFormat,
         source: &ByteSource,
         frame: &MediaFrame,
-        mp4: Option<&crate::ingest::mp4::Mp4Record>,
+        draft: &crate::ingest::IngestDraft,
+        graph: &crate::presentation::PresentationIndex,
     ) {
         if format == crate::formats::MP4 {
-            if frame.kind != FrameKind::Config {
+            let assembly = &draft.container_configs.video_assembly;
+            let selected = assembly.requested_av2_operating_point().is_some();
+            // A complete selected view can also export a whole video track.
+            // Keep the physical source summaries for the ordinary copy path.
+            if frame.kind != FrameKind::Config
+                && (!selected
+                    || assembly.av2_complete_stream() && frame.codec == crate::codecs::AV2)
+            {
                 self.mp4
                     .entry(frame.track_id)
                     .or_default()
-                    .push(frame, mp4, source.len());
+                    .push(frame, draft, graph, source.len());
             }
-            return;
+            if !selected {
+                return;
+            }
         }
         if !matches!(
             format,
-            crate::formats::FLV
+            crate::formats::MP4
+                | crate::formats::FLV
                 | crate::formats::IVF
                 | crate::formats::ADTS
                 | crate::formats::MP3
@@ -183,7 +194,9 @@ impl ExportIndex {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Layout {
-    Mp4(ExportTracks),
+    Mp4(mp4::MoviePlan),
+    Av2AnnexB(mp4::Av2StreamPlan),
+    Av2Point(crate::Av2OperatingPoint),
     Flv {
         header: usize,
         configs: Vec<FrameId>,
@@ -196,22 +209,63 @@ pub(super) enum Layout {
         header: tokio_util::bytes::Bytes,
     },
     Raw,
+    Original,
 }
 
-use super::{ExportPlan, PreparedExport};
+use super::{ExportPlan, ExportTarget, PreparedExport};
 pub(super) fn prepare(
-    index: &ExportIndex,
+    owner: &super::SessionIndex,
     session: &AnalysisSession,
     request: ExportRequest,
+    checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
 ) -> AnalyzerResult<PreparedExport> {
-    let ExportRequest {
-        range,
-        selected_tracks,
-    } = request;
-    if session.format == crate::formats::MP4 {
-        return mp4::plan(index, session, range, selected_tracks);
+    let ExportRequest { range, target } = request;
+    let index = &owner.export;
+    let projected = owner.selected_av2_point();
+    if matches!(target, ExportTarget::Av2AnnexB(_))
+        && matches!(
+            session.format,
+            crate::formats::AV2_OBU | crate::formats::IVF
+        )
+    {
+        return super::av2::prepare(
+            &owner.container_configs.video_assembly,
+            session,
+            request,
+            checkpoint,
+        );
     }
-    if selected_tracks.is_some() {
+    if session.format == crate::formats::MP4
+        && (!projected || matches!(target, ExportTarget::Av2AnnexB(_)))
+    {
+        let assembly = &owner.container_configs.video_assembly;
+        if projected && !assembly.av2_complete_stream() {
+            return Err(AnalyzerError::InvalidRange(
+                "AV2 layer extraction requires a complete bitstream".into(),
+            ));
+        }
+        return mp4::plan(
+            index,
+            session,
+            range,
+            target,
+            assembly.requested_av2_operating_point(),
+            checkpoint,
+        );
+    }
+    // An operating point filters the presentation, not the physical source.
+    // Neither a cut nor a remux may silently remove layers or their dependencies.
+    if projected
+        && (target != ExportTarget::Source
+            || range.start_frame != 0
+            || range.end_frame + 1 != session.frames.len())
+    {
+        return Err(AnalyzerError::InvalidRange(
+            "AV2 source copy with an operating point requires all records, layers and tracks"
+                .into(),
+        ));
+    }
+    if target != ExportTarget::Source {
         return Err(AnalyzerError::InvalidRange(
             "Track selection requires an MP4 source".into(),
         ));
@@ -224,12 +278,17 @@ pub(super) fn prepare(
 
     let end = range.end_frame;
     index.validate(snapped_start, end)?;
+
     let a = index.before(session, snapped_start);
     let b = index.before(session, end + 1);
     let mut total_bytes = b.bytes - a.bytes;
     let mut config_count = 0;
     let mut prefix_units = 0;
     let layout = match session.format {
+        _ if projected => {
+            total_bytes = session.source.len();
+            Layout::Original
+        }
         crate::formats::FLV => {
             // A tap can expose several access units in one physical FLV tag.
             // Byte-preserving export cannot cut at an interior sample boundary.
@@ -379,7 +438,7 @@ pub(super) fn prepare(
                 |s| s.pictures,
                 picture,
             ),
-            tracks: None,
+            target: ExportTarget::Source,
             configurations: match &layout {
                 Layout::Flv { configs, .. } => configs.clone(),
                 _ => Vec::new(),
@@ -491,6 +550,8 @@ mod tests {
             mux.write_sample(
                 &header,
                 RemuxSample {
+                    sap_groups: None,
+                    visual_groups: None,
                     payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
                     clock: SampleClock {
                         timescale: std::num::NonZeroU32::new(48_000).unwrap(),

@@ -69,6 +69,9 @@ pub struct RecordContext<'a> {
     /// unavailable record and must never fall back to individual fragments.
     pub projected: Option<Result<&'a [SourceUnit], &'a crate::AnalyzerError>>,
     pub sample: bool,
+    /// Decode the original sample, but omit presentations whose composition
+    /// time this sample owns in the enclosing container.
+    pub exclude_clock: bool,
     pub epoch: Option<u64>,
     pub description: Option<SampleDescription>,
 }
@@ -316,6 +319,9 @@ impl TrackAnalyzers {
             _ => Restart::Unknown,
         };
         graph.begin(frame.id, restart);
+        if record.exclude_clock {
+            graph.exclude_clock(frame.id);
+        }
         if record.sample {
             graph.add_sample(
                 frame.id,

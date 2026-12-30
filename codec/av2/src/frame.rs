@@ -1,15 +1,46 @@
 //! Frame boundaries, parameter references and resolved header syntax (AV2 §§5.18–5.19).
 
+mod codes;
 mod continuation;
-pub use continuation::Av2Continuation;
+mod filters;
+mod group;
 mod info;
 mod intra;
 mod key;
-pub use intra::Av2IntraHeader;
-pub use key::{Av2Deblocking, Av2KeyFrameTail};
+mod motion;
+mod obu;
 mod parameters;
+mod quantization;
+mod references;
+mod restoration;
+mod snapshot;
+
+pub use codes::Av2Subexp;
+pub use continuation::{Av2Continuation, Av2ContinuationContext};
+pub use filters::{Av2Ccso, Av2CcsoParameters, Av2CcsoPlane, Av2Cdef, Av2CdefStrength, Av2Gdf};
+pub use group::{Av2Tile, Av2TileGroup};
 pub use info::{Av2FrameContext, Av2FrameInfo, Av2Output};
+pub use intra::Av2IntraHeader;
+pub use key::{Av2Deblocking, Av2FrameTools};
+pub use motion::{
+    Av2GlobalModel, Av2GlobalMotion, Av2InterpolationFilter, Av2Motion, Av2Prediction,
+    Av2TipFilter, Av2TipMotion,
+};
+pub(crate) use obu::same_layer;
+pub use obu::{Av2FrameObu, Av2ObuContext, Av2ObuContexts};
 pub use parameters::Av2FrameParameters;
+pub use quantization::{
+    Av2DeltaQ, Av2MatrixLevels, Av2Quantization, Av2SegmentQuantization, Av2SegmentSource,
+    Av2Segmentation,
+};
+pub use references::{Av2FrameSources, Av2ReferenceSources};
+pub(crate) use references::{NUM_REF_FRAMES, OutputTransition, leading};
+#[cfg(feature = "decode")]
+pub(crate) use references::{REFS_PER_FRAME, distance as relative_distance};
+pub use restoration::{
+    Av2Restoration, Av2RestorationPlane, Av2RestorationType, Av2WienerClass, Av2WienerMatch,
+};
+pub use snapshot::Av2ReferenceSnapshot;
 
 use crate::{
     errors::Av2CodecResult,
@@ -18,7 +49,118 @@ use crate::{
 };
 use wire_codec::{BitCursor, WireSchema};
 
-const MAX_MFH_NUM: u8 = 16;
+pub(crate) const MAX_MFH_NUM: u8 = 16;
+
+/// Syntax state for one §7.6 stream. Only a completed picture may replace
+/// reference slots. Unknown history (e.g. a mid-stream join) is distinct from
+/// a known, empty reference map at the beginning of a coded video sequence.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Av2ReferenceState {
+    slots: [Option<ReferencePicture>; references::NUM_REF_FRAMES],
+    known: u16,
+    open_refresh: Option<OpenRefresh>,
+    // Only the assembler can establish that an older physical declaration
+    // still belongs to this stream after the X labels have been reassigned.
+    layers: Option<ParameterLayers>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParameterLayers {
+    current: u8,
+    sequence: u8,
+    multi: Option<u8>,
+}
+
+impl ParameterLayers {
+    fn new(
+        h: crate::obu::Av2ObuHeader,
+        seq: &crate::obu::Av2Obu,
+        mfh: Option<&crate::obu::Av2Obu>,
+    ) -> Self {
+        let current = h.xlayer_id();
+        Self {
+            current,
+            sequence: seq.header().xlayer_id(),
+            multi: mfh
+                .map(|m| m.header().xlayer_id())
+                .filter(|&x| x != current),
+        }
+    }
+
+    fn permitted(self, bound: Option<Self>) -> bool {
+        if self.current != self.sequence || self.multi.is_some() {
+            bound == Some(self)
+        } else {
+            bound.is_none_or(|previous| previous.current == self.current)
+        }
+    }
+}
+
+/// While leading frames are being decoded, remember what will still be
+/// available at the first regular frame. Long-term identifiers use up to 7 bits.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct OpenRefresh {
+    refreshed: u16,
+    // A §7.3.9.1 prefix supplies keys, not pre-entry inter pictures.
+    // §7.4.4 tests each OLK independently. A slot overwritten after that
+    // OLK can never represent the same reconstruction again, even if the
+    // replacement is assigned the very same long-term identifier.
+    declared: [u128; crate::seq::MAX_NUM_MLAYERS as usize],
+    surviving: [u16; crate::seq::MAX_NUM_MLAYERS as usize],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReferencePicture {
+    size: (u32, u32),
+    color: Option<crate::content::Av2Color>,
+    order_hint: i32,
+    long_term_id: Option<u8>,
+    identity: u8,
+    header: crate::obu::Av2ObuHeader,
+    shown: bool,
+    showable: bool,
+    scaled_prediction: bool,
+    inter: bool,
+    quantization: quantization::ReferenceQuantization,
+    ref_count: u8,
+    restricted_refs: u8,
+    filter_classes: [u8; 3],
+    ccso_sizes: [Option<u8>; 3],
+}
+
+struct FrameToolsInput<'a> {
+    seq: &'a crate::seq::Av2SequenceHeader,
+    mfh: Option<&'a Av2MultiFrameHeader>,
+    size: (u32, u32),
+    tiles: &'a crate::seq::Av2TileInfo,
+    kind: Av2ObuType,
+    intra: bool,
+    references: &'a [ReferencePicture],
+    has_primary: bool,
+    delta_warp: bool,
+}
+
+impl FrameToolsInput<'_> {
+    fn is_switch(&self) -> bool {
+        matches!(self.kind, Av2ObuType::Switch | Av2ObuType::RasFrame)
+    }
+
+    fn is_inter(&self) -> bool {
+        !self.intra && !self.is_switch()
+    }
+
+    fn sb(&self) -> u32 {
+        self.seq.frame_superblock_size(self.intra)
+    }
+
+    fn chroma(&self) -> bool {
+        self.seq.prefix.chroma_format_idc != crate::seq::Av2ChromaFormat::Monochrome
+    }
+
+    fn planes(&self) -> usize {
+        if self.chroma() { 3 } else { 1 }
+    }
+}
 
 /// The header association of one frame-bearing OBU. A repeated frame header in
 /// a continuation copies the header bits from the first group.

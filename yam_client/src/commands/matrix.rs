@@ -661,7 +661,7 @@ impl MatrixServer<'_> {
                 MoqUnderlayChoice::Auto
             },
             moq_publish_mode: MoqPublishModeChoice::Publish,
-            keyframe_tx: source.keyframe_tx.clone(),
+            source: source.capabilities.clone(),
         };
         let sink = spawn_protocol_push_sink(config, ClientTap::default(), cancel.clone())?;
         Ok(tokio::spawn(run_fanout_pump(

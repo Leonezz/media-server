@@ -4,18 +4,21 @@ use std::{
     time::Instant,
 };
 
+#[cfg(test)]
 use media_core::MediaFrame;
 use mp4_adapter::{
     Mp4FileKind,
     mux::{Fmp4MuxConfig, Fmp4Muxer, Mp4MuxStats, Mp4Muxer},
 };
-use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::FileOutputFormat,
     errors::{ClientError, ClientResult},
-    pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
+    pipeline::{
+        MediaSinkHandle, SinkCompletion, SinkKind, SinkReport,
+        output::{RecordingFrames, recording_channel},
+    },
 };
 
 mod start;
@@ -114,7 +117,7 @@ pub fn spawn_mp4_file_sink(path: PathBuf, cancel: CancellationToken) -> MediaSin
 
 fn write_fmp4(
     writer: &mut impl Write,
-    rx: mpsc::Receiver<MediaFrame>,
+    rx: RecordingFrames,
     cancel: &CancellationToken,
     kind: &str,
     selection: TrackSelection,
@@ -152,14 +155,12 @@ pub(super) fn spawn_movie_sink(
             write_fmp4(stage.writer()?, rx, &stop, "fmp4-file", selection)
         });
     }
-    let (tx, rx) = mpsc::channel(128);
+    let (tx, rx) = recording_channel();
     let stop = cancel.child_token();
     let worker_stop = stop.clone();
     let task = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
-        let mut stdout = BufWriter::new(io::stdout().lock());
-        let mut report = write_fmp4(&mut stdout, rx, &worker_stop, "fmp4-stdout", selection)?;
-        stdout.flush()?;
+        let mut report = write_stdout(rx, &worker_stop, selection)?;
         report.target = Some("-".into());
         report.elapsed_ms = started.elapsed().as_millis() as u64;
         Ok(SinkCompletion::Complete(report))
@@ -168,6 +169,143 @@ pub(super) fn spawn_movie_sink(
         tx,
         task,
         kind: SinkKind::Streamed { stop },
+    }
+}
+
+fn write_stdout(
+    rx: RecordingFrames,
+    stop: &CancellationToken,
+    selection: TrackSelection,
+) -> ClientResult<SinkReport> {
+    let mut stdout = io::stdout().lock();
+    stdout.flush()?;
+    #[cfg(unix)]
+    {
+        use rustix::fs::{FileType, fstat};
+        use std::{io::IsTerminal, os::fd::AsFd};
+
+        let kind = FileType::from_raw_mode(fstat(&stdout).map_err(io::Error::from)?.st_mode);
+        if matches!(kind, FileType::Fifo | FileType::Socket) || stdout.is_terminal() {
+            // The lock remains held until the original status flags are restored.
+            return pollable::with_writer(stdout.as_fd(), stop, |writer| {
+                write_fmp4(writer, rx, stop, "fmp4-stdout", selection)
+            });
+        }
+    }
+    // A regular file (including redirected stdout) has no readiness events.
+    let mut writer = BufWriter::new(stdout);
+    let report = write_fmp4(&mut writer, rx, stop, "fmp4-stdout", selection)?;
+    writer.flush()?;
+    Ok(report)
+}
+
+#[cfg(unix)]
+mod pollable {
+    use std::{
+        io::{self, Write},
+        os::fd::BorrowedFd,
+        time::{Duration, Instant},
+    };
+
+    use client_utils::errors::ClientUtilsError;
+    use media_core::delivery::DeliveryPolicy;
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::{
+        event::{PollFd, PollFlags, Timespec, poll},
+        io::Errno,
+    };
+    use tokio_util::sync::CancellationToken;
+    use yams_diagnostics::{Diagnostic, log_failure};
+
+    use crate::errors::ClientResult;
+
+    struct RestoreFlags<'a> {
+        fd: BorrowedFd<'a>,
+        previous: Option<OFlags>,
+    }
+
+    impl RestoreFlags<'_> {
+        fn restore(&mut self) -> io::Result<()> {
+            if let Some(flags) = self.previous.take() {
+                fcntl_setfl(self.fd, flags)?;
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for RestoreFlags<'_> {
+        fn drop(&mut self) {
+            if let Err(error) = self.restore() {
+                log_failure!(
+                    WARN,
+                    "client.restore_stdout",
+                    &error,
+                    error.diagnostic_or("client.io"),
+                    "failed to restore stdout flags during cleanup"
+                );
+            }
+        }
+    }
+
+    pub(super) struct Writer<'a> {
+        fd: BorrowedFd<'a>,
+        stop: &'a CancellationToken,
+    }
+
+    pub(super) fn with_writer<T>(
+        fd: BorrowedFd<'_>,
+        stop: &CancellationToken,
+        write: impl FnOnce(&mut Writer<'_>) -> ClientResult<T>,
+    ) -> ClientResult<T> {
+        let flags = fcntl_getfl(fd).map_err(io::Error::from)?;
+        let mut guard = RestoreFlags { fd, previous: None };
+        if !flags.contains(OFlags::NONBLOCK) {
+            fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(io::Error::from)?;
+            guard.previous = Some(flags);
+        }
+        let report = write(&mut Writer { fd, stop })?;
+        guard.restore()?;
+        Ok(report)
+    }
+
+    impl Write for Writer<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            // The synchronous muxer owns write_all's offset. A readiness
+            // notification alone is not progress and cannot renew the deadline.
+            const CANCEL_INTERVAL: Duration = Duration::from_millis(20);
+            let deadline = Instant::now() + DeliveryPolicy::DEFAULT_ORDERED_STALL_TIMEOUT;
+            loop {
+                if self.stop.is_cancelled() {
+                    return Err(io::Error::other(ClientUtilsError::Cancelled));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        ClientUtilsError::DeliveryTimeout,
+                    ));
+                }
+                match rustix::io::write(self.fd, buf) {
+                    Ok(n) => return Ok(n),
+                    Err(Errno::INTR) => continue,
+                    Err(Errno::AGAIN) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                // Wait in the existing blocking worker. A disconnected peer
+                // wakes poll and the next write reports the exact OS error.
+                let wait = Timespec::try_from(remaining.min(CANCEL_INTERVAL)).unwrap();
+                let mut fds = [PollFd::new(&self.fd, PollFlags::OUT)];
+                match poll(&mut fds, Some(&wait)) {
+                    Ok(_) | Err(Errno::INTR) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            // No user-space buffer and no retry from Drop after a partial write.
+            Ok(())
+        }
     }
 }
 
@@ -197,6 +335,68 @@ mod tests {
     };
 
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_stdout_cancels_without_a_reader_and_restores_its_flags() {
+        use rustix::fs::fcntl_getfl;
+        use std::{os::fd::AsFd, time::Duration};
+
+        let (_read, mut write) = io::pipe().unwrap();
+        // macOS adds a status bit after the first write.
+        write.write_all(b"prefix").unwrap();
+        let original = fcntl_getfl(&write).unwrap();
+        let check = write.try_clone().unwrap();
+        let stop = CancellationToken::new();
+        let worker_stop = stop.clone();
+        let (ready, started) = tokio::sync::oneshot::channel();
+        let worker = tokio::task::spawn_blocking(move || {
+            pollable::with_writer(write.as_fd(), &worker_stop, |writer| {
+                writer.write_all(b"prefix")?;
+                ready.send(()).unwrap();
+                writer.write_all(&vec![1; 4 * 1024 * 1024])?;
+                Ok(())
+            })
+        });
+        started.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!worker.is_finished());
+        stop.cancel();
+        let error = tokio::time::timeout(Duration::from_secs(2), worker)
+            .await
+            .expect("cancel must not wait for stdout to drain")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is_cancelled(), "{error:?}");
+        assert_eq!(fcntl_getfl(&check).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn partial_stdout_writes_resume_once_and_preserve_preexisting_nonblocking_mode() {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        use std::{io::Read, os::fd::AsFd};
+
+        let (mut read, mut write) = io::pipe().unwrap();
+        write.write_all(b"x").unwrap();
+        read.read_exact(&mut [0]).unwrap();
+        let flags = fcntl_getfl(&write).unwrap() | OFlags::NONBLOCK;
+        fcntl_setfl(&write, flags).unwrap();
+        let drain = std::thread::spawn(move || {
+            let mut output = Vec::new();
+            read.read_to_end(&mut output).unwrap();
+            output
+        });
+        let input: Vec<_> = (0..=u8::MAX).cycle().take(2 * 1024 * 1024).collect();
+        pollable::with_writer(write.as_fd(), &CancellationToken::new(), |writer| {
+            writer.write_all(&input)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fcntl_getfl(&write).unwrap(), flags);
+        drop(write);
+        assert_eq!(drain.join().unwrap(), input);
+    }
 
     #[test]
     fn detects_output_container_formats() {
@@ -428,6 +628,7 @@ mod tests {
                 cancel_read.clone(),
             )
             .unwrap();
+            assert_eq!(src_read.capabilities.single_track, None);
             let stats = spawn_stats_sink("stats");
             let read_rep =
                 crate::pipeline::run_fanout_pump(src_read, vec![stats], None, None, cancel_read)

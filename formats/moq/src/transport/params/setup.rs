@@ -226,29 +226,8 @@ impl SetupOption {
     }
 }
 
-// RFC 3986 unreserved, sub-delims and properly escaped octets, with only
-// the extra delimiters permitted by the particular URI component.
-fn component(raw: &str, extra: &[u8]) -> bool {
-    let mut bytes = raw.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            if !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
-                || !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
-            {
-                return false;
-            }
-        } else if !byte.is_ascii_alphanumeric()
-            && !b"-._~!$&'()*+,;=".contains(&byte)
-            && !extra.contains(&byte)
-        {
-            return false;
-        }
-    }
-    true
-}
-
 fn validate_path(path: &str) -> MoqFormatResult<()> {
-    if (path.is_empty() || path.starts_with(['/', '?'])) && component(path, b"/?:@") {
+    if wire_codec::uri::is_path_abempty_with_query(path) {
         Ok(())
     } else {
         Err(MoqFormatError::MalformedPath(
@@ -258,44 +237,11 @@ fn validate_path(path: &str) -> MoqFormatResult<()> {
 }
 
 fn validate_authority(authority: &str) -> MoqFormatResult<()> {
-    let malformed = || MoqFormatError::MalformedAuthority("invalid URI authority".into());
-    let host_port = if let Some((user_info, rest)) = authority.split_once('@') {
-        if !component(user_info, b":") {
-            return Err(malformed());
-        }
-        rest
+    if wire_codec::uri::is_authority_with_host(authority) {
+        Ok(())
     } else {
-        authority
-    };
-    let port = if let Some(rest) = host_port.strip_prefix('[') {
-        let (address, suffix) = rest.split_once(']').ok_or_else(malformed)?;
-        let future = address
-            .strip_prefix(['v', 'V'])
-            .and_then(|s| s.split_once('.'))
-            .is_some_and(|(version, address)| {
-                !version.is_empty()
-                    && version.bytes().all(|b| b.is_ascii_hexdigit())
-                    && !address.is_empty()
-                    && !address.contains('%')
-                    && component(address, b":")
-            });
-        if address.parse::<std::net::Ipv6Addr>().is_err() && !future {
-            return Err(malformed());
-        }
-        if suffix.is_empty() {
-            ""
-        } else {
-            suffix.strip_prefix(':').ok_or_else(malformed)?
-        }
-    } else {
-        let (host, port) = host_port.split_once(':').unwrap_or((host_port, ""));
-        if host.is_empty() || !component(host, b"") {
-            return Err(malformed());
-        }
-        port
-    };
-    if !port.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(malformed());
+        Err(MoqFormatError::MalformedAuthority(
+            "invalid URI authority".into(),
+        ))
     }
-    Ok(())
 }

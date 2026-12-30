@@ -17,17 +17,41 @@ seg-1.m4s
     if malformed_tail {
         body.extend_from_slice(b"\0\0\0\x04moof");
     }
+    let (result, progress) = pull_responses(
+        sink,
+        &[
+            ("/index.m3u8", manifest),
+            ("/init.mp4", &init),
+            ("/seg-1.m4s", &body),
+        ],
+    )
+    .await;
+    let progress = progress.unwrap();
+    assert_eq!(progress.playlists_fetched, 1);
+    assert!(progress.first_media_request.is_some());
+    assert!(progress.bytes_received > init.len() as u64);
+    if malformed_tail {
+        // The valid media prefix is real even though this segment never committed.
+        assert_eq!(progress.segments_fetched, 0);
+        assert_eq!(progress.first_media_complete, None);
+        assert_eq!(progress.media_samples_received, 6);
+    }
+    result
+}
+
+async fn pull_responses(
+    sink: &mut impl client_utils::sink::FrameSink,
+    responses: &[(&str, &[u8])],
+) -> (
+    Result<(), hls_client::errors::HlsClientError>,
+    Option<hls_client::client::HlsPullProgress>,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = Url::parse(&format!(
         "http://{}/index.m3u8",
         listener.local_addr().unwrap()
     ))
     .unwrap();
-    let responses: &[(&str, &[u8])] = &[
-        ("/index.m3u8", manifest),
-        ("/init.mp4", &init),
-        ("/seg-1.m4s", &body),
-    ];
     let (tx, mut progress) = tokio::sync::oneshot::channel();
     let client = HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
         session: SessionOptions::ordered(),
@@ -42,17 +66,80 @@ seg-1.m4s
     })
     .await
     .unwrap();
-    let progress = progress.try_recv().unwrap();
-    assert_eq!(progress.playlists_fetched, 1);
-    assert!(progress.first_media_request.is_some());
-    assert!(progress.bytes_received > init.len() as u64);
-    if malformed_tail {
-        // The valid media prefix is real even though this segment never committed.
-        assert_eq!(progress.segments_fetched, 0);
-        assert_eq!(progress.first_media_complete, None);
-        assert_eq!(progress.media_samples_received, 6);
+    (result.map(drop), progress.try_recv().ok())
+}
+
+#[tokio::test]
+async fn av2_descriptor_checks_the_selected_hls_variant_before_media_delivery() {
+    use hls_client::errors::HlsClientError;
+    use mp4_adapter::errors::Mp4AdapterError;
+
+    let playlist = br#"#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:1
+#EXT-X-MAP:URI="init.mp4"
+#EXTINF:1,
+seg-1.m4s
+#EXT-X-ENDLIST
+"#;
+    for (entry, codec) in [
+        (Av2SampleEntryKind::Av02, "av02"),
+        (Av2SampleEntryKind::Au02, "au02"),
+    ] {
+        let (init, segment) = av2_manifest::descriptor_segment(entry);
+        for attrs in ["colr=9.16.9", "colr=1.13.1", "colr=9.16.9+usecase=valpha"] {
+            let master = format!(
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,CODECS=\"desc.codec={codec}.0000M+{attrs}\"\nvideo.m3u8\n"
+            );
+            let mut responses: Vec<(&str, &[u8])> = vec![("/index.m3u8", master.as_bytes())];
+            if !attrs.contains("valpha") {
+                responses.push(("/video.m3u8", playlist));
+                responses.push(("/init.mp4", &init));
+            }
+            if attrs == "colr=9.16.9" {
+                responses.push(("/seg-1.m4s", &segment));
+            }
+            let (mut sink, mut rx) = frame_channel(8);
+            let (result, _) = pull_responses(&mut sink, &responses).await;
+            drop(sink);
+            match attrs {
+                "colr=9.16.9" => {
+                    result.unwrap();
+                    let frames: Vec<_> = rx.collect().await;
+                    assert_eq!(
+                        frames
+                            .iter()
+                            .filter(|f| f.frame.is_video_key_frame())
+                            .count(),
+                        1
+                    );
+                }
+                _ => {
+                    let err = result.unwrap_err();
+                    if attrs.contains("valpha") {
+                        assert!(
+                            matches!(
+                                err,
+                                HlsClientError::Mp4Adapter(Mp4AdapterError::UnsupportedCodec(_))
+                            ),
+                            "{err:?}"
+                        );
+                    } else {
+                        assert!(
+                            matches!(
+                                err,
+                                HlsClientError::Mp4Adapter(
+                                    Mp4AdapterError::Av2ManifestMismatch { .. }
+                                )
+                            ),
+                            "{err:?}"
+                        );
+                    }
+                    assert!(rx.next().await.is_none());
+                }
+            }
+        }
     }
-    result.map(drop)
 }
 
 #[tokio::test]

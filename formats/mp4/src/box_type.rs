@@ -51,6 +51,9 @@ pub enum BoxType {
     Trak,
     Tkhd,
     Tref,
+    Trgr,
+    Msrc,
+    Ster,
     Edts,
     Elst,
     Mdia,
@@ -81,6 +84,7 @@ pub enum BoxType {
     Stss,
     Sdtp,
     Sbgp,
+    Csgp,
     Sgpd,
 
     // Movie extends & fragments (ISO/IEC 14496-12 / 23009-1 / 23000-19)
@@ -325,6 +329,9 @@ box_catalog! {
         Trak, TRAK, Iso14496_12, false, true, "One track of the presentation.";
         Tkhd, TKHD, Iso14496_12, true, false, "Track identity, timing and presentation properties.";
         Tref, TREF, Iso14496_12, false, true, "Typed references to tracks or track groups.";
+        Trgr, TRGR, Iso14496_12, false, true, "Groups of tracks sharing common properties.";
+        Msrc, MSRC, Iso14496_12, true, false, "Multi-source track group.";
+        Ster, STER, Iso14496_12, true, false, "Stereo video track group.";
         Edts, EDTS, Iso14496_12, false, true, "Edit container.";
         Elst, ELST, Iso14496_12, true, false, "Edits mapping presentation time to media time.";
         Mdia, MDIA, Iso14496_12, false, true, "Media information for one track.";
@@ -353,6 +360,7 @@ box_catalog! {
         Stss, STSS, Iso14496_12, true, false, "Sync sample numbers.";
         Sdtp, SDTP, Iso14496_12, true, false, "Sample dependency information.";
         Sbgp, SBGP, Iso14496_12, true, false, "Sample-to-group mapping.";
+        Csgp, CSGP, Iso14496_12, true, false, "Compact sample-to-group mapping.";
         Sgpd, SGPD, Iso14496_12, true, false, "Sample group descriptions.";
         Mvex, MVEX, Iso14496_12, false, true, "Movie fragment defaults and properties.";
         Mehd, MEHD, Iso14496_12, true, false, "Overall duration of the fragmented movie.";

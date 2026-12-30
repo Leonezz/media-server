@@ -13,6 +13,7 @@ media-core = { workspace = true }
 mpegts-adapter = { workspace = true }
 observability = { workspace = true }
 ring = { workspace = true }
+rist-formats = { workspace = true }
 rist-proto = { workspace = true }
 rtp-formats = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -25,4 +26,5 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 utils = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
+wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }

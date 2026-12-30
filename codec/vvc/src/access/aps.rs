@@ -1,12 +1,12 @@
 //! Referenced adaptation parameters, §§7.3.2.6 and 7.3.2.18–20.
 //! No filter application, matrix reconstruction or sample processing.
-use super::{disabled, se_range};
+use super::{extension_bits, se_range};
 use crate::{
     VvcApsPrefix, VvcApsType, VvcCodecError, VvcCodecResult,
     params::{bounded_bits, bounded_ue},
     syntax::trailing_bits,
 };
-use wire_codec::{BitCursor, ByteCursor, RbspBitCursor, StructSchema, WireInspect, WireSchema};
+use wire_codec::{BitCursor, ByteCursor, RbspByteCursor, StructSchema, WireInspect, WireSchema};
 
 const ALF_CLASSES: u8 = 25;
 const ALF_LUMA_COEFFS: u32 = 12;
@@ -20,6 +20,7 @@ const LMCS_BINS: u8 = 16;
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "adaptation_parameter_set_rbsp", spec = media_standards::H266_V4, syntax = "7.3.2.6", semantics = "7.4.3.6")]
 #[wire_scope(rbsp, doc = "Adaptation parameter set RBSP.")]
+#[wire_opaque(aps_extension_data_flag, doc = "Reserved APS extension data bits.")]
 pub struct VvcAdaptationParameters {
     #[wire(skip)]
     pub prefix: VvcApsPrefix,
@@ -28,6 +29,8 @@ pub struct VvcAdaptationParameters {
     /// Additional APS extension data may follow when set.
     #[wire(domain = Flag)]
     pub aps_extension_flag: bool,
+    #[wire(skip)]
+    pub extension_data_bits: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,8 +49,15 @@ impl WireInspect for VvcAdaptationParameters {
 }
 
 impl VvcAdaptationParameters {
-    fn decode(b: &mut impl RbspBitCursor) -> VvcCodecResult<Self> {
+    fn decode(b: &mut impl RbspByteCursor) -> VvcCodecResult<Self> {
         let prefix = b.scope(VvcApsPrefix::SCHEMA.root, VvcApsPrefix::decode)?;
+        Self::decode_tail(b, prefix)
+    }
+
+    pub(super) fn decode_tail(
+        b: &mut impl RbspByteCursor,
+        prefix: VvcApsPrefix,
+    ) -> VvcCodecResult<Self> {
         let chroma = prefix.aps_chroma_present_flag;
         let data = match prefix.aps_params_type {
             VvcApsType::Alf => VvcApsData::Alf(Box::new(
@@ -71,12 +81,18 @@ impl VvcAdaptationParameters {
             }
             VvcApsType::Reserved(_) => return Err(VvcCodecError::unsupported("reserved APS type")),
         };
-        let aps_extension_flag = disabled(b, Self::F.aps_extension_flag)?;
+        let aps_extension_flag = b.bit(Self::F.aps_extension_flag)?;
+        let extension_data_bits = if aps_extension_flag {
+            extension_bits(b, Self::F.aps_extension_data_flag)?
+        } else {
+            0
+        };
         trailing_bits(b)?;
         Ok(Self {
             prefix,
             data,
             aps_extension_flag,
+            extension_data_bits,
         })
     }
 }

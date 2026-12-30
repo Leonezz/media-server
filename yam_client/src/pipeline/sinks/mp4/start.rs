@@ -3,6 +3,7 @@
 
 use std::{collections::VecDeque, time::Duration};
 
+use super::RecordingFrames;
 use client_utils::sink::PlaybackTracks;
 use codec_common::{
     audio::AudioConfig,
@@ -13,7 +14,7 @@ use media_core::{
     delivery::{DeliveryPolicy, QueueLimits},
 };
 use mp4_adapter::{errors::Mp4AdapterResult, mux::audio_sample_duration_ns};
-use tokio::{sync::mpsc, time::Instant};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::errors::{ClientError, ClientResult};
@@ -272,13 +273,13 @@ impl RecordingStart {
 use super::super::recording::{TrackSelection, recording_start};
 
 pub(super) struct RecordingInput {
-    rx: mpsc::Receiver<MediaFrame>,
-    first: Option<MediaFrame>,
+    rx: RecordingFrames,
+    first: Option<ClientResult<MediaFrame>>,
     pub tracks: Option<PlaybackTracks>,
 }
 
 impl RecordingInput {
-    pub fn open(mut rx: mpsc::Receiver<MediaFrame>, selection: TrackSelection) -> Self {
+    pub fn open(mut rx: RecordingFrames, selection: TrackSelection) -> Self {
         let (first, tracks) = recording_start(&mut rx, selection);
         Self { rx, first, tracks }
     }
@@ -292,7 +293,7 @@ impl RecordingInput {
         // must still hit the same deadline as a busy stream of dependent frames.
         let mut start = RecordingStart::new();
         start.stats.negotiated = self.tracks;
-        let Some(first) = self.first else {
+        let Some(first) = self.first.transpose()? else {
             return Ok(start.stats);
         };
         let now = Instant::now();
@@ -306,9 +307,11 @@ impl RecordingInput {
                 rt.block_on(async { tokio::time::timeout_at(deadline, self.rx.recv()).await })
                     .map_err(|_| start.missing_start())?
             } else {
-                self.rx.blocking_recv()
+                self.rx.next()
             };
-            let Some(frame) = frame else { break };
+            let Some(frame) = frame.transpose()? else {
+                break;
+            };
             start.push(frame, Instant::now(), &mut write)?;
         }
         start.finish(stop.is_cancelled())

@@ -1,8 +1,7 @@
 use std::{
     fs::File,
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek},
     path::Path,
-    time::Instant,
 };
 
 use client_utils::sink::PlaybackTracks;
@@ -13,6 +12,7 @@ use mp4_adapter::{
     fragment::FragmentTrackKind,
     stream::Fmp4StreamDemuxer,
 };
+use mp4_formats::fourcc::FourCC;
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -21,10 +21,7 @@ use super::stdin::{MediaStdin, was_stopped};
 use crate::{
     cli::{Mp4TrackChoice, PaceMode},
     errors::{ClientError, ClientResult},
-    pipeline::{
-        MediaSourceHandle, SourceReport, join_result,
-        sources::pacing::{LoopPacer, shift_frame_timestamp},
-    },
+    pipeline::{MediaSourceHandle, SingleTrack, sources::pacing::shift_frame_timestamp},
 };
 
 crate::cli::debug_options!(
@@ -69,7 +66,9 @@ struct TrackRequest {
 }
 
 impl TrackRequest {
-    fn apply(self, config: &mut Mp4DemuxConfig) -> ClientResult<()> {
+    /// An explicit exclusion holds across all initializations, even on stdin.
+    /// A required ID alone does not rule out an auto-selected companion.
+    fn apply(self, config: &mut Mp4DemuxConfig) -> ClientResult<Option<SingleTrack>> {
         let selection = |choice| match choice {
             Some(Mp4TrackChoice::Id(id)) => (true, Some(id.get())),
             Some(Mp4TrackChoice::Disabled) => (false, None),
@@ -77,12 +76,14 @@ impl TrackRequest {
         };
         (config.include_video, config.video_track_id) = selection(self.video);
         (config.include_audio, config.audio_track_id) = selection(self.audio);
-        if !config.include_video && !config.include_audio {
-            return Err(ClientError::InvalidArgument(
+        match (config.include_video, config.include_audio) {
+            (false, false) => Err(ClientError::InvalidArgument(
                 "--video-track and --audio-track cannot both be none".into(),
-            ));
+            )),
+            (true, false) => Ok(Some(SingleTrack::Video)),
+            (false, true) => Ok(Some(SingleTrack::Audio)),
+            (true, true) => Ok(None),
         }
-        Ok(())
     }
 
     fn report(self, info: &Mp4FileInfo) -> serde_json::Value {
@@ -211,7 +212,7 @@ pub(crate) fn spawn_mp4_source_with_selection(
         include_subtitles: cfg.include_subtitles,
         ..Default::default()
     };
-    request.apply(&mut demux_cfg)?;
+    let explicit_single = request.apply(&mut demux_cfg)?;
 
     let initial_demux = if is_stdin {
         None
@@ -233,23 +234,39 @@ pub(crate) fn spawn_mp4_source_with_selection(
         Some(demux)
     };
 
-    Ok(spawn_reader(
-        cfg.input,
-        cfg.pace,
-        request,
-        cancel,
-        move |frames, stop| {
-            if let Some(demux) = initial_demux {
-                announce_tracks(selection, demux.file_info());
-                read_file(demux, cfg.loop_input, frames, stop)
-            } else {
-                let stdin = MediaStdin::open(stop.clone()).ctx(ClientError::Mp4Input, |err| {
-                    frame!("mp4.open_input", stdin = true).with_reason(err.diagnostic())
-                })?;
-                read_stream(BufReader::new(stdin), demux_cfg, frames, stop, selection)
-            }
-        },
-    ))
+    let single_track =
+        explicit_single.or_else(|| initial_demux.as_ref().and_then(selected_single_track));
+    let mut source = spawn_reader(cfg.input, cfg.pace, request, cancel, move |frames, stop| {
+        if let Some(demux) = initial_demux {
+            announce_tracks(selection, demux.file_info());
+            read_file(demux, cfg.loop_input, frames, stop)
+        } else {
+            let stdin = MediaStdin::open(stop.clone()).ctx(ClientError::Mp4Input, |err| {
+                frame!("mp4.open_input", stdin = true).with_reason(err.diagnostic())
+            })?;
+            read_stream(BufReader::new(stdin), demux_cfg, frames, stop, selection)
+        }
+    });
+    source.capabilities.single_track = single_track;
+    Ok(source)
+}
+
+fn selected_single_track<R: Read + Seek>(demux: &Mp4Demuxer<R>) -> Option<SingleTrack> {
+    // A later initialization can select a different set of tracks. Never
+    // disable one for the entire upload based on a single period.
+    let info = demux.file_info();
+    let track = match (info.video_track_id, info.audio_track_id) {
+        (Some(_), None) => SingleTrack::Video,
+        (None, Some(_)) => SingleTrack::Audio,
+        _ => return None,
+    };
+    demux
+        .boxes()
+        .iter()
+        .filter(|b| b.box_type == FourCC::MOOV)
+        .nth(1)
+        .is_none()
+        .then_some(track)
 }
 
 type Frames = mpsc::Sender<MediaFrame>;
@@ -379,54 +396,135 @@ fn spawn_reader(
     cancel: CancellationToken,
     read: impl FnOnce(Frames, CancellationToken) -> ClientResult<ReadSummary> + Send + 'static,
 ) -> MediaSourceHandle {
-    let (tx, rx) = mpsc::channel(64);
-    let stop = cancel.child_token();
-    let cancel = stop.clone();
-    let task = tokio::spawn(async move {
-        let started = Instant::now();
-        let mut pacer = LoopPacer::new();
-        let (raw_tx, mut raw_rx) = mpsc::channel(32);
-        let reader_cancel = cancel.child_token();
-        let _stop_reader_on_drop = reader_cancel.clone().drop_guard();
-        let reader = tokio::task::spawn_blocking(move || read(raw_tx, reader_cancel));
-        // File repeats already share one decode timeline. Keeping the first
-        // wall-clock anchor also waits out the last sample of every pass.
-        while let Some(frame) = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => None,
-            recv = raw_rx.recv() => recv,
-        } {
-            if !pacer.send(frame, pace, &cancel, &tx).await {
-                break;
-            }
-        }
-        // Closing the receiver releases a blocked producer. Only the join
-        // tells us whether it reached EOF, failed to demux or panicked.
-        drop(raw_rx);
-        let summary = join_result(reader.await)?;
-        Ok(SourceReport {
-            kind: "mp4".into(),
-            target: Some(input),
-            frames_emitted: pacer.frames_emitted(),
-            bytes_received: Some(summary.bytes_received),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            detail: Some(info_to_detail(&summary.info, request)),
+    super::pacing::spawn_reader(input, pace, cancel, 32, move |frames, stop| {
+        let summary = read(frames, stop)?;
+        Ok(super::pacing::FileSummary {
+            kind: "mp4",
+            bytes_received: summary.bytes_received,
+            detail: info_to_detail(&summary.info, request),
         })
-    });
-
-    MediaSourceHandle {
-        stop,
-        rx,
-        task,
-        keyframe_tx: None,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::pacing::LoopSpan;
     use super::*;
     use mp4_adapter::errors::Mp4AdapterError;
     use yams_diagnostics::find_source;
+
+    fn av2_key(dts_ns: u64, pts_ns: u64, duration_ns: u64) -> MediaFrame {
+        use codec_common::{
+            FrameType, MediaFrameTimestamp,
+            video::{VideoCodecCommon, VideoFrameInfo, reader::parse_to_nal_units},
+        };
+        let svt = include_bytes!("../../../../analyzer/inputs/tests/svt-av2.ivf");
+        MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::new(pts_ns, dts_ns)
+                    .with_decode_duration_ns(std::num::NonZeroU64::new(duration_ns)),
+            ),
+            payload: parse_to_nal_units(&svt[44..286], VideoCodecCommon::AV2, None).unwrap(),
+        }
+    }
+
+    #[test]
+    fn loop_interval_covers_decode_and_display_without_counting_the_origin_twice() {
+        let mut span = LoopSpan::default();
+        assert!(span.next_offset(0).is_err());
+        for (dts, pts, duration) in [(200, 200, 40), (240, 280, 40), (280, 240, 10)] {
+            span.observe(&av2_key(dts, pts, duration)).unwrap();
+        }
+        assert_eq!(span.next_offset(0).unwrap(), 120);
+        assert_eq!(span.next_offset(120).unwrap(), 240);
+        assert!(span.next_offset(u64::MAX - 120).is_err());
+        assert!(span.observe(&av2_key(u64::MAX, 0, 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn one_sample_mp4_loop_paces_the_tail_and_cancels_while_waiting_or_full() {
+        use codec_common::video::{VideoConfig, VideoFrameUnit};
+        use mp4_adapter::mux::Mp4Muxer;
+        use tokio::time::{Duration, timeout};
+
+        const PERIOD: u64 = 60_000_000_000;
+        let key = av2_key(0, 0, PERIOD);
+        let MediaFrame::Video {
+            payload: VideoFrameUnit::Av2 { unit },
+            ..
+        } = &key
+        else {
+            unreachable!()
+        };
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut mux = Mp4Muxer::new(file.reopen().unwrap());
+        mux.write_frame(&MediaFrame::VideoConfig {
+            timestamp_nano: 0,
+            config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+            layer_id: None,
+        })
+        .unwrap();
+        mux.write_frame(&key).unwrap();
+        mux.finish().unwrap();
+
+        for pace in [PaceMode::Realtime, PaceMode::Asap] {
+            let stop = CancellationToken::new();
+            let mut src = spawn_mp4_source(
+                Mp4SourceConfig {
+                    input: file.path().display().to_string(),
+                    loop_input: true,
+                    pace,
+                    video_track: None,
+                    audio_track: None,
+                    cenc_keys: Default::default(),
+                    include_subtitles: false,
+                },
+                stop.clone(),
+            )
+            .unwrap();
+            let mut accepted = 0;
+            timeout(Duration::from_secs(3), async {
+                while accepted < if pace == PaceMode::Asap { 3 } else { 1 } {
+                    if let MediaFrame::Video { frame_info, .. } = src.rx.recv().await.unwrap() {
+                        assert_eq!(frame_info.timestamp.dts(), accepted * PERIOD);
+                        assert_eq!(
+                            frame_info.timestamp.decode_duration_ns().unwrap().get(),
+                            PERIOD
+                        );
+                        accepted += 1;
+                    }
+                }
+                if pace == PaceMode::Realtime {
+                    // The repeated configuration can be sent immediately.
+                    // Its dependent sample is not due for another minute.
+                    while !matches!(src.rx.recv().await.unwrap(), MediaFrame::VideoConfig { .. }) {}
+                    assert!(
+                        timeout(Duration::from_millis(20), src.rx.recv())
+                            .await
+                            .is_err()
+                    );
+                } else {
+                    while src.rx.capacity() != 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            stop.cancel();
+            let report = timeout(Duration::from_secs(3), src.task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            while let Some(frame) = src.rx.recv().await {
+                accepted += u64::from(matches!(frame, MediaFrame::Video { .. }));
+            }
+            assert_eq!(report.frames_emitted, accepted);
+        }
+    }
 
     fn stale_ac3_bitrate(fragmented: bool) -> Vec<u8> {
         use codec_common::{
@@ -474,6 +572,37 @@ mod tests {
     }
 
     #[test]
+    fn only_an_explicit_exclusion_rules_out_the_other_track_before_opening() {
+        let disabled = Some(Mp4TrackChoice::Disabled);
+        let required = Some(Mp4TrackChoice::Id(7u32.try_into().unwrap()));
+        let mut config = Mp4DemuxConfig::default();
+        let mut select = |video, audio| TrackRequest { video, audio }.apply(&mut config);
+        assert_eq!(select(required, None).unwrap(), None);
+        assert_eq!(select(disabled, None).unwrap(), Some(SingleTrack::Audio));
+        assert!(select(disabled, disabled).is_err());
+        assert_eq!(
+            select(required, disabled).unwrap(),
+            Some(SingleTrack::Video)
+        );
+        assert_eq!(config.video_track_id, Some(7));
+        assert!(config.include_video && !config.include_audio);
+    }
+
+    #[test]
+    fn only_a_single_initialization_can_rule_out_a_companion_track() {
+        let selected = |bytes| {
+            let file = Mp4Demuxer::open(std::io::Cursor::new(bytes), Default::default()).unwrap();
+            selected_single_track(&file)
+        };
+        for fragmented in [false, true] {
+            let audio = stale_ac3_bitrate(fragmented);
+            assert_eq!(selected(audio), Some(SingleTrack::Audio));
+        }
+        let part = stale_ac3_bitrate(true);
+        assert_eq!(selected([&part[..], &part[..]].concat()), None);
+    }
+
+    #[test]
     fn stdin_announces_the_selected_track_before_an_inband_sample_arrives() {
         let movie = stale_ac3_bitrate(true);
         let input = Fmp4StreamDemuxer::open(movie.as_slice(), Default::default()).unwrap();
@@ -508,7 +637,7 @@ mod tests {
 
     #[test]
     fn file_and_stdin_report_committed_ac3_correction_once() {
-        use std::io::{Seek, Write};
+        use std::io::Write;
         let logs = yams_diagnostics::testing::LogBuffer::default();
         let subscriber = tracing_subscriber::fmt()
             .without_time()
@@ -574,7 +703,7 @@ mod tests {
                 .is_panic()
         );
         let message = error.public_message();
-        assert!(message.contains("panic=true") && message.contains("sources/mp4.rs"));
+        assert!(message.contains("panic=true") && message.contains("sources/pacing.rs"));
         assert!(!format!("{message} {error:?}").contains("PRIVATE_"));
     }
 

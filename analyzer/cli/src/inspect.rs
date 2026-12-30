@@ -22,6 +22,22 @@ use crate::{
     selection::{self, Clock, Time},
 };
 
+pub(super) fn visual_groups(
+    s: &AnalysisSession,
+    anchor: EntityAnchor,
+    focus: Option<Focus>,
+) -> Option<serde_json::Value> {
+    let record = match (focus, anchor) {
+        (Some(Focus::Presentation(AnalysisEntity::Display(id))), _) => {
+            s.display_clock_record(id)?
+        }
+        (_, EntityAnchor::Frame(id)) => id,
+        (_, EntityAnchor::SubUnit(id)) => s.sub_unit(id)?.frame_id,
+        _ => return None,
+    };
+    crate::output::mp4_visual_groups(s, record)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layer {
     All,
@@ -86,7 +102,8 @@ pub struct Request {
     /// Nearest timed record, e.g. 5.87s. Specify --track for multiple tracks.
     #[arg(long, conflicts_with_all=["packet","signaling","record","transport","issue","picture","display"], allow_hyphen_values=true)]
     pub time: Option<Time>,
-    #[arg(long, value_enum, requires = "time")]
+    /// Clock used with --time (default pts).
+    #[arg(long, value_enum)]
     pub clock: Option<Clock>,
     /// Outermost index is 0. Named layers include every sibling.
     #[arg(
@@ -132,6 +149,7 @@ pub struct Request {
 
 impl Request {
     pub fn validate(&self) -> Result<(), ProbeError> {
+        selection::validate_time_clock(self.time, self.clock)?;
         if self.deep && !cfg!(feature = "deep-analysis") {
             return Err(ProbeError::Unavailable(
                 "deep syntax is not built, enable the deep-analysis feature",

@@ -232,6 +232,7 @@ impl DashPullEngine {
         if continuing_video {
             let mut demux = self.purpose.dash_demux(self.demux_config.clone());
             demux.select_dash_mpeg_audio(candidate.primary.mpeg_audio);
+            demux.set_manifest_codecs(candidate.primary.codecs);
             self.pending_layer = Some(PendingLayer::Probing(Box::new(LayerProbe {
                 layer,
                 candidate,

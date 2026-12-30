@@ -306,12 +306,12 @@ jobs:
           check_deps analyzer-display-source 'analyzer-(app|decode|runtime|gpui|live|tui|videotoolbox)|gpui|objc2-video-toolbox' --target "$MAC_TARGET"
           check_deps analyzer-videotoolbox 'analyzer-(app|decode|runtime|gpui|live|tui)|gpui' --target "$MAC_TARGET"
           check_deps analyzer-videotoolbox 'objc2(-[^ ]+)?|analyzer-(core|inputs|playback|display-source)|codec-prores' --target x86_64-unknown-linux-gnu --depth 1
-          ANALYZER_BACKENDS='analyzer-(inputs|decode|live|gpui)|codec-[a-z0-9-]+|[a-z0-9-]+-(formats|adapter|client)|media-core|stream-center|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|fabric_av1|fabric_vp9|opus|symphonia-codec-[a-z0-9-]+'
+          ANALYZER_BACKENDS='analyzer-(inputs|decode|live|gpui)|codec-[a-z0-9-]+|[a-z0-9-]+-(formats|adapter|client)|media-core|stream-center|openh264(-sys2)?|h264r-decoder|rusty_h265|oxideav-h266|rav2d|vp8-decoder|fabric_av1|fabric_vp9|opus|symphonia-codec-[a-z0-9-]+'
           for crate in analyzer-core analyzer-app analyzer-playback analyzer-runtime; do
             check_deps "$crate" "$ANALYZER_BACKENDS"
             check_deps "$crate" "$ANALYZER_BACKENDS" --no-default-features
           done
-          RECONSTRUCTION='analyzer-(app|decode|playback|runtime|gpui|tui)|ratatui|crossterm|openh264(-sys2)?|h264r-decoder|rusty_h265|vp8-decoder|fabric_av1|fabric_vp9|symphonia-codec-[a-z0-9-]+'
+          RECONSTRUCTION='analyzer-(app|decode|playback|runtime|gpui|tui)|ratatui|crossterm|openh264(-sys2)?|h264r-decoder|rusty_h265|oxideav-h266|rav2d|vp8-decoder|fabric_av1|fabric_vp9|symphonia-codec-[a-z0-9-]+'
           for crate in analyzer-cli analyzer-inputs analyzer-live; do
             check_deps "$crate" "$RECONSTRUCTION"
             check_deps "$crate" "$RECONSTRUCTION" --no-default-features
@@ -325,13 +325,15 @@ jobs:
           check_deps codec-h264 'openh264(-sys2)?|h264r-(decoder|common)|analyzer-[a-z-]+' --features decode
           cargo test -p codec-h264 --no-default-features
           cargo test -p codec-h264 --features decode
-          for crate in codec-prores codec-vp8 codec-vp9 codec-av1 codec-mp3 codec-ac3 codec-opus codec-aac codec-g711 codec-g722; do
+          check_deps codec-av2 'md-5|rav2d|analyzer-[a-z-]+' --no-default-features
+          check_deps codec-vvc 'oxideav-h266|analyzer-[a-z-]+' --no-default-features
+          for crate in codec-prores codec-vp8 codec-vp9 codec-av1 codec-av2 codec-vvc codec-mp3 codec-ac3 codec-opus codec-aac codec-g711 codec-g722; do
             check_deps "$crate" "$NATIVE_BACKENDS|analyzer-[a-z-]+" --features decode
             cargo test -p "$crate" --no-default-features
             cargo test -p "$crate" --features decode
           done
           for crate in yam_server ivf-formats id3-formats matroska-formats ogg-formats mp4-formats mpegts-formats mpegps-formats sip-formats onvif-formats analyzer-cli analyzer-inputs analyzer-live codec-h264 codec-hevc codec-vvc codec-prores codec-vp8 codec-vp9 codec-av1 codec-av2 codec-mp3 codec-ac3 codec-opus codec-aac codec-g711 codec-g722; do
-            check_deps "$crate" "$NATIVE_BACKENDS"
+            check_deps "$crate" "$NATIVE_BACKENDS|oxideav-h266|rav2d"
             graph=$(cargo tree -p "$crate" -e normal --prefix none --format '{p} {f}')
             while IFS= read -r line; do
               if [[ "$line" =~ ^codec-(h264|hevc|vvc|prores|vp[89]|av[12]|mp3|ac3|opus|aac|g711|g722)[[:space:]]v.*[[:space:],]decode([[:space:],]|$) ]]; then
@@ -339,6 +341,13 @@ jobs:
                 exit 1
               fi
             done <<< "$graph"
+          done
+          graph=$(cargo tree -p analyzer-cli --features deep-analysis -e normal --prefix none --format '{p}')
+          for decoder in oxideav-h266 rav2d; do
+            if [[ ! "$graph" =~ (^|[[:space:]])$decoder[[:space:]]v ]]; then
+              echo "Missing $decoder in yams-probe deep analysis"
+              exit 1
+            fi
           done
           check_deps analyzer-decode 'rusty_h265'
           check_deps codec-hevc 'md-5|analyzer-[a-z-]+' --no-default-features

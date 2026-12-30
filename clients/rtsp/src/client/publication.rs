@@ -6,7 +6,10 @@ use codec_common::{
     video::{VideoCodecCommon, VideoConfig, VideoFrameUnit, Vp8VideoConfig, Vp9VideoConfig},
 };
 use media_core::MediaFrame;
-use rtp_formats::payload_types::RtpVideoCodec;
+use rtp_adapter::RtpEgressTrackEngine;
+use rtp_formats::{codec::vvc::VvcSendMode, errors::RtpError, payload_types::RtpVideoCodec};
+use rtp_session::srtp::SrtpProfile;
+use sdp_formats::session::SDPMediaType;
 use tokio::{
     sync::mpsc,
     time::{Instant, timeout_at},
@@ -15,20 +18,86 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use super::session::{Media, MediaProgress};
 use crate::{
+    engine::RtspClientEngineConfig,
     errors::{RtspClientError, RtspClientResult},
-    sdp::RtspPublishTracks,
+    sdp::{RtspPresentationPlan, RtspPublishTracks},
 };
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn check_probe_limit(frames: usize, bytes: usize) -> RtspClientResult<()> {
+    if bytes > 8 * 1024 * 1024 || frames > 256 {
+        return Err(RtspClientError::PublicationProbeLimit { frames, bytes });
+    }
+    Ok(())
+}
 
 pub(super) struct Publication<'a> {
     pub(super) keyframe_requests: Option<mpsc::Sender<Option<String>>>,
     tracks: RtspPublishTracks,
     staged: VecDeque<MediaFrame>,
+    probe_deadline: Instant,
     input: &'a mut mpsc::Receiver<MediaFrame>,
 }
 
 impl Media for Publication<'_> {
     fn tracks(&self) -> Option<&RtspPublishTracks> {
         Some(&self.tracks)
+    }
+
+    async fn preflight_publish(
+        &mut self,
+        plan: &RtspPresentationPlan,
+        config: &RtspClientEngineConfig,
+    ) -> RtspClientResult<()> {
+        if config.vvc_send_mode == VvcSendMode::IN_ORDER
+            || !matches!(self.tracks.video, Some(VideoConfig::Vvc(_)))
+        {
+            return Ok(());
+        }
+        // Validate the declared OLS, sublayer ceiling and any promised
+        // inversion on the first AU before dialing. Retain all frames for
+        // RECORD under the original discovery deadline and memory budget.
+        let (index, track) = plan
+            .tracks
+            .iter()
+            .enumerate()
+            .find(|(_, track)| track.media_type == SDPMediaType::Video)
+            .ok_or(RtspClientError::NoSupportedMediaTracks)?;
+        let protection = track
+            .crypto
+            .as_ref()
+            .and_then(|c| SrtpProfile::from_sdes_suite(&c.suite));
+        let mut sender = RtpEgressTrackEngine::from_sdp(
+            config.base_local_ssrc.wrapping_add(index as u32),
+            &track.rtpmap,
+            track.fmtp.as_ref(),
+            config.media_mtu(protection),
+        )?;
+        let mut bytes = 0usize;
+        let mut index = 0;
+        loop {
+            if index == self.staged.len() {
+                let Ok(Some(frame)) = timeout_at(self.probe_deadline, self.input.recv()).await
+                else {
+                    return Err(RtpError::VvcConfiguration(
+                        "explicit VVC publication mode requires a first access unit",
+                    )
+                    .into());
+                };
+                check_probe_limit(index + 1, bytes.saturating_add(frame.retained_bytes()))?;
+                self.staged.push_back(frame);
+            }
+            let frame = &self.staged[index];
+            bytes = bytes.saturating_add(frame.retained_bytes());
+            index += 1;
+            if frame.is_video() {
+                sender.begin_frame(frame.clone())?;
+                if sender.has_pending() {
+                    return Ok(());
+                }
+            }
+        }
     }
 
     fn request_keyframe(&mut self) {
@@ -60,6 +129,7 @@ impl<'a> Publication<'a> {
             tracks,
             keyframe_requests: None,
             staged: VecDeque::new(),
+            probe_deadline: Instant::now() + PROBE_TIMEOUT,
             input,
         }
     }
@@ -72,7 +142,7 @@ impl<'a> Publication<'a> {
         let mut tracks = RtspPublishTracks::default();
         let mut expected_video = false;
         let mut expected_audio = false;
-        let total = Instant::now() + Duration::from_secs(5);
+        let total = Instant::now() + PROBE_TIMEOUT;
         let mut deadline = total;
         let mut staged_bytes = 0usize;
         loop {
@@ -83,12 +153,7 @@ impl<'a> Publication<'a> {
                 break;
             };
             staged_bytes = staged_bytes.saturating_add(frame.retained_bytes());
-            if staged_bytes > 8 * 1024 * 1024 || staged.len() >= 256 {
-                return Err(RtspClientError::PublicationProbeLimit {
-                    frames: staged.len() + 1,
-                    bytes: staged_bytes,
-                });
-            }
+            check_probe_limit(staged.len() + 1, staged_bytes)?;
             expected_video |= frame.is_video();
             expected_audio |= frame.is_audio();
             match &frame {
@@ -191,6 +256,7 @@ impl<'a> Publication<'a> {
         Ok(Self {
             tracks,
             staged,
+            probe_deadline: total,
             keyframe_requests: None,
             input: frames_rx,
         })

@@ -10,7 +10,7 @@ use std::{
 use codec_common::{
     FrameType,
     audio::AudioConfig,
-    video::{VideoCodecCommon, VideoFrameUnit},
+    video::{VideoCodecCommon, VideoConfig, VideoFrameUnit},
 };
 use media_core::MediaFrame as StreamMediaFrame;
 use mpegts_adapter::{
@@ -41,7 +41,9 @@ mod parameters;
 mod vvc;
 pub use crate::index::parameters::mpegts::{ParameterPes, ParameterPublication};
 pub use parameters::{index_parameter_pes, record_video_parameters};
-pub use vvc::{VvcIndex, VvcPesRecord, VvcRecord, VvcTransport, vvc_source};
+pub use vvc::{
+    VvcIdentity, VvcIndex, VvcPesRecord, VvcRecord, VvcTransport, vvc_config_source, vvc_source,
+};
 
 /// Local recovery may have consumed the next manifest number already.
 /// Only discontinuities in this video stream advance its reference epoch.
@@ -72,6 +74,7 @@ pub(crate) struct MpegTsRecords {
     pub(crate) parameters: crate::index::parameters::mpegts::TsParameters,
     parameter_units: imbl::HashMap<FrameId, Vec<MpegUnitSpec>>,
     pub(crate) vvc: imbl::HashMap<FrameId, VvcRecord>,
+    pub(crate) vvc_configs: imbl::HashMap<FrameId, VvcIdentity>,
     pub(crate) signaling_psi: imbl::HashMap<SignalingId, (Bytes, Vec<Range<usize>>)>,
 }
 
@@ -113,8 +116,7 @@ impl MpegTsRecords {
 fn project_metadata(configs: &ContainerConfigs, id: FrameId) -> Option<RecordMetadata> {
     if configs.mpegts.parameter_units.contains_key(&id) {
         return Some(RecordMetadata {
-            suppress_output: true,
-            untimed: true,
+            output: super::RecordOutput::Untimed,
             ..Default::default()
         });
     }
@@ -178,6 +180,57 @@ fn codec_kind_for_video(video: VideoCodecCommon) -> CodecKind {
         VideoCodecCommon::VVC => crate::codecs::VVC,
         other => CodecKind::Unknown(format!("{other:?}")),
     }
+}
+
+/// Every video configuration is a zero-byte announcement. Its timestamp
+/// belongs to the delivery timeline. Only the caller can supply a wire clock.
+fn push_video_config(
+    draft: &mut IngestDraft,
+    frame_id: FrameId,
+    track_id: TrackId,
+    config: &VideoConfig,
+    timestamp_ns: u64,
+    epoch: u64,
+    summary: String,
+) {
+    if let Some((width, height)) = config.dimensions()
+        && let Some(track) = draft.tracks.get_mut(track_id.0 as usize)
+    {
+        track.width = Some(width);
+        track.height = Some(height);
+    }
+    let timestamp_ms = (timestamp_ns / 1_000_000) as i64;
+    draft.frames.push(MediaFrame {
+        id: frame_id,
+        track_id,
+        index: draft.frames.len(),
+        kind: FrameKind::Config,
+        codec: codec_kind_for_video(VideoCodecCommon::from(config)),
+        dts_ms: timestamp_ms,
+        pts_ms: timestamp_ms,
+        cts_ms: 0,
+        duration_ms: None,
+        byte_range: 0..0,
+        payload_range: 0..0,
+        gop_index: 0,
+        sub_units: Vec::new(),
+        packet_ids: Vec::new(),
+        is_corrupted: false,
+        is_error_propagated: false,
+        summary,
+    });
+    draft.container_configs.mpegts.frames.insert(
+        frame_id,
+        MpegTsFrameRecord {
+            dts_ns: timestamp_ns,
+            pts_ns: timestamp_ns,
+            epoch,
+            config: None,
+            is_config: true,
+            projected_units: Vec::new(),
+            audio_fragments: None,
+        },
+    );
 }
 
 fn ensure_ts_track(
@@ -507,9 +560,12 @@ pub(crate) fn ingest_observed(
                     .filter_map(|seq| pkt_map.get(seq).copied())
                     .collect();
 
+                let is_vvc = df.is_vvc();
                 if !df.is_synthesized_config {
-                    let saw_pkt_disc = pid_disc_pending.remove(&df.pid.get());
-                    if df.after_discontinuity && !saw_pkt_disc {
+                    let saw_pkt_disc = pid_disc_pending.remove(&df.physical_pid.get());
+                    // A subset gap may recover on the base PID. Its packet
+                    // already advanced this clock. VvcIndex owns the video epoch.
+                    if df.after_discontinuity && !saw_pkt_disc && !is_vvc {
                         epoch = epoch.saturating_add(1);
                     }
                 }
@@ -518,7 +574,11 @@ pub(crate) fn ingest_observed(
                 let mut projected = Vec::new();
                 let mut audio_fragments = None;
 
-                if let Some(source) = df.vvc_source {
+                if is_vvc {
+                    let Some(config_generation) = df.vvc_config_generation else {
+                        fatal = Some(vvc::invalid_source());
+                        return;
+                    };
                     let tid = ensure_ts_track(
                         &mut draft,
                         &mut tracks,
@@ -527,25 +587,31 @@ pub(crate) fn ingest_observed(
                         crate::codecs::VVC,
                         format!("Video (VVC, PID 0x{:04x})", df.pid.get()),
                     );
-                    let origin = VvcTransport {
-                        media: &df.frame,
-                        packet_ids,
+                    let identity = VvcIdentity {
+                        pid: df.pid.get(),
+                        physical_pid: df.physical_pid.get(),
+                        config_generation,
                         discontinuity_sequence: None,
                         after_discontinuity: df.after_discontinuity,
-                        pid: df.pid.get(),
-                        pts_ticks_rel: df.pts_ticks_rel,
-                        dts_ticks_rel: df.dts_ticks_rel,
-                        packet_seqs: &df.packet_seqs,
-                        framed_slices: &df.framed_slices,
-                        source: *source,
                     };
-                    if let Err(error) = vvc.index(
-                        &mut draft,
-                        tid,
-                        latest_video_cfg.get(&tid).copied(),
-                        origin,
-                        &read,
-                    ) {
+                    let result = if let Some(source) = df.vvc_source {
+                        let origin = VvcTransport {
+                            media: &df.frame,
+                            packet_ids,
+                            identity,
+                            pts_ticks_rel: df.pts_ticks_rel,
+                            dts_ticks_rel: df.dts_ticks_rel,
+                            packet_seqs: &df.packet_seqs,
+                            framed_slices: &df.framed_slices,
+                            source: *source,
+                        };
+                        vvc.index(&mut draft, tid, origin, &read)
+                    } else {
+                        vvc.index_configuration(
+                            &mut draft, tid, &df.frame, packet_ids, identity, &read,
+                        )
+                    };
+                    if let Err(error) = result {
                         fatal = Some(error);
                     }
                     return;
@@ -554,10 +620,7 @@ pub(crate) fn ingest_observed(
                 match df.frame {
                     StreamMediaFrame::VideoConfig { config, .. } => {
                         let codec_common = VideoCodecCommon::from(config.as_ref());
-                        if !matches!(
-                            codec_common,
-                            VideoCodecCommon::AVC | VideoCodecCommon::HEVC | VideoCodecCommon::VVC
-                        ) {
+                        if !matches!(codec_common, VideoCodecCommon::AVC | VideoCodecCommon::HEVC) {
                             return;
                         }
                         let codec = codec_kind_for_video(codec_common);
@@ -569,11 +632,6 @@ pub(crate) fn ingest_observed(
                             codec.clone(),
                             format!("Video ({}, PID 0x{:04x})", codec.short_name(), df.pid.get()),
                         );
-                        if let Some((width, height)) = config.dimensions() {
-                            let track = &mut draft.tracks[tid.0 as usize];
-                            track.width = Some(width);
-                            track.height = Some(height);
-                        }
                         latest_video_cfg.insert(tid, frame_id);
                         if let Some(publication) =
                             ParameterPublication::from_config(frame_id, &config)
@@ -589,49 +647,22 @@ pub(crate) fn ingest_observed(
                                     .publish(tid, publication);
                             }
                         }
-                        let epoch = if codec_common == VideoCodecCommon::VVC {
-                            vvc::register_track(&mut draft, tid);
-                            vvc.epoch_for(tid, df.pid.get(), None, df.after_discontinuity)
-                        } else {
-                            draft
-                                .frame_times
-                                .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
-                            draft.container_configs.mpegts.parameters.epoch(tid)
-                        };
-                        draft.frames.push(MediaFrame {
-                            id: frame_id,
-                            track_id: tid,
-                            index: draft.frames.len(),
-                            kind: FrameKind::Config,
-                            codec,
-                            dts_ms,
-                            pts_ms,
-                            cts_ms: 0,
-                            duration_ms: None,
-                            byte_range: 0..0,
-                            payload_range: 0..0,
-                            gop_index: 0,
-                            sub_units: Vec::new(),
-                            packet_ids: Vec::new(),
-                            is_corrupted: false,
-                            is_error_propagated: false,
-                            summary: format!(
+                        draft
+                            .frame_times
+                            .insert(frame_id, frame_time_90k(df.pts_ticks_rel));
+                        let video_epoch = draft.container_configs.mpegts.parameters.epoch(tid);
+                        push_video_config(
+                            &mut draft,
+                            frame_id,
+                            tid,
+                            &config,
+                            dts_ns,
+                            video_epoch,
+                            format!(
                                 "{} Sequence Config (PID 0x{:04x})",
                                 codec_common_label(codec_common),
                                 df.pid.get()
                             ),
-                        });
-                        draft.container_configs.mpegts.frames.insert(
-                            frame_id,
-                            MpegTsFrameRecord {
-                                dts_ns,
-                                pts_ns,
-                                epoch,
-                                config: None,
-                                is_config: true,
-                                projected_units: Vec::new(),
-                                audio_fragments: None,
-                            },
                         );
                         super::link_packets(&mut draft, frame_id, packet_ids);
                     }
@@ -955,14 +986,22 @@ pub fn index_delivered_ts_frame<F>(
 where
     F: Fn(Range<usize>) -> AnalyzerResult<Bytes>,
 {
-    if let StreamMediaFrame::Video {
-        frame_info,
-        payload,
-    } = &media
-        && (frame_info.codec_id == VideoCodecCommon::VVC
-            || matches!(payload, VideoFrameUnit::Vvc { .. }))
-    {
-        return Err(vvc::invalid_source());
+    // VVC requires the demuxer's exact AU source or configuration identity.
+    match &media {
+        StreamMediaFrame::Video {
+            frame_info,
+            payload,
+        } if frame_info.codec_id == VideoCodecCommon::VVC
+            || matches!(payload, VideoFrameUnit::Vvc { .. }) =>
+        {
+            return Err(vvc::invalid_source());
+        }
+        StreamMediaFrame::VideoConfig { config, .. }
+            if matches!(config.as_ref(), VideoConfig::Vvc(_)) =>
+        {
+            return Err(vvc::invalid_source());
+        }
+        _ => {}
     }
     let dts_ns = media.get_decode_timestamp_ns();
     let pts_ns = media.get_presentation_timestamp_ns();
@@ -981,15 +1020,7 @@ where
     let mut assembling_pes_hdr = false;
     const MAX_PES_HEADER_BYTES: usize = 9 + u8::MAX as usize;
 
-    // A synthesized configuration has no independent PES or wire clock.
-    let vvc_config = matches!(&media, StreamMediaFrame::VideoConfig { config, .. }
-        if VideoCodecCommon::from(config.as_ref()) == VideoCodecCommon::VVC);
-    let wire_packets = if vvc_config {
-        &[][..]
-    } else {
-        packet_ids.as_slice()
-    };
-    for &pkt_id in wire_packets {
+    for &pkt_id in &packet_ids {
         let Some(pkt) = draft.packets.get(pkt_id.0 as usize) else {
             continue;
         };
@@ -1071,54 +1102,21 @@ where
     let mut sub_ids = Vec::new();
     let mut projected = Vec::new();
     let mut audio_fragments = None;
-    if vvc_config {
-        vvc::register_track(draft, track_id);
-    } else {
-        draft
-            .frame_times
-            .insert(frame_id, frame_time_90k(pts_ticks));
-    }
+    draft
+        .frame_times
+        .insert(frame_id, frame_time_90k(pts_ticks));
 
     let kind = match media {
         StreamMediaFrame::VideoConfig { config, .. } => {
             let codec_common = VideoCodecCommon::from(config.as_ref());
-            let codec = codec_kind_for_video(codec_common);
-            if let Some((width, height)) = config.dimensions()
-                && let Some(track) = draft.tracks.get_mut(track_id.0 as usize)
-            {
-                track.width = Some(width);
-                track.height = Some(height);
-            }
-            draft.frames.push(MediaFrame {
-                id: frame_id,
-                track_id,
-                index: draft.frames.len(),
-                kind: FrameKind::Config,
-                codec,
-                dts_ms,
-                pts_ms,
-                cts_ms: 0,
-                duration_ms: None,
-                byte_range: 0..0,
-                payload_range: 0..0,
-                gop_index: 0,
-                sub_units: Vec::new(),
-                packet_ids: Vec::new(),
-                is_corrupted: false,
-                is_error_propagated: false,
-                summary: format!("{} Sequence Config", codec_common_label(codec_common)),
-            });
-            draft.container_configs.mpegts.frames.insert(
+            push_video_config(
+                draft,
                 frame_id,
-                MpegTsFrameRecord {
-                    dts_ns,
-                    pts_ns,
-                    epoch,
-                    config: None,
-                    is_config: true,
-                    projected_units: Vec::new(),
-                    audio_fragments: None,
-                },
+                track_id,
+                &config,
+                dts_ns,
+                epoch,
+                format!("{} Sequence Config", codec_common_label(codec_common)),
             );
             draft
                 .container_configs

@@ -1,8 +1,8 @@
 //! One selection and description state for indexed files and both streaming readers.
 mod inventory;
 pub use inventory::{
-    DescriptionParameters, InbandConfigOutcome, InterpretedSample, ParameterChange,
-    ParameterSnapshot, SampleInterpreter, SampleParameters,
+    Av2SampleProjection, DescriptionParameters, InbandConfigOutcome, InterpretedSample,
+    ParameterChange, ParameterSnapshot, SampleInterpreter, SampleParameters,
 };
 
 use std::{
@@ -12,11 +12,15 @@ use std::{
 };
 
 use bytes::Bytes;
+use codec_av2::assembly::Av2TemporalUnit;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
     errors::CodecCommonError,
-    video::{InbandParameterSets, ParameterEvent, VideoCodecCommon, VideoConfig, VideoFrameInfo},
+    video::{
+        InbandParameterSets, ParameterEvent, VideoCodecCommon, VideoConfig, VideoFrameInfo,
+        VideoFrameUnit,
+    },
 };
 use media_core::{
     MediaFrame,
@@ -33,8 +37,8 @@ use wire_codec::{NaluPackaging, WireDecode};
 use yams_diagnostics::{Diagnostic, DiagnosticReport, ResultExt, frame};
 
 use super::{
-    Ac3BitrateCorrection, DemuxDiagnostics, MAX_IN_MEMORY_BOX_BYTES, Mp4DemuxConfig, Mp4FileInfo,
-    SkippedTrack, SkippedTracks,
+    Ac3BitrateCorrection, DemuxDiagnostics, FileProfile, MAX_IN_MEMORY_BOX_BYTES, Mp4DemuxConfig,
+    Mp4FileInfo, SkippedTrack, SkippedTracks,
 };
 use crate::{
     cenc::{CencKey, CencKeyRing, CencTrackInfo, decrypt_sample},
@@ -54,13 +58,27 @@ use crate::{
     },
 };
 
-/// Inputs specific to the reader. Only the inventory interpreter stages
-/// parameter evidence, in a local slot discarded on any sample failure.
+/// Only inventory may keep a valid bitstream with a visual mismatch.
+/// Both observations are staged locally and discarded on any sample failure.
+#[derive(Default)]
+struct SampleEvidence {
+    visual_error: Option<Box<Mp4AdapterError>>,
+    parameters: Option<SampleParameters>,
+}
+
 #[derive(Default)]
 struct SampleContext<'a> {
     from_fragment: bool,
     senc_entry: Option<&'a SampleEncryptionEntry>,
-    parameter_output: Option<&'a mut Option<SampleParameters>>,
+    inspection: Option<&'a mut SampleEvidence>,
+}
+
+// A decoder can be replaced after loss or a change of description.
+// The transport binding belongs to the whole initialized track.
+#[derive(Clone, Copy, Default)]
+struct Av2TrackBinding {
+    constraint: crate::av2::SequenceConstraint,
+    xlayer_id: Option<u8>,
 }
 
 // Description tables are shared with a pending fragment. Confirming the first
@@ -79,9 +97,12 @@ struct SelectedTrack {
     needs_configuration: bool,
     generation: u64,
     records: Arc<[Option<SourceSpan>]>,
-    inband_config: Option<Arc<VideoConfig>>,
+    record_base: u64,
+    effective_video: Option<Arc<VideoConfig>>,
     parameters: Option<InbandParameterSets>,
-    edit: Option<PresentationEdit>,
+    av2: Option<Box<crate::av2::TransportDecoder>>,
+    av2_binding: Av2TrackBinding,
+    edit: Result<Option<PresentationEdit>, crate::timeline::MediaEditError>,
     frag: TrackFragmentDefaults,
 }
 
@@ -131,10 +152,18 @@ fn record_spans(trak: &TrackBox, payload: &[u8], header_size: u64) -> Arc<[Optio
 }
 
 impl SelectedTrack {
+    fn edit_end_ns(&self) -> Option<i128> {
+        match self.edit {
+            Ok(Some(edit)) => edit.end_ns,
+            Ok(None) | Err(_) => None,
+        }
+    }
+
     fn new(
         moov: &MovieBox,
         trak: &TrackBox,
         descriptions: Vec<(DecodedTrackConfig, Option<CencTrackInfo>, Option<CencKey>)>,
+        av2_constraint: crate::av2::SequenceConstraint,
         fallback_constant_iv: Option<[u8; 16]>,
         read_sample_tables: bool,
     ) -> Mp4AdapterResult<Self> {
@@ -159,7 +188,7 @@ impl SelectedTrack {
         } else {
             None
         };
-        Ok(Self::from_entries(
+        let mut state = Self::from_entries(
             moov,
             trak,
             frag,
@@ -169,7 +198,19 @@ impl SelectedTrack {
             keys,
             fallback_constant_iv,
             stbl_senc,
-        ))
+        );
+        // A delivery path cannot express a series of cuts as one PCM trim.
+        // The inventory path keeps the same error with the physical samples.
+        if trak.mdia.hdlr.handler_type == HandlerType::Audio
+            && let Err(error) = state.edit
+        {
+            return Err(Mp4AdapterError::InvalidSampleTable(format!(
+                "track {} audio edit. {error}",
+                trak.tkhd.track_id
+            )));
+        }
+        state.av2_binding.constraint = av2_constraint;
+        Ok(state)
     }
 
     fn new_subtitle(
@@ -219,15 +260,14 @@ impl SelectedTrack {
         fallback_constant_iv: Option<[u8; 16]>,
         stbl_senc: Option<Arc<[SampleEncryptionEntry]>>,
     ) -> Self {
-        let edit = frag
-            .next_dts_ticks
-            .and_then(|ticks| PresentationEdit::from_track(trak, moov.mvhd.timescale, ticks));
-        // No synthesized startup header until the first sample has proved
-        // the MPEG layer or verified the syncframes against dac3 or dec3.
+        let edit = PresentationEdit::from_track(trak, moov.mvhd.timescale, frag.next_dts_ticks);
+        // AV2 selects parameter sets at the frame header. MPEG audio and
+        // AC-3 also need a sample before they can publish a configuration.
         let needs_configuration = matches!(
             descriptions.get(initial_slot).and_then(Option::as_ref),
             Some(
-                DecodedTrackConfig::MpegAudio { .. }
+                DecodedTrackConfig::Av2 { .. }
+                    | DecodedTrackConfig::MpegAudio { .. }
                     | DecodedTrackConfig::Audio {
                         codec: AudioCodecCommon::AC3 | AudioCodecCommon::EAC3,
                         ..
@@ -246,8 +286,11 @@ impl SelectedTrack {
             needs_configuration,
             generation: 0,
             records: Arc::default(),
-            inband_config: None,
+            record_base: 0,
+            effective_video: None,
             parameters: None,
+            av2: None,
+            av2_binding: Default::default(),
             edit,
             frag,
         }
@@ -273,7 +316,13 @@ impl SelectedTrack {
     }
 
     fn config_source(&self) -> Option<SampleSource> {
-        let payload = if self.inband_config.is_some()
+        let in_band = match self.effective_video.as_deref() {
+            Some(VideoConfig::Av2(config)) => {
+                !config.sequence_is_external() || config.multi_frame().is_some()
+            }
+            other => other.is_some(),
+        };
+        let payload = if in_band
             || matches!(
                 self.description(),
                 DecodedTrackConfig::Audio {
@@ -292,7 +341,17 @@ impl SelectedTrack {
         match self.description() {
             DecodedTrackConfig::Video { config, .. } => MediaFrame::VideoConfig {
                 timestamp_nano,
-                config: Box::new(self.inband_config.as_deref().unwrap_or(config).clone()),
+                config: Box::new(self.effective_video.as_deref().unwrap_or(config).clone()),
+                layer_id: None,
+            },
+            DecodedTrackConfig::Av2 { .. } => MediaFrame::VideoConfig {
+                timestamp_nano,
+                config: Box::new(
+                    self.effective_video
+                        .as_deref()
+                        .expect("AV2 configuration activated by a sample")
+                        .clone(),
+                ),
                 layer_id: None,
             },
             DecodedTrackConfig::Audio { config, format, .. } => MediaFrame::AudioConfig {
@@ -432,6 +491,13 @@ impl SelectedTrack {
         Ok(())
     }
 
+    fn invalidate(&mut self) {
+        self.needs_configuration = true;
+        self.effective_video = None;
+        self.parameters = None;
+        self.av2 = None;
+    }
+
     fn build_frame(
         &mut self,
         mut raw: Bytes,
@@ -510,8 +576,118 @@ impl SelectedTrack {
                 self.frag.track_id, sample.sample_description_index
             ))
         })?;
+        let video_timestamp = |pts_ns| {
+            // Do not carry a clipped timestamp into a new timeline.
+            let duration = if sample.dts_ns >= 0 && sample.pts_ns >= 0 {
+                crate::timeline::video_duration_ns(sample.clock)
+            } else {
+                None
+            };
+            MediaFrameTimestamp::new(pts_ns, dts_ns).with_decode_duration_ns(duration)
+        };
         let mut emit_config = changed && !matches!(desc, DecodedTrackConfig::Subtitle { .. });
+        let mut binding = self.av2_binding;
         let frames = match desc {
+            DecodedTrackConfig::Av2 {
+                config,
+                pixi,
+                content,
+                has_nclx,
+                has_direct_properties,
+                width,
+                height,
+                ..
+            } => {
+                let pts_ns = u64::try_from(sample.pts_ns.max(0)).map_err(|_| {
+                    Mp4AdapterError::InvalidSampleTable("sample PTS exceeds u64 nanoseconds".into())
+                })?;
+                let decode = || -> Mp4AdapterResult<_> {
+                    if changed || self.av2.is_none() {
+                        let offset = if config.first_obu_offset().is_some() {
+                            self.records
+                                .get(slot)
+                                .copied()
+                                .flatten()
+                                .and_then(|location| self.record_base.checked_add(location.offset))
+                                .ok_or_else(|| {
+                                    Mp4AdapterError::InvalidSampleTable(
+                                        "cannot locate the selected av2C in its initialization"
+                                            .into(),
+                                    )
+                                })?
+                        } else {
+                            0
+                        };
+                        self.av2 =
+                            Some(Box::new(crate::av2::TransportDecoder::new(config, offset)?));
+                    }
+                    let stream = self.av2.as_deref_mut().expect("AV2 description bound");
+                    let unit = stream.decode(config, sample.file_offset, raw)?;
+                    if *has_direct_properties {
+                        stream.check_direct(&unit, pixi.as_ref())?;
+                    }
+                    // Inspection keeps the raw clock and TU together for the
+                    // same validation as file-only descriptions in the analyzer.
+                    if context.inspection.is_none() {
+                        crate::av2::validate_av2_sample_clock(&unit, sample.clock)?;
+                        let x = unit.frames()[0].header().xlayer_id();
+                        if binding.xlayer_id.replace(x).is_some_and(|old| old != x) {
+                            return Err(Mp4AdapterError::VideoConfigurationChanged);
+                        }
+                    }
+                    if let Err(error) =
+                        crate::track::validate_av2_sample_dimensions(&unit, *width, *height)
+                    {
+                        let Some(evidence) = context.inspection else {
+                            return Err(error);
+                        };
+                        evidence.visual_error = Some(Box::new(error));
+                    }
+                    let unit = crate::av2::apply_content(unit, *content, *has_nclx)?;
+                    // §3.3.5 also covers a zero trex default with no trun
+                    // override. The non-sync bit is clear in that case.
+                    if matches!(binding.constraint, crate::av2::SequenceConstraint::Cmaf(_))
+                        && ((changed && !unit.is_closed_random_access())
+                            || sample.is_sync != unit.is_closed_random_access())
+                    {
+                        return Err(Mp4AdapterError::Av2SyncMismatch);
+                    }
+                    binding
+                        .constraint
+                        .observe(unit.obus().iter().map(|record| &record.obu))?;
+                    Ok(unit)
+                };
+                let unit = decode().ctx(Mp4AdapterError::DecodeVideoSample, |e| {
+                    frame!(
+                        "mp4.decode_sample",
+                        track_id = self.frag.track_id,
+                        description_index = sample.sample_description_index,
+                        codec = VideoCodecCommon::AV2.get_codec_name(),
+                        file_offset = sample.file_offset,
+                        bytes = sample.size,
+                        timescale = sample.clock.timescale.get(),
+                        dts_ticks = sample.clock.dts,
+                        composition_offset = sample.clock.composition_offset
+                    )
+                    .with_reason(e.diagnostic())
+                })?;
+                emit_config = self.activate_av2(&unit, changed)?;
+                let frame_type = if unit.is_closed_random_access() {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                };
+                vec![MediaFrame::Video {
+                    frame_info: VideoFrameInfo::new(
+                        VideoCodecCommon::AV2,
+                        frame_type,
+                        video_timestamp(pts_ns),
+                    ),
+                    payload: VideoFrameUnit::Av2 {
+                        unit: Box::new(unit),
+                    },
+                }]
+            }
             DecodedTrackConfig::Video {
                 codec,
                 config,
@@ -546,12 +722,13 @@ impl SelectedTrack {
                 )
                 .ctx(Mp4AdapterError::DecodeVideoSample, sample_context)?;
                 if changed {
-                    self.inband_config = None;
+                    self.effective_video = None;
                     self.parameters = None;
+                    self.av2 = None;
                 }
                 if *inband_parameter_sets {
-                    let mut output = context.parameter_output.map(|slot| {
-                        slot.insert(SampleParameters {
+                    let mut output = context.inspection.map(|evidence| {
+                        evidence.parameters.insert(SampleParameters {
                             reset: changed,
                             ..Default::default()
                         })
@@ -571,14 +748,14 @@ impl SelectedTrack {
                             .ctx(Mp4AdapterError::DecodeVideoSample, sample_context)?
                     {
                         let outcome = if self
-                            .inband_config
+                            .effective_video
                             .as_deref()
                             .unwrap_or(config)
                             .same_decoder_config(&updated)
                         {
                             InbandConfigOutcome::Unchanged
                         } else {
-                            self.inband_config = Some(Arc::new(updated));
+                            self.effective_video = Some(Arc::new(updated));
                             emit_config = true;
                             InbandConfigOutcome::Published
                         };
@@ -596,11 +773,7 @@ impl SelectedTrack {
                     FrameType::CodedFrames
                 };
                 vec![MediaFrame::Video {
-                    frame_info: VideoFrameInfo::new(
-                        *codec,
-                        frame_type,
-                        MediaFrameTimestamp::new(pts_ns, dts_ns),
-                    ),
+                    frame_info: VideoFrameInfo::new(*codec, frame_type, video_timestamp(pts_ns)),
                     payload: unit,
                 }]
             }
@@ -617,7 +790,8 @@ impl SelectedTrack {
                 // This hint belongs to the first encoded packet only. A
                 // receiver joining at a later tfdt must not skip it again.
                 if sample.dts_ns == self.frag.edit_shift_ns + timeline_shift_ns
-                    && let Some(edit) = self.edit.and_then(|e| e.for_audio(*codec))
+                    && let Ok(Some(edit)) = self.edit
+                    && let Some(edit) = edit.for_audio(*codec)
                 {
                     frame_info.presentation = edit.audio(format.sample_rate.as_hz())?;
                 }
@@ -682,6 +856,30 @@ impl SelectedTrack {
                 }],
             },
         };
+        let config = self.finish_description(slot, emit_config, dts_ns)?;
+        self.av2_binding = binding;
+        Ok((config, frames))
+    }
+
+    fn activate_av2(&mut self, unit: &Av2TemporalUnit, changed: bool) -> Mp4AdapterResult<bool> {
+        let activated = crate::av2::active(unit)?;
+        let emit = changed
+            || !matches!(self.effective_video.as_deref(),
+                Some(VideoConfig::Av2(previous)) if previous.same_decoder_config(activated)
+            );
+        if emit {
+            self.effective_video = Some(Arc::new(VideoConfig::from(activated.clone())));
+        }
+        self.parameters = None;
+        Ok(emit)
+    }
+
+    fn finish_description(
+        &mut self,
+        slot: usize,
+        emit_config: bool,
+        dts_ns: u64,
+    ) -> Mp4AdapterResult<Option<MediaFrame>> {
         if emit_config {
             self.generation = self.generation.checked_add(1).ok_or_else(|| {
                 Mp4AdapterError::InvalidSampleTable("configuration generation overflow".into())
@@ -689,7 +887,7 @@ impl SelectedTrack {
         }
         self.active_slot = slot;
         self.needs_configuration = false;
-        Ok((emit_config.then(|| self.config_frame(dts_ns)), frames))
+        Ok(emit_config.then(|| self.config_frame(dts_ns)))
     }
 }
 
@@ -717,6 +915,37 @@ struct TrackSelection {
 }
 
 impl TrackSelection {
+    // HTTP has already checked the selected AV2 track against the file and,
+    // when present, its manifest. A fragment cannot negotiate a replacement.
+    fn check_av2_reselection(
+        &mut self,
+        restrictions: &HashMap<u32, FourCC>,
+    ) -> Mp4AdapterResult<()> {
+        let Some(active) = &mut self.active else {
+            return Ok(());
+        };
+        let track_id = active.frag.track_id;
+        let av2 =
+            |track: &SelectedTrack| matches!(track.description(), DecodedTrackConfig::Av2 { .. });
+        if let Some(&group) = restrictions.get(&track_id)
+            && (av2(active)
+                || self
+                    .alternates
+                    .iter()
+                    .find(|track| !restrictions.contains_key(&track.frag.track_id))
+                    .is_some_and(av2))
+        {
+            active.frag.unsupported_essential_group.get_or_insert(group);
+        }
+        if let Some(grouping_type) = active.frag.unsupported_essential_group {
+            return Err(Mp4AdapterError::UnsupportedEssentialGroup {
+                track_id,
+                grouping_type,
+            });
+        }
+        Ok(())
+    }
+
     fn exclude(&mut self, restrictions: &HashMap<u32, FourCC>) -> Option<(u32, FourCC)> {
         // A restriction on a pending alternative outlives the moof that declared it.
         self.alternates
@@ -737,6 +966,7 @@ impl TrackSelection {
 pub(crate) struct DemuxTracks {
     skipped_tracks: Option<Arc<SkippedTracks>>,
     video: TrackSelection,
+    av2_selection_bound: bool,
     audio: TrackSelection,
     subtitle: Option<SelectedTrack>,
     all_trex: Arc<[TrackExtendsBox]>,
@@ -753,6 +983,10 @@ pub(crate) struct IndexedTracks {
 }
 
 impl DemuxTracks {
+    pub(crate) fn bind_av2_selection(&mut self) {
+        self.av2_selection_bound = true;
+    }
+
     /// Use actual timestamps where available. A selected track may have its
     /// own initialization or arrive in a later moof, so reserve its declared
     /// decoder preroll until its first sample is known.
@@ -818,6 +1052,15 @@ impl DemuxTracks {
     pub(crate) fn reset_timeline(&mut self) {
         self.timeline_shift_ns = None;
         self.timeline_committed = false;
+        self.invalidate_av2();
+    }
+
+    pub(crate) fn invalidate_av2(&mut self) {
+        if let Some(track) = self.video.active.as_mut()
+            && track.av2.is_some()
+        {
+            track.invalidate();
+        }
     }
 
     pub(crate) fn pair_uncommitted(&mut self, peer: &mut Self) {
@@ -847,26 +1090,25 @@ impl DemuxTracks {
     fn select(
         moov: &MovieBox,
         config: &Mp4DemuxConfig,
+        playback: FileProfile,
         layout: SampleLayout,
     ) -> Mp4AdapterResult<(Self, Vec<SkippedTrack>)> {
         let mut failures = TrackFailures::default();
-        let mut select = |include, handler, id, label| {
+        let mut select = |include, handler, id| {
             if !include {
                 return Ok(TrackSelection::default());
             }
-            select_track(moov, handler, id, label, layout, config, &mut failures)
+            select_track(moov, handler, id, playback, layout, config, &mut failures)
         };
         let video = select(
             config.include_video,
             HandlerType::Video,
             config.video_track_id,
-            "video",
         )?;
         let audio = select(
             config.include_audio,
             HandlerType::Audio,
             config.audio_track_id,
-            "audio",
         )?;
         let subtitle = if config.include_subtitles {
             select_subtitle_track(moov, layout.reads_tables(), &mut failures)?
@@ -887,6 +1129,7 @@ impl DemuxTracks {
             Self {
                 skipped_tracks,
                 video,
+                av2_selection_bound: false,
                 audio,
                 subtitle,
                 all_trex: moov
@@ -906,7 +1149,7 @@ impl DemuxTracks {
     pub(crate) fn open_indexed(
         moov: &MovieBox,
         config: &Mp4DemuxConfig,
-        major_brand: Option<String>,
+        profile: FileProfile,
         is_fragmented: bool,
         file_len: Option<u64>,
         mut read_audio: impl FnMut(u32, IndexedSample) -> Mp4AdapterResult<Option<Bytes>>,
@@ -916,7 +1159,7 @@ impl DemuxTracks {
         } else {
             SampleLayout::Flat
         };
-        let (mut tracks, skipped) = Self::select(moov, config, layout)?;
+        let (mut tracks, skipped) = Self::select(moov, config, profile, layout)?;
         let [video, audio] = [&tracks.video, &tracks.audio].map(|selection| {
             selection.active.as_ref().map(|selected| {
                 moov.tracks
@@ -984,7 +1227,7 @@ impl DemuxTracks {
         }
         let (file_info, startup_frames) = tracks.startup(
             moov,
-            major_brand,
+            profile.major_brand(),
             is_fragmented,
             skipped,
             &video_samples,
@@ -1022,7 +1265,7 @@ impl DemuxTracks {
     pub(crate) fn open_stream(
         moov: &MovieBox,
         config: &Mp4DemuxConfig,
-        major_brand: Option<String>,
+        playback: FileProfile,
     ) -> Mp4AdapterResult<(Self, Mp4FileInfo, Vec<MediaFrame>)> {
         if moov
             .tracks
@@ -1037,8 +1280,9 @@ impl DemuxTracks {
                 },
             });
         }
-        let (tracks, skipped) = Self::select(moov, config, SampleLayout::FragmentStream)?;
-        let (file_info, frames) = tracks.startup(moov, major_brand, true, skipped, &[], &[])?;
+        let (tracks, skipped) = Self::select(moov, config, playback, SampleLayout::FragmentStream)?;
+        let (file_info, frames) =
+            tracks.startup(moov, playback.major_brand(), true, skipped, &[], &[])?;
         Ok((tracks, file_info, frames))
     }
 
@@ -1118,7 +1362,13 @@ impl DemuxTracks {
 
     /// Capture the decoder bytes while the zero-copy moov parse is still alive.
     /// Ranges, never a second copy of the box, survive in the track state.
-    pub(crate) fn bind_records(&mut self, moov: &MovieBox, payload: &[u8], header_size: u64) {
+    pub(crate) fn bind_records(
+        &mut self,
+        moov: &MovieBox,
+        payload: &[u8],
+        box_start: u64,
+        header_size: u64,
+    ) {
         let mut tracks: HashMap<_, _> = self
             .video
             .active
@@ -1131,6 +1381,7 @@ impl DemuxTracks {
         for trak in &moov.tracks {
             if let Some(track) = tracks.remove(&trak.tkhd.track_id) {
                 track.records = record_spans(trak, payload, header_size);
+                track.record_base = box_start;
             }
         }
     }
@@ -1219,7 +1470,7 @@ impl DemuxTracks {
         if !info.declared_duration {
             let mut end = fs.sample.pts_ns - self.timeline_shift_ns.unwrap_or_default()
                 + i128::from(fs.sample.duration_ns);
-            if let Some(limit) = self.selected(fs.kind).edit.and_then(|e| e.end_ns) {
+            if let Some(limit) = self.selected(fs.kind).edit_end_ns() {
                 end = end.min(limit);
             }
             if let Ok(end) = u64::try_from(end) {
@@ -1258,16 +1509,22 @@ impl DemuxTracks {
             FragmentTrackKind::Subtitle => (self.subtitle.as_mut(), None),
         };
         let track = track.expect("only selected tracks produce samples");
-        let frames = track.build_frame(
-            raw,
-            fs.sample,
-            self.timeline_shift_ns.unwrap_or_default(),
-            SampleContext {
-                from_fragment,
-                senc_entry,
-                parameter_output: None,
-            },
-        )?;
+        let frames = track
+            .build_frame(
+                raw,
+                fs.sample,
+                self.timeline_shift_ns.unwrap_or_default(),
+                SampleContext {
+                    from_fragment,
+                    senc_entry,
+                    inspection: None,
+                },
+            )
+            .inspect_err(|_| {
+                if track.av2.is_some() {
+                    track.invalidate();
+                }
+            })?;
         if let Some(alternates) = alternates
             && !alternates.is_empty()
         {
@@ -1290,6 +1547,9 @@ impl DemuxTracks {
         let mut restrictions = HashMap::new();
         for (id, group) in essential_groups(moof) {
             restrictions.entry(id).or_insert(group);
+        }
+        if self.av2_selection_bound {
+            self.video.check_av2_reselection(&restrictions)?;
         }
         if restrictions.is_empty() {
             return Ok(());
@@ -1609,6 +1869,16 @@ fn decode_description(
         (None, None, None)
     };
     let target = effective_entry.as_ref().unwrap_or(entry);
+    if cenc_info.is_some()
+        && matches!(
+            target,
+            SampleEntry::Av2 { .. } | SampleEntry::PreservedAv2(_)
+        )
+    {
+        return Err(Mp4AdapterError::UnsupportedCodec(
+            "encrypted AV2 track".into(),
+        ));
+    }
     let decoded = match decode_sample_entry(target) {
         Err(
             error @ (Mp4AdapterError::UnsupportedAudioObjectType { .. }
@@ -1808,20 +2078,59 @@ fn select_track(
     moov: &MovieBox,
     desired_handler: HandlerType,
     explicit_id: Option<u32>,
-    label: &'static str,
+    playback: FileProfile,
     layout: SampleLayout,
     config: &Mp4DemuxConfig,
     failures: &mut TrackFailures,
 ) -> Mp4AdapterResult<TrackSelection> {
     let tracks = &moov.tracks;
+    let label = if desired_handler == HandlerType::Video {
+        "video"
+    } else {
+        "audio"
+    };
     let read_sample_tables = layout.reads_tables();
-    let decode = |trak: &TrackBox| {
+    let alpha = (desired_handler == HandlerType::Video).then(|| moov.av2_alpha());
+    let decode = |slot: usize, trak: &TrackBox| {
         let entries = match unsupported_essential_group(&trak.mdia.minf.stbl.sgpd) {
             Some(grouping_type) => Err(Mp4AdapterError::UnsupportedEssentialGroup {
                 track_id: trak.tkhd.track_id,
                 grouping_type,
             }),
-            None => decode_track_stsd_entries(trak, desired_handler, &config.cenc_keys),
+            None if alpha.as_ref().and_then(|a| a.get(slot)).is_some() => {
+                Err(Mp4AdapterError::UnsupportedCodec(
+                    "AV2 alpha requires a verified colour and auxiliary track pair".into(),
+                ))
+            }
+            None => decode_track_stsd_entries(trak, desired_handler, &config.cenc_keys).and_then(
+                |descriptions| {
+                    let mut constraint = crate::av2::SequenceConstraint::Ordinary;
+                    if descriptions
+                        .iter()
+                        .any(|(d, _, _)| matches!(d, DecodedTrackConfig::Av2 { .. }))
+                    {
+                        if !playback.av2 {
+                            return Err(Mp4AdapterError::MissingAv2Brand);
+                        }
+                        if playback.cmaf {
+                            constraint = crate::av2::SequenceConstraint::Cmaf(None);
+                            for (description, _, _) in &descriptions {
+                                let DecodedTrackConfig::Av2 { config, .. } = description else {
+                                    return Err(Mp4AdapterError::VideoConfigurationChanged);
+                                };
+                                if let Some(limits) = config.in_band() {
+                                    crate::av2::validate_cmaf_limits(
+                                        limits.max_profile_idc,
+                                        limits.max_level_idx,
+                                    )?;
+                                }
+                                constraint.observe(config.obus())?;
+                            }
+                        }
+                    }
+                    Ok((descriptions, constraint))
+                },
+            ),
         };
         let decoded = match entries {
             Err(err @ Mp4AdapterError::EncryptedTrack { .. }) => Err(err),
@@ -1841,9 +2150,10 @@ fn select_track(
         Ok(decoded)
     };
     if let Some(id) = explicit_id {
-        let trak = tracks
+        let (slot, trak) = tracks
             .iter()
-            .find(|t| t.tkhd.track_id == id)
+            .enumerate()
+            .find(|(_, t)| t.tkhd.track_id == id)
             .ok_or(Mp4AdapterError::TrackNotFound(id))?;
         if trak.mdia.hdlr.handler_type != desired_handler {
             return Err(Mp4AdapterError::TrackHandlerMismatch {
@@ -1851,11 +2161,13 @@ fn select_track(
                 expected: label,
             });
         }
+        let (descriptions, constraint) = decode(slot, trak)?;
         return Ok(TrackSelection {
             active: Some(SelectedTrack::new(
                 moov,
                 trak,
-                decode(trak)?,
+                descriptions,
+                constraint,
                 config.fallback_constant_iv,
                 read_sample_tables,
             )?),
@@ -1872,7 +2184,7 @@ fn select_track(
         _ => unreachable!("only audio and video share A/V selection"),
     };
     for enabled in [true, false] {
-        for trak in tracks {
+        for (slot, trak) in tracks.iter().enumerate() {
             if trak.mdia.hdlr.handler_type != desired_handler || trak.tkhd.is_enabled() != enabled {
                 continue;
             }
@@ -1882,7 +2194,7 @@ fn select_track(
             if selection.active.is_some() && indexed {
                 continue;
             }
-            let decoded = match decode(trak) {
+            let (decoded, constraint) = match decode(slot, trak) {
                 Ok(decoded) => decoded,
                 Err(error) => {
                     failures.record(trak.tkhd.track_id, kind, error);
@@ -1893,6 +2205,7 @@ fn select_track(
                 moov,
                 trak,
                 decoded,
+                constraint,
                 config.fallback_constant_iv,
                 read_sample_tables,
             );
@@ -1944,7 +2257,7 @@ fn compute_duration_ns(
                     .iter()
                     .map(|s| s.pts_ns + i128::from(s.duration_ns))
                     .max();
-                let track_end = match (sample_end, track.edit.and_then(|edit| edit.end_ns)) {
+                let track_end = match (sample_end, track.edit_end_ns()) {
                     (Some(a), Some(b)) => a.min(b),
                     (Some(end), None) | (None, Some(end)) => end,
                     // No finite bound for this track at init.

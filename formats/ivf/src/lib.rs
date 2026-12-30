@@ -10,6 +10,9 @@ use wire_codec::{
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
 pub const IVF_HEADER_LEN: usize = 32;
+pub const IVF_FRAME_HEADER_LEN: usize = 12;
+/// AVM and SVT-AV2 experimental IVF streams.
+pub const AV2_FOURCC: &[u8; 4] = b"AV02";
 
 #[derive(Debug, thiserror::Error)]
 pub enum IvfHeaderError {
@@ -312,7 +315,7 @@ impl WireEncode for IvfFrame {
     }
 
     fn encoded_size_hint(&self) -> usize {
-        12 + self.payload.len()
+        IVF_FRAME_HEADER_LEN + self.payload.len()
     }
 }
 

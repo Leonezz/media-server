@@ -45,7 +45,7 @@ pub(crate) fn command(
         ($name:literal) => { tracing::trace_span!(target: "analyzer::perf", $name, session = session.0) };
     }
     match cmd {
-        OpenPaths(_) | OpenExample => operation!("Open source"),
+        OpenPaths(_) | RetryOpenFiles | OpenExample => operation!("Open source"),
         SetAnalysisView(_) | OpenInView { .. } => operation!("Switch view"),
         SelectAnchor(_) | StepFrame(_) | StepKeyframe { .. } => operation!("Select record"),
         SelectSyntaxNode(_)

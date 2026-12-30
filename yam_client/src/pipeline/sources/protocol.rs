@@ -919,7 +919,7 @@ fn spawn_pull_source<T: WireTap + Clone + Sync>(
         stop,
         rx: frame_rx,
         task,
-        keyframe_tx: None,
+        capabilities: Default::default(),
     };
     Ok((source, track_selection))
 }

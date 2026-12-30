@@ -20,6 +20,7 @@ use analyzer_inputs::{
         flv::FlvTagIndexer,
         moq::{self, MoqSignaling},
         mp4::{self, LocatedFrame, Mp4BoxPosition, Mp4Delivery, Mp4Stream},
+        mpegts::{VvcIdentity, VvcTransport},
         signaling::redacted_rtsp_message,
     },
     source::ByteSourceBuilder,
@@ -1000,7 +1001,8 @@ impl LiveSessionAccumulator {
             }
             StreamMediaFrame::Metadata { .. } => return,
         };
-        let is_video_cfg = matches!(media, StreamMediaFrame::VideoConfig { .. });
+        let is_video_cfg = matches!(media, StreamMediaFrame::VideoConfig { .. })
+            && !matches!(origin, Some(TapFrameSource::MpegTsVvcConfig { .. }));
         let is_audio_cfg = matches!(media, StreamMediaFrame::AudioConfig { .. });
         let source = self.wire_buf.snapshot("");
         links_published_prefix |= packets
@@ -1045,39 +1047,51 @@ impl LiveSessionAccumulator {
         let vcfg = self.ts_video_cfg.get(&track_id).copied();
         let acfg = self.ts_audio_cfg.get(&track_id).copied();
         let audio_cursor = self.ts_audio_cursors.entry(track_id).or_default();
-        let result = if let Some(TapFrameSource::MpegTsVvc(origin)) = origin {
-            let origin = *origin;
-            let transport = analyzer_inputs::ingest::mpegts::VvcTransport {
-                media: &media,
-                packet_ids: packets,
-                discontinuity_sequence: origin.discontinuity_sequence,
-                after_discontinuity: origin.after_discontinuity,
-                pid: origin.pid,
-                pts_ticks_rel: origin.pts_ticks_rel,
-                dts_ticks_rel: origin.dts_ticks_rel,
-                packet_seqs: &origin.packet_seqs,
-                framed_slices: &origin.framed_slices,
-                source: origin.source,
-            };
-            self.ts_vvc
-                .index(&mut self.draft, track_id, vcfg, transport, &|r| {
-                    source.slice_bytes(r)
-                })
-        } else {
-            let epoch = match origin {
-                Some(TapFrameSource::MpegTsVvcConfig {
+        let result = match origin {
+            Some(TapFrameSource::MpegTsVvc(origin)) => {
+                let origin = *origin;
+                let transport = VvcTransport {
+                    media: &media,
+                    packet_ids: packets,
+                    identity: VvcIdentity {
+                        pid: origin.pid,
+                        physical_pid: origin.physical_pid,
+                        config_generation: origin.config_generation,
+                        discontinuity_sequence: origin.discontinuity_sequence,
+                        after_discontinuity: origin.after_discontinuity,
+                    },
+                    pts_ticks_rel: origin.pts_ticks_rel,
+                    dts_ticks_rel: origin.dts_ticks_rel,
+                    packet_seqs: &origin.packet_seqs,
+                    framed_slices: &origin.framed_slices,
+                    source: origin.source,
+                };
+                self.ts_vvc
+                    .index(&mut self.draft, track_id, transport, &|r| {
+                        source.slice_bytes(r)
+                    })
+            }
+            Some(TapFrameSource::MpegTsVvcConfig {
+                pid,
+                physical_pid,
+                config_generation,
+                discontinuity_sequence,
+                after_discontinuity,
+            }) => self.ts_vvc.index_configuration(
+                &mut self.draft,
+                track_id,
+                &media,
+                packets,
+                VvcIdentity {
                     pid,
+                    physical_pid,
+                    config_generation,
                     discontinuity_sequence,
                     after_discontinuity,
-                }) => self.ts_vvc.epoch_for(
-                    track_id,
-                    pid,
-                    discontinuity_sequence,
-                    after_discontinuity,
-                ),
-                _ => self.ts_epoch,
-            };
-            analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
+                },
+                &|r| source.slice_bytes(r),
+            ),
+            _ => analyzer_inputs::ingest::mpegts::index_delivered_ts_frame(
                 &mut self.draft,
                 frame_id,
                 media,
@@ -1085,12 +1099,12 @@ impl LiveSessionAccumulator {
                 |r| source.slice_bytes(r),
                 &mut self.audio,
                 track_id,
-                epoch,
+                self.ts_epoch,
                 missing_fragments,
                 vcfg,
                 acfg,
                 audio_cursor,
-            )
+            ),
         };
         if result.is_err()
             && self.draft.tracks[track_id.0 as usize].codec == analyzer_inputs::codecs::VVC
@@ -2240,8 +2254,43 @@ impl LiveSessionAccumulator {
         let mut changed = self.finish_chunk(Bytes::new(), true);
         changed |= self.finish_paired(HttpResponseLane::Primary);
         changed |= self.finish_paired(HttpResponseLane::Companion);
-        for stream in self.mp4_streams.values_mut() {
-            changed |= stream.finish(&mut self.draft);
+        changed | self.finish_mp4(None)
+    }
+
+    fn finish_mp4(&mut self, only: Option<TapUnitId>) -> bool {
+        let mut changed = false;
+        if !self.mp4_streams.is_empty() {
+            let source = self.wire_buf.snapshot("");
+            let first = self.draft.frames.len();
+            for (id, stream) in &mut self.mp4_streams {
+                if only.is_some_and(|selected| selected != *id) {
+                    continue;
+                }
+                match stream.finish(&mut self.draft, &source, &mut ()) {
+                    Ok(released) => changed |= released,
+                    Err(error) => match &mut self.mp4_failures {
+                        SampleFailures::Live(failures) => {
+                            if let Some(count) = failures.record() {
+                                log_failure!(
+                                    WARN,
+                                    "analyzer.finish_mp4_stream",
+                                    &error,
+                                    error.diagnostic_or("mp4.finish"),
+                                    "Cannot finish captured ISO BMFF stream",
+                                    count = count
+                                );
+                            }
+                        }
+                        SampleFailures::Recording(first) => {
+                            first.get_or_insert(error);
+                        }
+                    },
+                }
+            }
+            if self.draft.frames.len() != first {
+                self.builder.mark_prefix_changed();
+                changed = true;
+            }
         }
         changed
     }
@@ -2475,8 +2524,8 @@ impl LiveSessionAccumulator {
             self.draft.transport[index].summary.push_str(" · truncated");
             changed = true;
         }
-        if let Some(stream) = state.stream.and_then(|id| self.mp4_streams.get_mut(&id)) {
-            changed |= stream.finish(&mut self.draft);
+        if let Some(stream) = state.stream {
+            changed |= self.finish_mp4(Some(stream));
         }
         changed
     }

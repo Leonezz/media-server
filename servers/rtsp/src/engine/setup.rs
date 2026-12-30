@@ -6,6 +6,7 @@ use rtp_adapter::{
     errors::RtpAdapterError,
     sdp::{RtpMediaParameters, RtpTrackSpec},
 };
+use rtp_formats::codec::vvc::VvcSendMode;
 use rtp_session::srtp::SrtpProfile;
 use rtsp_formats::{
     consts::status::RtspStatus,
@@ -456,7 +457,8 @@ impl StagedSetup<'_> {
         if let Some(pair) = server_transport.interleaved {
             engine.interleaved_channels.register(pair, track_index);
         }
-        engine.mode = if track.is_record() {
+        engine.mode = if let Some(ingest) = track.record_ingest() {
+            engine.interleave.add_track(ingest);
             engine.record_sync.setup(track_index, &track);
             RtspEngineMode::PublishSetup
         } else {
@@ -488,6 +490,19 @@ pub fn build_describe_sdp_with_options(
     media_description: &StreamDescription,
     include_sdes_crypto: bool,
 ) -> RtspServerResult<Sdp> {
+    build_describe_sdp_with_vvc_mode(
+        media_description,
+        include_sdes_crypto,
+        VvcSendMode::IN_ORDER,
+    )
+}
+
+/// Describe the local PLAY policy independently of the source's ANNOUNCE.
+pub fn build_describe_sdp_with_vvc_mode(
+    media_description: &StreamDescription,
+    include_sdes_crypto: bool,
+    vvc_send_mode: VvcSendMode,
+) -> RtspServerResult<Sdp> {
     let mut sdp_builder = presentation_sdp(media_description.stream_id.to_string());
 
     if media_description.has_audio
@@ -509,13 +524,14 @@ pub fn build_describe_sdp_with_options(
     if media_description.has_video
         && let Some(ref video_config) = media_description.video_config
     {
-        let mut video = RtpMediaParameters::from_video_config(video_config)
-            .ctx(RtspServerError::BuildDescription, |e| {
-                frame!("rtsp.describe_track", media = "video").with_reason(e.diagnostic())
-            })?
-            .into_rtp_avp_media()
-            .attribute_extension(RtcpMux)
-            .attribute_extension(RtspSDPControl::Relative("control=video".to_owned()));
+        let mut video =
+            RtpMediaParameters::from_video_config_with_vvc_mode(video_config, vvc_send_mode)
+                .ctx(RtspServerError::BuildDescription, |e| {
+                    frame!("rtsp.describe_track", media = "video").with_reason(e.diagnostic())
+                })?
+                .into_rtp_avp_media()
+                .attribute_extension(RtcpMux)
+                .attribute_extension(RtspSDPControl::Relative("control=video".to_owned()));
         if include_sdes_crypto {
             video = attach_sdes_crypto_offers(video);
         }

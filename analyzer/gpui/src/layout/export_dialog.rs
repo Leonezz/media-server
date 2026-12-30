@@ -1,11 +1,12 @@
 use std::borrow::Cow;
-use std::{cell::Cell, num::ParseIntError, sync::Arc};
+use std::{cell::Cell, num::ParseIntError, sync::Arc, time::Duration};
 
 use analyzer_app::SessionState;
 use analyzer_core::{
     AnalysisSession, AnalyzerError, ExportCapability, ExportPlan, ExportRange, ExportRequest,
-    ExportTracks, MediaTrack, TrackKind,
+    ExportTracks, MediaTrack, TrackKind, export::ExportTarget,
 };
+use analyzer_inputs::MovieInventory;
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
     Render, StatefulInteractiveElement as _, Styled, Subscription, Window, div, px,
@@ -107,13 +108,13 @@ impl PreviewError {
     }
 }
 
-fn preview(
+fn parse_request(
     session: &AnalysisSession,
     first: &str,
     last: &str,
     align: bool,
-    selected_tracks: Option<ExportTracks>,
-) -> Result<ExportPlan, PreviewError> {
+    target: ExportTarget,
+) -> Result<ExportRequest, PreviewError> {
     let Some(max) = session.frames.len().checked_sub(1) else {
         return Err(PreviewError::Empty);
     };
@@ -139,23 +140,22 @@ fn preview(
     if start > end {
         return Err(PreviewError::Reversed { start, end });
     }
-    session
-        .export_plan(ExportRequest {
-            selected_tracks,
-            range: ExportRange {
-                start_frame: start,
-                end_frame: end,
-                snap_to_gop_idr: align,
-            },
-        })
-        .map_err(PreviewError::Plan)
+    Ok(ExportRequest {
+        target,
+        range: ExportRange {
+            start_frame: start,
+            end_frame: end,
+            snap_to_gop_idr: align,
+        },
+    })
 }
 
-fn source_hint(tab: &SessionState) -> String {
+fn source_hint(tab: &SessionState, av2_stream: bool) -> String {
     let session = &tab.session;
     let format = session.summary.source_label();
     let source = match session.export_capability() {
         ExportCapability::Reconstructed => t!("export_flv"),
+        ExportCapability::Remux if av2_stream => t!("export_av2"),
         ExportCapability::Remux => t!("export_mp4"),
         ExportCapability::Original => t!("export_original"),
         ExportCapability::Unavailable => t!("export_report_only"),
@@ -221,7 +221,7 @@ fn track_label(track: &MediaTrack) -> String {
     label
 }
 
-fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
+fn plan_details(session: &AnalysisSession, plan: &ExportPlan) -> gpui::Div {
     let start = plan.output.start_frame;
     let end = plan.output.end_frame;
     let requested = plan.requested_start;
@@ -325,7 +325,9 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
     details
         .child(row(
             "export-config",
-            if plan.is_remux() {
+            if matches!(plan.target, ExportTarget::Av2AnnexB(_)) {
+                t!("export_av2_configuration")
+            } else if plan.is_remux() {
                 t!("export_track_config")
             } else {
                 t!("export_extra_config")
@@ -335,7 +337,9 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
         ))
         .child(row(
             "export-size",
-            if plan.is_remux() {
+            if matches!(plan.target, ExportTarget::Av2AnnexB(_)) {
+                t!("export_exact_size")
+            } else if plan.is_remux() {
                 t!("export_payload")
             } else {
                 t!("export_estimate")
@@ -344,7 +348,7 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
             false,
         ))
         .children(
-            plan_warnings(session, &plan)
+            plan_warnings(session, plan)
                 .into_iter()
                 .enumerate()
                 .map(|(i, text)| {
@@ -358,12 +362,48 @@ fn plan_details(session: &AnalysisSession, plan: ExportPlan) -> gpui::Div {
 
 type Completion = Box<dyn FnOnce(Option<ExportRequest>, &mut App)>;
 
+/// The dialog owns the only strong reference to a pending request. Editing
+/// the range or closing the dialog also invalidates an in-flight preflight,
+/// even if the user subsequently enters exactly the same range.
+enum Preview {
+    Invalid(PreviewError),
+    Pending {
+        request: Arc<ExportRequest>,
+        _task: gpui::Task<()>,
+    },
+    Ready {
+        request: ExportRequest,
+        result: Result<ExportPlan, PreviewError>,
+    },
+}
+
+impl Preview {
+    fn matches(&self, next: ExportRequest) -> bool {
+        match self {
+            Self::Invalid(_) => false,
+            Self::Pending { request, .. } => **request == next,
+            Self::Ready { request, .. } => *request == next,
+        }
+    }
+
+    fn plan(&self) -> Option<&ExportPlan> {
+        match self {
+            Self::Ready {
+                result: Ok(plan), ..
+            } => Some(plan),
+            _ => None,
+        }
+    }
+}
+
 struct ExportDialog {
     session: Arc<AnalysisSession>,
     title: String,
     source_hint: String,
+    av2_hint: String,
     align: bool,
-    selected_tracks: Option<ExportTracks>,
+    target: ExportTarget,
+    preview: Preview,
     presets: Presets,
     start: Entity<InputState>,
     end: Entity<InputState>,
@@ -396,9 +436,11 @@ pub(crate) fn open(
         ExportDialog {
             session: tab.session.clone(),
             title: tab.title.clone(),
-            source_hint: source_hint(tab),
+            source_hint: source_hint(tab, false),
+            av2_hint: source_hint(tab, true),
             align: true,
-            selected_tracks: None,
+            target: ExportTarget::Source,
+            preview: Preview::Invalid(PreviewError::Empty),
             presets,
             start,
             end,
@@ -447,18 +489,65 @@ impl ExportDialog {
         }
     }
 
-    fn preview(&self, cx: &App) -> Result<ExportPlan, PreviewError> {
-        preview(
+    fn refresh_preview(&mut self, cx: &mut Context<Self>) {
+        let request = parse_request(
             &self.session,
             &self.start.read(cx).value(),
             &self.end.read(cx).value(),
             self.align,
-            self.selected_tracks,
-        )
+            self.target,
+        );
+        let request = match request {
+            Err(error) => {
+                self.preview = Preview::Invalid(error);
+                return;
+            }
+            Ok(request) if self.preview.matches(request) => return,
+            Ok(request) => request,
+        };
+        if self.session.export_capability() != ExportCapability::Remux {
+            self.preview = Preview::Ready {
+                request,
+                result: self
+                    .session
+                    .export_plan(request)
+                    .map_err(PreviewError::Plan),
+            };
+            return;
+        }
+        let session = self.session.clone();
+        let owner = Arc::new(request);
+        let ticket = Arc::downgrade(&owner);
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(90))
+                .await;
+            let cancel = ticket.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    session.export_plan_with_cancel(request, || cancel.strong_count() == 0)
+                })
+                .await;
+            let _ = this.update(cx, |form, cx| {
+                if ticket.strong_count() != 0 {
+                    form.preview = Preview::Ready {
+                        request,
+                        result: result.map_err(PreviewError::Plan),
+                    };
+                    cx.notify();
+                }
+            });
+        });
+        self.preview = Preview::Pending {
+            request: owner,
+            _task: task,
+        };
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(preview) = self.preview(cx)
+        self.refresh_preview(cx);
+        if let Some(preview) = self.preview.plan()
             && let Some(complete) = self.complete.take()
         {
             window.close_dialog(cx);
@@ -475,7 +564,10 @@ impl ExportDialog {
                 _ => return None,
             };
             let id = track.id;
-            let mut next = self.selected_tracks.unwrap_or_default();
+            let mut next = match self.target {
+                ExportTarget::Mp4(tracks) => tracks,
+                _ => ExportTracks::default(),
+            };
             let slot = if kind == TrackKind::Video {
                 &mut next.video
             } else {
@@ -489,7 +581,7 @@ impl ExportDialog {
                     .label(text.clone())
                     .accessibility_label(format!("{} · {text}", t!("export_tracks")))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_tracks = Some(next);
+                        this.target = ExportTarget::Mp4(next);
                         cx.notify();
                     })),
             )
@@ -502,14 +594,25 @@ impl ExportDialog {
             .flex_wrap()
             .gap_2()
             .child(
-                choice("export-auto-tracks", self.selected_tracks.is_none())
+                choice("export-auto-tracks", self.target == ExportTarget::Source)
                     .label(t!("export_auto_tracks"))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.selected_tracks = None;
+                        this.target = ExportTarget::Source;
                         cx.notify();
                     })),
             )
             .children(choices)
+            .children(self.session.mp4_av2_tracks().map(|track| {
+                let target = ExportTarget::Av2AnnexB(track.id);
+                let label = format!("AV2 Annex B · #{}", track.id.0);
+                choice(("export-av2", track.id.0 as usize), self.target == target)
+                    .label(label.clone())
+                    .accessibility_label(format!("{label} · {}", track_label(track)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.target = target;
+                        cx.notify();
+                    }))
+            }))
     }
 
     fn set_range(
@@ -530,8 +633,8 @@ impl ExportDialog {
 
 impl Render for ExportDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let preview = self.preview(cx);
-        let enabled = preview.is_ok() && self.complete.is_some();
+        self.refresh_preview(cx);
+        let enabled = self.preview.plan().is_some() && self.complete.is_some();
         let presets = [
             ("export-all", t!("export_all"), Some(self.presets.all)),
             (
@@ -545,9 +648,18 @@ impl Render for ExportDialog {
                 self.presets.marked,
             ),
         ];
-        let details = match preview {
-            Ok(plan) => plan_details(&self.session, plan),
-            Err(error) => {
+        let details = match &self.preview {
+            Preview::Ready {
+                result: Ok(plan), ..
+            } => plan_details(&self.session, plan),
+            Preview::Pending { .. } => {
+                let text = t!("export_checking");
+                div().child(readout("export-checking", text.clone()).child(text))
+            }
+            Preview::Invalid(error)
+            | Preview::Ready {
+                result: Err(error), ..
+            } => {
                 let message = error.user_message();
                 div().child(
                     readout("invalid-range", message.clone())
@@ -567,12 +679,20 @@ impl Render for ExportDialog {
                 .child(Input::new(state).small().aria_label(label))
         };
         let mp4 = self.session.export_capability() == ExportCapability::Remux;
-        let rules = if mp4 {
+        let av2 = matches!(self.target, ExportTarget::Av2AnnexB(_));
+        let rules = if av2 {
+            t!("export_av2_help")
+        } else if mp4 {
             t!("export_mp4_help")
         } else {
             t!("export_help")
         };
-        let source = format!("{} · #0–#{}", self.source_hint, self.presets.all.1);
+        let hint = if av2 {
+            &self.av2_hint
+        } else {
+            &self.source_hint
+        };
+        let source = format!("{hint} · #0–#{}", self.presets.all.1);
         div()
             .w_full()
             .flex()
@@ -680,7 +800,50 @@ mod tests {
         first: &str,
         last: &str,
     ) -> Result<ExportPlan, PreviewError> {
-        super::preview(session, first, last, true, None)
+        let request = parse_request(session, first, last, true, ExportTarget::Source)?;
+        Ok(session.export_plan(request)?)
+    }
+
+    #[test]
+    fn annex_b_is_an_explicit_video_only_target_and_invalidates_an_mp4_preview() {
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "movie.mp4",
+            demo::build_edited_av2_mp4(&[(120, 0)], false),
+            None,
+        )
+        .unwrap();
+        let video = session.mp4_av2_tracks().next().unwrap().id;
+        let request = parse_request(
+            &session,
+            "#0",
+            &format!("#{}", session.frames.len() - 1),
+            true,
+            ExportTarget::Av2AnnexB(video),
+        )
+        .unwrap();
+        assert_eq!(
+            request.target.tracks(),
+            Some(ExportTracks {
+                video: Some(video),
+                audio: None,
+            })
+        );
+        let previous = Preview::Ready {
+            request: request.range.into(),
+            result: Ok(session.export_plan(request.range).unwrap()),
+        };
+        assert!(previous.matches(request.range.into()));
+        assert!(!previous.matches(request));
+        assert!(!previous.matches(ExportRequest {
+            target: ExportTarget::Mp4(request.target.tracks().unwrap()),
+            ..request
+        }));
+        let plan = session.export_plan_with_cancel(request, || false).unwrap();
+        let bytes = export_sample_bytes(&session, request).unwrap();
+        assert_eq!(plan.total_bytes, bytes.len());
+        let clip = analyzer_inputs::Inputs::from_bytes("clip.av2", bytes, None).unwrap();
+        assert_eq!(clip.format, analyzer_inputs::formats::AV2_OBU);
+        assert_eq!(clip.presentation().displays().len(), 3);
     }
 
     fn tab() -> SessionState {
@@ -720,8 +883,8 @@ mod tests {
         assert!(matches!(tab.selection.anchor, EntityAnchor::Transport(_)));
         assert!(tab.inspected_packet().is_some());
         assert_eq!(Presets::new(tab).initial(), (9, 9));
-        assert!(source_hint(tab).contains("HTTP"));
-        assert!(source_hint(tab).contains("Rebuild FLV"));
+        assert!(source_hint(tab, false).contains("HTTP"));
+        assert!(source_hint(tab, false).contains("Rebuild FLV"));
         assert_eq!(tab.effective_export_range().unwrap().end_frame, 9);
     }
 
@@ -821,7 +984,9 @@ mod tests {
     fn first_picture_dependencies_are_visible_even_when_the_range_starts_with_audio() {
         // The shipped demo has a shorter first GOP than the parser fixture.
         let s = demo::http_flv_demo(analyzer_decode::build_decodable_demo_flv_bytes()).unwrap();
-        let plan = super::preview(&s, "4", "9", false, None).unwrap();
+        let plan = s
+            .export_plan(parse_request(&s, "4", "9", false, ExportTarget::Source).unwrap())
+            .unwrap();
         let first = plan.first_picture.unwrap();
         assert!(first.0 > 4);
         assert_eq!(
@@ -845,7 +1010,12 @@ mod tests {
         let clip = preview(&tab.session, "4", "7").unwrap();
         assert_eq!(clip.requested_start, 4);
         assert_eq!(clip.config_count, 2);
-        let exact = super::preview(&tab.session, "4", "7", false, None).unwrap();
+        let exact = tab
+            .session
+            .export_plan(
+                parse_request(&tab.session, "4", "7", false, ExportTarget::Source).unwrap(),
+            )
+            .unwrap();
         assert_eq!(exact.output.start_frame, 4);
         assert_eq!(
             exact.total_bytes,

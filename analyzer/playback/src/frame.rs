@@ -127,7 +127,7 @@ impl ChannelView {
     }
 }
 
-/// Native YUV (or GBR) codes and the RGB8 display colour at a visible pixel.
+/// Native component samples and, when defined, the RGB8 preview colour.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PixelSample {
     pub x: u32,
@@ -136,9 +136,8 @@ pub struct PixelSample {
     pub chroma_u: u16,
     pub chroma_v: u16,
     pub alpha: Option<AlphaSample>,
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
+    /// Absent when the input describes components that cannot form a colour image.
+    pub rgb: Option<[u8; 3]>,
 }
 
 /// 64-bin Y/U/V channel value distribution for histogram overlay.
@@ -156,6 +155,8 @@ pub struct YuvHistogram {
 pub enum YuvMatrix {
     /// Full-range identity matrix. Physical planes are G, B, R.
     Identity,
+    /// Studio-swing G, B, R with one common code range.
+    IdentityLimited,
     Bt601,
     Bt709,
     Bt2020,
@@ -170,6 +171,7 @@ impl YuvMatrix {
     pub fn from_cicp(matrix: u8, full: bool) -> Self {
         match (matrix, full) {
             (0, true) => Self::Identity,
+            (0, false) => Self::IdentityLimited,
             (1, false) => Self::Bt709,
             (1, true) => Self::Bt709Full,
             (9, false) => Self::Bt2020,
@@ -182,13 +184,28 @@ impl YuvMatrix {
     }
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Identity => "GBR",
+            Self::Identity | Self::IdentityLimited => "GBR",
             Self::Bt601 | Self::Bt601Full => "BT.601",
             Self::Bt709 | Self::Bt709Full => "BT.709",
             Self::Bt2020 | Self::Bt2020Full => "BT.2020",
             Self::Smpte240 | Self::Smpte240Full => "SMPTE 240M",
         }
     }
+    pub const fn is_identity(self) -> bool {
+        matches!(self, Self::Identity | Self::IdentityLimited)
+    }
+
+    // H.273 (07/2024) §8.3, equations 23, 27–29 and 33–35. All three
+    // identity components use the luma excursion, never the Cb/Cr one.
+    pub(crate) fn code_range(self, depth: u8) -> (i32, i32) {
+        let shift = depth - 8;
+        if self.full_range() {
+            (0, (1 << depth) - 1)
+        } else {
+            (16 << shift, 219 << shift)
+        }
+    }
+
     pub const fn full_range(self) -> bool {
         matches!(
             self,
@@ -203,7 +220,7 @@ impl YuvMatrix {
     /// Subtract the two green terms. Identity samples are already RGB.
     pub const fn chroma_coefficients(self) -> Option<[i32; 4]> {
         Some(match self {
-            Self::Identity => return None,
+            Self::Identity | Self::IdentityLimited => return None,
             Self::Bt601 => [409, 100, 208, 516],
             Self::Bt709 => [459, 55, 136, 541],
             Self::Bt2020 => [430, 48, 167, 548],
@@ -218,7 +235,7 @@ impl YuvMatrix {
     /// Kr and Kb for expansion into nonlinear RGB before a transfer function.
     pub const fn luma_weights(self) -> Option<(f32, f32)> {
         Some(match self {
-            Self::Identity => return None,
+            Self::Identity | Self::IdentityLimited => return None,
             Self::Bt709 | Self::Bt709Full => (0.2126, 0.0722),
             Self::Bt601 | Self::Bt601Full => (0.299, 0.114),
             Self::Bt2020 | Self::Bt2020Full => (0.2627, 0.0593),
@@ -237,6 +254,15 @@ impl YuvMatrix {
     pub(crate) fn rgb_at_depth(self, [y, u, v]: [u16; 3], depth: u8) -> (u8, u8, u8) {
         let shift = depth - 8;
         let max = (1i32 << depth) - 1;
+        let Some([rv, gu, gv, bu]) = self.chroma_coefficients() else {
+            // H.273 §8.3, equations 48–50. Clamp only the display copy.
+            let (black, span) = self.code_range(depth);
+            let to_byte = |sample| {
+                let code = (i32::from(sample) - black).clamp(0, span);
+                ((code * 255 + span / 2) / span) as u8
+            };
+            return (to_byte(v), to_byte(y), to_byte(u));
+        };
         let c = if self.full_range() {
             256 * i32::from(y)
         } else {
@@ -244,10 +270,6 @@ impl YuvMatrix {
         };
         let d = i32::from(u) - (128 << shift);
         let e = i32::from(v) - (128 << shift);
-        let Some([rv, gu, gv, bu]) = self.chroma_coefficients() else {
-            let to_byte = |sample| ((i32::from(sample) * 255 + max / 2) / max) as u8;
-            return (to_byte(v), to_byte(y), to_byte(u));
-        };
         let channel = |delta: i32| {
             let sum = c + delta;
             if shift > 0 && self.full_range() {
@@ -284,6 +306,12 @@ impl PictureHashMethod {
 /// has no chroma checks, even when its display conversion synthesizes chroma.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PictureHashCheck {
+    /// One digest covers the complete picture. It cannot identify a
+    /// particular component when the verification fails.
+    Frame {
+        method: PictureHashMethod,
+        matches: bool,
+    },
     Compared {
         method: PictureHashMethod,
         y: bool,
@@ -304,14 +332,16 @@ impl PictureHashCheck {
     pub fn is_verified(&self) -> bool {
         matches!(
             self,
-            Self::Compared {
-                y: true,
-                chroma: None | Some([true, true]),
-                ..
-            }
+            Self::Frame { matches: true, .. }
+                | Self::Compared {
+                    y: true,
+                    chroma: None | Some([true, true]),
+                    ..
+                }
         )
     }
 
+    /// Only independently checked components have individual verdicts.
     pub fn components(&self) -> impl Iterator<Item = (Component, bool)> {
         let checks = match *self {
             Self::Compared {
@@ -340,7 +370,8 @@ pub struct DecodedVideoFrame {
     pub blocks: Option<crate::BlockMap>,
     /// A failed optional inspection does not invalidate a decoded preview.
     pub block_error: Option<crate::BlockError>,
-    /// On the selected native picture before cropping or RGB conversion.
+    /// On the native samples specified by the codec, before RGB conversion.
+    /// AV2 declarations cover the visible crop and can include film grain.
     pub picture_hash: Option<PictureHashCheck>,
     pub planes: VideoPlanes,
     pub color: crate::ColorConversion,
@@ -361,16 +392,35 @@ impl DecodedVideoFrame {
         self.planes.layout
     }
 
-    pub fn matrix(&self) -> YuvMatrix {
-        self.color.matrix()
+    fn display_color(&self) -> Option<crate::color::DisplayColor> {
+        self.color
+            .for_planes(self.layout(), self.source_bit_depth(), None)
+    }
+
+    pub fn matrix(&self) -> Option<YuvMatrix> {
+        self.display_color().map(|d| d.matrix)
+    }
+
+    /// The mapping applied to these planes, including any layout restriction.
+    pub fn mapping(&self) -> Option<crate::DisplayMapping> {
+        self.display_color().map(|d| d.mapping)
     }
 
     pub fn source_bit_depth(&self) -> u8 {
         self.planes.bit_depth()
     }
 
-    /// A remembered chroma-only view can outlive a format change.
+    /// Adapt a remembered canvas choice to this picture. If the colour roles
+    /// are unknown, show the first plane and label it as such. RGB exports
+    /// and thumbnails still require an actual colour mapping.
     pub fn effective_channel(&self, channel: ChannelView) -> ChannelView {
+        if channel == ChannelView::Rgb && self.matrix().is_none() {
+            return ChannelView::LumaY;
+        }
+        self.layout_channel(channel)
+    }
+
+    fn layout_channel(&self, channel: ChannelView) -> ChannelView {
         match channel {
             ChannelView::ChromaU | ChannelView::ChromaV
                 if self.layout() == PlaneLayout::Monochrome =>
@@ -381,12 +431,20 @@ impl DecodedVideoFrame {
         }
     }
 
+    pub fn channel_label(&self, channel: ChannelView) -> &'static str {
+        match self.effective_channel(channel) {
+            ChannelView::Rgb => "RGB",
+            ChannelView::LumaY => self.component_name(Component::Y),
+            ChannelView::ChromaU => self.component_name(Component::Cb),
+            ChannelView::ChromaV => self.component_name(Component::Cr),
+        }
+    }
+
     pub fn component_name(&self, component: Component) -> &'static str {
-        match (self.matrix(), component) {
-            (YuvMatrix::Identity, Component::Y) => "G",
-            (YuvMatrix::Identity, Component::Cb) => "B",
-            (YuvMatrix::Identity, Component::Cr) => "R",
-            (_, component) => component.label(),
+        match self.matrix() {
+            None => ["P0", "P1", "P2"][component as usize],
+            Some(m) if m.is_identity() => ["G", "B", "R"][component as usize],
+            Some(_) => component.label(),
         }
     }
 
@@ -459,10 +517,10 @@ impl DecodedVideoFrame {
 
     pub fn probe_pixel(&self, x: u32, y: u32) -> Option<PixelSample> {
         let [luma_y, chroma_u, chroma_v] = self.yuv_at(x, y)?;
-        let (r, g, b) = self
-            .color
-            .renderer(self.source_bit_depth())
-            .rgb([luma_y, chroma_u, chroma_v]);
+        let rgb = self.display_color().map(|display| {
+            let (r, g, b) = display.renderer().rgb([luma_y, chroma_u, chroma_v]);
+            [r, g, b]
+        });
         Some(PixelSample {
             x,
             y,
@@ -472,24 +530,23 @@ impl DecodedVideoFrame {
             alpha: self
                 .planes
                 .opacity(y as usize * self.width() as usize + x as usize),
-            r,
-            g,
-            b,
+            rgb,
         })
     }
 
-    /// Convert to tightly-packed RGBA8 bytes (length `width * height * 4`).
-    pub fn to_rgba(&self, channel: ChannelView) -> Vec<u8> {
+    /// Tightly packed RGBA8. RGB needs a colour mapping. A native plane can
+    /// still be viewed independently when its colour role is unknown.
+    pub fn to_rgba(&self, channel: ChannelView) -> Option<Vec<u8>> {
         self.convert_packed::<false>(channel)
     }
 
-    /// Convert to tightly-packed BGRA8 bytes (`[b, g, r, a]`, matching `gpui::RenderImage`).
-    pub fn to_bgra(&self, channel: ChannelView) -> Vec<u8> {
+    /// BGRA8 for GPUI with the same channel requirements as [`Self::to_rgba`].
+    pub fn to_bgra(&self, channel: ChannelView) -> Option<Vec<u8>> {
         self.convert_packed::<true>(channel)
     }
 
-    fn convert_packed<const BGRA: bool>(&self, channel: ChannelView) -> Vec<u8> {
-        let channel = self.effective_channel(channel);
+    fn convert_packed<const BGRA: bool>(&self, channel: ChannelView) -> Option<Vec<u8>> {
+        let channel = self.layout_channel(channel);
         match &self.planes.storage {
             Storage::Bytes(data) => self.render::<BGRA, _>(channel, data, 8),
             Storage::Wide { data, depth } => self.render::<BGRA, _>(channel, data, *depth),
@@ -501,7 +558,7 @@ impl DecodedVideoFrame {
         channel: ChannelView,
         [y, u, v]: &[Vec<T>; 3],
         depth: u8,
-    ) -> Vec<u8> {
+    ) -> Option<Vec<u8>> {
         let w = self.width() as usize;
         let h = self.height() as usize;
         let chroma = self.layout().sampling(Component::Cb);
@@ -511,8 +568,12 @@ impl DecodedVideoFrame {
             .then(|| self.planes.alpha())
             .flatten();
         let shift = depth - 8;
-        let renderer = self.color.renderer(depth);
-        let identity = self.matrix() == YuvMatrix::Identity;
+        let display = self.display_color();
+        let gray = display.as_ref().is_none_or(|d| d.matrix.is_identity());
+        let renderer = match channel {
+            ChannelView::Rgb => Some(display?.renderer()),
+            _ => None,
+        };
         let mut out = vec![0; w * h * 4];
         for py in 0..h {
             let y_row = py * w;
@@ -526,28 +587,26 @@ impl DecodedVideoFrame {
                 } else {
                     (128 << shift, 128 << shift)
                 };
-                let (r, g, b) = match channel {
-                    ChannelView::Rgb => renderer.rgb([luma, cb, cr]),
-                    ChannelView::LumaY => {
-                        let value = (luma >> shift) as u8;
+                let (r, g, b) = if let Some(renderer) = &renderer {
+                    renderer.rgb([luma, cb, cr])
+                } else if channel == ChannelView::LumaY {
+                    let value = (luma >> shift) as u8;
+                    (value, value, value)
+                } else {
+                    let value = ((if channel == ChannelView::ChromaU {
+                        cb
+                    } else {
+                        cr
+                    }) >> shift) as u8;
+                    if gray {
                         (value, value, value)
-                    }
-                    ChannelView::ChromaU | ChannelView::ChromaV => {
-                        let value = ((if channel == ChannelView::ChromaU {
-                            cb
+                    } else {
+                        let opposite = 128 - value / 2;
+                        let g = 255 - value.abs_diff(128) / 2;
+                        if channel == ChannelView::ChromaU {
+                            (opposite, g, value)
                         } else {
-                            cr
-                        }) >> shift) as u8;
-                        if identity {
-                            (value, value, value)
-                        } else {
-                            let opposite = 128 - value / 2;
-                            let g = 255 - value.abs_diff(128) / 2;
-                            if channel == ChannelView::ChromaU {
-                                (opposite, g, value)
-                            } else {
-                                (value, g, opposite)
-                            }
+                            (value, g, opposite)
                         }
                     }
                 };
@@ -562,7 +621,7 @@ impl DecodedVideoFrame {
                 out[i * 4..][..4].copy_from_slice(&pixel);
             }
         }
-        out
+        Some(out)
     }
 
     pub fn yuv_histogram(&self) -> YuvHistogram {
@@ -750,6 +809,28 @@ mod plane_tests {
     use super::*;
 
     #[test]
+    fn a_whole_frame_hash_never_implies_a_component_verdict() {
+        for matches in [true, false] {
+            let check = PictureHashCheck::Frame {
+                method: PictureHashMethod::Md5,
+                matches,
+            };
+            assert_eq!(check.is_verified(), matches);
+            assert_eq!(check.components().next(), None);
+        }
+        let mono = PictureHashCheck::Compared {
+            method: PictureHashMethod::Md5,
+            y: true,
+            chroma: None,
+        };
+        assert!(mono.is_verified());
+        assert_eq!(
+            mono.components().collect::<Vec<_>>(),
+            [(Component::Y, true)]
+        );
+    }
+
+    #[test]
     fn cropped_plane_windows_and_reverse_navigation_agree_on_both_axes() {
         let crop = BlockRect {
             x: 3,
@@ -875,9 +956,9 @@ mod plane_tests {
         assert_eq!(mono.component_at(Component::Cb, 1, 0), None);
         assert_eq!(mono.yuv_at(1, 0), Some([66, 512, 512]));
         let pixel = mono.probe_pixel(1, 0).unwrap();
-        assert_eq!([pixel.r, pixel.g, pixel.b], [1; 3]);
+        assert_eq!(pixel.rgb.unwrap(), [1; 3]);
         assert_eq!(
-            mono.to_rgba(ChannelView::Rgb),
+            mono.to_rgba(ChannelView::Rgb).unwrap(),
             [
                 0, 0, 0, 255, 1, 1, 1, 255, 255, 255, 255, 255, 255, 255, 255, 255
             ]
@@ -900,11 +981,11 @@ mod plane_tests {
         .unwrap();
         color.color = color_signal(0, true);
         assert_eq!(
-            color.to_bgra(ChannelView::Rgb),
+            color.to_bgra(ChannelView::Rgb).unwrap(),
             [0, 0, 255, 255, 128, 255, 0, 255]
         );
         assert_eq!(
-            color.to_bgra(ChannelView::ChromaU),
+            color.to_bgra(ChannelView::ChromaU).unwrap(),
             [0, 0, 0, 255, 128, 128, 128, 255]
         );
         for depth in 8..=16 {
@@ -1006,24 +1087,69 @@ mod plane_tests {
                 Some([94, 100 + expected, 150 + expected])
             );
             assert_eq!(frame.yuv_at(5, 2), None);
-            let rgba = frame.to_rgba(ChannelView::Rgb);
-            let bgra = frame.to_bgra(ChannelView::Rgb);
+            let rgba = frame.to_rgba(ChannelView::Rgb).unwrap();
+            let bgra = frame.to_bgra(ChannelView::Rgb).unwrap();
             for y in 0..3 {
                 for x in 0..5 {
                     let pixel = frame.probe_pixel(x, y).unwrap();
+                    let [r, g, b] = pixel.rgb.unwrap();
                     let i = (y * 5 + x) as usize * 4;
-                    assert_eq!(rgba[i..i + 4], [pixel.r, pixel.g, pixel.b, 255]);
-                    assert_eq!(bgra[i..i + 4], [pixel.b, pixel.g, pixel.r, 255]);
+                    assert_eq!(rgba[i..i + 4], [r, g, b, 255]);
+                    assert_eq!(bgra[i..i + 4], [b, g, r, 255]);
                 }
             }
         }
     }
     #[test]
+    fn component_inspection_does_not_invent_a_display_mapping() {
+        let mut frame = picture(PlaneLayout::Yuv444);
+        let coded = analyzer_core::VideoColor::new(1, 13, 0, true);
+        let container = analyzer_core::VideoColor::new(9, 16, 9, false);
+        frame.color =
+            crate::ColorConversion::components_only(coded).with_container(Some(container));
+        assert_eq!(frame.color.coded(), coded);
+        assert_eq!(frame.color.container(), Some(container));
+        assert!(frame.color.conflicting());
+        assert!(frame.matrix().is_none());
+        assert!(frame.mapping().is_none());
+        assert!(frame.to_rgba(ChannelView::Rgb).is_none());
+        assert_eq!(
+            frame.effective_channel(ChannelView::Rgb),
+            ChannelView::LumaY
+        );
+        assert_eq!(frame.channel_label(ChannelView::Rgb), "P0");
+        assert_eq!(
+            Component::ALL.map(|c| frame.component_name(c)),
+            ["P0", "P1", "P2"]
+        );
+        assert!(frame.to_bgra(ChannelView::Rgb).is_none());
+        let sample = frame.probe_pixel(0, 0).unwrap();
+        assert_eq!(
+            [sample.luma_y, sample.chroma_u, sample.chroma_v],
+            [80, 100, 150]
+        );
+        assert_eq!(sample.rgb, None);
+        for (channel, value) in [
+            (ChannelView::LumaY, 80),
+            (ChannelView::ChromaU, 100),
+            (ChannelView::ChromaV, 150),
+        ] {
+            assert_eq!(
+                &frame.to_rgba(channel).unwrap()[..4],
+                &[value, value, value, 255]
+            );
+        }
+    }
+
+    #[test]
     fn a_remembered_chroma_channel_cannot_invent_a_monochrome_plane() {
         let frame = picture(PlaneLayout::Monochrome);
         for channel in [ChannelView::ChromaU, ChannelView::ChromaV] {
             assert_eq!(frame.effective_channel(channel), ChannelView::LumaY);
-            assert_eq!(frame.to_bgra(channel), frame.to_bgra(ChannelView::LumaY));
+            assert_eq!(
+                frame.to_bgra(channel).unwrap(),
+                frame.to_bgra(ChannelView::LumaY).unwrap()
+            );
         }
         let mut color = picture(PlaneLayout::Yuv444);
         color.color = color_signal(0, true);
@@ -1034,15 +1160,62 @@ mod plane_tests {
     }
 
     #[test]
+    fn studio_srgb_uses_the_native_gbr_range_before_quantizing() {
+        let mut frame = picture(PlaneLayout::Yuv444);
+        frame.color = crate::ColorConversion::new(
+            analyzer_core::VideoColor::new(1, 13, 0, false),
+            crate::DefaultMatrix::Bt709,
+        );
+        // Native samples from AVM 1.0.0 at (5,5), followed by nominal
+        // black/white and headroom/footroom in a 10-bit signal.
+        frame.planes = VideoPlanes::try_from_wide(
+            (3, 1),
+            PlaneLayout::Yuv444,
+            10,
+            [vec![159, 64, 940], vec![596, 940, 0], vec![415, 0, 1023]],
+            || false,
+        )
+        .unwrap();
+        let p = frame.probe_pixel(0, 0).unwrap();
+        assert_eq!([p.luma_y, p.chroma_u, p.chroma_v], [159, 596, 415]);
+        assert_eq!(p.rgb.unwrap(), [102, 28, 155]);
+        assert_eq!(
+            frame.to_rgba(ChannelView::Rgb).unwrap(),
+            [102, 28, 155, 255, 0, 0, 255, 255, 255, 255, 0, 255]
+        );
+        assert_eq!(
+            frame.to_bgra(ChannelView::Rgb).unwrap()[..4],
+            [155, 28, 102, 255]
+        );
+        assert_eq!(
+            frame.to_bgra(ChannelView::ChromaU).unwrap()[..4],
+            [149, 149, 149, 255]
+        );
+        assert_eq!(
+            Component::ALL.map(|c| frame.component_name(c)),
+            ["G", "B", "R"]
+        );
+    }
+
+    #[test]
     fn absent_chroma_and_identity_are_distinct_from_yuv() {
         let mono = picture(PlaneLayout::Monochrome);
         assert_eq!(mono.component_at(Component::Cb, 4, 2), None);
         assert_eq!(mono.yuv_histogram().u_bins, [0; 64]);
-        assert_eq!(mono.to_rgba(ChannelView::Rgb)[56..], [94, 94, 94, 255]);
+        assert_eq!(
+            mono.to_rgba(ChannelView::Rgb).unwrap()[56..],
+            [94, 94, 94, 255]
+        );
         let mut gbr = picture(PlaneLayout::Yuv444);
         gbr.color = color_signal(0, true);
-        assert!(gbr.matrix().full_range());
-        assert_eq!(gbr.to_rgba(ChannelView::Rgb)[56..], [164, 94, 114, 255]);
-        assert_eq!(gbr.to_bgra(ChannelView::Rgb)[56..], [114, 94, 164, 255]);
+        assert!(gbr.matrix().unwrap().full_range());
+        assert_eq!(
+            gbr.to_rgba(ChannelView::Rgb).unwrap()[56..],
+            [164, 94, 114, 255]
+        );
+        assert_eq!(
+            gbr.to_bgra(ChannelView::Rgb).unwrap()[56..],
+            [114, 94, 164, 255]
+        );
     }
 }

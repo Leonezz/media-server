@@ -18,9 +18,9 @@ mod video;
 pub use builder::SessionBuilder;
 pub use syntax::{HttpPartKind, targets, units};
 pub use video::{
-    AvcUnit, DemuxedVideo, VideoInput, VideoRecord, Vp9Restart, av1_signal, avc_units, h26x_signal,
-    hevc_unit_bytes, indexed_prores_header, indexed_video_color, prores_framing, prores_signal,
-    supports_avc_preview_format, vp9_signal,
+    AvcUnit, DemuxedVideo, VideoInput, VideoRecord, Vp9Restart, av1_signal, av2_signal, avc_units,
+    h26x_signal, hevc_unit_bytes, indexed_prores_header, indexed_video_color, prores_framing,
+    prores_signal, supports_avc_preview_format, vp9_signal,
 };
 pub mod demo;
 pub use detect::detect_format;
@@ -41,13 +41,13 @@ pub use index::references::{
     DecoderParameters, ParameterActivation, ParameterCoverage, ParameterDeclaration, ParameterKind,
     RtpParameterDelivery, RtpParameterRecord, RtpParameterSource, RtpRecordKind,
 };
-pub use index::video::record_preview_compatible;
-pub use ingest::SampleFraming;
+pub use index::video::{record_actions_compatible, record_preview_compatible};
 pub use ingest::ivf::IvfSession;
-pub use ingest::matroska::{MatroskaSample, MatroskaSession, requires_separate_alpha};
-pub use ingest::mp4::{Movie, MovieInventory};
+pub use ingest::matroska::{MatroskaSample, MatroskaSession};
+pub use ingest::mp4::{Movie, MovieInventory, Mp4VideoEdit, Mp4VideoProjection};
 pub use ingest::ogg::{OggSession, OggStream};
-pub use model::Inputs;
+pub use ingest::{SampleFraming, requires_separate_alpha};
+pub use model::{Av2OperatingPoint, InputOptions, Inputs, VvcOperatingPoint};
 
 #[cfg(test)]
 mod tests {

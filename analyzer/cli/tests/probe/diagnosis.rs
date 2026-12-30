@@ -305,7 +305,13 @@ fn extract_time_bounds_and_damaged_record_policy_are_explicit() {
     let timed = report(&["extract", TRAIN, "--from", "5s", "--to", "6s", "--dry-run"]);
     assert_eq!(timed["selection"]["clock"], "pts");
     assert_eq!(timed["data"]["matched_timed_records"], 77);
-    assert_eq!(timed["data"]["additional_records"], 76);
+    // AAC starts with one priming packet. Movie PTS selects through
+    // sample #465 (5.994708 s), independently of the transport shift.
+    assert_eq!(timed["data"]["additional_records"], 79);
+    assert_eq!(timed["data"]["output"]["records"], 156);
+    assert_eq!(timed["data"]["output"]["end_inclusive"], 465);
+    let last = report(&["query", "timing", TRAIN, "--record", "465"]);
+    assert_eq!(last["data"]["rows"][0]["pts_us"], 5_994_708);
     let audio = report(&[
         "extract",
         TRAIN,
@@ -428,6 +434,463 @@ fn split_fields_report_a_clip_ending_after_the_first_field_as_incomplete() {
     assert_eq!(decode["unavailable"], 1);
     assert_eq!(decode["exceptions"][0]["record"], 13);
     assert_eq!(decode["exceptions"][0]["reason"], "missing_prerequisite");
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av2_doctor_checks_a_standalone_redisplay_once_in_either_output_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repeat.ivf");
+    for hint in [1, 3] {
+        std::fs::write(&path, analyzer_inputs::demo::build_av2_repeat_ivf(hint)).unwrap();
+        let result = report(&[
+            "doctor",
+            path.to_str().unwrap(),
+            "--decode",
+            "--record",
+            "2",
+            "--require-complete",
+        ]);
+        let coverage = &result["coverage"]["decode"];
+        assert_eq!(coverage["selected"], 1);
+        assert_eq!(coverage["checked"], 1);
+        assert_eq!(coverage["failed"], 0);
+    }
+}
+
+fn av2_short_last_tile(keep: usize) -> Vec<u8> {
+    let original = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    // The final tile starts at byte 544. Keep the complete header and
+    // trailing bit, and repair both the OBU and enclosing IVF lengths.
+    let mut ivf = original[..544 + keep].to_vec();
+    ivf.push(0x80);
+    ivf[532] = u8::try_from(ivf.len() - 533).unwrap();
+    let size = u32::try_from(ivf.len() - 298).unwrap();
+    ivf[286..290].copy_from_slice(&size.to_le_bytes());
+    ivf
+}
+
+#[test]
+fn av2_doctor_keeps_a_rejected_obu_in_a_record_with_a_valid_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty-tile.ivf");
+    std::fs::write(&path, av2_short_last_tile(0)).unwrap();
+    let file = path.to_str().unwrap();
+    // No payload before the trailing bit. Assembly rejects the last OBU,
+    // leaving only the preceding, independently inspectable producer.
+    let pictures = report(&["query", "pictures", file, "--record", "1"]);
+    let rows = pictures["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["picture"], 1);
+    assert!(rows[0]["display"].is_null());
+    let issues = report(&["query", "issues", file, "--record", "1"]);
+    let issue = &issues["data"]["rows"][0];
+    assert_eq!(issue["code"], "AV2_ASSEMBLY_INVALID");
+    assert_eq!(issue["record"], 1);
+    assert_eq!(issue["packet"], 1);
+    assert_eq!(issue["severity"], "Error");
+    let check = |options: &[&str]| {
+        let mut args = vec!["doctor", file, "--fail-on", "error"];
+        args.extend_from_slice(options);
+        let doc = json_status(&args, 3);
+        let findings = doc["diagnostics"].as_array().unwrap();
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding["id"], issue["issue"]);
+        assert_eq!(finding["code"], issue["code"]);
+        assert_eq!(finding["frame_id"], 1);
+        if options.contains(&"--decode") {
+            let coverage = &doc["coverage"]["decode"];
+            assert_eq!(coverage["checked"], 1);
+            assert_eq!(coverage["failed"], 0);
+        }
+    };
+    check(&[]);
+    check(&["--check", "integrity", "--record", "1"]);
+    #[cfg(feature = "deep-analysis")]
+    check(&["--decode", "--record", "1"]);
+    let clean = report(&["doctor", file, "--record", "0", "--fail-on", "error"]);
+    assert_eq!(clean["diagnostics"], json!([]));
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av2_doctor_does_not_skip_a_broken_producer_when_the_final_display_is_good() {
+    // One byte of coded tile data passes assembly, but cannot be decoded.
+    // Its output precedes the delayed picture, which still reconstructs.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broken.ivf");
+    std::fs::write(&path, av2_short_last_tile(1)).unwrap();
+    let file = path.to_str().unwrap();
+    let selected = report(&["video", "pixel", file, "--display", "2", "--xy", "0,0"]);
+    assert_eq!(selected["selection"]["picture"], 1);
+    assert_eq!(selected["data"]["samples"]["y"], 72);
+    let doc = json_status(&["doctor", file, "--decode", "--fail-on", "error"], 3);
+    let coverage = &doc["coverage"]["decode"];
+    assert_eq!(coverage["selected"], 2);
+    assert_eq!(coverage["checked"], 2);
+    assert_eq!(coverage["failed"], 1);
+    assert_eq!(coverage["exceptions"][0]["record"], 1);
+    assert_eq!(coverage["exceptions"][0]["picture"], 2);
+    assert_eq!(doc["diagnostics"][0]["code"], "DECODE_FAILED");
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av2_high_chroma_pixels_need_no_declaration_and_doctor_reports_only_real_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("chroma.av2");
+    let file = path.to_str().unwrap();
+    let pixel = || {
+        report(&[
+            "video",
+            "pixel",
+            file,
+            "--picture",
+            "0",
+            "--xy",
+            "0,0",
+            "--require-complete",
+        ])
+    };
+    // AVM 1.0.0 10-bit keys. Remove only the prefix metadata group.
+    for (key, hash) in [
+        (
+            &include_bytes!("../../../../codec/av2/tests/data/avm-422-cdef-edge.obu")[..590],
+            27..54,
+        ),
+        (
+            &include_bytes!("../../../../codec/av2/tests/data/avm-444-cdef-edge.obu")[..752],
+            26..53,
+        ),
+    ] {
+        std::fs::write(&path, key).unwrap();
+        let declared = pixel();
+        assert_eq!(
+            declared["data"]["frame"]["picture_hash"]["status"],
+            "verified"
+        );
+
+        let bare = [&key[..hash.start], &key[hash.end..]].concat();
+        std::fs::write(&path, bare).unwrap();
+        let plain = pixel();
+        assert_eq!(plain["data"]["samples"], declared["data"]["samples"]);
+        assert!(plain["data"]["frame"].get("picture_hash").is_none());
+        let doc = report(&["doctor", file, "--decode", "--require-complete"]);
+        let decode = &doc["coverage"]["decode"];
+        assert_eq!(decode["checked"], 1);
+        assert_eq!(decode["failed"], 0);
+        assert!(decode.get("picture_hashes").is_none());
+
+        let mut damaged = key.to_vec();
+        damaged[hash.end - 2] ^= 1;
+        std::fs::write(&path, damaged).unwrap();
+        let doc = json_status(&["doctor", file, "--decode", "--fail-on", "error"], 3);
+        let decode = &doc["coverage"]["decode"];
+        assert_eq!(decode["failed"], 1);
+        assert_eq!(decode["exceptions"][0]["reason"], "picture_hash.mismatch");
+        assert!(decode.get("picture_hashes").is_none());
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av2_whole_frame_hash_verifies_pixels_without_assigning_component_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hash.av2");
+    let file = path.to_str().unwrap();
+    let output = dir.path().join("strict.png");
+    let mut data = analyzer_inputs::demo::build_hashed_av2().to_vec();
+    for (corrupt, status) in [(false, "verified"), (true, "mismatch")] {
+        if corrupt {
+            let last_digest_byte = data.len() - 2;
+            data[last_digest_byte] ^= 1;
+        }
+        std::fs::write(&path, &data).unwrap();
+        for selector in ["--display", "--picture"] {
+            let pixel = report(&["video", "pixel", file, selector, "0", "--xy", "0,0"]);
+            assert_eq!(pixel["data"]["samples"]["y"], 16);
+            assert_eq!(
+                pixel["data"]["frame"]["picture_hash"],
+                json!({"method":"md5","status":status,"scope":"frame"})
+            );
+            assert_eq!(pixel["coverage"]["complete"], !corrupt);
+        }
+        let doc = json_status(
+            &["doctor", file, "--decode", "--fail-on", "error"],
+            if corrupt { 3 } else { 0 },
+        );
+        let decode = &doc["coverage"]["decode"];
+        assert_eq!(decode["checked"], 1);
+        assert_eq!(decode["failed"], u8::from(corrupt));
+        assert_eq!(
+            decode["picture_hashes"],
+            json!([{"record":2,"track":0,"picture":0,"scope":"frame","method":"md5","status":status}])
+        );
+    }
+    let strict = json_status(
+        &[
+            "video",
+            "frame",
+            file,
+            "--record",
+            "2",
+            "--require-complete",
+            "-o",
+            output.to_str().unwrap(),
+        ],
+        5,
+    );
+    assert_eq!(strict["diagnostics"][0]["code"], "picture_hash_mismatch");
+    assert_eq!(strict["data"]["written"], false);
+    assert!(!output.exists());
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av2_plane_mismatch_takes_precedence_over_a_valid_whole_frame_hash() {
+    let mut data = analyzer_inputs::demo::build_hashed_av2().to_vec();
+    // Same SVT key as codec/av2/tests/decode/hash.rs. Only Cb is altered.
+    data.extend_from_slice(&[0x35, 0x20, 0xa2, 5, 8]);
+    for digest in [
+        0xe4a502c1ce9f7376b2a5eebf2257eca7u128,
+        0xbcdb90c03d9e12371308b8dbb0f962fa ^ 1,
+        0x4c566ede0edf54157bbbdf708ca8ae2a,
+    ] {
+        data.extend_from_slice(&digest.to_be_bytes());
+    }
+    data.push(0x80);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mixed.av2");
+    std::fs::write(&path, data).unwrap();
+    let file = path.to_str().unwrap();
+    let doc = json_status(&["doctor", file, "--decode", "--fail-on", "error"], 3);
+    assert_eq!(doc["diagnostics"][0]["code"], "PICTURE_HASH_MISMATCH");
+    let decode = &doc["coverage"]["decode"];
+    assert_eq!(decode["checked"], 1);
+    assert_eq!(decode["failed"], 1);
+    let hashes = decode["picture_hashes"].as_array().unwrap();
+    assert_eq!(hashes.len(), 1);
+    let frame = report(&["video", "frame", file, "--picture", "0"]);
+    let hash = &frame["data"]["frame"]["picture_hash"];
+    assert_eq!(hash["method"], "md5");
+    assert_eq!(hash["status"], "mismatch");
+    assert_eq!(hash["components"], json!({"Y":true,"Cb":false,"Cr":true}));
+    assert_eq!(hashes[0]["components"], hash["components"]);
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av2_doctor_keeps_two_hashes_for_a_single_record_with_a_redisplay() {
+    // Put the key and its repeat into one IVF record. Only the repeat's
+    // declaration is wrong even though both outputs have identical pixels.
+    let key = analyzer_inputs::demo::build_hashed_av2();
+    let mut ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf")[..44].to_vec();
+    ivf.extend_from_slice(&key);
+    ivf.extend_from_slice(&[1, 8, 3, 0x30, 0xc0, 0x0c]);
+    ivf.extend_from_slice(&key[242..]);
+    let last_digest_byte = ivf.len() - 2;
+    ivf[last_digest_byte] ^= 1;
+    ivf[24..28].copy_from_slice(&1u32.to_le_bytes());
+    let size = u32::try_from(ivf.len() - 44).unwrap();
+    ivf[32..36].copy_from_slice(&size.to_le_bytes());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("bundle.ivf");
+    std::fs::write(&path, ivf).unwrap();
+    let file = path.to_str().unwrap();
+    for (selector, id, status) in [
+        ("--picture", "0", "verified"),
+        ("--display", "0", "verified"),
+        ("--display", "1", "mismatch"),
+        ("--record", "0", "mismatch"),
+    ] {
+        let pixel = report(&["video", "pixel", file, selector, id, "--xy", "0,0"]);
+        assert_eq!(pixel["data"]["samples"]["y"], 16);
+        assert_eq!(pixel["data"]["frame"]["picture_hash"]["status"], status);
+    }
+    let doc = json_status(&["doctor", file, "--decode", "--fail-on", "error"], 3);
+    let decode = &doc["coverage"]["decode"];
+    assert_eq!(decode["selected"], 1);
+    assert_eq!(decode["checked"], 1);
+    assert_eq!(decode["failed"], 1);
+    let hashes = decode["picture_hashes"].as_array().unwrap();
+    assert_eq!(hashes.len(), 2);
+    assert_eq!(hashes[0]["status"], "verified");
+    assert_eq!(hashes[1]["status"], "mismatch");
+    assert_eq!(hashes[1]["display"], 1);
+    assert_eq!(decode["exceptions"][0]["display"], 1);
+    for event in hashes {
+        assert_eq!(event["record"], 0);
+        assert_eq!(event["picture"], 0);
+        assert_eq!(event["scope"], "frame");
+        assert!(event.get("components").is_none());
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn av2_redisplay_hash_belongs_only_to_the_requested_occurrence() {
+    use analyzer_inputs::demo::{build_av2_repeat_ivf, build_hashed_av2};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repeat.ivf");
+    let file = path.to_str().unwrap();
+    let key = build_hashed_av2();
+    for (hint, explicit, implicit) in [(1, 1, 2), (3, 2, 1)] {
+        // Give the SEF a digest for the wrong picture. Its implicit sibling
+        // has the same target and trigger, but no declared hash.
+        let mut ivf = build_av2_repeat_ivf(hint).to_vec();
+        ivf.extend_from_slice(&key[242..]);
+        let size = u32::try_from(ivf.len() - 542).unwrap();
+        ivf[530..534].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&path, ivf).unwrap();
+        let displayed = |id: u32| report(&["video", "frame", file, "--display", &id.to_string()]);
+        let ordinary = displayed(implicit);
+        let repeat = displayed(explicit);
+        assert_eq!(
+            repeat["selection"]["action"],
+            ordinary["selection"]["action"]
+        );
+        assert!(ordinary["data"]["frame"].get("picture_hash").is_none());
+        assert_eq!(
+            repeat["data"]["frame"]["picture_hash"]["status"],
+            "mismatch"
+        );
+        let note = &repeat["diagnostics"][0];
+        assert_eq!(note["record"], 2);
+        assert_eq!(note["origin_record"], 1);
+        assert_eq!(note["display"], explicit);
+        // These two displays have no individual timestamps. Do not borrow
+        // the IVF record's clock, even when comparing the file to itself.
+        probe(&["compare", "frames", file, file, "--left-record", "2"], 4);
+        // By record, both sides select the last occurrence and its own hash.
+        let check = json_status(
+            &[
+                "compare",
+                "frames",
+                file,
+                file,
+                "--left-record",
+                "2",
+                "--right-record",
+                "2",
+                "--require-complete",
+            ],
+            if explicit == 2 { 5 } else { 0 },
+        );
+        let expected = if explicit == 2 { &repeat } else { &ordinary };
+        for side in ["left_frame", "right_frame"] {
+            let selected = &check["data"][side];
+            assert_eq!(selected["display"], 2);
+            assert_eq!(selected["origin_record"], 1);
+            assert_eq!(
+                selected["picture_hash"],
+                expected["data"]["frame"]["picture_hash"]
+            );
+        }
+        let doc = json_status(
+            &[
+                "doctor",
+                file,
+                "--record",
+                "2",
+                "--decode",
+                "--fail-on",
+                "error",
+            ],
+            3,
+        );
+        let decode = &doc["coverage"]["decode"];
+        assert_eq!(decode["checked"], 1);
+        assert_eq!(decode["failed"], 1);
+        assert_eq!(decode["picture_hashes"].as_array().unwrap().len(), 1);
+        for event in [&decode["picture_hashes"][0], &decode["exceptions"][0]] {
+            assert_eq!(event["record"], 2);
+            assert_eq!(event["picture"], 1);
+            assert_eq!(event["display"], explicit);
+            assert_eq!(event["action"], repeat["selection"]["action"]);
+        }
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn vvc_hash_verdicts_follow_the_producer_and_av2_counts_bundles_once() {
+    let source = "../inputs/tests/svt-av2.ivf";
+    let doc = report(&["doctor", source, "--decode", "--require-complete"]);
+    let coverage = &doc["coverage"]["decode"];
+    assert_eq!(coverage["selected"], 2);
+    assert_eq!(coverage["checked"], 2);
+    assert_eq!(coverage["failed"], 0);
+    assert!(coverage.get("picture_hashes").is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("hash.vvc");
+    let output = dir.path().join("frame.png");
+    let file = source.to_str().unwrap();
+    let mut data = include_bytes!("../../../inputs/tests/vtm.vvc").to_vec();
+    // The first suffix SEI carries MD5 for Y, Cb and Cr on the first picture.
+    let header = [0, 0xc1, 0x84, 0x32, 0, 0];
+    let offset = data
+        .windows(header.len())
+        .position(|n| n == header)
+        .unwrap();
+    data[offset + header.len() + 16] ^= 1;
+    std::fs::write(&source, data).unwrap();
+    let doc = json_status(
+        &[
+            "doctor",
+            file,
+            "--decode",
+            "--require-complete",
+            "--fail-on",
+            "error",
+        ],
+        3,
+    );
+    let coverage = &doc["coverage"]["decode"];
+    assert_eq!(coverage["selected"], 3);
+    assert_eq!(coverage["checked"], 3);
+    assert_eq!(coverage["failed"], 1);
+    assert_eq!(coverage["exceptions"][0]["failed_record"], 5);
+    assert_eq!(doc["diagnostics"][0]["code"], "PICTURE_HASH_MISMATCH");
+    let hashes = coverage["picture_hashes"].as_array().unwrap();
+    assert_eq!(hashes.len(), 3);
+    for (i, record) in [5, 8, 11].into_iter().enumerate() {
+        assert_eq!(hashes[i]["record"], record);
+        assert_eq!(hashes[i]["picture"], i);
+        assert_eq!(hashes[i]["method"], "md5");
+        assert_eq!(
+            hashes[i]["status"],
+            if i == 0 { "mismatch" } else { "verified" }
+        );
+    }
+    assert_eq!(
+        hashes[0]["components"],
+        json!({"Y":true,"Cb":false,"Cr":true})
+    );
+    for selector in ["--display", "--picture"] {
+        let strict = json_status(
+            &[
+                "video",
+                "frame",
+                file,
+                selector,
+                "0",
+                "--require-complete",
+                "-o",
+                output.to_str().unwrap(),
+            ],
+            5,
+        );
+        assert_eq!(
+            strict["data"]["frame"]["picture_hash"]["components"],
+            hashes[0]["components"]
+        );
+        assert_eq!(strict["diagnostics"][0]["code"], "picture_hash_mismatch");
+        assert_eq!(strict["data"]["written"], false);
+        assert!(!output.exists());
+    }
 }
 
 #[cfg(feature = "deep-analysis")]

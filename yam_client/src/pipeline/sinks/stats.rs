@@ -98,6 +98,7 @@ pub fn evaluate_assertions(
                     VideoCodecExpect::Vp8 => VideoCodecCommon::VP8,
                     VideoCodecExpect::Vp9 => VideoCodecCommon::VP9,
                     VideoCodecExpect::Av1 => VideoCodecCommon::AV1,
+                    VideoCodecExpect::Av2 => VideoCodecCommon::AV2,
                     VideoCodecExpect::Any | VideoCodecExpect::None => unreachable!(),
                 });
                 if stats.video_codec.as_deref() != Some(expected_name) {
@@ -324,7 +325,7 @@ fn spawn_observed_stats_sink(
     });
 
     MediaSinkHandle {
-        tx,
+        tx: tx.into(),
         task,
         kind: SinkKind::Local,
     }

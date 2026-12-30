@@ -299,6 +299,7 @@ impl SessionState {
             selection.preferred_role,
             selection.selected_frame,
         );
+        updated.analysis = selection.analysis;
         updated.restore_layer(selection, current);
         let keep_inspector = stable_prefix
             && !header_changed
@@ -313,7 +314,7 @@ impl SessionState {
             updated.selected_node_id = selection.selected_node_id;
             updated.set_cursor(selection.selected_byte_offset, selection.bit_offset);
         }
-        self.stage_data = project_stage_data(self.playback, current, updated.stage_anchor());
+        self.stage_data = Self::selected_stage(self.playback, current, &updated);
         let pin = (!keep_inspector)
             .then(|| self.current_position().field)
             .flatten();
@@ -365,12 +366,10 @@ impl SessionState {
             self.filter
                 .append(&session, self.session.frames.len(), selected);
         }
-        self.selection.analysis = self.selection.analysis.and_then(|key| {
-            (session.source_id == key.source && session.extends_revision(key.revision))
-                .then(|| session.analysis_key(key.view, key.entity))
-                .flatten()
-                .filter(|new| new.track == key.track)
-        });
+        self.selection.analysis = self
+            .selection
+            .analysis
+            .and_then(|key| SelectionState::rebind_analysis(&session, key, self.selection.anchor));
         self.session = session;
         true
     }

@@ -14,6 +14,9 @@ use wire_codec::{
 
 use super::assert_contiguous_coverage;
 
+#[path = "vvc_program.rs"]
+mod program;
+
 // Independent H.222.0 V9 Tables 2-133 / 2-139 examples. Lengths include the
 // extension tag for HRD but never the common tag or length byte.
 const VIDEO: &[u8] = &[0x39, 6, 0x02, 0, 0xb0, 0x33, 0x1f, 0x31];

@@ -23,7 +23,7 @@ use bytes::Bytes;
 pub use arithmetic::{ArithmeticTrace, SymbolScope};
 pub use bit_cursor::{
     BitCursor, BitReadCursor, InspectBitReader, OwnedLsbBitReader, OwnedMsbBitReader,
-    OwnedRbspBitReader, RbspBitCursor, TracedBitSource, decode_rbsp, inspect_rbsp,
+    OwnedRbspBitReader, RbspBitCursor, RbspByteCursor, TracedBitSource, decode_rbsp, inspect_rbsp,
     inspect_rbsp_prefix,
 };
 pub use byte_cursor::{ByteCursor, InspectByteReader, LengthPrefix};
@@ -464,6 +464,81 @@ mod tests {
     struct DemoRbspSchema;
 
     #[test]
+    fn bounded_rbsp_bytes_restore_outer_limits_on_success_and_truncation() {
+        fn read(b: &mut impl RbspByteCursor) -> Result<u64, WireCodecError> {
+            let f = &DemoRbspSchema::F;
+            assert_eq!(b.bits(f.field_a, 16)?, 0);
+            b.with_rbsp_bytes(3, |b| {
+                assert_eq!(b.remaining_rbsp_bits()?, 24);
+                assert!(!b.more_rbsp_data());
+                assert!(b.has_rbsp_stop_bit());
+                assert_eq!(b.rbsp_data_bits()?, Some(0));
+                assert_eq!(b.with_rbsp_bytes(1, |b| b.bits(f.field_a, 8))?, 128);
+                assert!(!b.has_rbsp_stop_bit());
+                assert_eq!(b.rbsp_data_bits()?, None);
+                Ok::<_, WireCodecError>(())
+            })?;
+            // Two unconsumed bytes of the previous region are still available.
+            let error = b.with_rbsp_bytes(2, |b| b.ue(f.field_b)).unwrap_err();
+            assert!(matches!(error, WireCodecError::UnexpectedEof { .. }));
+            assert_eq!(b.remaining_rbsp_bits()?, 8);
+            assert_eq!(b.rbsp_position(), 40);
+            b.bits(f.field_a, 8)
+        }
+        let data = Bytes::from_static(&[0, 0, 0x80, 0, 0, 3, 2]);
+        let mut plain = OwnedRbspBitReader::new(data.clone());
+        assert_eq!(read(&mut plain).unwrap(), 2);
+        let report = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &data, |b| read(b));
+        assert_eq!(report.parsed.unwrap(), 2);
+        assert_eq!(report.tree.ebsp_escapes, [5]);
+        let node = report.tree.find_by_path("field_b").unwrap();
+        assert_eq!(node.status, NodeStatus::Truncated);
+        assert_eq!(node.span.byte_range(), 3..5);
+        assert_eq!(node.span.effective_bits, 16);
+        assert_eq!(report.tree.root().unwrap().span.end, plain.wire_pos(0));
+    }
+
+    #[test]
+    fn bounded_rbsp_bytes_keep_cross_boundary_escapes_with_a_full_tree() {
+        fn read(b: &mut impl RbspByteCursor, depth: usize) -> Result<u64, WireCodecError> {
+            if depth > 0 {
+                return b.scope(DemoRbspSchema::SCHEMA.root, |b| read(b, depth - 1));
+            }
+            let f = &DemoRbspSchema::F;
+            assert_eq!(b.rbsp_position(), 0);
+            b.bits(f.field_a, 16)?;
+            b.with_rbsp_bytes(4, |b| {
+                assert_eq!(b.rbsp_position(), 16);
+                assert_eq!(b.remaining_rbsp_bits()?, 32);
+                assert_eq!(b.rbsp_data_bits()?, Some(30));
+                assert_eq!(b.bits(f.field_b, 32)?, 0x0100_0002);
+                assert_eq!(b.rbsp_position(), 48);
+                assert_eq!(b.remaining_rbsp_bits()?, 0);
+                Ok::<_, WireCodecError>(())
+            })?;
+            assert_eq!(b.rbsp_position(), 48);
+            let high = b.bits(f.field_a, 3)?;
+            assert_eq!(b.rbsp_position(), 51);
+            Ok((high << 5) | b.bits(f.field_a, 5)?)
+        }
+        let data = Bytes::from_static(&[0, 0, 3, 1, 0, 0, 3, 2, 0x80]);
+        let mut plain = OwnedRbspBitReader::new(data.clone());
+        assert_eq!(read(&mut plain, 0).unwrap(), 128);
+        for depth in [0, tree::MAX_DEPTH + 1] {
+            let report = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &data, |b| read(b, depth));
+            assert_eq!(report.parsed.unwrap(), 128);
+            assert_eq!(report.tree.output_budget_exhausted, depth > 0);
+            assert_eq!(report.tree.root().unwrap().span.end, plain.wire_pos(0));
+            assert_eq!(report.tree.ebsp_escapes, [2, 6]);
+            if depth == 0 {
+                let node = report.tree.find_by_path("field_b").unwrap();
+                assert_eq!(node.span.byte_range(), 3..8);
+                assert_eq!(node.span.effective_bits, 32);
+            }
+        }
+    }
+
+    #[test]
     fn remaining_rbsp_bits_preserves_partial_byte_and_pending_escape_in_both_paths() {
         let ebsp = [0, 0, 3, 1, 0, 0, 3, 2, 0x80];
         let mut plain = crate::RbspBitReader::new(&ebsp);
@@ -486,6 +561,37 @@ mod tests {
         assert_eq!(tail.span.start, BitPos::new(1, 5));
         assert_eq!(tail.span.end, BitPos::new(9, 0));
         assert_eq!(tail.span.effective_bits, 43);
+    }
+
+    #[test]
+    fn unaligned_blob_records_physical_escapes_and_exact_logical_length() {
+        let ebsp = [0, 0, 3, 1, 0x7f];
+        let fields = DemoRbspSchema::F;
+        let parse = |b: &mut InspectBitReader<OwnedRbspBitReader<&[u8]>>| {
+            b.bits(fields.field_a, 3)?;
+            let value = b.bit_field(fields.field_b, |raw| raw.bits(fields.field_b, 22))?;
+            Ok::<_, WireCodecError>((value, b.logical_bits_read()))
+        };
+        let report = inspect_rbsp(DemoRbspSchema::SCHEMA.root, &ebsp, parse);
+        assert_eq!(report.parsed.as_ref().unwrap(), &(2, 25));
+        assert_eq!(decode_rbsp(&ebsp, parse).unwrap(), (2, 25));
+        let span = report.tree.find_by_path("field_b").unwrap().span;
+        assert_eq!(
+            (span.start, span.end),
+            (BitPos::new(0, 3), BitPos::new(4, 1))
+        );
+        assert_eq!(span.effective_bits, 22);
+        assert_eq!(report.tree.ebsp_escapes, [2]);
+        let short = &ebsp[..4];
+        let report = inspect_rbsp(DemoRbspSchema::SCHEMA.root, short, parse);
+        assert_eq!(
+            report.parsed.unwrap_err().to_string(),
+            decode_rbsp(short, parse).unwrap_err().to_string()
+        );
+        assert_eq!(
+            report.tree.find_by_path("field_b").unwrap().status,
+            NodeStatus::Truncated
+        );
     }
 
     #[test]

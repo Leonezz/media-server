@@ -99,13 +99,10 @@ impl MediaInspector {
             } else {
                 t!("inspector_video_gap")
             }));
-        for (i, id) in tab.gap_neighbors().into_iter().enumerate() {
-            let Some(id) = id else { continue };
-            let Some(time) = tab.session.frame_time(id) else {
-                continue;
-            };
-            let start = time.micros();
-            let (label, at) = match (i, tab.session.audio_duration_us(id)) {
+        for (i, point) in tab.gap_points().into_iter().enumerate() {
+            let Some(point) = point else { continue };
+            let start = point.at;
+            let (label, at) = match (i, tab.session.audio_duration_us(point.id)) {
                 (0, Some(duration)) => (
                     t!("inspector_prev_end"),
                     start.saturating_add_unsigned(duration),
@@ -157,16 +154,24 @@ impl Render for MediaInspector {
                 )
         };
         if let Some(step) = self.services.video_preview.read(cx).shown() {
+            let pin = analyzer_app::VideoPin {
+                frame: step.id,
+                selection: step.selection,
+            };
             let mut summary = group().child(section_title(
                 t!("inspector_playing"),
-                format!("#{}", step.id.0),
+                format!("#{}", pin.label()),
             ));
             if let Some(at) = step.at {
                 summary = summary
                     .child(headline(format_micros(at)))
                     .child(note(t!("inspector_display")));
             }
-            if let Some(frame) = tab.session.frame(step.id) {
+            let producer = step
+                .selection
+                .producer(&tab.session, step.id)
+                .map_or(step.id, |a| a.record);
+            if let Some(frame) = tab.session.frame(producer) {
                 summary = summary.child(note(format!(
                     "T{} · {} · {}",
                     frame.track_id.0,
@@ -243,14 +248,19 @@ impl Render for MediaInspector {
                     .flex_1()
                     .text_size(metrics().font)
                     .text_color(colors::accent())
-                    .child(match tab.session.frame(id) {
-                        Some(f) if layout.content >= 298. && !audio => format!(
-                            "T{} · #{} · {}",
-                            f.track_id.0,
-                            id.0,
-                            analyzer_app::frame_badge(&tab.session, f)
-                        ),
-                        Some(f) if layout.content >= 225. => {
+                    .child(match (&tab.stage_data, tab.session.frame(id)) {
+                        (StageDataKind::Video { meta, .. }, Some(f)) if layout.content >= 298. => {
+                            format!(
+                                "T{} · #{} · {}",
+                                f.track_id.0,
+                                tab.current_video_pin().map_or_else(
+                                    || id.0.to_string(),
+                                    analyzer_app::VideoPin::label
+                                ),
+                                meta.kind_badge
+                            )
+                        }
+                        (_, Some(f)) if layout.content >= 225. => {
                             format!("T{} · #{}", f.track_id.0, id.0)
                         }
                         _ => format!("#{}", id.0),
@@ -303,7 +313,7 @@ pub(crate) fn record(
 ) -> Div {
     let section = stack();
     let session = &tab.session;
-    let Some(point) = TimingPoint::new(session, id) else {
+    let Some(point) = TimingPoint::for_preview(tab, id) else {
         return group()
             .child(heading(title))
             .when(!extra.is_empty(), |el| el.child(facts(layout, extra)))
@@ -319,7 +329,10 @@ pub(crate) fn record(
         )
         .into_owned(),
     )];
-    fields.extend(record_sizes(session, id));
+    if point.id != id {
+        fields.push((t!("stage_record_number"), format!("#{}", point.id.0)));
+    }
+    fields.extend(record_sizes(session, point.id));
     if video {
         fields.push(("GOP".into(), format!("#{}", point.gop)));
         if let Some(poc) = point.poc {
@@ -330,7 +343,7 @@ pub(crate) fn record(
         fields.push((t!("timing_first_packet"), format_micros(arrival)));
     }
     fields.extend(extra);
-    let mut summary = format!("{} B", session.frame_byte_len(id));
+    let mut summary = format!("{} B", session.frame_byte_len(point.id));
     if let Some(pts) = point.pts {
         summary.push_str(&format!(" · {}", format_micros(pts)));
     }

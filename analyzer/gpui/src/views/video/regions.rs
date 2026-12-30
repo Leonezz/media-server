@@ -18,15 +18,9 @@ use super::{matrix::Grid, *};
 use crate::{
     components::{heading, readout, segmented},
     design::layout::InspectorLayout,
-    stores::viewport::BlockOverlay,
+    stores::{engine_store::can_scan_references, viewport::BlockOverlay},
     widgets::inspector::{facts, group, note, value},
 };
-
-fn has_references(session: &AnalysisSession, id: FrameId) -> bool {
-    crate::playback()
-        .video_probes(session, id)
-        .is_some_and(analyzer_playback::VideoProbes::supports_references)
-}
 
 pub(super) fn controls(
     services: &AppServices,
@@ -39,7 +33,7 @@ pub(super) fn controls(
         (t!("video_picture"), BlockOverlay::Off),
         (t!("video_blocks"), BlockOverlay::Grid),
     ];
-    if has_references(session, id) {
+    if can_scan_references(session, id) {
         choices.push((t!("video_motion"), BlockOverlay::Motion));
     }
     let selected = choices
@@ -182,7 +176,7 @@ pub(super) fn hidden(services: &AppServices, id: FrameId, cx: &App) -> Option<Di
     let tab = store.active_tab();
     let session = &tab.session;
     let record = session.frame(id)?;
-    if !has_references(session, id) || record.is_corrupted || record.is_error_propagated {
+    if !can_scan_references(session, id) || record.is_corrupted || record.is_error_propagated {
         return None;
     }
     let graph = session.presentation();
@@ -197,7 +191,7 @@ pub(super) fn hidden(services: &AppServices, id: FrameId, cx: &App) -> Option<Di
     let selected = tab.selection.analysis.map(|s| s.entity);
     let picture = hidden()
         .find_map(|(action, p)| {
-            (tab.decode_action == Some(action)
+            (tab.decode_selection.action(session) == Some(action)
                 || matches!(selected, Some(AnalysisEntity::Picture(k)) if k == p))
             .then_some(p)
             .or_else(|| {
@@ -340,7 +334,7 @@ pub(super) fn inspect(
     }
     panel = panel.child(block);
     let store = services.engine.read(cx);
-    if has_references(&store.active_tab().session, id) {
+    if can_scan_references(&store.active_tab().session, id) {
         panel = panel.child(references_panel(services, id, &details, panel_layout, cx));
     }
     let Some(DecodeState::Ready(frame)) = store.active_decode_state() else {

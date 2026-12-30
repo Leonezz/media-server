@@ -42,6 +42,7 @@ pub enum Source {
     File {
         path: PathBuf,
         init: Option<PathBuf>,
+        options: analyzer_inputs::InputOptions,
     },
 }
 

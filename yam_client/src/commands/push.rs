@@ -4,7 +4,7 @@ use stream_types::tap_archive::SessionRole;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    cli::{GlobalOpts, PushArgs, PushSourceKind, SyntheticAudioChoice},
+    cli::{FileInputFormat, GlobalOpts, PushArgs, PushSourceKind, SyntheticAudioChoice},
     commands::with_ctrl_c,
     errors::{ClientError, ClientResult},
     pipeline::{
@@ -13,17 +13,22 @@ use crate::{
             protocol::{ProtocolPushConfig, spawn_protocol_push_sink},
             recording::prepare_outputs,
         },
-        sources::{
-            flv::spawn_flv_source,
-            mp4::{Mp4SourceConfig, spawn_mp4_source},
-            synthetic::spawn_synthetic_source,
-        },
+        sources::{Destination, FileInput, FileSource, synthetic::spawn_synthetic_source},
         validate_timeout,
     },
     target::{Direction, Endpoint, PreparedTarget},
 };
 
 pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<PipelineReport> {
+    let cancel = CancellationToken::new();
+    with_ctrl_c(&cancel, execute_inner(global, args, cancel.clone())).await
+}
+
+async fn execute_inner(
+    global: GlobalOpts,
+    args: PushArgs,
+    cancel: CancellationToken,
+) -> ClientResult<PipelineReport> {
     let target =
         PreparedTarget::parse(&args.target, args.protocol.map(Into::into), Direction::Push)?;
     validate_timeout("connect_timeout", global.connect_timeout)?;
@@ -41,49 +46,62 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
             "--video-track and --audio-track require --source mp4".into(),
         ));
     }
-    let input = match args.source {
+    let format = match args.source {
         PushSourceKind::Synthetic => None,
-        PushSourceKind::Flv | PushSourceKind::Mp4 => args.input.as_deref().map(Path::new),
+        PushSourceKind::Flv => Some(FileInputFormat::Flv),
+        PushSourceKind::Mp4 => Some(FileInputFormat::Mp4),
+        PushSourceKind::Ts => Some(FileInputFormat::Ts),
+        PushSourceKind::Ivf => Some(FileInputFormat::Ivf),
+        PushSourceKind::Vvc => Some(FileInputFormat::Vvc),
+        PushSourceKind::Av2 => Some(FileInputFormat::Av2),
     };
+    FileInput::check_options(
+        "--source",
+        format,
+        args.input.as_deref(),
+        args.input_rate,
+        args.ivf_pts_as_dts,
+    )?;
+    if format.is_none() && args.input.is_some() {
+        return Err(ClientError::InvalidArgument(
+            "specify a file --source when using --input".into(),
+        ));
+    }
+    let plan = format
+        .map(|format| {
+            FileInput::plan(
+                format,
+                args.input_rate,
+                args.ivf_pts_as_dts,
+                std::iter::once(Destination::Push(&target.endpoint)),
+            )
+        })
+        .transpose()?;
+    let input = args.input.as_deref().map(Path::new);
     let tap = prepare_outputs(input, [], global.tap_out.as_deref())?;
-    let cancel = CancellationToken::new();
     let setup_guard = cancel.clone().drop_guard();
 
-    let source = match args.source {
-        PushSourceKind::Synthetic => {
-            let mut synthetic = args.synthetic.clone();
-            if synthetic.audio.is_none() && matches!(target.endpoint, Endpoint::Gb28181(_)) {
-                synthetic.audio = Some(SyntheticAudioChoice::Pcmu);
-            }
-            spawn_synthetic_source(synthetic, cancel.clone())?
+    let source = if let Some(plan) = plan {
+        FileSource {
+            plan,
+            input: args.input.ok_or_else(|| {
+                ClientError::InvalidArgument("file sources require --input <PATH_OR_->".into())
+            })?,
+
+            loop_input: args.loop_input,
+            pace: args.pace,
+            video_track: args.video_track,
+            audio_track: args.audio_track,
         }
-        PushSourceKind::Flv => {
-            let input = args.input.clone().ok_or_else(|| {
-                ClientError::InvalidArgument("--source flv requires --input <PATH_OR_->".into())
-            })?;
-            spawn_flv_source(input, args.loop_input, args.pace, cancel.clone())?
+        .spawn(&global, cancel.clone(), false)
+        .await?
+        .0
+    } else {
+        let mut synthetic = args.synthetic.clone();
+        if synthetic.audio.is_none() && matches!(target.endpoint, Endpoint::Gb28181(_)) {
+            synthetic.audio = Some(SyntheticAudioChoice::Pcmu);
         }
-        PushSourceKind::Mp4 => {
-            let input = args.input.clone().ok_or_else(|| {
-                ClientError::InvalidArgument("--source mp4 requires --input <PATH>".into())
-            })?;
-            let mut cenc_keys = mp4_adapter::cenc::CencKeyRing::default();
-            for k in &global.cenc_keys {
-                cenc_keys.insert(k.clone());
-            }
-            spawn_mp4_source(
-                Mp4SourceConfig {
-                    input,
-                    loop_input: args.loop_input,
-                    pace: args.pace,
-                    video_track: args.video_track,
-                    audio_track: args.audio_track,
-                    cenc_keys,
-                    include_subtitles: global.pull_subtitles,
-                },
-                cancel.clone(),
-            )?
-        }
+        spawn_synthetic_source(synthetic, cancel.clone())?
     };
 
     let push_cfg = ProtocolPushConfig {
@@ -97,15 +115,14 @@ pub async fn execute(global: GlobalOpts, args: PushArgs) -> ClientResult<Pipelin
         simulcast: args.synthetic.simulcast.clone(),
         moq_underlay: args.moq_underlay,
         moq_publish_mode: args.moq_publish_mode,
-        keyframe_tx: source.keyframe_tx.clone(),
+        source: source.capabilities.clone(),
     };
 
     let sink =
         spawn_protocol_push_sink(push_cfg, tap.producer(SessionRole::Push)?, cancel.clone())?;
     let tap = tap.start()?;
     let _ = setup_guard.disarm();
-    let pipeline = run_with_tap(source, vec![sink], args.duration, None, cancel.clone(), tap);
-    with_ctrl_c(&cancel, pipeline).await
+    run_with_tap(source, vec![sink], args.duration, None, cancel, tap).await
 }
 
 pub async fn run(global: GlobalOpts, args: PushArgs) -> ClientResult<()> {

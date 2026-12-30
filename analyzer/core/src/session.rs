@@ -445,6 +445,17 @@ pub struct ClockAdjustment {
 /// Optional per-sample facts. Presence means a reader has evidence for
 /// the value. An unknown duration stays unknown even for a known codec.
 pub trait ContainerProjection {
+    /// A resolved auxiliary plane is accounted for by a primary picture.
+    /// A declaration without a complete pairing is insufficient.
+    fn is_paired_auxiliary(&self, _id: TrackId) -> bool {
+        false
+    }
+    /// Last primary record needed for every contributing plane to be
+    /// complete. Explicit physical ranges do not use this extension.
+    fn paired_clip_end(&self, _track: TrackId, end: FrameId) -> FrameId {
+        end
+    }
+
     fn track_capabilities(&self, _id: TrackId) -> Option<&TrackCapabilities> {
         None
     }

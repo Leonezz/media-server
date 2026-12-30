@@ -131,6 +131,7 @@ itertools = "0.14.0"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures = "0.3.34"
 base64 = "0.22.1"
+oxilangtag = { version = "0.1.6", default-features = false }
 url = "2.5.9"
 tower = "0.5"
 percent-encoding = "2"
@@ -175,6 +176,10 @@ gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre
 image = { version = "0.25", default-features = false }
 openh264 = "0.9.10"
 openh264-sys2 = "0.9.10"
+# VVC conformance fixes on top of OxideAV/oxideav-h266 c416294.
+oxideav-h266 = { git = "https://github.com/Leonezz/oxideav-h266.git", rev = "0472be0b9ca8c21c86d9bb4938c3fc730685f30c" }
+# AV2 conformance fixes on top of stukenov/rav2d 88a632e.
+rav2d = { git = "https://github.com/Leonezz/rav2d.git", rev = "943cb326dc9dcfa28625b45db6316fb37837018c" }
 symphonia-core = "0.6.1"
 opus = "0.4.0"
 rodio = { version = "0.23.0", default-features = false, features = ["playback"] }
@@ -219,6 +224,7 @@ codec-vp8 = { path = "codec/vp8" }
 codec-vp9 = { path = "codec/vp9" }
 codec-hevc = { path = "codec/hevc" }
 codec-vvc = { path = "codec/vvc" }
+codec-aom = { path = "codec/aom" }
 codec-av1 = { path = "codec/av1" }
 codec-av2 = { path = "codec/av2" }
 

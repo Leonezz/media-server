@@ -1,7 +1,5 @@
 //! The window opens before indexing. Mount the one workbench only when
 //! there is a real source or an explicitly selected built-in example.
-use std::path::PathBuf;
-
 use analyzer_app::{AppCommand, TaskId};
 use analyzer_core::IndexPhase;
 use gpui::{
@@ -47,7 +45,7 @@ impl Focusable for AnalyzerWindow {
 }
 
 impl AnalyzerWindow {
-    pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(launch: crate::Launch, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let engine = cx.new(|_| EngineStore::new(vec![]));
         let viewport = cx.new(|_| ViewportStore::default());
         let services = AppServices {
@@ -120,10 +118,7 @@ impl AnalyzerWindow {
             }
         });
         engine.update(cx, |store, cx| {
-            store.start_background_tasks(cx);
-            if !paths.is_empty() {
-                store.dispatch(AppCommand::OpenPaths(paths), Some(window), cx);
-            }
+            store.start_background_tasks(launch, window, cx);
         });
         Self {
             services,
@@ -408,7 +403,7 @@ pub(super) fn status(engine: &Entity<EngineStore>, cx: &App) -> Option<gpui::Div
                         engine,
                         "retry-files",
                         t!("open_retry_files"),
-                        AppCommand::OpenPaths(store.engine.retry_paths().to_vec()),
+                        AppCommand::RetryOpenFiles,
                     )
                     .xsmall(),
                 )
@@ -491,7 +486,7 @@ impl AnalyzerWindow {
                     engine,
                     "retry-open",
                     t!("open_retry"),
-                    AppCommand::OpenPaths(paths.to_vec()),
+                    AppCommand::RetryOpenFiles,
                 ))
             })
             .child(

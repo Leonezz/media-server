@@ -67,7 +67,7 @@ impl SegmentPurpose {
     pub fn dash_demux(self, config: Fmp4StreamDemuxConfig) -> HttpFmp4DemuxEngine {
         match self {
             Self::Playback => HttpFmp4DemuxEngine::new_dash(config),
-            Self::RecordingInspection => HttpFmp4DemuxEngine::new(config),
+            Self::RecordingInspection => HttpFmp4DemuxEngine::new_recording(config),
         }
     }
 

@@ -33,7 +33,7 @@ rtsp-formats = { workspace = true, features = ["framed"] }
 sdp-formats = { workspace = true }
 server-utils = { workspace = true, features = ["tcp-server", "playback", "tls-server"] }
 stream-center = { workspace = true }
-utils = { workspace = true }
+utils = { workspace = true, features = ["udp"] }
 wire-codec = { workspace = true }
 
 [dev-dependencies]

@@ -31,6 +31,23 @@ pub struct SelectionState {
 }
 
 impl SelectionState {
+    /// Reuse an entity only across an append with a certified stable prefix.
+    /// A reused numeric index on another source or track is not the same selection.
+    pub(super) fn rebind_analysis(
+        session: &AnalysisSession,
+        key: analyzer_core::AnalysisKey,
+        anchor: EntityAnchor,
+    ) -> Option<analyzer_core::AnalysisKey> {
+        if key.source != session.source_id
+            || (key.revision != session.revision && !session.extends_revision(key.revision))
+        {
+            return None;
+        }
+        session
+            .analysis_key(key.view, key.entity)
+            .filter(|new| new.track == key.track && session.resolve_analysis(*new) == Some(anchor))
+    }
+
     /// Exact local address, independent of the first bit of the selected field.
     pub fn selected_bit(&self) -> Option<BitPos> {
         Some(BitPos::new(
@@ -375,6 +392,7 @@ impl SessionState {
             .zip(selection.selected_node_id)
             .map(|(view, id)| self.field_position(view, id));
         NavEntry {
+            analysis: selection.analysis,
             audio_track: self.navigation.audio_track,
             video_track: self.navigation.video_track,
             anchor: selection.anchor,
@@ -399,7 +417,11 @@ impl SessionState {
     pub(super) fn restore_position(&mut self, entry: &NavEntry) -> Vec<AppEffect> {
         self.close_attachments();
         self.live.pin();
+        let analysis = entry
+            .analysis
+            .and_then(|key| SelectionState::rebind_analysis(&self.session, key, entry.anchor));
         let effects = if self.selection.anchor == entry.anchor
+            && self.selection.analysis == analysis
             && self.selection.selected_frame == entry.frame
             && self.selection.preferred_role == entry.role
             && self.selection.active_codec_unit() == entry.codec_unit
@@ -413,6 +435,7 @@ impl SessionState {
                 entry.codec_unit,
                 entry.layer,
                 entry.frame,
+                analysis,
             )
         };
         self.analysis_view = entry.view;
@@ -533,7 +556,18 @@ impl SessionState {
         } else {
             None
         };
-        self.select_with_frame(anchor, record_history, frame)
+        self.select_with_frame(anchor, record_history, frame, None)
+    }
+
+    pub(crate) fn select_analysis(
+        &mut self,
+        key: analyzer_core::AnalysisKey,
+        record_history: bool,
+    ) -> Vec<AppEffect> {
+        let Some(anchor) = self.session.resolve_analysis(key) else {
+            return Vec::new();
+        };
+        self.select_with_frame(anchor, record_history, None, Some(key))
     }
 
     pub fn select_packet_frame(
@@ -549,7 +583,12 @@ impl SessionState {
         {
             return Vec::new();
         }
-        self.select_with_frame(EntityAnchor::Packet(packet), record_history, Some(frame))
+        self.select_with_frame(
+            EntityAnchor::Packet(packet),
+            record_history,
+            Some(frame),
+            None,
+        )
     }
 
     fn select_with_frame(
@@ -557,6 +596,7 @@ impl SessionState {
         anchor: EntityAnchor,
         record_history: bool,
         frame: Option<FrameId>,
+        analysis: Option<analyzer_core::AnalysisKey>,
     ) -> Vec<AppEffect> {
         if self.transport_view != TransportView::Full
             && matches!(anchor, EntityAnchor::Transport(_))
@@ -566,6 +606,7 @@ impl SessionState {
         if record_history {
             self.live.pin();
             if self.selection.anchor != anchor
+                || self.selection.analysis != analysis
                 || frame.is_some_and(|f| Some(f) != self.selection.selected_frame)
             {
                 self.navigation
@@ -574,7 +615,14 @@ impl SessionState {
             }
         }
         self.aligned_from = None;
-        let effects = self.resolve_anchor(anchor, self.selection.preferred_role, None, None, frame);
+        let effects = self.resolve_anchor(
+            anchor,
+            self.selection.preferred_role,
+            None,
+            None,
+            frame,
+            analysis,
+        );
         if self.analysis_view.track_kind().is_some() {
             self.analysis_view = match self.stage_data {
                 StageDataKind::Video { .. } => AnalysisView::Video,
@@ -587,22 +635,54 @@ impl SessionState {
         effects
     }
 
+    pub fn current_video_pin(&self) -> Option<crate::VideoPin> {
+        let StageDataKind::Video { frame_id, .. } = self.stage_data else {
+            return None;
+        };
+        Some(crate::VideoPin {
+            frame: frame_id,
+            selection: self.decode_selection,
+        })
+    }
+
+    /// The coded picture that supplies the selected pixels, independently
+    /// of the record that triggered a delayed or repeated output.
+    pub fn video_producer(&self) -> Option<FrameId> {
+        let pin = self.current_video_pin()?;
+        if let Some(action) = pin.selection.producer(&self.session, pin.frame) {
+            return Some(action.record);
+        }
+        (pin.selection == analyzer_playback::VideoSelection::Default
+            && !self.session.presentation().clock_excluded(pin.frame)
+            && self
+                .session
+                .presentation()
+                .displays_for_record(pin.frame)
+                .next()
+                .is_none())
+        .then_some(pin.frame)
+    }
+
     /// Resolve against the selected picture, without assigning reference semantics
     /// to a manual pin. A different track can temporarily hide a pin.
-    pub fn comparison_target(
-        &self,
-        comparison: crate::VideoComparison,
-    ) -> Option<analyzer_core::FrameId> {
+    pub fn comparison_target(&self, comparison: crate::VideoComparison) -> Option<crate::VideoPin> {
         let StageDataKind::Video { frame_id, .. } = self.stage_data else {
             return None;
         };
         let target = match comparison {
-            crate::VideoComparison::Pinned(id) => id,
+            crate::VideoComparison::Pinned(pin) => {
+                if !pin.selection.belongs_to(&self.session, pin.frame) {
+                    return None;
+                }
+                pin
+            }
             crate::VideoComparison::Reference(slot) => {
-                slot.target(self.session.picture_references(frame_id)?)?
+                let source = self.video_producer()?;
+                let frame = slot.target(self.session.picture_references(source)?)?;
+                crate::VideoPin::for_reference(&self.session, frame)?
             }
         };
-        (self.session.frame(target)?.track_id == self.session.frame(frame_id)?.track_id)
+        (self.session.frame(target.frame)?.track_id == self.session.frame(frame_id)?.track_id)
             .then_some(target)
     }
 
@@ -613,17 +693,14 @@ impl SessionState {
         codec_unit: Option<SubUnitId>,
         layer: Option<InspectLayer>,
         frame: Option<FrameId>,
+        analysis: Option<analyzer_core::AnalysisKey>,
     ) -> Vec<AppEffect> {
         self.snapshot_current_watches();
         let previous = self.selection.selected_frame;
+        let previous_selection = self.decode_selection;
         self.selection = SelectionState::resolve_for(&self.session, anchor, role, frame);
+        self.selection.analysis = analysis;
         if self.selection.selected_frame != previous {
-            if matches!(
-                self.video_focus.comparison,
-                Some(crate::VideoComparison::Reference(_))
-            ) {
-                self.video_focus.comparison = None;
-            }
             let track = |id| self.session.frame(id).map(|f| f.track_id);
             if previous.and_then(track) != self.selection.selected_frame.and_then(track) {
                 self.video_focus.probe = None;
@@ -650,7 +727,17 @@ impl SessionState {
         self.refresh_stage_data();
         self.inspector_data_mode = InspectorDataMode::Auto;
         self.refresh_inspect_view();
-        self.request_selected_decode()
+        let effects = self.request_selected_decode();
+        if (self.selection.selected_frame != previous
+            || self.decode_selection != previous_selection)
+            && matches!(
+                self.video_focus.comparison,
+                Some(crate::VideoComparison::Reference(_))
+            )
+        {
+            self.video_focus.comparison = None;
+        }
+        effects
     }
 
     pub fn refresh_inspect_view(&mut self) {

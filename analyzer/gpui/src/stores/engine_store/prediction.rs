@@ -553,7 +553,7 @@ mod tests {
     fn begin(store: &mut EngineStore) {
         let tab = store.active_tab();
         let key = DecodeKey {
-            action: None,
+            selection: Default::default(),
             session_id: tab.id,
             frame_id: FrameId(4),
             decode_gen: tab.decode_gen,

@@ -695,7 +695,7 @@ pub struct HierarchyDescriptor {
 
 impl HierarchyDescriptor {
     const LEN: usize = 4;
-    const INDEX_BITS: u32 = 6;
+    pub(super) const INDEX_BITS: u32 = 6;
     const INDEX_RESERVED: u8 = 0b1100_0000;
     const EMBEDDED_RESERVED: u8 = 0b0100_0000;
 

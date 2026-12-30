@@ -337,11 +337,14 @@ impl SessionState {
                         (None, status, None)
                     };
                 let open = if indexed_samples > 0
-                    && let Some(anchor) = self.media_track_anchor(track.id)
+                    && let Some((anchor, analysis)) = self.media_track_target(track.id)
                     && view != AnalysisView::Bitstream
                 {
                     if multiple {
-                        AppCommand::OpenInView { view, anchor }
+                        match analysis {
+                            Some(key) => AppCommand::Locate(crate::Location::Video(key)),
+                            None => AppCommand::OpenInView { view, anchor },
+                        }
                     } else {
                         AppCommand::SetAnalysisView(view)
                     }

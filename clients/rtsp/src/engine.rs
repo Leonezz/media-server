@@ -15,7 +15,11 @@ use client_utils::{
     sink::{RtpPlayout, SequencedMediaFrame},
     tap::{TapDir, TapEvent, TapRtpNegotiationId, TapSequencer, TapSignalingEvent, WireTap},
 };
-use rtp_session::clock::{ClockAnchor, SenderTimeline, local_cname};
+use rtp_formats::codec::vvc::VvcSendMode;
+use rtp_session::{
+    clock::{ClockAnchor, SenderTimeline, local_cname},
+    srtp::SrtpProfile,
+};
 use rtsp_formats::{
     RtspMessage, RtspMessageFramed, consts::methods::RtspMethod, response::RtspResponse,
 };
@@ -28,7 +32,7 @@ use wire_codec::{WireEncode, WireFrame};
 
 use crate::{
     errors::{RtspClientError, RtspClientResult},
-    sdp::{RtspPresentationPlan, RtspPublishTracks, build_announce_presentation_with_srtp},
+    sdp::{RtspPresentationPlan, RtspPublishTracks, build_announce_presentation_with_vvc_mode},
     url::RtspTargetUrl,
 };
 
@@ -95,6 +99,8 @@ pub struct RtspClientEngineConfig {
     pub srtp: RtspSrtpPolicy,
     pub send_options: bool,
     pub rtp_mtu: usize,
+    /// Local ANNOUNCE/RECORD preference. PLAY follows the remote SDP.
+    pub vvc_send_mode: VvcSendMode,
     pub reorder_capacity: usize,
     pub max_gap_wait: Duration,
     /// A zero duration disables the peer inactivity timer.
@@ -106,6 +112,45 @@ pub struct RtspClientEngineConfig {
     pub base_local_ssrc: u32,
 }
 
+impl RtspClientEngineConfig {
+    fn publish_profile(&self, tls: bool) -> RtspClientResult<Option<SrtpProfile>> {
+        match (self.srtp, tls) {
+            (RtspSrtpPolicy::Required, false) => Err(RtspClientError::UnsupportedTransport {
+                method: "ANNOUNCE",
+                detail: "SRTP SDES requires rtsps:// TLS control".to_owned(),
+            }),
+            (RtspSrtpPolicy::Disabled, _) | (_, false) => Ok(None),
+            (_, true) => Ok(Some(crate::sdp::ANNOUNCE_PROFILE)),
+        }
+    }
+
+    /// Exercise a video-only ANNOUNCE binding without opening a connection.
+    /// Use the same send mode and media MTU as the live publication, including
+    /// space for the protection tag on a TLS control connection.
+    pub fn video_publish_egress(
+        &self,
+        video: &codec_common::video::VideoConfig,
+        tls: bool,
+    ) -> RtspClientResult<rtp_adapter::RtpEgressTrackEngine> {
+        let mtu = self.media_mtu(self.publish_profile(tls)?);
+        let params = rtp_adapter::sdp::RtpMediaParameters::from_video_config_with_vvc_mode(
+            video,
+            self.vvc_send_mode,
+        )?;
+        Ok(rtp_adapter::RtpEgressTrackEngine::from_sdp(
+            self.base_local_ssrc,
+            &params.rtpmap,
+            params.fmtp.as_ref(),
+            mtu,
+        )?)
+    }
+
+    pub(crate) fn media_mtu(&self, profile: Option<SrtpProfile>) -> usize {
+        self.rtp_mtu
+            .saturating_sub(profile.map_or(0, |p| p.rtp_tag_len()))
+    }
+}
+
 impl Default for RtspClientEngineConfig {
     fn default() -> Self {
         Self {
@@ -114,6 +159,7 @@ impl Default for RtspClientEngineConfig {
             srtp: RtspSrtpPolicy::PreferOnTls,
             send_options: true,
             rtp_mtu: DEFAULT_RTP_MTU,
+            vvc_send_mode: VvcSendMode::IN_ORDER,
             reorder_capacity: DEFAULT_INGEST_REORDER_CAP,
             max_gap_wait: DEFAULT_INGEST_MAX_GAP_WAIT,
             read_timeout: Duration::from_secs(20),
@@ -298,6 +344,9 @@ pub struct RtspClientEngine {
     session_timeout: Duration,
     keepalive_deadline: Option<Instant>,
     tracks: Vec<ClientTrackState>,
+    interleave:
+        rtp_adapter::engine::RtpAvInterleave<Option<rtp_formats::packet::sequencer::PacketOrigins>>,
+    paired: tracks::PairedPlayout,
     pending_sample: Option<PendingSample>,
     interleaved_channels: HashMap<u8, (usize, bool)>,
     unknown_channels: yams_diagnostics::FailureCount,
@@ -390,17 +439,13 @@ impl RtspClientEngine {
                 detail: "RTSP multicast publishing is not supported".to_owned(),
             });
         }
-        if config.srtp == RtspSrtpPolicy::Required && !target.is_tls {
-            return Err(RtspClientError::UnsupportedTransport {
-                method: "ANNOUNCE",
-                detail: "SRTP SDES requires rtsps:// TLS control".to_owned(),
-            });
-        }
-        let use_savpf = matches!(
-            config.srtp,
-            RtspSrtpPolicy::Required | RtspSrtpPolicy::PreferOnTls
-        ) && target.is_tls;
-        build_announce_presentation_with_srtp(&target.request_uri, publish_tracks, use_savpf)
+        let use_savpf = config.publish_profile(target.is_tls)?.is_some();
+        build_announce_presentation_with_vvc_mode(
+            &target.request_uri,
+            publish_tracks,
+            use_savpf,
+            config.vvc_send_mode,
+        )
     }
 
     /// A transport retry keeps only the capture sequence. The old dialog,
@@ -463,6 +508,8 @@ impl RtspClientEngine {
             session_timeout: Duration::from_secs(DEFAULT_SESSION_TIMEOUT_SECS),
             keepalive_deadline: None,
             tracks: Vec::new(),
+            interleave: Default::default(),
+            paired: Default::default(),
             pending_sample: None,
             interleaved_channels: HashMap::new(),
             unknown_channels: Default::default(),
@@ -689,6 +736,11 @@ impl RtspClientEngine {
                     consider(at);
                 }
             }
+            if self.read_idle_since.is_some()
+                && let Some(deadline) = self.interleave.poll_timeout()
+            {
+                consider(deadline);
+            }
             if let Some(deadline) = self.playout.deadline() {
                 consider(deadline);
             }
@@ -732,7 +784,7 @@ impl RtspClientEngine {
         if self.is_closing() {
             return Ok(None);
         }
-        self.playout.expire(now, &mut self.events);
+        self.release_playout(now, tap, |playout, events| playout.expire(now, events));
         self.poll_tracks(now, rtcp_jitter_factor, tap)?;
 
         if matches!(
@@ -764,6 +816,11 @@ impl RtspClientEngine {
         }
 
         self.cancel_pending_sample();
+        // Explicit stop cancels held ingress. Clean EOF takes the separate
+        // finish_ingest path and drains every pending sample first.
+        self.interleave = Default::default();
+        self.paired = Default::default();
+        self.playout = Default::default();
         self.discard_udp(now);
         self.send_bye(now, tap);
         self.transactions.cancel();
@@ -788,8 +845,12 @@ impl RtspClientEngine {
 
     /// Stop at the first gap. An upstream failure must not resume parsing,
     /// flush an incomplete reassembly, or promote a suffix after a loss.
-    pub(crate) fn take_playout_prefix(&mut self) -> VecDeque<SequencedMediaFrame> {
-        self.playout.finish(&mut self.events);
+    pub(crate) fn take_playout_prefix<T: WireTap>(
+        &mut self,
+        now: Instant,
+        tap: &mut T,
+    ) -> VecDeque<SequencedMediaFrame> {
+        self.finish_playout(now, tap);
         self.events
             .drain(..)
             .take_while(|event| {

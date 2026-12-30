@@ -367,6 +367,7 @@ mod tests {
             units: &s.sub_units,
             projected: None,
             sample: frame.kind != FrameKind::Config,
+            exclude_clock: false,
             epoch: Some(2),
             description: Some(SampleDescription {
                 index: 1,

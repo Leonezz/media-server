@@ -1,34 +1,200 @@
 //! RFC 9328 §§7.2–7.3 media parameters. Parsing a declaration does not
 //! imply that its operating point, level, or interleaving can be negotiated.
 
-use std::{fmt, num::NonZeroU32, str::FromStr};
+use std::{
+    fmt,
+    num::{NonZeroU16, NonZeroU32},
+    str::FromStr,
+};
 
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
 };
 use bytes::{Buf, Bytes};
-use codec_vvc::{VvcGeneralConstraints, VvcNalUnit, VvcNaluType, VvcProfileTierLevel};
+use codec_vvc::{
+    VvcConfig, VvcGeneralConstraints, VvcNalUnit, VvcNaluHeader, VvcNaluType, VvcProfileTierLevel,
+};
 use wire_codec::{
     BitRead, ByteCursor, ByteReader, DelimitedFields, FieldSpec, StructSchema, TextCursor,
     TextFieldError, TextInspect, WireCodecError, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 use yams_diagnostics::{Diagnostic, ResultExt, frame, reason};
 
-use super::{VvcDonMode, check_count, check_header};
+use super::{
+    RtpVvcBinding, VvcDonMode, check_count, check_header,
+    operating::{DeclaredOls, level, profile},
+};
 use crate::{
     codec::fmtp,
     errors::{RtpError, RtpResult},
+    packet::sequencer::ReassemblyBudget,
 };
 
-const DEFAULT_LEVEL: u8 = 51;
-const DEFAULT_PROFILE: u8 = 1;
+pub(super) const DEFAULT_LEVEL: u8 = 51;
+pub(super) const DEFAULT_PROFILE: u8 = 1;
 const MAX_PROFILE_ID: u8 = 127;
 const MAX_SUBLAYER: u8 = 6;
 const MAX_OLS: u16 = 256;
 const MAX_DON_DIFF: u16 = 32_767;
 // Bound decoded parameter data before allocating Base64 output or NAL tables.
 const MAX_FMTP_BYTES: usize = 1 << 20;
+
+pub(super) fn parameter_sets(config: &VvcConfig) -> impl Iterator<Item = &VvcNalUnit> {
+    config
+        .vps()
+        .into_iter()
+        .chain([config.sps(), config.pps()])
+        .chain(config.aps())
+}
+
+pub(super) fn prefix_sets(config: &VvcConfig) -> impl Iterator<Item = &VvcNalUnit> {
+    parameter_sets(config).filter(|set| set.header().nal_unit_type != VvcNaluType::SuffixApsNut)
+}
+
+/// Checked receiver limits for RFC 9328 §§6–7. The mode bit alone cannot
+/// configure a de-packetizer. The sender must also specify both limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VvcInterleaving {
+    max_don_diff: NonZeroU16,
+    depack_buf_bytes: NonZeroU32,
+}
+
+impl VvcInterleaving {
+    pub fn max_don_diff(self) -> u16 {
+        self.max_don_diff.get()
+    }
+
+    pub fn depack_buf_bytes(self) -> usize {
+        self.depack_buf_bytes.get() as usize
+    }
+}
+
+/// A local RFC 9328 sending policy. The default uses decoding order and
+/// omits DONL. A receiver can support more policies than this sender.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VvcSendMode {
+    depack_buf_bytes: Option<NonZeroU32>,
+    sublayer_id: Option<u8>,
+    ols_id: Option<u16>,
+}
+
+impl VvcSendMode {
+    pub const IN_ORDER: Self = Self {
+        depack_buf_bytes: None,
+        sublayer_id: None,
+        ols_id: None,
+    };
+    // The first slice crosses exactly one adjacent prefix NAL.
+    const SLICE_FIRST_DIFF: u16 = 1;
+
+    /// Start the first slice (including its entire FU train) one NAL early.
+    /// Its preceding prefix travels separately. Earlier parameter sets and
+    /// later NALs remain eligible for aggregation in decoding order.
+    pub fn slice_first(depack_buf_bytes: u32) -> RtpResult<Self> {
+        // At least the adjacent pair must fit in the receiver's buffer.
+        let min = 2 * VvcNaluHeader::LEN;
+        if !(min..=ReassemblyBudget::MAX_BYTES).contains(&(depack_buf_bytes as usize)) {
+            return Err(RtpError::payload_field(
+                RtpVvcFmtp::F.sprop_depack_buf_bytes.descriptor().name,
+                depack_buf_bytes as usize,
+                min,
+                ReassemblyBudget::MAX_BYTES,
+            ));
+        }
+        Ok(Self {
+            depack_buf_bytes: NonZeroU32::new(depack_buf_bytes),
+            ..Self::IN_ORDER
+        })
+    }
+
+    /// Resolve local packetization from the exact declaration used for SDP.
+    pub fn from_interleaving(limits: Option<VvcInterleaving>) -> RtpResult<Self> {
+        match limits {
+            None => Ok(Self::IN_ORDER),
+            Some(limits) if limits.max_don_diff() == Self::SLICE_FIRST_DIFF => {
+                Self::slice_first(limits.depack_buf_bytes.get())
+            }
+            Some(_) => Err(RtpError::VvcInterleavingUnsupported),
+        }
+    }
+
+    pub fn depack_buf_bytes(self) -> Option<usize> {
+        self.depack_buf_bytes.map(|bytes| bytes.get() as usize)
+    }
+
+    /// Declare a ceiling on every transmitted NAL, without dropping or
+    /// rewriting pictures. The producer supplies the selected sub-bitstream.
+    pub fn with_sublayer_id(mut self, id: u8) -> RtpResult<Self> {
+        if id > MAX_SUBLAYER {
+            return Err(RtpError::payload_field(
+                RtpVvcFmtp::F.sprop_sublayer_id.descriptor().name,
+                id,
+                0,
+                MAX_SUBLAYER.into(),
+            ));
+        }
+        self.sublayer_id = Some(id);
+        Ok(self)
+    }
+
+    /// Select a single independent output layer set from the signalled VPS.
+    pub fn with_ols_id(mut self, id: u16) -> RtpResult<Self> {
+        if id > MAX_OLS {
+            return Err(RtpError::payload_field(
+                RtpVvcFmtp::F.sprop_ols_id.descriptor().name,
+                id,
+                0,
+                MAX_OLS.into(),
+            ));
+        }
+        self.ols_id = Some(id);
+        Ok(self)
+    }
+
+    pub fn sublayer_id(self) -> Option<u8> {
+        self.sublayer_id
+    }
+
+    pub fn ols_id(self) -> Option<u16> {
+        self.ols_id
+    }
+
+    pub(super) fn with_selection(mut self, ols: Option<u16>, tid: Option<u8>) -> RtpResult<Self> {
+        if let Some(id) = ols {
+            self = self.with_ols_id(id)?;
+        }
+        if let Some(id) = tid {
+            self = self.with_sublayer_id(id)?;
+        }
+        Ok(self)
+    }
+
+    pub(super) fn check_config(self, config: &VvcConfig) -> RtpResult<()> {
+        if let Some(tid) = self.sublayer_id
+            && prefix_sets(config).any(|n| n.header().temporal_id() > tid)
+        {
+            return Err(RtpError::VvcConfiguration(
+                "parameter set exceeds sprop-sublayer-id",
+            ));
+        }
+        if let Some(capacity) = self.depack_buf_bytes() {
+            // The first AU sends at least SPS, PPS and the slice. At each
+            // insertion after the first, §6 retains the greatest-DON NAL.
+            // Any of these mandatory sets must fit with at least one header.
+            for set in prefix_sets(config) {
+                let required = set.encoded_len().saturating_add(VvcNaluHeader::LEN);
+                if required > capacity {
+                    return Err(RtpError::VvcDepackBufferTooSmall {
+                        required,
+                        declared: capacity,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "vvc_interop_constraints", spec = media_standards::RFC9328, syntax = "7.2")]
@@ -171,6 +337,42 @@ pub struct RtpVvcFmtp {
 }
 
 impl RtpVvcFmtp {
+    fn check_max_don_diff(value: u16) -> RtpResult<u16> {
+        if value > MAX_DON_DIFF {
+            return Err(RtpError::payload_field(
+                Self::F.sprop_max_don_diff.descriptor().name,
+                value,
+                0,
+                MAX_DON_DIFF.into(),
+            ));
+        }
+        Ok(value)
+    }
+
+    /// An RTSP declaration describes the remote sender. Its depack-buf-cap
+    /// describes the opposite direction and is ignored (§7.3.4).
+    pub fn interleaving(&self) -> RtpResult<Option<VvcInterleaving>> {
+        if self.sprop_depack_buf_bytes.unwrap_or_default() as usize > ReassemblyBudget::MAX_BYTES {
+            return Err(RtpError::VvcConfiguration(
+                "de-packetization buffer exceeds receiver capacity",
+            ));
+        }
+        let Some(max_don_diff) = self.sprop_max_don_diff.and_then(NonZeroU16::new) else {
+            return Ok(None);
+        };
+        Self::check_max_don_diff(max_don_diff.get())?;
+        let depack_buf_bytes = self
+            .sprop_depack_buf_bytes
+            .and_then(NonZeroU32::new)
+            .ok_or(RtpError::VvcConfiguration(
+                "missing de-packetization buffer",
+            ))?;
+        Ok(Some(VvcInterleaving {
+            max_don_diff,
+            depack_buf_bytes,
+        }))
+    }
+
     pub fn don_mode(&self) -> VvcDonMode {
         if self.sprop_max_don_diff.unwrap_or_default() == 0 {
             VvcDonMode::InOrder
@@ -321,18 +523,7 @@ impl TextInspect for RtpVvcFmtp {
             );
             optional!(sprop_max_don_diff, {
                 don_diff = Some(p.value());
-                p.number(c, f.sprop_max_don_diff, |n: u16| {
-                    if n > MAX_DON_DIFF {
-                        Err(RtpError::payload_field(
-                            "sprop-max-don-diff",
-                            n,
-                            0,
-                            MAX_DON_DIFF.into(),
-                        ))
-                    } else {
-                        Ok(n)
-                    }
-                })?
+                p.number(c, f.sprop_max_don_diff, Self::check_max_don_diff)?
             });
             optional!(
                 sprop_depack_buf_bytes,
@@ -503,23 +694,22 @@ impl fmt::Display for RtpVvcFmtp {
     }
 }
 
-fn profile(config: &codec_vvc::VvcConfig) -> RtpResult<&VvcProfileTierLevel> {
-    config
-        .sequence()
-        .prefix
-        .profile_tier_level
-        .as_deref()
-        .ok_or(RtpError::VvcConfiguration(
-            "missing single-layer profile-tier-level",
-        ))
-}
-
 impl TryFrom<&codec_vvc::VvcConfig> for RtpVvcFmtp {
     type Error = RtpError;
 
     fn try_from(config: &codec_vvc::VvcConfig) -> RtpResult<Self> {
+        Self::from_config(config, VvcSendMode::IN_ORDER)
+    }
+}
+
+impl RtpVvcFmtp {
+    /// Derive both the operating point and the sender's order declaration.
+    pub fn from_config(config: &codec_vvc::VvcConfig, mode: VvcSendMode) -> RtpResult<Self> {
+        mode.check_config(config)?;
         let ptl = profile(config)?;
-        if ptl.ptl_multilayer_enabled_flag {
+        if let Some(id) = mode.ols_id {
+            DeclaredOls::validate(id, config)?;
+        } else if ptl.ptl_multilayer_enabled_flag {
             return Err(RtpError::VvcConfiguration("multilayer profile"));
         }
         let constraints = VvcInteropConstraints::decode_exact(ptl.encode_constraints()?)?;
@@ -528,10 +718,18 @@ impl TryFrom<&codec_vvc::VvcConfig> for RtpVvcFmtp {
             tier_flag: Some(ptl.general_tier_flag),
             sub_profile_id: ptl.general_sub_profile_idc.clone(),
             interop_constraints: Some(constraints),
-            level_id: Some(ptl.general_level_idc),
+            level_id: Some(level(ptl, mode.sublayer_id)),
+            sprop_sublayer_id: mode.sublayer_id,
+            sprop_ols_id: mode.ols_id,
             sprop_vps: config.vps().cloned().into_iter().collect(),
             sprop_sps: vec![config.sps().clone()],
             sprop_pps: vec![config.pps().clone()],
+            sprop_max_don_diff: Some(if mode.depack_buf_bytes.is_some() {
+                VvcSendMode::SLICE_FIRST_DIFF
+            } else {
+                0
+            }),
+            sprop_depack_buf_bytes: mode.depack_buf_bytes.map(NonZeroU32::get),
             ..Self::default()
         };
         // APS are not SDP parameters in RFC 9328. The packetizer places
@@ -543,12 +741,16 @@ impl TryFrom<&codec_vvc::VvcConfig> for RtpVvcFmtp {
         }
         Ok(params)
     }
-}
 
-impl RtpVvcFmtp {
     /// Bind when receiver capabilities are meaningful. This implementation
     /// does not negotiate a receiver-selected layer, level or rate.
-    pub fn to_video_config(&self) -> RtpResult<Option<codec_vvc::VvcConfig>> {
+    pub fn to_video_config(&self) -> RtpResult<Option<VvcConfig>> {
+        self.negotiated_binding().map(|binding| binding.config)
+    }
+
+    /// Unlike §7.3.4 declarations, an offer/answer cannot silently discard
+    /// an active receiver-selected operating point or rate constraint.
+    pub fn negotiated_binding(&self) -> RtpResult<RtpVvcBinding> {
         if self.recv_ols_id.is_some() || self.recv_sublayer_id.is_some() {
             return Err(RtpError::VvcConfiguration(
                 "output layer set or sublayer selection",
@@ -559,110 +761,78 @@ impl RtpVvcFmtp {
                 "receiver-specific level or rate selection",
             ));
         }
-        self.to_declarative_video_config()
+        self.declarative_binding()
     }
 
     /// RFC 9328 §7.3.4: RTSP/SAP declarations describe only the bitstream.
     /// Retain all six receiver parameters for inspection and re-encoding,
     /// but never apply them to a declarative track.
-    pub fn to_declarative_video_config(&self) -> RtpResult<Option<codec_vvc::VvcConfig>> {
-        self.don_mode().require_in_order()?;
-        if self.sprop_ols_id.is_some()
-            || self.sprop_sublayer_id.is_some_and(|id| id != MAX_SUBLAYER)
-        {
-            return Err(RtpError::VvcConfiguration(
-                "output layer set or sublayer selection",
-            ));
-        }
-        if self
-            .interop_constraints
-            .as_ref()
-            .is_some_and(|c| c.multilayer)
-        {
-            return Err(RtpError::VvcConfiguration("multilayer profile"));
-        }
+    pub fn to_declarative_video_config(&self) -> RtpResult<Option<VvcConfig>> {
+        self.declarative_binding().map(|binding| binding.config)
+    }
+
+    /// Bind the operating point and the receive window from the same fmtp.
+    pub fn declarative_binding(&self) -> RtpResult<RtpVvcBinding> {
+        // The public fields can also be populated without the text parser.
+        let selection =
+            VvcSendMode::IN_ORDER.with_selection(self.sprop_ols_id, self.sprop_sublayer_id)?;
         if self.sprop_dci.is_some() || !self.sprop_sei.is_empty() {
             return Err(RtpError::VvcConfiguration("out-of-band DCI or SEI"));
         }
-        if self.sprop_vps.is_empty() && self.sprop_sps.is_empty() && self.sprop_pps.is_empty() {
-            // None carries only the RFC 9328 §7.2 defaults into the receiver.
-            // Never discard an explicit operating point that requires an SPS.
-            if self.effective_profile_id() != DEFAULT_PROFILE
-                || self.effective_tier_flag()
-                || self.effective_level_id() != DEFAULT_LEVEL
-                || !self.sub_profile_id.is_empty()
-                || self
-                    .interop_constraints
-                    .as_ref()
-                    .is_some_and(|c| !c.frame_only || c.general.is_some())
-            {
-                return Err(RtpError::VvcConfiguration(
-                    "non-default operating point without an SPS",
-                ));
-            }
-            return Ok(None);
-        }
-        let ([sps], [pps]) = (self.sprop_sps.as_slice(), self.sprop_pps.as_slice()) else {
-            return Err(RtpError::VvcConfiguration("expected one SPS and one PPS"));
-        };
         if self.sprop_vps.len() > 1 {
             return Err(RtpError::VvcConfiguration("multiple video parameter sets"));
         }
-        let config = codec_vvc::VvcConfig::try_new(
-            self.sprop_vps.first().cloned(),
-            sps.clone(),
-            pps.clone(),
-        )?;
-        let ptl = profile(&config)?;
+        let vps = self.sprop_vps.first();
+        let config = match (self.sprop_sps.as_slice(), self.sprop_pps.as_slice()) {
+            ([], []) if vps.is_none() || self.sprop_ols_id.is_some() => None,
+            ([sps], [pps]) => Some(VvcConfig::try_new(vps.cloned(), sps.clone(), pps.clone())?),
+            _ => return Err(RtpError::VvcConfiguration("expected one SPS and one PPS")),
+        };
+        if let Some(config) = &config {
+            selection.check_config(config)?;
+        }
+        let ols = match (self.sprop_ols_id, config.as_ref()) {
+            (Some(id), Some(config)) => Some(DeclaredOls::from_config(id, config)?),
+            (Some(id), None) => Some(DeclaredOls::from_vps(id, vps)?),
+            (None, _) => None,
+        };
+        let ptl = match &ols {
+            Some(ols) => Some(&ols.ptl),
+            None => config.as_ref().map(profile).transpose()?,
+        };
+        self.check_profile(ptl)?;
+        Ok(RtpVvcBinding {
+            config,
+            interleaving: self.interleaving()?,
+            ols: ols.map(Into::into),
+            sublayer_id: self.sprop_sublayer_id,
+        })
+    }
+
+    fn check_profile(&self, ptl: Option<&VvcProfileTierLevel>) -> RtpResult<()> {
         let (frame_only, multilayer, general) = self
             .interop_constraints
             .as_ref()
             .map_or((true, false, None), |c| {
                 (c.frame_only, c.multilayer, c.general.as_ref())
             });
-        if self.effective_profile_id() != ptl.general_profile_idc
-            || self.effective_tier_flag() != ptl.general_tier_flag
-            || self.effective_level_id() != ptl.general_level_idc
-            || self.sub_profile_id != ptl.general_sub_profile_idc
-            || frame_only != ptl.ptl_frame_only_constraint_flag
-            || multilayer != ptl.ptl_multilayer_enabled_flag
-            || general != ptl.constraints.as_ref()
+        if multilayer && self.sprop_ols_id.is_none() {
+            return Err(RtpError::VvcConfiguration("multilayer profile"));
+        }
+        if self.effective_profile_id() != ptl.map_or(DEFAULT_PROFILE, |p| p.general_profile_idc)
+            || self.effective_tier_flag() != ptl.is_some_and(|p| p.general_tier_flag)
+            || self.effective_level_id()
+                != ptl.map_or(DEFAULT_LEVEL, |p| level(p, self.sprop_sublayer_id))
+            || self.sub_profile_id.as_slice()
+                != ptl.map_or(&[][..], |p| p.general_sub_profile_idc.as_slice())
+            || frame_only != ptl.is_none_or(|p| p.ptl_frame_only_constraint_flag)
+            || multilayer != ptl.is_some_and(|p| p.ptl_multilayer_enabled_flag)
+            || general != ptl.and_then(|p| p.constraints.as_ref())
         {
             return Err(RtpError::VvcConfiguration(
-                "SDP contradicts SPS profile-tier-level",
+                "SDP contradicts the applicable profile-tier-level",
             ));
         }
-        Ok(Some(config))
+        Ok(())
     }
-}
-
-/// A later in-band SPS may lower the level, but cannot widen the signalled
-/// operating point. Without out-of-band sets the RFC 9328 §7.2 defaults apply.
-pub(super) fn check_inband_profile(
-    announced: Option<&codec_vvc::VvcConfig>,
-    actual: &codec_vvc::VvcConfig,
-) -> RtpResult<()> {
-    let ptl = profile(actual)?;
-    let allowed = if let Some(config) = announced {
-        let expected = profile(config)?;
-        ptl.general_profile_idc == expected.general_profile_idc
-            && ptl.general_tier_flag == expected.general_tier_flag
-            && ptl.general_level_idc <= expected.general_level_idc
-            && ptl.general_sub_profile_idc == expected.general_sub_profile_idc
-            && ptl.ptl_frame_only_constraint_flag == expected.ptl_frame_only_constraint_flag
-            && ptl.constraints == expected.constraints
-    } else {
-        ptl.general_profile_idc == DEFAULT_PROFILE
-            && !ptl.general_tier_flag
-            && ptl.general_level_idc <= DEFAULT_LEVEL
-            && ptl.general_sub_profile_idc.is_empty()
-            && ptl.ptl_frame_only_constraint_flag
-            && ptl.constraints.is_none()
-    };
-    if !allowed || ptl.ptl_multilayer_enabled_flag {
-        return Err(RtpError::VvcConfiguration(
-            "in-band SPS exceeds the negotiated profile-tier-level",
-        ));
-    }
-    Ok(())
 }

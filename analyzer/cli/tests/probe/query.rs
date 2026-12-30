@@ -282,6 +282,109 @@ fn info_exposes_opaque_ogg_packets_and_their_logical_stream() {
 }
 
 #[test]
+fn picture_queries_need_an_index_on_a_track_in_the_record_range() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("interleaved.ts");
+    std::fs::write(
+        &path,
+        analyzer_inputs::demo::build_reordered_vvc_ts(0, true),
+    )
+    .unwrap();
+    let path = path.to_str().unwrap();
+    let records = report(&["query", "records", path]);
+    let rows = records["data"]["rows"].as_array().unwrap();
+    let pair = rows
+        .windows(2)
+        .find(|w| w[0]["type"] == "audio" && w[1]["codec"] == "vvc")
+        .unwrap();
+    let audio = pair[0]["record"].as_u64().unwrap();
+    let end = audio + 1;
+    for entity in ["pictures", "displays"] {
+        for (flag, range) in [
+            ("--record", audio.to_string()),
+            ("--records", format!("{audio}..{end}")),
+        ] {
+            probe(
+                &["query", entity, path, flag, &range, "--require-complete"],
+                4,
+            );
+        }
+        // A video index still exists if the physical range is a filter on an
+        // explicit video track, or if no record at all matches beyond EOF.
+        let video = pair[1]["track"].as_u64().unwrap().to_string();
+        let range = format!("{audio}..{end}");
+        for filters in [
+            &["--records", range.as_str(), "--track", video.as_str()][..],
+            &["--records", "1000..1100"],
+        ] {
+            let r = report(&[&["query", entity, path, "--require-complete"][..], filters].concat());
+            assert_eq!(r["data"]["rows"], json!([]));
+        }
+        // Including the neighbouring video record enables the index even
+        // if reordering leaves this particular record without a display.
+        report(&[
+            "query",
+            entity,
+            path,
+            "--records",
+            &format!("{audio}..{}", end + 1),
+            "--require-complete",
+        ]);
+    }
+}
+
+#[test]
+fn opaque_vvc_tracks_expose_records_without_claiming_picture_or_display_indexes() {
+    use analyzer_inputs::demo::{Av2SampleEntryKind, build_av2_mp4};
+
+    let dir = tempfile::tempdir().unwrap();
+    let check = |name: &str, bytes: &[u8], records: usize| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let path = path.to_str().unwrap();
+        let info = report(&["info", path, "--verbose"]);
+        let track = &info["data"]["tracks"][0];
+        assert_eq!(track["codec"], "vvc");
+        assert_eq!(track["capabilities"]["discovered"], true);
+        assert_eq!(track["capabilities"]["syntax_inspectable"], false);
+        assert_eq!(track["presentation_index"], false);
+        let rows = report(&["query", "records", path]);
+        assert_eq!(rows["data"]["rows"].as_array().unwrap().len(), records);
+        for entity in ["pictures", "displays"] {
+            probe(
+                &[
+                    "query",
+                    entity,
+                    path,
+                    "--format",
+                    "json",
+                    "--require-complete",
+                ],
+                4,
+            );
+        }
+    };
+    // Retain a real visual entry and its sample table. Only the labels
+    // identify VVC. Neither the configuration nor the samples are NALs.
+    let mut movie = build_av2_mp4(Av2SampleEntryKind::Au02, false).to_vec();
+    let pos = |tag: &[u8]| movie.windows(4).rposition(|b| b == tag).unwrap();
+    let (entry, config) = (pos(b"au02"), pos(b"au2C"));
+    movie[config..config + 4].copy_from_slice(b"vvcC");
+    for kind in [b"vvc1", b"vvi1"] {
+        movie[entry..entry + 4].copy_from_slice(kind);
+        check("opaque.mp4", &movie, 3);
+    }
+    // A demuxable Matroska block is still opaque, even with a sync flag.
+    check(
+        "opaque.mkv",
+        b"\x1a\x45\xdf\xa3\x8b\x42\x82\x88matroska\x18\x53\x80\x67\xff\
+        \x16\x54\xae\x6b\x9d\xae\x9b\xd7\x81\x07\x73\xc5\x81\x2a\x83\x81\x01\x86\x8fV_MPEGI/ISO/VVC\
+        \x1f\x43\xb6\x75\xff\xe7\x81\0\xa3\x87\x87\0\0\x80\0\xa1\x80",
+        1,
+    );
+}
+
+#[test]
 fn info_exposes_matroska_track_identity_without_a_codec_provider() {
     // A single UTF-8 subtitle in a Block carried by track number 7, UID 42.
     let bytes = [
@@ -833,14 +936,15 @@ fn no_synthetic_clocks_and_half_open_windows() {
         "--track",
         "0",
         "--from",
-        "5.872533s",
+        // pos 3046374: CT 176176 minus the 1001-tick edit at 30 kHz.
+        "5.839166s",
         "--to",
-        "5872534us",
+        "5839167us",
     ]);
     let rows = timed["data"]["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["record"], 453);
-    assert_eq!(rows[0]["pts_us"], 5_872_533);
+    assert_eq!(rows[0]["pts_us"], 5_839_166);
     assert_eq!(rows[0]["clock"]["denominator"], 1_000_000_000);
     assert!(rows[0]["arrival_us"].is_null());
     let end = report(&[

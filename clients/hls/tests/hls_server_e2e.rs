@@ -31,6 +31,7 @@ use futures::StreamExt;
 use hls_client::client::{HlsClient, HlsClientConfig};
 use http_server::server::HttpServer;
 use media_core::delivery::{DeliveryPolicy, QueueLimits};
+use mp4_formats::boxes::Av2SampleEntryKind;
 use stream_center::{
     events::PublishRequest,
     gop::MediaFrame,
@@ -58,6 +59,10 @@ struct TestHttpEnv {
 
 impl TestHttpEnv {
     async fn start() -> Self {
+        Self::start_with_av2_entry(Av2SampleEntryKind::Av02).await
+    }
+
+    async fn start_with_av2_entry(av2_entry: Av2SampleEntryKind) -> Self {
         let mut stream_center = StreamCenter::new();
         let center = stream_center.handle();
         tokio::spawn(async move {
@@ -68,6 +73,7 @@ impl TestHttpEnv {
         let addr = listener.local_addr().unwrap();
         let packager_cfg = http_server::sessions::cmaf_packager::CmafPackagerConfig::builder()
             .segmenter(mp4_adapter::cmaf::CmafSegmenterConfig {
+                av2_entry,
                 min_segment_duration_ns: 300_000_000,
                 target_segment_duration_ns: 600_000_000,
                 part_target_duration_ns: 150_000_000,
@@ -257,6 +263,47 @@ async fn run_hls_pull_suite<B: HttpClientBackend>(low_latency: bool) {
             .iter()
             .any(|(_, ev)| matches!(ev, TapEvent::Qos(TapQosEvent::FrameLineage { .. })))
     );
+}
+
+#[path = "../../httpfmp4/tests/fixtures/av2_manifest.rs"]
+mod av2_manifest;
+
+#[tokio::test]
+async fn e2e_av2_hls_standard_and_low_latency() {
+    av2_hls(Av2SampleEntryKind::Av02).await;
+}
+
+#[tokio::test]
+async fn e2e_av2_hls_au02_header_change_standard_and_low_latency() {
+    av2_hls(Av2SampleEntryKind::Au02).await;
+}
+
+async fn av2_hls(entry: Av2SampleEntryKind) {
+    for low_latency in [false, true] {
+        let report = av2_manifest::round_trip(
+            client_utils::tap::ManifestKind::HlsPlaylist,
+            entry,
+            |url, tap, mut sink| async move {
+                HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
+                    low_latency,
+                    session: SessionOptions::ordered(),
+                    ..Default::default()
+                })
+                .with_tap(tap)
+                .pull_into_sink(&url, &mut sink)
+                .await
+                .unwrap()
+            },
+        )
+        .await;
+        assert!(report.playlists_fetched >= 2);
+        assert_eq!((report.segments_skipped, report.parts_skipped), (0, 0));
+        if low_latency {
+            assert!(report.parts_fetched > 0);
+        } else {
+            assert!(report.segments_fetched > 0);
+        }
+    }
 }
 
 #[tokio::test]

@@ -19,6 +19,7 @@ use client_utils::{
 };
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use futures::{StreamExt, channel::mpsc::Receiver};
+use rtp_formats::codec::vvc::VvcSendMode;
 use rtsp_client::{
     client::{RtspClient, RtspSessionReport},
     errors::RtspClientResult,
@@ -56,6 +57,13 @@ struct TestRtspEnv {
 
 impl TestRtspEnv {
     async fn start_with_auth(auth: Option<AdmissionService>) -> Self {
+        Self::start_with_options(auth, VvcSendMode::IN_ORDER).await
+    }
+
+    async fn start_with_options(
+        auth: Option<AdmissionService>,
+        vvc_send_mode: VvcSendMode,
+    ) -> Self {
         let mut stream_center = StreamCenter::new();
         let sc_tx = stream_center.handle();
         tokio::spawn(async move {
@@ -68,7 +76,8 @@ impl TestRtspEnv {
             listener,
             sc_tx.clone(),
             auth.unwrap_or_else(AdmissionService::local_development),
-        );
+        )
+        .with_vvc_send_mode(vvc_send_mode);
 
         tokio::spawn(async move {
             let _ = srv.run_until(Default::default()).await;

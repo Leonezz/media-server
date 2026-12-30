@@ -137,6 +137,7 @@ pub(super) fn build_fragmented_init_segment(
                 0,
             ),
             tref: None,
+            trgr: None,
             edts: edits.video,
             mdia: MediaBox {
                 mdhd: MediaHeaderBox {
@@ -179,6 +180,7 @@ pub(super) fn build_fragmented_init_segment(
         tracks.push(TrackBox {
             tkhd: TrackHeaderBox::default_audio(tid, 0),
             tref: None,
+            trgr: None,
             edts: edits.audio,
             mdia: MediaBox {
                 mdhd: MediaHeaderBox {

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 
 use analyzer_app::{AppCommand, Location, SessionId, SessionState, TimeMatch};
-use analyzer_core::{EntityAnchor, FrameId};
+use analyzer_core::EntityAnchor;
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
     Render, Styled, Subscription, Window, assets::IconName, div, px,
@@ -146,12 +146,17 @@ fn preview(
     if input.is_empty() {
         return Ok(vec![]);
     }
-    let describe = |id: FrameId| {
+    let describe = |pin: analyzer_app::VideoPin| {
+        let id = pin.frame;
         let f = tab.session.frame(id).ok_or(t!("locate_missing_record"))?;
-        let time = tab
-            .session
-            .frame_time(id)
-            .map(|time| format!(" · PTS {}", analyzer_app::format_micros(time.micros())))
+        let producer = pin
+            .selection
+            .producer(&tab.session, id)
+            .and_then(|action| tab.session.frame(action.record))
+            .unwrap_or(f);
+        let time = analyzer_app::VideoStep::at_selection(&tab.session, id, pin.selection)
+            .at
+            .map(|time| format!(" · PTS {}", analyzer_app::format_micros(time)))
             .unwrap_or_default();
         let visibility = if tab.frame_visible(id) {
             "".into()
@@ -163,14 +168,18 @@ fn preview(
                 "locate_record",
                 clock = time,
                 size = visibility,
-                record = f.index,
-                kind = analyzer_app::frame_badge(&tab.session, f),
+                record = pin.label(),
+                kind = analyzer_app::frame_badge(&tab.session, producer),
                 track = f.track_id.0
             )
             .into_owned(),
         )
     };
     let (location, label) = match kind {
+        Kind::Record if input.contains(':') => {
+            let (location, pin) = tab.video_location(input).ok_or(t!("locate_out_of_range"))?;
+            (location, describe(pin)?)
+        }
         Kind::Record => {
             let number = input.strip_prefix('#').unwrap_or(input).trim_start();
             let index = decimal(number)
@@ -182,7 +191,13 @@ fn preview(
                 .get(index)
                 .ok_or(t!("locate_out_of_range"))?
                 .id;
-            (Location::Record(id), describe(id)?)
+            (
+                Location::Record(id),
+                describe(analyzer_app::VideoPin {
+                    frame: id,
+                    selection: Default::default(),
+                })?,
+            )
         }
         Kind::Time => {
             let time = parse_time(input).ok_or(t!("locate_time_invalid"))?;
@@ -199,7 +214,17 @@ fn preview(
                     } else {
                         t!("locate_video")
                     };
-                    format!("{hint} · {}", describe(id)?)
+                    let selection = tab
+                        .timed_display(target)
+                        .map(|step| step.selection)
+                        .unwrap_or_default();
+                    format!(
+                        "{hint} · {}",
+                        describe(analyzer_app::VideoPin {
+                            frame: id,
+                            selection
+                        })?
+                    )
                 }
                 TimeMatch::Gap => t!("locate_gap", time = clock(target.pts_ms)).into_owned(),
                 TimeMatch::NoClock => return Err(t!("locate_no_pts")),
@@ -316,7 +341,11 @@ pub(super) struct QuickMatches {
 impl QuickMatches {
     pub fn search(tab: &SessionState, query: &str) -> Option<Self> {
         let query = query.trim();
-        let kind = if query.starts_with('#') || decimal(query).is_some() {
+        let kind = if query.starts_with('#')
+            || query.starts_with("display:")
+            || query.starts_with("picture:")
+            || decimal(query).is_some()
+        {
             Kind::Record
         } else if query.starts_with("0x") || query.starts_with("0X") {
             Kind::Byte
@@ -604,6 +633,7 @@ impl Render for Form {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use analyzer_core::FrameId;
 
     #[test]
     fn time_parser_is_exact_and_rejects_partial_fields_or_overflow() {
@@ -708,6 +738,32 @@ mod tests {
         assert_eq!(engine.active_tab().current_position(), field);
         engine.reduce(AppCommand::Locate(Location::Record(FrameId(7))));
         assert!(matches.resolve(engine.active_tab(), query, 0).is_none());
+    }
+
+    #[test]
+    fn picture_locator_previews_the_exact_occurrence_and_never_labels_ivf_group_time_as_pts() {
+        let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("svt.ivf", ivf.as_slice().into(), None).unwrap();
+        let (tab, _) = SessionState::new(SessionId(1), "svt".into(), None, false, session);
+        let first = preview(&tab, Kind::Record, "display:1").unwrap().remove(0);
+        let second = preview(&tab, Kind::Record, "display:2").unwrap().remove(0);
+        let picture = preview(&tab, Kind::Record, "picture:1").unwrap().remove(0);
+        assert_ne!(first.label, second.label);
+        assert!(first.location != second.location && second.location != picture.location);
+        for (query, expected) in [
+            ("display:1", &first),
+            ("display:2", &second),
+            ("picture:1", &picture),
+        ] {
+            let palette = QuickMatches::search(&tab, query).unwrap();
+            assert_eq!(palette.resolve(&tab, query, 0), Some(expected.location));
+        }
+        for destination in [first, second, picture] {
+            assert!(!destination.label.contains("PTS"));
+        }
+        assert!(preview(&tab, Kind::Record, "display:3").is_err());
+        assert!(preview(&tab, Kind::Time, "0ms").is_err());
     }
 
     #[test]

@@ -121,6 +121,8 @@ impl Spec {
                 key.as_str(),
                 "demo"
                     | "init"
+                    | "vvc-operating-point"
+                    | "av2-complete-stream"
                     | "output"
                     | "format"
                     | "require-complete"

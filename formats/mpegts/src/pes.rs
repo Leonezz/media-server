@@ -588,7 +588,8 @@ pub struct VvcNalSource {
     pub packet: Range<usize>,
     /// Header and EBSP without Annex B framing.
     pub nal_range: Range<usize>,
-    /// Index in the logical access unit, absent for a verified redundant transport prefix.
+    /// Index in the logical AU, absent for a verified redundant transport
+    /// prefix or a NAL discarded under H.266 §§7.4.2.2 and 7.4.3.6.
     pub unit_index: Option<usize>,
 }
 

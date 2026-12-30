@@ -38,6 +38,7 @@ const TYPE_START: usize = 8;
 const TID_START: usize = TYPE_START + FU_TYPE_BITS as usize;
 pub(super) const FU_OVERHEAD: usize = VvcNaluHeader::LEN + 1;
 pub(super) const SIZE_BYTES: usize = size_of::<u16>();
+pub(super) const DONL_BYTES: usize = size_of::<u16>();
 pub(super) const MIN_AP_UNITS: usize = 2;
 
 /// Presence of a decoding-order number is negotiated out of band. There
@@ -170,7 +171,14 @@ impl VvcRtpPacket {
             VvcRtpPayload::Aggregation(units) => units.len(),
             _ => 1,
         };
-        (index < count).then_some(self.donl?.wrapping_add(index as u16))
+        if index >= count {
+            return None;
+        }
+        Self::don_at(self.donl, index)
+    }
+
+    pub(super) fn don_at(first: Option<u16>, index: usize) -> Option<u16> {
+        first.map(|don| don.wrapping_add(index as u16))
     }
 
     // Validate the accumulated RTP payload length before copying any NAL data.
@@ -186,7 +194,7 @@ impl VvcRtpPacket {
                 })
             }
         }
-        .saturating_add(if self.donl.is_some() { SIZE_BYTES } else { 0 });
+        .saturating_add(if self.donl.is_some() { DONL_BYTES } else { 0 });
         if length > u16::MAX as usize {
             return Err(RtpError::PayloadTooLarge(length));
         }

@@ -1,6 +1,7 @@
-//! Profile-tier-level with profileTierPresentFlag set (VPS, SPS and DCI).
+//! H.266 V4 §7.3.3.1. Shared PTL syntax for SPS, VPS and DCI.
 
-use crate::{VvcCodecError, VvcCodecResult, VvcLevelIdc, VvcProfileIdc};
+use crate::{VvcCodecError, VvcCodecResult, access::VvcNalHrdLimits, params::MAX_TEMPORAL_ID};
+use crate::{VvcLevelIdc, VvcProfileIdc};
 use wire_codec::{BitCursor, BitWrite, FieldSpec, MsbBitWriter, WireSchema};
 
 const GCI_EXTRA_FLAGS: u8 = 6;
@@ -91,6 +92,19 @@ macro_rules! general_constraints {
         ];
 
         impl VvcGeneralConstraints {
+            // §7.4.4.2. Compare the signalled extension length and all the
+            // known flags, never the values of gci_reserved_bit.
+            fn matches_ols(&self, other: &Self) -> bool {
+                self.gci_sixteen_minus_max_bitdepth_constraint_idc == other.gci_sixteen_minus_max_bitdepth_constraint_idc
+                    && self.gci_three_minus_max_chroma_format_constraint_idc == other.gci_three_minus_max_chroma_format_constraint_idc
+                    && self.gci_three_minus_max_log2_ctu_size_constraint_idc == other.gci_three_minus_max_log2_ctu_size_constraint_idc
+                    $(&& self.$first == other.$first)*
+                    $(&& self.$second == other.$second)*
+                    $(&& self.$third == other.$third)*
+                    && self.additional == other.additional
+                    && self.gci_reserved_bit.len() == other.gci_reserved_bit.len()
+            }
+
             fn encode(&self, w: &mut impl BitWrite) -> VvcCodecResult<()> {
                 let f = &Self::F;
                 let depth = self.gci_sixteen_minus_max_bitdepth_constraint_idc;
@@ -287,7 +301,180 @@ pub struct VvcProfileTierLevel {
     pub general_sub_profile_idc: Vec<u32>,
 }
 
+// Annex A.3. The declared profile, independent of profile sets which
+// a decoder at a particular tier and level must also be able to decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileFormat {
+    Main10,
+    Main10_444,
+    Main12,
+    Main12_444,
+    Main16_444,
+}
+
+impl ProfileFormat {
+    // §A.4.2. HbrFactor affects both the bit rate and MinCr, not CPB size.
+    pub(crate) fn hbr_factor(self, high: bool) -> u64 {
+        if high && !matches!(self, Self::Main10 | Self::Main10_444) {
+            2
+        } else {
+            1
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileMode {
+    Video,
+    Multilayer,
+    Intra,
+    Still,
+}
+
+pub(crate) struct HrdBounds {
+    pub(crate) vcl: CpbBounds,
+    pub(crate) nal: CpbBounds,
+}
+
+pub(crate) struct CpbBounds {
+    pub(crate) bit_rate: Option<u64>,
+    pub(crate) cpb_size_bits: u64,
+}
+
 impl VvcProfileTierLevel {
+    // §§7.4.3.3 and 7.4.4.1. Compare the effective PTLs after inheritance.
+    // Reserved alignment bit values remain observable in the wire type.
+    pub(crate) fn matches_ols(&self, other: &Self) -> bool {
+        self.general_profile_idc == other.general_profile_idc
+            && self.general_tier_flag == other.general_tier_flag
+            && self.general_level_idc == other.general_level_idc
+            && self.ptl_frame_only_constraint_flag == other.ptl_frame_only_constraint_flag
+            && self.ptl_multilayer_enabled_flag == other.ptl_multilayer_enabled_flag
+            && self.sublayer_level_idc == other.sublayer_level_idc
+            && self.general_sub_profile_idc == other.general_sub_profile_idc
+            && match (&self.constraints, &other.constraints) {
+                (Some(a), Some(b)) => a.matches_ols(b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
+    // §7.4.4.1. Retain the original GCI even on a reserved profile,
+    // but do not enforce that OLS's constraints on another OLS.
+    pub(crate) fn known_constraints(&self) -> Option<&VvcGeneralConstraints> {
+        self.profile().and(self.constraints.as_ref())
+    }
+
+    pub(crate) fn profile(&self) -> Option<(ProfileFormat, ProfileMode)> {
+        use ProfileFormat::*;
+        use ProfileMode::*;
+        Some(match self.general_profile_idc {
+            1 => (Main10, Video),
+            17 => (Main10, Multilayer),
+            65 => (Main10, Still),
+            33 => (Main10_444, Video),
+            49 => (Main10_444, Multilayer),
+            97 => (Main10_444, Still),
+            2 => (Main12, Video),
+            10 => (Main12, Intra),
+            66 => (Main12, Still),
+            34 => (Main12_444, Video),
+            42 => (Main12_444, Intra),
+            98 => (Main12_444, Still),
+            35 => (Main16_444, Video),
+            43 => (Main16_444, Intra),
+            99 => (Main16_444, Still),
+            _ => return None,
+        })
+    }
+
+    /// H.266 V4 §7.4.4.1. An omitted level is inferred from the next
+    /// higher sublayer, ultimately from general_level_idc.
+    pub fn level_for_sublayer(&self, tid: u8) -> u8 {
+        self.sublayer_level_idc
+            .iter()
+            .skip(usize::from(tid))
+            .flatten()
+            .next()
+            .copied()
+            .unwrap_or(self.general_level_idc)
+    }
+
+    /// H.266 V4 Annex A, Tables A.2–A.4. NAL HRD bounds for this PTL
+    /// without an explicit CPB schedule. Level 15.5 has no finite limits.
+    pub fn nal_hrd_limits(&self, tid: u8) -> VvcCodecResult<VvcNalHrdLimits> {
+        if tid > MAX_TEMPORAL_ID {
+            return Err(VvcCodecError::picture("HRD sublayer out of range"));
+        }
+        let level = VvcLevelIdc::try_from(self.level_for_sublayer(tid))
+            .map_err(|_| VvcCodecError::unsupported("unbounded or unknown VVC tier/level"))?;
+        let nal = self.hrd_bounds(level)?.nal;
+        let rate = nal.bit_rate.ok_or_else(|| {
+            VvcCodecError::unsupported("no bit rate factor for VVC still profile")
+        })?;
+        Ok(VvcNalHrdLimits::from_profile(rate, nal.cpb_size_bits))
+    }
+
+    pub(crate) fn hrd_bounds(&self, level: VvcLevelIdc) -> VvcCodecResult<HrdBounds> {
+        use ProfileFormat::*;
+        use VvcLevelIdc::*;
+        // Tables A.2 and A.3, in profile-specific units.
+        let (max_br, max_cpb) = match (level, self.general_tier_flag) {
+            (L1, false) => (128, 350),
+            (L2, false) => (1_500, 1_500),
+            (L2_1, false) => (3_000, 3_000),
+            (L3, false) => (6_000, 6_000),
+            (L3_1, false) => (10_000, 10_000),
+            (L4, false) => (12_000, 12_000),
+            (L4_1, false) => (20_000, 20_000),
+            (L5, false) => (25_000, 25_000),
+            (L5_1, false) => (40_000, 40_000),
+            (L5_2, false) => (60_000, 60_000),
+            (L6, false) => (60_000, 80_000),
+            (L6_1, false) => (120_000, 120_000),
+            (L6_2, false) => (240_000, 180_000),
+            (L6_3, false) => (320_000, 240_000),
+            (L4, true) => (30_000, 30_000),
+            (L4_1, true) => (50_000, 50_000),
+            (L5, true) => (100_000, 100_000),
+            (L5_1, true) => (160_000, 160_000),
+            (L5_2 | L6, true) => (240_000, 240_000),
+            (L6_1, true) => (480_000, 480_000),
+            (L6_2, true) => (800_000, 800_000),
+            (L6_3, true) => (1_600_000, 1_600_000),
+            _ => {
+                return Err(VvcCodecError::unsupported(
+                    "unbounded or unknown VVC tier/level",
+                ));
+            }
+        };
+        let (format, mode) = self
+            .profile()
+            .ok_or_else(|| VvcCodecError::unsupported("unknown VVC HRD profile"))?;
+        // Table A.4. Still pictures share the Intra CPB factors for range
+        // extension profiles. §A.4.2 defines no rate bound for Still.
+        let hbr = format.hbr_factor(self.general_tier_flag);
+        let intra = matches!(mode, ProfileMode::Intra | ProfileMode::Still);
+        let (vcl, nal) = match (format, intra) {
+            (Main10, _) => (1_000, 1_100),
+            (Main10_444, _) => (2_500, 2_750),
+            (Main12, false) => (1_200, 1_320),
+            (Main12, true) => (2_400, 2_640),
+            (Main12_444, false) => (3_000, 3_300),
+            (Main12_444, true) => (6_000, 6_600),
+            (Main16_444, false) => (4_000, 4_400),
+            (Main16_444, true) => (8_000, 8_800),
+        };
+        let limits = |factor: u64| CpbBounds {
+            bit_rate: (mode != ProfileMode::Still).then_some(hbr * factor * max_br),
+            cpb_size_bits: factor * max_cpb,
+        };
+        Ok(HrdBounds {
+            vcl: limits(vcl),
+            nal: limits(nal),
+        })
+    }
+
     /// Encode the raw byte-aligned constraint block used by interop-constraints,
     /// without NAL emulation prevention or transport-specific Base64 encoding.
     pub fn encode_constraints(&self) -> VvcCodecResult<bytes::Bytes> {
@@ -328,12 +515,36 @@ impl VvcProfileTierLevel {
     }
 
     pub(crate) fn decode(b: &mut impl BitCursor, max_tid: u8) -> VvcCodecResult<Self> {
+        Self::decode_or_inherit(b, max_tid, None)
+    }
+
+    /// §7.4.3.3 omits the profile, tier, constraints and subprofile syntax
+    /// when a VPS PTL inherits profile information from its predecessor.
+    pub(crate) fn decode_or_inherit(
+        b: &mut impl BitCursor,
+        max_tid: u8,
+        previous: Option<&Self>,
+    ) -> VvcCodecResult<Self> {
         let f = &Self::F;
-        let general_profile_idc = b.u8_bits(f.general_profile_idc, 7)?;
-        let general_tier_flag = b.bit(f.general_tier_flag)?;
+        let (general_profile_idc, general_tier_flag) = if let Some(p) = previous {
+            (p.general_profile_idc, p.general_tier_flag)
+        } else {
+            (
+                b.u8_bits(f.general_profile_idc, 7)?,
+                b.bit(f.general_tier_flag)?,
+            )
+        };
         let general_level_idc = b.u8_bits(f.general_level_idc, 8)?;
         let (ptl_frame_only_constraint_flag, ptl_multilayer_enabled_flag, constraints) =
-            Self::decode_constraints(b)?;
+            if let Some(p) = previous {
+                (
+                    b.bit(f.ptl_frame_only_constraint_flag)?,
+                    b.bit(f.ptl_multilayer_enabled_flag)?,
+                    p.constraints.clone(),
+                )
+            } else {
+                Self::decode_constraints(b)?
+            };
         let mut sublayer_level_idc = vec![None; usize::from(max_tid)];
         for i in (0..max_tid).rev() {
             let present = b.scope_indexed(f.sublayer, u32::from(i), |b| {
@@ -356,7 +567,11 @@ impl VvcProfileTierLevel {
             }
         }
         let mut general_sub_profile_idc = Vec::new();
-        let count = b.u8_bits(f.ptl_num_sub_profiles, 8)?;
+        let count = if previous.is_none() {
+            b.u8_bits(f.ptl_num_sub_profiles, 8)?
+        } else {
+            0
+        };
         for i in 0..count {
             general_sub_profile_idc.push(b.scope_indexed(f.sub_profile, u32::from(i), |b| {
                 b.u32_bits(f.general_sub_profile_idc, 32)

@@ -3,11 +3,11 @@
 use crate::errors::{Av2CodecError, Av2CodecResult};
 use wire_codec::{BitCursor, InspectLabel, WireSchema};
 
-const MOTION_MODES: usize = 5;
-const INTERINTRA: usize = 1;
-const DELTAWARP: usize = 3;
-const MAX_REF_MV_STACK_SIZE: u32 = 6;
-const MAX_REF_BV_STACK_SIZE: u32 = 4;
+pub(crate) const MOTION_MODES: usize = 5;
+pub(crate) const INTERINTRA: usize = 1;
+pub(crate) const DELTAWARP: usize = 3;
+pub(crate) const MAX_REF_MV_STACK_SIZE: u32 = 6;
+pub(crate) const MAX_REF_BV_STACK_SIZE: u32 = 4;
 
 /// AV2 Table 6.5 optical flow signalling mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
@@ -171,7 +171,11 @@ pub struct Av2SequenceInterConfig {
 }
 
 impl Av2SequenceInterConfig {
-    pub(super) fn parse<B: BitCursor>(b: &mut B, single: bool) -> Av2CodecResult<Self> {
+    pub(super) fn parse<B: BitCursor>(
+        b: &mut B,
+        single: bool,
+        mut mark: impl FnMut(super::SequenceBoundary, &B),
+    ) -> Av2CodecResult<Self> {
         let f = Self::F;
         let seq_enabled_motion_modes = {
             let mut modes = [false; MOTION_MODES];
@@ -200,6 +204,7 @@ impl Av2SequenceInterConfig {
         let enable_refmvbank = b.bit(f.enable_refmvbank)?;
         let disable_drl_reorder = b.bit(f.disable_drl_reorder)?;
         let constrain_drl_reorder = !disable_drl_reorder && b.bit(f.constrain_drl_reorder)?;
+        mark(super::SequenceBoundary::ExplicitFlag, b);
         let explicit_ref_frame_map = !single && b.bit(f.explicit_ref_frame_map)?;
         let num_ref_frames_minus_1 = if !single && b.bit(f.explicit_num_ref_frames)? {
             Some(b.u8_bits(f.num_ref_frames_minus_1, 4)?)
@@ -420,6 +425,14 @@ pub struct Av2SequenceTransformQuantEntropyConfig {
 }
 
 impl Av2SequenceTransformQuantEntropyConfig {
+    pub(crate) const BASE_BITS: u32 = 5;
+    // §5.4.8 DELTA_DCQUANT_MIN = 2^(5-2) - 2^5 + 1.
+    pub(crate) const ZERO_BASE: u8 = 23;
+
+    pub(crate) fn base_delta(raw: Option<u8>) -> i16 {
+        raw.map_or(0, |v| i16::from(v) - i16::from(Self::ZERO_BASE))
+    }
+
     pub(super) fn parse<B: BitCursor>(b: &mut B, mono: bool, single: bool) -> Av2CodecResult<Self> {
         let f = Self::F;
         let enable_fsc = b.bit(f.enable_fsc)?;
@@ -441,19 +454,19 @@ impl Av2SequenceTransformQuantEntropyConfig {
         let base_y_dc_delta_q = if equal_ac_dc_q {
             None
         } else {
-            Some(b.u8_bits(f.base_y_dc_delta_q, 5)?)
+            Some(b.u8_bits(f.base_y_dc_delta_q, Self::BASE_BITS)?)
         };
         let y_dc_delta_q_enabled = !equal_ac_dc_q && b.bit(f.y_dc_delta_q_enabled)?;
         let base_uv_dc_delta_q = if mono || equal_ac_dc_q {
             None
         } else {
-            Some(b.u8_bits(f.base_uv_dc_delta_q, 5)?)
+            Some(b.u8_bits(f.base_uv_dc_delta_q, Self::BASE_BITS)?)
         };
         let uv_dc_delta_q_enabled = !mono && !equal_ac_dc_q && b.bit(f.uv_dc_delta_q_enabled)?;
         let base_uv_ac_delta_q = if mono {
             None
         } else {
-            Some(b.u8_bits(f.base_uv_ac_delta_q, 5)?)
+            Some(b.u8_bits(f.base_uv_ac_delta_q, Self::BASE_BITS)?)
         };
         let uv_ac_delta_q_enabled = !mono && b.bit(f.uv_ac_delta_q_enabled)?;
         Ok(Self {

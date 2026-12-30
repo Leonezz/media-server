@@ -216,7 +216,7 @@ impl MainFirstPacket {
             Some(Self::CompoundRtcp)
         } else {
             let packet = RtpTrivialPacket::decode_exact(inner).ok()?;
-            (packet.header.payload_type() == MP2T_PAYLOAD_TYPE).then_some(Self::Media)
+            crate::simple::can_start_media(&packet).then_some(Self::Media)
         }
     }
 }

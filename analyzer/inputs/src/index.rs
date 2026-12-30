@@ -7,6 +7,7 @@ use crate::{
     AnalysisSession, ClockDomain, FrameId, FrameKind, FrameTime, InputFormat, Navigation,
     RecordPolicy,
     ingest::{ContainerConfigs, IngestDraft, LocalDelivery, RtpObservation},
+    presentation::AuxiliaryPlane,
 };
 use imbl::HashMap;
 
@@ -73,6 +74,8 @@ impl SessionIndex {
             observer,
             |presentation, frame| {
                 let metadata = draft.container_configs.metadata(frame.id);
+                let excluded = matches!(metadata.output, crate::ingest::RecordOutput::ExcludeClock);
+                let untimed = matches!(metadata.output, crate::ingest::RecordOutput::Untimed);
                 let boundary = format.profile.boundary;
                 let sample = metadata.sample
                     || frame.kind == FrameKind::Audio
@@ -95,6 +98,7 @@ impl SessionIndex {
                     units: &draft.sub_units,
                     projected: projection.as_ref().map(Result::as_deref),
                     sample,
+                    exclude_clock: excluded,
                     epoch: metadata.binding.and_then(|b| b.discontinuity),
                     description: metadata.description,
                 };
@@ -102,9 +106,24 @@ impl SessionIndex {
                     recovered_key,
                     configuration,
                 } = index.analyzers.observe(record, presentation)?;
-                configs.video_assembly.project(record, presentation);
+                if let Some(association) = configs.mp4.embedded_alpha.get(&frame.id) {
+                    // Sparse alpha must not expose its unpaired producer
+                    // by default, or hide a timestamp owned by another view.
+                    if association.binding().is_none_or(|binding| {
+                        !binding.has_other_output
+                            && (binding.colour.is_empty() || binding.opacity.is_empty())
+                    }) {
+                        presentation.no_display(frame.id);
+                    }
+                    if let Some(binding) = association.binding() {
+                        for &unit in &binding.opacity {
+                            presentation.mark_auxiliary(unit, AuxiliaryPlane::Alpha);
+                        }
+                    }
+                }
+                configs.video_assembly.project(record, presentation)?;
                 let time = draft.frame_times.get(&frame.id);
-                if metadata.suppress_output {
+                if untimed || matches!(metadata.output, crate::ingest::RecordOutput::Suppress) {
                     presentation.suppress_output(frame.id);
                 }
                 let dts_us = metadata.decode_us.unwrap_or_else(|| {
@@ -117,9 +136,9 @@ impl SessionIndex {
                 });
                 Ok(RecordPolicy {
                     recovered_key,
-                    decode_us: (format.has_dts() && !metadata.untimed).then_some(dts_us),
+                    decode_us: (format.has_dts() && !untimed).then_some(dts_us),
                     clock_period: record.epoch,
-                    presentation: !metadata.untimed && format.has_pts(time),
+                    presentation: !excluded && !untimed && format.has_pts(time),
                     configuration,
                     fragmented: fragmented(format, frame),
                 })
@@ -147,6 +166,16 @@ impl crate::SessionQueries for SessionIndex {
     }
     fn analyzers(&self) -> Option<&crate::TrackAnalyzers> {
         Some(&self.analyzers)
+    }
+    fn references(&self, codec: crate::CodecId) -> Option<&dyn crate::ReferenceLists> {
+        if let Some(lists) = self.analyzers.video(codec).and_then(|v| v.references()) {
+            return Some(lists);
+        }
+        // VVC assembly can span physical records. Only the committed AU
+        // knows which slices, parameter sets and reference state belong together.
+        let lists = &self.container_configs.video_assembly.vvc_references.lists;
+        (codec == crate::codecs::VVC_ID && !lists.is_empty())
+            .then_some(lists as &dyn crate::ReferenceLists)
     }
     fn audio_duration_us(&self, session: &AnalysisSession, id: FrameId) -> Option<u64> {
         self.audio_duration_us(
@@ -177,12 +206,15 @@ impl crate::SessionQueries for SessionIndex {
     }
     fn frame_time(&self, session: &AnalysisSession, id: FrameId) -> Option<FrameTime> {
         if let Some(record) = self.container_configs.mp4.frames.get(&id) {
+            let pts = self.container_configs.mp4.presentation_ns(id, record)?;
             return Some(FrameTime {
                 domain: ClockDomain::MediaPts {
                     timescale: 1_000_000_000,
                 },
-                ticks: record.pts_ns,
-                elapsed_ticks: record.pts_ns.into(),
+                // Keep the transport counter as source evidence when a
+                // priming packet starts before the movie's time origin.
+                ticks: u64::try_from(pts).unwrap_or(record.pts_ns),
+                elapsed_ticks: pts,
                 numerator: 1,
                 denominator: 1_000_000_000,
             });
@@ -335,6 +367,13 @@ impl crate::SessionQueries for SessionIndex {
 }
 
 impl crate::ContainerProjection for SessionIndex {
+    fn is_paired_auxiliary(&self, id: crate::TrackId) -> bool {
+        self.container_configs.mp4.is_paired_auxiliary(id)
+    }
+    fn paired_clip_end(&self, track: crate::TrackId, end: FrameId) -> FrameId {
+        self.container_configs.mp4.paired_clip_end(track, end)
+    }
+
     fn track_capabilities(&self, id: crate::TrackId) -> Option<&crate::TrackCapabilities> {
         self.container_configs
             .matroska
@@ -396,7 +435,8 @@ impl crate::ContainerProjection for SessionIndex {
         if let Some(sample) = self.container_configs.matroska.sample(id) {
             return sample.duration_ns.map(|ns| ns / 1000);
         }
-        self.container_configs.mp4.frames.get(&id)?.duration_us()
+        let mp4 = &self.container_configs.mp4;
+        mp4.duration_us(id, mp4.frames.get(&id)?)
     }
     fn enclosing_packet(
         &self,

@@ -101,6 +101,28 @@ struct Inputs {
     left_init: Option<PathBuf>,
     #[arg(long, requires = "right")]
     right_init: Option<PathBuf>,
+    /// VVC Annex B output layer set and highest TemporalId for LEFT.
+    #[arg(long, value_name = "OLS:HTID", conflicts_with = "left_init",
+        value_parser = analyzer_inputs::InputOptions::parse_vvc_operating_point)]
+    left_vvc_operating_point: Option<analyzer_inputs::VvcOperatingPoint>,
+    /// VVC Annex B output layer set and highest TemporalId for RIGHT.
+    #[arg(long, value_name = "OLS:HTID", requires = "right", conflicts_with = "right_init",
+        value_parser = analyzer_inputs::InputOptions::parse_vvc_operating_point)]
+    right_vvc_operating_point: Option<analyzer_inputs::VvcOperatingPoint>,
+    /// Select an AV2 operating point for LEFT (OBU, AV02 IVF or AV2 MP4).
+    #[arg(long, value_name = "X:OPS:INDEX", conflicts_with = "left_vvc_operating_point",
+        value_parser = analyzer_inputs::InputOptions::parse_av2_operating_point)]
+    left_av2_operating_point: Option<analyzer_inputs::Av2OperatingPoint>,
+    /// Select an AV2 operating point for RIGHT (OBU, AV02 IVF or AV2 MP4).
+    #[arg(long, value_name = "X:OPS:INDEX", requires = "right", conflicts_with = "right_vvc_operating_point",
+        value_parser = analyzer_inputs::InputOptions::parse_av2_operating_point)]
+    right_av2_operating_point: Option<analyzer_inputs::Av2OperatingPoint>,
+    /// Declare LEFT a complete AV2 Annex B, AV02 IVF or AV2 MP4 recording.
+    #[arg(long, conflicts_with = "left_vvc_operating_point")]
+    left_av2_complete_stream: bool,
+    /// Declare RIGHT a complete AV2 Annex B, AV02 IVF or AV2 MP4 recording.
+    #[arg(long, requires = "right", conflicts_with = "right_vvc_operating_point")]
+    right_av2_complete_stream: bool,
     #[arg(long, visible_alias = "track")]
     left_track: Option<u32>,
     #[arg(long)]
@@ -195,18 +217,39 @@ impl Compare {
                 "supply RIGHT or select both records or both tracks",
             ));
         }
-        let open = |path: &PathBuf, init: &Option<PathBuf>| {
+        let open = |path: &PathBuf,
+                    init: &Option<PathBuf>,
+                    vvc_operating_point,
+                    av2_operating_point,
+                    av2_complete_stream| {
             load_session(&InputArgs {
                 file: Some(path.clone()),
                 init: init.clone(),
+                vvc_operating_point,
+                av2_operating_point,
+                av2_complete_stream,
                 demo: false,
             })
         };
-        let left = open(&inputs.left, &inputs.left_init)?;
+        let left = open(
+            &inputs.left,
+            &inputs.left_init,
+            inputs.left_vvc_operating_point,
+            inputs.left_av2_operating_point,
+            inputs.left_av2_complete_stream,
+        )?;
         let other = inputs
             .right
             .as_ref()
-            .map(|p| open(p, &inputs.right_init))
+            .map(|p| {
+                open(
+                    p,
+                    &inputs.right_init,
+                    inputs.right_vvc_operating_point,
+                    inputs.right_av2_operating_point,
+                    inputs.right_av2_complete_stream,
+                )
+            })
             .transpose()?;
         let right = other.as_ref().unwrap_or(&left);
         selection::require_track(&left, inputs.left_track)?;
@@ -246,7 +289,7 @@ impl Compare {
                 fields::compare(&sources, ids, request, *changes_only, page)?
             }
             #[cfg(feature = "deep-analysis")]
-            Frames { pair, .. } => media::frames(&sources, sources.pair(pair)?)?,
+            Frames { pair, .. } => media::frames(&sources, pair)?,
             #[cfg(feature = "deep-analysis")]
             Audio {
                 from,

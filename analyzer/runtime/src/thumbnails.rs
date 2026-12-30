@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use analyzer_app::VideoPin;
 use analyzer_core::{AnalysisSession, FrameId, FrameKind};
 use analyzer_playback::{
-    DecodeState, VideoCursor,
+    DecodeState, VideoCursor, VideoSelection,
     display::{DisplayBounds, DisplayCursor},
 };
 use image::{
@@ -16,6 +17,7 @@ use image::{
 pub enum ThumbnailRequest {
     Timeline(FrameId),
     Card(FrameId),
+    SelectedCard(VideoPin),
     Poster(FrameId),
 }
 
@@ -29,7 +31,7 @@ impl ThumbnailRequest {
     fn bounds(self) -> DisplayBounds {
         match self {
             Self::Timeline(_) => DisplayBounds::new(96, 54),
-            Self::Card(_) => DisplayBounds::new(256, 144),
+            Self::Card(_) | Self::SelectedCard(_) => DisplayBounds::new(256, 144),
             Self::Poster(_) => DisplayBounds::new(960, 540),
         }
     }
@@ -73,9 +75,12 @@ fn thumbnail(
     isolated: bool,
     stopped: impl Fn() -> bool,
 ) -> Option<RgbaImage> {
-    let (ThumbnailRequest::Timeline(id)
-    | ThumbnailRequest::Card(id)
-    | ThumbnailRequest::Poster(id)) = request;
+    let (id, selection) = match request {
+        ThumbnailRequest::Timeline(id)
+        | ThumbnailRequest::Card(id)
+        | ThumbnailRequest::Poster(id) => (id, VideoSelection::for_record(session, id)),
+        ThumbnailRequest::SelectedCard(pin) => (pin.frame, pin.selection),
+    };
     let record = session.frame(id)?;
     if record.is_corrupted || !matches!(record.kind, FrameKind::VideoKey | FrameKind::VideoDelta) {
         return None;
@@ -83,14 +88,25 @@ fn thumbnail(
     if stopped() {
         return None;
     }
+    let target = request.bounds();
+    let samples = target.supersampled_2x();
+    if !selection.is_record_preview(session, id) {
+        if selection == VideoSelection::Default {
+            return None;
+        }
+        let DecodeState::Ready(frame) = decoder.decode_selection(session, id, selection, &stopped)
+        else {
+            return None;
+        };
+        let (sw, sh) = samples.fit(frame.width(), frame.height())?;
+        return downsample(sample_picture(&frame, sw, sh, stopped)?, target);
+    }
     // Only one independent picture can take this shortcut. A batch or a
     // seek may amortize session setup across several decoder submissions.
     let native_first =
         isolated && record.kind == FrameKind::VideoKey && display.prefer_native_still(session, id);
     // Keep the same sampling grid and final filter across isolated keys,
     // hardware batches and native fallback. Even a poster fits in 1920 x 1080.
-    let target = request.bounds();
-    let samples = target.supersampled_2x();
     let mut render = || {
         let src = crate::display::render(display, session, id, samples, &stopped)?;
         downsample(src, target)
@@ -139,12 +155,8 @@ pub(super) fn sample_picture(
         for (x, sample) in row.enumerate() {
             let x = (2 * x as u32 + 1) * frame.width() / (2 * sw);
             let pixel = frame.probe_pixel(x, y)?;
-            *sample = Rgba([
-                pixel.b,
-                pixel.g,
-                pixel.r,
-                pixel.alpha.map_or(255, |v| v.to_u8()),
-            ]);
+            let [r, g, b] = pixel.rgb?;
+            *sample = Rgba([b, g, r, pixel.alpha.map_or(255, |v| v.to_u8())]);
         }
     }
     Some(src)
@@ -188,7 +200,7 @@ mod tests {
             .unwrap(),
         };
         let image = sample_picture(&frame, 3, 1, || false).unwrap();
-        assert_eq!(image.as_raw(), &frame.to_bgra(ChannelView::Rgb));
+        assert_eq!(image.as_raw(), &frame.to_bgra(ChannelView::Rgb).unwrap());
         assert_eq!(
             sample_picture(&frame, 1, 1, || false)
                 .unwrap()
@@ -447,7 +459,7 @@ mod tests {
         let playback = analyzer_decode::playback();
         let target = FrameId(2);
         let preview = playback.video().decode_frame(&s, target);
-        let bgra = preview.frame().unwrap().to_bgra(ChannelView::Rgb);
+        let bgra = preview.frame().unwrap().to_bgra(ChannelView::Rgb).unwrap();
         let requests = [
             ThumbnailRequest::Timeline,
             ThumbnailRequest::Card,
@@ -462,6 +474,82 @@ mod tests {
             assert!(pair[0].1.is_none());
             assert_eq!(pair[1].1.as_ref().unwrap().as_raw(), &bgra);
         }
+    }
+
+    #[test]
+    fn excluded_trigger_only_has_a_thumbnail_for_the_visible_occurrence() {
+        use analyzer_inputs::demo::{build_edited_av2_mp4, edited_pair::edited_pair};
+        for bytes in [
+            build_edited_av2_mp4(&[(40, 80)], true),
+            edited_pair([(40, 7200); 2], 10_800),
+        ] {
+            let s = analyzer_inputs::Inputs::from_bytes("edit.mp4", bytes, None).unwrap();
+            let g = s.presentation();
+            let event = g
+                .displays()
+                .iter()
+                .find(|e| !g.is_auxiliary_display(e.id))
+                .unwrap();
+            let id = g.action(event.trigger).unwrap().record;
+            assert!(g.clock_excluded(id));
+            let playback = analyzer_decode::playback();
+            assert!(!playback.video().supports_thumbnail(&s, id));
+            let chosen = ThumbnailRequest::SelectedCard(VideoPin {
+                frame: id,
+                selection: VideoSelection::Display(event.id),
+            });
+            let ids = [
+                chosen,
+                ThumbnailRequest::Timeline(id),
+                ThumbnailRequest::Card(id),
+                ThumbnailRequest::Poster(id),
+                chosen,
+            ];
+            let images = build(playback, &s, &ids, &AtomicBool::new(false));
+            assert_eq!(images.len(), ids.len());
+            assert!(images[1..4].iter().all(|(_, image)| image.is_none()));
+            assert_eq!(images[0].1.as_ref().unwrap(), images[4].1.as_ref().unwrap());
+        }
+    }
+
+    #[test]
+    fn av2_cards_keep_sibling_outputs_and_the_record_default_separate() {
+        use analyzer_core::presentation::DisplayEventId;
+        use analyzer_playback::ChannelView;
+        let bytes = include_bytes!("../../inputs/tests/svt-av2.ivf");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("svt-av2.ivf", bytes.as_slice().into(), None)
+                .unwrap();
+        let playback = analyzer_decode::playback();
+        let card = |frame, id| {
+            ThumbnailRequest::SelectedCard(VideoPin {
+                frame: FrameId(frame),
+                selection: VideoSelection::Display(DisplayEventId(id)),
+            })
+        };
+        let ids = [
+            card(1, 1),
+            card(1, 2),
+            ThumbnailRequest::Card(FrameId(1)),
+            card(0, 1),
+        ];
+        let images = build(playback, &session, &ids, &AtomicBool::new(false));
+        assert_eq!(images.len(), ids.len());
+        for (index, id) in [1, 2].into_iter().enumerate() {
+            let preview = playback.video().decode_selection(
+                &session,
+                FrameId(1),
+                VideoSelection::Display(DisplayEventId(id)),
+                || false,
+            );
+            assert_eq!(
+                images[index].1.as_ref().unwrap().as_raw(),
+                &preview.frame().unwrap().to_bgra(ChannelView::Rgb).unwrap()
+            );
+        }
+        assert_ne!(images[0].1, images[1].1);
+        assert_eq!(images[1].1, images[2].1);
+        assert!(images[3].1.is_none());
     }
 
     #[test]
@@ -491,7 +579,7 @@ mod tests {
         let preview = playback.video().decode_frame(&s, FrameId(trigger));
         assert_eq!(
             images[6].1.as_ref().unwrap().as_raw(),
-            &preview.frame().unwrap().to_bgra(ChannelView::Rgb)
+            &preview.frame().unwrap().to_bgra(ChannelView::Rgb).unwrap()
         );
     }
 

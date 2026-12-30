@@ -11,10 +11,10 @@ use std::{
 };
 
 use analyzer_app::{
-    AnalysisView, AppCommand, DecodeGen, SessionId, StageDataKind, VideoStep, messages::Notice,
+    AnalysisView, DecodeGen, SessionId, StageDataKind, VideoStep, messages::Notice,
 };
-use analyzer_core::{EntityAnchor, FrameId, SourceId, TrackId};
-use analyzer_playback::{ChannelView, DecodeState};
+use analyzer_core::{FrameId, SourceId, TrackId};
+use analyzer_playback::{ChannelView, DecodeState, VideoSelection};
 use analyzer_runtime::video_preview::{PreviewCursor, PreviewError, WINDOW};
 use gpui::{App, Context, Entity, RenderImage};
 use rust_i18n::t;
@@ -29,7 +29,7 @@ struct Target {
     revision: u64,
     generation: DecodeGen,
     track: TrackId,
-    anchor: FrameId,
+    anchor: VideoStep,
 }
 
 impl Target {
@@ -52,7 +52,7 @@ impl Target {
             revision: tab.session.revision,
             generation: tab.decode_gen,
             track: tab.session.frame(frame_id)?.track_id,
-            anchor: frame_id,
+            anchor: VideoStep::at_selection(&tab.session, frame_id, tab.decode_selection),
         })
     }
 
@@ -65,10 +65,12 @@ impl Target {
 
     fn awaiting_rgb(self, tab: &analyzer_app::SessionState, channel: ChannelView) -> bool {
         channel == ChannelView::Rgb
-            && tab.decode_action.is_none()
+            && (tab.decode_selection == self.anchor.selection
+                || (tab.decode_selection == VideoSelection::Default
+                    && self.anchor.selection.is_record_preview(&tab.session, self.anchor.id)))
             // A continuation can share the same decode as its first field.
-            && tab.selection.selected_frame == Some(self.anchor)
-            && tab.pending_decode_frame == Some(self.anchor)
+            && tab.selection.selected_frame == Some(self.anchor.id)
+            && tab.pending_decode_frame == Some(self.anchor.id)
     }
 }
 
@@ -114,7 +116,7 @@ impl Run {
             && target.generation > self.target.generation
             && target
                 == (Target {
-                    anchor: self.shown.id,
+                    anchor: self.shown,
                     generation: target.generation,
                     ..self.target
                 })
@@ -219,12 +221,10 @@ impl VideoPreview {
         let (target, shown) = (run.target, run.shown);
         let pending = if Target::current(self.engine.read(cx)) == Some(target) {
             self.engine.update(cx, |store, cx| {
-                if shown.id != target.anchor {
-                    store.dispatch(
-                        AppCommand::SelectAnchor(EntityAnchor::Frame(shown.id)),
-                        None,
-                        cx,
-                    );
+                if shown != target.anchor
+                    && let Some(command) = shown.command(&store.active_tab().session)
+                {
+                    store.dispatch(command, None, cx);
                 }
                 if let Some((id, error)) = error {
                     log_failure!(
@@ -275,7 +275,7 @@ impl VideoPreview {
         };
         let tab = store.active_tab();
         let session = tab.session.clone();
-        let start = VideoStep::at_record(&session, target.anchor);
+        let start = target.anchor;
         // Play from the start if the last display is selected.
         let mut after = tab
             .video_steps(target.track, Some(start))
@@ -382,6 +382,8 @@ impl VideoPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use analyzer_app::AppCommand;
+    use analyzer_core::EntityAnchor;
 
     fn select(store: &mut EngineStore, frame: FrameId) {
         store
@@ -408,7 +410,7 @@ mod tests {
         store.engine.active_tab_mut().analysis_view = AnalysisView::Video;
         let target = Target::current(&store).unwrap();
         let tab = store.active_tab();
-        let start = VideoStep::at_record(&tab.session, target.anchor);
+        let start = target.anchor;
         let shown = tab
             .video_steps(target.track, Some(start))
             .next()
@@ -447,7 +449,7 @@ mod tests {
         assert!(paused.current(&store));
         assert!(!run.active());
         assert!(run.image.is_none());
-        assert_eq!(paused.target.anchor, run.shown.id);
+        assert_eq!(paused.target.anchor, run.shown);
         assert_ne!(paused.target.generation, run.target.generation);
         assert!(Arc::ptr_eq(&image.upgrade().unwrap(), &paused.image));
         assert!(store.active_decode_state().is_none());
@@ -467,7 +469,7 @@ mod tests {
         let paused = pause(&mut store, &mut run);
         let stale = analyzer_app::DecodeSummary {
             session_id: paused.target.session,
-            frame_id: paused.target.anchor,
+            frame_id: paused.target.anchor.id,
             decode_gen: run.target.generation,
             width: 0,
             height: 0,
@@ -478,7 +480,7 @@ mod tests {
         assert!(paused.current(&store));
         select(&mut store, FrameId(2));
         assert!(!paused.current(&store));
-        select(&mut store, paused.target.anchor);
+        select(&mut store, paused.target.anchor.id);
         assert!(Target::pending_rgb(&store).is_some());
         assert!(!paused.current(&store));
     }
@@ -498,7 +500,7 @@ mod tests {
         );
         assert_eq!(
             store.active_tab().pending_decode_frame,
-            Some(paused.target.anchor)
+            Some(paused.target.anchor.id)
         );
         assert!(Target::current(&store) == Some(paused.target));
         assert!(!paused.current(&store));
@@ -513,12 +515,17 @@ mod tests {
                 .target
                 .awaiting_rgb(store.active_tab(), ChannelView::LumaY)
         );
-        store.engine.active_tab_mut().decode_action =
-            Some(analyzer_core::presentation::DecodeActionId(0));
+        let selection = store.active_tab().decode_selection;
+        store.engine.active_tab_mut().decode_selection =
+            VideoSelection::Action(analyzer_core::presentation::DecodeActionId(0));
         assert!(!paused.current(&store));
-        store.engine.active_tab_mut().decode_action = None;
-        store.engine.active_tab_mut().video_focus.comparison =
-            Some(analyzer_app::VideoComparison::Pinned(FrameId(0)));
+        store.engine.active_tab_mut().decode_selection = selection;
+        store.engine.active_tab_mut().video_focus.comparison = Some(
+            analyzer_app::VideoComparison::Pinned(analyzer_app::VideoPin {
+                frame: FrameId(0),
+                selection: VideoSelection::Default,
+            }),
+        );
         assert!(!paused.current(&store));
         store.engine.active_tab_mut().video_focus.comparison = None;
         Arc::make_mut(&mut store.engine.active_tab_mut().session).revision += 1;
@@ -553,7 +560,7 @@ mod tests {
                 ..target
             }),
             Some(Target {
-                anchor: FrameId(2),
+                anchor: VideoStep::at_record(&store.active_tab().session, FrameId(2)),
                 ..target
             }),
         ] {
@@ -585,9 +592,9 @@ mod tests {
             let (mut store, mut run) = playback();
             let paused = pause(&mut store, &mut run);
             let key = DecodeKey {
-                action: None,
+                selection: store.active_tab().decode_selection,
                 session_id: paused.target.session,
-                frame_id: paused.target.anchor,
+                frame_id: paused.target.anchor.id,
                 decode_gen: paused.target.generation,
                 mode: DecodeMode::Video(ChannelView::Rgb),
             };
@@ -613,8 +620,47 @@ mod tests {
     }
 
     #[test]
+    fn av2_preview_pause_commits_the_exact_display_in_a_shared_trigger() {
+        use analyzer_app::PreparedSession;
+        use analyzer_core::presentation::DisplayEventId;
+
+        let bytes = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("svt.ivf", bytes.as_slice().into(), None).unwrap();
+        let mut store = EngineStore::new(vec![(
+            "svt.ivf".into(),
+            None,
+            PreparedSession::new(session),
+        )]);
+        let (location, _) = store.active_tab().video_location("display:1").unwrap();
+        store.engine.reduce(AppCommand::Locate(location));
+        let start = Target::current(&store).unwrap();
+        assert_eq!(start.anchor.display(), Some(DisplayEventId(1)));
+        let tab = store.active_tab();
+        let shown = tab
+            .video_steps(start.track, Some(start.anchor))
+            .next()
+            .unwrap();
+        assert_eq!(shown.display(), Some(DisplayEventId(2)));
+        assert_eq!(shown.id, start.anchor.id);
+        let commit = shown.command(&tab.session).unwrap();
+        store.engine.reduce(commit);
+        let paused = Target::current(&store).unwrap();
+        assert_eq!(paused.anchor, shown);
+        assert!(paused.awaiting_rgb(store.active_tab(), ChannelView::Rgb));
+        assert!(!start.awaiting_rgb(store.active_tab(), ChannelView::Rgb));
+        assert_ne!(paused.generation, start.generation);
+        store.engine.reduce(AppCommand::NavigateBack);
+        assert_eq!(Target::current(&store).unwrap().anchor, start.anchor);
+    }
+
+    #[test]
     fn preview_pacing_respects_vfr_ties_and_absent_timestamps() {
-        let step = |at| VideoStep { id: FrameId(7), at };
+        let step = |at| VideoStep {
+            id: FrameId(7),
+            selection: Default::default(),
+            at,
+        };
         let start = step(Some(-500));
         assert_eq!(
             interval(start, step(Some(42_789))),

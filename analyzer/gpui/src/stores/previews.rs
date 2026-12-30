@@ -1,7 +1,7 @@
 //! Bounded previews are not the selected full-resolution decode. Timeline
 //! rows and the main view share request and eviction policy, but scrolling
 //! one viewport must never cancel work in the other.
-use analyzer_app::{AnalysisView, OverviewImages, SessionState, StageDataKind};
+use analyzer_app::{AnalysisView, OverviewImages, SessionState, StageDataKind, VideoPin};
 use analyzer_core::{FrameId, SourceId};
 use analyzer_runtime::thumbnails::ThumbnailRequest;
 use gpui::{Context, Entity, RenderImage, Subscription};
@@ -120,6 +120,17 @@ fn overview_requests(images: OverviewImages) -> Vec<ThumbnailRequest> {
     visible
 }
 
+fn reference_card(tab: &SessionState, id: FrameId) -> Option<ThumbnailRequest> {
+    let pin = VideoPin::for_reference(&tab.session, id)?;
+    Some(
+        if pin.selection == analyzer_playback::VideoSelection::Default {
+            ThumbnailRequest::Card(id)
+        } else {
+            ThumbnailRequest::SelectedCard(pin)
+        },
+    )
+}
+
 pub(crate) struct Previews {
     engine: Entity<EngineStore>,
     pictures: Visible<Arc<RenderImage>, 64, ThumbnailRequest>,
@@ -163,9 +174,13 @@ impl Previews {
         cx: &gpui::App,
     ) -> Option<Option<Arc<RenderImage>>> {
         let engine = self.engine.read(cx);
-        if tab.id == engine.engine.active_tab
-            && matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == id)
-        {
+        let reference = tab.analysis_view == AnalysisView::Video;
+        let active = if reference {
+            tab.video_producer() == Some(id)
+        } else {
+            matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == id)
+        };
+        if tab.id == engine.engine.active_tab && active {
             return engine
                 .active_decode_state()
                 .map(|_| engine.active_render_image());
@@ -175,6 +190,9 @@ impl Previews {
             || (rev != tab.session.revision && !tab.session.extends_revision(rev))
         {
             return None;
+        }
+        if reference {
+            return self.pictures.cache.get(&reference_card(tab, id)?).cloned();
         }
         self.pictures
             .cache
@@ -209,7 +227,7 @@ impl Previews {
                     v.pictures()
                         .into_iter()
                         .filter(|&id| id != v.graph.frame)
-                        .map(ThumbnailRequest::Card)
+                        .filter_map(|id| reference_card(tab, id))
                         .collect()
                 })
                 .unwrap_or_default()

@@ -25,7 +25,11 @@ pub(crate) struct Opening {
 }
 
 impl Opening {
-    pub(crate) fn start(task_id: TaskId, paths: Vec<PathBuf>) -> io::Result<Self> {
+    pub(crate) fn start(
+        task_id: TaskId,
+        paths: Vec<PathBuf>,
+        options: analyzer_inputs::InputOptions,
+    ) -> io::Result<Self> {
         if !matches!(paths.len(), 1 | 2) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -37,20 +41,15 @@ impl Opening {
         let worker = thread::Builder::new()
             .name("analyzer-open".into())
             .spawn(move || {
+                let reader = Recordings::with_options(&options);
                 if let [init, media] = paths.as_slice() {
                     // Explicit --init gives the paths roles. A reversed pair must fail
                     // even though a desktop multi-selection accepts either order.
                     return job
-                        .run_pair(&Recordings, init, media)?
-                        .filter(|(_, path, _)| path.as_ref() == Some(media))
-                        .ok_or_else(|| {
-                            AnalyzerError::InvalidRange(
-                                "expected --init with an initialization file and a separate media fragment"
-                                    .into(),
-                            )
-                        });
+                        .run_pair(reader, init, media)?
+                        .ok_or_else(analyzer_core::PairSelection::invalid);
                 }
-                let mut batch = job.run(&Recordings, paths);
+                let mut batch = job.run(reader, paths);
                 if let Some((_, error)) = batch.errors.pop() {
                     return Err(error);
                 }
@@ -161,7 +160,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("PRIVATE.flv");
         std::fs::write(&path, analyzer_inputs::demo::build_demo_flv_bytes()).unwrap();
-        let mut opening = Opening::start(TaskId(7), vec![path.clone()]).unwrap();
+        let mut opening =
+            Opening::start(TaskId(7), vec![path.clone()], Default::default()).unwrap();
         assert_eq!(opening.task_id(), TaskId(7));
         assert!(!opening.progress().contains("PRIVATE"));
         let AppEvent::FilesOpened {
@@ -196,7 +196,8 @@ mod tests {
             bytes.extend_from_slice(&((1_u32 << 20) + 11).to_be_bytes());
         }
         std::fs::write(&path, &bytes).unwrap();
-        let mut opening = Opening::start(TaskId(12), vec![path.clone()]).unwrap();
+        let mut opening =
+            Opening::start(TaskId(12), vec![path.clone()], Default::default()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while !opening.worker.as_ref().unwrap().is_finished() {
             assert!(Instant::now() < deadline, "worker did not finish");
@@ -225,7 +226,8 @@ mod tests {
         let bytes = analyzer_inputs::demo::build_demo_flv_bytes();
         std::fs::write(&first, &bytes).unwrap();
         std::fs::write(&second, &bytes).unwrap();
-        let mut opening = Opening::start(TaskId(8), vec![first, second]).unwrap();
+        let mut opening =
+            Opening::start(TaskId(8), vec![first, second], Default::default()).unwrap();
         assert!(matches!(
             next_event(&mut opening),
             Err(Error::Analyze(AnalyzerError::InvalidRange(_)))
@@ -235,11 +237,40 @@ mod tests {
     }
 
     #[test]
+    fn explicit_init_checks_roles_before_the_operating_point() {
+        use analyzer_inputs::{
+            InputOptions,
+            demo::{Av2SampleEntryKind, build_av2_mp4},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let init = dir.path().join("init.mp4");
+        let media = dir.path().join("media.m4s");
+        let data = build_av2_mp4(Av2SampleEntryKind::Au02, true);
+        let split = data.windows(4).position(|w| w == b"moof").unwrap() - 4;
+        std::fs::write(&init, &data[..split]).unwrap();
+        std::fs::write(&media, &data[split..]).unwrap();
+        let options = InputOptions::default()
+            .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap());
+        let mut reversed =
+            Opening::start(TaskId(8), vec![media.clone(), init.clone()], options).unwrap();
+        assert!(matches!(
+            next_event(&mut reversed),
+            Err(Error::Analyze(AnalyzerError::InvalidRange(_)))
+        ));
+        let mut correct = Opening::start(TaskId(9), vec![init, media], options).unwrap();
+        assert!(matches!(
+            next_event(&mut correct),
+            Err(Error::Analyze(error @ AnalyzerError::InvalidRecord(_)))
+                if error.public_message().contains("av2.missing_operating_point")
+        ));
+    }
+
+    #[test]
     fn cancellation_joins_the_worker_and_suppresses_late_results() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("demo.flv");
         std::fs::write(&path, analyzer_inputs::demo::build_demo_flv_bytes()).unwrap();
-        let mut opening = Opening::start(TaskId(9), vec![path]).unwrap();
+        let mut opening = Opening::start(TaskId(9), vec![path], Default::default()).unwrap();
         opening.close().unwrap();
         assert!(opening.request.cancelled());
         assert!(opening.worker.is_none());

@@ -3,7 +3,7 @@
 
 use analyzer_core::{
     AnalysisSession, FrameId, FrameKind, MediaFrame, PictureDetails, PictureReferences,
-    ReferenceTarget, SliceKind,
+    ReferenceSource, ReferenceTarget, SliceKind,
 };
 use analyzer_inputs::DecoderParameters;
 use analyzer_playback::{DecodePurpose, DecodedVideoFrame, PlaneLayout, VideoPlanes};
@@ -113,6 +113,7 @@ fn verify(
         };
         if a.dependent != b.dependent
             || a.slice_type != kind
+            || !a.generated.is_empty()
             || a.lists.iter().zip(&b.lists).any(|(expected, actual)| {
                 expected
                     .iter()
@@ -135,10 +136,14 @@ fn verify(
         // Unused prior-GOP references can be absent after a cold restart.
         let prior_gop = !b.used
             && b.id.is_none()
-            && a.frame_id
+            && a.source
+                .frame_id()
                 .zip(*decode_start)
                 .is_some_and(|(id, anchor)| id < anchor);
-        if !same || a.used != b.used || (!prior_gop && a.frame_id != b.id.map(FrameId)) {
+        let source = b.id.map_or(ReferenceSource::Missing, |id| {
+            ReferenceSource::Coded(FrameId(id))
+        });
+        if !same || a.used != b.used || (!prior_gop && a.source != source) {
             return Err("HEVC reference picture set disagrees with the index".into());
         }
     }
@@ -242,9 +247,10 @@ pub(super) fn preview(
     let image = decoded.image;
     let picture_hash = match purpose {
         DecodePurpose::Thumbnail => None,
-        DecodePurpose::Analysis | DecodePurpose::Preview(_) => {
-            super::hash::check(session, frame, &image, cancelled)?
-        }
+        DecodePurpose::Analysis
+        | DecodePurpose::Preview(_)
+        | DecodePurpose::Display(_)
+        | DecodePurpose::Picture(_) => super::hash::check(session, frame, &image, cancelled)?,
     };
     let depth = image.bit_depth;
     let (sub_w, sub_h) = image.chroma_format.sub_width_height_c(false);
@@ -344,13 +350,20 @@ mod tests {
         reject(|i| i.slices[1].dependent = true);
         reject(|i| i.slices[1].lists[0][0] = None);
         reject(|i| {
+            i.slices[1].generated = Box::new([analyzer_core::GeneratedReference {
+                list: 0,
+                slot: 0,
+                poc: 0,
+            }]);
+        });
+        reject(|i| {
             if let PictureDetails::ReferenceSet { pps_id, .. } = &mut i.details {
                 *pps_id += 1;
             }
         });
         reject(|i| {
             if let PictureDetails::ReferenceSet { rps, .. } = &mut i.details {
-                rps[0].frame_id = None;
+                rps[0].source = ReferenceSource::Missing;
             }
         });
         reject(|i| {
@@ -359,6 +372,30 @@ mod tests {
             }
         });
         assert!(segments(&session, ids[0], index).is_err());
+    }
+
+    #[test]
+    fn a_reference_absent_after_a_cold_cra_cannot_be_a_generated_picture() {
+        let (session, ids) = sample();
+        let cra = picture(&mut Reconstructor::default(), &session, ids[5]);
+        let mut index = session.picture_references(ids[5]).unwrap().clone();
+        let absent = cra
+            .picture
+            .rps
+            .iter()
+            .position(|r| !r.used && r.id.is_none())
+            .unwrap();
+        let source = |index: &mut PictureReferences, value| {
+            let PictureDetails::ReferenceSet { rps, .. } = &mut index.details else {
+                unreachable!()
+            };
+            rps[absent].source = value;
+        };
+        assert!(verify(&index, &cra, 0).is_ok());
+        source(&mut index, ReferenceSource::Missing);
+        assert!(verify(&index, &cra, 0).is_ok());
+        source(&mut index, ReferenceSource::Generated { poc: 0 });
+        assert!(verify(&index, &cra, 0).is_err());
     }
 
     #[test]
@@ -376,6 +413,7 @@ mod tests {
                 match &mut entry.target {
                     ReferenceTarget::LongTermLsb(_) => {}
                     ReferenceTarget::ShortTerm(x) | ReferenceTarget::LongTerm(x) => *x += shift,
+                    ReferenceTarget::InterLayer { .. } => panic!("unexpected HEVC layer"),
                 }
             }
             if shift == 1 {

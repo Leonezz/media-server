@@ -3,6 +3,7 @@ use std::{
     time::Duration,
 };
 
+use mpegts_adapter::MpegTsMuxPlan;
 use rist_proto::{DEFAULT_RIST_BUFFER_MS, DEFAULT_RIST_VIRT_DST_PORT, RistProfile};
 use utils::net::UdpPairAlignment;
 
@@ -25,6 +26,8 @@ pub struct RistServerConfig {
     pub stream: String,
     pub virt_dst_port: u16,
     pub buffer_ms: u32,
+    /// Optional MPEG-TS output layout for egress only. Ingest follows the PMT.
+    pub egress_mux: Option<MpegTsMuxPlan>,
     pub max_sessions: usize,
     pub idle_timeout: Duration,
 }
@@ -40,6 +43,7 @@ impl Default for RistServerConfig {
             stream: "rist".to_owned(),
             virt_dst_port: DEFAULT_RIST_VIRT_DST_PORT,
             buffer_ms: DEFAULT_RIST_BUFFER_MS,
+            egress_mux: None,
             max_sessions: 64,
             idle_timeout: Duration::from_secs(5),
         }
@@ -48,6 +52,11 @@ impl Default for RistServerConfig {
 
 impl RistServerConfig {
     pub fn validate(&self) -> RistServerResult<()> {
+        if self.mode == RistServerMode::Ingest && self.egress_mux.is_some() {
+            return Err(RistServerError::InvalidConfig(
+                "egress_mux is only valid for RIST egress",
+            ));
+        }
         if self.profile == RistProfile::Simple && self.port != 0 {
             // VSF TR-06-1:2020 §5.1.1 constrains the receiver's destination
             // pair. YAMS egress uses two consecutive source ports by choice.

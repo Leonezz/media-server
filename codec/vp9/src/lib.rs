@@ -251,6 +251,16 @@ mod tests {
                 Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0x82, 22, 18, 15, 0, 0]),
                 "D65, CICP 22",
             ),
+            (
+                "vp09.00.31.08.01.22.18.16.00",
+                Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0x82, 22, 18, 16, 0, 0]),
+                "D65, CICP 22",
+            ),
+            (
+                "vp09.00.31.08.01.22.18.17.00",
+                Bytes::from_static(&[1, 0, 0, 0, 0, 31, 0x82, 22, 18, 17, 0, 0]),
+                "D65, CICP 22",
+            ),
         ] {
             let bare = full.slice(4..);
             let default = input.parse::<Vp09CodecStringParams>().unwrap();
@@ -259,6 +269,11 @@ mod tests {
                 let bytes = VpCodecConfigurationRecord::inspect_bytes_with(bare.clone(), policy);
                 let boxed = VpcCFullBox::inspect_bytes_with(full.clone(), policy);
                 let params = Vp09CodecStringParams::parse_text_with(input, policy).unwrap();
+                let suffix = input.strip_prefix("vp09.").unwrap();
+                assert_eq!(
+                    Vp09CodecStringParams::parse_text_with(suffix, policy).unwrap(),
+                    params
+                );
                 let record =
                     VpCodecConfigurationRecord::decode_with_exact(bare.clone(), policy).unwrap();
                 let wrapped = VpcCFullBox::decode_with_exact(full.clone(), policy).unwrap();
@@ -269,7 +284,11 @@ mod tests {
                 assert_eq!(wrapped.record, record);
                 assert_eq!(VpCodecConfigurationRecord::from(params), record);
                 assert_eq!(Vp09CodecStringParams::from(record), params);
-                assert_eq!(params.to_string(), &input[5..]);
+                assert_eq!(params.to_string(), suffix);
+                assert!(matches!(
+                    params.matrix_coefficients,
+                    crate::config::VpMatrixCoefficients::FutureReserved(v) if v.get() == bare[5]
+                ));
                 assert_eq!(record.encode_with_to_bytes(policy).unwrap(), bare);
                 assert_eq!(wrapped.encode_with_to_bytes(policy).unwrap(), full);
 

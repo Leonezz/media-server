@@ -17,7 +17,68 @@ pub fn record_preview_compatible(
     session: &crate::AnalysisSession,
     frame: &crate::MediaFrame,
 ) -> bool {
-    use crate::{DecoderParameters, index::BuiltinSession};
+    record_compatible(session, frame, RecordCheck::Preview)
+}
+
+/// Check the decode actions stored in this record. A delayed last display
+/// belongs to its producer and must not decide whether these actions run.
+pub fn record_actions_compatible(
+    session: &crate::AnalysisSession,
+    frame: &crate::MediaFrame,
+) -> bool {
+    record_compatible(session, frame, RecordCheck::Actions)
+}
+
+enum RecordCheck {
+    Preview,
+    Actions,
+}
+
+fn record_compatible(
+    session: &crate::AnalysisSession,
+    frame: &crate::MediaFrame,
+    check: RecordCheck,
+) -> bool {
+    use crate::{DecoderParameters, MovieInventory, index::BuiltinSession};
+    if matches!(check, RecordCheck::Preview) && session.presentation().clock_excluded(frame.id) {
+        return false;
+    }
+    if frame.codec == crate::codecs::VVC || frame.codec == crate::codecs::AV2 {
+        return matches!(
+            frame.kind,
+            crate::FrameKind::VideoKey | crate::FrameKind::VideoDelta
+        ) && !frame.is_corrupted
+            && !frame.is_error_propagated
+            && session.track_capabilities(frame.track_id).is_none_or(|c| {
+                c.indexed
+                    && c.preview_compatible
+                    && (c.demux_supported
+                        || match check {
+                            RecordCheck::Preview => session.mp4_av2_default_alpha(frame.id),
+                            RecordCheck::Actions => session.mp4_av2_preview_alpha(frame.id),
+                        }
+                        .is_some())
+            })
+            && (if frame.codec == crate::codecs::VVC {
+                session
+                    .reference_lists(frame.id)
+                    .and_then(|lists| lists.replay_start(session, frame.id))
+                    .is_some()
+            } else {
+                session.nearest_restart_before(frame.id).is_some()
+            })
+            && crate::ingest::elementary::assemblies(session).is_some_and(|index| {
+                if frame.codec == crate::codecs::AV2
+                    && matches!(check, RecordCheck::Preview)
+                    && let Some(supported) = embedded_preview(session, index, frame.id)
+                {
+                    return supported;
+                }
+                index
+                    .for_record(frame.id)
+                    .any(|f| f.reconstruction_supported)
+            });
+    }
     let Some(caps) = session.track_capabilities(frame.track_id) else {
         return true;
     };
@@ -34,6 +95,69 @@ pub fn record_preview_compatible(
         return selected.supports_reconstruction;
     }
     caps.preview_compatible
+}
+
+/// Resolve the same default display as the thumbnail request. A valid
+/// texture cannot stand in for a missing or unsupported opacity plane.
+fn embedded_preview(
+    session: &crate::AnalysisSession,
+    index: &crate::ingest::elementary::AssemblyIndex,
+    record: FrameId,
+) -> Option<bool> {
+    use crate::{MovieInventory, index::BuiltinSession, ingest::mp4::Mp4Av2Plane};
+    let mp4 = &session.builtin()?.container_configs.mp4;
+    let auxiliary = index.for_record(record).any(|frame| {
+        matches!(
+            frame.syntax,
+            crate::ingest::elementary::FrameSyntax::Av2 {
+                auxiliary_plane: Some(_),
+                ..
+            }
+        )
+    });
+    let graph = session.presentation();
+    let event = graph.default_display(record);
+    let instruction = match event {
+        Some(event) => graph.display_instruction(event.id),
+        None => graph
+            .sole_reconstruction(record)
+            .and_then(|id| graph.picture(id))
+            .and_then(|p| graph.action(p.producer)),
+    };
+    if instruction
+        .and_then(|action| index.for_action(action))
+        .is_some_and(|f| !crate::ingest::av2_allows_colour_preview(session, f))
+    {
+        return Some(false);
+    }
+    if mp4.embedded_alpha.is_empty() && !auxiliary {
+        return None;
+    }
+    let Some(event) = event else {
+        return ((auxiliary || mp4.embedded_alpha.contains_key(&record))
+            && graph.sole_reconstruction(record).is_none())
+        .then_some(false);
+    };
+    let opacity = match session.mp4_av2_plane(event.id) {
+        Mp4Av2Plane::Independent if auxiliary => None,
+        Mp4Av2Plane::Independent => return None,
+        Mp4Av2Plane::Colour { opacity } => Some(opacity),
+        Mp4Av2Plane::Auxiliary(_) | Mp4Av2Plane::MissingOrAmbiguousOpacity => return Some(false),
+    };
+    let supported = |action| {
+        index
+            .for_action(action)
+            .is_some_and(|f| f.reconstruction_supported)
+    };
+    Some(std::iter::once(event.id).chain(opacity).all(|id| {
+        graph
+            .display(id)
+            .and_then(|e| e.target.ok())
+            .and_then(|p| graph.picture(p))
+            .and_then(|p| graph.action(p.producer))
+            .is_some_and(supported)
+            && graph.display_instruction(id).is_some_and(supported)
+    }))
 }
 
 #[derive(Debug, Clone, Default)]

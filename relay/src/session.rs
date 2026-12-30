@@ -105,13 +105,15 @@ pub(crate) async fn drive(
     session_id: Uuid,
     stop: &CancellationToken,
     commands: mpsc::Sender<ClientControl>,
-    client: impl Future<Output = Result<(), RelayError>>,
+    client: impl Future<Output = Result<(), RelayError>> + Send,
     media: impl Future<Output = Result<(), RelayError>>,
 ) -> Result<SessionEnd, RelayError> {
     if stop.is_cancelled() {
         return Ok(SessionEnd::Stopped);
     }
-    let mut client = Box::pin(client);
+    // Prove Send here so the worker's nested select and drain futures
+    // don't have to traverse the client's entire mux state.
+    let mut client: BoxFuture<'_, _> = Box::pin(client);
     tokio::pin!(media);
     let interrupted = tokio::select! {
         biased;

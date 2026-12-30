@@ -502,16 +502,13 @@ fn inband_parameter_set_update_and_cc_discontinuity_and_budgets_and_rejections()
     // 4. Unsupported codec (VP8) is rejected before writing any bytes.
     let mut vp8_mux = MpegTsMuxer::new(MpegTsMuxConfig::default()).unwrap();
     let mut vp8_out = BytesMut::new();
-    let err = vp8_mux
-        .push_frame(
-            &MediaFrame::VideoConfig {
-                timestamp_nano: 0,
-                config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
-                layer_id: None,
-            },
-            &mut vp8_out,
-        )
-        .unwrap_err();
+    let vp8 = MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::Vp8(Vp8VideoConfig::default())),
+        layer_id: None,
+    };
+    let err = vp8_mux.push_frame(&vp8, &mut vp8_out).unwrap_err();
+    assert_eq!(vp8_mux.video_rejection(&vp8, &err), None);
     assert!(matches!(
         err,
         MpegTsAdapterError::UnsupportedVideoCodec(VideoCodecCommon::VP8)
@@ -524,6 +521,46 @@ fn inband_parameter_set_update_and_cc_discontinuity_and_budgets_and_rejections()
         sample_format: SampleFormat::S16,
         channels: ChannelLayout::Stereo,
     };
+}
+
+#[test]
+fn av2_assignment_and_unannounced_sample_do_not_mutate_the_audio_mux() {
+    use codec_common::video::reader::parse_to_nal_units;
+
+    let ivf = include_bytes!("../../../analyzer/inputs/tests/svt-av2.ivf");
+    let video = MediaFrame::Video {
+        frame_info: VideoFrameInfo::new(
+            VideoCodecCommon::AV2,
+            FrameType::KeyFrame,
+            MediaFrameTimestamp::with_timestamp_ms(0),
+        ),
+        payload: parse_to_nal_units(&ivf[44..286], VideoCodecCommon::AV2, None).unwrap(),
+    };
+    let mut mux = MpegTsMuxer::new(Default::default()).unwrap();
+    let mut out = BytesMut::new();
+    let audio = [aac_config(), aac_frame(0, 1), aac_frame(21_333_333, 2)];
+    for frame in &audio[..2] {
+        mux.push_frame(frame, &mut out).unwrap();
+    }
+    assert!(matches!(
+        mux.check_video_assignment(VideoCodecCommon::AV2),
+        Err(MpegTsAdapterError::UnsupportedVideoCodec(
+            VideoCodecCommon::AV2
+        ))
+    ));
+    let error = mux.push_frame(&video, &mut out).unwrap_err();
+    assert_eq!(
+        mux.video_rejection(&video, &error),
+        Some(mpegts_adapter::VideoRejection::Transport)
+    );
+    mux.push_frame(&audio[2], &mut out).unwrap();
+
+    let mut audio_only = MpegTsMuxer::new(Default::default()).unwrap();
+    let mut expected = BytesMut::new();
+    for frame in &audio {
+        audio_only.push_frame(frame, &mut expected).unwrap();
+    }
+    assert_eq!(out, expected);
 }
 
 trait MediaFrameExt {

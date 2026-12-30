@@ -11,6 +11,7 @@ use codec_aac::mpeg4_configuration::audio_specific_config::{
 };
 use codec_ac3::{Ac3Config, Eac3Config, Eac3Packet};
 use codec_av1::av1c::{Av1CodecConfigurationRecord, Av01CodecStringParams};
+use codec_av2::assembly::{Av2Output, Av2TemporalUnit};
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioFormat, AudioPresentation},
     video::{VideoCodecCommon, VideoConfig, Vp8VideoConfig, Vp9VideoConfig},
@@ -22,9 +23,11 @@ use codec_opus::{dops::OpusSpecificBox, head::OpusHead};
 use codec_vp8::vpcc::{VpCodec, VpCodecConfigurationRecord};
 use media_core::StreamMetadata;
 use mp4_formats::{
+    av2_codec::Av2CodecString,
     boxes::{
-        AudioSampleEntryHeader, AvcSampleEntryKind, ColourType, HandlerType, HevcSampleEntryKind,
-        SampleEntry, VisualSampleEntryHeader, VisualSampleExtensions,
+        AudioSampleEntryHeader, Av2CodecConfiguration, Av2PixelInformationBox, AvcSampleEntryKind,
+        ColourType, HandlerType, HevcSampleEntryKind, SampleEntry, VisualSampleEntryHeader,
+        VisualSampleExtensions,
     },
     descriptors::{EsdsBox, ObjectTypeIndication, StreamType},
 };
@@ -35,9 +38,31 @@ use wire_codec::{
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
+mod manifest;
+pub use crate::av2::{
+    Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, Av2EmbeddedLayer, Av2PairLayout, Av2PairTimeline,
+    Av2PlaneMatch, Av2PlaneTime, av2_allows_colour_preview, av2_transport_config,
+    av2_unmapped_channels, validate_av2_composition_offset, validate_av2_paired_plane,
+    validate_av2_sample_clock, validate_av2_temporal_points,
+};
+pub use manifest::ManifestCodecs;
+
 /// Strongly-typed decoded codec configuration for a single MP4 `stsd` entry.
 #[derive(Debug, Clone)]
 pub enum DecodedTrackConfig {
+    /// The active sequence and any multi-frame header are resolved by the
+    /// sample. Neither av2C candidates nor au2C limits select a configuration.
+    Av2 {
+        config: Av2CodecConfiguration,
+        pixi: Option<Av2PixelInformationBox>,
+        content: Option<codec_av2::content::Av2ContentInterpretation>,
+        has_nclx: bool,
+        /// Direct visual boxes can select an embedded layer even without pixi.
+        has_direct_properties: bool,
+        width: u16,
+        height: u16,
+        bitrate_bps: Option<u32>,
+    },
     Video {
         codec: VideoCodecCommon,
         config: VideoConfig,
@@ -71,7 +96,7 @@ impl DecodedTrackConfig {
     pub(crate) fn matches_handler(&self, handler: HandlerType) -> bool {
         matches!(
             (handler, self),
-            (HandlerType::Video, Self::Video { .. })
+            (HandlerType::Video, Self::Video { .. } | Self::Av2 { .. })
                 | (
                     HandlerType::Audio,
                     Self::Audio { .. } | Self::MpegAudio { .. }
@@ -114,9 +139,78 @@ pub fn validate_vp8_sample(bytes: &Bytes) -> Mp4AdapterResult<()> {
     Ok(())
 }
 
+/// ISO/IEC 14496-12 §§12.1.3.1 and 12.1.3.3. A visual entry bounds
+/// the output pixel counts before pixel aspect ratio scaling. A sequence
+/// can allow a larger coded buffer than any of its cropped pictures.
+/// Check each known output even if the TU has no common display size.
+pub fn validate_av2_sample_dimensions(
+    unit: &Av2TemporalUnit,
+    width: u16,
+    height: u16,
+) -> Mp4AdapterResult<()> {
+    for frame in unit.frames() {
+        if frame.output() != Av2Output::NotOutput
+            && let Some((actual_width, actual_height)) = frame.display_size()
+            && (actual_width > u32::from(width) || actual_height > u32::from(height))
+        {
+            return Err(Mp4AdapterError::Av2SampleDimensions {
+                width,
+                height,
+                actual_width,
+                actual_height,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn decode_av2_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
+    let properties = av2_entry_properties(entry)?;
+    if let DecodedTrackConfig::Av2 { config, pixi, .. } = &properties {
+        crate::av2::validate_transport_description(config)?;
+        crate::av2::check_transport_channels(pixi.as_ref())?;
+    }
+    Ok(properties)
+}
+
+/// Direct sample-entry properties are common to transport and full-track
+/// reconstruction. The latter can have distinct configurations per layer.
+pub(crate) fn av2_entry_properties(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
+    let SampleEntry::Av2 {
+        config,
+        visual,
+        pixi,
+        pasp,
+        btrt,
+        visual_ext,
+        ..
+    } = entry
+    else {
+        return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+    };
+    if visual.width == 0 || visual.height == 0 || visual.frame_count != 1 {
+        return Err(Mp4AdapterError::InvalidSampleTable(
+            "AV2 requires nonzero visual dimensions and frame_count equal to one".into(),
+        ));
+    }
+    config.check_pixi(pixi.as_ref(), visual_ext)?;
+    Ok(DecodedTrackConfig::Av2 {
+        config: config.clone(),
+        pixi: pixi.clone(),
+        content: crate::av2::external_content(visual_ext, pixi.as_ref(), *pasp)?,
+        has_nclx: visual_ext.colr.is_some(),
+        has_direct_properties: crate::demux::Av2DirectBinding::required_by_entry(entry),
+        width: visual.width,
+        height: visual.height,
+        bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
+    })
+}
+
 /// Convert an ISO BMFF `SampleEntry` into YAMS strongly-typed `VideoConfig` / `AudioConfig`.
 pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
     match entry {
+        SampleEntry::PreservedAv2(source) => decode_sample_entry(source.entry()),
+        SampleEntry::Av2 { .. } => decode_av2_entry(entry),
         SampleEntry::Avc {
             kind,
             visual,
@@ -341,7 +435,6 @@ pub fn decode_sample_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrack
         }
         SampleEntry::ProRes { .. }
         | SampleEntry::Vvc { .. }
-        | SampleEntry::Av2 { .. }
         | SampleEntry::Wvtt { .. }
         | SampleEntry::Stpp { .. }
         | SampleEntry::Encrypted { .. }
@@ -376,6 +469,17 @@ pub fn build_stream_metadata(
         meta.width = *width;
         meta.height = *height;
         meta.video_data_rate = bitrate_bps.map(|bps| f64::from(bps) / 1000.0);
+    } else if let Some(DecodedTrackConfig::Av2 {
+        width,
+        height,
+        bitrate_bps,
+        ..
+    }) = video
+    {
+        meta.video_codec = Some(VideoCodecCommon::AV2);
+        meta.width = Some(u32::from(*width));
+        meta.height = Some(u32::from(*height));
+        meta.video_data_rate = bitrate_bps.map(|bps| f64::from(bps) / 1000.0);
     }
     if let Some(DecodedTrackConfig::Audio {
         codec,
@@ -403,7 +507,8 @@ pub fn build_stream_metadata(
     meta
 }
 
-/// Returns whether `codec` is supported for ISO BMFF/fMP4 video sample-entry encoding.
+/// Codecs whose sample entry and dimensions can be derived from a
+/// VideoConfig alone. AV2 additionally needs an activated temporal unit.
 #[inline]
 pub const fn supports_video_codec(codec: VideoCodecCommon) -> bool {
     matches!(
@@ -414,6 +519,12 @@ pub const fn supports_video_codec(codec: VideoCodecCommon) -> bool {
             | VideoCodecCommon::VP8
             | VideoCodecCommon::VP9
     )
+}
+
+/// Streaming fMP4 and the shared manifest segmenter wait for an AV2 access
+/// point to select the active sequence and establish the display dimensions.
+pub const fn supports_http_fmp4_video_codec(codec: VideoCodecCommon) -> bool {
+    supports_video_codec(codec) || matches!(codec, VideoCodecCommon::AV2)
 }
 
 /// Returns whether `codec` is supported for ISO BMFF/fMP4 audio sample-entry encoding.
@@ -826,9 +937,10 @@ pub(crate) fn encode_audio_entry_with_layout(
 }
 
 /// Format an RFC 6381 / MP4RA `CODECS` attribute token for a [`SampleEntry`] (e.g., `avc1.64001f`,
-/// `hvc1.1.6.L93.B0`, `av01.0.08M.08`, `vp09.00.31.08`, `mp4a.40.2`, `Opus`).
+/// `hvc1.1.6.L93.B0`, `av01.0.08M.08`, `av02.0000M`, `vp09.00.31.08`, `mp4a.40.2`, `Opus`).
 pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
     match entry {
+        SampleEntry::PreservedAv2(source) => rfc6381_codec_string(source.entry()),
         SampleEntry::Avc { kind, avcc, .. } => {
             if avcc.len() < 4 {
                 return None;
@@ -870,6 +982,11 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
                 let _ = write!(out, ".{:02X}", byte);
             }
             Some(out)
+        }
+        SampleEntry::Av2 { config, .. } => {
+            crate::av2::validate_transport_description(config).ok()?;
+            let declared = Av2CodecString::from_configuration(config)?;
+            declared.has_defined_limits().then(|| declared.to_string())
         }
         SampleEntry::Av1 {
             av1c, visual_ext, ..

@@ -27,6 +27,7 @@ const HELP: &[&str] = &[
     "[ ]    ( )    { }  Step record / keyframe / issue",
     "g                  Go to #11, 90ms, packet:2, transport:1, signal:0, issue:0",
     "g                  Hex byte or bit (0x2E7BEB.1), field name or path",
+    "g                  picture:1 for a reconstruction, display:2 for an output",
     "Syntax             ←→ fold / open   Enter inspect   w watch",
     "                   , . layer   < > sibling   a attachment   u return",
     "Bytes              Arrows move   Space bit mode   b byte domain",
@@ -159,6 +160,19 @@ impl Workspace {
                 "PINNED"
             };
             header.push(Span::styled(format!(" {phase} "), ACCENT));
+        }
+        if let Some(index) = analyzer_inputs::ingest::elementary::assemblies(&tab.session) {
+            if let Some(point) = index.requested_vvc_operating_point() {
+                header.push(Span::styled(
+                    format!(" OLS {} / HTID {} ", point.ols_index(), point.highest_tid()),
+                    ACCENT,
+                ));
+            } else if let Some(point) = index.requested_av2_operating_point() {
+                header.push(Span::styled(format!(" AV2 {point} "), ACCENT));
+            }
+            if index.av2_complete_stream() {
+                header.push(Span::styled(" AV2 COMPLETE STREAM ", ACCENT));
+            }
         }
         header.push(Span::styled(format!("{tabs}{}", clean(&tab.title)), DIM));
         frame.render_widget(Line::from(header), heading);
@@ -296,6 +310,16 @@ impl Workspace {
                 }
                 _ if view == AnalysisView::Bitstream && self.focus == Focus::Detail => {
                     " ? help   Shift-Tab tree   Space bits   b domain   q quit"
+                }
+                _ if view == AnalysisView::Video
+                    && self.focus == Focus::Main
+                    && self
+                        .media
+                        .picture(tab)
+                        .is_some_and(|p| p.state.frame().is_some())
+                    && !crate::video::Video::can_replay(self.media.picture(tab)) =>
+                {
+                    " ? help   g pixel:x,y   p plane   s syntax   [ ] step   q quit"
                 }
                 _ if view == AnalysisView::Video
                     && self.focus != Focus::List

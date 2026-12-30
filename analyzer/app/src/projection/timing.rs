@@ -54,6 +54,18 @@ pub struct TimingPoint {
 }
 
 impl TimingPoint {
+    /// Use the sample that timestamps the selected display. A group clock
+    /// without a bound display time cannot supply a picture PTS.
+    pub fn for_preview(tab: &SessionState, id: FrameId) -> Option<Self> {
+        let Some(pin) = tab.current_video_pin().filter(|pin| pin.frame == id) else {
+            return Self::new(&tab.session, id);
+        };
+        let step = crate::VideoStep::at_selection(&tab.session, id, pin.selection);
+        let mut point = Self::new(&tab.session, step.clock_record(&tab.session))?;
+        point.pts = point.pts.and(step.at);
+        Some(point)
+    }
+
     pub fn new(session: &AnalysisSession, id: FrameId) -> Option<Self> {
         let f = session.frame(id)?;
         Some(Self {

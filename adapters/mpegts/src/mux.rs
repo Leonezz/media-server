@@ -1,5 +1,10 @@
 //! MPEG-2 Transport Stream muxer converting `MediaFrame`s to 188-byte TS packets.
 
+mod vvc;
+use vvc::TemporalMux;
+
+use std::sync::Arc;
+
 use bytes::{Bytes, BytesMut};
 use codec_aac::{
     adts::AdtsHeader, mpeg4_configuration::audio_specific_config::AudioSpecificConfig,
@@ -14,11 +19,12 @@ use codec_h264::nalu_type::NALUType;
 use codec_hevc::nalu::{HevcNalUnit, HevcNaluType};
 use codec_mp3::{Mp3Header, MpegVersion};
 use codec_opus::head::OpusChannelMapping;
-use codec_vvc::{VvcAccessUnit, VvcConfig, VvcNaluType, VvcSuffixHistory};
+use codec_vvc::{VvcAccessUnit, VvcAccessUnitAssembler, VvcConfig, VvcNaluType, VvcSuffixHistory};
 use media_core::MediaFrame;
 use mpegts_formats::{
-    AdaptationField, OpusAudioHeader, PatProgram, PatSection, Pcr, PesHeader, Pid, PmtSection,
-    PmtStream, TS_PACKET_LEN, Timestamp33, TsDescriptor, TsPacket, stream_id, stream_type,
+    AdaptationField, OpusAudioHeader, PCR_BASE_MASK_33, PCR_EXTENSION_MOD, PatProgram, PatSection,
+    Pcr, PesHeader, Pid, PmtSection, PmtStream, TS_PACKET_LEN, TsDescriptor, TsPacket,
+    psi::VvcTemporalPlan, stream_id, stream_type,
 };
 use wire_codec::{ByteReader, ByteWriter, NaluPackaging, WireDecode, WireEncode, WireEncodeWith};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -83,6 +89,13 @@ impl Default for MpegTsMuxConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VvcRefresh {
+    Required,
+    AtNextTemporalZero,
+    Current,
+}
+
 #[derive(Debug, Clone)]
 enum VideoTrackState {
     H264 {
@@ -103,7 +116,7 @@ enum VideoTrackState {
         /// Active suffix APS actually carried on this output. A source
         /// snapshot alone can also contain sets from before the join.
         sent_suffix_aps: VvcSuffixHistory,
-        force_ps: bool,
+        refresh: VvcRefresh,
     },
 }
 
@@ -187,12 +200,33 @@ pub struct MpegTsMuxer {
     last_psi_ns: Option<u64>,
     last_pcr_ns: Option<u64>,
     video: Option<VideoTrackState>,
+    vvc_temporal: Option<TemporalMux>,
+    vvc_clock: vvc::VvcClock,
     audio: Option<AudioTrackState>,
     emitted_opus_trim: bool,
 }
 
-impl MpegTsMuxer {
-    pub fn new(config: MpegTsMuxConfig) -> MpegTsAdapterResult<Self> {
+/// Checked output parameters shared by a listener's sessions. Each session
+/// starts with its own PSI, continuity counters and VVC sequence state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MpegTsMuxPlan {
+    config: MpegTsMuxConfig,
+    temporal: Option<Arc<VvcTemporalPlan>>,
+}
+
+impl Default for MpegTsMuxPlan {
+    fn default() -> Self {
+        Self::try_new(MpegTsMuxConfig::default(), None).expect("valid default MPEG-TS plan")
+    }
+}
+
+impl MpegTsMuxPlan {
+    /// A temporal plan restricts the video track to single-layer VVC.
+    /// Without one, VVC uses a single video PID and no temporal subsets.
+    pub fn try_new(
+        config: MpegTsMuxConfig,
+        temporal: Option<VvcTemporalPlan>,
+    ) -> MpegTsAdapterResult<Self> {
         if config.program_number == 0 {
             return Err(MpegTsAdapterError::InvalidConfig(
                 "program_number must be non-zero (0 is reserved for NIT)",
@@ -209,8 +243,44 @@ impl MpegTsMuxer {
                 "PMT, video, and audio PIDs must be distinct non-reserved PIDs (0x0010..=0x1FFE)",
             ));
         }
+        if let Some(plan) = &temporal {
+            if vvc::clock_interval(config.pcr_interval_ns) == 0 {
+                return Err(MpegTsAdapterError::InvalidConfig(
+                    "VVC PCR interval is shorter than one 27 MHz tick",
+                ));
+            }
+            if plan.base_pid() != config.video_pid {
+                return Err(MpegTsAdapterError::InvalidConfig(
+                    "VVC temporal base PID must match video_pid",
+                ));
+            }
+            if plan
+                .ranges()
+                .iter()
+                .any(|(pid, _)| *pid == config.pmt_pid || *pid == config.audio_pid)
+            {
+                return Err(MpegTsAdapterError::InvalidConfig(
+                    "VVC temporal PIDs must not overlap PMT or audio PIDs",
+                ));
+            }
+        }
         Ok(Self {
             config,
+            temporal: temporal.map(Arc::new),
+        })
+    }
+
+    pub fn config(&self) -> MpegTsMuxConfig {
+        self.config
+    }
+
+    pub fn vvc_temporal_plan(&self) -> Option<&VvcTemporalPlan> {
+        self.temporal.as_deref()
+    }
+
+    pub fn muxer(&self) -> MpegTsMuxer {
+        MpegTsMuxer {
+            config: self.config,
             pat_cc: 0,
             pmt_cc: 0,
             video_cc: 0,
@@ -220,22 +290,87 @@ impl MpegTsMuxer {
             last_psi_ns: None,
             last_pcr_ns: None,
             video: None,
+            vvc_temporal: self.temporal.clone().map(TemporalMux::new),
+            vvc_clock: vvc::VvcClock::new(self.config.pcr_interval_ns),
             audio: None,
             emitted_opus_trim: false,
-        })
+        }
+    }
+}
+
+/// Why live playback cannot continue with the selected video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoRejection {
+    /// The codec has no TS mapping, or the VVC transport rejected the video.
+    Transport,
+    /// A fixed VVC temporal layout requires every selected AU to be representable.
+    TemporalPlan,
+}
+
+impl MpegTsMuxer {
+    pub fn new(config: MpegTsMuxConfig) -> MpegTsAdapterResult<Self> {
+        Ok(MpegTsMuxPlan::try_new(config, None)?.muxer())
+    }
+
+    /// Route whole single-layer VVC access units to the selected temporal PIDs.
+    /// The base PID carries the program clock. VVC input is checked against
+    /// the SPS transport rate and CPB size using the H.222.0 leak method.
+    /// This does not validate the decoded picture buffer or Annex C timing.
+    pub fn new_with_vvc_temporal_plan(
+        config: MpegTsMuxConfig,
+        plan: VvcTemporalPlan,
+    ) -> MpegTsAdapterResult<Self> {
+        Ok(MpegTsMuxPlan::try_new(config, Some(plan))?.muxer())
     }
 
     pub fn config(&self) -> MpegTsMuxConfig {
         self.config
     }
 
+    /// A temporal selection fixes the video codec, including after track changes.
+    pub fn requires_vvc(&self) -> bool {
+        self.vvc_temporal.is_some()
+    }
+
+    /// Reject an incompatible video assignment before starting playback.
+    /// AV2 has no TS mapping and must not silently fall back to audio.
+    /// Parameter sets and actual samples are checked separately on input.
+    pub fn check_video_assignment(&self, codec: VideoCodecCommon) -> MpegTsAdapterResult<()> {
+        if codec == VideoCodecCommon::AV2 || (self.requires_vvc() && codec != VideoCodecCommon::VVC)
+        {
+            return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec));
+        }
+        Ok(())
+    }
+
+    /// Skipping a rejected VVC picture could send later pictures without their reference.
+    /// An expired audio PES can also fail the VVC clock check, but does not
+    /// invalidate the video. Classify only the frame that failed to commit.
+    pub fn video_rejection(
+        &self,
+        frame: &MediaFrame,
+        error: &MpegTsAdapterError,
+    ) -> Option<VideoRejection> {
+        if !frame.is_video() {
+            return None;
+        }
+        if error.is_unmapped_av2() || matches!(error, MpegTsAdapterError::UnsupportedVvc { .. }) {
+            return Some(VideoRejection::Transport);
+        }
+        self.requires_vvc().then_some(VideoRejection::TemporalPlan)
+    }
+
     /// Force PAT and PMT emission ahead of the next media packet (e.g. start of a new segment).
     pub fn mark_segment_boundary(&mut self) {
         self.last_psi_ns = None;
         self.last_pcr_ns = None;
-        if let Some(VideoTrackState::Vvc { force_ps, .. }) = &mut self.video {
-            *force_ps = true;
+        if let Some(VideoTrackState::Vvc { refresh, .. }) = &mut self.video {
+            *refresh = VvcRefresh::Required;
         }
+        if let Some(temporal) = &mut self.vvc_temporal {
+            temporal.start_segment();
+        }
+        self.vvc_clock.start_segment();
     }
 
     /// Mux one [`MediaFrame`] into zero or more 188-byte TS packets appended to `out`.
@@ -255,6 +390,8 @@ impl MpegTsMuxer {
         let saved_last_psi_ns = self.last_psi_ns;
         let saved_last_pcr_ns = self.last_pcr_ns;
         let saved_video = self.video.clone();
+        let saved_temporal = self.vvc_temporal.clone();
+        let saved_clock = self.vvc_clock.clone();
         let saved_audio = self.audio.clone();
         let saved_emitted_opus_trim = self.emitted_opus_trim;
 
@@ -277,7 +414,21 @@ impl MpegTsMuxer {
                 payload,
             } => self.mux_audio(frame_info.codec_id, frame_info.timestamp_nano, payload, out),
             MediaFrame::Metadata { .. } => Ok(()),
-        };
+        }
+        .and_then(|()| {
+            // Each descriptor can fit its own ES and still overflow the single
+            // PMT section when repeated across the temporal hierarchy.
+            if self.vvc_temporal.is_some()
+                && self.video.is_some()
+                && matches!(
+                    frame,
+                    MediaFrame::VideoConfig { .. } | MediaFrame::AudioConfig { .. }
+                )
+            {
+                self.program_map(self.config.video_pid)?;
+            }
+            Ok(())
+        });
         if res.is_err() {
             out.truncate(out_checkpoint);
             self.pat_cc = saved_pat_cc;
@@ -289,6 +440,8 @@ impl MpegTsMuxer {
             self.last_psi_ns = saved_last_psi_ns;
             self.last_pcr_ns = saved_last_pcr_ns;
             self.video = saved_video;
+            self.vvc_temporal = saved_temporal;
+            self.vvc_clock = saved_clock;
             self.audio = saved_audio;
             self.emitted_opus_trim = saved_emitted_opus_trim;
         }
@@ -296,6 +449,7 @@ impl MpegTsMuxer {
     }
 
     fn update_video_config(&mut self, config: &VideoConfig) -> MpegTsAdapterResult<()> {
+        self.check_video_assignment(VideoCodecCommon::from(config))?;
         config.validate_parameter_sets()?;
         match config {
             VideoConfig::H264(cfg) => {
@@ -390,10 +544,21 @@ impl MpegTsMuxer {
                         VvcSuffixHistory::default()
                     }
                 };
+                if let Some(temporal) = &mut self.vvc_temporal
+                    && temporal.configure(cfg)?
+                {
+                    self.bump_pmt();
+                }
+                self.vvc_clock.configure(
+                    cfg,
+                    self.config.video_pid,
+                    self.vvc_temporal.as_ref(),
+                    None,
+                )?;
                 self.video = Some(VideoTrackState::Vvc {
                     config: cfg.as_ref().clone(),
                     sent_suffix_aps,
-                    force_ps: true,
+                    refresh: VvcRefresh::Required,
                 });
                 Ok(())
             }
@@ -456,10 +621,13 @@ impl MpegTsMuxer {
         if self.psi_dirty {
             return;
         }
-        // A new PMT generation may be triggered by an audio track. A reader
-        // starting at that generation still needs in-band VVC parameter sets.
-        if let Some(VideoTrackState::Vvc { force_ps, .. }) = &mut self.video {
-            *force_ps = true;
+        // An audio-only PMT change does not retire a live VVC representation.
+        // Repeat its parameter sets at the next legal base-layer AU. A new
+        // segment or configuration still needs its own in-band sets first.
+        if let Some(VideoTrackState::Vvc { refresh, .. }) = &mut self.video
+            && *refresh == VvcRefresh::Current
+        {
+            *refresh = VvcRefresh::AtNextTemporalZero;
         }
         self.pmt_version = (self.pmt_version + 1) & 0x1F;
         self.psi_dirty = true;
@@ -469,6 +637,7 @@ impl MpegTsMuxer {
         &mut self,
         ts_ns: u64,
         force: bool,
+        pcr_pid: Pid,
         out: &mut BytesMut,
     ) -> MpegTsAdapterResult<()> {
         let interval_due = self
@@ -485,29 +654,7 @@ impl MpegTsMuxer {
                 pid: self.config.pmt_pid,
             }],
         )?;
-        let pcr_pid = if self.video.is_some() {
-            self.config.video_pid
-        } else {
-            self.config.audio_pid
-        };
-        let mut streams = Vec::new();
-        if let Some(video) = &self.video {
-            streams.push(PmtStream {
-                stream_type: video.stream_type(),
-                elementary_pid: self.config.video_pid,
-                descriptors: Vec::new(),
-            });
-        }
-        if let Some(audio) = &self.audio {
-            streams.push(audio.pmt_stream(self.config.audio_pid));
-        }
-        let pmt = PmtSection::new(
-            self.config.program_number,
-            self.pmt_version,
-            pcr_pid,
-            Vec::new(),
-            streams,
-        )?;
+        let pmt = self.program_map(pcr_pid)?;
         emit_psi_section(Pid::PAT, &mut self.pat_cc, &pat, out)?;
         emit_psi_section(self.config.pmt_pid, &mut self.pmt_cc, &pmt, out)?;
         self.psi_dirty = false;
@@ -515,19 +662,45 @@ impl MpegTsMuxer {
         Ok(())
     }
 
-    fn should_emit_pcr(&self, is_video_pid: bool, ts_ns: u64, force: bool) -> bool {
-        let pcr_pid_matches = if self.video.is_some() {
-            is_video_pid
-        } else {
-            !is_video_pid
-        };
-        if !pcr_pid_matches {
-            return false;
+    fn program_map(&self, pcr_pid: Pid) -> MpegTsAdapterResult<PmtSection> {
+        let mut streams = Vec::new();
+        if let Some(video) = &self.video {
+            if let Some(temporal) = &self.vvc_temporal {
+                streams.extend_from_slice(temporal.declarations());
+            } else {
+                streams.push(PmtStream {
+                    stream_type: video.stream_type(),
+                    elementary_pid: self.config.video_pid,
+                    descriptors: Vec::new(),
+                });
+            }
         }
+        if let Some(audio) = &self.audio {
+            streams.push(audio.pmt_stream(self.config.audio_pid));
+        }
+        Ok(PmtSection::new(
+            self.config.program_number,
+            self.pmt_version,
+            pcr_pid,
+            Vec::new(),
+            streams,
+        )?)
+    }
+
+    fn should_emit_pcr(&self, ts_ns: u64, force: bool) -> bool {
         force
             || self
                 .last_pcr_ns
                 .is_none_or(|prev| ts_ns.saturating_sub(prev) >= self.config.pcr_interval_ns)
+    }
+
+    fn pcr_at(&self, ts_ns: u64) -> Pcr {
+        let base = if self.vvc_temporal.is_some() {
+            self.config.base_timestamp_ticks & PCR_BASE_MASK_33
+        } else {
+            self.config.base_timestamp_ticks
+        };
+        ns_to_pcr(ts_ns, base.saturating_mul(PCR_EXTENSION_MOD))
     }
 
     fn mux_video(
@@ -540,58 +713,123 @@ impl MpegTsMuxer {
         out: &mut BytesMut,
     ) -> MpegTsAdapterResult<()> {
         // Build the complete Annex-B AU before touching PAT/PMT, CCs, or `out`.
-        let (au, is_keyframe) = match (codec, payload) {
-            (VideoCodecCommon::AVC, VideoFrameUnit::H264 { nal_units }) => {
-                (self.build_h264_au(is_keyframe, nal_units)?, is_keyframe)
+        self.check_video_assignment(codec)?;
+        // An audio PMT can already include a pending video declaration.
+        // Move PCR_PID only when this video PES can actually take over.
+        let from_audio = self.vvc_clock.audio_anchor();
+        if from_audio {
+            self.bump_pmt();
+        }
+        let (au, is_keyframe, decode) = match (codec, payload) {
+            (VideoCodecCommon::AVC, VideoFrameUnit::H264 { nal_units }) => (
+                self.build_h264_au(is_keyframe, nal_units)?,
+                is_keyframe,
+                None,
+            ),
+            (VideoCodecCommon::HEVC, VideoFrameUnit::Hevc { nal_units }) => (
+                self.build_hevc_au(is_keyframe, nal_units)?,
+                is_keyframe,
+                None,
+            ),
+            (VideoCodecCommon::VVC, _) => {
+                let (au, key, position) = self.build_vvc_au(payload, dts_ns, pts_ns)?;
+                (au, key, Some(position))
             }
-            (VideoCodecCommon::HEVC, VideoFrameUnit::Hevc { nal_units }) => {
-                (self.build_hevc_au(is_keyframe, nal_units)?, is_keyframe)
-            }
-            (VideoCodecCommon::VVC, _) => self.build_vvc_au(payload)?,
             _ => return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec)),
         };
 
-        self.maybe_emit_psi(dts_ns, is_keyframe, out)?;
-        let pts = ns_to_ticks_mod33(pts_ns, self.config.base_timestamp_ticks);
-        let dts = if pts_ns != dts_ns {
-            Some(ns_to_ticks_mod33(dts_ns, self.config.base_timestamp_ticks))
+        let base = self.config.base_timestamp_ticks;
+        let (index, dts, pts) = if let Some(position) = &decode {
+            (position.index, position.dts, position.pts)
         } else {
-            None
+            (
+                0,
+                ns_to_ticks_mod33(dts_ns, base),
+                ns_to_ticks_mod33(pts_ns, base),
+            )
         };
+        let dts = (pts_ns != dts_ns).then_some(dts);
+        let header = PesHeader::with_timestamps(
+            stream_id::VIDEO_MIN + index as u8,
+            au.len(),
+            Some(pts),
+            dts,
+            false,
+        )?;
+        let start = out.len();
+        self.maybe_emit_psi(dts_ns, is_keyframe, self.config.video_pid, out)?;
+        if let Some(decode) = decode {
+            self.vvc_clock.account_other(out.len() - start)?;
+            let (pid, cc, base_cc) = if let Some(temporal) = &mut self.vvc_temporal {
+                temporal.destination(index)
+            } else {
+                (self.config.video_pid, &mut self.video_cc, None)
+            };
+            let clocks = self.vvc_clock.schedule(
+                decode,
+                &header,
+                au.len(),
+                is_keyframe,
+                base_cc,
+                self.audio.is_some(),
+            )?;
+            // The next non-VVC video uses its own PCR cadence.
+            self.last_pcr_ns = None;
+            return emit_pes(pid, cc, header, is_keyframe, None, Some(clocks), &au, out);
+        }
         let pcr = self
-            .should_emit_pcr(true, dts_ns, is_keyframe)
-            .then(|| ns_to_pcr(dts_ns, self.config.base_timestamp_ticks.saturating_mul(300)));
-        if pcr.is_some() {
+            .should_emit_pcr(dts_ns, is_keyframe || from_audio)
+            .then(|| self.pcr_at(dts_ns));
+        if let Some(clock) = pcr {
+            self.vvc_clock.account_other(out.len() - start)?;
+            self.vvc_clock.switch_video(
+                dts_ns,
+                clock,
+                self.config.video_pid,
+                self.video_cc,
+                out,
+            )?;
             self.last_pcr_ns = Some(dts_ns);
         }
         emit_pes(
             self.config.video_pid,
             &mut self.video_cc,
-            stream_id::VIDEO_MIN,
-            pts,
-            dts,
+            header,
             is_keyframe,
-            false,
             pcr,
+            None,
             &au,
             out,
         )
     }
 
-    fn build_vvc_au(&mut self, payload: &VideoFrameUnit) -> MpegTsAdapterResult<(BytesMut, bool)> {
+    fn build_vvc_au(
+        &mut self,
+        payload: &VideoFrameUnit,
+        dts_ns: u64,
+        pts_ns: u64,
+    ) -> MpegTsAdapterResult<(BytesMut, bool, vvc::DecodePosition)> {
         let VideoFrameUnit::Vvc { unit } = payload else {
             return Err(MpegTsAdapterError::UnsupportedVideoCodec(
                 VideoCodecCommon::VVC,
             ));
         };
-        let pid = self.config.video_pid.get();
+        let (index, pid) = if let Some(temporal) = &mut self.vvc_temporal {
+            let (index, pid, changed) = temporal.select(unit)?;
+            if changed {
+                self.bump_pmt();
+            }
+            (index, pid.get())
+        } else {
+            (0, self.config.video_pid.get())
+        };
         let cfg = unit.config();
         let random_access = unit.can_start_stream();
-        let (previous, mut sent_suffix_aps) = match &self.video {
+        let (previous, mut sent_suffix_aps, next_refresh) = match &self.video {
             Some(VideoTrackState::Vvc {
                 config,
                 sent_suffix_aps,
-                force_ps,
+                refresh,
             }) => {
                 if !config.same_base_sets(cfg) {
                     return Err(MpegTsAdapterError::UnsupportedVvc {
@@ -599,20 +837,36 @@ impl MpegTsMuxer {
                         reason: "access unit does not match the announced VVC configuration",
                     });
                 }
+                let defer = *refresh == VvcRefresh::AtNextTemporalZero && unit.temporal_id() != 0;
+                let reuse = (*refresh == VvcRefresh::Current || defer) && !random_access;
                 (
-                    (!*force_ps && !random_access).then_some(config),
+                    reuse.then_some(config),
                     sent_suffix_aps.clone(),
+                    if defer { *refresh } else { VvcRefresh::Current },
                 )
             }
-            _ => (None, VvcSuffixHistory::default()),
+            _ => (None, VvcSuffixHistory::default(), VvcRefresh::Current),
         };
+        if self.vvc_temporal.is_some() && unit.temporal_id() != 0 && previous.is_none() {
+            return Err(MpegTsAdapterError::UnsupportedVvc {
+                pid,
+                reason: "a temporal representation requires a TemporalId 0 configuration first",
+            });
+        }
+        self.vvc_clock.bind_unit(
+            unit,
+            self.config.video_pid,
+            self.vvc_temporal.as_ref(),
+            &sent_suffix_aps,
+            !matches!(self.video, Some(VideoTrackState::Vvc { .. })),
+        )?;
         if !sent_suffix_aps.advance(unit) {
             return Err(MpegTsAdapterError::UnsupportedVvc {
                 pid,
                 reason: "VVC picture needs a suffix APS from a preceding picture",
             });
         }
-        let prepared = prepare_vvc_au(unit, previous, pid)?;
+        let prepared = prepare_vvc_au(unit, previous, &mut self.vvc_clock.opi, pid)?;
         let next = unit
             .config_after_picture()
             .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
@@ -630,15 +884,28 @@ impl MpegTsMuxer {
             .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
                 frame!("mpegts.mux.vvc", pid).with_reason(e.diagnostic())
             })?;
+        let VideoFrameUnit::Vvc { unit: on_wire } = payload else {
+            unreachable!()
+        };
+        let bound =
+            self.vvc_clock
+                .bind_output(self.vvc_temporal.as_mut(), index, unit, on_wire, &out)?;
+        let position = self.vvc_clock.advance_clock(
+            bound.as_ref().unwrap_or(unit),
+            index,
+            dts_ns,
+            pts_ns,
+            self.config.base_timestamp_ticks,
+        )?;
         if !matches!(self.video, Some(VideoTrackState::Vvc { .. })) {
             self.bump_pmt();
         }
         self.video = Some(VideoTrackState::Vvc {
             config: next,
             sent_suffix_aps,
-            force_ps: false,
+            refresh: next_refresh,
         });
-        Ok((out, random_access))
+        Ok((out, random_access, position))
     }
 
     fn build_h264_au(
@@ -921,26 +1188,48 @@ impl MpegTsMuxer {
             .audio
             .as_ref()
             .map_or(pes_id, AudioTrackState::pes_stream_id);
-        self.maybe_emit_psi(ts_ns, false, out)?;
+        let start = out.len();
+        let on_audio = self.video.is_none()
+            || self.vvc_clock.audio_anchor()
+            || (matches!(self.video, Some(VideoTrackState::Vvc { .. }))
+                && self.vvc_clock.initial());
+        let pcr_pid = if on_audio {
+            self.config.audio_pid
+        } else {
+            self.config.video_pid
+        };
+        self.maybe_emit_psi(ts_ns, false, pcr_pid, out)?;
         let pts = ns_to_ticks_mod33(ts_ns, self.config.base_timestamp_ticks);
-        let pcr = self
-            .should_emit_pcr(false, ts_ns, false)
-            .then(|| ns_to_pcr(ts_ns, self.config.base_timestamp_ticks.saturating_mul(300)));
-        if pcr.is_some() {
+        self.vvc_clock.account_other(out.len() - start)?;
+        let cc = self
+            .vvc_temporal
+            .as_ref()
+            .map_or(self.video_cc, vvc::TemporalMux::base_cc);
+        let pending = self.vvc_clock.before_audio(ts_ns, pts, cc, out)?;
+        let pcr = if on_audio && self.should_emit_pcr(ts_ns, false) {
             self.last_pcr_ns = Some(ts_ns);
-        }
+            Some(self.vvc_clock.audio_clock(ts_ns, self.pcr_at(ts_ns)))
+        } else {
+            None
+        };
+        let pes_start = out.len();
         emit_pes(
             self.config.audio_pid,
             &mut self.audio_cc,
-            pes_id,
-            pts,
-            None,
-            true,
+            PesHeader::with_timestamps(pes_id, framed.len(), Some(pts), None, true)?,
             true,
             pcr,
+            None,
             &framed,
             out,
-        )
+        )?;
+        if let Some(deadline) = pending {
+            self.vvc_clock
+                .after_audio(deadline, out.len() - pes_start, cc, out)?;
+        } else if on_audio {
+            self.vvc_clock.account_other(out.len() - pes_start)?;
+        }
+        Ok(())
     }
 }
 
@@ -950,6 +1239,7 @@ impl MpegTsMuxer {
 fn prepare_vvc_au(
     unit: &VvcAccessUnit,
     previous: Option<&VvcConfig>,
+    opi_history: &mut codec_vvc::access::VvcOpiHistory,
     pid: u16,
 ) -> MpegTsAdapterResult<Option<VideoFrameUnit>> {
     use VvcNaluType::{AudNut, DciNut, OpiNut, PpsNut, PrefixApsNut, SpsNut, SuffixApsNut, VpsNut};
@@ -977,10 +1267,18 @@ fn prepare_vvc_au(
                 && !units.iter().any(|(n, ())| n == *set)
         })
         .collect();
-    if has_aud && missing.is_empty() {
+    let opi = opi_history
+        .advance(unit)
+        .map_err(|_| MpegTsAdapterError::UnsupportedVvc {
+            pid,
+            reason: "cannot signal the selected VVC operating point",
+        })?;
+    if has_aud && missing.is_empty() && opi.is_none() {
         return Ok(None);
     }
-    let mut nals = Vec::with_capacity(units.len() + missing.len() + usize::from(!has_aud));
+    let mut nals = Vec::with_capacity(
+        units.len() + missing.len() + usize::from(!has_aud) + usize::from(opi.is_some()),
+    );
     if !has_aud {
         nals.push(
             unit.make_aud()
@@ -990,6 +1288,16 @@ fn prepare_vvc_au(
         );
     }
     nals.extend(units.iter().map(|(nal, ())| nal.clone()));
+    if let Some(opi) = opi {
+        if let Some(existing) = nals
+            .iter_mut()
+            .find(|n| !n.must_discard() && n.header().nal_unit_type == OpiNut)
+        {
+            *existing = opi;
+        } else {
+            nals.insert(1, opi); // The AUD is always first in a VVC PES.
+        }
+    }
     for set in missing {
         let kind = set.header().nal_unit_type;
         let index = nals
@@ -1007,7 +1315,12 @@ fn prepare_vvc_au(
     let seed = previous
         .cloned()
         .or_else(|| inherit.then(|| config.clone()));
-    let prepared = VvcAccessUnit::try_new(seed, nals)
+    // Adding an AUD or parameter sets cannot switch the selected OLS.
+    let prepared = seed
+        .map(VvcAccessUnitAssembler::with_config)
+        .unwrap_or_default()
+        .with_operating_point(unit.operating_point())
+        .assemble(nals)
         .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
             frame!("mpegts.mux.vvc.parameter_sets", pid).with_reason(e.diagnostic())
         })?;
@@ -1068,44 +1381,55 @@ fn emit_psi_section<T: WireEncode<Error = mpegts_formats::MpegTsFormatError>>(
     Ok(())
 }
 
+fn first_adaptation(random_access: bool, pcr: Option<Pcr>) -> Option<AdaptationField> {
+    (random_access || pcr.is_some()).then(|| AdaptationField {
+        random_access_indicator: random_access,
+        pcr,
+        ..Default::default()
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_pes(
     pid: Pid,
     cc: &mut u8,
-    pes_stream_id: u8,
-    pts: Timestamp33,
-    dts: Option<Timestamp33>,
+    header: PesHeader,
     random_access: bool,
-    data_alignment: bool,
     pcr: Option<Pcr>,
+    mut clocks: Option<vvc::ClockBatch>,
     payload: &[u8],
     out: &mut BytesMut,
 ) -> MpegTsAdapterResult<()> {
-    let header =
-        PesHeader::with_timestamps(pes_stream_id, payload.len(), Some(pts), dts, data_alignment)?;
     let mut pes = BytesMut::with_capacity(header.encoded_len() + payload.len());
     header.encode(&mut ByteWriter::new(&mut pes))?;
     pes.extend_from_slice(payload);
 
     let mut offset = 0usize;
-    let mut pusi = true;
-    while offset < pes.len() {
-        let af = if pusi && (random_access || pcr.is_some()) {
-            Some(AdaptationField {
-                random_access_indicator: random_access,
-                pcr,
-                ..AdaptationField::default()
-            })
-        } else {
-            None
-        };
-        let (pkt, taken) = TsPacket::pack_payload(pid, pusi, *cc, af, &pes[offset..])?;
+    let mut adaptation = first_adaptation(random_access, pcr);
+    let mut packets = 0;
+    loop {
+        if let Some(batch) = &mut clocks
+            && let Some(clock) = batch.write_due(packets, *cc, out)?
+        {
+            adaptation = first_adaptation(packets == 0 && random_access, Some(clock));
+        }
+        if offset == pes.len() {
+            break;
+        }
+        let (pkt, taken) =
+            TsPacket::pack_payload(pid, packets == 0, *cc, adaptation.take(), &pes[offset..])?;
         *cc = (*cc + 1) & 0x0F;
-        pusi = false;
+        packets += 1;
         let mut pkt_buf = BytesMut::with_capacity(TS_PACKET_LEN);
         pkt.encode(&mut ByteWriter::new(&mut pkt_buf))?;
         out.extend_from_slice(&pkt_buf);
         offset += taken;
+    }
+    if clocks.is_some_and(|batch| !batch.complete()) {
+        return Err(MpegTsAdapterError::UnsupportedVvc {
+            pid: pid.get(),
+            reason: "VVC PES packet count disagrees with its clock schedule",
+        });
     }
     Ok(())
 }

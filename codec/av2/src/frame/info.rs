@@ -1,22 +1,35 @@
-//! Contextual frame-header fields through references, size and intra tools (§5.18.2).
+//! Contextual frame headers, reference selection and tile group boundaries (§5.18.2).
 //! The input to this inspection is the payload of one frame-bearing OBU.
 
-use wire_codec::{BitCursor, ByteCursor, FieldSpec, StructSchema, WireInspectWith, WireSchema};
+use wire_codec::{
+    BitCursor, BitRead, ByteCursor, FieldSpec, StructSchema, SyntaxValue, WireCodecError,
+    WireInspectWith, WireSchema,
+};
 
 use super::{
-    Av2FrameHeaderPrefix, Av2FrameParameters, Av2IntraHeader, Av2KeyFrameTail, Av2MultiFrameHeader,
+    Av2FrameHeaderPrefix, Av2FrameParameters, Av2FrameTools, Av2GlobalModel, Av2GlobalMotion,
+    Av2IntraHeader, Av2Motion, Av2MultiFrameHeader, Av2Prediction, Av2Quantization,
+    Av2ReferenceState, Av2TileGroup, Av2TipFilter, FrameToolsInput,
+    group::MAX_HEADER_BYTES,
+    quantization::ReferenceQuantization,
+    references::{FrameReferences, RESTRICTED_OH, ReferenceView},
 };
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
-    obu::{Av2Obu, Av2ObuType},
-    seq::Av2SequenceHeader,
+    obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
+    seq::{Av2ChromaFormat, Av2SequenceHeader, Av2TileInfo, DELTAWARP},
 };
 
 /// Immutable source records for a single frame-header inspection. The sequence
 /// is the one selected directly or through the referenced multi-frame header.
 #[derive(Debug, Clone, Copy)]
 pub struct Av2FrameContext<'a> {
-    pub kind: Av2ObuType,
+    pub header: Av2ObuHeader,
+    /// After an open key (§7.4.4), an unavailable pre-entry MFH on a
+    /// leading picture leaves the dependent fields unresolved. Keep the
+    /// OLK state to validate any independently signalled slot changes.
+    pub references: Option<&'a Av2ReferenceState>,
+    pub first_picture_in_tu: bool,
     pub sequence: &'a Av2Obu,
     pub multi_frame: Option<&'a Av2Obu>,
 }
@@ -34,9 +47,8 @@ pub enum Av2Output {
     ShowExisting,
 }
 
-/// Frame syntax resolved against an immutable sequence. For coded pictures the
-/// remaining header and entropy-coded tile data are explicitly left opaque.
-/// SEF has no tiles and its complete header and trailing bits are checked.
+/// Frame syntax resolved against an immutable sequence and any reference inputs.
+/// Entropy-coded tile bytes are delimited separately from header syntax.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_frame_info", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
 #[wire_scope(
@@ -44,13 +56,60 @@ pub enum Av2Output {
     doc = "Context-dependent portion of the frame-bearing OBU."
 )]
 #[wire_scope(reference, doc = "One required long-term reference.")]
+#[wire_scope(
+    derived_reference,
+    syntax = "7.7",
+    doc = "One reference chosen by implicit mapping."
+)]
+#[wire_computed(
+    derived_ref_frame_idx,
+    domain = Numeric,
+    doc = "Reference slot selected by implicit mapping.",
+    semantics = "7.7"
+)]
+#[wire_computed(
+    resolved_order_hint,
+    domain = Numeric,
+    doc = "Display order hint after wraparound or inheritance."
+)]
+#[wire_computed(
+    resolved_refresh_flags,
+    domain = Bitmask,
+    doc = "Effective mask, including the inferred and short forms."
+)]
+#[wire_computed(
+    effective_primary_ref_frame,
+    domain = Numeric,
+    doc = "Selected primary prediction reference."
+)]
+#[wire_computed(
+    inherited_tip_base_q_idx,
+    domain = Numeric,
+    doc = "Rounded mean of the two TIP references' base quantizer indices."
+)]
+#[wire_computed(
+    inherited_tip_delta_q_u_ac,
+    domain = Numeric,
+    doc = "Rounded mean of the two TIP references' U AC deltas."
+)]
+#[wire_computed(
+    inherited_tip_delta_q_v_ac,
+    domain = Numeric,
+    doc = "Rounded mean of the two TIP references' V AC deltas."
+)]
+#[wire_transient(
+    use_global_motion,
+    domain = Flag,
+    syntax = "5.18.9.1",
+    doc = "Global motion parameters follow."
+)]
 #[wire_transient(num_key_ref_frames, domain = Numeric, doc = "Number of long-term reference identifiers.")]
 #[wire_transient(derive_sef_order_hint, domain = Flag, doc = "True when sef_order_hint is absent.")]
 #[wire_transient(
     apply_grain,
     domain = Flag,
     syntax = "5.18.10.1",
-    doc = "Presence of a film-grain reference on SEF."
+    doc = "Presence of a film-grain reference for an output picture."
 )]
 pub struct Av2FrameInfo {
     /// Group boundary and configuration references, including any repeated header.
@@ -93,25 +152,109 @@ pub struct Av2FrameInfo {
     /// Refresh, explicit reference slots and picture dimensions for a coded frame.
     #[wire(domain = Structure)]
     pub parameters: Option<Av2FrameParameters>,
-    /// Intra-only and key frame tools, including any resolved tile/quantizer fields.
+    /// Reference prediction and temporal interpolation.
+    #[wire(domain = Structure)]
+    pub prediction: Option<Av2Prediction>,
+    /// Screen-content parameters and intra block copy on frames with coded tiles.
     #[wire(domain = Structure)]
     pub intra: Option<Av2IntraHeader>,
-    /// Additional parameters resolved for a single-tile CLK.
+    /// Motion controls for pictures with inter-coded blocks.
     #[wire(domain = Structure)]
-    pub key_frame_tail: Option<Av2KeyFrameTail>,
-    /// Exact byte range of the aligned, entropy-coded tile in the OBU payload.
-    /// Locating this range does not decode the tile or verify its symbols.
-    #[wire(syntax = "5.20.1", semantics = "6.19.1", domain = Opaque)]
-    pub tile_group_payload: Option<std::ops::Range<usize>>,
-    /// Film-grain model selected by an SEF instruction.
+    pub motion: Option<Av2Motion>,
+    /// Deblocking selection for a TIP output.
+    #[wire(domain = Structure)]
+    pub tip_filter: Option<Av2TipFilter>,
+    /// Disable CDF updates while decoding this frame.
+    #[wire(domain = Flag)]
+    pub disable_cdf_update: Option<bool>,
+    /// Frame-local or inherited tile configuration.
+    #[wire(domain = Structure)]
+    pub tile_info: Option<Av2TileInfo>,
+    /// Quantizer indices and deltas for the current frame.
+    #[wire(domain = Structure)]
+    pub quantization: Option<Av2Quantization>,
+    /// Segment, filter and transform syntax.
+    #[wire(domain = Structure)]
+    pub tools: Option<Box<Av2FrameTools>>,
+    /// Frame-level global motion model syntax.
+    #[wire(syntax = "5.18.9.1", semantics = "6.17.9.1", domain = Structure)]
+    pub global_motion: Option<Av2GlobalMotion>,
+    /// Tile groups in transmission order, each with its own OBU byte domain.
+    #[wire(syntax = "5.19", semantics = "6.18", domain = Structure)]
+    pub tile_groups: Vec<Av2TileGroup>,
+    #[wire(skip)]
+    header_bits: Option<u32>,
+    // Distance from the end of tile_info() to the end of frame_header().
+    #[wire(skip)]
+    tile_end_from_end: Option<u16>,
+    // Origin of reuse_tile_info, including when inferred by a fixed grid.
+    // Ineligible grids have no reuse decision at this position.
+    #[wire(skip)]
+    pub(crate) tile_reuse_from_end: Option<u16>,
+    // Distances from the end of frame_header() to our_ref and each
+    // is_global decision, including inferred identities (§5.18.9.1).
+    #[wire(skip)]
+    pub(crate) global_motion_bits: [u16; 1 + super::references::REFS_PER_FRAME as usize],
+    // Positions whose order hints were replaced by RESTRICTED_OH, including
+    // restrictions left in the reference buffer by an earlier picture.
+    #[wire(skip)]
+    pub(crate) restricted_references: u8,
+    // Original payload coordinate, independent of any projected bit width.
+    #[wire(skip)]
+    pub(crate) order_hint_bit: Option<u16>,
+    // A size inherited from an MFH has no frame bits. Keep the insertion
+    // point after the original reference map, before prediction syntax.
+    #[wire(skip)]
+    pub(crate) mfh_size_bit: Option<u16>,
+    // Distances to segmentation_enabled and the deblocking mask (after
+    // any sub-PU flag), in the original, unexpanded header.
+    #[wire(skip)]
+    pub(crate) segmentation_from_end: Option<u16>,
+    #[wire(skip)]
+    pub(crate) deblocking_from_end: Option<u16>,
+    // A reference in the final §7.7 list requires resampling. A SEF
+    // inherits this fact only from the selected reconstruction.
+    #[wire(skip)]
+    pub(crate) scaled_prediction: bool,
+    #[wire(skip)]
+    display_hint: Option<i32>,
+    #[wire(skip)]
+    refresh: Option<u16>,
+    #[wire(skip)]
+    implicit_slots: Option<Vec<u8>>,
+    #[wire(skip)]
+    inherited_size: Option<(u32, u32)>,
+    #[wire(skip)]
+    inherited_q: Option<ReferenceQuantization>,
+    #[wire(skip)]
+    primary: Option<u8>,
+    #[wire(skip)]
+    missing_history: bool,
+    /// Film-grain model selected for output.
     #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1", domain = Identifier)]
     pub fgm_id: Option<u8>,
-    /// Film-grain synthesis seed for SEF.
+    /// Film-grain synthesis seed.
     #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1", domain = Numeric)]
     pub grain_seed: Option<u16>,
 }
 
 impl Av2FrameInfo {
+    pub(super) fn header_distance(before: usize, after: usize) -> Av2CodecResult<u16> {
+        let bits = before
+            .checked_sub(after)
+            .ok_or(WireCodecError::LengthOverflow {
+                value: after,
+                max: before,
+            })?;
+        u16::try_from(bits).map_err(|_| {
+            WireCodecError::LengthOverflow {
+                value: bits,
+                max: usize::from(u16::MAX),
+            }
+            .into()
+        })
+    }
+
     pub const fn output(&self) -> Av2Output {
         if self.frame_to_show_map_idx.is_some() {
             Av2Output::ShowExisting
@@ -122,6 +265,52 @@ impl Av2FrameInfo {
         } else {
             Av2Output::NotOutput
         }
+    }
+
+    /// Effective prediction slot indices. Absent if a missing map prevents
+    /// implicit ranking, empty for a picture with no reference dependencies.
+    pub fn reference_slots(&self) -> Option<&[u8]> {
+        if let Some(index) = self
+            .frame_to_show_map_idx
+            .as_ref()
+            .or(self.bridge_frame_ref_idx.as_ref())
+        {
+            return Some(std::slice::from_ref(index));
+        }
+        self.parameters
+            .as_ref()
+            .and_then(|p| p.ref_frame_idx.as_deref())
+            .or(self.implicit_slots.as_deref())
+    }
+
+    /// Slots updated on completion, after applying any inference rules.
+    pub const fn refresh_mask(&self) -> Option<u16> {
+        self.refresh
+    }
+    /// Extended display hint for the available syntax history.
+    pub const fn display_order_hint(&self) -> Option<i32> {
+        self.display_hint
+    }
+    /// Effective quantizer, including BRU, bridge and implicit TIP inheritance.
+    pub fn base_q_idx(&self) -> Option<u16> {
+        self.reference_quantization().map(|q| q.base_q_idx)
+    }
+    /// Frame U and V AC deltas before the sequence offset, including inheritance.
+    pub fn delta_q_uv_ac(&self) -> Option<[i8; 2]> {
+        self.reference_quantization().map(|q| q.delta_q_uv_ac)
+    }
+    pub(super) fn reference_quantization(&self) -> Option<ReferenceQuantization> {
+        self.quantization
+            .map(ReferenceQuantization::from)
+            .or(self.inherited_q)
+    }
+    /// Position in the reference list, if a primary reference was selected.
+    pub const fn primary_reference(&self) -> Option<u8> {
+        self.primary
+    }
+    /// An unknown reference map prevented complete resolution on a mid-stream join.
+    pub const fn missing_reference_history(&self) -> bool {
+        self.missing_history
     }
 
     pub(super) fn slot<B: BitCursor>(b: &mut B, field: FieldSpec, slots: u8) -> Av2CodecResult<u8> {
@@ -138,39 +327,51 @@ impl Av2FrameInfo {
 
     fn parse<B: BitCursor>(
         b: &mut B,
-        kind: Av2ObuType,
+        ctx: Av2FrameContext<'_>,
         seq: &Av2SequenceHeader,
         mfh: Option<&Av2MultiFrameHeader>,
+        initial: usize,
     ) -> Av2CodecResult<Self> {
         use Av2ObuType as Kind;
+        let kind = ctx.header.obu_type;
         let f = Self::F;
         let prefix = b.scope(f.prefix, |b| {
             let prefix = Av2FrameHeaderPrefix::parse(b, kind)?;
-            match prefix.frame_header_present_flag {
-                Some(false) => Err(b.field_error(
-                    Av2FrameHeaderPrefix::F.frame_header_present_flag,
-                    Av2CodecError::invalid("frame_header_present_flag", false),
-                )),
-                Some(true) => Av2FrameHeaderPrefix::references(b, kind, Some(false)),
-                None => Ok(prefix),
+            if !prefix.starts_frame() {
+                return Err(b.field_error(
+                    Av2FrameHeaderPrefix::F.is_first_tile_group,
+                    Av2CodecError::invalid("is_first_tile_group", false),
+                ));
             }
+            let unavailable = super::leading(kind)
+                && mfh.is_none()
+                && ctx
+                    .references
+                    .is_some_and(|state| state.open_refresh.is_some());
+            if (!unavailable && prefix.cur_mfh_id != Some(mfh.map_or(0, |h| h.mfh_id_minus_1 + 1)))
+                || mfh.is_some_and(|h| {
+                    h.mfh_seq_header_id != seq.prefix.seq_header_id
+                        || h.frame_size.is_some_and(|s| {
+                            s.mfh_frame_width_minus_1 > seq.prefix.max_frame_width_minus_1
+                                || s.mfh_frame_height_minus_1 > seq.prefix.max_frame_height_minus_1
+                        })
+                })
+            {
+                return Err(b.field_error(
+                    Av2FrameHeaderPrefix::F.cur_mfh_id,
+                    Av2CodecError::invalid("cur_mfh_id", prefix.cur_mfh_id.unwrap_or_default()),
+                ));
+            }
+            if let Some(id) = prefix.seq_header_id_in_frame_header
+                && id != seq.prefix.seq_header_id
+            {
+                return Err(b.field_error(
+                    Av2FrameHeaderPrefix::F.seq_header_id_in_frame_header,
+                    Av2CodecError::invalid("seq_header_id_in_frame_header", id),
+                ));
+            }
+            Ok(prefix)
         })?;
-        if prefix.cur_mfh_id != Some(mfh.map_or(0, |h| h.mfh_id_minus_1 + 1))
-            || mfh.is_some_and(|h| h.mfh_seq_header_id != seq.prefix.seq_header_id)
-        {
-            return Err(b.field_error(
-                Av2FrameHeaderPrefix::F.cur_mfh_id,
-                Av2CodecError::invalid("cur_mfh_id", prefix.cur_mfh_id.unwrap_or_default()),
-            ));
-        }
-        if let Some(id) = prefix.seq_header_id_in_frame_header
-            && id != seq.prefix.seq_header_id
-        {
-            return Err(b.field_error(
-                Av2FrameHeaderPrefix::F.seq_header_id_in_frame_header,
-                Av2CodecError::invalid("seq_header_id_in_frame_header", id),
-            ));
-        }
 
         let single = seq.prefix.single_picture_header_flag;
         let key = matches!(kind, Kind::ClosedLoopKey | Kind::OpenLoopKey);
@@ -201,27 +402,85 @@ impl Av2FrameInfo {
             frame_size_override_flag: None,
             order_hint: None,
             parameters: None,
+            prediction: None,
             intra: None,
-            key_frame_tail: None,
-            tile_group_payload: None,
+            motion: None,
+            tip_filter: None,
+            disable_cdf_update: None,
+            tile_info: None,
+            quantization: None,
+            tools: None,
+            global_motion: None,
+            display_hint: None,
+            refresh: None,
+            implicit_slots: None,
+            inherited_size: None,
+            inherited_q: None,
+            primary: None,
+            missing_history: false,
+            tile_groups: Vec::new(),
+            header_bits: None,
+            tile_end_from_end: None,
+            tile_reuse_from_end: None,
+            global_motion_bits: [0; 1 + super::references::REFS_PER_FRAME as usize],
+            restricted_references: 0,
+            order_hint_bit: None,
+            mfh_size_bit: None,
+            segmentation_from_end: None,
+            deblocking_from_end: None,
+            scaled_prediction: false,
             fgm_id: None,
             grain_seed: None,
         };
+        let view = |restricted| {
+            ReferenceView::new(
+                ctx.references,
+                seq,
+                ctx.header,
+                ctx.first_picture_in_tu,
+                restricted,
+            )
+        };
         if single {
             info.frame_size_override_flag = Some(false);
-            info.read_intra(b, kind, seq, mfh)?;
+            info.display_hint = Some(0);
+            info.refresh = view(false).refresh(&info)?;
+            info.implicit_slots = Some(Vec::new());
+            info.record_computed(b)?;
+            let size = info.coded_size(seq, mfh).expect("single size");
+            info.read_coded(b, kind, seq, mfh, size, None)?;
             return Ok(info);
         }
         if kind.is_sef() {
-            info.frame_to_show_map_idx = Some(Self::slot(b, f.frame_to_show_map_idx, slots)?);
-            if !b.bit(f.derive_sef_order_hint)? {
+            let view = view(false);
+            let slot = Self::slot(b, f.frame_to_show_map_idx, slots)?;
+            info.frame_to_show_map_idx = Some(slot);
+            let shown = view
+                .reference(slot, &info)
+                .map_err(|e| b.field_error(f.frame_to_show_map_idx, e))?;
+            info.inherited_size = shown.map(|p| p.size);
+            info.scaled_prediction = shown.is_some_and(|p| p.scaled_prediction);
+            info.missing_history = shown.is_none();
+            info.refresh = Some(0);
+            let derive = b.try_map_bit(f.derive_sef_order_hint, |derive| {
+                if derive && shown.is_some_and(|p| p.shown || p.showable) {
+                    return Err(Av2CodecError::invalid("derive_sef_order_hint", derive));
+                }
+                Ok(derive)
+            })?;
+            if derive {
+                info.display_hint = shown.map(|p| p.order_hint);
+            } else {
                 let width = u32::from(inter.order_hint_bits_minus_1.unwrap_or_default()) + 1;
-                info.sef_order_hint = Some(b.u16_bits(f.sef_order_hint, width)?);
+                let low = b.u16_bits(f.sef_order_hint, width)?;
+                info.sef_order_hint = Some(low);
+                info.display_hint = Some(
+                    view.order_hint(low, false)
+                        .map_err(|e| b.field_error(f.sef_order_hint, e))?,
+                );
             }
-            if seq.film_grain_params_present && b.bit(f.apply_grain)? {
-                info.fgm_id = Some(b.u8_bits(f.fgm_id, 3)?);
-                info.grain_seed = Some(b.u16_bits(f.grain_seed, 16)?);
-            }
+            info.record_computed(b)?;
+            info.grain(b, seq)?;
             return Ok(info);
         }
         if bridge {
@@ -237,13 +496,17 @@ impl Av2FrameInfo {
         } else if !kind.is_tip_frame() {
             info.frame_is_inter = Some(b.bit(f.frame_is_inter)?);
         }
+        let restricted = info.restricted_prediction_switch == Some(true);
+        let view = view(restricted);
         if long_bits != 0 && matches!(kind, Kind::OpenLoopKey | Kind::RasFrame) {
             let count = b.u8_bits(f.num_key_ref_frames, 3)?;
             for i in 0..count {
                 info.ref_long_term_id
                     .push(b.scope_indexed(f.reference, u32::from(i), |b| {
                         b.try_map_bits(f.ref_long_term_id, long_bits, |value| {
-                            if value == (1 << long_bits) - 1 {
+                            if value == (1 << long_bits) - 1
+                                || !view.may_have_long_term(value as u8)
+                            {
                                 return Err(Av2CodecError::invalid("ref_long_term_id", value));
                             }
                             Ok(value as u8)
@@ -268,41 +531,309 @@ impl Av2FrameInfo {
                     || b.bit(f.frame_size_override_flag)?,
             );
             let width = u32::from(inter.order_hint_bits_minus_1.unwrap_or_default()) + 1;
+            info.order_hint_bit = Some(Self::header_distance(
+                initial,
+                b.available_bits_up_to(MAX_HEADER_BYTES * 8),
+            )?);
             info.order_hint = Some(b.u16_bits(f.order_hint, width)?);
         }
-        info.parameters = Some(b.scope(f.parameters, |b| {
-            Av2FrameParameters::parse(b, kind, seq, &info, slots)
-        })?);
-        if key || info.frame_is_inter == Some(false) {
-            info.read_intra(b, kind, seq, mfh)?;
+        if let Some(low) = info.order_hint {
+            info.display_hint = Some(
+                view.order_hint(low, restricted)
+                    .map_err(|e| b.field_error(f.order_hint, e))?,
+            );
+        }
+        // From here on the selected MFH can change which fields are
+        // present. Leave those bits in the original payload domain.
+        if prefix.cur_mfh_id.is_some_and(|id| id != 0) && mfh.is_none() {
+            info.missing_history = true;
+            return Ok(info);
+        }
+        let source = info
+            .bridge_frame_ref_idx
+            .map(|index| {
+                view.reference(index, &info)
+                    .map_err(|e| b.field_error(f.bridge_frame_ref_idx, e))
+            })
+            .transpose()?
+            .flatten();
+        let intra = key || info.frame_is_inter == Some(false);
+        let size = b.scope(f.parameters, |b| {
+            info.parameters = Some(Av2FrameParameters::parse(
+                b, kind, seq, &info, &view, initial,
+            )?);
+            if info.frame_size_override_flag == Some(false)
+                && mfh.is_some_and(|h| h.frame_size.is_some())
+            {
+                info.mfh_size_bit = Some(Self::header_distance(
+                    initial,
+                    b.available_bits_up_to(MAX_HEADER_BYTES * 8),
+                )?);
+            }
+            info.refresh = view.refresh(&info).map_err(|e| {
+                let p = info.parameters.as_ref().expect("parameters");
+                let pf = Av2FrameParameters::F;
+                if p.refresh_frame_flags.is_some() {
+                    b.field_error(pf.refresh_frame_flags, e)
+                } else if p.frame_to_refresh.is_some() {
+                    b.field_error(pf.frame_to_refresh, e)
+                } else {
+                    e
+                }
+            })?;
+            let params = info.parameters.as_ref().expect("parameters");
+            if let Some(picture) = source {
+                info.inherited_size = Some((
+                    picture.size.0.min(
+                        u32::from(params.bridge_frame_width_minus_1.expect("bridge width")) + 1,
+                    ),
+                    picture.size.1.min(
+                        u32::from(params.bridge_frame_height_minus_1.expect("bridge height")) + 1,
+                    ),
+                ));
+                info.display_hint = Some(picture.order_hint);
+            }
+            let size = info.coded_size(seq, mfh);
+            if intra {
+                info.implicit_slots = Some(Vec::new());
+            } else if !bridge && params.ref_frame_idx.is_none() && size.is_some() {
+                info.implicit_slots = view.implicit(info.display_hint.expect("coded hint"), size);
+            }
+            view.check_primary(&info)
+                .map_err(|e| b.field_error(Av2FrameParameters::F.primary_ref_frame, e))?;
+            Ok::<_, Av2CodecError>(size)
+        })?;
+        info.record_computed(b)?;
+        let Some(size) = size else {
+            info.missing_history = true;
+            return Ok(info);
+        };
+        if intra {
+            info.read_coded(b, kind, seq, mfh, size, None)?;
+        } else if let Some(refs) = view.list(&info, size).map_err(|e| {
+            if bridge {
+                b.field_error(f.bridge_frame_ref_idx, e)
+            } else {
+                e
+            }
+        })? {
+            for (i, picture) in refs.pictures.iter().enumerate() {
+                if picture.order_hint == RESTRICTED_OH {
+                    info.restricted_references |= 1 << i;
+                }
+            }
+            info.read_inter(b, kind, seq, mfh, size, &refs)?;
+            info.scaled_prediction = refs.pictures.iter().any(|p| p.size != size);
+        } else {
+            info.missing_history = true;
         }
         Ok(info)
     }
 
-    fn read_intra<B: BitCursor>(
+    fn record_computed<B: BitCursor>(&self, b: &mut B) -> Av2CodecResult<()> {
+        let f = Self::F;
+        if let Some(hint) = self.display_hint {
+            b.computed(f.resolved_order_hint, || {
+                (SyntaxValue::Int(i64::from(hint)), None)
+            });
+        }
+        if let Some(flags) = self.refresh {
+            b.computed(f.resolved_refresh_flags, || {
+                (SyntaxValue::UInt(flags.into()), None)
+            });
+        }
+        if let Some(indices) = &self.implicit_slots {
+            for (i, &index) in indices.iter().enumerate() {
+                b.scope_indexed(f.derived_reference, i as u32, |b| {
+                    b.computed(f.derived_ref_frame_idx, || {
+                        (SyntaxValue::UInt(index.into()), None)
+                    });
+                    Ok::<_, Av2CodecError>(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn read_inter<B: BitCursor>(
         &mut self,
         b: &mut B,
         kind: Av2ObuType,
         seq: &Av2SequenceHeader,
         mfh: Option<&Av2MultiFrameHeader>,
+        size: (u32, u32),
+        refs: &FrameReferences,
     ) -> Av2CodecResult<()> {
-        let grid = self
-            .coded_size(seq, mfh)
-            .and_then(|(w, h)| seq.inherited_tile_grid(w, h, true));
-        let intra = b.scope(Self::F.intra, |b| Av2IntraHeader::parse(b, seq, grid))?;
-        self.intra = Some(intra);
-        let modes = &seq.sequence_transform_quant_entropy_config;
-        if kind == Av2ObuType::ClosedLoopKey
-            && grid.is_some_and(|g| g.tile_count() == 1)
-            && !seq.film_grain_params_present
-            && !modes.y_dc_delta_q_enabled
-            && !modes.uv_dc_delta_q_enabled
-            && !modes.uv_ac_delta_q_enabled
-            && let Some(base) = intra.base_q_idx
+        let f = Self::F;
+        let prediction = b.scope(f.prediction, |b| {
+            Av2Prediction::parse(b, seq, kind, refs, self.immediate_output_frame)
+        })?;
+        self.prediction = Some(prediction);
+        let mut tile_reuse = None;
+        if kind.is_tip_frame() {
+            if seq.sequence_inter_config.enable_tip_explicit_qp {
+                self.quantization =
+                    Some(b.scope(f.quantization, |b| Av2Quantization::parse(b, seq, true))?);
+            } else {
+                let pair = prediction
+                    .tip_reference_pair
+                    .expect("validated TIP output")
+                    .map(|i| refs.pictures[usize::from(i)].quantization);
+                let q = ReferenceQuantization::tip_mean(pair);
+                self.inherited_q = Some(q);
+                b.computed(f.inherited_tip_base_q_idx, || {
+                    (SyntaxValue::UInt(q.base_q_idx.into()), None)
+                });
+                if seq.prefix.chroma_format_idc != Av2ChromaFormat::Monochrome {
+                    let [u, v] = q.delta_q_uv_ac;
+                    b.computed(f.inherited_tip_delta_q_u_ac, || {
+                        (SyntaxValue::Int(u.into()), None)
+                    });
+                    b.computed(f.inherited_tip_delta_q_v_ac, || {
+                        (SyntaxValue::Int(v.into()), None)
+                    });
+                }
+            }
+            let filter = b.scope(f.tip_filter, |b| Av2TipFilter::parse(b, seq))?;
+            self.tip_filter = Some(filter);
+            if filter.apply_deblocking_filter_tip {
+                let start = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+                let (tiles, eligible) = b.scope(f.tile_info, |b| {
+                    Av2TileInfo::parse(b, seq, size, kind, false)
+                })?;
+                tile_reuse = eligible.then_some(start);
+                self.tile_info = Some(tiles);
+            }
+        } else if prediction.bru_inactive || kind == Av2ObuType::BridgeFrame {
+            if kind == Av2ObuType::BridgeFrame {
+                self.tile_info = Some(b.scope(f.tile_info, |b| {
+                    Av2TileInfo::parse(b, seq, size, kind, false).map(|(tiles, _)| tiles)
+                })?);
+            }
+            self.inherited_q = Some(
+                refs.pictures[usize::from(prediction.bru_ref.unwrap_or_default())].quantization,
+            );
+        } else {
+            return self.read_coded(b, kind, seq, mfh, size, Some(refs));
+        }
+        if kind != Av2ObuType::BridgeFrame {
+            self.record_primary(b, refs, self.base_q_idx().expect("TIP or BRU quantizer"));
+        }
+        self.grain(b, seq)?;
+        let end = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+        if let Some(start) = tile_reuse {
+            self.tile_reuse_from_end = Some(Self::header_distance(start, end)?);
+        }
+        Ok(())
+    }
+
+    fn record_primary<B: BitCursor>(&mut self, b: &mut B, refs: &FrameReferences, q: u16) {
+        let signalled = self.parameters.as_ref().and_then(|p| p.primary_ref_frame);
+        self.primary = refs.primary(signalled, q);
+        if let Some(index) = self.primary {
+            b.computed(Self::F.effective_primary_ref_frame, || {
+                (SyntaxValue::UInt(index.into()), None)
+            });
+        }
+    }
+
+    fn grain<B: BitCursor>(&mut self, b: &mut B, seq: &Av2SequenceHeader) -> Av2CodecResult<()> {
+        let f = Self::F;
+        if seq.film_grain_params_present
+            && (self.immediate_output_frame || self.implicit_output_frame)
+            && (seq.prefix.single_picture_header_flag || b.bit(f.apply_grain)?)
         {
-            self.key_frame_tail = Some(b.scope(Self::F.key_frame_tail, |b| {
-                Av2KeyFrameTail::parse(b, seq, mfh, base)
+            self.fgm_id = Some(b.u8_bits(f.fgm_id, 3)?);
+            self.grain_seed = Some(b.u16_bits(f.grain_seed, 16)?);
+        }
+        Ok(())
+    }
+
+    fn read_coded<B: BitCursor>(
+        &mut self,
+        b: &mut B,
+        kind: Av2ObuType,
+        seq: &Av2SequenceHeader,
+        mfh: Option<&Av2MultiFrameHeader>,
+        size: (u32, u32),
+        refs: Option<&FrameReferences>,
+    ) -> Av2CodecResult<()> {
+        let f = Self::F;
+        let intra = refs.is_none();
+        let screen = b.scope(f.intra, |b| Av2IntraHeader::parse(b, seq, intra))?;
+        self.intra = Some(screen);
+        if !intra {
+            self.motion = Some(b.scope(f.motion, |b| {
+                Av2Motion::parse(b, seq, screen.force_integer_mv)
             })?);
+        }
+        self.disable_cdf_update = Some(b.bit(f.disable_cdf_update)?);
+        let before_tiles = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+        let (tiles, eligible) = b.scope(f.tile_info, |b| {
+            Av2TileInfo::parse(b, seq, size, kind, intra)
+        })?;
+        let after_tiles = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+        let q = b.scope(f.quantization, |b| Av2Quantization::parse(b, seq, false))?;
+        let switch = matches!(kind, Av2ObuType::Switch | Av2ObuType::RasFrame);
+        if let Some(refs) = refs
+            && !switch
+        {
+            self.record_primary(b, refs, q.base_q_idx);
+        }
+        let ctx = FrameToolsInput {
+            seq,
+            mfh,
+            size,
+            tiles: &tiles,
+            kind,
+            intra,
+            references: refs.map_or(&[], |r| r.pictures.as_slice()),
+            has_primary: self.primary.is_some(),
+            delta_warp: self
+                .motion
+                .is_some_and(|m| m.frame_enabled_motion_modes[DELTAWARP]),
+        };
+        let before_segments = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+        let mut deblocking = None;
+        self.tools = Some(Box::new(b.scope(f.tools, |b| {
+            Av2FrameTools::parse(b, &ctx, &q, |b| {
+                deblocking = Some(b.available_bits_up_to(MAX_HEADER_BYTES * 8));
+            })
+        })?));
+        self.quantization = Some(q);
+        self.tile_info = Some(tiles);
+        let mut positions = [0; 1 + super::references::REFS_PER_FRAME as usize];
+        if let Some(refs) = refs
+            && seq.sequence_inter_config.enable_global_motion
+            && b.bit(f.use_global_motion)?
+        {
+            positions[0] = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+            self.global_motion = Some(b.scope(f.global_motion, |b| {
+                Av2GlobalMotion::parse(b, &refs.pictures, refs.order_hint, switch, |i, b| {
+                    positions[i + 1] = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+                })
+            })?);
+        }
+        self.grain(b, seq)?;
+        let end = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+        self.tile_end_from_end = Some(Self::header_distance(after_tiles, end)?);
+        if eligible {
+            self.tile_reuse_from_end = Some(Self::header_distance(before_tiles, end)?);
+        }
+        if self
+            .tools
+            .as_ref()
+            .is_some_and(|t| t.segments.segmentation.is_some())
+        {
+            self.segmentation_from_end = Some(Self::header_distance(before_segments, end)?);
+        }
+        self.deblocking_from_end = deblocking
+            .map(|pos| Self::header_distance(pos, end))
+            .transpose()?;
+        if let Some(gm) = &self.global_motion {
+            for (i, &position) in positions[..=gm.models.len()].iter().enumerate() {
+                self.global_motion_bits[i] = Self::header_distance(position, end)?;
+            }
         }
         Ok(())
     }
@@ -314,6 +845,12 @@ impl Av2FrameInfo {
         sequence: &Av2SequenceHeader,
         mfh: Option<&Av2MultiFrameHeader>,
     ) -> Option<(u32, u32)> {
+        if let Some(size) = self
+            .inherited_size
+            .or_else(|| self.parameters.as_ref().and_then(|p| p.inherited_size))
+        {
+            return Some(size);
+        }
         let seq = &sequence.prefix;
         let max_w = seq.max_frame_width();
         let max_h = seq.max_frame_height();
@@ -325,6 +862,9 @@ impl Av2FrameInfo {
                     .as_ref()
                     .and_then(|p| p.frame_width_minus_1.zip(p.frame_height_minus_1))?;
                 (u32::from(w) + 1, u32::from(h) + 1)
+            }
+            Some(false) if self.prefix.cur_mfh_id.is_some_and(|id| id != 0) && mfh.is_none() => {
+                return None;
             }
             Some(false) => mfh.and_then(|h| h.frame_size).map_or((max_w, max_h), |s| {
                 (
@@ -338,16 +878,65 @@ impl Av2FrameInfo {
 
     pub(crate) fn retained_heap_bytes(&self) -> usize {
         self.ref_long_term_id.capacity()
+            + self.implicit_slots.as_ref().map_or(0, Vec::capacity)
+            + self.global_motion.as_ref().map_or(0, |p| {
+                p.models.capacity() * size_of::<Option<Av2GlobalModel>>()
+            })
+            + self.tile_groups.capacity() * size_of::<Av2TileGroup>()
+            + self
+                .tile_groups
+                .iter()
+                .map(Av2TileGroup::retained_heap_bytes)
+                .sum::<usize>()
+            + self
+                .tile_info
+                .as_ref()
+                .map_or(0, Av2TileInfo::retained_heap_bytes)
+            + self
+                .tools
+                .as_ref()
+                .map_or(0, |p| size_of::<Av2FrameTools>() + p.retained_heap_bytes())
             + self.parameters.as_ref().map_or(0, |p| {
                 p.ref_frame_idx.as_ref().map_or(0, Vec::capacity) + p.found_ref.capacity()
             })
     }
 
-    pub(crate) fn matches_copy(&self, mut copy: Self) -> bool {
-        // The group flags precede frame_header_copy() and are not part of it.
-        copy.prefix.is_first_tile_group = self.prefix.is_first_tile_group;
-        copy.prefix.frame_header_present_flag = self.prefix.frame_header_present_flag;
-        *self == copy
+    /// Number of frame_header() bits, excluding tile-group flags and alignment.
+    pub const fn header_bits(&self) -> Option<u32> {
+        self.header_bits
+    }
+
+    /// Offset of tile_size_bytes_minus_1 from the start of frame_header().
+    pub fn tile_size_field_bit(&self) -> Option<u32> {
+        self.tile_info.as_ref()?.tile_size_bytes_minus_1?;
+        let distance = self.tile_end_from_end?;
+        self.header_bits?.checked_sub(u32::from(distance) + 2)
+    }
+
+    pub(super) fn uses_bru(&self) -> bool {
+        self.prediction.is_some_and(|p| p.bru_ref.is_some())
+    }
+    pub(crate) fn inactive(&self) -> bool {
+        self.prediction.is_some_and(|p| p.bru_inactive)
+    }
+
+    /// Full frame coverage is independent of decoding arithmetic-coded symbols.
+    pub fn has_all_tiles(&self) -> bool {
+        let Some(cfg) = &self.tile_info else {
+            return false;
+        };
+        let mut next = 0;
+        for group in &self.tile_groups {
+            if group.tg_start != next
+                || group.tg_end < next
+                || group.tg_end >= cfg.grid().tile_count()
+                || group.tiles.len() != usize::from(group.tg_end - next) + 1
+            {
+                return false;
+            }
+            next = group.tg_end + 1;
+        }
+        next == cfg.grid().tile_count()
     }
 }
 
@@ -357,12 +946,15 @@ impl WireInspectWith<Av2FrameContext<'_>> for Av2FrameInfo {
 
     fn decode_wire_with<C: ByteCursor>(
         c: &mut C,
-        Av2FrameContext {
-            kind,
+        ctx: Av2FrameContext<'_>,
+    ) -> Av2CodecResult<Self> {
+        let Av2FrameContext {
+            header,
             sequence,
             multi_frame,
-        }: Av2FrameContext<'_>,
-    ) -> Av2CodecResult<Self> {
+            ..
+        } = ctx;
+        let kind = header.obu_type;
         if !kind.is_frame() {
             return Err(Av2CodecError::invalid("frame_obu_type", kind.as_u8()));
         }
@@ -376,41 +968,71 @@ impl WireInspectWith<Av2FrameContext<'_>> for Av2FrameInfo {
                 })
             })
             .transpose()?;
-        let scope = Self::F.frame_header_info;
-        if kind.is_sef() {
-            c.msb_bits(scope, c.remaining(), |b| {
-                let info = Self::parse(b, kind, seq, mfh)?;
-                Av2Obu::trailing_bits(b)?;
-                Ok(info)
-            })
-        } else {
-            let total = c.remaining();
-            let (mut info, partial_one) =
-                Av2Obu::read_prefix(c, scope, |b| Self::parse(b, kind, seq, mfh))?;
-            if info
-                .key_frame_tail
-                .is_some_and(|tail| tail.reduced_tx_set.is_some())
-            {
-                let start = total - c.remaining();
-                let field = Self::F.tile_group_payload;
-                let bytes = c.bytes(field, c.remaining().max(1))?;
-                // §8.2.4 consumes the stop bit inside the last tile. A stop
-                // bit with only padding cannot supply even one coded bit.
-                if !bytes
-                    .iter()
-                    .rposition(|&byte| byte != 0)
-                    .is_some_and(|i| i > 0 || bytes[i] != 0x80)
-                {
-                    return Err(c.field_error(
-                        field,
-                        Av2CodecError::invalid("tile_group_payload", bytes.len() as u64),
-                    ));
-                }
-                info.tile_group_payload = Some(start..total);
-            } else if c.has_remaining() {
-                Av2Obu::opaque_remainder(c, partial_one)?;
-            }
-            Ok(info)
+        let layers = super::ParameterLayers::new(header, sequence, multi_frame);
+        if !layers.permitted(ctx.references.and_then(|r| r.layers))
+            || header.mlayer_id() > seq.prefix.max_mlayer_id
+            || header.tlayer_id() > seq.prefix.max_tlayer_id
+            || (matches!(kind, Av2ObuType::Switch | Av2ObuType::RasFrame)
+                && (0..header.mlayer_id()).any(|m| seq.layer_present(header.mlayer_id(), m)))
+            || multi_frame.is_some_and(|m| !seq.allows_reference(header, m.header()))
+        {
+            return Err(Av2CodecError::invalid("frame_layer", header.mlayer_id()));
         }
+        let scope = Self::F.frame_header_info;
+        let total = c.remaining();
+        let (mut info, partial) =
+            c.msb_prefix::<MAX_HEADER_BYTES, _, _, Av2CodecError, _>(scope, |b| {
+                let initial = b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+                let mut info = Self::parse(b, ctx, seq, mfh, initial)?;
+                let consumed = initial - b.available_bits_up_to(MAX_HEADER_BYTES * 8);
+                if info.missing_history && !kind.is_sef() {
+                    // Only an unresolved middle-of-stream join can reach this
+                    // branch. Never infer a grid, commit a slot or certify access.
+                    let mut one = false;
+                    let mut index = 0;
+                    while !b.is_byte_aligned() {
+                        one |= b.scope_indexed(Av2Obu::F.frame_fragment, index, |b| {
+                            b.bit(Av2Obu::F.payload_remainder)
+                        })?;
+                        index += 1;
+                    }
+                    return Ok((info, Some(one)));
+                }
+                info.header_bits = Some((consumed - usize::from(kind.is_tile_group())) as u32);
+                if kind.is_tile_group() && !info.inactive() {
+                    let tiles = info.tile_info.as_ref().expect("coded tile layout");
+                    let group = b.scope_indexed(Self::F.tile_groups, 0, |b| {
+                        Av2TileGroup::parse_header(b, tiles, None, info.uses_bru())
+                    })?;
+                    info.tile_groups.push(group);
+                } else {
+                    Av2Obu::trailing_bits(b)?;
+                }
+                Ok((info, None))
+            })?;
+        if let Some(partial) = partial {
+            if c.has_remaining() || !partial {
+                Av2Obu::opaque_remainder(c, partial)?;
+            }
+        } else if let Some(group) = info.tile_groups.first_mut() {
+            let tiles = info.tile_info.as_ref().expect("resolved tile layout");
+            group.payload(c, total, tiles)?;
+        } else if c.has_remaining() {
+            let field = Av2Obu::F.trailing_zero_bit;
+            let padding = c.bytes(field, c.remaining())?;
+            if padding.iter().any(|&byte| byte != 0) {
+                return Err(c.field_error(field, Av2CodecError::invalid("trailing_zero_bit", true)));
+            }
+        }
+        Ok(info)
     }
+}
+
+#[test]
+fn frame_header_coordinates_reject_reversed_or_overwide_distances() {
+    let max = usize::from(u16::MAX);
+    assert_eq!(Av2FrameInfo::header_distance(8, 8).unwrap(), 0);
+    assert_eq!(Av2FrameInfo::header_distance(max + 1, 1).unwrap(), u16::MAX);
+    assert!(Av2FrameInfo::header_distance(max + 1, 0).is_err());
+    assert!(Av2FrameInfo::header_distance(7, 8).is_err());
 }

@@ -429,13 +429,28 @@ fn scan_pictures(
                 row.status = ScanStatus::ReplayLimit;
                 continue;
             }
-            Err(_) => {
+            Err(error) => {
                 row.status = if key.is_none() {
                     ScanStatus::MissingReferences
                 } else {
                     ScanStatus::Unavailable
                 };
-                blocked = key;
+                // An optional observation can fail after the decoder has
+                // committed this picture. Only a failed prerequisite in the
+                // same replay interval can prevent later scans.
+                // Independent extended layers can cross another layer's
+                // key. Only share a failed prefix when the record belongs
+                // to the ordinary, track-wide replay interval.
+                blocked = key.filter(|&start| {
+                    (start..id).contains(&error.frame_id())
+                        && graph.actions_for_record(id).all(|a| match a.kind {
+                            ActionKind::Configure(_) => true,
+                            ActionKind::Reconstruct(p) => graph
+                                .picture(p)
+                                .is_some_and(|p| p.layer.is_none_or(|l| l.extended.is_none())),
+                            _ => false,
+                        })
+                });
                 continue;
             }
         };
@@ -461,7 +476,11 @@ fn scan_pictures(
             ScanStatus::Verified
         };
         for target in targets {
-            scan.users.entry(target).or_default().push(id);
+            // Two pictures in one sample still have distinct picture IDs.
+            // Their dependency must not make the sample a user of itself.
+            if target != id {
+                scan.users.entry(target).or_default().push(id);
+            }
         }
     }
     Some(scan)
@@ -528,40 +547,44 @@ fn scan_with(
                 .as_ref()
                 .and_then(|map| Region::new(anchor, region?, map.picture_geometry()));
         }
-        if row.edges.is_empty() {
-            row.status = if unavailable == ScanStatus::MissingReferences {
-                ScanStatus::MissingReferences
-            } else {
-                ScanStatus::NoReferences
-            };
-            continue;
-        }
         let Some(map) = preview.blocks.as_ref() else {
             row.status = unavailable;
             continue;
         };
         let geometry = map.picture_geometry();
-        if map.motion_grid().is_none() {
-            row.status = unavailable;
-            continue;
-        }
-        let region = area
-            .as_ref()
-            .filter(|_| row.edges.iter().any(|e| e.target == anchor));
+        let region = area.as_ref().filter(|_| {
+            map.motion_grid().is_some() && row.edges.iter().any(|e| e.target == anchor)
+        });
         let mut hits = 0;
-        let usage = ReferenceUsage::analyze(
-            picture,
-            preview.width(),
-            preview.height(),
-            |component, x, y| {
-                let cell = map.for_component(component).prediction_at(x, y)?;
-                if let Some(area) = region {
-                    hits += area.hits(picture, geometry, cell);
-                }
-                Some(cell)
-            },
-            &cancelled,
-        );
+        let usage = if map.coding_units().is_some() {
+            // Generated recovery slots have no physical candidate edge.
+            // Inspect the whole visible picture before certifying zero use.
+            ReferenceUsage::from_coding_units(picture, &preview, &cancelled)
+        } else if map.motion_grid().is_some() {
+            if row.edges.is_empty() {
+                row.status = if unavailable == ScanStatus::MissingReferences {
+                    ScanStatus::MissingReferences
+                } else {
+                    ScanStatus::NoReferences
+                };
+                continue;
+            }
+            ReferenceUsage::analyze(
+                picture,
+                preview.width(),
+                preview.height(),
+                |component, x, y| {
+                    let cell = map.for_component(component).prediction_at(x, y)?;
+                    if let Some(area) = region {
+                        hits += area.hits(picture, geometry, cell);
+                    }
+                    Some(cell)
+                },
+                &cancelled,
+            )
+        } else {
+            None
+        };
         if cancelled() {
             scan.cancelled = true;
             break;
@@ -570,7 +593,11 @@ fn scan_with(
             row.status = unavailable;
             continue;
         };
-        row.status = ScanStatus::Verified;
+        row.status = if row.edges.is_empty() {
+            ScanStatus::NoReferences
+        } else {
+            ScanStatus::Verified
+        };
         for edge in &mut row.edges {
             edge.coverage = usage.target(edge.target);
             if edge.target == anchor && region.is_some() {
@@ -666,6 +693,215 @@ mod tests {
         assert!(scan.picture_users(PictureId(4)).contains(&PictureId(6)));
         assert_eq!(scan.frames[2].status, ScanStatus::NoReferences);
         assert!(!scan.users(FrameId(1)).contains(&FrameId(2)));
+    }
+
+    #[test]
+    fn av2_keeps_both_reconstructions_of_one_sample_and_their_actual_sources() {
+        // AVM 1.0.0: picture 1 uses slot 0. The left and right leaves of
+        // picture 2 use slots 0 and 1, both before the refresh of picture 2.
+        let s = stream(
+            include_bytes!("../../inputs/tests/svt-av2.ivf"),
+            analyzer_inputs::formats::IVF,
+        );
+        let scan = scan_references(analyzer_decode::playback(), &s, FrameId(1), None, || false);
+        assert_eq!(
+            scan.frame(FrameId(0)).unwrap().status,
+            ScanStatus::NoReferences
+        );
+        assert_eq!(scan.frame(FrameId(1)).unwrap().status, ScanStatus::Verified);
+        assert_eq!(
+            scan.picture_users(PictureId(0)),
+            [PictureId(1), PictureId(2)]
+        );
+        assert_eq!(scan.picture_users(PictureId(1)), [PictureId(2)]);
+        assert_eq!(scan.users(FrameId(0)), [FrameId(1)]);
+        assert!(scan.users(FrameId(1)).is_empty());
+        assert!(scan.frame(FrameId(1)).unwrap().edges.is_empty());
+    }
+
+    #[test]
+    fn av2_independent_x_failed_branch_does_not_block_a_sibling_after_the_same_key() {
+        let raw = include_bytes!("../../../codec/av2/tests/data/avm-x-closed.obu");
+        let [a, mut b, p, q] =
+            [11..49, 49..89, 91..101, 101..112].map(|r| [&raw[..2], &raw[r]].concat());
+        // The X1 header survives a short tile. Both X1's key and its P
+        // picture fail before the dependent X0 picture is scanned.
+        b[27] -= 1;
+        b.pop();
+        let data = [a, b, q, p].concat();
+        let s = analyzer_inputs::Inputs::from_bytes("isolated.obu", data.into(), None).unwrap();
+        let g = s.presentation();
+        let record = |i: usize| g.action(g.pictures()[i].producer).unwrap().record;
+        assert_eq!(s.nearest_restart_before(record(3)), Some(record(1)));
+        let scan = scan_references(analyzer_decode::playback(), &s, record(0), None, || false);
+        assert_eq!(
+            scan.frame(record(2)).unwrap().status,
+            ScanStatus::Unavailable
+        );
+        assert_eq!(scan.frame(record(3)).unwrap().status, ScanStatus::Verified);
+        assert_eq!(scan.picture_users(PictureId(0)), [PictureId(3)]);
+    }
+
+    #[test]
+    fn av2_a_failed_sibling_discards_the_entire_records_provisional_edges() {
+        // All six reconstructions share one timestamp. Corrupt only the
+        // last enhancement picture's declared raw hash, after its siblings
+        // have already contributed provisional reference edges.
+        let data = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-scaled.obu");
+        let mut file = include_bytes!("../../inputs/tests/svt-av2.ivf")[..32].to_vec();
+        file[24..28].copy_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        file.extend_from_slice(&0u64.to_le_bytes());
+        file.extend_from_slice(data);
+        for corrupt in [false, true] {
+            if corrupt {
+                let offset = file.len() - 2;
+                file[offset] ^= 1;
+            }
+            let s =
+                analyzer_inputs::Inputs::from_bytes("one.ivf", file.clone().into(), None).unwrap();
+            assert_eq!(s.presentation().pictures().len(), 6);
+            let scan = scan_references(analyzer_decode::playback(), &s, FrameId(0), None, || false);
+            let status = scan.frame(FrameId(0)).unwrap().status;
+            if corrupt {
+                assert_eq!(status, ScanStatus::Unavailable);
+                assert!(scan.picture_users.is_empty() && scan.users.is_empty());
+            } else {
+                assert_eq!(status, ScanStatus::Verified);
+                assert!(!scan.picture_users(PictureId(0)).is_empty());
+                assert!(scan.users(FrameId(0)).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn av2_tip_uses_both_inputs_and_keeps_the_next_layers_reference_history() {
+        let s = stream(
+            include_bytes!("../../../codec/av2/tests/data/avm-mlayer-edge.obu"),
+            analyzer_inputs::formats::AV2_OBU,
+        );
+        let graph = s.presentation();
+        let producer = |i: usize| graph.action(graph.pictures()[i].producer).unwrap().record;
+        let scan = scan_references(analyzer_decode::playback(), &s, producer(0), None, || false);
+        for i in 1..8 {
+            assert_eq!(
+                scan.frame(producer(i)).unwrap().status,
+                ScanStatus::Verified
+            );
+        }
+        // Full-picture interpolation consumes two earlier reconstructions
+        // even though it doesn't carry its own coding-block traversal.
+        for (picture, users) in [
+            (0, &[1, 2, 4][..]),
+            (2, &[3, 4, 6]),
+            (4, &[5, 6]),
+            (6, &[7]),
+        ] {
+            assert_eq!(
+                scan.picture_users(PictureId(picture)),
+                users.iter().copied().map(PictureId).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn vvc_inter_layer_use_keeps_the_hidden_base_with_the_same_poc() {
+        let s = stream(
+            include_bytes!("../../../codec/vvc/tests/vtm-ilrp.vvc"),
+            analyzer_inputs::formats::VVC_ANNEX_B,
+        );
+        let graph = s.presentation();
+        let producer = |i: usize| graph.action(graph.pictures()[i].producer).unwrap().record;
+        let (base, upper) = (producer(0), producer(1));
+        assert_ne!(base, upper);
+        assert_eq!(
+            graph.pictures()[0].output,
+            analyzer_core::presentation::PictureOutput::Hidden
+        );
+        assert_eq!(
+            s.picture_references(base).unwrap().poc,
+            s.picture_references(upper).unwrap().poc
+        );
+        let region = BlockRect {
+            x: 0,
+            y: 0,
+            width: 4,
+            height: 4,
+        };
+        let scan = scan_references(analyzer_decode::playback(), &s, base, Some(region), || {
+            false
+        });
+        // The layered decoder budgets maps only for output layers. The
+        // base's own usage is unknown, but the upper PU can still select it.
+        assert_eq!(scan.frame(base).unwrap().status, ScanStatus::Unavailable);
+        assert_eq!(scan.frame(upper).unwrap().status, ScanStatus::Verified);
+        let edge = scan.edge(upper, base).unwrap();
+        assert!(edge.coverage.unwrap().used > 0);
+        assert!(edge.overlap.is_none());
+        assert!(scan.users(base).contains(&upper));
+    }
+
+    #[test]
+    fn vvc_subblock_use_matches_the_original_slice_and_each_luma_list() {
+        let s = stream(
+            include_bytes!("../../../codec/vvc/tests/vtm-tmvp-sb-split.vvc"),
+            analyzer_inputs::formats::VVC_ANNEX_B,
+        );
+        let graph = s.presentation();
+        let producer = |i: usize| graph.action(graph.pictures()[i].producer).unwrap().record;
+        let upper = producer(5);
+        let scan = scan_references(analyzer_decode::playback(), &s, upper, None, || false);
+        assert_eq!(scan.frame(upper).unwrap().status, ScanStatus::Verified);
+        // VTM 24.0 MotionBufLX, upper POC 2. The 64×64 PU has 128
+        // L1-only and 128 bi-predicted cells. The remaining 32×64 and
+        // 96×32 regions are L1-only and L0-only respectively.
+        for (i, cells) in [(1, 320), (4, 384)] {
+            let target = producer(i);
+            let edge = scan.edge(upper, target).unwrap();
+            let coverage = edge.coverage.unwrap();
+            assert_eq!((coverage.used_cells, coverage.total_cells), (cells, 576));
+            assert_eq!((coverage.used, coverage.total), (cells * 16, 96 * 96));
+            assert!(scan.users(target).contains(&upper));
+        }
+        assert!(!scan.users(producer(3)).contains(&upper));
+    }
+
+    #[test]
+    fn vvc_native_tiles_count_only_the_inter_picture_cells() {
+        let s = stream(
+            include_bytes!("../../../codec/vvc/tests/vvenc-tiles.vvc"),
+            analyzer_inputs::formats::VVC_ANNEX_B,
+        );
+        let graph = s.presentation();
+        let producer = |i: usize| graph.action(graph.pictures()[i].producer).unwrap().record;
+        let (idr, leading) = (producer(0), producer(1));
+        let scan = scan_references(analyzer_decode::playback(), &s, idr, None, || false);
+        assert_eq!(scan.frame(idr).unwrap().status, ScanStatus::NoReferences);
+        assert_eq!(scan.frame(leading).unwrap().status, ScanStatus::Verified);
+        let edge = scan.edge(leading, idr).unwrap();
+        let coverage = edge.coverage.unwrap();
+        assert_eq!((coverage.used_cells, coverage.total_cells), (7776, 8192));
+        assert_eq!(coverage.used, coverage.used_cells * 16);
+        assert!(scan.users(idr).contains(&leading));
+    }
+
+    #[test]
+    fn vvc_unavailable_maps_do_not_prove_zero_usage() {
+        for data in [
+            include_bytes!("../../../codec/vvc/tests/vtm-gdr-p.vvc").as_slice(),
+            include_bytes!("../../../codec/vvc/tests/vtm-lt-gdr-cold.vvc").as_slice(),
+        ] {
+            let s = stream(data, analyzer_inputs::formats::VVC_ANNEX_B);
+            let graph = s.presentation();
+            let id = graph.action(graph.pictures()[0].producer).unwrap().record;
+            let scan = scan_references(analyzer_decode::playback(), &s, id, None, || false);
+            let row = scan.frame(id).unwrap();
+            assert_eq!(row.status, ScanStatus::Unavailable);
+            for edge in &row.edges {
+                assert!(edge.coverage.is_none());
+                assert!(!scan.users(edge.target).contains(&id));
+            }
+        }
     }
 
     #[test]

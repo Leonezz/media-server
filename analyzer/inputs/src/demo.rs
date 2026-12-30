@@ -54,20 +54,25 @@ use wire_codec::{ByteWriter, WireDecode, WireEncode};
 /// ```
 pub const DEMO_AAC_ADTS: &[u8] = include_bytes!("demo_stereo.aac");
 
-// FLV carries raw access units after the AudioSpecificConfig header. Reuse
-// the ADTS ingester to strip each transport header, cycling for longer GOPs.
-fn demo_aac_tags() -> impl FnMut(u32) -> FLVTag {
+// Both MP4 and FLV carry raw access units. Strip the ADTS transport header
+// once per sample, cycling for longer GOPs.
+fn demo_aac_payloads() -> impl FnMut() -> Bytes {
     let bytes = Bytes::from_static(DEMO_AAC_ADTS);
     let source = crate::ByteSource::from_bytes("demo_stereo.aac", bytes.clone());
     let frames = crate::ingest::adts::ingest_aac_adts(&source)
         .expect("embedded AAC-LC frames")
         .frames;
     let mut index = 0usize;
-    move |timestamp| {
+    move || {
         let range = frames[index].payload_range.clone();
         index = (index + 1) % frames.len();
-        audio_tag(timestamp, AACPacketType::AACRaw, bytes.slice(range))
+        bytes.slice(range)
     }
+}
+
+fn demo_aac_tags() -> impl FnMut(u32) -> FLVTag {
+    let mut next = demo_aac_payloads();
+    move |timestamp| audio_tag(timestamp, AACPacketType::AACRaw, next())
 }
 
 /// Build a self-contained FLV byte stream for demos and unit tests.
@@ -441,6 +446,513 @@ pub(crate) const HEVC_MISSING_REFERENCE: &[&[u8]] = &[
     ],
 ];
 
+#[cfg(any(test, feature = "test-support"))]
+pub use mp4_formats::boxes::Av2SampleEntryKind;
+
+/// A VVenC GOP whose final EOB releases six outputs together. The transport
+/// clock deliberately differs from the timestamps of the triggered outputs.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_reordered_vvc_ts(shift_ticks: u64, audio: bool) -> Bytes {
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        audio::{
+            AudioCodecCommon, AudioConfig, AudioFrameInfo, ChannelLayout, SampleFormat, SampleRate,
+        },
+        video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit},
+    };
+    use codec_vvc::{VvcAccessUnitAssembler, VvcAnnexB, VvcNalUnit, VvcNaluHeader, VvcNaluType};
+    use media_core::MediaFrame;
+    use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer, ticks_to_ns_u64};
+
+    let ns = |ticks: u64| ticks_to_ns_u64(i128::from(ticks)).unwrap();
+    let stream =
+        VvcAnnexB::decode_exact(&include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc")[..])
+            .unwrap();
+    let end = VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::EobNut), Bytes::new()).unwrap();
+    let mut assembler = VvcAccessUnitAssembler::default();
+    let mut units = Vec::new();
+    for nal in stream
+        .units()
+        .iter()
+        .map(|entry| entry.nal.clone())
+        .chain([end])
+    {
+        units.extend(assembler.push(nal, ()).unwrap());
+    }
+    units.extend(assembler.finish().unwrap());
+    let mut mux = MpegTsMuxer::new(MpegTsMuxConfig {
+        base_timestamp_ticks: 126_000,
+        ..Default::default()
+    })
+    .unwrap();
+    let mut out = BytesMut::new();
+    let mut push = |frame| mux.push_frame(&frame, &mut out).unwrap();
+    if audio {
+        let asc = AudioSpecificConfig::parse(&[0x11, 0x90]).unwrap();
+        push(MediaFrame::audio_config(0, AudioConfig::AAC(Box::new(asc))).unwrap());
+    }
+    push(MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(units[0].config().clone())),
+        layer_id: None,
+    });
+    // POC from the independent VVenC trace, in decoding order.
+    let order = [7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10];
+    assert_eq!(units.len(), order.len());
+    let mut frames = Vec::new();
+    if audio {
+        for ticks in (351..60_000).step_by(1_920) {
+            frames.push(MediaFrame::Audio {
+                frame_info: AudioFrameInfo::new(
+                    AudioCodecCommon::AAC,
+                    FrameType::KeyFrame,
+                    SampleRate::Hz48000,
+                    SampleFormat::S16,
+                    ChannelLayout::Stereo,
+                    ns(ticks),
+                ),
+                // FFmpeg AAC-LC stereo silence.
+                payload: Bytes::from_static(&[0x21, 0x10, 0, 0, 0, 0x1c]),
+            });
+        }
+    }
+    for (i, (unit, poc)) in units.into_iter().zip(order).enumerate() {
+        let dts = 3_000 * i as u64;
+        let pts = 24_123 + shift_ticks + 3_003 * poc;
+        frames.push(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::VVC,
+                if unit.can_start_stream() {
+                    FrameType::KeyFrame
+                } else {
+                    FrameType::CodedFrames
+                },
+                MediaFrameTimestamp::new(ns(pts), ns(dts)),
+            ),
+            payload: VideoFrameUnit::Vvc {
+                unit: Box::new(unit),
+            },
+        });
+    }
+    frames.sort_by_key(MediaFrame::get_decode_timestamp_ns);
+    for frame in frames {
+        push(frame);
+    }
+    out.freeze()
+}
+
+/// The first SVT-AV2 temporal unit followed by its full-picture MD5 suffix.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_hashed_av2() -> Bytes {
+    let mut bytes = include_bytes!("../tests/svt-av2.ivf")[44..286].to_vec();
+    bytes.extend_from_slice(&[
+        0x15, 0x20, 0xa2, 0x05, 0x00, 0xba, 0x9c, 0x50, 0x36, 0xd2, 0xe9, 0x60, 0xe6, 0xab, 0xc1,
+        0xc5, 0x8a, 0xc2, 0x66, 0xcd, 0x83, 0x80,
+    ]);
+    bytes.into()
+}
+
+/// A deferred picture in slot 1 and a show-existing instruction that also
+/// releases its normal output. The two IVF ticks deliberately differ.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_av2_repeat_ivf(hint: u8) -> Bytes {
+    let suffix = match hint {
+        1 => 0x0c,
+        3 => 0x1c,
+        _ => panic!("expected an explicit hint before or after order hint 2"),
+    };
+    let mut bytes = include_bytes!("../tests/svt-av2.ivf")[..530].to_vec();
+    bytes[24..28].copy_from_slice(&3u32.to_le_bytes());
+    bytes[286..290].copy_from_slice(&232u32.to_le_bytes());
+    bytes[290..298].copy_from_slice(&2u64.to_le_bytes());
+    bytes.extend_from_slice(&6u32.to_le_bytes());
+    bytes.extend_from_slice(&1u64.to_le_bytes());
+    bytes.extend_from_slice(&[1, 8, 3, 0x30, 0xc8, suffix]);
+    bytes.into()
+}
+
+/// Three pairs of texture and auxiliary pictures. Only the LCR role changes.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_av2_auxiliary_mp4(plane: analyzer_core::presentation::AuxiliaryPlane) -> Bytes {
+    use analyzer_core::presentation::AuxiliaryPlane;
+    use codec_av2::lcr::Av2LcrAuxiliaryType;
+    let role = match plane {
+        AuxiliaryPlane::Alpha => Av2LcrAuxiliaryType::Alpha,
+        AuxiliaryPlane::Depth => Av2LcrAuxiliaryType::Depth,
+        AuxiliaryPlane::Segmentation => Av2LcrAuxiliaryType::Segmentation,
+        AuxiliaryPlane::GainMap => Av2LcrAuxiliaryType::GainMap,
+        AuxiliaryPlane::Unspecified(code) | AuxiliaryPlane::Reserved(code) => code.into(),
+        AuxiliaryPlane::ObjectMask => panic!("VVC object masks are not AV2 LCR segmentation maps"),
+        AuxiliaryPlane::Conflicting => panic!("one LCR cannot declare two roles"),
+    };
+    let mut file = include_bytes!("../tests/av2-alpha-embedded.mp4").to_vec();
+    // lcr_auxiliary_type for X1 starts in the high nibble of this av2C byte.
+    const ROLE: usize = 620;
+    assert_eq!(&file[ROLE - 3..=ROLE], &[0x18, 0x10, 0x10, 0]);
+    file[ROLE - 1] |= role.as_u8() >> 4;
+    file[ROLE] = role.as_u8() << 4;
+    file.into()
+}
+
+/// Reordered SVT-AV2 pictures with 0, 80 and 40 ms composition timestamps.
+/// Both MP4 layouts use one complete temporal unit per sample.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_av2_mp4(entry: Av2SampleEntryKind, fragmented: bool) -> Bytes {
+    use codec_av2::{assembly::Av2TemporalAssembler, obu::Av2ObuStream};
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit},
+    };
+    use media_core::MediaFrame;
+    use mp4_adapter::mux::{Fmp4MuxConfig, Fmp4Muxer, Mp4Muxer};
+    use std::io::Cursor;
+
+    const IVF: &[u8] = include_bytes!("../tests/svt-av2.ivf");
+    const STEP: u64 = 40_000_000;
+    let mut source = Av2TemporalAssembler::default();
+    let mut frames = vec![];
+    // Preserve the encoder's order (0, 2, 1), one temporal unit per sample.
+    for (start, end, dts, pts) in [(44, 286, 0, 0), (298, 530, 1, 2), (530, 551, 2, 1)] {
+        let mut off = start;
+        for obu in Av2ObuStream::decode_exact(&IVF[start..end]).unwrap().obus {
+            let len = obu.encoded_len();
+            assert!(source.push(off, obu).unwrap().is_none());
+            off += len;
+        }
+        let unit = source.finish().unwrap().unwrap();
+        let kind = if unit.is_closed_random_access() {
+            frames.push(MediaFrame::VideoConfig {
+                timestamp_nano: dts * STEP,
+                config: Box::new(unit.config().unwrap().clone().into()),
+                layer_id: None,
+            });
+            FrameType::KeyFrame
+        } else {
+            FrameType::CodedFrames
+        };
+        frames.push(MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                kind,
+                MediaFrameTimestamp::new(pts * STEP, dts * STEP),
+            ),
+            payload: VideoFrameUnit::Av2 {
+                unit: Box::new(unit),
+            },
+        });
+    }
+    let mut data = Cursor::new(Vec::new());
+    if fragmented {
+        let config = Fmp4MuxConfig {
+            max_fragment_duration_ns: STEP,
+            ..Default::default()
+        };
+        let mut mux = Fmp4Muxer::new_with_av2_entry(&mut data, config, entry);
+        for frame in frames {
+            mux.write_frame(&frame).unwrap();
+        }
+        mux.finish().unwrap();
+    } else {
+        let mut mux = Mp4Muxer::new_with_av2_entry(&mut data, entry);
+        for frame in frames {
+            mux.write_frame(&frame).unwrap();
+        }
+        mux.finish().unwrap();
+    }
+    data.into_inner().into()
+}
+
+/// Three 40 ms SVT samples in au02, either independent keys or a reordered GOP.
+/// Every edit is a (duration, media time) pair in milliseconds.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_edited_av2_mp4(edits: &[(u64, i64)], reordered: bool) -> Bytes {
+    edited_av2_mp4(edits, reordered, None, None)
+}
+
+/// Add three 48 kHz AAC-LC samples, with an independent 10 ms edit at the
+/// audio head. The audible interval in movie time is [0, 54 ms).
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_edited_av2_mp4_with_aac(edits: &[(u64, i64)], reordered: bool) -> Bytes {
+    edited_av2_mp4(edits, reordered, None, Some((0, 10)))
+}
+
+/// Keep a 40 ms decoding cadence and specify the three composition times
+/// in decoding order. The final presentation instant comes from mdhd.
+/// An empty edit slice omits the edit list entirely.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_vfr_av2_mp4(
+    edits: &[(u64, i64)],
+    reordered: bool,
+    cts_ms: [i32; 3],
+    media_end_ms: u64,
+) -> Bytes {
+    edited_av2_mp4(edits, reordered, Some((cts_ms, media_end_ms)), None)
+}
+
+/// Reordered SVT video and three AAC packets with independent clock origins.
+/// The AAC edit delays the audible interval and trims the 64 ms source at its head.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_vfr_av2_mp4_with_aac(
+    edits: &[(u64, i64)],
+    first_cts_ms: i32,
+    delay_ms: u32,
+    trim_ms: u32,
+) -> Bytes {
+    edited_av2_mp4(
+        edits,
+        true,
+        Some(([first_cts_ms, 80, 40], 120)),
+        Some((delay_ms, trim_ms)),
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn edited_av2_mp4(
+    edits: &[(u64, i64)],
+    reordered: bool,
+    timing: Option<([i32; 3], u64)>,
+    audio_edit_ms: Option<(u32, u32)>,
+) -> Bytes {
+    let audio = audio_edit_ms.map(|(delay_ms, trim_ms)| {
+        assert!(trim_ms < 64);
+        let mut entries = Vec::new();
+        if delay_ms != 0 {
+            entries.push((u64::from(delay_ms), -1));
+        }
+        if trim_ms != 0 || delay_ms != 0 {
+            entries.push((u64::from(64 - trim_ms), i64::from(trim_ms) * 48));
+        }
+        entries
+    });
+    av2_movie(
+        edits,
+        reordered,
+        timing,
+        1000,
+        audio.as_deref().map(|entries| AacTrack {
+            count: 3,
+            delta: 1024,
+            entries,
+        }),
+        |_| {},
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+struct AacTrack<'a> {
+    count: usize,
+    delta: u32,
+    entries: &'a [(u64, i64)],
+}
+
+/// Ten 1024-sample AAC packets and independent AV2 keys. Edit durations
+/// use the movie clock. The declared decode delta and media times use 48 kHz.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_av2_mp4_with_aac_edits(movie_scale: u32, delta: u32, entries: &[(u64, i64)]) -> Bytes {
+    av2_movie(
+        &[],
+        false,
+        None,
+        movie_scale,
+        Some(AacTrack {
+            count: 10,
+            delta,
+            entries,
+        }),
+        |_| {},
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod edited_pair;
+
+/// A single reordered picture changes both visual properties, then the
+/// next sample releases that picture without inheriting its group mapping.
+#[cfg(any(test, feature = "test-support"))]
+pub fn build_grouped_av2_mp4() -> Bytes {
+    use mp4_formats::{
+        boxes::{
+            CleanApertureBox, PixelAspectRatioBox, SampleGroupDescriptionBox,
+            SampleGroupDescriptionEntry, SampleGroupMapping, SampleToGroupBox, SampleToGroupEntry,
+        },
+        fourcc::FourCC,
+        header::FullBoxHeader,
+    };
+    av2_movie(&[], true, None, 1000, None, |table| {
+        let ratio = PixelAspectRatioBox {
+            h_spacing: 4,
+            v_spacing: 3,
+        };
+        let aperture = CleanApertureBox {
+            clean_aperture_width_n: 120,
+            clean_aperture_width_d: 1,
+            clean_aperture_height_n: 92,
+            clean_aperture_height_d: 1,
+            horiz_off_n: -1,
+            horiz_off_d: 2,
+            vert_off_n: 2,
+            vert_off_d: 4,
+        };
+        for (grouping_type, entry) in [
+            (
+                FourCC::PASR,
+                SampleGroupDescriptionEntry::try_from(ratio).unwrap(),
+            ),
+            (
+                FourCC::CASG,
+                SampleGroupDescriptionEntry::try_from(aperture).unwrap(),
+            ),
+        ] {
+            table.sgpd.push(SampleGroupDescriptionBox {
+                full_header: FullBoxHeader::new(2, 0),
+                grouping_type,
+                default_length: Some(entry.payload.len() as u32),
+                default_sample_description_index: Some(0),
+                entries: vec![entry],
+            });
+            table.sbgp.push(SampleGroupMapping::Runs(SampleToGroupBox {
+                full_header: FullBoxHeader::new(0, 0),
+                grouping_type,
+                grouping_type_parameter: None,
+                entries: [0, 1, 0]
+                    .map(|group_description_index| SampleToGroupEntry {
+                        sample_count: 1,
+                        group_description_index,
+                    })
+                    .into(),
+            }));
+        }
+    })
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn av2_movie(
+    edits: &[(u64, i64)],
+    reordered: bool,
+    timing: Option<([i32; 3], u64)>,
+    movie_scale: u32,
+    audio: Option<AacTrack<'_>>,
+    configure_video: impl FnOnce(&mut mp4_formats::boxes::SampleTableBox),
+) -> Bytes {
+    use mp4_formats::{
+        boxes::{
+            CompositionOffsetBox, CttsEntries, CttsEntryV1, EditBox, EditListBox, EditListEntry,
+            SampleSizeMode, SttsEntry, SyncSampleBox,
+        },
+        fourcc::FourCC,
+        header::{FullBoxHeader, encode_box, encode_raw_box},
+        mp4_box::Mp4Box,
+    };
+    use std::num::NonZeroU32;
+    use wire_codec::{ByteReader, WireDecode};
+
+    // Preserve the muxer's file brands, dimensions and sample description.
+    let mut input = ByteReader::from_bytes(build_av2_mp4(Av2SampleEntryKind::Au02, false));
+    let ftyp = Mp4Box::decode(&mut input)
+        .unwrap()
+        .encode_to_box_bytes()
+        .unwrap();
+    let mut movie = loop {
+        if let Mp4Box::Moov(m) = Mp4Box::decode(&mut input).unwrap() {
+            break m;
+        }
+    };
+    // Strip each temporal delimiter, as required for an MP4 temporal unit.
+    let ivf = include_bytes!("../tests/svt-av2.ivf");
+    let key = &ivf[46..286];
+    let samples = if reordered {
+        [key, &ivf[300..530], &ivf[532..551]]
+    } else {
+        [key; 3]
+    };
+    let mut payload = samples.concat();
+    let audio_start = payload.len();
+    let audio = audio.map(|track| {
+        let packets = std::iter::repeat_with(demo_aac_payloads())
+            .take(track.count)
+            .collect::<Vec<_>>();
+        (track, packets)
+    });
+    if let Some((_, packets)) = &audio {
+        for packet in packets {
+            payload.extend_from_slice(packet);
+        }
+    }
+    let mdat = encode_raw_box(FourCC::MDAT, &payload).unwrap();
+    movie.mvhd.timescale = NonZeroU32::new(movie_scale).unwrap();
+    let (cts, media_end) =
+        timing.unwrap_or((if reordered { [0, 80, 40] } else { [0, 40, 80] }, 120));
+    movie.mvhd.duration = if edits.is_empty() {
+        media_end * u64::from(movie_scale) / 1000
+    } else {
+        edits.iter().map(|e| e.0).sum()
+    };
+    let track = &mut movie.tracks[0];
+    track.tkhd.duration = movie.mvhd.duration;
+    track.mdia.mdhd.timescale = NonZeroU32::new(1000).unwrap();
+    track.mdia.mdhd.duration = media_end;
+    let edit_box = |edits: &[(u64, i64)]| EditBox {
+        elst: Some(EditListBox {
+            full_header: FullBoxHeader::new(0, 0),
+            entries: edits
+                .iter()
+                .map(|&(segment_duration, media_time)| EditListEntry {
+                    segment_duration,
+                    media_time,
+                    media_rate_integer: 1,
+                    media_rate_fraction: 0,
+                })
+                .collect(),
+        }),
+    };
+    track.edts = (!edits.is_empty()).then(|| edit_box(edits));
+    let table = &mut track.mdia.minf.stbl;
+    table.stts.entries = vec![SttsEntry {
+        sample_count: 3,
+        sample_delta: 40,
+    }];
+    table.ctts = (cts != [0, 40, 80]).then(|| CompositionOffsetBox {
+        full_header: FullBoxHeader::new(1, 0),
+        entries: CttsEntries::V1(
+            cts.into_iter()
+                .zip([0, 40, 80])
+                .map(|(pts, dts)| CttsEntryV1 {
+                    sample_count: 1,
+                    sample_offset: pts - dts,
+                })
+                .collect(),
+        ),
+    });
+    table.stss = reordered.then(|| SyncSampleBox {
+        full_header: FullBoxHeader::new(0, 0),
+        sample_numbers: vec![NonZeroU32::MIN],
+    });
+    table.stsc.entries.truncate(1);
+    table.stsc.entries[0].samples_per_chunk = 3;
+    table.stsz.mode = SampleSizeMode::Variable(samples.iter().map(|s| s.len() as u32).collect());
+    let offset = ftyp.len() + mdat.len() - payload.len();
+    table.stco.offsets = vec![offset as u64];
+    configure_video(table);
+    if let Some((AacTrack { delta, entries, .. }, packets)) = audio {
+        let sizes = SampleSizeMode::Variable(packets.iter().map(|p| p.len() as u32).collect());
+        let duration = if entries.is_empty() {
+            packets.len() as u64 * u64::from(delta) * u64::from(movie_scale) / 48_000
+        } else {
+            entries.iter().map(|e| e.0).sum()
+        };
+        let mut audio = demo_aac_track(2, duration, sizes);
+        audio.mdia.mdhd.duration = packets.len() as u64 * u64::from(delta);
+        audio.mdia.minf.stbl.stts.entries[0].sample_delta = delta;
+        audio.mdia.minf.stbl.stco.offsets = vec![(offset + audio_start) as u64];
+        audio.edts = (!entries.is_empty()).then(|| edit_box(entries));
+        movie.mvhd.duration = movie.mvhd.duration.max(audio.tkhd.duration);
+        movie.mvhd.next_track_id = 3;
+        movie.tracks.push(audio);
+    }
+    let moov = encode_box(FourCC::MOOV, movie.as_ref()).unwrap();
+    Bytes::from([ftyp, mdat, moov].concat())
+}
+
 /// Three-track MP4 fixture and the byte offset of the last video composition
 /// offset within moov. Requires more entries than the inline page.
 #[cfg(any(test, feature = "test-support"))]
@@ -449,36 +961,30 @@ pub fn build_three_track_large_ctts_mp4(ctts_count: usize) -> (Bytes, usize) {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Bytes, usize) {
-    use std::num::NonZeroU32;
-
-    use mp4_formats::mp4_box::Mp4Box;
+fn demo_aac_track(
+    track_id: u32,
+    duration_ms: u64,
+    sizes: mp4_formats::boxes::SampleSizeMode,
+) -> mp4_formats::boxes::TrackBox {
     use mp4_formats::{
         boxes::{
-            AudioSampleEntryHeader, AvcSampleEntryKind, ChunkOffsetBox, CompositionOffsetBox,
-            CttsEntries, CttsEntryV1, FileTypeBox, HandlerBox, MediaBox, MediaDataBox,
-            MediaHeaderBox, MediaInformationBox, MovieBox, MovieHeaderBox, SampleDescriptionBox,
-            SampleEntry, SampleSizeBox, SampleSizeMode, SampleTableBox, SampleToChunkBox,
-            StscEntry, SttsEntry, TimeToSampleBox, TrackBox, TrackHeaderBox,
-            VisualSampleEntryHeader, VisualSampleExtensions,
+            AudioSampleEntryHeader, ChunkOffsetBox, HandlerBox, MediaBox, MediaHeaderBox,
+            MediaInformationBox, SampleDescriptionBox, SampleEntry, SampleSizeBox, SampleTableBox,
+            SampleToChunkBox, StscEntry, SttsEntry, TimeToSampleBox, TrackBox, TrackHeaderBox,
         },
         descriptors::EsdsBox,
-        fourcc::FourCC,
-        header::{FullBoxHeader, encode_box},
+        header::FullBoxHeader,
     };
-    use wire_codec::WireInspect;
-    let ftyp = encode_box(
-        FourCC::FTYP,
-        &FileTypeBox {
-            major_brand: FourCC::ISOM,
-            minor_version: 512,
-            compatible_brands: vec![FourCC::ISOM],
-        },
-    )
-    .unwrap();
-    let make_audio = |track_id: u32, samples: u32| TrackBox {
-        tkhd: TrackHeaderBox::default_audio(track_id, 2000),
+    use std::num::NonZeroU32;
+    let stsz = SampleSizeBox {
+        full_header: FullBoxHeader::new(0, 0),
+        mode: sizes,
+    };
+    let samples = stsz.sample_count();
+    TrackBox {
+        tkhd: TrackHeaderBox::default_audio(track_id, duration_ms),
         tref: None,
+        trgr: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -520,13 +1026,7 @@ pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Byt
                             sample_description_index: NonZeroU32::new(1).unwrap(),
                         }],
                     },
-                    stsz: SampleSizeBox {
-                        full_header: FullBoxHeader::new(0, 0),
-                        mode: SampleSizeMode::Uniform {
-                            sample_size: NonZeroU32::new(4).unwrap(),
-                            sample_count: samples,
-                        },
-                    },
+                    stsz,
                     stco: ChunkOffsetBox {
                         full_header: FullBoxHeader::new(0, 0),
                         offsets: vec![0],
@@ -543,6 +1043,45 @@ pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Byt
         },
         udta: None,
         meta: None,
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Bytes, usize) {
+    use std::num::NonZeroU32;
+
+    use mp4_formats::mp4_box::Mp4Box;
+    use mp4_formats::{
+        boxes::{
+            AvcSampleEntryKind, ChunkOffsetBox, CompositionOffsetBox, CttsEntries, CttsEntryV1,
+            FileTypeBox, HandlerBox, MediaBox, MediaDataBox, MediaHeaderBox, MediaInformationBox,
+            MovieBox, MovieHeaderBox, SampleDescriptionBox, SampleEntry, SampleSizeBox,
+            SampleSizeMode, SampleTableBox, SampleToChunkBox, StscEntry, SttsEntry,
+            TimeToSampleBox, TrackBox, TrackHeaderBox, VisualSampleEntryHeader,
+            VisualSampleExtensions,
+        },
+        fourcc::FourCC,
+        header::{FullBoxHeader, encode_box},
+    };
+    use wire_codec::WireInspect;
+    let ftyp = encode_box(
+        FourCC::FTYP,
+        &FileTypeBox {
+            major_brand: FourCC::ISOM,
+            minor_version: 512,
+            compatible_brands: vec![FourCC::ISOM],
+        },
+    )
+    .unwrap();
+    let make_audio = |id, sample_count| {
+        demo_aac_track(
+            id,
+            2000,
+            SampleSizeMode::Uniform {
+                sample_size: NonZeroU32::new(4).unwrap(),
+                sample_count,
+            },
+        )
     };
     let mut moov = MovieBox {
         mvhd: MovieHeaderBox {
@@ -554,6 +1093,7 @@ pub(crate) fn build_three_track_mp4(ctts_count: usize, audio_count: u32) -> (Byt
             TrackBox {
                 tkhd: TrackHeaderBox::default_video(1, 1280, 720, 2000),
                 tref: None,
+                trgr: None,
                 edts: None,
                 mdia: MediaBox {
                     mdhd: MediaHeaderBox {

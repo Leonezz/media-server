@@ -242,17 +242,25 @@ impl RtpMediaClock {
         }
     }
 
-    fn presentation_ns(&mut self, timestamp: u32, rate: u64) -> Option<u64> {
+    fn extend(&mut self, timestamp: u32) -> Option<i128> {
         let delta = timestamp.wrapping_sub(self.previous) as i32;
         let ticks = self.ticks.checked_add(i128::from(delta))?;
+        // Advance even for a leading picture before the media origin.
+        self.previous = timestamp;
+        self.ticks = ticks;
+        Some(ticks)
+    }
+
+    fn time_ns(&self, ticks: i128, rate: u64) -> Option<u64> {
         let elapsed = ticks
             .checked_mul(1_000_000_000)?
             .checked_div(i128::from(rate))?;
-        // Advance the extended clock even for a leading picture before the
-        // media origin. A negative delta alone is not a source discontinuity.
-        self.previous = timestamp;
-        self.ticks = ticks;
         u64::try_from(i128::from(self.origin_ns).checked_add(elapsed)?).ok()
+    }
+
+    fn presentation_ns(&mut self, timestamp: u32, rate: u64) -> Option<u64> {
+        let ticks = self.extend(timestamp)?;
+        self.time_ns(ticks, rate)
     }
 
     pub fn frame(&mut self, value: RtpBufferItem, clock_rate: u64) -> Option<MediaFrame> {
@@ -502,7 +510,12 @@ pub fn extract_inband_video_config(
     let Some(snapshot) = snapshot else {
         return Ok(None);
     };
-    if previous == Some(snapshot.0.as_slice()) {
+    // An assembler reset breaks the old declaration's lifetime. A trusted
+    // SDP restart supplies its own active snapshot, including only the APS
+    // re-established by this access unit.
+    if previous == Some(snapshot.0.as_slice())
+        && !matches!(item, RtpBufferItem::Video(RtpBufferVideoItem::Vvc(vvc)) if vvc.sdp_restart)
+    {
         return Ok(None);
     }
     let (sig, config) = snapshot.into_owned();

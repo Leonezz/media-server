@@ -1,3 +1,5 @@
+#[cfg(feature = "av2")]
+mod av2_alpha;
 pub mod cenc;
 pub mod container;
 pub mod dinf;
@@ -16,8 +18,11 @@ pub mod streaming;
 pub mod stsd;
 pub mod subtitle;
 pub mod tkhd;
+pub mod track_group;
 pub mod track_ref;
 
+#[cfg(feature = "av2")]
+pub use av2_alpha::{Av2AlphaBinding, Av2AlphaInventory, Av2AlphaIssue, Av2AlphaRole};
 pub use cenc::{
     OriginalFormatBox, ProtectionSchemeInfoBox, ProtectionSystemSpecificHeaderBox,
     SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox, SampleEncryptionBox,
@@ -53,9 +58,13 @@ pub use media_header::{
 };
 pub use moov::{EditBox, MediaBox, MediaInformationBox, MovieBox, SampleTableBox, TrackBox};
 pub use mvhd::MovieHeaderBox;
+#[cfg(feature = "av2")]
+pub use sample_group::{Av2LayerIdentifier, Av2OperatingPointIdentifier, Av2SapTarget};
+
 pub use sample_group::{
-    SampleDependencyFlags, SampleDependencyTypeBox, SampleGroupDescriptionBox,
-    SampleGroupDescriptionEntry, SampleToGroupBox, SampleToGroupEntry,
+    CompactSampleToGroupBox, SampleDependencyFlags, SampleDependencyTypeBox,
+    SampleGroupDescriptionBox, SampleGroupDescriptionEntry, SampleGroupMapping, SampleToGroupBox,
+    SampleToGroupEntry, SapEntry, SapGroupParameter, SapType, UnassignedSapType,
 };
 pub use sample_table::{
     ChunkOffsetBox, CompactSampleSizeBox, CompositionOffsetBox, CttsEntries, CttsEntryV0,
@@ -76,9 +85,10 @@ pub use stsd::{
 #[cfg(feature = "av2")]
 pub use stsd::{
     Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
-    CmafAv2Sequence, InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox,
-    PixelChannelId, PixelSubsampling,
+    Av2SourceEntry, CmafAv2Sequence, InBandAv2CodecConfigurationBox,
+    OutOfBandAv2CodecConfigurationBox, PixelChannelId, PixelSubsampling,
 };
 pub use subtitle::{WebVttCueBox, WebVttSample};
 pub use tkhd::{TrackHeaderBox, TrackHeaderFlags};
+pub use track_group::{TrackGroupBox, TrackGroupTypeBox};
 pub use track_ref::{TrackReferenceBox, TrackReferenceTypeBox};

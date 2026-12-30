@@ -18,7 +18,15 @@ pub(in crate::views::video) fn controls(
     let handler = services.clone();
     let view = window.view;
     let button = toggle(tool("reference-graph").label(t!("ref_graph")), graph_open)
-        .tooltip(t!("ref_graph_hint"))
+        .tooltip(if window.can_scan {
+            t!("ref_graph_hint")
+        } else if store.active_reference_usage().is_some() {
+            t!("ref_cu_usage")
+        } else if window.can_probe {
+            t!("ref_pin_hint")
+        } else {
+            t!("ref_candidates_only")
+        })
         .on_click(move |_, w, cx| {
             viewport.update(cx, |vp, cx| {
                 vp.video.reference_graph = (!graph_open).then_some(view);
@@ -129,7 +137,7 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
             el.child(jump(
                 services,
                 tool("graph-first-slice").label(t!("ref_first")),
-                EntityAnchor::SubUnit(first.sub_unit_id),
+                AppCommand::SelectAnchor(EntityAnchor::SubUnit(first.sub_unit_id)),
             ))
         });
     };
@@ -156,7 +164,11 @@ fn slices(services: &AppServices, graph: &ReferenceGraph<'_>) -> gpui::Div {
             },
         );
         match target {
-            Some(s) => jump(services, btn, EntityAnchor::SubUnit(s.sub_unit_id)),
+            Some(s) => jump(
+                services,
+                btn,
+                AppCommand::SelectAnchor(EntityAnchor::SubUnit(s.sub_unit_id)),
+            ),
             None => btn.disabled(true),
         }
     };
@@ -173,15 +185,20 @@ pub(super) fn header(
     cx: &App,
 ) -> impl IntoElement {
     let svc = services.clone();
+    let options = [
+        (t!("ref_block"), ReferenceScope::Block),
+        (t!("ref_frame"), ReferenceScope::Picture),
+        ("GOP".into(), ReferenceScope::Gop),
+    ];
     let picker = crate::components::segmented(
         "coverage-scope",
         t!("ref_evidence"),
         scope,
-        &[
-            (t!("ref_block"), ReferenceScope::Block),
-            (t!("ref_frame"), ReferenceScope::Picture),
-            ("GOP".into(), ReferenceScope::Gop),
-        ],
+        if window.can_scan {
+            &options[..]
+        } else {
+            &options[..2]
+        },
         move |scope, w, cx| svc.dispatch(AppCommand::SetReferenceScope(Some(scope)), Some(w), cx),
     );
     // Allow long slice and page labels to scroll without displacing Scan
@@ -227,7 +244,7 @@ pub(super) fn header(
         .whitespace_nowrap()
         .overflow_x_scroll()
         .gap_2()
-        .child(picker)
+        .when(window.can_probe, |el| el.child(picker))
         .child(paging)
         .when(order_tab != OrderTab::Hidden, |el| {
             let mode = |order: bool, label: Cow<'static, str>| {
@@ -256,5 +273,7 @@ pub(super) fn header(
                     .child(mode(true, t!("ref_order"))),
             )
         })
-        .child(reverse::controls(services, window.view, cx))
+        .when(window.can_scan, |el| {
+            el.child(reverse::controls(services, window.view, cx))
+        })
 }

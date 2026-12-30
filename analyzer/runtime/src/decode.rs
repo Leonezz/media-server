@@ -10,7 +10,7 @@ use analyzer_app::{DecodeGen, DecodeSummary, ReferenceUsage, SessionId};
 use analyzer_core::{AnalysisSession, FrameId, SourceId};
 use analyzer_playback::{
     AudioAnalysis, AudioCursor, AudioDecoder, ChannelView, DecodeResult, DecodeState, Playback,
-    PredictionError, VideoCursor, YuvHistogram, display::DisplayCursor,
+    PredictionError, VideoCursor, VideoSelection, YuvHistogram, display::DisplayCursor,
 };
 use analyzer_playback::{
     dependencies::Limits,
@@ -43,7 +43,7 @@ pub enum DecodeMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DecodeKey {
-    pub action: Option<analyzer_core::presentation::DecodeActionId>,
+    pub selection: VideoSelection,
     pub session_id: SessionId,
     pub frame_id: FrameId,
     pub decode_gen: DecodeGen,
@@ -274,7 +274,7 @@ impl DecodeJob {
                 let state = self.decoders.video.decode_selection(
                     &session,
                     key.frame_id,
-                    key.action,
+                    key.selection,
                     cancelled,
                 );
                 if cancelled() {
@@ -300,18 +300,26 @@ impl DecodeJob {
                 // A best-effort preview can still have pixels. Only a verified map
                 // can distinguish an unused candidate from missing observations.
                 if matches!(&*picture.state, DecodeState::Ready(_))
-                    && let Some(map) = frame.blocks.as_ref().filter(|m| m.motion_grid().is_some())
+                    && let Some(map) = frame.blocks.as_ref()
                 {
                     #[cfg(feature = "diagnostics")]
                     let _references =
                         tracing::trace_span!(target: "analyzer::perf", "Reference usage").entered();
-                    if let Some((stats, references)) = ReferenceUsage::measure(
-                        session.picture_references(key.frame_id),
-                        frame.width(),
-                        frame.height(),
-                        |component, x, y| map.for_component(component).prediction_at(x, y),
-                        cancelled,
-                    ) {
+                    if map.coding_units().is_some()
+                        && let Some(producer) = key.selection.producer(&session, key.frame_id)
+                        && let Some(refs) = session.picture_references(producer.record)
+                    {
+                        picture.reference_usage =
+                            ReferenceUsage::from_coding_units(refs, frame, cancelled).map(Arc::new);
+                    } else if map.motion_grid().is_some()
+                        && let Some((stats, references)) = ReferenceUsage::measure(
+                            session.picture_references(key.frame_id),
+                            frame.width(),
+                            frame.height(),
+                            |component, x, y| map.for_component(component).prediction_at(x, y),
+                            cancelled,
+                        )
+                    {
                         picture.prediction_stats = Some(stats);
                         picture.reference_usage = references.map(Arc::new);
                     }
@@ -334,8 +342,13 @@ impl DecodeJob {
                 let _convert = tracing::trace_span!(target: "analyzer::perf", "BGRA conversion",
                     width = frame.width(), height = frame.height())
                 .entered();
-                RgbaImage::from_raw(frame.width(), frame.height(), frame.to_bgra(channel))
-            } else if !self.reference_only && key.action.is_none() && channel == ChannelView::Rgb {
+                frame
+                    .to_bgra(frame.effective_channel(channel))
+                    .and_then(|data| RgbaImage::from_raw(frame.width(), frame.height(), data))
+            } else if !self.reference_only
+                && key.selection.is_record_preview(&session, key.frame_id)
+                && channel == ChannelView::Rgb
+            {
                 crate::display::render(
                     &mut self.decoders.display,
                     &session,
@@ -419,7 +432,7 @@ impl DecodeQueue {
                 && picture.decoded_for.session_id == key.session_id
                 && picture.decoded_for.decode_gen == key.decode_gen
                 && picture.decoded_for.frame_id == key.frame_id
-                && picture.decoded_for.action == key.action
+                && picture.decoded_for.selection == key.selection
         });
         self.pending.push_back(Request {
             key,
@@ -570,7 +583,7 @@ mod tests {
         (
             Arc::new(session),
             DecodeKey {
-                action: None,
+                selection: Default::default(),
                 session_id: SessionId(1),
                 frame_id,
                 decode_gen: DecodeGen(1),
@@ -598,7 +611,7 @@ mod tests {
         let frame = verified.picture.state.frame().unwrap();
         assert_eq!(
             verified.bgra.unwrap().into_raw(),
-            frame.to_bgra(ChannelView::Rgb)
+            frame.to_bgra(ChannelView::Rgb).unwrap()
         );
         assert!(verified.picture.histogram.is_some());
         let mut queue = DecodeQueue::new(display(Playback::default()));
@@ -626,10 +639,103 @@ mod tests {
         let job = queue.next_job(key.session_id).unwrap();
         assert!(finish_video(&mut queue, job.run()).bgra.is_none());
         key.mode = DecodeMode::Video(ChannelView::Rgb);
-        key.action = Some(analyzer_core::presentation::DecodeActionId(0));
+        key.selection = VideoSelection::Action(analyzer_core::presentation::DecodeActionId(0));
         queue.enqueue(key, session, None);
         let job = queue.next_job(key.session_id).unwrap();
         assert!(finish_video(&mut queue, job.run()).bgra.is_none());
+    }
+
+    #[test]
+    fn an_avc_configuration_update_cannot_preview_its_neighboring_picture() {
+        use analyzer_core::presentation::ActionKind;
+        let bytes = include_bytes!("../../decode/tests/paff-pps.mp4");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("pps.mp4", bytes.as_slice().into(), None).unwrap();
+        let frame = FrameId(5);
+        let actions = || session.presentation().actions_for_record(frame);
+        let update = actions()
+            .find(|a| matches!(a.kind, ActionKind::Configure(_)))
+            .unwrap();
+        let producer = actions()
+            .find(|a| matches!(a.kind, ActionKind::Reconstruct(_)))
+            .unwrap();
+        let mut cursor = analyzer_decode::playback().video();
+        let DecodeState::Undecodable { missing_prereq, .. } =
+            cursor.decode_selection(&session, frame, VideoSelection::Action(update.id), || false)
+        else {
+            panic!("an in-band PPS is not a picture")
+        };
+        assert_eq!(missing_prereq.frame_id(), frame);
+        assert_eq!(missing_prereq.stage(), "select");
+        assert_eq!(
+            yams_diagnostics::DiagnosticReport::capture(&missing_prereq).code(),
+            "video.selection.configuration"
+        );
+        let image =
+            cursor.decode_selection(&session, frame, VideoSelection::Action(producer.id), || {
+                false
+            });
+        assert!(matches!(image, DecodeState::Ready(_)));
+    }
+
+    #[test]
+    fn sibling_displays_in_one_av2_trigger_never_reuse_cached_planes() {
+        use analyzer_core::presentation::{DisplayEventId, PictureId};
+        let session = Arc::new(
+            analyzer_inputs::Inputs::from_bytes(
+                "svt.ivf",
+                include_bytes!("../../inputs/tests/svt-av2.ivf")
+                    .as_slice()
+                    .into(),
+                None,
+            )
+            .unwrap(),
+        );
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
+        let key = DecodeKey {
+            selection: VideoSelection::Display(DisplayEventId(1)),
+            session_id: SessionId(7),
+            frame_id: FrameId(1),
+            decode_gen: DecodeGen(1),
+            mode: DecodeMode::Video(ChannelView::Rgb),
+        };
+        let mut last = None;
+        for (selection, producer, expected) in [
+            (key.selection, PictureId(2), 44),
+            (VideoSelection::Display(DisplayEventId(2)), PictureId(1), 72),
+            (VideoSelection::Picture(PictureId(2)), PictureId(2), 44),
+            (VideoSelection::Picture(PictureId(1)), PictureId(1), 72),
+        ] {
+            let key = DecodeKey { selection, ..key };
+            queue.enqueue(key, session.clone(), last);
+            let job = queue.next_job(key.session_id).unwrap();
+            assert!(job.request.cached.is_none());
+            let picture = finish_video(&mut queue, job.run()).picture;
+            let frame = picture.state.frame().unwrap();
+            assert_eq!(frame.probe_pixel(0, 0).unwrap().luma_y, expected);
+            assert!(frame.block_error.is_none());
+            let leaves = frame.blocks.as_ref().unwrap().av2_blocks().unwrap();
+            let graph = session.presentation();
+            let action = graph.picture(producer).unwrap().producer;
+            assert!(leaves.at(0, 0).is_some());
+            for leaf in leaves.visible() {
+                assert_eq!(graph.action_for_unit(leaf.unit_id).unwrap().id, action);
+            }
+            assert!(picture.histogram.is_some());
+            assert!(picture.reference_usage.is_none());
+            last = Some(picture);
+        }
+        queue.enqueue(key, session.clone(), None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        queue.enqueue(
+            DecodeKey {
+                selection: VideoSelection::Display(DisplayEventId(2)),
+                ..key
+            },
+            session,
+            None,
+        );
+        assert!(queue.finish(done).is_none());
     }
 
     #[test]
@@ -641,20 +747,24 @@ mod tests {
         let session =
             Arc::new(analyzer_inputs::Inputs::from_bytes("refs.ivf", bytes.into(), None).unwrap());
         let frame_id = FrameId(1);
-        let ids: Vec<_> = session
-            .presentation()
-            .actions_for_record(frame_id)
-            .map(|a| (a.id, a.display.is_some()))
-            .collect();
+        let actions = || session.presentation().actions_for_record(frame_id);
+        let visible = actions().find(|a| a.display.is_some()).unwrap();
+        let hidden_action = actions()
+            .find(|a| {
+                matches!(a.kind, analyzer_core::presentation::ActionKind::Reconstruct(id)
+                if session.presentation().picture(id).is_some_and(|p|
+                    p.output == analyzer_core::presentation::PictureOutput::Hidden))
+            })
+            .unwrap();
         let key = DecodeKey {
             session_id: SessionId(1),
             frame_id,
-            action: Some(ids.iter().find(|a| a.1).unwrap().0),
+            selection: VideoSelection::Action(visible.id),
             decode_gen: DecodeGen(1),
             mode: DecodeMode::Video(ChannelView::Rgb),
         };
         let hidden = DecodeKey {
-            action: Some(ids.iter().find(|a| !a.1).unwrap().0),
+            selection: VideoSelection::Action(hidden_action.id),
             ..key
         };
         let mut queue = DecodeQueue::new(analyzer_decode::playback());
@@ -667,6 +777,14 @@ mod tests {
         assert!(job.request.cached.is_none());
         let unavailable = finish_video(&mut queue, job.run());
         assert!(unavailable.bgra.is_none());
+        let DecodeState::Undecodable { missing_prereq, .. } = &*unavailable.picture.state else {
+            panic!("hidden action unexpectedly returned a picture");
+        };
+        assert_eq!(missing_prereq.stage(), "select");
+        assert_eq!(
+            yams_diagnostics::DiagnosticReport::capture(missing_prereq).code(),
+            "video.selection.hidden"
+        );
         queue.enqueue(key, session.clone(), None);
         let late = queue.next_job(key.session_id).unwrap().run();
         queue.enqueue(hidden, session, None);
@@ -811,7 +929,9 @@ mod tests {
             (key, other_source),
             (
                 DecodeKey {
-                    action: Some(analyzer_core::presentation::DecodeActionId(1)),
+                    selection: VideoSelection::Action(analyzer_core::presentation::DecodeActionId(
+                        1,
+                    )),
                     ..key
                 },
                 session.clone(),
@@ -856,7 +976,7 @@ mod tests {
             .unwrap()
             .id;
         let key = DecodeKey {
-            action: None,
+            selection: Default::default(),
             session_id: SessionId(1),
             frame_id,
             decode_gen: DecodeGen(1),
@@ -866,6 +986,84 @@ mod tests {
         queue.enqueue(key, Arc::new(session), None);
         let done = queue.next_job(key.session_id).unwrap().run();
         finish_video(&mut queue, done).picture
+    }
+
+    #[test]
+    fn vvc_coding_units_measure_selected_slots_without_sample_projection() {
+        let bytes = include_bytes!("../../inputs/tests/vtm.vvc");
+        let inspected = render_annex_b(bytes, analyzer_inputs::formats::VVC_ANNEX_B, 1);
+        let image = inspected.state.frame().unwrap();
+        let map = image.blocks.as_ref().unwrap();
+        let units = map.coding_units().unwrap();
+        assert_eq!(units.at(0, 0).unwrap().qp_y, 45);
+        assert!(!map.supports_sample_trace());
+        assert!(inspected.histogram.is_some());
+        assert!(inspected.prediction_stats.is_none());
+        let usage = inspected.reference_usage.unwrap();
+        assert_eq!(usage.slot(0, 0, 0).unwrap().used, 128 * 96);
+    }
+
+    #[test]
+    fn vvc_delayed_display_measures_the_producers_actual_slice_lists() {
+        use analyzer_core::presentation::{DisplayEventId, PictureId};
+        let session = analyzer_inputs::Inputs::from_bytes(
+            "cropped.vvc",
+            include_bytes!("../../../codec/vvc/tests/vvenc-cu.vvc")
+                .as_slice()
+                .into(),
+            None,
+        )
+        .unwrap();
+        let key = DecodeKey {
+            selection: VideoSelection::Display(DisplayEventId(0)),
+            session_id: SessionId(7),
+            frame_id: FrameId(12),
+            decode_gen: DecodeGen(1),
+            mode: DecodeMode::Video(ChannelView::Rgb),
+        };
+        assert_eq!(
+            key.selection
+                .producer(&session, key.frame_id)
+                .unwrap()
+                .record,
+            FrameId(6)
+        );
+        let mut queue = DecodeQueue::new(analyzer_decode::playback());
+        let session = Arc::new(session);
+        queue.enqueue(key, session.clone(), None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        let inspected = finish_video(&mut queue, done).picture;
+        let usage = inspected.reference_usage.unwrap();
+        // VTM 24.0 D_BLOCK_STATISTICS_ALL at POC 0. Clip each RefIdxLX
+        // rectangle to 188x90, retaining the partially visible last row.
+        for (list, slot, area, cells) in [
+            (0, 0, 6096, 394),
+            (0, 1, 10688, 676),
+            (1, 0, 8544, 544),
+            (1, 1, 3600, 234),
+        ] {
+            let count = usage.slot(0, list, slot).unwrap();
+            assert_eq!((count.used, count.used_cells), (area, cells));
+            assert_eq!((count.total, count.total_cells), (16920, 1081));
+        }
+        // The same record reconstructs POC 4. VTM reports no L1[1] use
+        // there, even though L0[0] selects that same target.
+        let coded = DecodeKey {
+            selection: VideoSelection::Picture(PictureId(5)),
+            decode_gen: DecodeGen(2),
+            ..key
+        };
+        assert!(coded.selection.belongs_to(&session, coded.frame_id));
+        queue.enqueue(coded, session, None);
+        let done = queue.next_job(key.session_id).unwrap().run();
+        let usage = finish_video(&mut queue, done)
+            .picture
+            .reference_usage
+            .unwrap();
+        let unused = usage.slot(0, 1, 1).unwrap();
+        assert_eq!((unused.used, unused.total), (0, 16920));
+        assert_eq!(usage.slot(0, 0, 0).unwrap().used, 12824);
+        assert_eq!(usage.target(FrameId(2)).unwrap().used, 12824);
     }
 
     #[test]
@@ -879,7 +1077,7 @@ mod tests {
         let input = Arc::new(session());
         let mut primary = DecodeQueue::new(analyzer_decode::playback());
         let key = DecodeKey {
-            action: None,
+            selection: Default::default(),
             session_id: SessionId(1),
             frame_id: FrameId(4),
             decode_gen: DecodeGen(1),
@@ -1026,7 +1224,7 @@ mod tests {
         };
         for (current, target) in [(4, 3), (5, 4)] {
             let key = DecodeKey {
-                action: None,
+                selection: Default::default(),
                 session_id: SessionId(1),
                 frame_id: FrameId(current),
                 decode_gen: DecodeGen(u64::from(current)),
@@ -1157,7 +1355,7 @@ mod tests {
         let mut queue = DecodeQueue::new(analyzer_decode::playback());
         let mut render = |snapshot, channel, cached| {
             let key = DecodeKey {
-                action: None,
+                selection: Default::default(),
                 session_id: SessionId(1),
                 frame_id: FrameId(4),
                 decode_gen: DecodeGen(1),

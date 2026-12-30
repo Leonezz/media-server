@@ -1,6 +1,462 @@
 use super::*;
 
 #[test]
+fn av2_operating_point_exposes_its_carrier_without_rewriting_skipped_records() {
+    let file = "../../codec/av2/tests/data/avm-mlayer-tip.obu";
+    let flag = "--av2-operating-point";
+    let point = "0:0:0";
+    let source = serde_json::json!({"xlayer_id":0,"ops_id":0,"op_index":0});
+    for kind in ["pictures", "displays"] {
+        let q = report(&["query", kind, file, flag, point]);
+        assert_eq!(q["source"]["av2_operating_point"], source);
+        let rows = q["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row, record) in rows.iter().zip([4, 7, 10]) {
+            assert_eq!(row["record"], record);
+            assert_eq!(
+                row["av2_operating_point_set"],
+                serde_json::json!({"unit_id":2,"record":2})
+            );
+        }
+    }
+    // M1 uses a different reference snapshot. Excluding it from decode must
+    // preserve its context when inspecting the original frame header.
+    for n in ["8", "11"] {
+        let all = report(&["inspect", file, "--record", n]);
+        let chosen = report(&["inspect", file, "--record", n, flag, point]);
+        assert_eq!(all["data"], chosen["data"]);
+        assert!(
+            chosen["data"]["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["path"]
+                    == "open_bitstream_unit.frame_header_info.resolved_order_hint")
+        );
+    }
+    for (opt, side, other) in [
+        ("--right-av2-operating-point", "right", "left"),
+        ("--left-av2-operating-point", "left", "right"),
+    ] {
+        let cmp = report(&["compare", "streams", file, file, opt, point]);
+        assert_eq!(cmp["source"][side]["av2_operating_point"], source);
+        assert!(cmp["source"][other].get("av2_operating_point").is_none());
+    }
+    #[cfg(feature = "deep-analysis")]
+    {
+        let pixel = |idx: &str, opts: &[&str]| {
+            report(
+                &[
+                    &["video", "pixel", file, "--display", idx, "--xy", "5,5"][..],
+                    opts,
+                ]
+                .concat(),
+            )
+        };
+        for (i, j) in [("0", "0"), ("1", "2"), ("2", "4")] {
+            assert_eq!(
+                pixel(i, &[flag, point])["data"]["samples"],
+                pixel(j, &[])["data"]["samples"]
+            );
+        }
+    }
+}
+
+#[test]
+fn av2_operating_point_distinguishes_bad_requests_from_missing_or_unavailable_points() {
+    let file = "../../codec/av2/tests/data/avm-mlayer-tip.obu";
+    let flag = "--av2-operating-point";
+    for value in [
+        "", "0:0", "0:0:", "0:+0:1", "32:1:0", "0:16:0", "0:0:7", "0:0:1:0",
+    ] {
+        probe(&["info", file, flag, value], 2);
+    }
+
+    for args in [
+        &["info", "--demo", flag, "0:0:0"][..],
+        &["info", file, flag, "0:0:0", flag, "0:0:0"],
+        &["info", file, "--init", file, flag, "0:0:0"],
+        &["info", file, flag, "0:0:0", "--vvc-operating-point", "0:0"],
+        &[
+            "compare",
+            "streams",
+            file,
+            "--right-av2-operating-point",
+            "0:0:0",
+        ],
+    ] {
+        probe(args, 2);
+    }
+    for point in ["0:0:1", "1:0:0", "0:1:0"] {
+        probe(&["info", file, flag, point], 1);
+    }
+    probe(
+        &["info", "../../codec/vvc/tests/vtm-ols.vvc", flag, "0:0:0"],
+        1,
+    );
+}
+
+#[test]
+fn av2_complete_stream_keeps_the_release_separate_from_the_anchor_record() {
+    let file = "../../codec/av2/tests/data/avm-order-resize.obu";
+    let flag = "--av2-complete-stream";
+    let cut = report(&["query", "displays", file]);
+    assert!(cut["source"].get("av2_complete_stream").is_none());
+    let whole = report(&["query", "displays", file, flag]);
+    assert_eq!(whole["source"]["av2_complete_stream"], true);
+    let rows = whole["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[..3], *cut["data"]["rows"].as_array().unwrap());
+    assert_eq!(rows[3]["release"], "end_of_bitstream");
+    assert_eq!(rows[3]["picture"], 2);
+    assert_eq!(rows[3]["record"], 9);
+    assert_ne!(rows[3]["origin_record"], rows[3]["record"]);
+    assert_eq!(rows[3]["explicit_redisplay"], false);
+    assert!(rows[3]["pts_us"].is_null());
+    let inspect = report(&["inspect", file, flag, "--display", "3"]);
+    assert_eq!(inspect["selection"]["release"], "end_of_bitstream");
+    let text = probe(&["inspect", file, flag, "--display", "3"], 0);
+    assert!(
+        text.contains("Display #3 · end of bitstream · anchor record #9"),
+        "{text}"
+    );
+    #[cfg(feature = "deep-analysis")]
+    {
+        let pixel =
+            |pick, value| report(&["video", "pixel", file, flag, pick, value, "--xy", "1,1"]);
+        let tail = pixel("--display", "3");
+        assert_eq!(tail["selection"]["release"], "end_of_bitstream");
+        assert_eq!(
+            tail["data"]["samples"],
+            pixel("--picture", "2")["data"]["samples"]
+        );
+    }
+    let sides = report(&[
+        "compare",
+        "streams",
+        file,
+        file,
+        "--right-av2-complete-stream",
+    ]);
+    assert!(sides["source"]["left"].get("av2_complete_stream").is_none());
+    assert_eq!(sides["source"]["right"]["av2_complete_stream"], true);
+    for args in [
+        &["info", file, flag, flag][..],
+        &["info", "--demo", flag],
+        &["info", file, flag, "--vvc-operating-point", "0:0"],
+        &["info", file, flag, "--init", file],
+        &["compare", "streams", file, "--right-av2-complete-stream"],
+    ] {
+        probe(args, 2);
+    }
+
+    probe(&["info", VP9, flag], 1);
+}
+
+#[test]
+fn complete_av2_mp4_preserves_already_released_displays_and_is_scoped_to_one_side() {
+    let file = "../inputs/tests/av2-alpha-svt.mp4";
+    let cut = report(&["query", "displays", file]);
+    let whole = report(&["query", "displays", file, "--av2-complete-stream"]);
+    assert_eq!(whole["source"]["av2_complete_stream"], true);
+    assert_eq!(whole["data"]["rows"], cut["data"]["rows"]);
+    let comparison = report(&[
+        "compare",
+        "timing",
+        file,
+        file,
+        "--right-av2-complete-stream",
+    ]);
+    assert!(
+        comparison["source"]["left"]
+            .get("av2_complete_stream")
+            .is_none()
+    );
+    assert_eq!(comparison["source"]["right"]["av2_complete_stream"], true);
+    assert_eq!(comparison["data"]["rows"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn av2_split_mp4_applies_stream_options_to_the_paired_source_on_each_side() {
+    use analyzer_inputs::demo::{Av2SampleEntryKind, build_av2_mp4};
+    let dir = tempfile::tempdir().unwrap();
+    let init = dir.path().join("init.mp4");
+    let media = dir.path().join("media.m4s");
+    let (init, media) = (init.to_str().unwrap(), media.to_str().unwrap());
+    for kind in [Av2SampleEntryKind::Av02, Av2SampleEntryKind::Au02] {
+        let bytes = build_av2_mp4(kind, true);
+        let split = bytes.windows(4).position(|w| w == b"moof").unwrap() - 4;
+        std::fs::write(init, &bytes[..split]).unwrap();
+        std::fs::write(media, &bytes[split..]).unwrap();
+        let q = report(&[
+            "query",
+            "displays",
+            media,
+            "--init",
+            init,
+            "--av2-complete-stream",
+        ]);
+        assert_eq!(q["source"]["av2_complete_stream"], true);
+        assert_eq!(q["data"]["rows"].as_array().unwrap().len(), 3);
+        for (flag, selected, other) in [
+            ("--left-av2-complete-stream", "left", "right"),
+            ("--right-av2-complete-stream", "right", "left"),
+        ] {
+            let q = report(&[
+                "compare",
+                "timing",
+                media,
+                media,
+                "--left-init",
+                init,
+                "--right-init",
+                init,
+                flag,
+            ]);
+            assert_eq!(q["source"][selected]["av2_complete_stream"], true);
+            assert!(q["source"][other].get("av2_complete_stream").is_none());
+            assert_eq!(q["data"]["rows"].as_array().unwrap().len(), 3);
+        }
+        // This stream has no OPS. The request must reach the selected reader.
+        probe(
+            &[
+                "info",
+                media,
+                "--init",
+                init,
+                "--av2-operating-point",
+                "0:0:0",
+            ],
+            1,
+        );
+        probe(&["info", init, "--init", media, "--av2-complete-stream"], 2);
+        probe(
+            &[
+                "info",
+                init,
+                "--init",
+                media,
+                "--av2-operating-point",
+                "0:0:0",
+            ],
+            2,
+        );
+    }
+}
+
+#[test]
+fn av2_pictures_retain_independent_extended_layers_with_the_same_embedded_id() {
+    let file = "../../codec/av2/tests/data/avm-x-restart.obu";
+    let pictures = report(&["query", "pictures", file]);
+    let rows = pictures["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    for (row, x) in rows.iter().zip([0, 1, 0, 1, 0, 0, 1, 0]) {
+        assert_eq!(row["extended"], x);
+        assert_eq!(row["spatial"], 0);
+        assert_eq!(row["temporal"], 0);
+    }
+}
+
+#[test]
+fn vvc_operating_point_selects_pictures_without_renumbering_source_records() {
+    let file = "../../codec/vvc/tests/vtm-ols.vvc";
+    assert!(
+        report(&["info", file])["source"]
+            .get("vvc_operating_point")
+            .is_none()
+    );
+    let defaults = report(&["query", "pictures", file]);
+    let first = &defaults["data"]["rows"][0];
+    assert_eq!(first["vvc_operating_point"]["ols_index"], 0);
+    assert_eq!(first["poc_lsb"], 0);
+    let units = report(&["query", "units", file]);
+    let rows = &units["data"]["rows"];
+    assert_eq!(rows[1]["vvc_projection"], "rewritten");
+    assert_eq!(rows[7]["vvc_projection"], "original");
+    assert_eq!(rows[13]["vvc_projection"], "excluded");
+    let alt = report(&["query", "units", file, "--vvc-operating-point", "1:0"]);
+    let other = &alt["data"]["rows"];
+    assert_eq!(other[7]["vvc_projection"], "excluded");
+    assert_eq!(other[13]["vvc_projection"], "original");
+    for id in [1, 7, 13] {
+        assert_eq!(rows[id]["range"], other[id]["range"]);
+    }
+    for (point, index, layer, records) in [("0:0", 0, 0, [7, 16, 21]), ("1:0", 1, 3, [13, 18, 23])]
+    {
+        let selected = report(&["query", "pictures", file, "--vvc-operating-point", point]);
+        assert_eq!(
+            selected["source"]["vvc_operating_point"],
+            json!({"ols_index":index, "highest_tid":0})
+        );
+        let rows = selected["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), records.len());
+        for (row, id) in rows.iter().zip(records) {
+            assert_eq!(row["record"], id);
+            assert_eq!(row["spatial"], layer);
+            assert_eq!(row["vvc_htid_plus1"], 1);
+            assert_eq!(
+                row["vvc_operating_point"],
+                selected["source"]["vvc_operating_point"]
+            );
+        }
+    }
+    let temporal = report(&[
+        "query",
+        "pictures",
+        "../../codec/vvc/tests/vvenc-b.vvc",
+        "--vvc-operating-point=0:3",
+    ]);
+    let rows = temporal["data"]["rows"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|p| p["temporal"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [0, 3, 3]
+    );
+    let comparison = report(&[
+        "compare",
+        "streams",
+        file,
+        file,
+        "--left-vvc-operating-point",
+        "0:0",
+        "--right-vvc-operating-point",
+        "1:0",
+    ]);
+    for (side, index) in [("left", 0), ("right", 1)] {
+        assert_eq!(
+            comparison["source"][side]["vvc_operating_point"]["ols_index"],
+            index
+        );
+    }
+    let text = probe(&["info", file, "--vvc-operating-point", "1:0"], 0);
+    assert!(text.contains("[OLS 1 / HTID 0]"), "{text}");
+}
+
+#[test]
+fn vvc_operating_point_rejects_bad_syntax_unavailable_layers_and_unrelated_inputs() {
+    let file = "../../codec/vvc/tests/vtm-ols.vvc";
+    for value in ["", "1", "+1:0", "257:0", "0:7", "0:1:2"] {
+        probe(&["info", file, "--vvc-operating-point", value], 2);
+    }
+    for args in [
+        &["info", "--demo", "--vvc-operating-point", "1:0"][..],
+        &["info", file, "--init", file, "--vvc-operating-point", "1:0"],
+        &[
+            "info",
+            file,
+            "--vvc-operating-point",
+            "1:0",
+            "--vvc-operating-point",
+            "0:0",
+        ],
+        &["capabilities", "--vvc-operating-point", "0:0"],
+        &[
+            "compare",
+            "streams",
+            file,
+            "--right-vvc-operating-point",
+            "1:0",
+        ],
+    ] {
+        probe(args, 2);
+    }
+    probe(&["info", file, "--vvc-operating-point", "2:0"], 1);
+    probe(
+        &[
+            "info",
+            "../../codec/vvc/tests/vvenc-b.vvc",
+            "--vvc-operating-point",
+            "0:1",
+        ],
+        1,
+    );
+    let out = Command::new(env!("CARGO_BIN_EXE_yams-probe"))
+        .args([
+            "info",
+            "../inputs/tests/svt-av2.ivf",
+            "--vvc-operating-point",
+            "0:0",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Annex B VVC"));
+}
+
+#[test]
+fn vvc_capabilities_distinguish_the_producer_from_the_default_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("switch.vvc");
+    let path = file.to_str().unwrap();
+    let read = |name: &str| std::fs::read(format!("../../codec/vvc/tests/vtm-{name}.vvc")).unwrap();
+    let cases = [
+        // A valid producer releases five displays. The last belongs to an unreplayable group.
+        (
+            [read("spatial"), read("grouped")].concat(),
+            "40",
+            4,
+            3,
+            17,
+            true,
+        ),
+        // The hidden producer releases a valid picture from the previous sequence.
+        (
+            [reordered_vvc_ols(), read("ilrp")].concat(),
+            "31",
+            2,
+            2,
+            21,
+            false,
+        ),
+    ];
+    for (bytes, id, display, picture, origin, own) in cases {
+        std::fs::write(&file, bytes).unwrap();
+        let caps = report(&["capabilities", path, "--record", id]);
+        let record = &caps["data"]["record"];
+        let preview = &record["preview"];
+        assert_eq!(preview["display"], display);
+        assert_eq!(preview["picture"], picture);
+        assert_eq!(preview["origin_record"], origin);
+        assert_eq!(preview["record"], record["record"]);
+        assert!(preview["pts_us"].is_null());
+        let status = |supported| {
+            if !cfg!(feature = "deep-analysis") {
+                "not_built"
+            } else if supported {
+                "available"
+            } else {
+                "unsupported_configuration"
+            }
+        };
+        assert_eq!(record["decode"], status(own));
+        assert_eq!(preview["status"], status(!own));
+        #[cfg(feature = "deep-analysis")]
+        if own {
+            probe(&["video", "frame", path, "--record", id], 4);
+            let doc = report(&[
+                "doctor",
+                path,
+                "--record",
+                id,
+                "--decode",
+                "--require-complete",
+            ]);
+            assert_eq!(doc["coverage"]["decode"]["checked"], 1);
+        } else {
+            let r = report(&["video", "frame", path, "--record", id, "--require-complete"]);
+            assert_eq!(r["selection"]["origin_record"], origin);
+            assert_eq!(r["data"]["frame"]["picture_hash"]["status"], "verified");
+            let doc = report(&["doctor", path, "--record", id, "--decode"]);
+            let coverage = &doc["coverage"]["decode"];
+            assert_eq!(coverage["unavailable"], 1);
+            assert_eq!(coverage["exceptions"][0]["reason"], record["decode"]);
+        }
+    }
+}
+
+#[test]
 fn packet_inspection_binds_the_prefix_to_its_enclosing_sample() {
     // The mdat's first frame and the sample at this offset are different.
     for (file, offset, length) in [
@@ -36,7 +492,41 @@ fn packet_inspection_binds_the_prefix_to_its_enclosing_sample() {
 }
 
 #[test]
-fn vvc_and_av2_expose_source_fields_and_picture_boundaries_without_claiming_preview() {
+fn vvc_default_preview_reports_the_last_display_clock_instead_of_the_release_pts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reordered.ts");
+    std::fs::write(
+        &path,
+        analyzer_inputs::demo::build_reordered_vvc_ts(0, false),
+    )
+    .unwrap();
+    let path = path.to_str().unwrap();
+    let r = report(&["capabilities", path, "--record", "12"]);
+    let record = &r["data"]["record"];
+    assert_eq!(record["displays"], 6);
+    let preview = &record["preview"];
+    assert_eq!(preview["display"], 11);
+    assert_eq!(preview["picture"], 8);
+    assert_eq!(preview["origin_record"], 9);
+    assert_eq!(preview["pts_us"], 635_066);
+    #[cfg(feature = "deep-analysis")]
+    {
+        let frame = report(&[
+            "video",
+            "frame",
+            path,
+            "--record",
+            "12",
+            "--require-complete",
+        ]);
+        for key in ["record", "track", "picture", "display", "origin_record"] {
+            assert_eq!(preview[key], frame["selection"][key]);
+        }
+    }
+}
+
+#[test]
+fn vvc_and_av2_expose_source_fields_picture_boundaries_and_linked_preview_status() {
     for (file, codec, count, units, samples, displays, record, field, value, bits, document) in [
         (
             "../inputs/tests/vtm.vvc",
@@ -44,7 +534,7 @@ fn vvc_and_av2_expose_source_fields_and_picture_boundaries_without_claiming_prev
             13,
             13,
             3,
-            0,
+            3,
             "1",
             "sps_pic_width_max_in_luma_samples",
             128,
@@ -81,11 +571,11 @@ fn vvc_and_av2_expose_source_fields_and_picture_boundaries_without_claiming_prev
         let caps = report(&["capabilities", file, "--codec", codec, "--record", record]);
         let track = &caps["data"]["tracks"][0];
         assert_eq!(track["capabilities"]["syntax_inspectable"], true);
-        assert_eq!(track["capabilities"]["preview_compatible"], false);
+        assert_eq!(track["capabilities"]["preview_compatible"], true);
         assert_eq!(
             track["decode"],
             if cfg!(feature = "deep-analysis") {
-                "not_implemented"
+                "available"
             } else {
                 "not_built"
             }
@@ -161,7 +651,8 @@ fn av2_ivf_record_clock_is_not_a_frame_or_display_clock() {
         "--record",
         "5",
     ]);
-    assert_eq!(vvc["data"]["rows"][0]["output"], "unknown");
+    assert_eq!(vvc["data"]["rows"][0]["output"], "immediate");
+    assert_eq!(vvc["data"]["rows"][0]["display"], 0);
     let text = probe(&["inspect", file, "--record", "1"], 0);
     let immediate = "Display #1 · trigger record #1 · picture #2";
     let implicit = "Display #2 · trigger record #1 · picture #1";
@@ -181,11 +672,14 @@ fn av2_ivf_record_clock_is_not_a_frame_or_display_clock() {
         assert!(!text.contains(other), "{text}");
         assert!(!text.contains("Implicit output pending"), "{text}");
     }
-    probe(&["video", "frame", file, "--picture", "1"], 4);
-    probe(&["video", "frame", file, "--display", "2"], 4);
+    #[cfg(not(feature = "deep-analysis"))]
+    {
+        probe(&["video", "frame", file, "--picture", "1"], 4);
+        probe(&["video", "frame", file, "--display", "2"], 4);
+    }
     let text = probe(&["inspect", "../inputs/tests/vtm.vvc", "--record", "5"], 0);
     assert!(
-        text.contains("Display unconfirmed for picture #0"),
+        text.contains("Display #0 · trigger record #5 · picture #0"),
         "{text}"
     );
     // Inspecting a picture selects its own OBU. Both display events
@@ -206,6 +700,76 @@ fn av2_ivf_record_clock_is_not_a_frame_or_display_clock() {
             selected["selection"][&selector[2..]],
             id.parse::<u32>().unwrap()
         );
+    }
+}
+
+#[test]
+fn av2_redisplay_does_not_steal_the_implicit_output_link_of_the_same_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("repeat.ivf");
+    let file = path.to_str().unwrap();
+    for (hint, explicit, implicit) in [(1, 1, 2), (3, 2, 1)] {
+        std::fs::write(&path, analyzer_inputs::demo::build_av2_repeat_ivf(hint)).unwrap();
+        let pictures = report(&["query", "pictures", file]);
+        assert_eq!(pictures["data"]["rows"][1]["display"], implicit);
+        let caps = report(&["capabilities", file, "--record", "2"]);
+        let preview = &caps["data"]["record"]["preview"];
+        assert_eq!(preview["display"], 2);
+        assert_eq!(preview["origin_record"], 1);
+        assert!(preview["pts_us"].is_null());
+        assert_eq!(
+            preview["status"],
+            if cfg!(feature = "deep-analysis") {
+                "available"
+            } else {
+                "not_built"
+            }
+        );
+        let events = report(&["query", "displays", file, "--record", "2"]);
+        let rows = events["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (i, event) in rows.iter().enumerate() {
+            assert_eq!(event["display"], i + 1);
+            assert_eq!(event["explicit_redisplay"], i + 1 == explicit);
+            assert_eq!(event["action"], rows[0]["action"]);
+            assert_eq!(event["picture"], 1);
+            assert_eq!(event["origin_record"], 1);
+            assert!(event["pts_us"].is_null());
+        }
+        let producer = probe(&["inspect", file, "--picture", "1"], 0);
+        assert!(
+            producer.contains(&format!("Display #{implicit} · trigger record #2")),
+            "{producer}"
+        );
+        assert!(
+            !producer.contains(&format!("Display #{explicit} · trigger record #2")),
+            "{producer}"
+        );
+        let trigger = probe(&["inspect", file, "--record", "2"], 0);
+        for id in 1..=2 {
+            assert_eq!(
+                trigger
+                    .matches(&format!("Display #{id} · trigger record #2"))
+                    .count(),
+                1,
+                "{trigger}"
+            );
+        }
+        #[cfg(feature = "deep-analysis")]
+        for (flag, id) in [("--display", "1"), ("--display", "2"), ("--record", "2")] {
+            let frame = report(&["video", "pixel", file, flag, id, "--xy", "0,0"]);
+            let selection = &frame["selection"];
+            assert_eq!(selection["display"], id.parse::<u32>().unwrap());
+            assert_eq!(selection["record"], 2);
+            assert_eq!(selection["origin_record"], 1);
+            if flag == "--display" {
+                assert_eq!(selection["action"], rows[0]["action"]);
+            } else {
+                assert_eq!(selection["display"], preview["display"]);
+            }
+            assert_eq!(frame["data"]["samples"]["y"], 72);
+            assert!(frame["data"]["frame"]["pts_us"].is_null());
+        }
     }
 }
 
@@ -256,9 +820,9 @@ fn av2_pending_picture_can_trigger_earlier_displays() {
     let mut bytes = ivf[44..286].to_vec();
     // Regular intra-only TUs with implicit output. Order hint / refresh
     // slot pairs 2/4, 3/5, 6/4 cause both earlier pictures to be released.
-    for prefix in [0xe40b07cb_u32, 0xe40f47cb, 0xe41b07cb] {
-        bytes.extend_from_slice(&[1, 8, 5, 0x1c]);
-        bytes.extend_from_slice(&prefix.to_be_bytes());
+    // Include the complete intra header (base_q_idx 124) and a short tile.
+    for [hint, refresh] in [[0x0b, 0x03], [0x0f, 0x43], [0x1b, 0x03]] {
+        bytes.extend_from_slice(&[1, 8, 8, 0x1c, 0xe4, hint, refresh, 0xe0, 0, 0, 0xb0]);
     }
     std::fs::write(&raw, bytes).unwrap();
     let pending = "Implicit output pending for picture #3 from record #8";
@@ -271,6 +835,281 @@ fn av2_pending_picture_can_trigger_earlier_displays() {
         let display = format!("Display #{id} · trigger record #8 · picture #{id}");
         assert_eq!(record.matches(&display).count(), 1, "{record}");
     }
+}
+
+#[test]
+fn av2_selected_annex_b_preflight_matches_the_stream_and_leaves_source_copy_intact() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = "../../codec/av2/tests/data/avm-mlayer-tip.obu";
+    let original = std::fs::read(input).unwrap();
+    let output = temp.path().join("point.obu");
+    let path = output.to_str().unwrap();
+    let with = |records, destination, extra: &[&'static str]| {
+        [
+            "extract",
+            input,
+            "--records",
+            records,
+            "--av2-operating-point",
+            "0:0:0",
+            "-o",
+            destination,
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .collect::<Vec<_>>()
+    };
+    let selected = ["--av2-complete-stream", "--av2-annex-b"];
+    probe(&with("0..12", path, &["--av2-annex-b"]), 2);
+    probe(
+        &with(
+            "0..12",
+            path,
+            &[
+                "--av2-complete-stream",
+                "--av2-annex-b",
+                "--video-track",
+                "0",
+            ],
+        ),
+        2,
+    );
+    probe(&with("1..12", path, &selected), 2);
+    let mut dry = with("0..12", path, &selected);
+    dry.push("--dry-run");
+    let plan = report(&dry);
+    assert!(!output.exists());
+    let data = &plan["data"];
+    assert_eq!(data["output"]["format"], "av2-annex-b");
+    assert_eq!(data["file_bytes"], 97);
+    assert_eq!(data["first_picture"], 4);
+    assert_eq!(data["remux"], false);
+    let written = report(&with("0..12", path, &selected));
+    assert_eq!(written["data"]["output"], data["output"]);
+    assert_eq!(written["data"]["file_bytes"], data["file_bytes"]);
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        [&original[..74], &original[86..100], &original[113..122]].concat()
+    );
+    let reopened = report(&["query", "displays", path, "--av2-complete-stream"]);
+    assert_eq!(reopened["data"]["rows"].as_array().unwrap().len(), 3);
+    let copy = temp.path().join("all.obu");
+    report(&with(
+        "0..12",
+        copy.to_str().unwrap(),
+        &["--av2-complete-stream"],
+    ));
+    assert_eq!(std::fs::read(copy).unwrap(), original);
+}
+
+#[test]
+fn av2_selected_annex_b_accepts_only_independent_intervals_of_complete_units() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("restart.obu");
+    let output = temp.path().join("point.obu");
+    let tip = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    std::fs::write(&input, [&tip[..86], &tip[..]].concat()).unwrap();
+    let args = |records| {
+        [
+            "extract",
+            input.to_str().unwrap(),
+            "--records",
+            records,
+            "--av2-operating-point",
+            "0:0:0",
+            "--av2-complete-stream",
+            "-o",
+            output.to_str().unwrap(),
+        ]
+    };
+    let selected = |records| [&args(records)[..], &["--av2-annex-b"]].concat();
+    // Neither an incomplete final TU nor the middle of an opening TU
+    // can be made independent by snapping to an earlier record.
+    for range in ["6..14", "7..18", "12..18"] {
+        probe(&selected(range), 2);
+        probe(&[&selected(range)[..], &["--dry-run"]].concat(), 2);
+        assert!(!output.exists());
+    }
+    let expected = [&tip[..74], &tip[86..100], &tip[113..122]].concat();
+    for (range, last, bytes) in [("6..15", 14, 88), ("6..18", 17, 97)] {
+        let request = selected(range);
+        let plan = report(&[&request[..], &["--dry-run"]].concat());
+        assert!(!output.exists());
+        let actual = report(&request);
+        for result in [&plan, &actual] {
+            let data = &result["data"];
+            assert_eq!(data["output"]["start"], 6);
+            assert_eq!(data["output"]["end_inclusive"], last);
+            assert_eq!(data["first_picture"], 10);
+            assert_eq!(data["snapped"], false);
+            assert_eq!(data["file_bytes"], bytes);
+        }
+        assert_eq!(std::fs::read(&output).unwrap(), expected[..bytes]);
+        std::fs::remove_file(&output).unwrap();
+    }
+    // Byte-for-byte extraction still requires the complete source.
+    probe(&args("6..18"), 2);
+    assert!(!output.exists());
+}
+
+#[test]
+fn av2_selected_annex_b_checks_embedded_opacity_before_creating_a_file() {
+    use analyzer_core::presentation::AuxiliaryPlane;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("depth.mp4");
+    let output = dir.path().join("point.obu");
+    std::fs::write(
+        &input,
+        analyzer_inputs::demo::build_av2_auxiliary_mp4(AuxiliaryPlane::Depth),
+    )
+    .unwrap();
+    let args = |file, records| {
+        [
+            "extract",
+            file,
+            "--records",
+            records,
+            "--video-track",
+            "0",
+            "--av2-operating-point",
+            "0:0:0",
+            "--av2-complete-stream",
+            "--av2-annex-b",
+            "-o",
+            output.to_str().unwrap(),
+        ]
+    };
+    let alpha = "../inputs/tests/av2-alpha-embedded.mp4";
+    probe(&args(alpha, "0..4"), 2);
+    let file = input.to_str().unwrap();
+    probe(&args(file, "2..4"), 2);
+    let full = args(file, "0..4");
+    let plan = report(&[&full[..], &["--dry-run"]].concat());
+    assert!(!output.exists());
+    let written = report(&full);
+    assert_eq!(written["data"]["file_bytes"], plan["data"]["file_bytes"]);
+    assert_eq!(
+        written["data"]["file_bytes"],
+        output.metadata().unwrap().len()
+    );
+    assert_eq!(written["data"]["output"]["records"], 3);
+    assert_eq!(written["data"]["output"]["tracks"][0]["track"], 0);
+    let reopened = report(&[
+        "query",
+        "displays",
+        output.to_str().unwrap(),
+        "--av2-complete-stream",
+    ]);
+    assert_eq!(reopened["data"]["rows"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn av2_annex_b_preflights_the_selected_track_and_reopens_the_written_stream() {
+    use analyzer_inputs::demo::{Av2SampleEntryKind::*, build_av2_mp4};
+
+    let temp = tempfile::tempdir().unwrap();
+    let ivf = include_bytes!("../../../inputs/tests/svt-av2.ivf");
+    let elementary = [&ivf[44..286], &ivf[298..]].concat();
+    for (kind, fragmented) in [(Av02, false), (Au02, true)] {
+        let file = temp.path().join("source.mp4");
+        std::fs::write(&file, build_av2_mp4(kind, fragmented)).unwrap();
+        let out = temp.path().join(format!("{kind:?}.av2"));
+        let path = out.to_str().unwrap();
+        let input = file.to_str().unwrap();
+        let args = [
+            "extract",
+            input,
+            "--av2-annex-b",
+            "--from",
+            "0ms",
+            "--to",
+            "120ms",
+            "--clock",
+            "dts",
+            "-o",
+            path,
+        ];
+        let with = |extra: &[&'static str]| {
+            args.iter()
+                .copied()
+                .chain(extra.iter().copied())
+                .collect::<Vec<_>>()
+        };
+        let plan = report(&with(&["--dry-run"]));
+        assert!(!out.exists());
+        let plan = &plan["data"];
+        assert_eq!(plan["remux"], false);
+        assert_eq!(plan["file_bytes"], elementary.len());
+        assert_eq!(plan["output"]["format"], "av2-annex-b");
+        assert_eq!(plan["output"]["records"], 3);
+        assert_eq!(plan["output"]["tracks"][0]["records"], 3);
+        assert_eq!(plan["output"]["tracks"].as_array().unwrap().len(), 1);
+        let stop = (plan["first_picture"].as_u64().unwrap() + 3).to_string();
+        let remux = report(&[
+            "extract",
+            input,
+            "--records",
+            &format!("0..{stop}"),
+            "--video-track",
+            "0",
+            "--dry-run",
+        ]);
+        assert_eq!(remux["data"]["output"]["records"], 3);
+        assert_eq!(
+            remux["data"]["output"]["tracks"][0]["first_record"],
+            plan["first_picture"]
+        );
+        probe(
+            &[
+                "extract",
+                input,
+                "--records",
+                "0..1",
+                "--video-track",
+                "0",
+                "--dry-run",
+            ],
+            2,
+        );
+        probe(&with(&["--audio-track", "0"]), 2);
+        probe(&with(&["--video-track", "9"]), 2);
+        let first = plan["first_picture"].as_u64().unwrap() + 1;
+        let record = first.to_string();
+        let exact = [
+            "extract",
+            input,
+            "--av2-annex-b",
+            "--start",
+            &record,
+            "--end",
+            &record,
+            "--no-snap-idr",
+            "-o",
+            path,
+        ];
+        probe(&exact, 2);
+        assert!(!out.exists());
+        let written = report(&with(&["--video-track", "0"]));
+        assert_eq!(written["data"]["output"], plan["output"]);
+        assert_eq!(written["data"]["file_bytes"], plan["file_bytes"]);
+        assert_eq!(std::fs::read(&out).unwrap(), elementary);
+        let readback = report(&["info", path]);
+        assert_eq!(readback["data"]["counts"]["pictures"], 3);
+        assert_eq!(readback["data"]["clocks"]["pts"], false);
+        probe(&args, 1);
+        assert_eq!(std::fs::read(&out).unwrap(), elementary);
+    }
+    probe(
+        &[
+            "extract",
+            "../inputs/tests/svt-av2.ivf",
+            "--av2-annex-b",
+            "--records",
+            "0..1",
+            "--dry-run",
+        ],
+        4,
+    );
 }
 
 #[test]
@@ -984,7 +1823,7 @@ fn physical_bit_hit_and_two_local_paths_refer_to_the_same_field() {
         "--track",
         "0",
         "--time",
-        "5872.533ms",
+        "5839.166ms",
         "--path",
         "slice_header.slice_type",
     ]);
@@ -1017,6 +1856,8 @@ fn structured_syntax_selectors_are_scoped_and_validate_before_reading() {
         &["--layer", "all", "--byte", "2"],
         &["--display", "1", "--record", "1"],
         &["--time", "1s", "--packet", "0"],
+        &["--clock", "arrival", "--packet", "0"],
+        &["--clock", "pts", "--display", "1"],
         &["--layer", "unknown"],
     ] {
         let mut args = vec!["inspect", "missing.mp4"];

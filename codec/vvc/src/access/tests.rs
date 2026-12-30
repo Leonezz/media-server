@@ -11,6 +11,34 @@ use wire_codec::{
 
 const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
 
+mod constraints;
+mod extraction;
+mod headers;
+mod inspection;
+mod layered;
+mod sei_declarations;
+mod sei_timing;
+mod sequence;
+mod video;
+
+fn prefix(layer: u8, mut body: Vec<u8>) -> VvcNalUnit {
+    body.push(0x80);
+    let mut header = VvcNaluHeader::new(VvcNaluType::PrefixSeiNut);
+    header.nuh_layer_id = VvcLayerId::try_from(layer).unwrap();
+    VvcNalUnit::try_new(header, wire_codec::ebsp::rbsp_vec_to_ebsp_bytes(body)).unwrap()
+}
+
+fn physical(units: Vec<VvcNalUnit>) -> Result<VvcPhysicalAccessUnit<usize>, usize> {
+    let mut reader = VvcAccessUnitSplitter::default();
+    let mut at = None;
+    for (i, nal) in units.into_iter().enumerate() {
+        let seen = reader.push_tracked(nal, i, |&id| at = Some(id), Err, |_| {});
+        assert!(seen.map_err(|_| at.unwrap_or(i))?.is_none());
+    }
+    let result = reader.finish_tracked(|&id| at = Some(id), Err, |_| {});
+    Ok(result.map_err(|_| at.unwrap())?.unwrap())
+}
+
 fn vtm() -> Vec<VvcNalUnit> {
     VvcAnnexB::decode_exact(Bytes::from_static(VTM))
         .unwrap()
@@ -28,6 +56,34 @@ fn edited(n: &VvcNalUnit, f: impl FnOnce(&mut [u8])) -> VvcNalUnit {
 
 fn nal(kind: VvcNaluType, payload: &'static [u8]) -> VvcNalUnit {
     VvcNalUnit::try_new(VvcNaluHeader::new(kind), Bytes::from_static(payload)).unwrap()
+}
+
+#[test]
+fn parameter_snapshot_defers_activation_and_keeps_real_aud_at_the_start() {
+    let nals = vtm();
+    let mut reader = VvcAccessUnitAssembler::try_with_parameter_sets(&nals[1..5]).unwrap();
+    assert!(reader.finish().unwrap().is_none());
+    for i in [0, 5, 6] {
+        assert!(reader.push(nals[i].clone(), i).unwrap().is_none());
+    }
+    let idr = reader.finish().unwrap().unwrap();
+    assert!(idr.is_random_access());
+    assert_eq!(
+        idr.units().iter().map(|(_, i)| *i).collect::<Vec<_>>(),
+        [0, 5, 6]
+    );
+    assert_eq!(idr.config().pps(), &nals[2]);
+    assert_eq!(idr.units()[0].0.header().nal_unit_type, VvcNaluType::AudNut);
+    assert!(VvcAccessUnitAssembler::<()>::try_with_parameter_sets(&nals[..5]).is_err());
+    assert!(VvcAccessUnitAssembler::<()>::try_with_parameter_sets(&nals[1..6]).is_err());
+    let prior = edited(&nals[2], |payload| payload[5] ^= 0x08);
+    assert!(VvcAccessUnitAssembler::<()>::try_with_parameter_sets([&prior, &nals[2]]).is_err());
+    // An incomplete old snapshot can be superseded before activation.
+    let mut reader = VvcAccessUnitAssembler::try_with_parameter_sets([&prior]).unwrap();
+    for n in &nals[..7] {
+        reader.push(n.clone(), ()).unwrap();
+    }
+    assert_eq!(reader.finish().unwrap().unwrap().config(), idr.config());
 }
 
 #[test]
@@ -98,7 +154,7 @@ fn vtm_access_units_keep_original_nal_ranges_and_commit_only_complete_pictures()
     assert!(pictures[0].retained_heap_bytes() > config.retained_heap_bytes() + VTM.len());
     assert_eq!(pictures[0].slices()[0].sh_alf_aps_id_luma, [7]);
     assert_eq!(pictures[0].picture_header().ph_lmcs_aps_id, Some(0));
-    assert_eq!(pictures[0].slices()[0].controls.sh_qp_delta, -6);
+    assert_eq!(pictures[0].slices()[0].controls.sh_qp_delta, Some(-6));
     assert_eq!(pictures[1].slices()[0].controls.lists[0].rpl_idx, Some(8));
     assert_eq!(pictures[2].slices()[0].controls.lists[0].rpl_idx, Some(9));
     assert_eq!(
@@ -164,10 +220,7 @@ fn contextual_inspection_has_the_same_values_and_physical_spans_as_production() 
             .collect::<Vec<_>>(),
         [25, 25]
     );
-    let pps = VvcPictureParameters::inspect_bytes_with(
-        cfg.pps().payload().clone(),
-        &cfg.sequence().prefix,
-    );
+    let pps = VvcPictureParameters::inspect_bytes_with(cfg.pps().payload().clone(), cfg.sequence());
     assert_eq!(pps.parsed.as_ref().unwrap(), cfg.picture());
     assert_coverage(&pps.tree, cfg.pps().payload().len());
     for n in cfg.aps() {
@@ -375,7 +428,7 @@ fn a_broken_next_picture_cannot_erase_an_already_delimited_prefix() {
 }
 
 #[test]
-fn unspecified_prefixes_delimit_a_complete_picture_before_they_are_rejected() {
+fn application_nals_keep_their_sources_and_follow_the_picture_order_rules() {
     use VvcNaluType::*;
     let nals = vtm();
     let mut state = VvcAccessUnitAssembler::default();
@@ -394,12 +447,57 @@ fn unspecified_prefixes_delimit_a_complete_picture_before_they_are_rejected() {
         } else {
             assert!(prefix.is_none());
         }
-        assert!(matches!(
-            stream.push(next, 7),
-            Err(VvcCodecError::Unsupported { .. })
-        ));
-        assert!(stream.finish().unwrap().is_none());
+        assert!(stream.push(next.clone(), 7).unwrap().is_none());
+        let before = matches!(kind, Unspec28 | Unspec29);
+        if before {
+            stream.push(nals[8].clone(), 8).unwrap();
+        } else {
+            assert!(
+                VvcAccessUnitAssembler::default()
+                    .push(next.clone(), ())
+                    .is_err()
+            );
+        }
+        let au = stream.finish().unwrap().unwrap();
+        assert_eq!(au.units()[if before { 0 } else { 7 }], (next.clone(), 7));
+        assert_eq!(au.slices().len(), 1);
+        assert_eq!(au.config().sps(), &nals[1]);
+        let mut grid = two_slices();
+        grid.insert(4, next);
+        assert_eq!(
+            VvcAccessUnit::try_new(None, grid).unwrap().slices().len(),
+            2
+        );
     }
+}
+
+#[test]
+fn future_headers_and_reserved_aps_never_split_or_mutate_a_picture() {
+    let nals = vtm();
+    let clean = VvcAccessUnit::try_new(None, nals[..7].to_vec()).unwrap();
+    let future = [
+        &[0x40, 0xa1, 0x80][..], // AUD with a future header
+        &[56, 0x41, 0x80],       // IDR in a reserved layer
+        &[0, 0x21, 0x80],        // reserved VCL
+        &[0, 0xd1, 0x80],        // reserved non-VCL
+        &[0, 0x89, 0xff, 0x20],  // reserved prefix APS
+        &[0, 0x91, 0xe0, 0x20],  // reserved suffix APS
+    ];
+    let mut stream = VvcAccessUnitAssembler::default();
+    for (i, nal) in nals[..7].iter().enumerate() {
+        stream.push(nal.clone(), i).unwrap();
+        for raw in future {
+            let ignored = VvcNalUnit::decode_exact(raw).unwrap();
+            assert!(ignored.must_discard());
+            assert!(stream.finish_before(&ignored).unwrap().is_none());
+            assert!(stream.push(ignored, usize::MAX).unwrap().is_none());
+        }
+    }
+    let actual = stream.finish().unwrap().unwrap();
+    assert!(actual.units().iter().map(|(_, id)| *id).eq(0..7));
+    assert_eq!(actual.without_sources(), clean);
+    assert!(stream.push(nals[8].clone(), 8).unwrap().is_none());
+    assert!(stream.finish().unwrap().is_some());
 }
 
 #[test]
@@ -535,38 +633,59 @@ fn timing_only_and_low_delay_hrd_distinguish_inferred_and_present_fields() {
     }
 }
 
-#[test]
-fn explicit_single_layer_vps_binds_only_its_own_sps() {
+fn linked_sps(sps: &VvcNalUnit, inter_layer: bool) -> VvcNalUnit {
     use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader};
 
+    // In this VTM vector sps_idr_rpl_present_flag starts at NAL bit 236.
+    // A nonzero VPS ID inserts sps_inter_layer_prediction_enabled_flag
+    // immediately before it (§7.3.2.4). Keep all other syntax unchanged.
+    let mut source = RbspBitReader::new(sps.payload().as_ref());
+    let mut writer = MsbBitWriter::new();
+    assert_eq!(source.read_bits(8).unwrap(), 0);
+    writer.write_bits(8, 1).unwrap();
+    while writer.bits_written() < 236 - 16 {
+        writer.write_bit(source.read_bit().unwrap());
+    }
+    writer.write_bit(inter_layer);
+    while source.more_rbsp_data() {
+        writer.write_bit(source.read_bit().unwrap());
+    }
+    writer.write_rbsp_trailing_bits();
+    VvcNalUnit::try_new(sps.header(), writer.into_ebsp_bytes()).unwrap()
+}
+
+#[test]
+fn explicit_single_layer_vps_binds_only_its_own_sps() {
     let mut units = vtm()[..7].to_vec();
     let vps = nal(
         VvcNaluType::VpsNut,
         &[0x10, 0, 0, 3, 2, 0x33, 0x80, 0, 0x40],
     );
-    // In this VTM vector sps_idr_rpl_present_flag starts at NAL bit 236.
-    // A nonzero VPS ID inserts sps_inter_layer_prediction_enabled_flag
-    // immediately before it (§7.3.2.4). Keep all other syntax unchanged.
-    let linked_sps = |inter_layer| {
-        let mut source = RbspBitReader::new(units[1].payload().as_ref());
-        let mut writer = MsbBitWriter::new();
-        assert_eq!(source.read_bits(8).unwrap(), 0);
-        writer.write_bits(8, 1).unwrap();
-        while writer.bits_written() < 236 - 16 {
-            writer.write_bit(source.read_bit().unwrap());
-        }
-        writer.write_bit(inter_layer);
-        while source.more_rbsp_data() {
-            writer.write_bit(source.read_bit().unwrap());
-        }
-        writer.write_rbsp_trailing_bits();
-        VvcNalUnit::try_new(units[1].header(), writer.into_ebsp_bytes()).unwrap()
-    };
+    // This previously unsupported bit enables the ILRP syntax, but the
+    // one-layer VPS cannot provide even one direct reference layer.
+    assert!(
+        VvcConfig::try_new(
+            Some(vps.clone()),
+            linked_sps(&units[1], true),
+            units[2].clone()
+        )
+        .is_err()
+    );
+    let sps = linked_sps(&units[1], false);
+    let different_level = edited(&vps, |v| v[5] ^= 1);
     assert!(matches!(
-        VvcConfig::try_new(Some(vps.clone()), linked_sps(true), units[2].clone()),
-        Err(VvcCodecError::Unsupported { .. })
+        VvcConfig::try_new(Some(different_level), sps.clone(), units[2].clone()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "VPS and SPS profile-tier-level differ"
+        })
     ));
-    let sps = linked_sps(false);
+    let multilayer = nal(VvcNaluType::VpsNut, video::EACH);
+    assert!(matches!(
+        VvcConfig::try_new(Some(multilayer), sps.clone(), units[2].clone()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "VPS and SPS profile-tier-level differ"
+        })
+    ));
     let config = VvcConfig::try_new(Some(vps.clone()), sps.clone(), units[2].clone()).unwrap();
     assert_eq!(config.vps(), Some(&vps));
     assert_eq!(
@@ -605,7 +724,10 @@ fn malformed_or_unsupported_configuration_cannot_activate() {
     let mixed = edited(pps, |bytes| bytes[1] |= 0x20);
     assert!(matches!(
         VvcConfig::try_new(None, sps.clone(), mixed),
-        Err(VvcCodecError::Unsupported { .. })
+        Err(VvcCodecError::InvalidField {
+            field: "pps_mixed_nalu_types_in_pic_flag",
+            value: 1,
+        })
     ));
     let other_layer = VvcNaluHeader {
         nuh_layer_id: VvcLayerId::try_from(1).unwrap(),
@@ -614,7 +736,9 @@ fn malformed_or_unsupported_configuration_cannot_activate() {
     let other = VvcNalUnit::try_new(other_layer, pps.payload().clone()).unwrap();
     assert!(matches!(
         VvcConfig::try_new(None, sps.clone(), other),
-        Err(VvcCodecError::Unsupported { .. })
+        Err(VvcCodecError::InvalidPicture {
+            reason: "parameter sets outside referencing layer's OLSs"
+        })
     ));
     for at in 1..=4 {
         let mut units = nals[..7].to_vec();
@@ -839,6 +963,40 @@ fn slice_entry_points_are_bounded_in_the_escaped_byte_domain() {
     let escaped = VvcSliceHeader::inspect_bytes_with(units[4].payload().clone(), ctx);
     assert_eq!(&escaped.parsed.unwrap(), &au.slices()[1]);
     assert_coverage(&escaped.tree, units[4].payload().len());
+    // The entry ends at bit 14. Alignment occupies bits 14 and 15
+    // before the two escaped entropy subsets.
+    for (bit, field) in [
+        (14, VvcSliceControls::F.byte_alignment_bit_equal_to_one),
+        (15, VvcSliceControls::F.byte_alignment_bit_equal_to_zero),
+    ] {
+        let path = format!("ebsp.rbsp.slice_controls.{}", field.descriptor().name);
+        let valid = escaped.tree.find_by_path(&path).unwrap();
+        assert_eq!(valid.desc, field.descriptor());
+        assert_eq!(
+            (valid.span.start.to_wire_bits(), valid.span.effective_bits),
+            (bit, 1)
+        );
+        let broken = edited(&units[4], |bytes| bytes[1] ^= 1 << (15 - bit));
+        let mut plain = ByteReader::from_bytes(broken.payload().clone());
+        let error = VvcSliceHeader::decode_wire_with(&mut plain, ctx).unwrap_err();
+        let (report, rest) = VvcSliceHeader::inspect_prefix_with(broken.payload().clone(), ctx);
+        assert_eq!(plain.remaining(), rest.len());
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        let bad = report.tree.find_by_path(&path).unwrap();
+        assert_eq!(bad.span, valid.span);
+        assert_eq!(bad.status, NodeStatus::Invalid);
+        assert_eq!(
+            report.tree.node_at_bit(bad.span.start),
+            BitHit::Node(bad.id)
+        );
+        assert!(
+            report
+                .tree
+                .diagnostics
+                .iter()
+                .any(|d| d.node_id == bad.id && d.span == bad.span)
+        );
+    }
     units[4] = nal(VvcNaluType::IdrNLp, &[0x49, 0x76, 1, 2, 3, 4, 1, 0x80]);
     let bad = VvcSliceHeader::inspect_bytes_with(units[4].payload().clone(), ctx);
     let error = VvcAccessUnit::try_new(None, units).unwrap_err();
@@ -1033,10 +1191,10 @@ fn pps_crop_uses_the_actual_picture_size_and_chroma_units() {
     );
     let config = VvcConfig::try_new(None, sps.clone(), cropped.clone()).unwrap();
     assert_eq!((config.width(), config.height()), (62, 62));
-    let report = VvcPictureParameters::inspect_bytes_with(
-        cropped.payload().clone(),
-        &config.sequence().prefix,
-    );
+    assert_eq!(config.reference_geometry().coded_size(), (64, 64));
+    assert_eq!(config.reference_geometry().window_size(), [62, 62]);
+    let report =
+        VvcPictureParameters::inspect_bytes_with(cropped.payload().clone(), config.sequence());
     assert_eq!(&report.parsed.unwrap(), config.picture());
     assert_coverage(&report.tree, cropped.payload().len());
     assert!(VvcConfig::try_new(None, original.clone(), cropped).is_err());
@@ -1104,6 +1262,22 @@ fn suffix_aps_is_available_only_to_later_pictures() {
     assert!(fresh.required_suffix_aps().next().is_none());
     assert!(fresh.can_start_stream());
     assert!(!dependent.can_start_stream());
+    // Same embedded IDR with ph_gdr_or_irap_pic_flag cleared, the
+    // inferred GDR flag omitted and SH byte alignment adjusted.
+    let mut bare = dependent.clone().into_nals();
+    bare[4] = edited(&bare[4], |p| {
+        p[..6].copy_from_slice(&[0x88, 4, 0xa9, 0xe0, 0x37, 0xc0])
+    });
+    let bare = VvcAccessUnit::try_new(Some(after.clone()), bare).unwrap();
+    assert!(bare.is_random_access() && bare.is_decoding_refresh());
+    assert!(bare.required_suffix_aps().eq([&suffix]));
+    assert!(!bare.can_start_stream());
+    assert!(!VvcSuffixHistory::default().advance(&bare));
+    #[cfg(feature = "decode")]
+    assert!(matches!(
+        crate::decode::Decoder::default().decode(&bare),
+        Err(crate::decode::DecodeError::MissingReference)
+    ));
     let mut history = VvcSuffixHistory::default();
     assert!(!history.advance(&dependent));
     assert!(history.advance(&first));
@@ -1142,14 +1316,11 @@ fn suffix_aps_is_available_only_to_later_pictures() {
 }
 
 #[test]
-fn ignored_nal_types_and_a_broken_parameter_replacement_cannot_silently_reuse_old_state() {
+fn misplaced_application_data_and_broken_parameter_replacement_reset_old_state() {
     let nals = vtm();
     let first = VvcAccessUnit::try_new(None, nals[..7].to_vec()).unwrap();
     let mut state = VvcAccessUnitAssembler::with_config(first.config().clone());
-    assert!(matches!(
-        state.push(nal(VvcNaluType::Unspec28, &[0x80]), ()),
-        Err(VvcCodecError::Unsupported { .. })
-    ));
+    assert!(state.push(nal(VvcNaluType::Unspec30, &[0x80]), ()).is_err());
     assert!(matches!(
         state.push(nals[8].clone(), ()),
         Err(VvcCodecError::MissingParameterSet { .. })

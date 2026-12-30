@@ -37,7 +37,23 @@ impl StatusBar {
     }
 }
 
-pub(super) fn anchor_label(anchor: EntityAnchor) -> String {
+pub(super) fn anchor_label(
+    anchor: EntityAnchor,
+    frame: Option<analyzer_core::FrameId>,
+    analysis: Option<analyzer_core::AnalysisKey>,
+) -> String {
+    use analyzer_core::AnalysisEntity;
+    use analyzer_playback::VideoSelection;
+    let selected = match analysis.map(|key| key.entity) {
+        Some(AnalysisEntity::Picture(id)) => Some(VideoSelection::Picture(id)),
+        Some(AnalysisEntity::Display(id)) => Some(VideoSelection::Display(id)),
+        Some(AnalysisEntity::Action(id)) => Some(VideoSelection::Action(id)),
+        _ => None,
+    };
+    if let Some((frame, selection)) = frame.zip(selected) {
+        let pin = analyzer_app::VideoPin { frame, selection };
+        return t!("status_frame", frame = pin.label()).into_owned();
+    }
     match anchor {
         EntityAnchor::ContainerHeader => t!("status_container").into(),
         EntityAnchor::TrackTime { track, pts_us } => t!(
@@ -58,7 +74,11 @@ pub(super) fn anchor_label(anchor: EntityAnchor) -> String {
 }
 
 fn selection_label(tab: &SessionState) -> String {
-    let mut label = anchor_label(tab.selection.anchor);
+    let mut label = anchor_label(
+        tab.selection.anchor,
+        tab.selection.selected_frame,
+        tab.selection.analysis,
+    );
     if let EntityAnchor::Transport(root) = tab.selection.anchor {
         if let Some(source) = tab.mounted_byte_record().filter(|&record| record != root) {
             label = t!("status_root", root = root.0, transport = source.0).into_owned();
@@ -70,10 +90,10 @@ fn selection_label(tab: &SessionState) -> String {
             label += &t!("status_path_frame", frame = frame.0);
         }
     }
-    if let Some(id) = tab.inspected_frame()
-        && let Some(time) = tab.session.frame_time(id)
+    if tab.inspected_frame().is_some()
+        && let Some((_, time)) = tab.presentation_position()
     {
-        label += &format!("  ·  PTS {}", analyzer_app::format_micros(time.micros()));
+        label += &format!("  ·  PTS {}", analyzer_app::format_micros(time));
     }
     label
 }
@@ -203,13 +223,9 @@ impl Render for StatusBar {
                     .child(selection),
             )
             .when_some(
-                tab.aligned_from.and_then(|id| {
+                tab.alignment_origin().and_then(|(id, origin)| {
                     let frame = tab.inspected_frame()?;
-                    let delta = tab
-                        .session
-                        .frame_time(frame)?
-                        .micros()
-                        .saturating_sub(tab.session.frame_time(id)?.micros());
+                    let delta = tab.presentation_position()?.1.saturating_sub(origin);
                     let relation = if delta != 0
                         && tab.session.audio_duration_us(frame).is_none()
                         && tab.session.frame(frame)?.duration_ms.is_none()

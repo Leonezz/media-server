@@ -14,7 +14,7 @@ mod tap;
 mod tui;
 mod video;
 
-use analyzer_inputs::Movie;
+use analyzer_inputs::{InputOptions, Movie, VvcOperatingPoint};
 use std::{
     io::{self, Write},
     path::PathBuf,
@@ -166,6 +166,22 @@ struct InputArgs {
         requires = "file"
     )]
     init: Option<PathBuf>,
+    /// Select a VVC Annex B output layer set and highest TemporalId (e.g. 0:3).
+    #[arg(
+        long,
+        value_name = "OLS:HTID",
+        requires = "file",
+        conflicts_with_all = ["demo", "init"],
+        value_parser = InputOptions::parse_vvc_operating_point
+    )]
+    vvc_operating_point: Option<VvcOperatingPoint>,
+    /// Select an AV2 operating point in OBU, AV02 IVF or AV2 MP4. X=31 selects a global set. INDEX is zero-based.
+    #[arg(long, value_name = "X:OPS:INDEX", requires = "file", conflicts_with_all = ["demo", "vvc_operating_point"],
+        value_parser = InputOptions::parse_av2_operating_point)]
+    av2_operating_point: Option<analyzer_inputs::Av2OperatingPoint>,
+    /// Release pending pictures in a complete AV2 Annex B, AV02 IVF or AV2 MP4 recording. With --init this declares the supplied segment complete.
+    #[arg(long, requires = "file", conflicts_with_all = ["demo", "vvc_operating_point"])]
+    av2_complete_stream: bool,
     /// Load built-in self-contained demo FLV stream with intentional anomalies.
     #[arg(long, default_value_t = false)]
     demo: bool,
@@ -179,6 +195,18 @@ enum ReportFormat {
 }
 
 impl InputArgs {
+    fn options(&self) -> InputOptions {
+        let mut options = InputOptions::default();
+        if let Some(point) = self.av2_operating_point {
+            options = options.with_av2_operating_point(point);
+        }
+        if self.av2_complete_stream {
+            options = options.with_av2_complete_stream();
+        }
+        self.vvc_operating_point
+            .map_or(options, |point| options.with_vvc_operating_point(point))
+    }
+
     fn paths(&self) -> Vec<PathBuf> {
         self.file.iter().chain(&self.init).cloned().collect()
     }
@@ -208,8 +236,11 @@ enum ProbeError {
     #[error("could not resolve --expand or --byte in this syntax")]
     Expand(#[from] ExpansionError),
     #[cfg(feature = "deep-analysis")]
-    #[error("frame #{} could not be decoded at {}", .0.frame_id().0, .0.stage())]
+    #[error("frame #{} could not be decoded at {} · {}", .0.frame_id().0, .0.stage(), .0.summary())]
     Frame(#[from] analyzer_playback::FrameError),
+    #[cfg(feature = "deep-analysis")]
+    #[error("could not inspect coding blocks for record #{} at {}", .0.frame_id().0, .0.stage())]
+    Blocks(#[from] analyzer_playback::BlockError),
     #[cfg(feature = "deep-analysis")]
     #[error("could not verify prediction inputs")]
     Prediction(#[from] analyzer_playback::PredictionError),
@@ -294,6 +325,7 @@ impl ProbeError {
             Self::Unavailable(_) => 4,
             #[cfg(feature = "deep-analysis")]
             Self::Frame(_)
+            | Self::Blocks(_)
             | Self::Prediction(_)
             | Self::Graph(_)
             | Self::Audio(_)
@@ -323,6 +355,12 @@ impl ProbeError {
             Self::Frame(error) => {
                 let report = DiagnosticReport::capture(error)
                     .with_fallback(error.diagnostic_or("probe.video"));
+                format!("{self} ({report})")
+            }
+            #[cfg(feature = "deep-analysis")]
+            Self::Blocks(error) => {
+                let report = DiagnosticReport::capture(error)
+                    .with_fallback(error.diagnostic_or("probe.blocks"));
                 format!("{self} ({report})")
             }
             Self::Expand(error) => {
@@ -390,17 +428,16 @@ fn load_session(input: &InputArgs) -> AnalyzerResult<AnalysisSession> {
         .as_ref()
         .ok_or_else(|| AnalyzerError::InvalidRange("missing input path".to_owned()))?;
     if let Some(init) = &input.init {
-        return analyzer_inputs::Inputs::try_open_mp4_pair(init, path, &mut ())?
-            .filter(|(media, _)| *media == path)
+        return analyzer_live::Recordings::with_options(&input.options())
+            .pair(
+                init,
+                path,
+                &mut analyzer_core::PairSelection::Explicit(path),
+            )?
             .map(|(_, session)| session)
-            .ok_or_else(|| {
-                AnalyzerError::InvalidRange(
-                    "expected --init with an initialization file and a separate media fragment"
-                        .into(),
-                )
-            });
+            .ok_or_else(analyzer_core::PairSelection::invalid);
     }
-    analyzer_live::open_recording(path)
+    analyzer_live::Recordings::with_options(&input.options()).open(path, &mut ())
 }
 
 fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
@@ -834,6 +871,9 @@ fn render_inspect_report(
     if let EntityAnchor::Frame(frame_id) = selection {
         append_frame_context(&mut out, session, frame_id);
     }
+    if let Some(groups) = inspect::visual_groups(session, anchor, focus) {
+        let _ = writeln!(out, "MP4 visual groups {groups}");
+    }
     append_presentation(&mut out, session, anchor, focus);
     out.push_str(&format_view_text(&view));
     Ok(out)
@@ -847,7 +887,7 @@ fn append_presentation(
 ) {
     use analyzer_core::{
         AnalysisEntity,
-        presentation::{ActionKind, DecodeAction, DisplayEvent, PictureOutput},
+        presentation::{ActionKind, DecodeAction, DisplayEvent, DisplayRelease, PictureOutput},
     };
 
     let graph = session.presentation();
@@ -855,8 +895,12 @@ fn append_presentation(
         let trigger = graph
             .action(display.trigger)
             .expect("indexed display trigger");
+        let anchor = match display.release {
+            DisplayRelease::Instruction => "trigger",
+            DisplayRelease::EndOfBitstream => "end of bitstream · anchor",
+        };
         out.push_str(&format!(
-            "Display #{} · trigger record #{} · ",
+            "Display #{} · {anchor} record #{} · ",
             display.id.0, trigger.record.0
         ));
         match display.target {
@@ -878,20 +922,27 @@ fn append_presentation(
     let describe_picture = |out: &mut String, id, listing: Option<FrameId>| {
         let picture = graph.picture(id).expect("indexed picture");
         let producer = graph.action(picture.producer).expect("indexed producer");
-        if matches!(
-            picture.output,
-            PictureOutput::Immediate | PictureOutput::Implicit
-        ) && let Some(event) = graph.first_display_for_picture(id)
-        {
+        if let Some(event) = graph.reconstruction_display(id) {
             // A record lists its trigger's events once, in output order.
             if listing != graph.action(event.trigger).map(|a| a.record) {
                 describe_event(out, event);
             }
             return;
         }
-        let status = match picture.output {
-            PictureOutput::Hidden => "Hidden picture",
-            PictureOutput::Implicit => "Implicit output pending for picture",
+        use analyzer_inputs::{
+            Mp4VideoEdit::{Excluded, Unsupported},
+            Mp4VideoProjection::{Default, EditList},
+        };
+        let status = match (
+            picture.output,
+            session.mp4_video_projection(producer.record),
+        ) {
+            (_, Some(EditList(Excluded))) => "Movie edit excludes picture",
+            (_, Some(EditList(Unsupported(_)))) => "Unsupported movie edit for picture",
+            (_, Some(Default(Excluded))) => "Composition timeline excludes picture",
+            (_, Some(Default(Unsupported(_)))) => "Unsupported composition timeline for picture",
+            (PictureOutput::Hidden, _) => "Hidden picture",
+            (PictureOutput::Implicit, _) => "Implicit output pending for picture",
             _ => "Display unconfirmed for picture",
         };
         out.push_str(&format!(
@@ -1028,11 +1079,51 @@ fn append_frame_context(out: &mut String, session: &AnalysisSession, frame_id: F
                 clock.duration,
                 clock.composition_offset
             );
+            use analyzer_inputs::{Mp4VideoEdit, Mp4VideoProjection};
+            let projection = session.mp4_video_projection(frame_id);
+            let packet_pts = session
+                .frame_time(frame_id)
+                .map(|t| t.elapsed_ticks)
+                .filter(|&pts| projection.is_none() && pts != i128::from(rec.pts_ns));
+            let label = if projection.is_some() || packet_pts.is_some() {
+                "Decoder transport"
+            } else {
+                "Timeline"
+            };
             let _ = writeln!(
                 out,
-                "Timeline · DTS {} ns · PTS {} ns",
+                "{label} · DTS {} ns · PTS {} ns",
                 rec.dts_ns, rec.pts_ns
             );
+            if let Some(pts) = packet_pts {
+                let _ = writeln!(out, "Movie timeline · packet PTS {pts} ns");
+            }
+            if let Some(projection) = projection {
+                let origin = match projection {
+                    Mp4VideoProjection::EditList(_) => "Movie edit",
+                    Mp4VideoProjection::Default(_) => "Composition timeline",
+                };
+                match projection.sample() {
+                    Mp4VideoEdit::Visible {
+                        start_ns,
+                        end_ns,
+                        trimmed,
+                    } => {
+                        let status = if trimmed { "trimmed" } else { "visible" };
+                        let _ = write!(out, "{origin} · {status} · PTS {start_ns} ns");
+                        if let Some(end) = end_ns {
+                            let _ = write!(out, " · end {end} ns (exclusive)");
+                        }
+                        out.push('\n');
+                    }
+                    Mp4VideoEdit::Excluded => {
+                        let _ = writeln!(out, "{origin} · excluded from presentation");
+                    }
+                    Mp4VideoEdit::Unsupported(reason) => {
+                        let _ = writeln!(out, "{origin} · unsupported · {reason}");
+                    }
+                }
+            }
         }
     }
     let codec = session
@@ -1251,6 +1342,27 @@ mod tests {
             assert_eq!(matched[0]["picture"], picture);
             assert_eq!(matched[0]["pts_us"], pts);
             assert_eq!(matched[0]["record"], 6);
+            let selected = video::Target::resolve(
+                &session,
+                None,
+                None,
+                None,
+                Some(0),
+                Some(selection::Time(pts)),
+                selection::Clock::Pts,
+            )
+            .unwrap();
+            assert_eq!(selected.record, FrameId(6));
+            assert_eq!(selected.picture.unwrap().0, picture);
+            let event = selected.display.unwrap();
+            assert_eq!(
+                session.display_time(event).unwrap().checked_micros(),
+                Some(pts)
+            );
+            assert_eq!(
+                session.display_clock_record(event),
+                Some(FrameId(if picture == 2 { 6 } else { 4 }))
+            );
         }
         assert!(rows("4", "80ms", "81ms").as_array().unwrap().is_empty());
     }

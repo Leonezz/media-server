@@ -444,7 +444,9 @@ mod demuxed_vvc {
         unit.into_nals()
     }
 
-    fn positions(stream: impl IntoIterator<Item = (VvcAccessUnit, bool)>) -> Vec<Option<Vec<u32>>> {
+    fn indexed(
+        stream: impl IntoIterator<Item = (VvcAccessUnit, bool)>,
+    ) -> crate::ingest::elementary::AssemblyIndex {
         let mut reader = DemuxedVideo::default();
         let mut draft = IngestDraft::default();
         let info = info();
@@ -469,9 +471,11 @@ mod demuxed_vvc {
                 },
             ));
         }
-        draft
-            .container_configs
-            .video_assembly
+        draft.container_configs.video_assembly
+    }
+
+    fn positions(stream: impl IntoIterator<Item = (VvcAccessUnit, bool)>) -> Vec<Option<Vec<u32>>> {
+        indexed(stream)
             .frames()
             .iter()
             .map(|frame| {
@@ -483,6 +487,42 @@ mod demuxed_vvc {
                     .map(|ids| ids.iter().map(|id| id.0).collect())
             })
             .collect()
+    }
+
+    #[test]
+    fn an_unrecorded_pps_breaks_replay_only_when_first_selected() {
+        // The upstream assembler received PPS 1 before recording started.
+        // The first recorded IDR carries PPS 0. POC 1 uses PPS 1 just once.
+        let nals = key_nals();
+        let mut payload = nals[2].payload().to_vec();
+        payload[0] = 4;
+        let pps = VvcNalUnit::try_new(nals[2].header(), payload.into()).unwrap();
+        let mut reader = VvcAccessUnitAssembler::try_with_parameter_sets([&pps]).unwrap();
+        let control = include_bytes!("../../tests/vtm.vvc");
+        let mut raw = control.to_vec();
+        raw[376..382].copy_from_slice(&[0x92, 0x01, 0x94, 0x52, 0x81, 0xbc]);
+        raw.extend_from_slice(control);
+        let mut pictures = Vec::new();
+        for input in VvcAnnexB::decode_exact(raw.as_slice()).unwrap().units() {
+            pictures.extend(reader.push(input.nal.clone(), ()).unwrap());
+        }
+        pictures.extend(reader.finish().unwrap());
+        let index = indexed(pictures.into_iter().map(|picture| (picture, false)));
+        assert_eq!(index.frames().len(), 6);
+        for (i, frame) in index.frames().iter().enumerate() {
+            let picture = index.vvc_references.lists.picture(frame.record).unwrap();
+            let crate::PictureDetails::ReferenceSet { decode_start, .. } = picture.details else {
+                panic!("missing VVC reference set")
+            };
+            assert_eq!(picture.poc, (i % 3) as i64);
+            assert_eq!(index.vvc_active_parameters(frame).next().is_some(), i != 1);
+            let expected = match i {
+                0 => Some(FrameId(0)),
+                1 | 2 => None,
+                _ => Some(FrameId(3)),
+            };
+            assert_eq!(decode_start, expected);
+        }
     }
 
     #[test]
@@ -525,6 +565,180 @@ mod demuxed_vvc {
             ]
         );
         assert_eq!(positions([(key, true), (next, true)])[1], None);
+    }
+
+    #[test]
+    fn vvc_external_declarations_are_track_local_forward_only_and_gap_sensitive() {
+        let nals = key_nals();
+        let original = VvcConfig::try_new(None, nals[1].clone(), nals[2].clone()).unwrap();
+        let mut bytes = nals[2].payload().to_vec();
+        bytes[5] ^= 0x08; // Same PPS id, a different CABAC initialization flag.
+        let pps = VvcNalUnit::try_new(nals[2].header(), bytes.into()).unwrap();
+        let replacement = VvcConfig::try_new(None, nals[1].clone(), pps).unwrap();
+        let key = |cfg: &VvcConfig| VideoFrameUnit::Vvc {
+            unit: Box::new(VvcAccessUnit::try_new(Some(cfg.clone()), nals[3..6].to_vec()).unwrap()),
+        };
+        let mut reader = DemuxedVideo::default();
+        let mut draft = IngestDraft::default();
+        let mut at = 0;
+        let info = info();
+        let mut push = |id, input| {
+            let record = reader.index(&mut draft, FrameId(id), input, |bytes| {
+                let start = at;
+                at += bytes.len();
+                start..at
+            });
+            assert!(!record.damaged);
+            if matches!(input, VideoInput::Configuration(_)) {
+                assert!(record.range.is_empty() && record.units.is_empty());
+            }
+        };
+        let first = key(&original);
+        let second = key(&replacement);
+        let a = VideoConfig::from(original.clone());
+        let b = VideoConfig::from(replacement.clone());
+        push(0, VideoInput::Sample(&info, &first));
+        push(1, VideoInput::Configuration(&a));
+        push(2, VideoInput::Sample(&info, &first));
+        // Same sets, fresh assembler after loss. No new declaration.
+        push(3, VideoInput::Sample(&info, &first));
+        push(4, VideoInput::Configuration(&a));
+        push(5, VideoInput::Sample(&info, &second));
+        push(6, VideoInput::Configuration(&a));
+        push(7, VideoInput::Configuration(&b));
+        push(8, VideoInput::Sample(&info, &second));
+        // The upstream assembler already had APS when this capture began.
+        // The present declaration only proves the SPS and PPS.
+        let key = VvcAccessUnit::try_new(None, nals.clone()).unwrap();
+        let bare =
+            VvcAccessUnit::try_new(Some(key.config().clone()), vec![nals[5].clone()]).unwrap();
+        push(9, VideoInput::Configuration(&a));
+        push(
+            10,
+            VideoInput::Sample(
+                &info,
+                &VideoFrameUnit::Vvc {
+                    unit: Box::new(bare),
+                },
+            ),
+        );
+        let assembly = &draft.container_configs.video_assembly;
+        let declared = |id| {
+            let frame = assembly.for_record(FrameId(id)).next().unwrap();
+            assert!(matches!(
+                frame.syntax,
+                FrameSyntax::Vvc {
+                    parameters: None,
+                    ..
+                }
+            ));
+            assembly.external_vvc_config(frame)
+        };
+        assert_eq!(declared(0), None);
+        assert_eq!(declared(2), Some(&original));
+        assert_eq!(declared(3), None);
+        assert_eq!(declared(5), None);
+        assert_eq!(declared(8), Some(&replacement));
+        assert_eq!(declared(10), Some(&original));
+        let partial = assembly.for_record(FrameId(10)).next().unwrap();
+        assert!(assembly.vvc_active_parameters(partial).next().is_none());
+        assert!(assembly.vvc_restart_parameters(partial).next().is_none());
+        assert!(matches!(
+            assembly
+                .vvc_references
+                .lists
+                .picture(partial.record)
+                .unwrap()
+                .details,
+            crate::PictureDetails::ReferenceSet {
+                decode_start: None,
+                ..
+            }
+        ));
+        // The declared sets came from the configuration, not the completed
+        // picture's snapshot (which also contains two in-band APS).
+        assert!(declared(2).unwrap().aps().is_empty());
+        assert!(declared(8).unwrap().aps().is_empty());
+    }
+
+    #[test]
+    fn vvc_restart_inherits_sdp_and_inactive_physical_slots_only_while_continuous() {
+        use crate::ingest::elementary::VvcRestartParameter;
+
+        let nals = key_nals();
+        let cfg = VvcConfig::try_new(None, nals[1].clone(), nals[2].clone()).unwrap();
+        let mut pps = nals[2].payload().to_vec();
+        pps[0] = 4; // PPS 1, never selected by these IDRs.
+        let pps = VvcNalUnit::try_new(nals[2].header(), pps.into()).unwrap();
+        let mut assembler = VvcAccessUnitAssembler::with_config(cfg.clone());
+        for nal in std::iter::once(&pps).chain(&nals[3..6]) {
+            assert!(assembler.push(nal.clone(), ()).unwrap().is_none());
+        }
+        let first = assembler.finish().unwrap().unwrap();
+        assert!(assembler.push(nals[5].clone(), ()).unwrap().is_none());
+        let next = assembler.finish().unwrap().unwrap();
+        let fresh = VvcAccessUnit::try_new(Some(cfg.clone()), nals[3..6].to_vec()).unwrap();
+        let mut draft = IngestDraft::default();
+        let mut reader = DemuxedVideo::default();
+        let info = info();
+        let mut offset = 0;
+        let mut push = |id, input: VideoInput<'_>| {
+            let record = reader.index(&mut draft, FrameId(id), input, |bytes| {
+                let start = offset;
+                offset += bytes.len();
+                start..offset
+            });
+            assert!(!record.damaged);
+        };
+        push(0, VideoInput::Configuration(&cfg.clone().into()));
+        for (i, unit) in [first, next, fresh].into_iter().enumerate() {
+            push(
+                i as u32 + 1,
+                VideoInput::Sample(
+                    &info,
+                    &VideoFrameUnit::Vvc {
+                        unit: Box::new(unit),
+                    },
+                ),
+            );
+        }
+        let index = &draft.container_configs.video_assembly;
+        let frames = index.frames();
+        assert_eq!(frames.len(), 3);
+        for (i, physical) in [(0, vec![]), (1, vec![0, 1, 2]), (2, vec![])] {
+            let mut units = vec![];
+            let mut external = vec![];
+            for binding in index.vvc_restart_parameters(&frames[i]) {
+                match binding {
+                    VvcRestartParameter::Unit(id) => units.push(id.0),
+                    VvcRestartParameter::Declared { record, nal } => {
+                        assert_eq!(record, FrameId(0));
+                        external.push(nal);
+                    }
+                }
+            }
+            units.sort_unstable();
+            assert_eq!(units, physical);
+            let active: Vec<_> = index.vvc_active_parameters(&frames[i]).collect();
+            if i < 2 {
+                assert_eq!(external, [cfg.sps(), cfg.pps()]);
+                // The inactive PPS 1 is useful at cold restart but must never
+                // influence contextual inspection of either IDR. Both pictures
+                // refer to the two APS from the first picture's prefix.
+                assert!(matches!(
+                    active.as_slice(),
+                    [
+                        VvcRestartParameter::Declared { record: FrameId(0), nal: sps },
+                        VvcRestartParameter::Declared { record: FrameId(0), nal: pps },
+                        VvcRestartParameter::Unit(SubUnitId(2)),
+                        VvcRestartParameter::Unit(SubUnitId(1)),
+                    ] if *sps == cfg.sps() && *pps == cfg.pps()
+                ));
+            } else {
+                assert!(external.is_empty());
+                assert!(active.is_empty());
+            }
+        }
     }
 
     #[test]

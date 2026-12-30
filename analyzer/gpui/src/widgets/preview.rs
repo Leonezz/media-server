@@ -47,12 +47,17 @@ pub(super) fn render(
     let mut warning = false;
     let mut image = None;
     let message = if let Some(frame) = frame {
-        details = format!(
-            "#{}  {} · {}",
-            frame.index,
-            analyzer_app::frame_badge(&tab.session, frame),
-            frame.codec.short_name()
-        );
+        details = match (&tab.stage_data, tab.current_video_pin()) {
+            (StageDataKind::Video { meta, .. }, Some(pin)) => {
+                format!("#{}  {} · {}", pin.label(), meta.kind_badge, meta.codec)
+            }
+            _ => format!(
+                "#{}  {} · {}",
+                frame.index,
+                analyzer_app::frame_badge(&tab.session, frame),
+                frame.codec.short_name()
+            ),
+        };
         if timing_view {
             details = match &tab.stage_data {
                 StageDataKind::Audio { .. } => t!("inspector_audio_preview").into_owned(),
@@ -67,7 +72,7 @@ pub(super) fn render(
             };
         }
         let point = (!timing_view)
-            .then(|| analyzer_app::TimingPoint::new(&tab.session, frame.id))
+            .then(|| analyzer_app::TimingPoint::for_preview(tab, frame.id))
             .flatten();
         if let Some(pts) = point.as_ref().and_then(|p| p.pts) {
             timing.push(("PTS", analyzer_app::format_micros(pts)));
@@ -91,7 +96,11 @@ pub(super) fn render(
                 Some((channel, state, picture)) => {
                     warning |= matches!(state, DecodeState::CorruptedBestEffort { .. });
                     details.push_str(" · ");
-                    details.push_str(channel.label());
+                    details.push_str(
+                        state
+                            .frame()
+                            .map_or_else(|| channel.label(), |f| f.channel_label(channel)),
+                    );
                     image = picture;
                     t!("preview_no_picture").into_owned()
                 }

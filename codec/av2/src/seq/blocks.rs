@@ -83,7 +83,6 @@ const STANDARD_SEGMENTS: usize = 8;
 const EXTENDED_SEGMENTS: usize = 16;
 const SEG_LVL_ALT_Q: usize = 0;
 const SEG_LVL_MAX: usize = 3;
-const ALT_Q_SIGNED_BITS: u32 = 10;
 
 /// Signalled segment features. Only ALT_Q has a nonzero-width value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -99,6 +98,14 @@ pub struct Av2Segment {
 }
 
 impl Av2Segment {
+    pub(crate) const ALT_Q_SIGNED_BITS: u32 = 10;
+
+    /// The raw signed adjustment remains available for inspection (§5.4.9).
+    pub(crate) fn delta_q(&self) -> i16 {
+        const MAXQ_BITS: i16 = 255 + 4 * 24;
+        self.feature_value.clamp(-MAXQ_BITS, MAXQ_BITS)
+    }
+
     pub(crate) fn parse_rows<B: BitCursor>(
         b: &mut B,
         field: FieldSpec,
@@ -122,7 +129,7 @@ impl Av2Segment {
             b.scope_indexed(f.feature, index as u32, |b| {
                 *enabled = b.bit(f.feature_enabled)?;
                 if *enabled && index == SEG_LVL_ALT_Q {
-                    feature_value = b.su(f.feature_value, ALT_Q_SIGNED_BITS)? as i16;
+                    feature_value = b.su(f.feature_value, Self::ALT_Q_SIGNED_BITS)? as i16;
                 }
                 Ok::<_, crate::errors::Av2CodecError>(())
             })?;
@@ -155,6 +162,14 @@ pub struct Av2SequenceSegmentConfig {
 }
 
 impl Av2SequenceSegmentConfig {
+    pub(crate) const fn max_segments(&self) -> usize {
+        if self.enable_ext_seg {
+            EXTENDED_SEGMENTS
+        } else {
+            STANDARD_SEGMENTS
+        }
+    }
+
     pub(super) fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
         let f = Self::F;
         let enable_ext_seg = b.bit(f.enable_ext_seg)?;
@@ -254,7 +269,7 @@ pub struct Av2RestorationTools {
 }
 
 impl Av2RestorationTools {
-    pub(super) fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
+    fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
         let f = Self::F;
         let luma_pc_wiener_disabled = b.bit(f.luma_pc_wiener_disabled)?;
         let luma_nonsep_disabled = b.bit(f.luma_nonsep_disabled)?;

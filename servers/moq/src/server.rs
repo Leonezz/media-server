@@ -424,6 +424,7 @@ impl PreparedMoqServer {
                         };
 
                         let task = MoqSessionTask::new(
+                            permit,
                             now,
                             ch,
                             src_addr,
@@ -441,10 +442,7 @@ impl PreparedMoqServer {
                             self.server.obs_hub.clone(),
                             router.map(|r| r.register(src_addr)),
                         );
-                        let task = tasks.spawn(async move {
-                            let _permit = permit;
-                            task.run().await;
-                        });
+                        let task = tasks.spawn(task.into_task());
                         sessions.insert(
                             ch,
                             SessionRoute {

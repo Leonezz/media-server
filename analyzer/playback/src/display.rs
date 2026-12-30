@@ -145,7 +145,7 @@ impl DisplayCursor {
         }
         let index = session.presentation();
         let mut displays = index.displays_for_record(record);
-        if index.has_display(record) == Some(false)
+        if !index.allows_record_preview(record)
             || displays.next().is_some_and(|d| d.target.is_err())
             || displays.next().is_some()
         {

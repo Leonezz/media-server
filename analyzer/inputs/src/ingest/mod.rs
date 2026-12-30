@@ -37,11 +37,84 @@ pub use rtp::{RtpConflict, RtpObservation, RtpUpdate};
 pub mod signaling;
 pub(crate) mod vp;
 
+/// A single video sample cannot reconstruct a separate alpha plane.
+/// An incomplete association also precludes an opaque fallback.
+pub fn requires_separate_alpha(session: &crate::AnalysisSession, id: crate::TrackId) -> bool {
+    use self::{matroska::MatroskaSession, mp4::MovieInventory};
+    session.mp4_av2_alpha(id).is_some()
+        || session
+            .matroska_track(id)
+            .is_some_and(matroska::separate_alpha)
+}
+
+/// AV2-ISOBMFF §3.2.3 applies sample-entry properties to the direct
+/// layer. Resolve its physical X/M numbers in the presentation sample,
+/// which may predate both a renumbering and the sample that released it.
+fn av2_direct_description<'a>(
+    session: &'a crate::AnalysisSession,
+    output: &elementary::FrameAssembly,
+) -> Option<&'a mp4::Mp4Description> {
+    use self::mp4::MovieInventory;
+    let elementary::FrameSyntax::Av2 { header, .. } = output.syntax else {
+        return None;
+    };
+    let direct = session.mp4_record(output.record)?.av2_direct_layer?;
+    if (header.xlayer_id(), header.mlayer_id()) != direct {
+        return None;
+    }
+    session.mp4_description(output.record)
+}
+
+pub fn av2_container_color(
+    session: &crate::AnalysisSession,
+    output: &elementary::FrameAssembly,
+) -> Option<crate::VideoColor> {
+    av2_direct_description(session, output)?.color
+}
+
+/// Keep raw components available without interpreting depth or segmentation
+/// data as a colour texture. Monochrome auxiliary images remain viewable.
+pub fn av2_allows_colour_preview(
+    session: &crate::AnalysisSession,
+    output: &elementary::FrameAssembly,
+) -> bool {
+    use analyzer_core::presentation::AuxiliaryPlane;
+    use codec_av2::seq::Av2ChromaFormat;
+    let elementary::FrameSyntax::Av2 {
+        auxiliary_plane,
+        chroma_format,
+        ..
+    } = output.syntax
+    else {
+        return false;
+    };
+    if auxiliary_plane == Some(AuxiliaryPlane::Conflicting) {
+        return false;
+    }
+    // An LCR can describe another layer beyond the direct pixi, or an
+    // elementary stream with no container declaration at all.
+    if matches!(
+        auxiliary_plane,
+        Some(AuxiliaryPlane::Depth | AuxiliaryPlane::Segmentation)
+    ) && chroma_format != Av2ChromaFormat::Monochrome
+    {
+        return false;
+    }
+    let pixi = av2_direct_description(session, output).and_then(mp4::Mp4Description::av2_pixels);
+    mp4_adapter::track::av2_allows_colour_preview(pixi)
+        || pixi
+            .and_then(mp4::direct_auxiliary)
+            .is_some_and(|plane| Some(plane) == auxiliary_plane)
+}
+
 /// Colour information belongs to the sample's actual description, even
 /// when another description of its track is now active.
 pub fn video_color(session: &crate::AnalysisSession, id: FrameId) -> Option<crate::VideoColor> {
     use self::matroska::MatroskaSession;
     use self::mp4::MovieInventory;
+    if session.frame(id)?.codec == crate::codecs::AV2 {
+        return av2_container_color(session, elementary::output_for_record(session, id)?);
+    }
     if let Some(desc) = session.mp4_description(id) {
         return desc.color;
     }
@@ -99,13 +172,23 @@ pub struct ContainerConfigs {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum RecordOutput {
+    #[default]
+    Unchanged,
+    /// Preserve coded displays for inspection but hide the block during playback.
+    Suppress,
+    /// The composition time of the sample is absent from the movie timeline.
+    ExcludeClock,
+    /// A suppressed physical observation with neither decoding nor presentation time.
+    Untimed,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct RecordMetadata {
     pub binding: Option<crate::SampleBinding>,
     pub description: Option<crate::SampleDescription>,
     pub sample: bool,
-    pub suppress_output: bool,
-    /// A physical observation without a media clock or presentation time.
-    pub untimed: bool,
+    pub output: RecordOutput,
     pub decode_us: Option<i64>,
 }
 

@@ -62,15 +62,28 @@ impl GuideStrip {
                 }
                 if tab.video_focus.comparison.is_none()
                     && tab.video_focus.graph.is_none()
-                    && store
+                    && let Some(map) = store
                         .active_decode_state()
                         .and_then(DecodeState::frame)
-                        .is_some_and(|f| {
-                            f.blocks.as_ref().is_some_and(|m| m.motion_grid().is_some())
-                        })
-                    && let Some(note) = overlay_note(overlay)
+                        .and_then(|f| f.blocks.as_ref())
                 {
-                    return Some(note);
+                    if map.av2_blocks().is_some() {
+                        let hint = match overlay {
+                            BlockOverlay::Grid => t!("video_av2_grid_hint"),
+                            BlockOverlay::Motion => t!("video_av2_motion_hint"),
+                            BlockOverlay::Qp => t!("video_av2_qindex_hint"),
+                            BlockOverlay::Prediction => t!("video_av2_prediction_hint"),
+                            BlockOverlay::Off | BlockOverlay::References => {
+                                t!("video_av2_pin_help")
+                            }
+                        };
+                        return Some(note(t!("guide_pixels"), hint));
+                    }
+                    if map.motion_grid().is_some()
+                        && let Some(note) = overlay_note(overlay)
+                    {
+                        return Some(note);
+                    }
                 }
             }
         }

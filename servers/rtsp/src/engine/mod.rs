@@ -35,7 +35,7 @@ use media::RtspTrackState;
 use setup::InterleavedChannels;
 pub use setup::{
     MulticastSetupParams, RtspSetupCommit, RtspSetupPlan, StagedSetup, build_describe_sdp,
-    build_describe_sdp_with_options,
+    build_describe_sdp_with_options, build_describe_sdp_with_vvc_mode,
 };
 
 pub(crate) const SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -159,6 +159,7 @@ pub struct RtspServerEngine {
     waiting_for_video_keyframe: bool,
     pending_request_at: Option<Instant>,
     tracks: Vec<RtspTrackState>,
+    interleave: rtp_adapter::engine::RtpAvInterleave<()>,
     record_sync: record::RecordSync,
     interleaved_channels: InterleavedChannels,
     unknown_channels: yams_diagnostics::FailureCount,
@@ -204,6 +205,7 @@ impl RtspServerEngine {
             waiting_for_video_keyframe: false,
             pending_request_at: None,
             tracks: Vec::new(),
+            interleave: Default::default(),
             record_sync: record::RecordSync::default(),
             interleaved_channels: InterleavedChannels::default(),
             unknown_channels: Default::default(),
@@ -307,6 +309,7 @@ impl RtspServerEngine {
         self.cname = local_cname();
         self.pending_samples.clear();
         self.tracks.clear();
+        self.interleave = Default::default();
         self.record_sync = record::RecordSync::default();
         self.interleaved_channels = InterleavedChannels::default();
         self.session_id = None;

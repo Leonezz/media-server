@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use mpegts_adapter::MpegTsMuxPlan;
 use srt_formats::KmKeyLen;
 use srt_proto::{DEFAULT_SRT_LATENCY_MS, Passphrase};
 
@@ -22,6 +23,8 @@ pub struct SrtServerConfig {
     pub max_sessions: usize,
     pub idle_timeout: Duration,
     pub tlpktdrop: bool,
+    /// MPEG-TS output layout for playback. Publications use their incoming PMT.
+    pub egress_mux: MpegTsMuxPlan,
 }
 
 impl fmt::Debug for SrtServerConfig {
@@ -38,6 +41,7 @@ impl fmt::Debug for SrtServerConfig {
             .field("max_sessions", &self.max_sessions)
             .field("idle_timeout", &self.idle_timeout)
             .field("tlpktdrop", &self.tlpktdrop)
+            .field("egress_mux", &self.egress_mux)
             .finish()
     }
 }
@@ -56,6 +60,7 @@ impl Default for SrtServerConfig {
             max_sessions: 256,
             idle_timeout: Duration::from_secs(5),
             tlpktdrop: true,
+            egress_mux: MpegTsMuxPlan::default(),
         }
     }
 }

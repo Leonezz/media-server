@@ -46,6 +46,7 @@ fn interleaved_avc_aac_file(last_audio_ticks: u32) -> Vec<u8> {
     let v_track = TrackBox {
         tkhd: TrackHeaderBox::default_video(1, 640, 360, 200),
         tref: None,
+        trgr: None,
         edts: Some(EditBox {
             elst: Some(EditListBox {
                 full_header: FullBoxHeader::new(0, 0),
@@ -129,6 +130,7 @@ fn interleaved_avc_aac_file(last_audio_ticks: u32) -> Vec<u8> {
     let a_track = TrackBox {
         tkhd: TrackHeaderBox::default_audio(2, 200),
         tref: None,
+        trgr: None,
         edts: None,
         mdia: MediaBox {
             mdhd: MediaHeaderBox {
@@ -382,6 +384,7 @@ fn hevc_and_opus_demux_and_empty_stss_defaults_to_sync() {
                     TrackBox {
                         tkhd: TrackHeaderBox::default_video(1, 640, 360, 100),
                         tref: None,
+                        trgr: None,
                         edts: None,
                         mdia: MediaBox {
                             mdhd: MediaHeaderBox::default(),
@@ -441,6 +444,7 @@ fn hevc_and_opus_demux_and_empty_stss_defaults_to_sync() {
                     TrackBox {
                         tkhd: TrackHeaderBox::default_audio(2, 100),
                         tref: None,
+                        trgr: None,
                         edts: None,
                         mdia: MediaBox {
                             mdhd: MediaHeaderBox {

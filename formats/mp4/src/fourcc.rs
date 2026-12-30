@@ -74,6 +74,7 @@ impl FourCC {
     pub const TRAK: Self = Self(*b"trak");
     pub const TKHD: Self = Self(*b"tkhd");
     pub const TREF: Self = Self(*b"tref");
+    pub const TRGR: Self = Self(*b"trgr");
     pub const EDTS: Self = Self(*b"edts");
     pub const ELST: Self = Self(*b"elst");
     pub const MDIA: Self = Self(*b"mdia");
@@ -114,11 +115,19 @@ impl FourCC {
 
     // Track reference types & sample grouping types
     pub const CDSC: Self = Self(*b"cdsc");
+    pub const AUXL: Self = Self(*b"auxl");
+    pub const MSRC: Self = Self(*b"msrc");
+    pub const STER: Self = Self(*b"ster");
     pub const SYNC: Self = Self(*b"sync");
     pub const DPND: Self = Self(*b"dpnd");
     pub const SUBT: Self = Self(*b"subt");
     pub const ROLL: Self = Self(*b"roll");
+    /// Stream access point sample group.
+    pub const SAP: Self = Self(*b"sap ");
     pub const ESGH: Self = Self(*b"esgh");
+    pub const PASR: Self = Self(*b"pasr");
+    pub const CASG: Self = Self(*b"casg");
+    pub const ILCE: Self = Self(*b"ilce");
 
     // Sample table boxes
     pub const STSD: Self = Self(*b"stsd");
@@ -132,6 +141,7 @@ impl FourCC {
     pub const STSS: Self = Self(*b"stss");
     pub const SDTP: Self = Self(*b"sdtp");
     pub const SBGP: Self = Self(*b"sbgp");
+    pub const CSGP: Self = Self(*b"csgp");
     pub const SGPD: Self = Self(*b"sgpd");
 
     // Sample entry formats
@@ -217,6 +227,7 @@ impl FourCC {
 
     // Handler types
     pub const VIDE: Self = Self(*b"vide");
+    pub const AUXV: Self = Self(*b"auxv");
     pub const SOUN: Self = Self(*b"soun");
     pub const HINT: Self = Self(*b"hint");
     pub const META: Self = Self(*b"meta");
@@ -231,6 +242,7 @@ impl FourCC {
     pub const MP41: Self = Self(*b"mp41");
     pub const MP42: Self = Self(*b"mp42");
     pub const CMFC: Self = Self(*b"cmfc");
+    pub const CMF2: Self = Self(*b"cmf2");
     pub const CMFF: Self = Self(*b"cmff");
     pub const CMFL: Self = Self(*b"cmfl");
     pub const CMFS: Self = Self(*b"cmfs");

@@ -73,7 +73,7 @@ mod media {
     #[derive(Debug, Clone, Default)]
     pub(crate) struct FramePackets {
         pub(crate) timestamp_ns: u64,
-        origin_ns: Option<u64>,
+        pub(crate) origin_ns: Option<u64>,
         pending: Vec<RtpTrivialPacket>,
     }
 
@@ -100,6 +100,10 @@ mod media {
 
         pub(crate) fn build(&mut self) -> Vec<RtpTrivialPacket> {
             std::mem::take(&mut self.pending)
+        }
+
+        pub(crate) fn is_empty(&self) -> bool {
+            self.pending.is_empty()
         }
     }
 
@@ -256,8 +260,9 @@ mod media {
         fn discard_unbuilt(&mut self) {}
         /// A built sample was abandoned before its last packet was handed off.
         /// Invalidate assumptions about the receiver's cached in-band state.
-        /// Sequence numbers of already handed-off packets remain committed.
-        fn discard_built(&mut self) {}
+        /// `handed_off` is the cumulative packet count across batches.
+        /// Zero means the entire sample can still be rolled back.
+        fn discard_built(&mut self, _handed_off: usize) {}
     }
 }
 

@@ -65,6 +65,8 @@ pub struct TimelineModel {
 struct TrackTail {
     previous_pts: Option<i64>,
     pending_dts: Option<(usize, i64)>,
+    /// A real picture can be inspected even if the file has no clock.
+    first_untimed_picture: Option<FrameId>,
 }
 
 impl TimelineItem {
@@ -125,6 +127,10 @@ pub fn build_timeline_model(session: &AnalysisSession) -> TimelineModel {
 }
 
 impl TimelineModel {
+    pub(crate) fn first_untimed_picture(&self, id: TrackId) -> Option<FrameId> {
+        self.tracks.get(&id)?.first_untimed_picture
+    }
+
     /// The caller has verified that the existing rows are an unchanged prefix.
     pub(crate) fn append(&mut self, session: &AnalysisSession) {
         let frames_seen = self.frame_items.len();
@@ -149,16 +155,27 @@ impl TimelineModel {
             FrameKind::VideoKey | FrameKind::VideoDelta | FrameKind::Audio
         );
         let time = media.then(|| session.frame_time(frame.id)).flatten();
+        if track.first_untimed_picture.is_none()
+            && time.is_none()
+            && matches!(frame.kind, FrameKind::VideoKey | FrameKind::VideoDelta)
+        {
+            let graph = session.presentation();
+            if graph.has_display(frame.id) != Some(false)
+                && (graph
+                    .displays_for_record(frame.id)
+                    .any(|e| e.target.is_ok())
+                    || graph.sole_reconstruction(frame.id).is_some())
+            {
+                track.first_untimed_picture = Some(frame.id);
+            }
+        }
         let duration_us = time.and_then(|_| super::presentation::declared_duration(session, frame));
         // A hidden reconstruction still has a source timestamp in the
         // record strip, but it occupies no position in the display lane.
-        let pts = time.map(|t| {
-            if session.presentation().has_display(frame.id) == Some(false) {
-                t.micros()
-            } else {
-                self.presentation.push(session, frame, t, duration_us)
-            }
-        });
+        let pts = time.map(|t| t.micros());
+        if media {
+            self.presentation.push(session, frame, time, duration_us);
+        }
         // In FLV only, the next media DTS on the same track can finalize an
         // otherwise unknown duration. Metadata never closes a sample.
         if session.format.layout() == analyzer_core::RecordLayout::Tags && media {

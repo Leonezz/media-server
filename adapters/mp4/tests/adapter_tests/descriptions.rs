@@ -442,7 +442,7 @@ fn description_fragment(seq: u32, index: Option<u32>, video: &[u8], with_tfdt: b
     fragment_with_payloads(seq, index, video, &[0x21, 0x10, 0x04, 0x60], with_tfdt)
 }
 
-fn fragment_with_payloads(
+pub(super) fn fragment_with_payloads(
     seq: u32,
     index: Option<u32>,
     video: &[u8],
@@ -569,7 +569,7 @@ fn interpreted_parameters_follow_the_committed_description_and_picture_boundary(
 
     let (_, raw) = extract_top_level_boxes(&avc3_description_init()).remove(1);
     let movie = MovieBox::decode_exact(raw.clone()).unwrap();
-    let (mut reader, _) = SampleInterpreter::new(&movie, &movie.tracks[0], &raw, 8);
+    let (mut reader, _) = SampleInterpreter::new(&movie, &movie.tracks[0], &raw, 8, 0);
     let interpret = |reader: &mut SampleInterpreter, index: u32, bytes: &[u8]| {
         let size = bytes.len() as u32;
         reader.interpret(
@@ -896,7 +896,9 @@ fn check_fragmented_readers(wire: &[u8], channels: u8, expected: &[String]) {
     check(&frames);
 }
 
-fn essential_groups(default_index: u32) -> Vec<mp4_formats::boxes::SampleGroupDescriptionBox> {
+pub(super) fn essential_groups(
+    default_index: u32,
+) -> Vec<mp4_formats::boxes::SampleGroupDescriptionBox> {
     use mp4_formats::boxes::SampleGroupDescriptionBox;
     [
         b"\x03\0\0\0esgh\0\0\0\x08\0\0\0\x01\0\0\0\x01\0\0\0\x01extn".as_slice(),
@@ -923,7 +925,7 @@ fn essential_groups_keep_track_metadata_but_prevent_selection_and_interpretation
     });
     let (_, raw) = extract_top_level_boxes(&init).remove(1);
     let movie = MovieBox::decode_exact(raw.clone()).unwrap();
-    let (reader, failures) = SampleInterpreter::new(&movie, &movie.tracks[0], &raw, 8);
+    let (reader, failures) = SampleInterpreter::new(&movie, &movie.tracks[0], &raw, 8, 0);
     assert!(reader.initial_configuration().is_none());
     assert!(reader.description(1).is_none() && reader.description(2).is_none());
     assert!(failures.iter().all(|failure| matches!(

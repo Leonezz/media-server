@@ -1,4 +1,4 @@
-//! Code points common to the H.264 and H.265 Annex E usability information.
+//! Usability information code points for H.264, H.265 and H.274.
 
 /// Sample aspect ratio indicator in AVC and HEVC VUI parameters.
 #[repr(u8)]
@@ -52,6 +52,34 @@ pub enum AspectRatioIdc {
     /// The following sar_width and sar_height specify the sample aspect ratio.
     #[inspect(label = "Extended_SAR")]
     ExtendedSAR = 255,
+}
+
+impl AspectRatioIdc {
+    /// Horizontal and vertical luma sample size, in the same arbitrary
+    /// units (Table E-1 and H.274 §§7.3, 8.17.2). A reserved code or
+    /// a zero extended dimension does not imply square samples.
+    pub fn sample_size(self, extended: Option<(u16, u16)>) -> Option<(u16, u16)> {
+        Some(match self {
+            Self::Unspecified | Self::Reserved(_) => return None,
+            Self::Square => (1, 1),
+            Self::Ratio12_11 => (12, 11),
+            Self::Ratio10_11 => (10, 11),
+            Self::Ratio16_11 => (16, 11),
+            Self::Ratio40_33 => (40, 33),
+            Self::Ratio24_11 => (24, 11),
+            Self::Ratio20_11 => (20, 11),
+            Self::Ratio32_11 => (32, 11),
+            Self::Ratio80_33 => (80, 33),
+            Self::Ratio18_11 => (18, 11),
+            Self::Ratio15_11 => (15, 11),
+            Self::Ratio64_33 => (64, 33),
+            Self::Ratio160_99 => (160, 99),
+            Self::Ratio4_3 => (4, 3),
+            Self::Ratio3_2 => (3, 2),
+            Self::Ratio2_1 => (2, 1),
+            Self::ExtendedSAR => return extended.filter(|&(w, h)| w != 0 && h != 0),
+        })
+    }
 }
 
 impl From<u8> for AspectRatioIdc {
@@ -191,10 +219,94 @@ pub enum ChromaSampleLocType {
     Bottom = 5,
 }
 
+/// H.274 V4 Figure 1 shares the six sample locations of AVC and HEVC.
+/// H.274 §7.3 also assigns code 6, including in NNPFC output (§8.28).
+pub struct H274ChromaSampleLocType;
+
+impl wire_codec::InspectValues for H274ChromaSampleLocType {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
+
+        const LOCATIONS: &[ValueInfo] = ChromaSampleLocType::TABLE.entries();
+        const ENTRIES: &[ValueInfo] = &[
+            LOCATIONS[0],
+            LOCATIONS[1],
+            LOCATIONS[2],
+            LOCATIONS[3],
+            LOCATIONS[4],
+            LOCATIONS[5],
+            ValueInfo {
+                key: ValueKey::Exact(6),
+                label: "Unspecified",
+                summary: Some("Chroma sample location is unknown or unspecified."),
+                status: ValueStatus::Unspecified,
+                refs: &[],
+            },
+        ];
+        static TABLE: ValueTable = ValueTable::new(
+            "h274.chroma_sample_loc_type",
+            &[
+                media_standards::H274_V4.reference(RefRole::ValueTable, Some("Figure 1")),
+                media_standards::H274_V4.reference(RefRole::ValueTable, Some("7.3")),
+            ],
+            ENTRIES,
+        );
+        &TABLE
+    };
+}
+
+#[test]
+fn h274_adds_an_unspecified_chroma_location() {
+    use wire_codec::{InspectValues, ValueStatus};
+    let h274 = H274ChromaSampleLocType::TABLE;
+    assert_eq!(&h274.entries()[..6], ChromaSampleLocType::TABLE.entries());
+    assert_eq!(h274.lookup(6).unwrap().status, ValueStatus::Unspecified);
+    assert!(h274.lookup(7).is_none());
+    assert!(ChromaSampleLocType::TABLE.lookup(6).is_none());
+}
+
 #[test]
 fn aspect_ratio_idc_five_signals_40_by_33() {
     assert_eq!(AspectRatioIdc::from(5), AspectRatioIdc::Ratio40_33);
     assert_eq!(u8::from(AspectRatioIdc::Ratio40_33), 5);
+}
+
+#[test]
+fn sample_size_distinguishes_extended_unspecified_and_square_samples() {
+    let sizes = [
+        (1, 1),
+        (12, 11),
+        (10, 11),
+        (16, 11),
+        (40, 33),
+        (24, 11),
+        (20, 11),
+        (32, 11),
+        (80, 33),
+        (18, 11),
+        (15, 11),
+        (64, 33),
+        (160, 99),
+        (4, 3),
+        (3, 2),
+        (2, 1),
+    ];
+    for code in 0..u8::MAX {
+        let expected = (usize::from(code))
+            .checked_sub(1)
+            .and_then(|i| sizes.get(i).copied());
+        assert_eq!(
+            AspectRatioIdc::from(code).sample_size(Some((5, 9))),
+            expected
+        );
+    }
+    for extended in [None, Some((0, 1)), Some((1, 0)), Some((0, 0))] {
+        assert_eq!(AspectRatioIdc::ExtendedSAR.sample_size(extended), None);
+    }
+    assert_eq!(
+        AspectRatioIdc::ExtendedSAR.sample_size(Some((5, 9))),
+        Some((5, 9))
+    );
 }
 
 #[test]

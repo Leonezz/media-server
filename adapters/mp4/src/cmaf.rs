@@ -14,7 +14,11 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use codec_common::audio::AudioConfig;
 use media_core::MediaFrame;
-use mp4_formats::{boxes::EventMessageBox, fourcc::FourCC, header::encode_box};
+use mp4_formats::{
+    boxes::{Av2SampleEntryKind, EventMessageBox},
+    fourcc::FourCC,
+    header::encode_box,
+};
 
 use crate::{
     cenc::{CencInitMetadata, CencProtectionConfig},
@@ -32,6 +36,9 @@ use planner::Cut;
 pub struct CmafSegmenterConfig {
     pub expect_video: bool,
     pub expect_audio: bool,
+    /// AV2-ISOBMFF §§3.2.1, 4. The default av02 puts the sequence header
+    /// in av2C. Select au02 for in-band updates within a fixed CMAF track.
+    pub av2_entry: Av2SampleEntryKind,
     /// Minimum segment duration before cutting on the next video IDR keyframe.
     pub min_segment_duration_ns: u64,
     /// Target segment duration used for audio-only streams (or when splitting segments).
@@ -53,6 +60,7 @@ impl Default for CmafSegmenterConfig {
         Self {
             expect_video: true,
             expect_audio: true,
+            av2_entry: Av2SampleEntryKind::Av02,
             min_segment_duration_ns: 500_000_000,
             target_segment_duration_ns: 2_000_000_000,
             part_target_duration_ns: 250_000_000,
@@ -250,7 +258,7 @@ impl CmafSegmenter {
                     max_bytes: config.max_pending_bytes,
                 },
                 config.max_segment_bytes,
-                InitKind::Segmented(profile),
+                InitKind::Segmented(profile, config.av2_entry),
             ),
             msn: 0,
             segment: OpenSegment::default(),
@@ -310,9 +318,22 @@ impl CmafSegmenter {
             .as_ref()
             .map(CencProtectionConfig::init_metadata)
             .transpose()?;
+        // AV2 needs a resolved declaration at its first accepted access point.
+        // For other codecs, an unavailable value suppresses the entire CODECS
+        // attribute through codecs_attr(), without losing the media itself.
+        let video_codec_rfc6381 = video.and_then(|cfg| rfc6381_codec_string(&cfg.entry));
+        if video_codec_rfc6381.is_none()
+            && let Some(cfg) = video
+            && Av2SampleEntryKind::from_fourcc(cfg.entry.format()).is_some()
+        {
+            return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                "no unambiguous manifest declaration for {}",
+                cfg.entry.format()
+            )));
+        }
         events.push(CmafEvent::Init(CmafInitSegment {
             bytes,
-            video_codec_rfc6381: video.and_then(|cfg| rfc6381_codec_string(&cfg.entry)),
+            video_codec_rfc6381,
             audio_codec_rfc6381: audio.and_then(|cfg| rfc6381_codec_string(&cfg.entry)),
             audio_config: audio.map(|cfg| Arc::clone(&cfg.config)),
             video_dimensions: video.map(|cfg| (cfg.width, cfg.height)),
@@ -491,7 +512,7 @@ impl CmafSegmenter {
                 if cut == (Cut::Segment { gap: true }) && !next.sample.gap_before {
                     next.sample.gap_before = true;
                     if let Track::Video { cadence, .. } = &mut next.track {
-                        *cadence = self.mux.video_cadence;
+                        cadence.keep_rate_from(self.mux.video_cadence);
                         cadence.last_ns = Some(next.sample.dts_ns);
                     }
                 }
@@ -516,6 +537,11 @@ impl CmafSegmenter {
 
     /// Explicit EOF drains any available track, even when its peer never arrived.
     pub fn finish(&mut self) -> Mp4AdapterResult<Vec<CmafEvent>> {
+        if self.mux.waiting_for_av2() {
+            return Err(Mp4AdapterError::InvalidFragment(
+                "AV2 presentation ended before its first closed sample".into(),
+            ));
+        }
         let mut events = Vec::new();
         let mut pending_init = None;
         self.ensure_init(&mut pending_init, &mut events)?;

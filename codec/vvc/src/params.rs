@@ -4,8 +4,8 @@
 use crate::{VvcCodecError, VvcCodecResult, VvcLayerId, VvcProfileTierLevel};
 use wire_codec::{BitCursor, FieldSpec, InspectLabel, WireSchema};
 
-const MAX_TEMPORAL_ID: u8 = 6;
-const SPS_VPS_ID_BITS: u32 = 4;
+pub(crate) const MAX_TEMPORAL_ID: u8 = 6;
+pub(crate) const SPS_VPS_ID_BITS: u32 = 4;
 const PPS_ID_BITS: u32 = 6;
 pub(crate) const MAX_PPS_ID: u8 = (1 << PPS_ID_BITS) - 1;
 const MIN_DIMENSION_MULTIPLE: u64 = 8;
@@ -132,6 +132,17 @@ pub enum VvcChromaFormat {
 }
 
 impl VvcChromaFormat {
+    pub(crate) fn decode(b: &mut impl BitCursor, field: FieldSpec) -> VvcCodecResult<Self> {
+        b.try_map_bits(field, 2, |v| {
+            Ok(match v {
+                0 => Self::Monochrome,
+                1 => Self::Yuv420,
+                2 => Self::Yuv422,
+                _ => Self::Yuv444,
+            })
+        })
+    }
+
     pub(crate) fn units(self) -> (u32, u32) {
         match self {
             Self::Monochrome | Self::Yuv444 => (1, 1),
@@ -212,7 +223,7 @@ pub(crate) fn conformance_offsets(
     Ok([left, right, top, bottom])
 }
 
-/// Fields immediately following an absent subpicture table.
+/// Sample format following the optional subpicture table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "sps_sample_format", spec = media_standards::H266_V4, syntax = "7.3.2.4", semantics = "7.4.3.4")]
 pub struct VvcSampleFormat {
@@ -231,10 +242,12 @@ pub struct VvcSampleFormat {
 }
 
 impl VvcSampleFormat {
-    fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
+    pub(crate) const MAX_BIT_DEPTH: u8 = 16;
+
+    pub(crate) fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
         let f = &Self::F;
         Ok(Self {
-            sps_bitdepth_minus8: bounded_ue(b, f.sps_bitdepth_minus8, 8)?,
+            sps_bitdepth_minus8: bounded_ue(b, f.sps_bitdepth_minus8, Self::MAX_BIT_DEPTH - 8)?,
             sps_entropy_coding_sync_enabled_flag: b.bit(f.sps_entropy_coding_sync_enabled_flag)?,
             sps_entry_point_offsets_present_flag: b.bit(f.sps_entry_point_offsets_present_flag)?,
             sps_log2_max_pic_order_cnt_lsb_minus4: bounded_bits(
@@ -305,8 +318,8 @@ pub struct VvcSpsPrefix {
     pub sps_pic_height_max_in_luma_samples: u32,
     #[wire(skip)]
     pub conformance_window: Option<VvcSpsWindow>,
-    /// None when sps_subpic_info_present_flag is set. Do not guess a bit depth
-    /// across an unparsed subpicture grid.
+    /// The context-free prefix stops before an optional subpicture grid.
+    /// The complete SPS resolves the sample format after decoding that grid.
     #[wire(skip)]
     pub sample_format: Option<VvcSampleFormat>,
 }
@@ -319,14 +332,7 @@ impl VvcSpsPrefix {
             b.u8_bits(f.sps_video_parameter_set_id, SPS_VPS_ID_BITS)?;
         let sps_max_sublayers_minus1 =
             bounded_bits(b, f.sps_max_sublayers_minus1, 3, MAX_TEMPORAL_ID)?;
-        let sps_chroma_format_idc = b.try_map_bits(f.sps_chroma_format_idc, 2, |v| {
-            Ok::<_, VvcCodecError>(match v {
-                0 => VvcChromaFormat::Monochrome,
-                1 => VvcChromaFormat::Yuv420,
-                2 => VvcChromaFormat::Yuv422,
-                _ => VvcChromaFormat::Yuv444,
-            })
-        })?;
+        let sps_chroma_format_idc = VvcChromaFormat::decode(b, f.sps_chroma_format_idc)?;
         let sps_log2_ctu_size_minus5 = bounded_bits(b, f.sps_log2_ctu_size_minus5, 2, 2)?;
         let has_ptl = b.try_map_bit(f.sps_ptl_dpb_hrd_params_present_flag, |v| {
             if !v && sps_video_parameter_set_id == 0 {
@@ -403,10 +409,15 @@ pub struct VvcPpsPrefix {
     /// Coded height in luma samples of pictures using this PPS.
     #[wire(domain = Numeric)]
     pub pps_pic_height_in_luma_samples: u32,
+    // End of the prefix relative to its RBSP origin. Both dimensions use
+    // canonical ue(v), so equal prefixes have the same length even with EPBs.
+    #[wire(skip)]
+    pub(crate) prefix_bits: u32,
 }
 
 impl VvcPpsPrefix {
-    pub(crate) fn decode(b: &mut impl BitCursor) -> VvcCodecResult<Self> {
+    pub(crate) fn decode(b: &mut impl wire_codec::RbspByteCursor) -> VvcCodecResult<Self> {
+        let start = b.rbsp_position();
         let f = &Self::F;
         Ok(Self {
             pps_pic_parameter_set_id: b.u8_bits(f.pps_pic_parameter_set_id, PPS_ID_BITS)?,
@@ -414,6 +425,7 @@ impl VvcPpsPrefix {
             pps_mixed_nalu_types_in_pic_flag: b.bit(f.pps_mixed_nalu_types_in_pic_flag)?,
             pps_pic_width_in_luma_samples: dimension(b, f.pps_pic_width_in_luma_samples)?,
             pps_pic_height_in_luma_samples: dimension(b, f.pps_pic_height_in_luma_samples)?,
+            prefix_bits: b.rbsp_position() - start,
         })
     }
 }

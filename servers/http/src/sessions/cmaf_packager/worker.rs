@@ -372,7 +372,7 @@ async fn drive_packager(
             }
             msg = subscription.recv() => {
                 match msg {
-                    Ok(Some(frame)) if check_late_video && profile.rejects_video_frame(&frame) => {
+                    Ok(Some(frame)) if check_late_video && profile.rejects_late_video(&frame) => {
                         handle.set_failed(TerminalReason::NoCompatibleTracks);
                         guard.exit = PackagerExit::Failed("no_compatible_tracks");
                         break;

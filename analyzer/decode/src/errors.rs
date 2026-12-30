@@ -24,7 +24,9 @@ pub(crate) enum VideoIssue {
     Corrupted,
     #[error("Error propagated from a damaged reference in GOP #{0}")]
     Propagated(u32),
-    #[error("Preview requires a separate alpha bitstream. Bitstream inspection is available.")]
+    #[error(
+        "Preview requires a compatible alpha sample for the selected picture. Bitstream inspection is available."
+    )]
     SeparateAlpha,
     #[error("No picture decoder for {codec} {kind}. Bitstream inspection is available.")]
     Unsupported { codec: String, kind: &'static str },
@@ -49,6 +51,15 @@ pub(crate) enum VideoIssue {
     #[context(from = codec_av1::decode::DecodeError)]
     #[error("{}", av1_failure(.0).1)]
     Av1,
+    #[context(from = codec_av2::decode::DecodeError)]
+    #[error("{}", av2_failure(.0).1)]
+    Av2,
+    #[context(from = codec_vvc::decode::DecodeError)]
+    #[error("Could not reconstruct VVC picture")]
+    Vvc,
+    #[context(from = codec_vvc::decode::HashError)]
+    #[error("Invalid VVC decoded picture hash declaration")]
+    VvcHash,
     #[context(from = codec_vp9::decode::DecodeError)]
     #[error("{}", vp9_failure(.0).1)]
     Vp9,
@@ -102,6 +113,13 @@ impl VideoIssue {
                 Some(error) => error,
                 None => &"Video reference index unavailable",
             },
+            VideoIssue::Vvc(source) => {
+                use codec_vvc::decode::DecodeError;
+                match find_source::<DecodeError>(source) {
+                    Some(error @ (DecodeError::Limit | DecodeError::Unsupported(_))) => error,
+                    _ => self,
+                }
+            }
             VideoIssue::Hevc(source) => {
                 match find_source::<codec_hevc::decode::DecodeError>(source) {
                     Some(error @ codec_hevc::decode::DecodeError::MissingCtu(_)) => error,
@@ -183,6 +201,12 @@ impl Diagnostic for VideoIssue {
             Self::Missing(_) => reason!("video.missing_dependency"),
             Self::VpConfig(_) => reason!("vp.config"),
             Self::Av1(source) => reason!(av1_failure(source).0),
+            Self::Av2(source) => reason!(av2_failure(source).0),
+            Self::Vvc(source) => match find_source::<codec_vvc::decode::DecodeError>(source) {
+                Some(codec_vvc::decode::DecodeError::Limit) => reason!("vvc.limit"),
+                _ => reason!("vvc.decoder"),
+            },
+            Self::VvcHash(_) => reason!("vvc.hash_invalid"),
             Self::Vp9(source) => reason!(vp9_failure(source).0),
             Self::Vp8(source) => reason!(vp8_failure(source).0),
             Self::HevcSuffix(source) => source.diagnostic_or("hevc.suffix"),
@@ -247,6 +271,17 @@ fn av1_failure(source: &ContextError) -> (&'static str, &'static str) {
             ("video.cancelled", "Video seek cancelled")
         }
         _ => ("av1.decoder", "Invalid AV1 picture data"),
+    }
+}
+
+fn av2_failure(source: &ContextError) -> (&'static str, &'static str) {
+    use codec_av2::decode::DecodeError;
+    match find_source::<DecodeError>(source) {
+        Some(DecodeError::RawHashMismatch) => (
+            "picture_hash.mismatch",
+            "AV2 reconstruction does not match the raw picture MD5",
+        ),
+        _ => ("av2.decoder", "Could not reconstruct AV2 picture"),
     }
 }
 

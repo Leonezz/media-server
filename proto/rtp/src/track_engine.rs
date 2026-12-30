@@ -395,14 +395,23 @@ impl RtpTrackEngine {
         self.receive_primary(now, packet, packet.encoded_len());
     }
 
+    /// Decode using this track's negotiated RTCP validation mode. A driver
+    /// with separate sockets can order an authenticated BYE after media
+    /// already in the receive queue before committing the compound packet.
+    pub fn decode_inbound_rtcp(&self, data: &[u8]) -> RtpSessionResult<RtcpCompoundPacket> {
+        Ok(RtcpCompoundPacket::decode_exact_with_mode(
+            data,
+            self.rtcp_validation_mode(),
+        )?)
+    }
+
     /// Decode and process an inbound RTCP compound packet on a dedicated RTCP channel.
     pub fn on_inbound_rtcp_bytes(
         &mut self,
         now: Instant,
         data: &[u8],
     ) -> RtpSessionResult<(RtcpCompoundPacket, Vec<RtpFeedbackEvent>)> {
-        let compound =
-            RtcpCompoundPacket::decode_exact_with_mode(data, self.rtcp_validation_mode())?;
+        let compound = self.decode_inbound_rtcp(data)?;
         let events = self.on_inbound_rtcp_compound(now, &compound);
         Ok((compound, events))
     }

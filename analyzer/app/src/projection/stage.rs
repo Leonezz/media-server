@@ -3,6 +3,7 @@ use std::borrow::Cow;
 use analyzer_core::{
     AnalysisSession, EntityAnchor, FrameId, FrameKind, LineageStack, PictureReferences,
     SliceReferences, SnapshotVec, SubUnitId, TrackId, TransportId, WireLayout, WireRecord,
+    presentation::ActionKind,
 };
 use analyzer_playback::PictureHashCheck;
 use analyzer_playback::model::{
@@ -14,6 +15,13 @@ use serde::{Deserialize, Serialize};
 
 pub fn picture_hash_label(check: &PictureHashCheck) -> String {
     match check {
+        PictureHashCheck::Frame { method, matches } => {
+            if *matches {
+                t!("frame_hash_verified", method = method.label()).into_owned()
+            } else {
+                t!("frame_hash_mismatch", method = method.label()).into_owned()
+            }
+        }
         PictureHashCheck::Compared { method, .. } if check.is_verified() => {
             t!("picture_hash_verified", method = method.label()).into_owned()
         }
@@ -1251,7 +1259,18 @@ fn project_sub_unit_stage(session: &AnalysisSession, su_id: SubUnitId) -> StageD
         };
     };
     let profile = session.syntax_profile(sub.inspect_target);
-    match profile.role {
+    // A PPS inside a video sample can belong to an independent configuration
+    // action, including the sample that completes an earlier field pair.
+    let role = if session
+        .presentation()
+        .action_for_unit(su_id)
+        .is_some_and(|a| matches!(a.kind, ActionKind::Configure(_)))
+    {
+        analyzer_core::RecordRole::Configuration
+    } else {
+        profile.role
+    };
+    match role {
         analyzer_core::RecordRole::Configuration => StageDataKind::Config {
             title: sub.label.clone(),
             subtitle: t!("stage_config_unit", size = sub.byte_range.len(), start = sub.byte_range.start : {:06x}, end = sub.byte_range.end : {:06x}).into_owned(),
@@ -1733,6 +1752,7 @@ mod block_tests {
                 colour_plane_id: None,
                 dependent: false,
                 lists: [vec![None, Some(FrameId(7))], vec![Some(FrameId(5))]],
+                generated: Box::default(),
             }],
         };
         let probe = project_video_block(&picture, block).unwrap();

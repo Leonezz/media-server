@@ -8,8 +8,8 @@ mod wave;
 #[cfg(feature = "av2")]
 pub use av2::{
     Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
-    CmafAv2Sequence, InBandAv2CodecConfigurationBox, OutOfBandAv2CodecConfigurationBox,
-    PixelChannelId, PixelSubsampling,
+    Av2SourceEntry, CmafAv2Sequence, InBandAv2CodecConfigurationBox,
+    OutOfBandAv2CodecConfigurationBox, PixelChannelId, PixelSubsampling,
 };
 pub use prores::{ProResSampleEntryKind, QuickTimeImageDescription};
 
@@ -41,7 +41,7 @@ use crate::{
 };
 
 /// `pasp` (`PixelAspectRatioBox`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "pasp", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.4.2", semantics = "12.1.4.3", constraint = "12.1.4.1")]
 pub struct PixelAspectRatioBox {
     /// Horizontal spacing of adjacent pixels. Dividing by the vertical spacing gives the pixel aspect ratio.
@@ -1133,6 +1133,10 @@ pub enum SampleEntry {
         btrt: Option<BitRateBox>,
         visual_ext: VisualSampleExtensions,
     },
+    /// Write a validated source entry without normalizing its child order,
+    /// header widths or OBU lengths. Ordinary reads yield Av2.
+    #[cfg(feature = "av2")]
+    PreservedAv2(std::sync::Arc<Av2SourceEntry>),
     Vp8 {
         visual: VisualSampleEntryHeader,
         vpcc: Bytes,
@@ -1293,23 +1297,7 @@ impl SampleEntry {
         }
         #[cfg(feature = "av2")]
         if let Some(kind) = Av2SampleEntryKind::from_fourcc(format) {
-            let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
-            let mut children = VisualChildren::default();
-            children.read(c, format, VisualEntry::Av2(kind))?;
-            let config = children.av2.ok_or(Mp4FormatError::MissingRequiredBox {
-                parent: format,
-                child: kind.config_fourcc(),
-            })?;
-            config.check_pixi(children.pixi.as_ref(), &children.visual_ext)?;
-            return Ok(Self::Av2 {
-                visual,
-                config,
-                pixi: children.pixi,
-                additional_colr: children.additional_colr,
-                pasp: children.pasp,
-                btrt: children.btrt,
-                visual_ext: children.visual_ext,
-            });
+            return Self::read_av2(c, kind, false);
         }
         if format == FourCC::AV01 {
             let visual = c.scope(f.visual, VisualSampleEntryHeader::decode_wire)?;
@@ -1626,6 +1614,31 @@ impl SampleEntry {
 }
 
 impl SampleEntry {
+    #[cfg(feature = "av2")]
+    fn read_av2(
+        c: &mut impl ByteCursor,
+        kind: Av2SampleEntryKind,
+        preserve: bool,
+    ) -> Mp4FormatResult<Self> {
+        let visual = c.scope(Self::F.visual, VisualSampleEntryHeader::decode_wire)?;
+        let mut children = VisualChildren::default();
+        children.read(c, kind.fourcc(), VisualEntry::Av2 { kind, preserve })?;
+        let config = children.av2.ok_or(Mp4FormatError::MissingRequiredBox {
+            parent: kind.fourcc(),
+            child: kind.config_fourcc(),
+        })?;
+        config.check_pixi(children.pixi.as_ref(), &children.visual_ext)?;
+        Ok(Self::Av2 {
+            visual,
+            config,
+            pixi: children.pixi,
+            additional_colr: children.additional_colr,
+            pasp: children.pasp,
+            btrt: children.btrt,
+            visual_ext: children.visual_ext,
+        })
+    }
+
     /// One-based index into the owning track's data reference table.
     pub fn data_reference_index(&self) -> u16 {
         match self {
@@ -1642,6 +1655,8 @@ impl SampleEntry {
             } => visual.data_reference_index,
             #[cfg(feature = "av2")]
             Self::Av2 { visual, .. } => visual.data_reference_index,
+            #[cfg(feature = "av2")]
+            Self::PreservedAv2(source) => source.entry().data_reference_index(),
             Self::Mp4a { audio, .. }
             | Self::Opus { audio, .. }
             | Self::Ac3 { audio, .. }
@@ -1674,6 +1689,8 @@ impl SampleEntry {
             Self::Av1 { av1c, .. } => Some(av1c),
             #[cfg(feature = "av2")]
             Self::Av2 { config, .. } => Some(config.as_bytes()),
+            #[cfg(feature = "av2")]
+            Self::PreservedAv2(source) => source.entry().decoder_record(),
             Self::Vp8 { vpcc, .. } | Self::Vp9 { vpcc, .. } => Some(vpcc),
             Self::Mp4a { esds, .. } => esds
                 .es_descriptor
@@ -1698,6 +1715,8 @@ impl SampleEntry {
             Self::Av1 { .. } => FourCC::AV01,
             #[cfg(feature = "av2")]
             Self::Av2 { config, .. } => config.kind().fourcc(),
+            #[cfg(feature = "av2")]
+            Self::PreservedAv2(source) => source.entry().format(),
             Self::Vp8 { .. } => FourCC::VP08,
             Self::Vp9 { .. } => FourCC::VP09,
             Self::Mp4a { .. } => FourCC::MP4A,
@@ -1739,6 +1758,8 @@ impl SampleEntry {
         self.validate_sampling_rate()?;
         let mut body = BytesMut::with_capacity(128);
         match self {
+            #[cfg(feature = "av2")]
+            Self::PreservedAv2(source) => return source.encode_to_bytes(),
             Self::ProRes {
                 visual,
                 quicktime,
@@ -2340,7 +2361,10 @@ fn extract_visual_children<C: ByteCursor>(
 enum VisualEntry<'a> {
     Record(FourCC),
     #[cfg(feature = "av2")]
-    Av2(Av2SampleEntryKind),
+    Av2 {
+        kind: Av2SampleEntryKind,
+        preserve: bool,
+    },
     QuickTime(&'a mut QuickTimeImageDescription),
 }
 
@@ -2406,7 +2430,7 @@ impl VisualChildren {
         // including for a large-size box whose size follows the FourCC.
         let (required, is_av2) = match entry {
             #[cfg(feature = "av2")]
-            VisualEntry::Av2(kind) => (Some(kind.config_fourcc()), true),
+            VisualEntry::Av2 { kind, .. } => (Some(kind.config_fourcc()), true),
             VisualEntry::Record(FourCC::VVCC) => (Some(FourCC::VVCC), false),
             _ => (None, false),
         };
@@ -2447,9 +2471,9 @@ impl VisualChildren {
             |hdr, sub, _| {
                 let t = hdr.box_type;
                 #[cfg(feature = "av2")]
-                if let VisualEntry::Av2(kind) = &entry {
+                if let VisualEntry::Av2 { kind, preserve } = &entry {
                     if t == kind.config_fourcc() {
-                        self.av2 = Some(Av2CodecConfiguration::decode_wire_with(sub, *kind)?);
+                        self.av2 = Some(Av2CodecConfiguration::read(sub, *kind, *preserve)?);
                         return Ok(());
                     }
                     if t == FourCC::PIXI {
@@ -2496,6 +2520,14 @@ impl VisualChildren {
                 } else if let VisualEntry::QuickTime(qt) = &mut entry {
                     qt.read_extension(parent, t, sub)?;
                 } else {
+                    #[cfg(feature = "av2")]
+                    if matches!(entry, VisualEntry::Av2 { preserve: true, .. }) {
+                        return Err(Mp4FormatError::InvalidField {
+                            box_type: parent,
+                            field: "box_type",
+                            reason: format!("cannot preserve unknown or duplicate child {t}"),
+                        });
+                    }
                     sub.advance(f.unknown_box, sub.remaining())?;
                 }
                 Ok(())

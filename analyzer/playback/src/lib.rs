@@ -10,7 +10,7 @@ pub mod model;
 pub mod prediction;
 pub mod reconstruction;
 pub mod regions;
-use model::{PictureGeometry, PredictionCell, VideoBlock};
+use model::{Av2Block, CodingUnit, PictureGeometry, PredictionCell, VideoBlock};
 
 mod audio;
 pub use audio::{
@@ -23,7 +23,7 @@ mod providers;
 pub use providers::{
     AudioCursor, AudioProvider, DecodePurpose, DuplicateProvider, MAX_ANALYSIS_RECORDS, Playback,
     UnitInspector, UnitPageError, VideoBackend, VideoCursor, VideoProbes, VideoProvider,
-    read_unit_page,
+    VideoSelection, read_unit_page,
 };
 
 pub mod errors;
@@ -69,9 +69,33 @@ pub trait MotionGrid: Send + Sync {
     fn at(&self, x: u32, y: u32) -> Option<VideoBlock>;
 }
 
+/// Retained leaf coding units in visible luma coordinates. A spatial CU
+/// vector alone cannot prove final sample dependencies or pixel coverage.
+pub trait CodingUnits: Send + Sync {
+    fn at(&self, x: u32, y: u32) -> Option<CodingUnit>;
+    /// The spatial field at a visible luma point. Only applies to a CU
+    /// marked Subblock. Absent evidence cannot establish an unused list.
+    fn subblock_at(&self, x: u32, y: u32) -> Option<model::SpatialSubblock>;
+    /// Iterate visible leaves in decoding order, including partially cropped units.
+    fn visible(&self) -> Box<dyn Iterator<Item = CodingUnit> + '_>;
+}
+
+/// AV2 decisions for a single producer, queried in visible luma coordinates.
+pub trait Av2Blocks: Send + Sync {
+    fn at(&self, x: u32, y: u32) -> Option<Av2Block>;
+    /// Visible leaves in decoding order, including partially cropped blocks.
+    fn visible(&self) -> Box<dyn Iterator<Item = Av2Block> + '_>;
+}
+
 pub trait BlockProbe: Any + Debug + Send + Sync {
     fn picture_geometry(&self) -> PictureGeometry;
     fn region_at(&self, x: u32, y: u32) -> Option<CodingRegion>;
+    fn coding_units(&self) -> Option<&dyn CodingUnits> {
+        None
+    }
+    fn av2_blocks(&self) -> Option<&dyn Av2Blocks> {
+        None
+    }
     fn motion_grid(&self) -> Option<&dyn MotionGrid> {
         None
     }
@@ -92,6 +116,10 @@ pub struct BlockMap(Arc<dyn BlockProbe>);
 impl BlockMap {
     pub fn new(probe: impl BlockProbe) -> Self {
         Self(Arc::new(probe))
+    }
+    /// A coding-unit map alone provides no sample reconstruction trace.
+    pub fn supports_sample_trace(&self) -> bool {
+        self.motion_grid().is_some() || self.regions().is_some()
     }
     pub fn for_component(&self, component: reconstruction::Component) -> &Self {
         self.independent_planes()

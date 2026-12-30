@@ -21,13 +21,14 @@ pub use identity::{CodecId, InvalidKey, Key};
 mod index;
 mod indexing;
 pub use index::references::{
-    DpbAction, DpbChange, DpbEntry, DpbMarking, DpbSlot, DpbTransition, FieldReferences, Mmco,
-    PictureDetails, PictureReferences, RefMarking, ReferenceError, ReferenceLists,
-    ReferenceSetEntry, ReferenceTarget, SliceKind, SliceReferences,
+    DpbAction, DpbChange, DpbEntry, DpbMarking, DpbSlot, DpbTransition, FieldReferences,
+    GeneratedReference, Mmco, PictureDetails, PictureReferences, RefMarking, ReferenceError,
+    ReferenceLists, ReferenceSetEntry, ReferenceSource, ReferenceTarget, SliceKind,
+    SliceReferences,
 };
 pub use index::{FrameTime, SourceSpan, WireDirection, WireSegment};
 pub use index::{Navigation, RecordPolicy};
-pub use indexing::{IndexObserver, IndexPhase, RecordingReader};
+pub use indexing::{IndexObserver, IndexPhase, PairSelection, RecordingReader};
 pub mod detect;
 pub mod errors;
 mod evidence;
@@ -58,8 +59,8 @@ pub use detect::{
 };
 pub use errors::{AnalyzerError, AnalyzerResult};
 pub use export::{
-    ExportCapability, ExportPlan, ExportRange, ExportRequest, ExportTracks, export_doctor_json,
-    export_doctor_markdown, export_sample_bytes,
+    ExportCapability, ExportPlan, ExportRange, ExportRequest, ExportTarget, ExportTracks,
+    export_doctor_json, export_doctor_markdown, export_sample_bytes,
 };
 pub use filter::{FilterExpr, FilterMode, QuickFilter};
 pub use inspect::{

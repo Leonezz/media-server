@@ -119,6 +119,27 @@ impl VvcNaluType {
         self.code() >= Self::Unspec28.code()
     }
 
+    /// §§7.4.2.4.3–4. The first such non-VCL NAL between two pictures
+    /// marks the new AU. Prefix SEI and UNSPEC_28/29 can also be between
+    /// slices, in which case the previous picture is still incomplete.
+    pub(crate) const fn is_au_prefix(self, previous_complete: bool) -> bool {
+        use VvcNaluType::*;
+        match self {
+            AudNut | OpiNut | DciNut | VpsNut | SpsNut | PpsNut | PrefixApsNut | PhNut => true,
+            PrefixSeiNut | Unspec28 | Unspec29 => previous_complete,
+            _ => false,
+        }
+    }
+
+    /// §§7.4.2.4.3–4. These NAL units cannot precede a PU's first slice.
+    pub(crate) const fn requires_preceding_vcl(self) -> bool {
+        use VvcNaluType::*;
+        matches!(
+            self,
+            SuffixApsNut | SuffixSeiNut | FdNut | EosNut | EobNut | Unspec30 | Unspec31
+        )
+    }
+
     const fn requires_tid_zero(self) -> bool {
         self.is_irap()
             || matches!(
@@ -259,8 +280,14 @@ impl VvcNaluHeader {
     fn validate_tid(
         kind: VvcNaluType,
         layer: VvcLayerId,
+        reserved: bool,
         tid: VvcTemporalIdPlus1,
     ) -> VvcCodecResult<VvcTemporalIdPlus1> {
+        // §7.4.2.2. A future header is removed before applying the
+        // type-specific constraints of this version of the specification.
+        if reserved || layer.is_reserved() {
+            return Ok(tid);
+        }
         // §7.4.3.3: VPS layer IDs increase strictly and the first
         // layer is independent. Other STSA layers require VPS context.
         let base_stsa = kind == VvcNaluType::StsaNut && layer == VvcLayerId::BASE;
@@ -279,6 +306,7 @@ impl VvcNaluHeader {
         Self::validate_tid(
             self.nal_unit_type,
             self.nuh_layer_id,
+            self.nuh_reserved_zero_bit,
             self.nuh_temporal_id_plus1,
         )?;
         Ok([
@@ -314,6 +342,7 @@ impl WireInspect for VvcNaluHeader {
                     Self::validate_tid(
                         nal_unit_type,
                         nuh_layer_id,
+                        nuh_reserved_zero_bit,
                         VvcTemporalIdPlus1::try_from(v as u8)?,
                     )
                 })?;

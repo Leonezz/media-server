@@ -8,20 +8,22 @@ use wire_codec::{
 
 use crate::{
     boxes::{
-        DataInformationBox, EditListBox, HandlerBox, HandlerType, HintMediaHeaderBox,
-        MediaHeaderBox, MediaHeaderVariant, MetaBox, MovieExtendsBox, MovieHeaderBox,
-        NullMediaHeaderBox, ProtectionSystemSpecificHeaderBox,
+        CompactSampleToGroupBox, DataInformationBox, EditListBox, HandlerBox, HandlerType,
+        HintMediaHeaderBox, MediaHeaderBox, MediaHeaderVariant, MetaBox, MovieExtendsBox,
+        MovieHeaderBox, NullMediaHeaderBox, ProtectionSystemSpecificHeaderBox,
         SampleAuxiliaryInformationOffsetsBox, SampleAuxiliaryInformationSizesBox,
         SampleDependencyTypeBox, SampleDescriptionBox, SampleEncryptionBox,
-        SampleGroupDescriptionBox, SampleSizeBox, SampleToChunkBox, SampleToGroupBox,
-        SoundMediaHeaderBox, SubtitleMediaHeaderBox, SyncSampleBox, TimeToSampleBox,
-        TrackHeaderBox, TrackReferenceBox, UserDataBox, VideoMediaHeaderBox,
+        SampleGroupDescriptionBox, SampleGroupMapping, SampleSizeBox, SampleToChunkBox,
+        SampleToGroupBox, SoundMediaHeaderBox, SubtitleMediaHeaderBox, SyncSampleBox,
+        TimeToSampleBox, TrackGroupBox, TrackHeaderBox, TrackReferenceBox, UserDataBox,
+        VideoMediaHeaderBox,
         sample_table::{ChunkOffsetBox, CompactSampleSizeBox, CompositionOffsetBox},
     },
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::{
-        decode_child_boxes, decode_child_boxes_at, encode_box, encode_raw_box, finish_exact_sub,
+        BoxHeader, decode_child_boxes, decode_child_boxes_at, decode_list_at, encode_box,
+        encode_raw_box, finish_exact_sub,
     },
 };
 
@@ -105,6 +107,10 @@ impl WireEncode for EditBox {
     stz2,
     doc = "Compact sample size ('stz2') child payload, unpacked into stsz when no 'stsz' was seen."
 )]
+#[wire_scope(
+    csgp,
+    doc = "Compact mapping in the ordered list of sample group mappings."
+)]
 #[wire_transient(
     unknown_box,
     domain = Opaque,
@@ -135,9 +141,9 @@ pub struct SampleTableBox {
     /// Optional 'sdtp' child box declaring per-sample coding dependency and redundancy flags.
     #[wire(domain = Structure)]
     pub sdtp: Option<SampleDependencyTypeBox>,
-    /// Indexed 'sbgp' child boxes assigning runs of samples to sample group descriptions.
+    /// Run and compact mappings to sample group descriptions, in encounter order.
     #[wire(domain = Structure)]
-    pub sbgp: Vec<SampleToGroupBox>,
+    pub sbgp: Vec<SampleGroupMapping>,
     /// Indexed 'sgpd' child boxes defining payload descriptions for sample groups.
     #[wire(domain = Structure, constraint = "10.12.1")]
     pub sgpd: Vec<SampleGroupDescriptionBox>,
@@ -242,7 +248,14 @@ impl SampleTableBox {
                     let idx = sbgp.len() as u32;
                     let parsed = sub.scope_indexed(f.sbgp, idx, SampleToGroupBox::decode_wire)?;
                     finish_exact_sub(sub)?;
-                    sbgp.push(parsed);
+                    sbgp.push(SampleGroupMapping::Runs(parsed));
+                } else if t == FourCC::CSGP {
+                    let idx = sbgp.len() as u32;
+                    let parsed =
+                        sub.scope_indexed(f.csgp, idx, CompactSampleToGroupBox::decode_wire)?;
+                    parsed.check_scope(false)?;
+                    finish_exact_sub(sub)?;
+                    sbgp.push(SampleGroupMapping::Compact(parsed));
                 } else if t == FourCC::SGPD {
                     let idx = sgpd.len() as u32;
                     let parsed =
@@ -360,7 +373,7 @@ impl WireEncode for SampleTableBox {
                 writer.write_slice(&encode_box(FourCC::SDTP, sdtp)?);
             }
             for sbgp in &self.sbgp {
-                writer.write_slice(&encode_box(FourCC::SBGP, sbgp)?);
+                writer.write_slice(&sbgp.encode_box(false)?);
             }
             for sgpd in &self.sgpd {
                 writer.write_slice(&encode_box(FourCC::SGPD, sgpd)?);
@@ -500,7 +513,9 @@ impl MediaInformationBox {
             w.write_slice(&mh.encode_box_bytes()?);
         } else {
             let default_mh = match handler {
-                HandlerType::Video => MediaHeaderVariant::Video(VideoMediaHeaderBox::default()),
+                HandlerType::Video | HandlerType::AuxiliaryVideo => {
+                    MediaHeaderVariant::Video(VideoMediaHeaderBox::default())
+                }
                 HandlerType::Audio => MediaHeaderVariant::Sound(SoundMediaHeaderBox::default()),
                 HandlerType::Hint => MediaHeaderVariant::Hint(HintMediaHeaderBox::default()),
                 HandlerType::Meta | HandlerType::Other(_) => {
@@ -662,6 +677,9 @@ pub struct TrackBox {
     /// Optional 'tref' child box declaring typed references from this track to other tracks.
     #[wire(domain = Structure)]
     pub tref: Option<TrackReferenceBox>,
+    /// Memberships of this track in typed track groups.
+    #[wire(domain = Structure)]
+    pub trgr: Option<TrackGroupBox>,
     /// Optional 'edts' child box holding the track's edit list.
     #[wire(domain = Structure)]
     pub edts: Option<EditBox>,
@@ -700,17 +718,39 @@ impl TrackBox {
     ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
         let mut tkhd = None;
-        let mut tref = None;
+        let mut tref: Option<TrackReferenceBox> = None;
+        let mut seen_tref = false;
+        let recovering = scan.is_some();
+        let duplicate_tref = || Mp4FormatError::InvalidField {
+            box_type: FourCC::TRAK,
+            field: "tref",
+            reason: "multiple track reference boxes".into(),
+        };
+        let mut trgr = None;
+        let mut seen_trgr = false;
         let mut edts = None;
         let mut mdia = None;
         let mut udta = None;
         let mut meta = None;
-        decode_child_boxes_at(
+        decode_list_at(
             c,
-            f.child_box,
-            f.box_header,
-            f.box_payload,
+            (f.child_box, f.box_header, f.box_payload),
             base,
+            None,
+            BoxHeader::F.box_type,
+            |kind| {
+                if kind == FourCC::TREF && std::mem::replace(&mut seen_tref, true) && !recovering {
+                    return Err(duplicate_tref());
+                }
+                if kind == FourCC::TRGR && std::mem::replace(&mut seen_trgr, true) {
+                    return Err(Mp4FormatError::InvalidField {
+                        box_type: FourCC::TRAK,
+                        field: "trgr",
+                        reason: "multiple track group boxes".into(),
+                    });
+                }
+                Ok(())
+            },
             |hdr, sub, payload| {
                 let t = hdr.box_type;
                 if t == FourCC::TKHD && tkhd.is_none() {
@@ -720,10 +760,24 @@ impl TrackBox {
                         scan.track().header = Some(parsed.clone());
                     }
                     tkhd = Some(parsed);
-                } else if t == FourCC::TREF && tref.is_none() {
-                    let parsed = sub.scope(f.tref, TrackReferenceBox::decode_wire)?;
+                } else if t == FourCC::TREF {
+                    let errors = scan.as_mut().map(|s| &mut s.track().reference_error);
+                    let parsed = sub.scope(f.tref, |sc| TrackReferenceBox::read(sc, errors))?;
                     finish_exact_sub(sub)?;
-                    tref = Some(parsed);
+                    if let Some(first) = &mut tref {
+                        let Some(scan) = &mut scan else {
+                            return Err(duplicate_tref());
+                        };
+                        scan.track()
+                            .reference_error
+                            .get_or_insert_with(duplicate_tref);
+                        first.references.extend(parsed.references);
+                    } else {
+                        tref = Some(parsed);
+                    }
+                } else if t == FourCC::TRGR {
+                    trgr = Some(sub.scope(f.trgr, TrackGroupBox::decode_wire)?);
+                    finish_exact_sub(sub)?;
                 } else if t == FourCC::EDTS && edts.is_none() {
                     let parsed = sub.scope(f.edts, EditBox::decode_wire)?;
                     finish_exact_sub(sub)?;
@@ -759,6 +813,7 @@ impl TrackBox {
         Ok(Self {
             tkhd,
             tref,
+            trgr,
             edts,
             mdia,
             udta,
@@ -784,6 +839,9 @@ impl WireEncode for TrackBox {
             writer.write_slice(&encode_box(FourCC::TKHD, &self.tkhd)?);
             if let Some(tref) = &self.tref {
                 writer.write_slice(&encode_box(FourCC::TREF, tref)?);
+            }
+            if let Some(trgr) = &self.trgr {
+                writer.write_slice(&encode_box(FourCC::TRGR, trgr)?);
             }
             if let Some(edts) = &self.edts {
                 writer.write_slice(&encode_box(FourCC::EDTS, edts)?);
@@ -872,6 +930,9 @@ pub struct TrackInventory {
     pub media_header: Option<MediaHeaderBox>,
     pub handler: Option<HandlerBox>,
     pub entries: Vec<DescriptionExtent>,
+    /// Recoverable tref violation. Retained identifiers are evidence, not
+    /// authority to accept a malformed reference for playback.
+    pub reference_error: Option<Mp4FormatError>,
     pub error: Option<Mp4FormatError>,
 }
 
@@ -951,6 +1012,7 @@ impl WireInspect for MovieBox {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let movie = Self::read_children(c, 0, None)?;
         movie.check_essential_hierarchies()?;
+        movie.check_track_groups()?;
         Ok(movie)
     }
 }
@@ -1063,6 +1125,7 @@ impl WireEncode for MovieBox {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         self.check_essential_hierarchies()?;
+        self.check_track_groups()?;
         writer.transaction(|writer| {
             writer.write_slice(&encode_box(FourCC::MVHD, &self.mvhd)?);
             for track in &self.tracks {
@@ -1122,6 +1185,7 @@ mod tests {
             tracks: vec![TrackBox {
                 tkhd: TrackHeaderBox::default_audio(1, 0),
                 tref: None,
+                trgr: None,
                 edts: None,
                 mdia: MediaBox {
                     mdhd: MediaHeaderBox {
@@ -1160,6 +1224,85 @@ mod tests {
         let error = value.encode(&mut ByteWriter::new(&mut output)).unwrap_err();
         assert_eq!(output.as_ref(), b"prefix");
         error
+    }
+
+    #[test]
+    fn track_groups_have_one_reference_namespace_and_distinct_stereo_views() {
+        use crate::boxes::TrackGroupTypeBox as Group;
+        let mut movie = audio_movie(&[]);
+        let mut peer = movie.tracks[0].clone();
+        peer.tkhd.track_id = 2;
+        movie.tracks.push(peer);
+        let membership = |group| {
+            Some(TrackGroupBox {
+                groups: vec![group],
+            })
+        };
+        for (first, second, valid) in [
+            (
+                Group::multi_source(7, true),
+                Group::multi_source(7, true),
+                true,
+            ),
+            (
+                Group::multi_source(7, true),
+                Group::multi_source(7, false),
+                false,
+            ),
+            (
+                Group::multi_source(2, true),
+                Group::multi_source(7, true),
+                false,
+            ),
+            (
+                Group::multi_source(1, false),
+                Group::stereo(1, false, true),
+                true,
+            ),
+            (
+                Group::multi_source(7, true),
+                Group::stereo(7, true, true),
+                false,
+            ),
+            (
+                Group::stereo(7, true, true),
+                Group::stereo(7, true, false),
+                true,
+            ),
+            (
+                Group::stereo(7, true, true),
+                Group::stereo(7, true, true),
+                false,
+            ),
+        ] {
+            movie.tracks[0].trgr = membership(first);
+            movie.tracks[1].trgr = membership(second);
+            let raw = header_and_tracks(&movie);
+            let report = MovieBox::inspect_bytes(raw.clone());
+            let plain = MovieBox::decode_exact(raw.clone());
+            if valid {
+                let parsed = plain.unwrap();
+                assert_eq!(parsed, report.parsed.unwrap());
+                assert_eq!(parsed.encode_to_bytes().unwrap(), raw);
+                assert_eq!(parsed.tracks[1].trgr, movie.tracks[1].trgr);
+            } else {
+                let write = encode_error(&movie);
+                assert_eq!(plain.unwrap_err().to_string(), write.to_string());
+                assert_eq!(report.parsed.unwrap_err().to_string(), write.to_string());
+                let inventory = MovieInventory::read(raw).unwrap();
+                assert_eq!(inventory.movie.tracks.len(), 2);
+                assert!(inventory.movie.check_track_groups().is_err());
+            }
+        }
+        let mut trak = movie.tracks[0].encode_to_bytes().unwrap().to_vec();
+        trak.extend_from_slice(b"\0\0\0\x08trgr");
+        let report = TrackBox::inspect_slice(&trak);
+        assert!(report.parsed.is_err());
+        assert_eq!(
+            report.tree.diagnostics[0].span.byte_range(),
+            trak.len() - 4..trak.len()
+        );
+        assert!(TrackBox::decode_exact(trak.as_slice()).is_err());
     }
 
     #[test]
@@ -1266,7 +1409,9 @@ mod tests {
             b"\0\0\0\0extn\0\0\0\x02\0\0\0\x01\0\0\0\x01\0\0\0\x01\0\0\0\0",
             b"\0\0\0\0othr\0\0\0\x02\0\0\0\x01\0\0\0\0\0\0\0\x01\0\0\0\x01",
         ]
-        .map(|raw| SampleToGroupBox::decode_exact(raw.as_slice()).unwrap())
+        .map(|raw| {
+            SampleGroupMapping::Runs(SampleToGroupBox::decode_exact(raw.as_slice()).unwrap())
+        })
         .into();
         let raw = header_and_tracks(&movie);
         let report = MovieBox::inspect_bytes(raw.clone());

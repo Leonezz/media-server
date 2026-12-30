@@ -561,6 +561,176 @@ fn ordered_play_config() -> RtspClientConfig {
     }
 }
 
+#[tokio::test]
+async fn udp_play_eof_keeps_the_last_vvc_don_packet_before_reactor_readiness() {
+    check_udp_play_eof(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_play_eof_settles_media_without_retrying_a_blocked_keepalive() {
+    check_udp_play_eof(true).await;
+}
+
+async fn check_udp_play_eof(blocked_write: bool) {
+    use client_utils::tap::{MemoryTap, TapEvent, TapQosEvent, TapTransportKind};
+    use rtp_formats::{
+        codec::vvc::{VvcRtpPacket, VvcRtpPayload},
+        header::RtpHeaderBuilder,
+        packet::RtpTrivialPacket,
+    };
+    use wire_codec::{WireDecode, WireEncode};
+
+    let mut config = ordered_play_config();
+    config.engine.transport = RtspTransportPreference::UdpUnicast;
+    let (client, mut peer) = duplex(4096);
+    let mut session = build_duplex_session(client, &config, None);
+    let rtp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let rtcp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=video\r\nt=0 0\r\n\
+         m=video 0 RTP/AVP 108\r\na=rtpmap:108 H266/90000\r\n\
+         a=fmtp:108 sprop-max-don-diff=9;sprop-depack-buf-bytes=1024;depack-buf-cap=1\r\n\
+         a=control:track1\r\n";
+    let mut tap = MemoryTap::new();
+    let (sink, mut frames) = client_utils::sink::frame_channel(4);
+    let mut media = DeliveryDriver::new(sink, config.session.delivery, true).unwrap();
+    for response in [
+        String::new(),
+        format!(
+            "RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
+            sdp.len()
+        ),
+        format!(
+            "RTSP/1.0 200 OK\r\nCSeq: 2\r\nSession: video;timeout=4\r\nTransport: RTP/AVP;unicast;server_port={}-{}\r\n\r\n",
+            rtp.local_addr().unwrap().port(),
+            rtcp.local_addr().unwrap().port()
+        ),
+        "RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: video;timeout=4\r\n\r\n".to_owned(),
+    ] {
+        session.engine.feed_inbound(now_std(), response.as_bytes());
+        session
+            .drain_events(&mut media, &mut tap, config.session.delivery)
+            .await
+            .unwrap();
+        let written = session.engine.out_buf().len();
+        if written > 0 {
+            session.engine.on_outbound_written(now_std(), written);
+        }
+    }
+    let RtspNegotiatedTransport::UdpUnicast { local_rtp, .. } =
+        session.engine.track_reports()[0].transport
+    else {
+        panic!("missing UDP track")
+    };
+    let stream = codec_vvc::VvcAnnexB::decode_exact(Bytes::from_static(include_bytes!(
+        "../../../../../analyzer/inputs/tests/vtm.vvc"
+    )))
+    .unwrap();
+    // The VTM IDR spans two aggregation packets in reverse decoding order.
+    // No async operation occurs between queuing the suffix and observing EOF.
+    for (seq, marker, range) in [(1, false, 3..7), (2, true, 0..3)] {
+        let header = RtpHeaderBuilder::new(108.try_into().unwrap())
+            .ssrc(123)
+            .sequence_number(seq)
+            .timestamp(9000)
+            .marker(marker)
+            .build();
+        let payload = VvcRtpPacket {
+            donl: Some(range.start as u16),
+            payload: VvcRtpPayload::Aggregation(
+                stream.units()[range]
+                    .iter()
+                    .map(|r| r.nal.clone())
+                    .collect(),
+            ),
+        }
+        .encode_to_bytes()
+        .unwrap();
+        let packet = RtpTrivialPacket::new(header, payload)
+            .encode_to_bytes()
+            .unwrap();
+        if marker {
+            rtp.send_to(&packet, local_rtp).unwrap();
+            session.udp.wait_for_queued_rtp(0);
+        } else {
+            session
+                .engine
+                .handle_udp_datagram(now_std(), 0, false, &packet, &mut tap)
+                .unwrap();
+        }
+    }
+    if blocked_write {
+        // Leave a keepalive queued for a peer that has half-closed. The
+        // read half stays open until PLAY stalls behind the first frame.
+        session.tcp.write_all(&[0; 4096]).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let due = now_std() + Duration::from_secs(3);
+        assert!(
+            session
+                .engine
+                .handle_timeout(due, 1.0, &mut tap)
+                .unwrap()
+                .is_none()
+        );
+        assert!(session.engine.has_pending_outbound());
+        let mut slow = SlowDrainPullMedia {
+            capacity: 1,
+            buffered: 0,
+            delivered: 0,
+            step_delay: Duration::from_millis(100),
+            finish_delay: Duration::ZERO,
+        };
+        let mut controls = None;
+        {
+            let drive = session.drive(&config, &mut tap, &mut slow, &mut controls);
+            tokio::pin!(drive);
+            tokio::select! {
+                biased;
+                _ = &mut drive => panic!("playback skipped the slow sink"),
+                _ = ready(()) => {}
+            }
+            drop(peer);
+            assert!(matches!(drive.await, Ok(Exit::Complete)));
+        }
+        assert_eq!(slow.delivered, 2);
+        assert!(session.engine.has_pending_outbound());
+    } else {
+        drop(peer);
+        session
+            .drive(&config, &mut tap, &mut media, &mut None)
+            .await
+            .unwrap();
+        assert!(frames.try_recv().unwrap().frame.is_sequence_header());
+        assert!(!frames.try_recv().unwrap().frame.is_sequence_header());
+        assert!(frames.try_recv().is_err());
+    }
+    assert_eq!(
+        session.engine.track_reports()[0]
+            .progress
+            .rtp_packets_accepted,
+        2
+    );
+    let mut sources = Vec::new();
+    let mut lineages = Vec::new();
+    for (_, event) in tap.snapshot() {
+        match event {
+            TapEvent::TransportUnit {
+                id,
+                kind: TapTransportKind::Rtp { .. },
+                ..
+            } => sources.push(id),
+            TapEvent::Qos(TapQosEvent::FrameLineage { units, .. }) => lineages.push(units),
+            _ => {}
+        }
+    }
+    assert_eq!(sources.len(), 2);
+    assert_eq!(lineages.len(), 2);
+    assert!(
+        lineages
+            .iter()
+            .all(|ids| ids.as_slice() == sources.as_slice())
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn ordered_play_reports_setup_tracks_before_the_first_datagram() {
     let config = ordered_play_config();

@@ -11,7 +11,7 @@ use client_utils::sink::PlaybackTracks;
 use media_core::MediaFrame;
 use same_file::Handle;
 use tempfile::{NamedTempFile, TempDir, TempPath};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
@@ -19,7 +19,10 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame};
 use crate::{
     cli::{FileOutputFormat, FlvOutputMode},
     errors::{ClientError, ClientResult, RollbackFailure},
-    pipeline::{MediaSinkHandle, SinkCompletion, SinkKind, SinkReport},
+    pipeline::{
+        MediaSinkHandle, SinkCompletion, SinkKind, SinkReport,
+        output::{RecordingFrames, recording_channel},
+    },
     tap::PreparedTap,
 };
 
@@ -34,10 +37,10 @@ pub(super) type TrackSelection = Option<watch::Receiver<Option<PlaybackTracks>>>
 /// Negotiation (including a transport fallback) precedes the first frame.
 /// Freeze one selection for the whole output, never an early watcher value.
 pub(super) fn recording_start(
-    rx: &mut mpsc::Receiver<MediaFrame>,
+    rx: &mut RecordingFrames,
     selection: TrackSelection,
-) -> (Option<MediaFrame>, Option<PlaybackTracks>) {
-    let first = rx.blocking_recv();
+) -> (Option<ClientResult<MediaFrame>>, Option<PlaybackTracks>) {
+    let first = rx.next();
     let tracks = selection.and_then(|rx| *rx.borrow());
     (first, tracks)
 }
@@ -54,6 +57,10 @@ impl FileOutput {
             path: path.to_owned(),
             format,
         })
+    }
+
+    pub(crate) fn format(&self) -> FileOutputFormat {
+        self.format
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -347,13 +354,13 @@ pub(super) fn spawn_recording(
     cancel: CancellationToken,
     write: impl FnOnce(
         &mut RecordingStage,
-        mpsc::Receiver<MediaFrame>,
+        RecordingFrames,
         CancellationToken,
     ) -> ClientResult<SinkReport>
     + Send
     + 'static,
 ) -> MediaSinkHandle {
-    let (tx, rx) = mpsc::channel(128);
+    let (tx, rx) = recording_channel();
     let stop = cancel.child_token();
     let worker_stop = stop.clone();
     let task = tokio::task::spawn_blocking(move || {

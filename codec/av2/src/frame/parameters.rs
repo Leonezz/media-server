@@ -1,15 +1,15 @@
-//! AV2 §§5.18.2 and 5.18.4. Parse the reference/size fields that precede
-//! decoder-state-dependent prediction. Do not simulate get_ref_frames().
+//! Signalled frame refresh, reference mapping and frame dimensions (§§5.18.2, 5.18.4).
 
-use super::Av2FrameInfo;
+use super::{
+    Av2FrameInfo,
+    references::{REFS_PER_FRAME, RESTRICTED_OH, ReferenceView},
+};
 use crate::{
     errors::{Av2CodecError, Av2CodecResult},
     obu::Av2ObuType as Kind,
     seq::Av2SequenceHeader,
 };
 use wire_codec::{BitCursor, WireSchema};
-
-const REFS_PER_FRAME: u8 = 7;
 
 wire_codec::value_table! {
     PrimaryReference, "av2.primary_ref_frame", media_standards::AV2, "6.17.2",
@@ -69,6 +69,12 @@ pub struct Av2FrameParameters {
     /// Bridge height upper bound.
     #[wire(syntax = "5.18.4.2", semantics = "6.17.4.2", domain = Numeric)]
     pub bridge_frame_height_minus_1: Option<u16>,
+    #[wire(skip)]
+    pub(super) inherited_size: Option<(u32, u32)>,
+    // Bit offset from the original OBU payload, including is_first_tile_group.
+    // This also locates an inferred map flag in an implicit-only sequence.
+    #[wire(skip)]
+    pub(crate) reference_map_bit: Option<u16>,
 }
 
 impl Av2FrameParameters {
@@ -77,9 +83,11 @@ impl Av2FrameParameters {
         kind: Kind,
         seq: &Av2SequenceHeader,
         info: &Av2FrameInfo,
-        slots: u8,
+        view: &ReferenceView<'_>,
+        initial: usize,
     ) -> Av2CodecResult<Self> {
         let f = Self::F;
+        let slots = seq.reference_slots();
         let key = matches!(kind, Kind::ClosedLoopKey | Kind::OpenLoopKey);
         let switch = matches!(kind, Kind::Switch | Kind::RasFrame);
         let bridge = kind == Kind::BridgeFrame;
@@ -98,6 +106,8 @@ impl Av2FrameParameters {
             frame_height_minus_1: None,
             bridge_frame_width_minus_1: None,
             bridge_frame_height_minus_1: None,
+            inherited_size: None,
+            reference_map_bit: None,
         };
         if bridge {
             result.bridge_frame_overwrite_flag = Some(b.bit(f.bridge_frame_overwrite_flag)?);
@@ -153,6 +163,10 @@ impl Av2FrameParameters {
             return Ok(result);
         }
         if !intra {
+            if !switch {
+                let remaining = b.available_bits_up_to(super::group::MAX_HEADER_BYTES * 8);
+                result.reference_map_bit = Some(Av2FrameInfo::header_distance(initial, remaining)?);
+            }
             if !switch && inter.explicit_ref_frame_map {
                 result.frame_explicit_ref_frame_map = Some(b.bit(f.frame_explicit_ref_frame_map)?);
             }
@@ -166,7 +180,10 @@ impl Av2FrameParameters {
                 let mut refs = Vec::with_capacity(usize::from(count));
                 for i in 0..count {
                     refs.push(b.scope_indexed(f.reference, u32::from(i), |b| {
-                        Av2FrameInfo::slot(b, f.ref_frame_idx, slots)
+                        let slot = Av2FrameInfo::slot(b, f.ref_frame_idx, slots)?;
+                        view.reference(slot, info)
+                            .map_err(|e| b.field_error(f.ref_frame_idx, e))?;
+                        Ok::<_, Av2CodecError>(slot)
                     })?);
                 }
                 result.ref_frame_idx = Some(refs);
@@ -175,14 +192,32 @@ impl Av2FrameParameters {
 
         if info.frame_size_override_flag == Some(true) {
             if !intra && !switch {
-                // Without a decoder's reference state we do not know how many
-                // found_ref bits are present for an implicit reference map.
-                let Some(refs) = &result.ref_frame_idx else {
-                    return Ok(result);
+                let derived;
+                let refs = if let Some(explicit) = &result.ref_frame_idx {
+                    explicit
+                } else {
+                    // The pre-size list excludes restricted references. It
+                    // need not have the same length as the final list.
+                    let Some(indices) =
+                        view.implicit(info.display_order_hint().expect("frame hint"), None)
+                    else {
+                        return Ok(result);
+                    };
+                    derived = indices;
+                    &derived
                 };
-                for i in 0..refs.len() {
-                    let found =
-                        b.scope_indexed(f.size_reference, i as u32, |b| b.bit(f.found_ref))?;
+                for (i, &index) in refs.iter().enumerate() {
+                    let found = b.scope_indexed(f.size_reference, i as u32, |b| {
+                        b.try_map_bit(f.found_ref, |found| {
+                            if found && let Some(p) = view.reference(index, info)? {
+                                if p.order_hint == RESTRICTED_OH {
+                                    return Err(Av2CodecError::invalid("found_ref", found));
+                                }
+                                result.inherited_size = Some(p.size);
+                            }
+                            Ok(found)
+                        })
+                    })?;
                     result.found_ref.push(found);
                     if found {
                         return Ok(result);

@@ -77,7 +77,10 @@ impl FieldContext {
             let analyzer_core::presentation::ActionKind::Reconstruct(picture) = action.kind else {
                 return None;
             };
-            let spatial = graph.picture(picture)?.layer.map(|layer| layer.spatial);
+            let spatial = graph
+                .picture(picture)?
+                .layer
+                .map(|layer| (layer.extended, layer.spatial));
             Some((action.display.is_some(), spatial))
         };
         let selected = role(self.unit);

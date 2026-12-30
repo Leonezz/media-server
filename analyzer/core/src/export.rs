@@ -42,19 +42,40 @@ pub struct ExportRange {
     pub snap_to_gop_idr: bool,
 }
 
-/// An explicit selection uses Analyzer track IDs, which distinguish
-/// successive initializations even if the file reuses a numeric track ID.
+/// Source keeps the original format and lets the provider choose tracks.
+/// Explicit outputs use Analyzer track IDs, which distinguish successive
+/// initializations even when the file reuses a numeric track ID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportTarget {
+    Source,
+    Mp4(ExportTracks),
+    Av2AnnexB(TrackId),
+}
+
+impl ExportTarget {
+    pub fn tracks(self) -> Option<ExportTracks> {
+        match self {
+            Self::Source => None,
+            Self::Mp4(tracks) => Some(tracks),
+            Self::Av2AnnexB(video) => Some(ExportTracks {
+                video: Some(video),
+                audio: None,
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportRequest {
     pub range: ExportRange,
-    pub selected_tracks: Option<ExportTracks>,
+    pub target: ExportTarget,
 }
 
 impl From<ExportRange> for ExportRequest {
     fn from(range: ExportRange) -> Self {
         Self {
             range,
-            selected_tracks: None,
+            target: ExportTarget::Source,
         }
     }
 }
@@ -63,7 +84,14 @@ impl ExportRange {
     pub fn with_tracks(self, tracks: ExportTracks) -> ExportRequest {
         ExportRequest {
             range: self,
-            selected_tracks: Some(tracks),
+            target: ExportTarget::Mp4(tracks),
+        }
+    }
+
+    pub fn av2_annex_b(self, video: TrackId) -> ExportRequest {
+        ExportRequest {
+            range: self,
+            target: ExportTarget::Av2AnnexB(video),
         }
     }
 }
@@ -73,7 +101,7 @@ pub struct ExportPlan {
     pub requested_start: usize,
     /// Inclusive media records. Headers and addressable prefix units are separate.
     pub output: ExportRange,
-    /// Exact file length for copy plans, source sample bytes for a remux.
+    /// Exact file length for copying or elementary extraction, source sample bytes for a remux.
     /// The muxer computes the sizes of the new tables on completion.
     pub total_bytes: usize,
     pub config_count: usize,
@@ -84,21 +112,21 @@ pub struct ExportPlan {
     /// The first displayable video record can follow audio and configuration.
     pub first_picture: Option<FrameId>,
 
-    pub tracks: Option<ExportTracks>,
+    pub target: ExportTarget,
     pub configurations: Vec<FrameId>,
 }
 
 impl ExportPlan {
     pub fn is_remux(&self) -> bool {
-        self.tracks.is_some()
+        matches!(self.target, ExportTarget::Mp4(_))
     }
     pub fn selected_tracks(&self) -> Option<ExportTracks> {
-        self.tracks
+        self.target.tracks()
     }
     pub fn request(&self) -> ExportRequest {
         ExportRequest {
             range: self.output,
-            selected_tracks: self.tracks,
+            target: self.target,
         }
     }
     pub fn configurations(&self) -> &[FrameId] {
@@ -133,6 +161,7 @@ pub trait ClipExporter {
         &self,
         session: &AnalysisSession,
         request: ExportRequest,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
     ) -> AnalyzerResult<PreparedExport>;
 }
 
@@ -152,7 +181,32 @@ impl AnalysisSession {
     pub fn export_plan(&self, request: impl Into<ExportRequest>) -> AnalyzerResult<ExportPlan> {
         Ok(self.prepare_clip(request.into())?.prepared.plan)
     }
+    /// An elementary stream preview may have to reconstruct every sample.
+    /// Cancellation discards only this plan, leaving the source untouched.
+    pub fn export_plan_with_cancel(
+        &self,
+        request: impl Into<ExportRequest>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> AnalyzerResult<ExportPlan> {
+        let mut checkpoint = || {
+            if cancelled() {
+                Err(AnalyzerError::Cancelled)
+            } else {
+                Ok(())
+            }
+        };
+        let clip = self.prepare_with(request.into(), &mut checkpoint)?;
+        Ok(clip.prepared.plan)
+    }
     pub fn prepare_clip(&self, request: ExportRequest) -> AnalyzerResult<PlannedClip<'_>> {
+        self.prepare_with(request, &mut || Ok(()))
+    }
+    fn prepare_with(
+        &self,
+        request: ExportRequest,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
+    ) -> AnalyzerResult<PlannedClip<'_>> {
+        checkpoint()?;
         let Some(provider) = self.queries().exporter() else {
             return Err(AnalyzerError::UnsupportedFormat(
                 self.format.short_label().into(),
@@ -183,7 +237,7 @@ impl AnalysisSession {
 
         Ok(PlannedClip {
             session: self,
-            prepared: provider.prepare(self, request)?,
+            prepared: provider.prepare(self, request, checkpoint)?,
         })
     }
 }

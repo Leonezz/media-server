@@ -2,7 +2,12 @@
 //! cursors. A source declaration alone never makes a backend available.
 use crate::display::{DisplayBackend, DisplayCursor};
 use crate::prediction::PredictionTrace;
-use analyzer_core::{AnalysisSession, CodecId, ExpansionError, FrameId, InspectView};
+use analyzer_core::{
+    AnalysisSession, CodecId, ExpansionError, FrameId, InspectView,
+    presentation::{
+        ActionKind, DecodeAction, DecodeActionId, DisplayEventId, PictureId, PictureOutput,
+    },
+};
 use yams_diagnostics::{ContextError, Diagnostic, Reason, frame, reason};
 
 use crate::{
@@ -14,11 +19,187 @@ use crate::{
 /// including intervening configuration, metadata and decoder read-ahead.
 pub const MAX_ANALYSIS_RECORDS: usize = 512;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Identifies one preview inside a record. A display trigger can release
+/// several pictures, so neither the record nor the action alone is a key.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum VideoSelection {
+    #[default]
+    Default,
+    Action(DecodeActionId),
+    Picture(PictureId),
+    Display(DisplayEventId),
+}
+
+impl From<Option<DecodeActionId>> for VideoSelection {
+    fn from(action: Option<DecodeActionId>) -> Self {
+        action.map_or(Self::Default, Self::Action)
+    }
+}
+
+impl VideoSelection {
+    /// A physical row previews its last display. Keep the event identity
+    /// when a record-only decoder could pick a different picture.
+    pub fn for_record(session: &AnalysisSession, record: FrameId) -> Self {
+        let graph = session.presentation();
+        // An explicitly selected display may cross an edit boundary. A
+        // record preview must still pass the decoder's record eligibility.
+        if !graph.allows_record_preview(record) {
+            return Self::Default;
+        }
+        let mut displays = graph.displays_for_record(record);
+        match (displays.next(), displays.next()) {
+            (None, _) => graph
+                .sole_reconstruction(record)
+                .map_or(Self::Default, Self::Picture),
+            (_, Some(second)) => Self::Display(displays.last().unwrap_or(second).id),
+            (Some(only), None) if !graph.is_direct_display(only.id) => Self::Display(only.id),
+            _ => Self::Default,
+        }
+    }
+
+    /// The owner of the requested syntax. A redisplay is owned by its
+    /// trigger, and a reconstruction is owned by its original producer.
+    pub fn action(self, s: &AnalysisSession) -> Option<DecodeActionId> {
+        let graph = s.presentation();
+        match self {
+            Self::Default => None,
+            Self::Action(id) => Some(id),
+            Self::Picture(id) => Some(graph.picture(id)?.producer),
+            Self::Display(id) => Some(graph.display(id)?.trigger),
+        }
+    }
+
+    pub fn belongs_to(self, session: &AnalysisSession, record: FrameId) -> bool {
+        match self {
+            Self::Default => session.frame(record).is_some(),
+            _ => self
+                .action(session)
+                .and_then(|a| session.presentation().action(a))
+                .is_some_and(|a| a.record == record),
+        }
+    }
+
+    /// The reconstruction that supplies pixels and reference lists. Its
+    /// identity can differ from the syntax owner of the display.
+    pub fn producer(self, session: &AnalysisSession, record: FrameId) -> Option<&DecodeAction> {
+        if !self.belongs_to(session, record) {
+            return None;
+        }
+        let graph = session.presentation();
+        let display = match self {
+            Self::Display(id) => graph.display(id)?,
+            Self::Picture(id) => return graph.action(graph.picture(id)?.producer),
+            Self::Action(id) => {
+                let action = graph.action(id)?;
+                match action.kind {
+                    ActionKind::Reconstruct(_) => return Some(action),
+                    _ => graph.display(action.display?)?,
+                }
+            }
+            Self::Default => match graph.default_display(record) {
+                Some(display) => display,
+                None => {
+                    return graph
+                        .action(graph.picture(graph.sole_reconstruction(record)?)?.producer);
+                }
+            },
+        };
+        graph.action(graph.picture(display.target.ok()?)?.producer)
+    }
+
+    /// A record-only path can safely identify an explicit occurrence only
+    /// when it is the sole, direct display of its trigger.
+    pub fn is_record_preview(self, session: &AnalysisSession, record: FrameId) -> bool {
+        let graph = session.presentation();
+        if !self.belongs_to(session, record) || !graph.allows_record_preview(record) {
+            return false;
+        }
+        let Some(event) = graph.sole_record_display(record) else {
+            return self == Self::Default && graph.uses_record_presentation(record);
+        };
+        (self == Self::Default || self == Self::Display(event.id))
+            && event.target.is_ok()
+            && graph.is_direct_display(event.id)
+    }
+
+    fn purpose(self, s: &AnalysisSession, id: FrameId) -> Result<DecodePurpose, SelectionError> {
+        if self == Self::Default {
+            return Ok(DecodePurpose::Preview(None));
+        }
+        let graph = s.presentation();
+        let action = self
+            .action(s)
+            .and_then(|a| graph.action(a))
+            .filter(|a| a.record == id)
+            .ok_or(SelectionError::Foreign)?;
+        // An action that produces a hidden picture may also release other
+        // pictures. Only an explicit display can select those occurrences.
+        if !matches!(self, Self::Display(_))
+            && let ActionKind::Reconstruct(picture) = action.kind
+            && graph
+                .picture(picture)
+                .is_some_and(|p| p.output == PictureOutput::Hidden)
+        {
+            return Err(SelectionError::Hidden);
+        }
+        match self {
+            Self::Picture(picture) => {
+                if action.kind != ActionKind::Reconstruct(picture) {
+                    return Err(SelectionError::Foreign);
+                }
+                Ok(DecodePurpose::Picture(picture))
+            }
+            Self::Display(display) => Ok(DecodePurpose::Display(display)),
+            Self::Action(_) if matches!(action.kind, ActionKind::Configure(_)) => {
+                Err(SelectionError::Configuration)
+            }
+            Self::Action(_) => Ok(DecodePurpose::Preview(Some(action.id))),
+            Self::Default => unreachable!(),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum SelectionError {
+    #[error("The selected video entity does not belong to this record")]
+    Foreign,
+    #[error("Hidden picture has no preview. Select a display event instead")]
+    Hidden,
+    #[error("A configuration update does not reconstruct or display a picture")]
+    Configuration,
+}
+
+impl Diagnostic for SelectionError {
+    fn diagnostic(&self) -> Option<Reason> {
+        Some(match self {
+            Self::Foreign => reason!("video.selection.foreign"),
+            Self::Hidden => reason!("video.selection.hidden"),
+            Self::Configuration => reason!("video.selection.configuration"),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodePurpose {
     Thumbnail,
     /// None selects the default display for the record.
-    Preview(Option<analyzer_core::presentation::DecodeActionId>),
+    Preview(Option<DecodeActionId>),
+    /// A specific output occurrence, addressed at its trigger record.
+    Display(DisplayEventId),
+    /// A reconstruction, addressed at its producer without assuming output.
+    Picture(PictureId),
     Analysis,
 }
 
@@ -113,6 +294,10 @@ pub fn read_unit_page(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoProbes {
     PreviewOnly,
+    /// Leaf geometry, quantization and spatial motion before refinement.
+    CodingUnits,
+    /// AV2 luma partitions, segment-adjusted QIndex and local slot references.
+    Av2Blocks,
     /// Independently coded regions and samples with no reference pictures.
     Intra,
     /// List-indexed motion cells and recursive sample dependencies.
@@ -122,8 +307,17 @@ pub enum VideoProbes {
 }
 
 impl VideoProbes {
+    /// The interactive comparison overlay also needs prediction lookups.
     pub fn supports_references(self) -> bool {
         matches!(self, Self::MotionGrid | Self::Regions)
+    }
+
+    /// Direct selected references can be measured without a sample trace.
+    pub fn supports_reference_scan(self) -> bool {
+        matches!(
+            self,
+            Self::MotionGrid | Self::Regions | Self::Av2Blocks | Self::CodingUnits
+        )
     }
 }
 
@@ -394,16 +588,32 @@ impl VideoCursor {
         self.decode_selection(s, id, None, cancelled)
     }
 
-    /// Select an explicit action in a record containing more than one picture.
+    /// Resolve the selected entity against this snapshot before touching
+    /// decoder state. A foreign selection cannot fall back to the record.
     pub fn decode_selection(
         &mut self,
         s: &AnalysisSession,
         id: FrameId,
-        action: Option<analyzer_core::presentation::DecodeActionId>,
+        selection: impl Into<VideoSelection>,
         cancelled: impl FnMut() -> bool,
     ) -> DecodeState {
-        self.decode(s, id, DecodePurpose::Preview(action), cancelled)
-            .0
+        let purpose = match selection.into().purpose(s, id) {
+            Ok(purpose) => purpose,
+            Err(error) => {
+                let context = frame!("decode.video", frame_id = id.0, stage = "select")
+                    .with_reason(error.diagnostic());
+                return DecodeState::Undecodable {
+                    missing_prereq: FrameError::new(
+                        id,
+                        "select",
+                        error.to_string(),
+                        ContextError::with_frame(error, context),
+                    ),
+                    nearest_keyframe: None,
+                };
+            }
+        };
+        self.decode(s, id, purpose, cancelled).0
     }
     pub fn decode_for_scan(
         &mut self,
@@ -423,7 +633,7 @@ impl VideoCursor {
     }
 
     pub fn supports_thumbnail(&mut self, s: &AnalysisSession, id: FrameId) -> bool {
-        s.presentation().has_display(id) != Some(false)
+        s.presentation().allows_record_preview(id)
             && self
                 .select(s, id)
                 .is_some_and(|b| b.supports_thumbnail(s, id))

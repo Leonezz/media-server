@@ -8,8 +8,11 @@
 //! The default `av2` feature parses `av02` and `au02` using the AV2-ISOBMFF draft.
 //! Without it, both sample entries round-trip as `SampleEntry::Unknown`.
 
+#[cfg(feature = "av2")]
+pub mod av2_codec;
 pub mod box_type;
 pub mod boxes;
+pub mod codec_descriptor;
 pub mod descriptors;
 pub mod errors;
 pub mod fourcc;

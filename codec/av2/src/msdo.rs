@@ -88,6 +88,14 @@ pub struct Av2Msdo {
 }
 
 impl Av2Msdo {
+    /// §7.6 assigns each decoder context by signalling order, not X label.
+    pub(crate) fn stream_index(&self, x: u8) -> Option<u8> {
+        self.sub_streams
+            .iter()
+            .position(|s| s.sub_xlayer_id == x)
+            .map(|i| i as u8)
+    }
+
     pub(crate) fn parse<B: BitCursor>(b: &mut B) -> Av2CodecResult<Self> {
         let f = Self::F;
         let count = b.try_map_bits(f.num_streams_minus_2, 3, |v| {

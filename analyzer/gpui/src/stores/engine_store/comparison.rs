@@ -1,18 +1,41 @@
 use super::super::viewport::ReferenceViewport;
 use super::*;
-use analyzer_app::{ReferenceGraph, ReferenceScope, project_reference_graph};
-use analyzer_core::SubUnitId;
+use analyzer_app::{
+    ReferenceGraph, ReferenceProbe, ReferenceScope, VideoPin, project_reference_graph,
+};
+use analyzer_core::{ReferenceSource, SubUnitId};
 
 /// These are the exact endpoints shown on the stage. Page selection,
 /// preview decoding and the arrows all consume the same snapshot.
 pub(crate) struct ReferenceWindow<'a> {
     pub graph: ReferenceGraph<'a>,
+    pub can_scan: bool,
+    pub can_probe: bool,
     pub view: ReferenceViewport,
     pub users: Option<&'a [FrameId]>,
 }
 
 impl ReferenceWindow<'_> {
     pub const PAGE: usize = 4;
+
+    /// A spatial CU field proves a list choice at the locked position.
+    /// It cannot drive the interactive prediction overlay or a GOP scan.
+    pub fn supports_probe(tab: &SessionState) -> bool {
+        tab.video_producer()
+            .and_then(|id| crate::playback().video_probes(&tab.session, id))
+            .is_some_and(|probes| {
+                probes.supports_references()
+                    || probes == analyzer_playback::VideoProbes::CodingUnits
+            })
+    }
+
+    pub fn scope(&self, requested: Option<ReferenceScope>) -> ReferenceScope {
+        match requested {
+            Some(ReferenceScope::Block) if self.can_probe => ReferenceScope::Block,
+            Some(ReferenceScope::Gop) if self.can_scan => ReferenceScope::Gop,
+            _ => ReferenceScope::Picture,
+        }
+    }
 
     pub fn count(&self, right: bool) -> usize {
         if right {
@@ -33,20 +56,8 @@ impl ReferenceWindow<'_> {
         Self::page_range(self.view.pages[usize::from(right)], self.count(right))
     }
 
-    pub fn reference(&self, ordinal: usize) -> Option<(ReferenceSlot, Option<FrameId>)> {
-        let slice = self.graph.slice()?;
-        let first = slice.lists[0].len();
-        let list = usize::from(ordinal >= first);
-        let index = if list == 0 { ordinal } else { ordinal - first };
-        let target = *slice.lists[list].get(index)?;
-        Some((
-            ReferenceSlot {
-                slice: self.graph.slice_index?,
-                list,
-                index,
-            },
-            target,
-        ))
+    pub fn reference(&self, ordinal: usize) -> Option<(ReferenceSlot, ReferenceSource)> {
+        ReferenceSlot::at_ordinal(self.graph.slice_index?, self.graph.slice()?, ordinal)
     }
 
     pub fn dependent(&self, index: usize) -> Option<(FrameId, Option<SubUnitId>)> {
@@ -59,7 +70,10 @@ impl ReferenceWindow<'_> {
 
     pub fn pictures(&self) -> Vec<FrameId> {
         let mut ids = vec![self.graph.frame];
-        ids.extend(self.range(false).filter_map(|i| self.reference(i)?.1));
+        ids.extend(
+            self.range(false)
+                .filter_map(|i| self.reference(i)?.1.frame_id()),
+        );
         ids.extend(
             self.range(true)
                 .filter_map(|i| self.dependent(i).map(|p| p.0)),
@@ -77,21 +91,31 @@ impl EngineStore {
         viewport: Option<ReferenceViewport>,
     ) -> Option<ReferenceWindow<'_>> {
         let tab = self.engine.try_active_tab()?;
-        let StageDataKind::Video { frame_id, .. } = tab.stage_data else {
-            return None;
-        };
+        let frame_id = tab.video_producer()?;
+        let can_scan = can_scan_references(&tab.session, frame_id);
+        let can_probe = ReferenceWindow::supports_probe(tab);
         let mut graph =
             project_reference_graph(&tab.session, frame_id, &tab.selection.lineage_stack)?;
-        if let Some((x, y)) = tab.video_focus.probe
+        if can_probe
+            && let Some((x, y)) = tab.video_focus.probe
             && tab.video_focus.graph == Some(ReferenceScope::Block)
             && let Some(DecodeState::Ready(frame)) = self.active_decode_state()
-            && let Some(cell) = frame.blocks.as_ref().and_then(|b| {
-                b.for_component(self.prediction_component((x, y)))
-                    .prediction_at(x, y)
+            && let Some(slice) = frame.blocks.as_ref().and_then(|b| {
+                let map = b.for_component(self.prediction_component((x, y)));
+                let probe = ReferenceProbe::at(map, x, y)?;
+                if map.coding_units().is_some()
+                    && let Some(pin) = tab
+                        .video_focus
+                        .comparison
+                        .and_then(VideoComparison::reference)
+                {
+                    return Some(pin.slice);
+                }
+                Some(probe.slice_index())
             })
-            && cell.slice_index < graph.picture.slices.len()
+            && slice < graph.picture.slices.len()
         {
-            graph.slice_index = Some(cell.slice_index);
+            graph.slice_index = Some(slice);
         } else if graph.slice_index.is_none() && graph.picture.slices.len() == 1 {
             graph.slice_index = Some(0);
         }
@@ -100,14 +124,20 @@ impl EngineStore {
             .filter(|v| v.source == tab.session.source_id)
             .unwrap_or_else(|| ReferenceViewport::new(tab.session.source_id, frame_id, slice))
             .follow(frame_id, slice);
-        let users = if view.show_all_candidates {
+        let users = if !can_scan || view.show_all_candidates {
             None
         } else if let Some(scan) = self.active_reference_scan() {
             Some(scan.users(frame_id))
         } else {
             self.scan_running().then_some(&[][..])
         };
-        Some(ReferenceWindow { graph, view, users })
+        Some(ReferenceWindow {
+            graph,
+            can_scan,
+            can_probe,
+            view,
+            users,
+        })
     }
 }
 
@@ -118,7 +148,7 @@ pub(super) struct FramePair {
     source: SourceId,
     revision: u64,
     pub(super) comparison: VideoComparison,
-    target: FrameId,
+    target: VideoPin,
     frame: Option<DisplayFrame>,
 }
 
@@ -127,11 +157,9 @@ impl FramePair {
         self.primary.mode == DecodeMode::Video(channel)
             && match self.comparison {
                 VideoComparison::Reference(_) => matches_target(tab, self.primary),
-                VideoComparison::Pinned(_) => {
-                    self.primary.session_id == tab.id
-                        && tab.comparison_target(self.comparison) == Some(self.target)
-                }
+                VideoComparison::Pinned(_) => self.primary.session_id == tab.id,
             }
+            && tab.comparison_target(self.comparison) == Some(self.target)
             && self.source == tab.session.source_id
             && (self.revision == tab.session.revision
                 || tab.session.extends_revision(self.revision))
@@ -139,8 +167,8 @@ impl FramePair {
 
     fn key(&self) -> DecodeKey {
         DecodeKey {
-            action: None,
-            frame_id: self.target,
+            selection: self.target.selection,
+            frame_id: self.target.frame,
             ..self.primary
         }
     }
@@ -164,14 +192,14 @@ impl EngineStore {
         {
             return None;
         }
-        if matches!(pair.comparison, VideoComparison::Pinned(id) if Some(id) == self.active_tab().selection.selected_frame)
+        if matches!(pair.comparison, VideoComparison::Pinned(pin) if Some(pin) == self.active_tab().current_video_pin())
         {
             return None;
         }
         let frame = pair.frame.as_ref();
         Some(PairView {
             comparison: pair.comparison,
-            target: pair.target,
+            target: pair.target.frame,
             state: frame.map(|f| &*f.picture.state),
             image: frame.and_then(|f| f.image.as_ref()),
         })
@@ -222,7 +250,7 @@ impl EngineStore {
             return;
         };
         if !matches!(&*primary.picture.state, DecodeState::Ready(_))
-            || matches!(mode, VideoComparison::Pinned(id) if primary.key.frame_id == id)
+            || matches!(mode, VideoComparison::Pinned(pin) if Some(pin) == self.active_tab().current_video_pin())
             || self.active_tab().comparison_target(mode).is_none()
         {
             self.release_pair(cx);

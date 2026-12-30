@@ -101,15 +101,9 @@ fn has_sample_syntax(codec: &CodecKind) -> bool {
     codec.id().is_some() && codec != &VVC
 }
 
-fn separate_alpha(track: &Track) -> bool {
+pub(in crate::ingest) fn separate_alpha(track: &Track) -> bool {
     track.video.is_some_and(|v| v.alpha_mode != 0)
         && matches!(track.codec_id.as_str(), "V_VP8" | "V_VP9")
-}
-
-/// The VPx base picture alone cannot represent an alpha stream carried
-/// in BlockAdditional. Syntax and packet access remain independent.
-pub fn requires_separate_alpha(session: &AnalysisSession, id: TrackId) -> bool {
-    session.matroska_track(id).is_some_and(separate_alpha)
 }
 
 fn describe(id: TrackId, codec: CodecKind, t: &Track) -> MediaTrack {

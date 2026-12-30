@@ -17,6 +17,11 @@ pub enum ReferenceTarget {
     ShortTerm(i64),
     LongTerm(i64),
     LongTermLsb(u16),
+    /// A picture from a direct reference layer in this access unit.
+    InterLayer {
+        layer_id: u8,
+        poc: i64,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PictureReferences {
@@ -49,8 +54,46 @@ pub enum PictureDetails {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReferenceSetEntry {
     pub target: ReferenceTarget,
-    pub frame_id: Option<FrameId>,
+    pub source: ReferenceSource,
     pub used: bool,
+}
+
+/// The result of list construction, independent of measured block usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceSource {
+    Coded(FrameId),
+    /// H.266 §8.3.4 supplies a reference picture with no coded record.
+    Generated {
+        poc: i32,
+    },
+    Missing,
+}
+
+impl ReferenceSource {
+    pub fn frame_id(self) -> Option<FrameId> {
+        match self {
+            Self::Coded(id) => Some(id),
+            Self::Generated { .. } | Self::Missing => None,
+        }
+    }
+}
+
+impl fmt::Display for ReferenceSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Coded(id) => write!(f, "#{}", id.0),
+            Self::Generated { poc } => write!(f, "generated POC {poc}"),
+            Self::Missing => f.write_str("?"),
+        }
+    }
+}
+
+/// Coordinates in one slice's active L0/L1 lists, including repeated slots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeneratedReference {
+    pub list: usize,
+    pub slot: usize,
+    pub poc: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,9 +122,44 @@ pub struct SliceReferences {
     pub sub_unit_id: SubUnitId,
     pub slice_type: SliceKind,
     pub dependent: bool,
-    /// Candidate frame IDs by active reference index. A missing entry does
-    /// not shift later slots. Actual block usage requires slice-data decoding.
+    /// Physical candidate IDs by active reference index, for reverse links
+    /// and replay. Use `source` to distinguish generated and missing slots.
     pub lists: [Vec<Option<FrameId>>; 2],
+    /// Sparse recovery evidence. Ordinary slices allocate nothing for it.
+    pub generated: Box<[GeneratedReference]>,
+}
+
+impl SliceReferences {
+    fn resolve(&self, list: usize, slot: usize, id: Option<FrameId>) -> ReferenceSource {
+        if let Some(id) = id {
+            return ReferenceSource::Coded(id);
+        }
+        match self
+            .generated
+            .iter()
+            .find(|g| g.list == list && g.slot == slot)
+        {
+            Some(g) => ReferenceSource::Generated { poc: g.poc },
+            None => ReferenceSource::Missing,
+        }
+    }
+
+    /// An out-of-range address is distinct from an unresolved active slot.
+    pub fn source(&self, list: usize, slot: usize) -> Option<ReferenceSource> {
+        Some(self.resolve(list, slot, *self.lists.get(list)?.get(slot)?))
+    }
+
+    pub fn sources(&self) -> impl Iterator<Item = (usize, usize, ReferenceSource)> {
+        self.lists
+            .iter()
+            .enumerate()
+            .flat_map(move |(list, slots)| {
+                slots
+                    .iter()
+                    .enumerate()
+                    .map(move |(slot, &id)| (list, slot, self.resolve(list, slot, id)))
+            })
+    }
 }
 
 impl fmt::Display for PictureReferences {
@@ -120,10 +198,18 @@ impl PictureReferences {
         self.slices.iter().flat_map(|s| s.lists.iter().flatten())
     }
 
-    /// Count unavailable active L0/L1 slots across every slice segment,
-    /// including repetitions. A retained RPS entry alone is not a slot.
+    /// Unresolved active addresses in slice/list/slot order. A retained RPS
+    /// entry alone is not a slot, and a generated reference is resolved.
+    pub fn missing_slots(&self) -> impl Iterator<Item = (usize, usize, usize)> {
+        self.slices.iter().enumerate().flat_map(|(i, slice)| {
+            slice.sources().filter_map(move |(list, slot, source)| {
+                (source == ReferenceSource::Missing).then_some((i, list, slot))
+            })
+        })
+    }
+
     pub fn missing_slot_count(&self) -> usize {
-        self.slots().filter(|slot| slot.is_none()).count()
+        self.missing_slots().count()
     }
 
     /// Leading pictures skipped when decoding from a random access point can
@@ -155,16 +241,14 @@ impl PictureReferences {
                     ShortTerm(poc) => format!("ST POC {poc}"),
                     LongTerm(poc) => format!("LT POC {poc}"),
                     LongTermLsb(lsb) => format!("LT LSB {lsb}"),
+                    InterLayer { layer_id, poc } => format!("ILRP layer {layer_id} POC {poc}"),
                 };
-                let id = reference
-                    .frame_id
-                    .map_or_else(|| "?".to_owned(), |id| format!("#{}", id.0));
                 let usage = if reference.used {
                     "current"
                 } else {
                     "retained"
                 };
-                format!("{target} → {id} ({usage})")
+                format!("{target} → {} ({usage})", reference.source)
             })
             .collect::<Vec<_>>();
         Some(format!("RPS: {}", entries.join(", ")))
@@ -201,20 +285,16 @@ impl fmt::Display for SliceReferences {
                 if index > 0 {
                     f.write_str(", ")?;
                 }
-                match slot {
-                    Some(id) => {
-                        write!(f, "#{}", id.0)?;
-                        if let Some(rows) = self
-                            .field
-                            .as_ref()
-                            .and_then(|field| field.targets[i].get(index))
-                            .copied()
-                            .flatten()
-                        {
-                            write!(f, " {}", field_name(rows))?;
-                        }
-                    }
-                    None => f.write_str("?")?,
+                write!(f, "{}", self.resolve(i, index, *slot))?;
+                if slot.is_some()
+                    && let Some(rows) = self
+                        .field
+                        .as_ref()
+                        .and_then(|field| field.targets[i].get(index))
+                        .copied()
+                        .flatten()
+                {
+                    write!(f, " {}", field_name(rows))?;
                 }
             }
             f.write_str("]")?;

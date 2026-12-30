@@ -581,10 +581,14 @@ fn keyframe_strip(
         } else {
             t!("overview_reading")
         };
-        let caption = tab
-            .session
-            .frame_time(id)
-            .map(|v| analyzer_app::format_micros(v.micros()))
+        let selection = tab
+            .current_video_pin()
+            .filter(|p| p.frame == id)
+            .map(|p| p.selection)
+            .unwrap_or_default();
+        let caption = analyzer_app::VideoStep::at_selection(&tab.session, id, selection)
+            .at
+            .map(analyzer_app::format_micros)
             .unwrap_or_else(|| "—".to_owned());
         let label = t!("overview_view_keyframe", label = caption, frame = id.0).into_owned();
         gpui::base::Button::new(("overview-key", id.0 as usize))

@@ -14,6 +14,13 @@ use gpui::Context;
 
 use super::EngineStore;
 
+/// An indexed candidate list is useful even without measured block usage.
+pub(crate) fn can_scan_references(session: &analyzer_core::AnalysisSession, id: FrameId) -> bool {
+    crate::playback()
+        .video_probes(session, id)
+        .is_some_and(analyzer_playback::VideoProbes::supports_references)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Scope {
     tab: SessionId,
@@ -73,6 +80,7 @@ impl ScanState {
     ) -> Option<Arc<AtomicBool>> {
         if matches!(self, Self::Running(_))
             || !matches!(tab.stage_data, StageDataKind::Video { frame_id, .. } if frame_id == anchor)
+            || !can_scan_references(&tab.session, anchor)
         {
             return None;
         }
@@ -254,6 +262,40 @@ mod tests {
             .engine
             .reduce(AppCommand::SelectAnchor(EntityAnchor::Frame(frame)));
         store.scan.reconcile(store.engine.active_tab(), false);
+    }
+
+    #[test]
+    fn vvc_lists_candidates_but_cannot_start_a_block_usage_scan() {
+        use analyzer_app::ReferenceScope;
+        let bytes = include_bytes!("../../../../../codec/vvc/tests/vvenc-b.vvc");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("vvenc-b.vvc", bytes.as_slice().into(), None)
+                .unwrap();
+        let mut store =
+            EngineStore::new(vec![("vvenc".into(), None, PreparedSession::new(session))]);
+        let (location, trigger) = store.active_tab().video_location("display:3").unwrap();
+        let (_, producer) = store.active_tab().video_location("picture:1").unwrap();
+        store.engine.reduce(AppCommand::Locate(location));
+        let window = store.reference_window(None).unwrap();
+        assert_ne!(trigger.frame, producer.frame);
+        assert_eq!(window.graph.frame, producer.frame);
+        assert!(window.count(false) > 0);
+        assert!(!window.can_scan);
+        assert_eq!(
+            window.scope(Some(ReferenceScope::Block)),
+            ReferenceScope::Block
+        );
+        assert_eq!(
+            window.scope(Some(ReferenceScope::Gop)),
+            ReferenceScope::Picture
+        );
+        assert!(
+            store
+                .scan
+                .begin(store.engine.active_tab(), trigger.frame, None)
+                .is_none()
+        );
+        assert!(!store.scan_running());
     }
 
     #[test]

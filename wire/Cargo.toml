@@ -12,10 +12,12 @@ crate-type = ["lib"]
 [features]
 default = []
 framed = ["dep:tokio-util"]
+language = ["dep:oxilangtag"]
 xml = ["dep:quick-xml", "yams-diagnostics/macros"]
 
 [dependencies]
 crc32fast = { workspace = true }
+oxilangtag = { workspace = true, optional = true }
 yams-diagnostics = { workspace = true }
 bytes = { workspace = true }
 quick-xml = { workspace = true, optional = true }

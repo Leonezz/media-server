@@ -28,12 +28,21 @@ codec-h26x.workspace = true
 codec-h264 = { workspace = true, features = ["decode"] }
 
 codec-hevc = { workspace = true, features = ["decode"] }
+codec-vvc = { workspace = true, features = ["decode"] }
 
 codec-av1 = { workspace = true, features = ["decode"] }
+codec-av2 = { workspace = true, features = ["decode"] }
 codec-vp8 = { workspace = true, features = ["decode"] }
 codec-vp9 = { workspace = true, features = ["decode"] }
 codec-prores = { workspace = true, features = ["decode"] }
 
 [dev-dependencies]
+analyzer-inputs = { workspace = true, features = ["test-support"] }
+media-core.workspace = true
+mp4-formats.workspace = true
 mpegts-adapter.workspace = true
 mpegts-formats.workspace = true
+rtp-adapter.workspace = true
+rtp-formats = { workspace = true, features = ["codecs"] }
+sdp-formats.workspace = true
+sha2.workspace = true

@@ -198,6 +198,7 @@ pub(crate) async fn run_session(
         return;
     }
 
+    let mut close_reason = "ended";
     match resource {
         PreparedMediaResource::Publish { publication, grant } => {
             let mut demux = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig::default());
@@ -428,7 +429,21 @@ pub(crate) async fn run_session(
                                 }
                                 frame_ts_buf.clear();
                                 if let Err(err) = muxer.push_frame(&frame, &mut frame_ts_buf) {
-                                    if let Some(count) = mux_failures.record_at(Instant::now())
+                                    let sample = mux_failures.record_at(Instant::now());
+                                    let terminal = muxer.video_rejection(&frame, &err).is_some();
+                                    observability::counter!(
+                                        "yams_mpegts_mux_failures_total", "protocol" => "srt",
+                                        "outcome" => if terminal { "closed" } else { "skipped" }
+                                    ).increment(1);
+                                    if terminal {
+                                        if tracing::enabled!(tracing::Level::WARN) {
+                                            let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.ts_mux"));
+                                            tracing::warn!(operation = "srt.ts_mux", session_id, count = mux_failures.total(), code = report.code(), error = %report, "cannot deliver the selected MPEG-TS video track");
+                                        }
+                                        close_reason = "mux_failed";
+                                        break;
+                                    }
+                                    if let Some(count) = sample
                                         && tracing::enabled!(tracing::Level::DEBUG)
                                     {
                                         let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("srt.ts_mux"));
@@ -571,5 +586,5 @@ pub(crate) async fn run_session(
             }
         }
     }
-    obs.close("ended");
+    obs.close(close_reason);
 }

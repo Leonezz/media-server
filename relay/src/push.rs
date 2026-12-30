@@ -21,6 +21,14 @@ use crate::{
     session::{Attempt, Claim, drive, media_by},
 };
 
+// A missing codec alone cannot distinguish an absent track from an unknown
+// one. Capture both facts from the subscription bound to this attempt.
+struct SourceTracks {
+    codecs: PrimaryCodecs,
+    has_video: bool,
+    has_audio: bool,
+}
+
 impl Push {
     /// Subscribe before dialing. Each call has exactly one destination.
     pub async fn run(
@@ -104,7 +112,11 @@ impl Push {
                     rx,
                     controls,
                     feedback,
-                    subscription.snapshot().primary_codecs(),
+                    SourceTracks {
+                        codecs: subscription.snapshot().primary_codecs(),
+                        has_video: subscription.has_video(),
+                        has_audio: subscription.has_audio(),
+                    },
                 ),
                 feed(subscription, initial, self, tx, requests, attempt),
             )
@@ -129,7 +141,7 @@ impl Push {
         mut rx: mpsc::Receiver<MediaFrame>,
         mut controls: mpsc::Receiver<ClientControl>,
         feedback: mpsc::Sender<Option<String>>,
-        codecs: PrimaryCodecs,
+        source: SourceTracks,
     ) -> Result<(), RelayError> {
         match &self.remote {
             Destination::Moq(endpoint) => {
@@ -146,8 +158,8 @@ impl Push {
                 let client = crate::endpoint::webrtc_client(Default::default());
                 let tracks = self.playback.tracks();
                 let probe = webrtc_client::client::WhipProbe {
-                    audio: codecs.audio.filter(|_| tracks.audio()),
-                    video: codecs.video.filter(|_| tracks.video()),
+                    audio: source.codecs.audio.filter(|_| tracks.audio()),
+                    video: source.codecs.video.filter(|_| tracks.video()),
                     keyframe_request_tx: Some(feedback),
                     ..Default::default()
                 };
@@ -158,12 +170,18 @@ impl Push {
                     CmafMethod::Post => HttpMethod::Post,
                     CmafMethod::Put => HttpMethod::Put,
                 };
-                CmafClient::<DefaultHttpBackend>::new(CmafClientConfig {
+                let mut config = CmafClientConfig {
                     ingest_method,
                     ..Default::default()
-                })
-                .push(url, &mut rx, Some(&mut controls))
-                .await?;
+                };
+                // Keep waiting for unknown companion tracks, but never for a
+                // track excluded by playback or by an exhaustive source init.
+                let tracks = self.playback.tracks();
+                config.mux.expect_video = tracks.video() && source.has_video;
+                config.mux.expect_audio = tracks.audio() && source.has_audio;
+                CmafClient::<DefaultHttpBackend>::new(config)
+                    .push(url, &mut rx, Some(&mut controls))
+                    .await?;
             }
             Destination::Rtmp(target) => {
                 RtmpClient::default()

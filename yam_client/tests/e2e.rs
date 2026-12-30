@@ -192,21 +192,16 @@ impl TestServer {
     }
 }
 
-#[tokio::test]
-async fn vvc_http_ts_pipe_publishes_rtsp_and_records_a_replayed_picture() {
+fn vtm_transport(
+    times_ms: &[u64],
+) -> (bytes::BytesMut, usize, codec_common::video::VideoFrameUnit) {
     use bytes::BytesMut;
-    use clap::Parser;
     use codec_common::{
         FrameType, MediaFrameTimestamp,
-        video::{VideoCodecCommon, VideoFrameInfo, VideoFrameUnit, reader::parse_to_nal_units},
+        video::{VideoCodecCommon, VideoFrameInfo, reader::parse_to_nal_units},
     };
     use media_core::MediaFrame;
-    use mpegts_adapter::{MpegTsMuxer, MpegTsStreamDemuxEngine};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use yam_client::{
-        cli::{ClientCli, Command},
-        pipeline::sinks::stats::evaluate_assertions,
-    };
+    use mpegts_adapter::MpegTsMuxer;
 
     // Repeat the VTM IDR (the second AUD starts at 364) so the TS demuxer
     // can establish an AU boundary without reaching end of stream.
@@ -215,7 +210,7 @@ async fn vvc_http_ts_pipe_publishes_rtsp_and_records_a_replayed_picture() {
     let mut mux = MpegTsMuxer::new(Default::default()).unwrap();
     let mut ts = BytesMut::new();
     let mut split = 0;
-    for ms in [0, 40, 80, 120] {
+    for &ms in times_ms {
         split = ts.len();
         mux.push_frame(
             &MediaFrame::Video {
@@ -230,6 +225,22 @@ async fn vvc_http_ts_pipe_publishes_rtsp_and_records_a_replayed_picture() {
         )
         .unwrap();
     }
+    (ts, split, key)
+}
+
+#[tokio::test]
+async fn vvc_http_ts_pipe_publishes_rtsp_and_records_a_replayed_picture() {
+    use clap::Parser;
+    use codec_common::video::VideoFrameUnit;
+    use media_core::MediaFrame;
+    use mpegts_adapter::MpegTsStreamDemuxEngine;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use yam_client::{
+        cli::{ClientCli, Command},
+        pipeline::sinks::stats::evaluate_assertions,
+    };
+
+    let (ts, split, key) = vtm_transport(&[0, 40, 80, 120]);
     let srv = TestServer::start().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let source = format!("http://{}/source.ts", listener.local_addr().unwrap());
@@ -749,6 +760,8 @@ async fn push_and_pull_with_assertions_and_flv_capture() {
             protocol: None,
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -861,6 +874,8 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
             protocol: None,
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -889,6 +904,8 @@ async fn pipe_relays_live_stream_to_multiple_sinks() {
             out_format: None,
             in_protocol: None,
             out_protocol: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -1533,6 +1550,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                 TrackBox {
                     tkhd: TrackHeaderBox::default_video(1, 256, 144, 333),
                     tref: None,
+                    trgr: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -1599,6 +1617,7 @@ async fn e2e_mp4_input_push_and_pipe() {
                 TrackBox {
                     tkhd: TrackHeaderBox::default_audio(2, 300),
                     tref: None,
+                    trgr: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -1687,6 +1706,8 @@ async fn e2e_mp4_input_push_and_pipe() {
             out_format: None,
             in_protocol: None,
             out_protocol: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Asap,
             video_track: None,
@@ -1719,6 +1740,8 @@ async fn e2e_mp4_input_push_and_pipe() {
             protocol: None,
             source: PushSourceKind::Mp4,
             input: Some(mp4_path.display().to_string()),
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: true,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -1898,6 +1921,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
                 TrackBox {
                     tkhd: TrackHeaderBox::default_video(1, 256, 144, 0),
                     tref: None,
+                    trgr: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -1925,6 +1949,7 @@ async fn e2e_fmp4_input_push_and_pipe() {
                 TrackBox {
                     tkhd: TrackHeaderBox::default_audio(2, 0),
                     tref: None,
+                    trgr: None,
                     edts: None,
                     mdia: MediaBox {
                         mdhd: MediaHeaderBox {
@@ -2157,6 +2182,8 @@ async fn e2e_fmp4_input_push_and_pipe() {
             out_format: None,
             in_protocol: None,
             out_protocol: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Asap,
             video_track: None,
@@ -2193,6 +2220,8 @@ async fn e2e_fmp4_input_push_and_pipe() {
             protocol: None,
             source: PushSourceKind::Mp4,
             input: Some(fmp4_path.display().to_string()),
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: true,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2288,6 +2317,8 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
             out_format: None,
             in_protocol: None,
             out_protocol: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2341,6 +2372,8 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
             protocol: None,
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2425,6 +2458,163 @@ async fn e2e_pull_and_pipe_output_mp4_and_fmp4() {
     srv.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn short_video_only_av2_files_publish_over_cmaf_before_eof() {
+    use clap::Parser;
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{
+            VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
+            reader::parse_to_nal_units,
+        },
+    };
+    use media_core::MediaFrame;
+    use mp4_adapter::mux::{Fmp4Muxer, Mp4Muxer};
+    use yam_client::cli::{ClientCli, Command};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mp4 = dir.path().join("source.mp4");
+    let fmp4 = dir.path().join("source.m4s");
+    let ivf = include_bytes!("../../analyzer/inputs/tests/svt-av2.ivf");
+    let key = parse_to_nal_units(&ivf[44..286], VideoCodecCommon::AV2, None).unwrap();
+    let VideoFrameUnit::Av2 { unit } = &key else {
+        unreachable!()
+    };
+    let mut flat = Mp4Muxer::new(std::fs::File::create(&mp4).unwrap());
+    let mut fragmented = Fmp4Muxer::new(std::fs::File::create(&fmp4).unwrap(), Default::default());
+    let header = MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+        layer_id: None,
+    };
+    flat.write_frame(&header).unwrap();
+    fragmented.write_frame(&header).unwrap();
+    // Stay below the default 64-sample startup window and ten-second
+    // fragment ceiling. Waiting for audio would publish only at EOF.
+    const SAMPLES: u64 = 18;
+    for i in 0..SAMPLES {
+        let frame = MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_ms(i * 100),
+            ),
+            payload: key.clone(),
+        };
+        flat.write_frame(&frame).unwrap();
+        fragmented.write_frame(&frame).unwrap();
+    }
+    flat.finish().unwrap();
+    fragmented.finish().unwrap();
+
+    let srv = TestServer::start().await;
+    let av02 = dir.path().join("source.ivf");
+    std::fs::write(&av02, local_ivf::key_sequence(SAMPLES as u32)).unwrap();
+    let timed = dir.path().join("timed.ivf");
+    std::fs::write(&timed, local_ivf::fractional_keys(SAMPLES as u32)).unwrap();
+    for (stream, input) in [
+        ("push", mp4),
+        ("pipe", fmp4),
+        ("ivf", av02),
+        ("timed", timed),
+    ] {
+        let ingest = format!("{}/cmaf/v1/live/{stream}", srv.http_base());
+        let input = input.to_str().unwrap();
+        let cli = match stream {
+            "ivf" | "timed" => ClientCli::try_parse_from([
+                "yam_client",
+                "push",
+                &ingest,
+                "--protocol",
+                "cmaf",
+                "--source",
+                "ivf",
+                "--input",
+                input,
+                "--ivf-pts-as-dts",
+                if stream == "timed" { "1224" } else { "1" },
+            ]),
+            "push" => ClientCli::try_parse_from([
+                "yam_client",
+                "push",
+                &ingest,
+                "--protocol",
+                "cmaf",
+                "--source",
+                "mp4",
+                "--input",
+                input,
+            ]),
+            _ => ClientCli::try_parse_from([
+                "yam_client",
+                "pipe",
+                "-i",
+                input,
+                "-o",
+                &ingest,
+                "--out-protocol",
+                "cmaf",
+            ]),
+        }
+        .unwrap();
+        let publish = async {
+            match cli.command {
+                Command::Push(args) => commands::push::execute(cli.global, args).await,
+                Command::Pipe(args) => commands::pipe::execute(cli.global, args).await,
+                _ => unreachable!(),
+            }
+        };
+        let watch = async {
+            srv.wait_stream_active(stream).await;
+            let url = format!("{}/fmp4/v1/live/{stream}.mp4", srv.http_base());
+            let pull = ClientCli::try_parse_from([
+                "yam_client",
+                "pull",
+                &url,
+                "--protocol",
+                "httpfmp4",
+                "--max-frames",
+                "2",
+            ])
+            .unwrap();
+            let Command::Pull(play) = pull.command else {
+                unreachable!()
+            };
+            commands::pull::execute(pull.global, *play).await
+        };
+        let (sent, received) = timeout(Duration::from_secs(10), async {
+            tokio::pin!(publish);
+            let received = tokio::select! {
+                result = watch => result.unwrap(),
+                result = &mut publish => {
+                    result.unwrap();
+                    panic!("AV2 playback must start before the upload ends");
+                }
+            };
+            (publish.await.unwrap(), received)
+        })
+        .await
+        .unwrap();
+        let source = sent.source.detail.unwrap();
+        assert_eq!(source["video_codec"], "AV2");
+        if matches!(stream, "ivf" | "timed") {
+            assert_eq!(source["ivf_pts_as_dts"], true);
+        } else {
+            assert_eq!(source["is_fragmented"], stream == "pipe");
+        }
+        assert!(source["audio_track_id"].is_null());
+        let upload = &sent.sinks[0];
+        assert_eq!(upload.kind, "cmaf-push");
+        assert_eq!(upload.frames_consumed, SAMPLES);
+        assert_eq!(upload.detail.as_ref().unwrap()["status"], 200);
+        let stats = received.sinks[0].stats.as_ref().unwrap();
+        assert_eq!(stats.video_codec.as_deref(), Some("AV2"));
+        assert_eq!((stats.video_frames, stats.video_keyframes), (2, 2));
+        assert_eq!(stats.audio_frames, 0);
+    }
+    srv.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
     let srv = TestServer::start().await;
@@ -2439,6 +2629,8 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
             protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2549,6 +2741,8 @@ async fn e2e_cmaf_ingest_and_httpfmp4_pull_cross_protocol() {
             protocol: None,
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2643,6 +2837,8 @@ async fn e2e_hls_pull_and_cross_protocol() {
             protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -2754,6 +2950,8 @@ async fn e2e_dash_pull_and_cross_protocol() {
             protocol: Some(yam_client::cli::ProtocolChoice::Cmaf),
             source: PushSourceKind::Synthetic,
             input: None,
+            ivf_pts_as_dts: None,
+            input_rate: None,
             loop_input: false,
             pace: PaceMode::Realtime,
             video_track: None,
@@ -3073,6 +3271,8 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                     protocol,
                     source: PushSourceKind::Flv,
                     input: Some(empty_flv.display().to_string()),
+                    ivf_pts_as_dts: None,
+                    input_rate: None,
                     loop_input: false,
                     pace: PaceMode::Asap,
                     video_track: None,
@@ -3140,6 +3340,8 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                     protocol,
                     source: PushSourceKind::Synthetic,
                     input: None,
+                    ivf_pts_as_dts: None,
+                    input_rate: None,
                     loop_input: false,
                     pace: PaceMode::Realtime,
                     video_track: None,
@@ -3226,7 +3428,6 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
             push_cancel.clone(),
         )
         .unwrap();
-        let keyframe_tx = src.keyframe_tx.clone();
         let sink = spawn_protocol_push_sink(
             ProtocolPushConfig {
                 target: PreparedTarget::parse(
@@ -3244,7 +3445,7 @@ async fn webrtc_and_moq_reports_cover_bounded_runs_user_cancellation_and_empty_i
                 simulcast: Vec::new(),
                 moq_underlay: MoqUnderlayChoice::Auto,
                 moq_publish_mode: MoqPublishModeChoice::Publish,
-                keyframe_tx,
+                source: src.capabilities.clone(),
             },
             ClientTap::Noop(client_utils::tap::NoopTap),
             push_cancel.clone(),
@@ -3435,6 +3636,8 @@ async fn synthetic_gb28181_push_defaults_to_pcmu_and_explicit_opus_fails_closed(
         protocol: None,
         source: PushSourceKind::Synthetic,
         input: None,
+        ivf_pts_as_dts: None,
+        input_rate: None,
         loop_input: false,
         pace: PaceMode::Realtime,
         video_track: None,
@@ -3480,6 +3683,16 @@ async fn synthetic_gb28181_push_defaults_to_pcmu_and_explicit_opus_fails_closed(
 
     tasks.shutdown().await;
 }
+
+#[path = "e2e/local_av2.rs"]
+mod local_av2;
+#[path = "e2e/local_ivf.rs"]
+mod local_ivf;
+#[path = "e2e/local_vvc.rs"]
+mod local_vvc;
+
+#[path = "e2e/local_ts.rs"]
+mod local_ts;
 
 #[path = "e2e/whip.rs"]
 mod whip;

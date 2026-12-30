@@ -1,0 +1,120 @@
+//! Embedded layers share one reference map within an extended stream.
+//! Keep the original M and T identifiers. The assembler filters and ranks
+//! references before the backend sees the resulting explicit slot list.
+
+use super::DecodeError;
+use crate::{assembly::Av2CodedFrame, obu::Av2ObuType};
+
+/// A reduced picture or one using scaled samples can be checked again
+/// when redisplayed. Ignore unused slots belonging to other producers.
+pub(super) fn scaled_output(frame: &Av2CodedFrame) -> bool {
+    let seq = frame.config().syntax();
+    let s = &seq.prefix;
+    let info = frame.info();
+    s.max_mlayer_id != 0
+        && (info.scaled_prediction
+            || info.coded_size(seq, super::mfh::selected(frame))
+                != Some((s.max_frame_width(), s.max_frame_height())))
+}
+
+pub(super) fn check(frame: &Av2CodedFrame) -> Result<(), DecodeError> {
+    let seq = frame.config().syntax();
+    let embedded = seq.prefix.max_mlayer_id != 0;
+    if !embedded && seq.prefix.max_tlayer_id == 0 {
+        return Ok(());
+    }
+    let kind = frame.header().obu_type;
+    let tip = kind.is_tip_frame();
+    // §5.18.2. Only inter tiles and TIP can need projection of an
+    // implicit list. Key, switch, bridge and redisplay instructions
+    // carry their own refresh or slot selection.
+    if !matches!(
+        kind,
+        Av2ObuType::RegularTileGroup | Av2ObuType::LeadingTileGroup
+    ) && !tip
+    {
+        return Ok(());
+    }
+    let info = frame.info();
+    // §§6.17.2, 6.19.7.10–11. An inter picture with only intra blocks
+    // can have a resolved empty list. TIP still needs its reference pair.
+    if (info.frame_is_inter == Some(true) || tip)
+        && (info
+            .reference_slots()
+            .is_none_or(|slots| tip && slots.is_empty())
+            || info
+                .parameters
+                .as_ref()
+                .is_none_or(|p| p.reference_map_bit.is_none())
+            || info.prediction.is_none())
+    {
+        return Err(DecodeError::Unsupported(
+            "unresolved layered reference list",
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn one_native_map_per_stream_includes_all_embedded_layers() {
+    use super::{
+        MAX_REFERENCE_SAMPLES, ReconstructionHistory, assembled_units, can_keep_key, check_frame,
+    };
+
+    let stream = assembled_units(include_bytes!("../../tests/data/avm-mlayer-tip.obu"));
+    let unit = &stream[0];
+    let first = &unit.frames()[0];
+    let seq = first.config().syntax();
+    let samples = 64 * 64 * (u64::from(seq.reference_slots()) + 1);
+    let history = ReconstructionHistory::advance(None, unit).unwrap();
+    assert_eq!(history.reservations.iter().sum::<u64>(), samples);
+    assert!(can_keep_key(seq, first.header().obu_type));
+    let other = MAX_REFERENCE_SAMPLES - samples;
+    for frame in unit.frames() {
+        assert_eq!(check_frame(frame, other).unwrap(), samples);
+        assert!(matches!(
+            check_frame(frame, other + 1),
+            Err(DecodeError::Limit)
+        ));
+    }
+}
+
+#[test]
+fn embedded_bridge_reservations_follow_live_producers_and_release_the_last_overwrite() {
+    use super::{MAX_REFERENCE_SAMPLES, assembled_units, check_frame};
+
+    let chain = assembled_units(include_bytes!("../../tests/data/avm-mlayer-bridge.obu"));
+    let first = &chain[0].frames()[0];
+    let key = 64 * 64;
+    let base = key * (u64::from(first.config().syntax().reference_slots()) + 1);
+    let check = |frame, live| {
+        let peak = base + live;
+        let other = MAX_REFERENCE_SAMPLES - peak;
+        assert_eq!(check_frame(frame, other).unwrap(), peak);
+        assert!(matches!(
+            check_frame(frame, other + 1),
+            Err(DecodeError::Limit)
+        ));
+    };
+    check(first, 0);
+    // 48x49 and 25x26 are padded independently, and coexist with the M0 key.
+    let one = key + 48 * 56;
+    let both = one + 32 * 32;
+    check(&chain[1].frames()[0], one);
+    check(&chain[1].frames()[1], both);
+    check(&chain[1].frames()[2], both);
+    check(&chain[2].frames()[0], both);
+
+    // Bridge from the M0 key to M1 slot 3. The next TIP overwrites it.
+    let tip = include_bytes!("../../tests/data/avm-mlayer-tip.obu");
+    let data = [&tip[..122], &[5, 0xcc, 0x20, 0x8d, 0xff, 0xfc], &tip[122..]].concat();
+    let stream = assembled_units(&data);
+    let [base_tip, bridge, overwrite] = stream[2].frames() else {
+        panic!()
+    };
+    assert_eq!(bridge.info().refresh_mask(), Some(8));
+    assert_eq!(overwrite.info().refresh_mask(), Some(8));
+    check(base_tip, 0);
+    check(bridge, key * 2);
+    check(overwrite, 0);
+}

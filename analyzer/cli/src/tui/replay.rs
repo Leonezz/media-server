@@ -7,11 +7,11 @@ use serde_json::{Map, Value, json};
 
 use analyzer_app::{AudioPlot, SessionState, StageDataKind};
 use analyzer_core::{
-    AnalysisEntity, EntityAnchor as Anchor, ExportCapability, FieldRegistry, FieldValue,
-    FilterExpr, FilterMode, FrameId, SessionOrigin,
+    EntityAnchor as Anchor, ExportCapability, FieldRegistry, FieldValue, FilterExpr, FilterMode,
+    FrameId, SessionOrigin,
     presentation::{ActionKind, PictureOutput},
 };
-use analyzer_playback::reconstruction::Component;
+use analyzer_playback::{VideoSelection, reconstruction::Component};
 use analyzer_tui::{AnalysisView, Recipe, Replay};
 
 use crate::{Cli, Command};
@@ -148,6 +148,19 @@ fn source(input: &Replay<'_>) -> Result<Vec<String>> {
         .as_deref()
         .ok_or("No local recording path")?;
     let mut args = vec![local_path(path)?];
+    if let Some(index) = analyzer_inputs::ingest::elementary::assemblies(&tab.session) {
+        if let Some(point) = index.requested_vvc_operating_point() {
+            args.extend([
+                "--vvc-operating-point".into(),
+                format!("{}:{}", point.ols_index(), point.highest_tid()),
+            ]);
+        } else if let Some(point) = index.requested_av2_operating_point() {
+            args.extend(["--av2-operating-point".into(), point.to_string()]);
+        }
+        if index.av2_complete_stream() {
+            args.push("--av2-complete-stream".into());
+        }
+    }
     if let Some(init) = input.init {
         args.extend(["--init".into(), local_path(init)?]);
     }
@@ -306,9 +319,6 @@ fn video(input: &Replay<'_>) -> Result<Step> {
                 Some(analyzer_core::TrackCapabilityReason::NoPreviewDecoder { .. })
             )
         });
-    if !input.deep && !no_decoder {
-        return Ok(indexed(frame_id));
-    }
     let step = match input.pixel {
         Some((x, y)) => Step::new("video.pixel").arg("xy", format!("{x},{y}")).arg(
             "component",
@@ -321,73 +331,48 @@ fn video(input: &Replay<'_>) -> Result<Step> {
         None => Step::new("video.frame"),
     };
     let graph = tab.session.presentation();
-    let entity = tab
-        .selection
-        .analysis
-        .filter(|key| key.source == tab.session.source_id && key.revision == tab.session.revision)
-        .map(|key| key.entity);
+    let selection = tab.decode_selection;
     let stale = "Stale video selection";
-    let explicit = match entity {
-        Some(AnalysisEntity::Picture(id)) => Some(graph.picture(id).ok_or(stale)?.producer),
-        Some(AnalysisEntity::Display(id)) => Some(graph.display(id).ok_or(stale)?.trigger),
-        Some(AnalysisEntity::Action(id)) => Some(id),
-        _ => tab.decode_action,
-    };
-    let Some(action) = explicit else {
-        if no_decoder {
-            return Ok(Step::new("query.records")
-                .arg("record", frame_id.0)
-                .note("No preview decoder is available. Replays the indexed record."));
+    let unavailable = no_decoder || !input.deep;
+    if selection == VideoSelection::Default {
+        if unavailable {
+            return Ok(indexed(frame_id));
         }
         return Ok(step.arg("record", frame_id.0));
-    };
-    let target = graph
-        .action(action)
+    }
+    let target = selection
+        .action(&tab.session)
+        .and_then(|action| graph.action(action))
         .filter(|a| a.record == frame_id)
         .ok_or(stale)?;
-    // A trigger can present several pictures. Its primary display is only
-    // the default when the user did not select a specific occurrence.
-    let display = match entity {
-        Some(AnalysisEntity::Display(id)) => Some(id),
+    if let VideoSelection::Picture(picture) = selection {
+        let output = graph.picture(picture).ok_or(stale)?.output;
+        if output == PictureOutput::Hidden {
+            return Ok(Step::row("query.pictures", picture.0).note(
+                "This picture is hidden. Replays its reconstruction index without a preview.",
+            ));
+        }
+        if unavailable {
+            return Ok(Step::row("query.pictures", picture.0)
+                .note("No preview decoder is available. Replays the indexed picture."));
+        }
+        return Ok(step.arg("picture", picture.0));
+    }
+    let display = match selection {
+        VideoSelection::Display(display) => Some(display),
         _ => target.display,
     };
     if let Some(display) = display {
-        if graph.display(display).ok_or(stale)?.target.is_err() {
+        let event = graph.display(display).ok_or(stale)?;
+        if event.target.is_err() {
             return Ok(Step::row("query.displays", display.0)
                 .note("No resolved picture. Replays the indexed display event."));
         }
-        if no_decoder {
-            let query = if let Some(AnalysisEntity::Picture(id)) = entity {
-                Step::row("query.pictures", id.0)
-            } else {
-                Step::row("query.displays", display.0)
-            };
-            return Ok(
-                query.note("No preview decoder is available. Replays the selected index entry.")
-            );
+        if unavailable {
+            return Ok(Step::row("query.displays", display.0)
+                .note("No preview decoder is available. Replays the indexed display event."));
         }
-        return Ok(if let Some(AnalysisEntity::Picture(id)) = entity {
-            step.arg("picture", id.0)
-        } else {
-            step.arg("display", display.0)
-        });
-    }
-    if let ActionKind::Reconstruct(picture) = target.kind {
-        let note = match graph.picture(picture).ok_or(stale)?.output {
-            PictureOutput::Hidden => {
-                "This picture is hidden. Replays its reconstruction index without a preview."
-            }
-            PictureOutput::Implicit if graph.first_display_for_picture(picture).is_some() => {
-                "Implicit output is indexed. Replays the selected picture without a preview."
-            }
-            PictureOutput::Implicit => {
-                "Implicit output. No display event has been confirmed for this picture."
-            }
-            PictureOutput::Immediate | PictureOutput::Unknown => {
-                "No display event has been confirmed for this picture."
-            }
-        };
-        return Ok(Step::row("query.pictures", picture.0).note(note));
+        return Ok(step.arg("display", display.0));
     }
     if let ActionKind::ShowExisting { .. } = target.kind {
         // The request names a slot, but neither the referenced picture nor

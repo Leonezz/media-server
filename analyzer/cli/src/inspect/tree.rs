@@ -40,6 +40,14 @@ impl<'a> Output<'a> {
         }
         if let Some(id) = request.display {
             selection["display"] = id.into();
+            crate::output::display_release(
+                &mut selection,
+                s,
+                analyzer_core::presentation::DisplayEventId(id),
+            );
+        }
+        if let Some(groups) = super::visual_groups(s, anchor, request.focus()) {
+            selection["mp4_visual_groups"] = groups;
         }
         Self {
             request,

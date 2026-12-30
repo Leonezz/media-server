@@ -9,10 +9,10 @@ mod strip;
 use std::borrow::Cow;
 
 use analyzer_app::{
-    AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceSamples, ReferenceScope, ReferenceSlot,
-    ReferenceUsage, SessionState,
+    AppCommand, ReferenceCoverage, ReferenceGraph, ReferenceProbe, ReferenceSamples,
+    ReferenceScope, ReferenceSlot, ReferenceUsage, SessionState, SlotObservation,
 };
-use analyzer_core::{DpbAction, EntityAnchor, FrameId};
+use analyzer_core::{DpbAction, EntityAnchor, FrameId, ReferenceSource};
 use gpui::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement, PathBuilder,
     StatefulInteractiveElement as _, Styled, assets::IconName, canvas, div, point,
@@ -43,13 +43,22 @@ pub(super) fn scan_status(
     }
 }
 
-fn detail(graph: &ReferenceGraph<'_>) -> String {
+fn detail(window: &ReferenceWindow<'_>, measured: bool) -> String {
+    let graph = &window.graph;
     let mut text = graph.summary();
     if let Some(rps) = graph.picture.rps_summary() {
         text.push('\n');
         text.push_str(&rps);
     }
-    text.push_str(&t!("ref_lists_help"));
+    if window.can_probe {
+        text.push_str(&t!("ref_lists_help"));
+    } else if measured {
+        text.push('\n');
+        text.push_str(&t!("ref_cu_usage"));
+    } else {
+        text.push('\n');
+        text.push_str(&t!("ref_candidates_only"));
+    }
     text
 }
 
@@ -173,10 +182,10 @@ fn location(tab: &SessionState, id: FrameId) -> String {
     text
 }
 
-fn jump(services: &AppServices, button: Button, target: EntityAnchor) -> Button {
+fn jump(services: &AppServices, button: Button, command: AppCommand) -> Button {
     let services = services.clone();
     button.on_click(move |_, window, cx| {
-        services.dispatch(AppCommand::SelectAnchor(target), Some(window), cx);
+        services.dispatch(command.clone(), Some(window), cx);
     })
 }
 
@@ -258,7 +267,13 @@ fn reference_buffer(
             .label(change.to_string())
             .text_color(color)
             .tooltip(format!("{action} · {}", location(tab, id)));
-        jump(services, button, EntityAnchor::Frame(id))
+        let target = analyzer_app::VideoPin::for_reference(&tab.session, id)
+            .and_then(|pin| pin.analysis_key(&tab.session))
+            .map_or(
+                AppCommand::SelectAnchor(EntityAnchor::Frame(id)),
+                AppCommand::SelectAnalysis,
+            );
+        jump(services, button, target)
     });
     let caption = t!(
         "ref_dpb_count",
@@ -299,38 +314,58 @@ fn reference_buffer(
 fn source_node(
     tab: &SessionState,
     slot: ReferenceSlot,
-    target: Option<FrameId>,
-    cell: Option<analyzer_core::model::PredictionCell>,
+    source: ReferenceSource,
+    cell: Option<ReferenceProbe>,
     usage: Option<&ReferenceUsage>,
     pair: Option<ReferenceSlot>,
     can_pair: bool,
 ) -> diagram::Node {
     use diagram::{Action, Node};
     let title = format!("L{}[{}]", slot.list, slot.index);
-    let Some(id) = target else {
-        return Node {
-            frame: None,
-            title,
-            proof: t!("ref_not_found").into(),
-            hint: t!("ref_unmatched").into(),
-            action: Action::Missing,
-            evidence: None,
-            selected: false,
-        };
+    let id = match source {
+        ReferenceSource::Coded(id) => id,
+        ReferenceSource::Generated { poc } => {
+            return Node {
+                frame: None,
+                title,
+                proof: format!("POC {poc}"),
+                hint: t!("ref_generated_hint", poc = poc).into(),
+                action: Action::Generated,
+                evidence: None,
+                selected: false,
+            };
+        }
+        ReferenceSource::Missing => {
+            return Node {
+                frame: None,
+                title,
+                proof: t!("ref_not_found").into(),
+                hint: t!("ref_unmatched").into(),
+                action: Action::Missing,
+                evidence: None,
+                selected: false,
+            };
+        }
     };
     let row = slot_readout(tab, usage, slot, id, can_pair);
-    let (evidence, proof) = if tab.video_focus.graph == Some(ReferenceScope::Block) {
-        match slot.observed(cell) {
-            Some(true) => {
-                let mv = cell
-                    .and_then(|c| slot.motion(c))
-                    .expect("observed slots have a vector");
+    let (evidence, proof) = if tab.video_focus.graph == Some(ReferenceScope::Block)
+        && ReferenceWindow::supports_probe(tab)
+    {
+        let observation = tab
+            .video_producer()
+            .and_then(|id| cell?.observation(tab.session.picture_references(id)?, slot));
+        match observation {
+            Some(SlotObservation::Grid(mv)) => {
                 (
                     Evidence::Used,
                     t!("ref_motion", dx = mv.display_pixels()[0] : {:+}, dy = mv.display_pixels()[1] : {:+}).into_owned(),
                 )
             }
-            Some(false) => (Evidence::Unused, t!("ref_block_unused").into_owned()),
+            Some(SlotObservation::Spatial(mv)) => (
+                Evidence::Used,
+                t!("ref_motion", dx = format!("{:+}/16", mv.dx_16), dy = format!("{:+}/16", mv.dy_16)).into_owned(),
+            ),
+            Some(SlotObservation::Unused) => (Evidence::Unused, t!("ref_block_unused").into_owned()),
             None => (
                 Evidence::Listed,
                 if tab.video_focus.probe.is_none() {
@@ -368,7 +403,7 @@ fn evidence_note(
     if window.graph.picture.skipped_rasl() {
         return t!("ref_rasl").into_owned();
     }
-    if store.scan_running() {
+    if window.can_scan && store.scan_running() {
         return t!("ref_scanning").into_owned();
     }
     if let Some(error) = store
@@ -378,8 +413,15 @@ fn evidence_note(
     {
         return t!("ref_block_reason", frame = error.frame_id().0).into_owned();
     }
+    if scope == ReferenceScope::Picture
+        && !window.can_scan
+        && store.active_reference_usage().is_none()
+    {
+        return t!("ref_candidates_only").into_owned();
+    }
     match scope {
         ReferenceScope::Block => match tab.video_focus.probe {
+            Some((x, y)) if !window.can_scan => format!("({x}, {y}) · {}", t!("video_cu_motion")),
             Some((x, y)) => t!("ref_pinned", x = x, y = y).into_owned(),
             None => t!("ref_pin_hint").into(),
         },
@@ -401,6 +443,8 @@ fn evidence_note(
             if window.count(false) == 0 {
                 return if window.graph.slice().is_none() {
                     t!("ref_select_slice")
+                } else if !window.can_scan {
+                    t!("ref_no_active_slots")
                 } else {
                     t!("ref_no_slots")
                 }
@@ -486,9 +530,9 @@ pub(super) fn render_graph(
 ) -> AnyElement {
     use diagram::{Action, Node};
     let store = services.engine.read(cx);
-    let scope = tab.video_focus.graph.unwrap_or(ReferenceScope::Picture);
+    let scope = window.scope(tab.video_focus.graph);
     let graph = &window.graph;
-    let cell = super::paired::locked_cell(services, cx);
+    let cell = super::paired::locked_reference(services, cx);
     let scan = store.active_reference_scan();
     let can_pair = matches!(
         store.active_decode_state(),
@@ -508,7 +552,7 @@ pub(super) fn render_graph(
         frame: Some(graph.frame),
         title: t!("ref_current").into(),
         proof: format!("POC {}", graph.picture.poc),
-        hint: detail(graph),
+        hint: detail(window, usage.is_some()),
         action: Action::Current,
         evidence: None,
         selected: true,
@@ -538,7 +582,14 @@ pub(super) fn render_graph(
     let order_tab = deck.order_tab(scope, lane.is_some(), window.view.show_order);
     let order_only = order_tab == OrderTab::Selected;
     let note = evidence_note(store, scope, window);
-    let explanation = t!("ref_arrows", intro = note).into_owned();
+    // A complete slice measurement needs neither per-pixel navigation
+    // nor the interactive GOP scan.
+    let show_usage = scope == ReferenceScope::Block || window.can_scan || usage.is_some();
+    let explanation = if show_usage {
+        t!("ref_arrows", intro = note).into_owned()
+    } else {
+        note.clone()
+    };
     let figure = div()
         .h(deck.body)
         .w_full()
@@ -565,11 +616,13 @@ pub(super) fn render_graph(
         .gap_2()
         .whitespace_nowrap()
         .text_color(colors::text_secondary())
-        .child(
-            div()
-                .text_color(colors::accent())
-                .child(t!("ref_used_arrow")),
-        )
+        .when(show_usage, |el| {
+            el.child(
+                div()
+                    .text_color(colors::accent())
+                    .child(t!("ref_used_arrow")),
+            )
+        })
         .child(div().child(t!("ref_listed_arrow")))
         .tooltip(move |w, cx| Tooltip::new(explanation.clone()).build(w, cx));
     let status = div()
@@ -680,10 +733,93 @@ mod tests {
             slot.hint
                 .contains("Decode the current frame before comparing")
         );
-        let node = source_node(&tab, addr, Some(FrameId(3)), None, None, None, false);
+        let node = source_node(
+            &tab,
+            addr,
+            ReferenceSource::Coded(FrameId(3)),
+            None,
+            None,
+            None,
+            false,
+        );
         assert!(matches!(node.action, diagram::Action::Unavailable));
         let paired = slot_readout(&tab, None, addr, FrameId(3), true);
         assert!(paired.hint.contains("L0[2] · Compare Frame #3"));
+    }
+
+    #[test]
+    fn vvc_recovery_nodes_explain_generated_references_without_a_frame_link() {
+        use analyzer_app::SessionId;
+        use analyzer_inputs::{Inputs, ingest::elementary::assemblies};
+
+        let bytes = include_bytes!("../../../../../codec/vvc/tests/vtm-gdr-p.vvc");
+        let session = Inputs::from_bytes("cold.vvc", bytes.as_slice().into(), None).unwrap();
+        let first = assemblies(&session).unwrap().frames()[0].record;
+        let (tab, _) = SessionState::new(SessionId(1), "cold".into(), None, false, session);
+        let refs = tab.session.picture_references(first).unwrap();
+        let (slot, source) = ReferenceSlot::at_ordinal(0, &refs.slices[0], 0).unwrap();
+        let node = source_node(&tab, slot, source, None, None, Some(slot), true);
+        assert!(matches!(node.action, diagram::Action::Generated));
+        assert_eq!(node.proof, "POC 4");
+        assert!(node.hint.contains("8.3.4") && node.hint.contains("POC 4"));
+        assert!(node.frame.is_none() && node.evidence.is_none() && !node.selected);
+        let missing = source_node(
+            &tab,
+            slot,
+            ReferenceSource::Missing,
+            None,
+            None,
+            Some(slot),
+            true,
+        );
+        assert!(matches!(missing.action, diagram::Action::Missing));
+        assert_ne!(missing.proof, node.proof);
+    }
+
+    #[test]
+    fn vvc_block_cards_keep_sixteenths_and_distinguish_unused_from_unknown() {
+        use analyzer_app::{AnalysisView, WorkspaceEngine};
+        use analyzer_playback::VideoSelection;
+        let input = include_bytes!("../../../../../codec/vvc/tests/vtm-tmvp-sb-split.vvc");
+        let session =
+            analyzer_inputs::Inputs::from_bytes("split.vvc", input.as_slice().into(), None)
+                .unwrap();
+        let graph = session.presentation();
+        let picture = &graph.pictures()[5];
+        let from = graph.action(picture.producer).unwrap().record;
+        let state = analyzer_decode::playback().video().decode_selection(
+            &session,
+            from,
+            VideoSelection::Picture(picture.id),
+            || false,
+        );
+        let map = state.frame().unwrap().blocks.as_ref().unwrap();
+        let (mut engine, _) = WorkspaceEngine::new(vec![("split.vvc".into(), None, session)]);
+        engine.reduce(AppCommand::OpenInView {
+            view: AnalysisView::Video,
+            anchor: EntityAnchor::Frame(from),
+        });
+        engine.reduce(AppCommand::SetReferenceScope(Some(ReferenceScope::Block)));
+        engine.active_tab_mut().video_focus.probe = Some((31, 0));
+        let tab = engine.active_tab();
+        let node = |list, point| {
+            let slot = ReferenceSlot {
+                slice: 0,
+                list,
+                index: 0,
+            };
+            let source = slot
+                .source(tab.session.picture_references(from).unwrap())
+                .unwrap();
+            source_node(tab, slot, source, point, None, None, true)
+        };
+        let left = ReferenceProbe::at(map, 31, 0);
+        assert_eq!(node(0, left).evidence, Some(Evidence::Unused));
+        assert_eq!(node(1, left).proof, "Used (-24/16,+0/16)");
+        assert_eq!(node(0, None).evidence, Some(Evidence::Listed));
+        let right = ReferenceProbe::at(map, 32, 0);
+        assert_eq!(node(0, right).proof, "Used (-144/16,+0/16)");
+        assert_eq!(node(1, right).proof, "Used (-16/16,+0/16)");
     }
 
     #[test]
@@ -703,7 +839,7 @@ mod tests {
             .video()
             .decode_frame(&session, from);
         let map = state.frame().unwrap().blocks.as_ref().unwrap();
-        let cell = map.prediction_at(probe.0, probe.1).unwrap();
+        let cell = ReferenceProbe::at(map, probe.0, probe.1).unwrap();
         let (mut engine, _) =
             WorkspaceEngine::new(vec![("translation.h265".into(), None, session)]);
         engine.reduce(AppCommand::OpenInView {
@@ -723,8 +859,10 @@ mod tests {
         };
         let source = |slot: ReferenceSlot, at| {
             let tab = engine.active_tab();
-            let target = slot.target(tab.session.picture_references(from).unwrap());
-            source_node(tab, slot, target, at, None, Some(used), true)
+            let source = slot
+                .source(tab.session.picture_references(from).unwrap())
+                .unwrap();
+            source_node(tab, slot, source, at, None, Some(used), true)
         };
         let idle = source(ReferenceSlot { index: 0, ..used }, Some(cell));
         assert_eq!(idle.frame, Some(FrameId(4)));

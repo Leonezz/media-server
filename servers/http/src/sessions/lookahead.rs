@@ -9,8 +9,8 @@ use yams_diagnostics::{Diagnostic, Reason, SourceLocation, log_failure, reason};
 use super::cmaf_packager::SegmentFormat;
 use codec_common::{audio::AudioCodecCommon, video::VideoCodecCommon};
 use mp4_adapter::track::{
-    supports_audio_codec, supports_cmaf_audio_codec, supports_isoff_live_audio_codec,
-    supports_video_codec,
+    supports_audio_codec, supports_cmaf_audio_codec, supports_http_fmp4_video_codec,
+    supports_isoff_live_audio_codec,
 };
 use stream_center::{
     errors::StreamCenterError,
@@ -31,7 +31,7 @@ pub(crate) enum LookaheadLimit {
         limit: usize,
         at: SourceLocation,
     },
-    #[error("primary codec still unknown after {frames} frames (limit {limit})")]
+    #[error("initial codec probe incomplete after {frames} frames (limit {limit})")]
     Frames {
         frames: usize,
         limit: usize,
@@ -100,6 +100,17 @@ impl CodecLookahead {
     fn primary_known(&self, require_video: bool) -> bool {
         (self.want_video && self.video.is_some())
             || (!require_video && self.want_audio && self.audio.is_some())
+    }
+
+    fn require_capacity(&self) -> Result<(), LookaheadError> {
+        if self.pending.len() >= MAX_FRAMES {
+            return Err(LookaheadError::Overflow(LookaheadLimit::Frames {
+                frames: self.pending.len(),
+                limit: MAX_FRAMES,
+                at: SourceLocation::caller(),
+            }));
+        }
+        Ok(())
     }
 
     fn push(&mut self, frame: MediaFrame) -> Result<(), LookaheadError> {
@@ -175,7 +186,7 @@ impl MuxProfile {
                 mpegts_adapter::mux::supports_video_codec(codec)
             }
             Self::Continuous | Self::Segmented(SegmentFormat::Cmaf | SegmentFormat::DashIsoff) => {
-                supports_video_codec(codec)
+                supports_http_fmp4_video_codec(codec)
             }
         }
     }
@@ -224,15 +235,28 @@ impl MuxProfile {
         Ok(())
     }
 
-    pub(super) fn rejects_video_frame(self, frame: &MediaFrame) -> bool {
+    fn video_matches(frame: &MediaFrame, matches: impl Fn(VideoCodecCommon) -> bool) -> bool {
         match frame {
-            MediaFrame::VideoConfig { config, .. } => self.rejects_video(config.as_ref().into()),
+            MediaFrame::VideoConfig { config, .. } => matches(config.as_ref().into()),
             MediaFrame::Video {
                 frame_info,
                 payload,
-            } => self.rejects_video(frame_info.codec_id) || self.rejects_video(payload.codec_id()),
+            } => matches(frame_info.codec_id) || matches(payload.codec_id()),
             _ => false,
         }
+    }
+
+    fn rejects_video_frame(self, frame: &MediaFrame) -> bool {
+        Self::video_matches(frame, |codec| self.rejects_video(codec))
+    }
+
+    // An audio-only initialization has no video description, even for
+    // an otherwise supported AV2 access point.
+    pub(super) fn rejects_late_video(self, frame: &MediaFrame) -> bool {
+        Self::video_matches(frame, |codec| {
+            self.rejects_video(codec)
+                || matches!(codec, VideoCodecCommon::AV2 | VideoCodecCommon::VVC)
+        })
     }
 
     pub(super) fn rejected_audio(&self, frame: &MediaFrame) -> Option<AudioCodecCommon> {
@@ -282,13 +306,7 @@ pub(super) async fn resolve_mux_tracks(
         if probe.primary_known(require_video) {
             break;
         }
-        if probe.pending.len() == MAX_FRAMES {
-            return Err(Probe(LookaheadError::Overflow(LookaheadLimit::Frames {
-                frames: probe.pending.len(),
-                limit: MAX_FRAMES,
-                at: SourceLocation::caller(),
-            })));
-        }
+        probe.require_capacity().map_err(Probe)?;
         let next = tokio::select! {
             biased;
             _ = &mut interrupted => return Err(Probe(LookaheadError::Interrupted)),
@@ -305,7 +323,7 @@ pub(super) async fn resolve_mux_tracks(
         .complete(
             subscription,
             (companion < deadline).then_some(companion),
-            interrupted,
+            &mut interrupted,
         )
         .await
         .map_err(Probe)?;
@@ -317,6 +335,34 @@ pub(super) async fn resolve_mux_tracks(
             .any(|frame| profile.rejects_video_frame(frame))
     {
         return Err(NoCompatibleTracks);
+    }
+    // The AV2 sequence alone only describes a maximum canvas. The first
+    // real sample must reach the HTTP muxer before response headers commit.
+    if probe.want_video
+        && probe.video == Some(VideoCodecCommon::AV2)
+        && !probe.pending.iter().any(|f| f.video_codec_id().is_some())
+    {
+        loop {
+            probe.require_capacity().map_err(Probe)?;
+            // The playlist waiter and worker share this deadline. A late
+            // first sample is an initialization timeout on either path.
+            let next = tokio::select! {
+                biased;
+                _ = &mut interrupted => return Err(Probe(LookaheadError::Interrupted)),
+                _ = tokio::time::sleep_until(deadline) => return Err(InitTimeout),
+                frame = subscription.recv() => frame.map_err(|e| Probe(LookaheadError::StreamCenter(e)))?,
+            };
+            let frame = next.ok_or(NoCompatibleTracks)?;
+            let sample = frame.video_codec_id().is_some();
+            probe.push(frame).map_err(Probe)?;
+            profile.check_tracks(&probe)?;
+            if probe.video != Some(VideoCodecCommon::AV2) {
+                return Err(NoCompatibleTracks);
+            }
+            if sample {
+                break;
+            }
+        }
     }
     let has_audio = probe.want_audio
         && probe
@@ -397,17 +443,13 @@ mod tests {
                 Err(InitialCodecError::NoCompatibleTracks)
             ));
         }
-        for profile in [
-            Continuous,
-            Segmented(Cmaf),
-            Segmented(DashIsoff),
-            Segmented(MpegTs),
-        ] {
-            assert!(matches!(
-                profile.check_tracks(&probe(AV2, AAC)),
-                Err(InitialCodecError::NoCompatibleTracks)
-            ));
+        for profile in [Continuous, Segmented(Cmaf), Segmented(DashIsoff)] {
+            profile.check_tracks(&probe(AV2, AAC)).unwrap();
         }
+        assert!(matches!(
+            Segmented(MpegTs).check_tracks(&probe(AV2, AAC)),
+            Err(InitialCodecError::NoCompatibleTracks)
+        ));
         Continuous.check_tracks(&probe(AVC, EAC3)).unwrap();
         for profile in [Segmented(Cmaf), Segmented(DashIsoff), Segmented(MpegTs)] {
             assert!(matches!(

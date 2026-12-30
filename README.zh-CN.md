@@ -205,7 +205,26 @@ MoQ 使用 MOQT-23、MSF-02 轨道目录和 LOC-05 媒体对象。原生 QUIC �
 
 HLS 和 DASH 默认共享 CMAF 分片窗口。明文流含 MP3 时，可单独请求 MPEG-TS 播放列表 `index-ts.m3u8` 或 ISO BMFF 清单 `manifest-isoff.mpd`。这两个入口都提供完整分片，选用前请确认播放器支持源编码。
 
-项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3、AC-3 和 E-AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3、E-AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。单层 VVC 支持 RTSP 推拉、本地 MPEG-TS 读写，以及通过 SRT 和 RIST（Simple、Main）推拉 MPEG-TS。兼容的外部播放器也可通过 MPEG-TS HLS 播放单层 VVC。Analyzer 可索引 VVC 画面和 AV2 时间单元，包括 IVF 与实验性 MP4 中的 AV2。MP4 和 Matroska 中的 VVC 仅提供轨道与样本信息。两种编码均未接入原生播放，AV2 暂不支持直播推拉。[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵)
+项目支持 H.264、HEVC、VP8、VP9 和 AV1 视频，各链路按封装支持 AAC、Opus、MP3、AC-3 和 E-AC-3 音频。Analyzer 还能打开 MP4、FLV、IVF、MP3、AC-3、E-AC-3 和本地 HLS/DASH 录制等[文件和裸码流](docs/reference.md#analyzer)。
+
+| 视频 | 接入与分发 | Analyzer 输入与限制 |
+| --- | --- | --- |
+| H.266 / VVC | 单层 VVC 可通过 RTSP 推拉，支持 RTP 交织收发。也可用 SRT 或 RIST（Simple 和 Main）传输 MPEG-TS。用 `push --source ts` 或 `pipe --in-format ts` 读取录像，录制选 `.ts`。对 Annex B 文件，用 `--source vvc` 或 `--in-format vvc`，并指定实际帧率，例如 `--input-rate 30000/1001`。客户端会在发布前核对该帧率与 VVC 码流中的时序声明。MPEG-TS 支持用多个 PID 传输不同时间层。客户端也能从外部 HLS 媒体清单拉取 TS 分片和低延迟部分分片。服务端用 `index-ts.m3u8` 向兼容播放器提供 TS 分片。 | 可预览 Annex B、MPEG-TS 和 RTSP 抓取中受支持的画面。测试样本覆盖单色、4:2:0、4:2:2 和 4:4:4 各自的 8、10、12 位组合。MP4 和 Matroska 仅提供轨道与样本信息。 |
+| AV2（[实验性 MP4 封装](docs/reference.md#av2-isobmff)） | 可从 MP4、明确指定解码时序的 `AV02` IVF 或带长度前缀的 OBU 文件通过 CMAF 发布一条纹理流，用 HTTP-fMP4、HLS 或 DASH 拉流。OBU 文件用 `--source av2` 或 `--in-format av2`，并用 `--input-rate` 指定每秒的时间单元数。同一时间单元内的嵌入层共用一个时间戳。声明的显示时间须与输入时钟一致。HLS 和 DASH 所选清单条目的编码声明必须与视频轨匹配。 | 可打开带长度前缀的 OBU 流、`AV02` IVF 以及使用 `av02` 或 `au02` 的 MP4/fMP4。可预览受支持的 8 位或 10 位单色、4:2:0、4:2:2 和 4:4:4 码流，包括多个扩展层和嵌入层。按显示事件查看时会应用胶片颗粒。Analyzer 可预览带内嵌透明度层或独立透明度轨的 MP4。导出 MP4 片段时可保留受支持的多层样本。若透明度来自关联轨，会同时保留两条轨道。 |
+
+项目尚未取得 ISO/IEC 14496-15:2024 正文，暂不支持将 VVC 封装到 MP4 或从 MP4 解码 VVC。YAMS 尚未采用 AV2 的 RTP 载荷标准。
+
+桌面 Analyzer 和启用 `deep-analysis` 的 `yams-probe` 均可用原生 Rust 解码器重建这两种视频。命令行用 `--picture` 选编码画面，用 `--display` 选某次显示。对 AV2 裸流、AV02 IVF 或 AV2 MP4 录制文件，可用 `--av2-operating-point X:OPS:INDEX` 选择码流声明的操作点，X=31 表示全局操作点集。若初始化段与媒体段分开，给 `yams-probe` 传入媒体文件和 `--init init.mp4`，或在桌面端一起打开两个文件。确认录制文件包含完整 AV2 码流时，可给 `yams-probe` 或 `yams-analyzer` 加上 `--av2-complete-stream`，显示结尾仍在等待的画面。对截取的片段保留默认设置。AV2 预览可从参数齐全的开环关键帧或随机访问切换帧（RAS）起播。若起播画面声明了长期参考，同一时间单元须在它之前以隐藏关键帧提供这些参考。只有从开环关键帧起播的流会跳过前导画面。这两类起点都不算闭环关键帧。对本地 VVC Annex B 文件，可在 `yams-probe` 命令或 `yams-analyzer` 启动时加上 `--vvc-operating-point OLS:HTID`，指定输出层集和最高时间层。可检查层间参考，预览符合条件的多层画面，包括引用低分辨率层的画面。两种编码都能查看像素值和直方图、核对受支持的画面哈希。用 `video trace` 可追踪受支持的 VVC 无残差平移预测、AV2 整帧复制（BRU）和平移预测。双参考等权平均时，还可分别查看最终舍入前的两路输入和滤波系数。还可检查受支持 AV2 和 VVC 画面的亮度块与运动矢量。AV2 显示刷新前的参考槽位和缩放前的矢量，VVC 显示编码单元和解码端细化前的矢量，包括仿射预测和 SbTMVP 的 4×4 运动格点。用 `video refs --mode used` 查看实际引用的画面，加上 `--direction users` 可反查哪些画面引用了当前画面。
+
+用 `yams-probe query picture-hashes input.vvc` 查看选层前后各画面或子画面适用的哈希声明。查询会按 SPS 核对声明的分量数。要用重建样本核验支持的哈希，请运行 `yams-probe doctor input.vvc --decode`。
+
+用 `yams-probe query annotations input.vvc` 追溯对象遮罩和边界框的来源。用 `yams-probe query text-descriptions input.vvc` 查看每幅画面生效的文字描述 ID。用 `yams-probe query processing-orders input.vvc` 对照选层前后的处理顺序声明。用 `yams-probe query signed-content input.vvc` 查看签名声明，查询不验证签名。用 `yams-probe query neural-filters input.vvc` 追溯已激活的滤镜及其声明，无需加载模型。用 `yams-probe query face-video input.vvc` 对照解码时的预测参数来源与显示时生效的人脸基图。用 `yams-probe query displays input.vvc` 按显示顺序检查旋转、镜像和样本宽高比。对于 MP4 中的 AV2，`query displays` 会在 `mp4_visual_groups` 中列出逐样本的像素宽高比和净孔径。要保留这些分组，请选 MP4 导出。如果片段只使用一个样本项、未加密、没有关联透明度轨且无需保留画幅分组，可用桌面导出对话框或 [`yams-probe extract --av2-annex-b`](docs/reference.md#av2-annex-b) 提取 AV2 裸流。
+
+提取所选 AV2 层时，同时指定 `--av2-annex-b`、`--av2-operating-point X:OPS:INDEX` 和 `--av2-complete-stream`。输入须是完整的 AV2 裸流、AV02 IVF 文件或 MP4 视频轨。选区按完整时间单元截取，首个单元须能独立解码。若选区末尾没有等待显示的保留画面，选区可以在源结束前截止。写出前会核对结果能否独立起播，以及每幅保留画面的有效元数据是否与原图一致。
+
+检查 MP4 中的 AV2 画面时，若声明的通道无法映射到 RGB，`video pixel` 仍会报告原始采样值，`preview.rgb` 为 `null`。
+
+[查看端点](https://yams.zhuwenq.cc/#protocols) · [各协议的编码限制](docs/reference.md#跨协议实时互转支持矩阵) · [Analyzer 输入与示例](docs/reference.md#vvc-av2)
 
 ## 模块如何协作
 

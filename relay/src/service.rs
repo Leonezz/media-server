@@ -2,6 +2,7 @@
 //! connection attempts sequentially, including cleanup and retry deadlines.
 use std::{fmt, sync::Arc};
 
+use futures::future::BoxFuture;
 use media_event_dispatch::StateReader;
 use media_events::Versioned;
 use stream_center::{events::PublicationTracks, stream_center::StreamCenterHandle};
@@ -207,12 +208,13 @@ impl Job {
                 break;
             }
             let mut attempt = Attempt::monitored(&self.status);
-            let outcome = match self.transfer.as_ref() {
-                Transfer::Pull(pull) => Box::pin(pull.run_once(center, stop, &mut attempt)).await,
-                Transfer::Push(push) => {
-                    Box::pin(push.run_once(center, stop, &mut attempt, true)).await
-                }
+            // Both attempts are already heap-pinned. Keep their protocol and
+            // media types out of the supervising worker's Send proof.
+            let run: BoxFuture<'_, _> = match self.transfer.as_ref() {
+                Transfer::Pull(pull) => Box::pin(pull.run_once(center, stop, &mut attempt)),
+                Transfer::Push(push) => Box::pin(push.run_once(center, stop, &mut attempt, true)),
             };
+            let outcome = run.await;
             if let Some(demand) = &self.demand {
                 demand.end_generation();
             }

@@ -94,12 +94,17 @@ fn parameter_changes_match_the_direct_query_in_plans_and_stdio() {
 fn plan_is_read_only_and_validates_all_parameters_before_opening_media() {
     for invalid in [
         json!({"command":"video.frame","output":"PRIVATE.png","record":1}),
+        json!({"command":"video.motion","display":0,"clock":"pts"}),
+        json!({"command":"audio.frame","record":0,"clock":"dts"}),
+        json!({"command":"inspect","packet":0,"clock":"arrival"}),
         json!({"command":"audio.wav","output":"PRIVATE.wav","from":"1s","to":"2s"}),
         json!({"command":"capture","url":"PRIVATE"}),
         json!({"command":"run","plan":"PRIVATE"}),
         json!({"command":"query.records","init":"PRIVATE"}),
         json!({"command":"query.--help"}),
         json!({"command":"query","entity":"--demo"}),
+        json!({"command":"query.text_descriptions"}),
+        json!({"command":"query.pictures","vvc_operating_point":"1:0"}),
         json!({"command":"query.parameter-changes","file":"PRIVATE"}),
         json!({"command":"query.parameter-changes","unknown":0}),
         json!({"command":"query.parameter-changes.extra"}),

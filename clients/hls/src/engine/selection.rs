@@ -6,27 +6,56 @@ use hls_formats::{
     playlist::MasterPlaylist,
     types::{MediaRendition, MediaType, VariantStream},
 };
+use httpfmp4_client::segmented::SegmentPurpose;
+use mp4_adapter::track::ManifestCodecs;
 use url::Url;
 
+use super::HlsPullEngine;
 use crate::errors::{HlsClientError, HlsClientResult};
 
-pub(super) fn resolve_master_targets(
-    layer: Option<&str>,
-    master_url: &Url,
-    master: &MasterPlaylist,
-) -> HlsClientResult<(Url, Option<Url>)> {
-    let variant = select_variant(master, layer)?;
-    let primary_url = resolve_hls_url(master_url, &variant.uri)?;
-    let audio_url = if let Some(ref group_id) = variant.audio
-        && let Some(rendition) = select_rendition(master, MediaType::Audio, group_id)
-        && let Some(ref uri) = rendition.uri
-    {
-        let resolved = resolve_hls_url(master_url, uri)?;
-        (resolved != primary_url).then_some(resolved)
-    } else {
-        None
-    };
-    Ok((primary_url, audio_url))
+pub(super) struct MasterTargets {
+    pub(super) primary: Url,
+    pub(super) audio: Option<Url>,
+    pub(super) codecs: ManifestCodecs,
+    pub(super) subtitles: Option<SubtitleRendition>,
+}
+
+impl HlsPullEngine {
+    pub(super) fn resolve_master_targets(
+        &self,
+        layer: Option<&str>,
+        master_url: &Url,
+        master: &MasterPlaylist,
+    ) -> HlsClientResult<MasterTargets> {
+        let variant = select_variant(master, layer)?;
+        let codecs =
+            if self.purpose == SegmentPurpose::Playback && self.demux_config.demux.include_video {
+                ManifestCodecs::parse(variant.codecs.as_deref())?
+            } else {
+                ManifestCodecs::default()
+            };
+        let primary_url = resolve_hls_url(master_url, &variant.uri)?;
+        let audio_url = if let Some(ref group_id) = variant.audio
+            && let Some(rendition) = select_rendition(master, MediaType::Audio, group_id)
+            && let Some(ref uri) = rendition.uri
+        {
+            let resolved = resolve_hls_url(master_url, uri)?;
+            (resolved != primary_url).then_some(resolved)
+        } else {
+            None
+        };
+        let subtitles = if self.pull_subtitles {
+            resolve_subtitle_rendition(variant.subtitles.as_deref(), master_url, master)?
+        } else {
+            None
+        };
+        Ok(MasterTargets {
+            primary: primary_url,
+            audio: audio_url,
+            codecs,
+            subtitles,
+        })
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -37,14 +66,11 @@ pub(super) struct SubtitleRendition {
     name: String,
 }
 
-pub(super) fn resolve_subtitle_rendition(
-    layer: Option<&str>,
+fn resolve_subtitle_rendition(
+    group: Option<&str>,
     master_url: &Url,
     master: &MasterPlaylist,
 ) -> HlsClientResult<Option<SubtitleRendition>> {
-    let group = select_variant(master, layer)
-        .ok()
-        .and_then(|v| v.subtitles.as_deref());
     let rendition = group
         .and_then(|group_id| select_rendition(master, MediaType::Subtitles, group_id))
         .or_else(|| {

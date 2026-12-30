@@ -113,7 +113,8 @@ wire_codec::value_table! {
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = informative),
     reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = informative),
     reference(spec = media_standards::H274_V4, clause = "8.3", role = informative),
-    reference(spec = media_standards::AV1, clause = "5.8.2", role = informative)
+    reference(spec = media_standards::AV1, clause = "5.8.2", role = informative),
+    reference(spec = media_standards::AV2, clause = "5.17.4", role = informative)
 )]
 pub struct RegisteredData {
     #[wire(values = CountryCode, hex,
@@ -129,7 +130,9 @@ pub struct RegisteredData {
     reference(spec = media_standards::H274_V4, clause = "8.3.1", role = syntax),
     reference(spec = media_standards::H274_V4, clause = "8.3.2", role = semantics),
     reference(spec = media_standards::AV1, clause = "5.8.2", role = syntax),
-    reference(spec = media_standards::AV1, clause = "6.7.2", role = semantics))]
+    reference(spec = media_standards::AV2, clause = "5.17.4", role = syntax),
+    reference(spec = media_standards::AV1, clause = "6.7.2", role = semantics),
+    reference(spec = media_standards::AV2, clause = "6.16.4", role = semantics))]
     pub itu_t_t35_country_code: u8,
     #[wire(values = CountryExtension, hex,
     doc = "Extended country or area code in the T.35 (02/2000) list, following the 0xFF escape octet.",
@@ -144,7 +147,9 @@ pub struct RegisteredData {
     reference(spec = media_standards::H274_V4, clause = "8.3.1", role = syntax),
     reference(spec = media_standards::H274_V4, clause = "8.3.2", role = semantics),
     reference(spec = media_standards::AV1, clause = "5.8.2", role = syntax),
-    reference(spec = media_standards::AV1, clause = "6.7.2", role = semantics))]
+    reference(spec = media_standards::AV2, clause = "5.17.4", role = syntax),
+    reference(spec = media_standards::AV1, clause = "6.7.2", role = semantics),
+    reference(spec = media_standards::AV2, clause = "6.16.4", role = semantics))]
     pub itu_t_t35_country_code_extension_byte: Option<u8>,
     /// Provider information following the United States country code.
     #[wire(domain = Structure, spec = media_standards::T35_2000, semantics = "3.2",
@@ -152,6 +157,46 @@ pub struct RegisteredData {
         reference(spec = media_standards::CTA_861_H, clause = "Annex S.2", role = syntax),
         reference(spec = media_standards::DOVI_AV1_3_5, role = syntax))]
     pub provider: Option<Provider>,
+}
+
+impl RegisteredData {
+    /// Heap allocations owned by the parsed provider syntax. The enclosing
+    /// codec owns the original byte range and any unrecognized tail.
+    pub fn retained_heap_bytes(&self) -> usize {
+        fn storage<T>(v: &Vec<T>) -> usize {
+            v.capacity() * size_of::<T>()
+        }
+        let Some(provider) = &self.provider else {
+            return 0;
+        };
+        match &provider.data {
+            ProviderData::Atsc(a) => a.cc_data.as_ref().map_or(0, |c| storage(&c.cc_construct)),
+            ProviderData::Cta(Cta {
+                hdr10_plus: Some(hdr10plus::Application4::Known(hdr)),
+                ..
+            }) => {
+                let mut total = storage(&hdr.windows);
+                for w in &hdr.windows {
+                    total += storage(&w.statistics.distribution);
+                    if let Some(tone) = &w.mapping.tone_mapping {
+                        total += storage(&tone.bezier_curve_anchors);
+                    }
+                }
+                for grid in [
+                    &hdr.targeted_system_display_actual_peak_luminance,
+                    &hdr.mastering_display_actual_peak_luminance,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    total += storage(&grid.row);
+                    total += grid.row.iter().map(|r| storage(&r.column)).sum::<usize>();
+                }
+                total
+            }
+            ProviderData::Cta(_) | ProviderData::Dolby(_) | ProviderData::Unknown => 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
@@ -367,7 +412,7 @@ impl From<CaptionType> for u8 {
 }
 
 /// Keep each identifier that was consumed, even if it rules out further
-/// interpretation. The enclosing AV1 OBU or SEI owns the unparsed tail.
+/// interpretation. The enclosing AV1/AV2 OBU or SEI owns the unparsed tail.
 pub fn registered(c: &mut impl BitCursor) -> WireCodecResult<RegisteredData> {
     let f = RegisteredData::F;
     let itu_t_t35_country_code = c.u8_bits(f.itu_t_t35_country_code, 8)?;

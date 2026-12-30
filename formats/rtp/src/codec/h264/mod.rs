@@ -4,7 +4,6 @@ pub mod fragmented;
 pub mod packet;
 pub mod paramters;
 pub mod single_nalu;
-pub(crate) mod util;
 
 use aggregation::AggregationNalUnits;
 use bytes::Buf;

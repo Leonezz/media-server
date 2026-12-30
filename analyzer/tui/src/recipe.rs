@@ -54,6 +54,7 @@ pub type RecipeBuilder = for<'a> fn(Replay<'a>) -> Result<Recipe, &'static str>;
 pub(super) struct Launch {
     pub session: Option<SessionId>,
     pub init: Option<PathBuf>,
+    pub options: analyzer_inputs::InputOptions,
     pub demo: bool,
 }
 
@@ -64,6 +65,10 @@ impl Launch {
             init: match source {
                 Source::File { init, .. } => init.clone(),
                 _ => None,
+            },
+            options: match source {
+                Source::File { options, .. } => *options,
+                _ => Default::default(),
             },
             demo: matches!(source, Source::Demo),
         }

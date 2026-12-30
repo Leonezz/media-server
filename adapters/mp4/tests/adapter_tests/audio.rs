@@ -391,6 +391,8 @@ fn opus_multistream_uses_dops_framing_for_file_fragment_and_remux_clocks() {
     let mut writer = Mp4Muxer::new(&mut data);
     writer.write_frame(&config).unwrap();
     let remux = |payload| RemuxSample {
+        sap_groups: None,
+        visual_groups: None,
         payload,
         clock: SampleClock {
             timescale: NonZeroU32::new(48_000).unwrap(),

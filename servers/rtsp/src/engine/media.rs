@@ -5,7 +5,9 @@ use std::{
 };
 
 use observability::VideoProgress;
-use rtp_adapter::engine::{RtpEgressTrackEngine, RtpIngestTrackEngine};
+use rtp_adapter::engine::{
+    RtpAvInterleave, RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine,
+};
 use rtp_formats::{
     packet::RtpTrivialPacket,
     rtcp::{RtcpPacket, feedback::RtcpFeedbackPacket},
@@ -293,8 +295,53 @@ impl RtspTrackState {
         &self.control_uri
     }
 
+    pub(super) fn record_ingest(&self) -> Option<&RtpIngestTrackEngine> {
+        if let TrackCodecPipeline::Record(ingest) = &self.pipeline {
+            Some(ingest)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn is_record(&self) -> bool {
-        matches!(self.pipeline, TrackCodecPipeline::Record(_))
+        self.record_ingest().is_some()
+    }
+
+    fn collect_ingress(
+        &self,
+        now: Instant,
+        interleave: &mut RtpAvInterleave<()>,
+        sync: &mut super::record::RecordSync,
+        out: RtpIngestOutput,
+        frames: &mut Vec<MediaFrame>,
+    ) {
+        if out.inband_config_updated {
+            self.track_obs.on_inband_config_updated();
+        }
+        let ingest = self
+            .record_ingest()
+            .expect("ingress belongs to a recording");
+        // A replacement can be admitted while the previous SSRC's last
+        // pictures are still being emitted. Preserve their original clock.
+        let source = out.draining_ssrc.or_else(|| ingest.primary_ssrc());
+        let more = out.more;
+        interleave.begin_batch(ingest, &out);
+        collect_synced(now, interleave, frames, |aligned| {
+            sync.ingest(now, source, out, aligned)
+        });
+        interleave.end_batch(ingest, more, |_, frame, ()| frames.push(frame));
+    }
+
+    fn ingress_event(
+        &self,
+        now: Instant,
+        interleave: &mut RtpAvInterleave<()>,
+        sync: &mut super::record::RecordSync,
+        out: RtpIngestOutput,
+    ) -> Option<RtspEngineEvent> {
+        let mut frames = Vec::with_capacity(out.frames.len() + out.dtmf_events.len());
+        self.collect_ingress(now, interleave, sync, out, &mut frames);
+        (!frames.is_empty()).then_some(RtspEngineEvent::IngressMediaFrames(frames))
     }
 
     pub(super) fn sync_obs(&mut self, now: Instant, force: bool) {
@@ -313,6 +360,24 @@ impl RtspTrackState {
             let snap = self.rtp_engine.inspect_outbound(now);
             self.track_obs.set_outbound_snapshot(snap);
         }
+    }
+}
+
+// RTCP can release a private prefix from both tracks. Compare the actual
+// translated timestamps regardless of which packet or timer released it.
+fn collect_synced(
+    now: Instant,
+    interleave: &mut RtpAvInterleave<()>,
+    frames: &mut Vec<MediaFrame>,
+    release: impl FnOnce(&mut Vec<MediaFrame>),
+) {
+    if !interleave.is_paired() {
+        return release(frames);
+    }
+    let mut aligned = Vec::new();
+    release(&mut aligned);
+    for frame in aligned {
+        interleave.push(now, frame, (), 0, |_, frame, ()| frames.push(frame));
     }
 }
 
@@ -350,6 +415,9 @@ impl RtspServerEngine {
                 consider(wd);
             }
         }
+        if let Some(deadline) = self.interleave.poll_timeout() {
+            consider(deadline);
+        }
         earliest
     }
 
@@ -366,7 +434,9 @@ impl RtspServerEngine {
             ));
         }
         let mut flushed_frames = Vec::new();
-        self.record_sync.expire(now, &mut flushed_frames);
+        collect_synced(now, &mut self.interleave, &mut flushed_frames, |aligned| {
+            self.record_sync.expire(now, aligned);
+        });
 
         for idx in 0..self.tracks.len() {
             if !self.tracks[idx].shared_multicast {
@@ -382,19 +452,46 @@ impl RtspServerEngine {
             let track = &mut self.tracks[idx];
             if let TrackCodecPipeline::Record(ingest) = &mut track.pipeline {
                 let out = ingest.poll_watchdog(now)?;
-                if out.inband_config_updated {
-                    track.track_obs.on_inband_config_updated();
-                }
-                self.record_sync
-                    .ingest(now, ingest.primary_ssrc(), out, &mut flushed_frames);
+                track.collect_ingress(
+                    now,
+                    &mut self.interleave,
+                    &mut self.record_sync,
+                    out,
+                    &mut flushed_frames,
+                );
             }
         }
 
+        self.interleave
+            .expire(now, |_, frame, ()| flushed_frames.push(frame));
         if !flushed_frames.is_empty() {
             self.events
                 .push_back(RtspEngineEvent::IngressMediaFrames(flushed_frames));
         }
         Ok(())
+    }
+
+    // A recording datagram may release multiple batches (for example an SR
+    // followed by BYE). No further step() is guaranteed after TCP shutdown.
+    pub(crate) fn record_udp(
+        &mut self,
+        now: Instant,
+        track_index: usize,
+        is_rtcp: bool,
+        data: &[u8],
+    ) -> RtspServerResult<Vec<MediaFrame>> {
+        debug_assert_eq!(self.mode, RtspEngineMode::Recording);
+        self.process_track_bytes(now, track_index, is_rtcp, data)?;
+        let mut frames = Vec::new();
+        while let Some(RtspEngineEvent::IngressMediaFrames(ready)) = self.events.front_mut() {
+            if frames.is_empty() {
+                frames = std::mem::take(ready);
+            } else {
+                frames.append(ready);
+            }
+            self.events.pop_front();
+        }
+        Ok(frames)
     }
 
     /// Drain one batch at a time so publication can make progress between
@@ -407,15 +504,20 @@ impl RtspServerEngine {
                 if let TrackCodecPipeline::Record(ingest) = &mut track.pipeline {
                     let out = ingest.finish();
                     finished &= !out.more;
-                    if out.inband_config_updated {
-                        track.track_obs.on_inband_config_updated();
-                    }
-                    self.record_sync
-                        .ingest(now, ingest.primary_ssrc(), out, &mut frames);
+                    track.collect_ingress(
+                        now,
+                        &mut self.interleave,
+                        &mut self.record_sync,
+                        out,
+                        &mut frames,
+                    );
                 }
             }
             if finished {
-                self.record_sync.finish(&mut frames);
+                collect_synced(now, &mut self.interleave, &mut frames, |aligned| {
+                    self.record_sync.finish(aligned);
+                });
+                self.interleave.finish(|_, frame, ()| frames.push(frame));
             }
         }
         (frames, finished)
@@ -709,12 +811,25 @@ impl RtspServerEngine {
                 Ok((compound, feedback_events)) => {
                     if track.is_record() {
                         let mut ready = Vec::new();
-                        self.record_sync
-                            .observe(now, &track.media_type, &compound, &mut ready);
+                        collect_synced(now, &mut self.interleave, &mut ready, |aligned| {
+                            self.record_sync
+                                .observe(now, &track.media_type, &compound, aligned);
+                        });
                         if !ready.is_empty() {
                             self.events
                                 .push_back(RtspEngineEvent::IngressMediaFrames(ready));
                         }
+                    }
+                    if self.mode == RtspEngineMode::Recording
+                        && let TrackCodecPipeline::Record(ingest) = &mut track.pipeline
+                        && let Some(out) = self.interleave.on_rtcp_bye(ingest, now, &compound)
+                    {
+                        self.events.extend(track.ingress_event(
+                            now,
+                            &mut self.interleave,
+                            &mut self.record_sync,
+                            out,
+                        ));
                     }
                     let mut retransmit: Vec<RtpTrivialPacket> = Vec::new();
                     let mut request_keyframe = false;
@@ -771,16 +886,12 @@ impl RtspServerEngine {
         };
         if let TrackCodecPipeline::Record(ingest) = &mut track.pipeline {
             let out = ingest.push_rtp(now, pkt)?;
-            if out.inband_config_updated {
-                track.track_obs.on_inband_config_updated();
-            }
-            let mut frames = Vec::with_capacity(out.frames.len() + out.dtmf_events.len());
-            self.record_sync
-                .ingest(now, ingest.primary_ssrc(), out, &mut frames);
-            if !frames.is_empty() {
-                self.events
-                    .push_back(RtspEngineEvent::IngressMediaFrames(frames));
-            }
+            self.events.extend(track.ingress_event(
+                now,
+                &mut self.interleave,
+                &mut self.record_sync,
+                out,
+            ));
         }
         track.sync_obs(now, false);
         self.peer_activity(now);

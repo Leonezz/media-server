@@ -118,7 +118,7 @@ fn real_decode_queue_distinguishes_coalescing_and_stale_delivery() {
             .unwrap(),
     );
     let key = DecodeKey {
-        action: None,
+        selection: Default::default(),
         session_id: SessionId(42),
         frame_id: session
             .frames

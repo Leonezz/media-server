@@ -508,19 +508,23 @@ fn a_single_picture_key_flushes_previous_pictures_without_an_order_hint() {
             offset += size;
         }
         let unit = assembler.finish().unwrap().unwrap();
-        let releases = order.observe(&unit, id).unwrap();
+        let releases = order.observe_unit(&unit, |_| id).unwrap().pop().unwrap();
         assert!(releases.before.is_empty() && releases.after.is_empty());
     }
-    // Single-picture CLK prefix with cur_mfh_id = 0 and seq_header_id = 15.
+    // Single-picture CLK with cur_mfh_id = 0, seq_header_id = 15 and
+    // a coded tile before the symbol exit marker.
     let clk = Av2Obu::try_new(
         Av2ObuHeader::new(Av2ObuType::ClosedLoopKey),
-        Bytes::from_static(&[0xc2, 0, 0, 0, 0, 0, 0x80]),
+        Bytes::from_static(&[0xc2, 0, 0, 0, 0, 0, 0xb0]),
     )
     .unwrap();
     let mut offset = 530;
     for obu in [
         Av2Obu::decode_exact(&ivf[530..532]).unwrap(),
         Av2Obu::decode_exact(SINGLE).unwrap(),
+        // Single-picture syntax infers apply_grain. Supply the selected
+        // monochrome slot 0 with no scaling points (§5.18.10.1).
+        Av2Obu::decode_exact(&[5, 0x5c, 1, 0x40, 0, 0x20][..]).unwrap(),
         clk,
     ] {
         let size = obu.encoded_len();
@@ -528,9 +532,14 @@ fn a_single_picture_key_flushes_previous_pictures_without_an_order_hint() {
         offset += size;
     }
     let key = assembler.finish().unwrap().unwrap();
+    assert_eq!(key.frames()[0].info().fgm_id, Some(0));
+    assert_eq!(
+        key.frames()[0].film_grain_offset(),
+        Some(532 + SINGLE.len())
+    );
     assert_eq!(key.frames()[0].info().order_hint, None);
     assert_eq!(key.frames()[0].output(), Av2Output::Immediate);
-    let result = order.observe(&key, 2).unwrap();
+    let result = order.observe_unit(&key, |_| 2).unwrap().pop().unwrap();
     assert_eq!(result.before, [1]);
     assert!(result.after.is_empty());
 }
@@ -1012,7 +1021,10 @@ fn stream_limit_and_bad_record_keep_committed_prefixes() {
 
 #[test]
 fn metadata_unit_headers_and_payloads_are_bounded_by_the_declared_record() {
-    use codec_av2::metadata::{Av2MetadataLayer, Av2MetadataNecessity, Av2MetadataPersistence};
+    use codec_av2::metadata::{
+        Av2HdrCll, Av2MetadataApplication, Av2MetadataLayer, Av2MetadataNecessity,
+        Av2MetadataPayload, Av2MetadataPersistence, Av2MetadataType,
+    };
 
     let group = &[
         25, 0xa4, 0x1f, // grouped, explicit global layer
@@ -1031,7 +1043,10 @@ fn metadata_unit_headers_and_payloads_are_bounded_by_the_declared_record() {
     assert_partition(&report.tree, group.len());
     let meta = parsed.metadata().unwrap();
     assert_eq!(meta.metadata_necessity_idc, Av2MetadataNecessity::Mixed);
-    assert_eq!(meta.metadata_application_id, 5);
+    assert_eq!(
+        meta.metadata_application_id,
+        Av2MetadataApplication::Wearable
+    );
     let first_type = report
         .tree
         .find_by_path("open_bitstream_unit.metadata.metadata_unit[0].metadata_type")
@@ -1042,7 +1057,14 @@ fn metadata_unit_headers_and_payloads_are_bounded_by_the_declared_record() {
     );
     assert_eq!(meta.units.len(), 2);
     let first = &meta.units[0];
-    assert_eq!(first.metadata_type, 1);
+    assert_eq!(first.metadata_type, Av2MetadataType::HdrCll);
+    assert_eq!(
+        first.syntax(),
+        Some(&Av2MetadataPayload::HdrCll(Av2HdrCll {
+            max_cll: 1,
+            max_fall: 2,
+        }))
+    );
     assert_eq!(first.muh_header_size, Some(10));
     assert_eq!(first.muh_layer_idc, Some(Av2MetadataLayer::Values));
     assert_eq!(
@@ -1055,6 +1077,8 @@ fn metadata_unit_headers_and_payloads_are_bounded_by_the_declared_record() {
     assert_eq!(first.muh_header_extension_byte, Some(14..15));
     assert_eq!(first.payload, Some(15..19));
     assert_eq!(meta.units[1].payload, None);
+    assert!(meta.units[1].is_cancelled());
+    assert!(meta.units[1].syntax().is_none());
     assert!(parsed.retained_heap_bytes() > parsed.payload().len());
     assert_field(
         &report.tree,
@@ -1070,7 +1094,7 @@ fn metadata_unit_headers_and_payloads_are_bounded_by_the_declared_record() {
         192,
         SyntaxValue::Bool(true),
     );
-    let short = &[6, 0x20, 0x80, 0x83, 0x00, 0x41, 0x80][..];
+    let short = &[7, 0x20, 0x80, 0x83, 0x00, 0x41, 1, 0x80][..];
     let report = Av2Obu::inspect_slice(short);
     let parsed = report.parsed.unwrap();
     assert_eq!(parsed.metadata_is_suffix(), Some(true));
@@ -1082,7 +1106,7 @@ fn metadata_unit_headers_and_payloads_are_bounded_by_the_declared_record() {
         layer.value_info().unwrap().status,
         wire_codec::ValueStatus::Unspecified
     );
-    assert_eq!(parsed.metadata().unwrap().units[0].payload, Some(3..4));
+    assert_eq!(parsed.metadata().unwrap().units[0].payload, Some(3..5));
     assert_eq!(parsed.encode_to_vec().unwrap(), short);
     assert_partition(&report.tree, short.len());
 }
@@ -1174,7 +1198,9 @@ fn metadata_codes_distinguish_external_assignments_reservations_and_short_reads(
     ] {
         let report = Av2Obu::inspect_slice(raw);
         assert_eq!(
-            report.parsed.unwrap().metadata().unwrap().units[0].metadata_type,
+            report.parsed.unwrap().metadata().unwrap().units[0]
+                .metadata_type
+                .as_u32(),
             code
         );
         let node = report.tree.find_by_path(path).unwrap();
@@ -1201,6 +1227,8 @@ fn metadata_flags_alone_or_an_invalid_extent_cannot_borrow_the_next_obu() {
     for raw in [
         &[2, 0x20, 0x40][..],
         &[2, 0x20, 0xc0],
+        &[4, 0x20, 0, 1, 0x80],       // no HDR content light levels
+        &[5, 0x20, 0, 3, 0x41, 0x80], // country but no provider
         &[2, 0x24, 0x40],
         &[2, 0x24, 0xc0],
         &[2, 0x20, 0x08],                      // no metadata_type

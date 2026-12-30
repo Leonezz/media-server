@@ -391,7 +391,7 @@ impl SessionState {
         if let Some(VideoComparison::Pinned(id)) = self.video_focus.comparison {
             return guide(
                 t!("guide_pin"),
-                t!("guide_pin_help", frame = id.0).into_owned(),
+                t!("guide_pin_help", frame = id.frame.0).into_owned(),
             );
         }
         if self.video_focus.graph.is_some() || self.video_focus.comparison.is_some() {

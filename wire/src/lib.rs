@@ -12,9 +12,12 @@ pub mod crc;
 pub mod ebsp;
 pub mod errors;
 pub mod inspect;
+#[cfg(feature = "language")]
+pub mod language;
 pub mod nalu;
 pub mod rfc4571;
 pub mod traits;
+pub mod uri;
 #[cfg(feature = "xml")]
 pub mod xml;
 
@@ -34,10 +37,10 @@ pub use inspect::{
     DEFAULT_TABLE_INLINE_LIMIT, DelimitedFields, DisplayHint, FieldDescriptor, FieldRole,
     FieldSpec, Graft, GraftError, InspectBitReader, InspectByteReader, InspectFocus, InspectLabel,
     InspectOptions, InspectReport, InspectTextReader, LengthBound, LengthPrefix, NodeId,
-    NodeStatus, PayloadProgress, PendingNode, PlainTextReader, RbspBitCursor, ScopeSpec,
-    ScopeTarget, StructSchema, SymbolScope, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode,
-    SyntaxTree, SyntaxValue, TableSelection, TableWindow, TextCursor, TextInspect, TextInspectWith,
-    WireInspect, WireInspectWith, decode_rbsp, inspect_rbsp, inspect_rbsp_prefix,
+    NodeStatus, PayloadProgress, PendingNode, PlainTextReader, RbspBitCursor, RbspByteCursor,
+    ScopeSpec, ScopeTarget, StructSchema, SymbolScope, SyntaxAttachment, SyntaxDiagnostic,
+    SyntaxNode, SyntaxTree, SyntaxValue, TableSelection, TableWindow, TextCursor, TextInspect,
+    TextInspectWith, WireInspect, WireInspectWith, decode_rbsp, inspect_rbsp, inspect_rbsp_prefix,
     subslice_byte_range,
 };
 pub use nalu::NaluPackaging;

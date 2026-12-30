@@ -1,10 +1,14 @@
 //! Integration tests for MPEG-TS (188B) and M2TS (192B) ingestion, WireInspect,
 //! multi-packet AVC/HEVC/Opus/AAC/MP3/AC-3 indexing, RTP MP2T grafting, and lineage.
 
+#[path = "../../../codec/vvc/tests/support/du.rs"]
+mod du;
 #[path = "mpegts/parameters.rs"]
 mod parameters;
 #[path = "mpegts/vvc_fixture.rs"]
 mod vvc_fixture;
+#[path = "mpegts/vvc_temporal.rs"]
+mod vvc_temporal;
 
 use std::num::NonZeroU32;
 
@@ -810,6 +814,16 @@ fn issue_439_delivered_ts_frame_errors_multipart_pes_opus_hdr_and_monotonic_epoc
     );
 }
 
+fn packet_strides(raw: &[u8]) -> impl Iterator<Item = Bytes> {
+    [
+        TS_PACKET_LEN,
+        M2TS_PACKET_LEN,
+        mpegts_formats::TS_204_PACKET_LEN,
+    ]
+    .into_iter()
+    .map(move |stride| with_stride(raw, stride))
+}
+
 fn with_stride(raw: &[u8], stride: usize) -> Bytes {
     use mpegts_formats::{TS_204_PACKET_LEN, Ts204Packet};
 
@@ -834,18 +848,144 @@ fn with_stride(raw: &[u8], stride: usize) -> Bytes {
 }
 
 #[test]
+fn vvc_temporal_pmt_inspection_marks_an_orphan_subset_at_its_stream_type() {
+    use analyzer_inputs::inspect::inspect_target_bytes;
+    use mpegts_formats::{PmtSection, stream_type};
+    use wire_codec::{BitHit, NodeStatus};
+
+    let (raw, _) = vvc_temporal::transport();
+    let session = Inputs::from_bytes("temporal.ts", raw.into(), None).unwrap();
+    let sig = session
+        .signaling
+        .iter()
+        .find(|event| event.inspect_target == targets::MPEGTS_PMT)
+        .unwrap();
+    let stack = session.resolve_lineage(EntityAnchor::Signaling(sig.id));
+    let legal = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+    assert!(legal.error_message.is_none());
+    let path = "body.stream[0].stream_type";
+    let field = legal.tree.find_by_path(path).unwrap();
+    assert_eq!(
+        &legal.raw_bytes[field.span.byte_range()],
+        &[stream_type::VVC_TEMPORAL_SUBSET]
+    );
+    let mut pmt = PmtSection::decode_exact(legal.raw_bytes).unwrap();
+    // A raw PMT can still describe the orphan. Only complete-program
+    // inspection can flag the missing dependency at its actual wire position.
+    pmt.streams.truncate(1);
+    let inspect = |pmt: &PmtSection| {
+        let bytes = pmt.encode_to_bytes().unwrap();
+        inspect_target_bytes(
+            &session,
+            targets::MPEGTS_PMT,
+            "PMT",
+            ByteBacking::Decoded { bytes },
+            None,
+        )
+        .unwrap()
+    };
+    let orphan = inspect(&pmt);
+    assert!(orphan.error_message.is_some());
+    let invalid = orphan.tree.find_by_path(path).unwrap();
+    assert_eq!(invalid.status, NodeStatus::Invalid);
+    assert_eq!(invalid.span, field.span);
+    assert_eq!(orphan.tree.diagnostics[0].node_id, invalid.id);
+    assert_eq!(orphan.tree.diagnostics[0].span, invalid.span);
+    assert_eq!(
+        orphan.tree.node_at_bit(invalid.span.start),
+        BitHit::Node(invalid.id)
+    );
+    assert!(orphan.tree.find_by_path("crc32").is_some());
+
+    pmt.streams[0].stream_type = stream_type::AVC;
+    let ordinary = inspect(&pmt);
+    assert!(ordinary.error_message.is_none());
+    assert_eq!(ordinary.tree.find_by_path(path).unwrap().span, field.span);
+}
+
+#[test]
+fn vvc_temporal_subsets_use_one_logical_track_and_the_original_pid_for_every_stride() {
+    let (raw, _) = vvc_temporal::transport();
+    for wire in packet_strides(&raw) {
+        let s = Inputs::from_bytes("temporal.ts", wire, None).unwrap();
+        vvc_temporal::check(&s, None);
+        assert_eq!(s.packets.len(), raw.len() / TS_PACKET_LEN);
+    }
+}
+
+#[test]
+fn vvc_temporal_subset_loss_discards_both_queues_and_rebinds_the_recovered_idr() {
+    let raw = vvc_temporal::after_subset_loss();
+    let session = Inputs::from_bytes("subset-loss.ts", raw.into(), None).unwrap();
+    vvc_temporal::check_recovery(&session, None);
+}
+
+#[test]
+fn vvc_picture_timing_follows_the_logical_nal_across_pes_boundaries() {
+    use mpegts_formats::stream_type;
+    use vvc_fixture::{BASE, transport};
+
+    // Split the PT immediately before its emulation-prevention byte. The
+    // second PT uses the first AU's BP, with a fresh physical NAL range.
+    const DU: &[u8] = &du::compliant_du();
+    // H.222.0 needs an AU delimiter. Reuse the VTM IDR and P delimiters.
+    let head = [&vvc_fixture::VTM[..7], &DU[..214]].concat();
+    let tail = [&vvc_fixture::VTM[364..371], &DU[336..]].concat();
+    let wire = transport(
+        stream_type::VVC,
+        &[
+            (&head[..], Some(BASE), None),
+            (&DU[214..227], None, None),
+            (&DU[227..336], None, None),
+            (&tail[..], Some(BASE + 3_000), None),
+        ],
+    );
+    let path = "pic_timing.pt_dpb_output_delay";
+    let s = Inputs::from_bytes("du.ts", wire.into(), None).unwrap();
+    let frames = s
+        .frames
+        .iter()
+        .filter(|f| f.kind != FrameKind::Config)
+        .collect::<Vec<_>>();
+    assert_eq!(frames.len(), 2);
+    for (frame, i, offset) in [(frames[0], 4, 215), (frames[1], 1, 11)] {
+        let stack = s.resolve_lineage(EntityAnchor::Frame(frame.id));
+        let whole = inspect_lineage_node(&s, stack.slots[2].active_node().unwrap()).unwrap();
+        let node = &stack.slots[3].siblings[i];
+        let raw = inspect_lineage_node(&s, node).unwrap();
+        assert_eq!(raw.raw_bytes.as_ref(), &DU[208..218]);
+        let pt = raw.tree.find_by_path(path).unwrap();
+        assert_eq!(pt.span.effective_bits, 9);
+        assert_eq!(pt.span.byte_range(), 5..8);
+        assert_eq!(
+            whole.tree.find_by_path(path).unwrap().span,
+            pt.span.shifted_bytes(offset)
+        );
+        let dui = inspect_lineage_node(&s, &stack.slots[3].siblings[i + 1]).unwrap();
+        assert_eq!(dui.raw_bytes.as_ref(), &DU[222..231]);
+        let path = "dui_du_cpb_removal_delay_increment";
+        let delay = dui.tree.find_by_path(path).unwrap();
+        assert_eq!(delay.span.effective_bits, 7);
+        assert_eq!(
+            whole.tree.find_by_path(path).unwrap().span,
+            delay.span.shifted_bytes(offset + 14)
+        );
+    }
+}
+
+#[test]
 fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
     use analyzer_inputs::{
-        TrackCapabilityReason, codecs,
+        codecs,
         ingest::{elementary::assemblies, mpegts::vvc_source},
         record_preview_compatible,
     };
-    use mpegts_formats::{PesHeader, TS_204_PACKET_LEN};
+    use mpegts_formats::PesHeader;
     use vvc_fixture::*;
 
     let raw = crossing();
-    for stride in [TS_PACKET_LEN, M2TS_PACKET_LEN, TS_204_PACKET_LEN] {
-        let s = Inputs::from_bytes("crossing.ts", with_stride(&raw, stride), None).unwrap();
+    for wire in packet_strides(&raw) {
+        let s = Inputs::from_bytes("crossing.ts", wire, None).unwrap();
         let track = &s.tracks[0];
         assert_eq!(track.codec, codecs::VVC);
         assert_eq!(track.width.zip(track.height), Some((128, 96)));
@@ -858,11 +998,8 @@ fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
         assert_eq!(s.frames.len(), 4);
         let caps = s.track_capabilities(track.id).unwrap();
         assert!(caps.discovered && caps.demux_supported && caps.indexed && caps.syntax_inspectable);
-        assert!(!caps.preview_compatible);
-        assert_eq!(
-            caps.reason,
-            Some(TrackCapabilityReason::NoPreviewDecoder { codec: codecs::VVC })
-        );
+        assert!(caps.preview_compatible);
+        assert_eq!(caps.reason, None);
         let cfg = &s.frames[0];
         assert!(cfg.payload_range.is_empty());
         assert_eq!(cfg.kind, FrameKind::Config);
@@ -903,7 +1040,7 @@ fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
             (third, &VTM[SECOND_END..]),
         ] {
             let source = vvc_source(&s, f.id).unwrap();
-            assert!(!record_preview_compatible(&s, f));
+            assert!(record_preview_compatible(&s, f));
             assert_eq!(s.sample_binding(f).configuration, Some(cfg.id));
             assert_eq!(s.sample_bytes(f, raw_au.len()).unwrap().as_ref(), raw_au);
             assert!(s.sample_bytes(f, raw_au.len() - 1).is_err());
@@ -923,6 +1060,12 @@ fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
             assert_eq!(view.target, targets::ANNEX_B);
             assert!(view.error_message.is_none(), "{:?}", view.error_message);
             assert_eq!(view.raw_bytes.as_ref(), raw_au);
+            let assembled_poc = view.tree.find_by_path("ph_pic_order_cnt_lsb").unwrap();
+            assert_eq!(
+                assembled_poc.value,
+                wire_codec::SyntaxValue::UInt(u64::from(f.id.0 - 1))
+            );
+            assert!(view.tree.find_by_path("missing_context").is_none());
             assert_eq!(stack.slots[1].siblings.len(), source.pes.len());
             for (part, node) in source.pes.iter().zip(&stack.slots[1].siblings) {
                 let view = inspect_lineage_node(&s, node).unwrap();
@@ -957,6 +1100,17 @@ fn vvc_ts_preserves_every_au_pes_and_nal_fragment_for_all_packet_strides() {
                 assert_eq!(view.target, targets::VVC_NALU);
                 assert!(view.error_message.is_none(), "{:?}", view.error_message);
                 assert_eq!(view.raw_bytes.as_ref(), &raw_au[nal.nal_range.clone()]);
+                if nal
+                    .nal_range
+                    .contains(&assembled_poc.span.byte_range().start)
+                {
+                    let bare_poc = view.tree.find_by_path("ph_pic_order_cnt_lsb").unwrap();
+                    assert_eq!(bare_poc.value, assembled_poc.value);
+                    assert_eq!(
+                        bare_poc.span.shifted_bytes(nal.nal_range.start as u32),
+                        assembled_poc.span
+                    );
+                }
                 assert_eq!(
                     view.tree
                         .find_by_path("nal_unit_type")
@@ -1036,6 +1190,52 @@ fn vvc_ts_redundant_aud_and_sets_stay_physical_but_bind_only_the_selected_sets()
         config_stack.active_node().unwrap().sub_unit_id,
         Some(active.id)
     );
+}
+
+#[test]
+fn vvc_ts_preserves_discarded_nal_sources_and_only_binds_live_vcl_units() {
+    use analyzer_inputs::ingest::{elementary::assemblies, mpegts::vvc_source};
+    use vvc_fixture::*;
+    let raw = [
+        &VTM[..187],
+        &[0, 0, 0, 1, 0, 0xe9, 0x80],
+        &[0, 0, 0, 1, 0x40, 0x41, 0x80],
+        &VTM[187..306],
+        &[0, 0, 0, 1, 0x40, 0xa1, 0x80],
+        &[0, 0, 0, 1, 0, 0xf9, 0x80],
+        &VTM[306..FIRST_END],
+    ]
+    .concat();
+    let ts = transport(
+        mpegts_formats::stream_type::VVC,
+        &[(&raw[..199], Some(BASE), None), (&raw[199..], None, None)],
+    );
+    let s = Inputs::from_bytes("ignored.ts", ts.into(), None).unwrap();
+    let picture = &assemblies(&s).unwrap().frames()[0];
+    let frame = s.frame(picture.record).unwrap();
+    let au = vvc_source(&s, frame.id).unwrap();
+    assert_eq!(s.sample_bytes(frame, raw.len()).unwrap().as_ref(), &raw);
+    assert_eq!(picture.group.len(), 11);
+    let group = picture.group.start;
+    assert_eq!(picture.coded, group + 7..group + 8);
+    let slice = s.sub_units[group + 7].id;
+    let action = s.presentation().action_for_unit(slice).unwrap();
+    assert_eq!(action.units, [slice]);
+    assert_eq!(
+        s.picture_references(frame.id).unwrap().slices[0].sub_unit_id,
+        slice
+    );
+    assert_eq!(au.nals[7].unit_index, Some(6));
+    for i in [6, 8] {
+        let discarded = &s.sub_units[group + i];
+        assert_eq!(au.nals[i].unit_index, None);
+        assert!(s.presentation().action_for_unit(discarded.id).is_none());
+        let stack = s.resolve_lineage(EntityAnchor::SubUnit(discarded.id));
+        let view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+        assert_eq!(view.raw_bytes.as_ref(), &raw[au.nals[i].nal_range.clone()]);
+        assert!(view.tree.find_by_path("discarded_payload").is_some());
+    }
+    assert_eq!(s.unit_ranges(&s.sub_units[group + 6]).len(), 2);
 }
 
 #[test]

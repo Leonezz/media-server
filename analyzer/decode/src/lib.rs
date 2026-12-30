@@ -8,6 +8,7 @@ pub mod demo;
 mod dependencies;
 #[cfg(test)]
 mod diagnostic;
+mod elementary;
 pub mod errors;
 mod filters;
 mod g711;
@@ -38,6 +39,21 @@ pub use analyzer_playback::model::{
 pub use avc::{AvcBlock, AvcBlockMap};
 pub use blocks::CodecBlocks;
 pub use demo::build_decodable_demo_flv_bytes;
+pub use elementary::native_samples;
+
+/// Largest AV2 luma leaf with per-sample fractional evidence.
+pub const AV2_TRACE_FRACTIONAL_MAX_SIDE: u32 =
+    codec_av2::decode::block_map::SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
+
+/// Largest AV2 luma leaf with a wedge mask.
+pub const AV2_TRACE_WEDGE_MAX_SIDE: u32 =
+    codec_av2::decode::block_map::SamplePlan::MAX_WEDGE_LUMA_SIDE;
+
+/// VVC deblocking exclusion distances in luma and chroma samples respectively.
+pub const VVC_TRACE_DEBLOCKING_MARGINS: (u32, u32) = (
+    codec_vvc::decode::UniPlane::Luma.deblocking_margin(),
+    codec_vvc::decode::UniPlane::Cb.deblocking_margin(),
+);
 pub use errors::{BlockError, DecodeError, DecodeResult, FrameError, PredictionError};
 pub use frame::{
     AudioAnalysis, ChannelAnalysis, ChannelView, DecodedAudioChunk, DecodedVideoFrame, PixelSample,
@@ -54,8 +70,8 @@ pub use traits::{AudioDecoder, DecodeState, VideoDecoder};
 /// This installation is explicit and local to the binary that links it.
 pub fn playback() -> analyzer_playback::Playback {
     use analyzer_inputs::codecs::{
-        AAC_ID, AC3_ID, AV1_ID, AVC_ID, EAC3_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID, HEVC_ID,
-        MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID,
+        AAC_ID, AC3_ID, AV1_ID, AV2_ID, AVC_ID, EAC3_ID, G711_PCMA_ID, G711_PCMU_ID, G722_ID,
+        HEVC_ID, MP3_ID, OPUS_ID, PRORES_ID, VP8_ID, VP9_ID, VVC_ID,
     };
     use analyzer_playback::{AudioProvider, Playback, VideoProvider};
     static VIDEOS: &[VideoProvider] = &[
@@ -72,6 +88,20 @@ pub fn playback() -> analyzer_playback::Playback {
             accepts_configuration: None,
             codec: HEVC_ID,
             create: || Box::<video::Decoder<hevc::HevcDecoder>>::default(),
+        },
+        VideoProvider {
+            probes: analyzer_playback::VideoProbes::CodingUnits,
+            inspect_unit: None,
+            accepts_configuration: None,
+            codec: VVC_ID,
+            create: || Box::<video::Decoder<elementary::VvcDecoder>>::default(),
+        },
+        VideoProvider {
+            probes: analyzer_playback::VideoProbes::Av2Blocks,
+            inspect_unit: None,
+            accepts_configuration: None,
+            codec: AV2_ID,
+            create: || Box::<video::Decoder<elementary::Av2Decoder>>::default(),
         },
         VideoProvider {
             probes: analyzer_playback::VideoProbes::Regions,
@@ -293,15 +323,15 @@ mod tests {
         };
 
         let sample = frame.probe_pixel(10, 10).unwrap();
-        assert!(sample.r > 150 && sample.g > 150 && sample.b > 150);
+        assert!(sample.rgb.unwrap().into_iter().all(|v| v > 150));
 
-        let rgba = frame.to_rgba(ChannelView::LumaY);
-        let bgra = frame.to_bgra(ChannelView::Rgb);
+        let rgba = frame.to_rgba(ChannelView::LumaY).unwrap();
+        let bgra = frame.to_bgra(ChannelView::Rgb).unwrap();
         assert_eq!(rgba.len(), (frame.width() * frame.height() * 4) as usize);
         assert_eq!(bgra.len(), rgba.len());
 
-        let rgba_rgb = frame.to_rgba(ChannelView::ChromaV);
-        let bgra_v = frame.to_bgra(ChannelView::ChromaV);
+        let rgba_rgb = frame.to_rgba(ChannelView::ChromaV).unwrap();
+        let bgra_v = frame.to_bgra(ChannelView::ChromaV).unwrap();
         assert_eq!(rgba_rgb[0], bgra_v[2]);
         assert_eq!(rgba_rgb[2], bgra_v[0]);
 

@@ -165,7 +165,9 @@ impl PictureDecoder for Vp9Decoder {
     ) -> Result<DecodedVideoFrame, FrameError> {
         let capture = match purpose {
             DecodePurpose::Thumbnail => Capture::Off,
-            DecodePurpose::Preview(_) => Capture::Samples,
+            DecodePurpose::Preview(_) | DecodePurpose::Display(_) | DecodePurpose::Picture(_) => {
+                Capture::Samples
+            }
             DecodePurpose::Analysis => Capture::Map,
         };
         let selected = PictureTarget::display(s, target.id, purpose)

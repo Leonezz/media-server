@@ -3,7 +3,9 @@
 
 use std::{collections::HashMap, hash::Hash};
 
+mod native;
 mod regions;
+pub use native::trace_native;
 pub use regions::{RegionTrace, probe_region};
 
 use analyzer_core::{AnalysisSession, FrameId, model::PictureGeometry};

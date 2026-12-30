@@ -28,7 +28,7 @@ pub struct Prediction {
     pub(super) area: Area,
     start: [i64; 2],
     step: [i64; 2],
-    filters: [usize; 2],
+    filters: [&'static [[i32; 8]; 16]; 2],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -59,14 +59,6 @@ fn scale(
     let raw = p * factor - (8 << 14);
     let base = raw.signum() * ((raw.abs() + 128) >> 8);
     Ok((base + 32, (factor + 8) >> 4))
-}
-
-fn filter(index: u8, extent: usize) -> usize {
-    match (index, extent) {
-        (0 | 2, 0..=4) => 4,
-        (1, 0..=4) => 5,
-        _ => usize::from(index),
-    }
 }
 
 impl Prediction {
@@ -130,9 +122,11 @@ impl Prediction {
         let r1 = if compound { 7 } else { 14 - r0 };
         let shifts = [r0, r1, 14 - r0 - r1];
         let [vertical, horizontal] = b.interp_filter;
-        if horizontal > 3 || vertical > 3 {
-            return Err(TileError::Invalid("interpolation filter index"));
-        }
+        let filter = |index, extent| {
+            codec_aom::InterpolationFilter::try_from(index)
+                .map(|filter| filter.kernels(extent))
+                .map_err(|_| TileError::Invalid("interpolation filter index"))
+        };
         Ok(Self {
             slot,
             mv,
@@ -143,7 +137,7 @@ impl Prediction {
             area,
             start: [x, y],
             step: [dx, dy],
-            filters: [filter(horizontal, area.w), filter(vertical, area.h)],
+            filters: [filter(horizontal, area.w)?, filter(vertical, area.h)?],
         })
     }
 
@@ -193,8 +187,8 @@ impl Prediction {
         let [px, py] = pos.map(|v| ((v >> 6) & 15) as usize);
         Kernel {
             center: pos.map(|v| v >> 10),
-            horizontal: [tables::SUBPEL[self.filters[0]][px]; 8],
-            vertical: tables::SUBPEL[self.filters[1]][py],
+            horizontal: [self.filters[0][px]; 8],
+            vertical: self.filters[1][py],
         }
     }
 
@@ -533,7 +527,7 @@ mod tests {
 
     #[test]
     fn filter_rows_are_dc_preserving() {
-        for row in tables::SUBPEL.iter().flatten().chain(&tables::WARPED) {
+        for row in &tables::WARPED {
             assert_eq!(row.iter().sum::<i32>(), 128);
         }
     }

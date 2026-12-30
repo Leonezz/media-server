@@ -9,11 +9,17 @@ use crate::{AnalysisSession, FrameId, FrameTime, SnapshotVec, SourceSpan, SubUni
 pub struct SampleId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ConfigurationId(pub u32);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct DecodeActionId(pub u32);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct PictureId(pub u32);
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct DisplayEventId(pub u32);
 
 /// One container sample. The record owns the byte ranges, syntax units
@@ -55,6 +61,8 @@ pub struct Configuration {
 pub struct PictureLayer {
     pub temporal: u8,
     pub spatial: u8,
+    /// AV2 extended layer (X), independent of its embedded layer (M).
+    pub extended: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -94,7 +102,9 @@ pub struct DecodeAction {
     pub configuration: Option<ConfigurationId>,
     pub units: Vec<SubUnitId>,
     pub kind: ActionKind,
-    /// The action's own immediate display or show-existing instruction.
+    /// The action's own occurrence at this anchor, including a terminal
+    /// release of its own reconstruction. See `is_direct_display` for
+    /// occurrences established by the instruction itself.
     /// Use `displays_for_action` to include output released from earlier pictures.
     pub display: Option<DisplayEventId>,
 }
@@ -124,13 +134,42 @@ pub struct Picture {
     pub output: PictureOutput,
 }
 
+/// What established an occurrence in presentation order.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DisplayRelease {
+    /// A decode or display instruction, including its implicit releases.
+    #[default]
+    Instruction,
+    /// The end of a complete bitstream released a pending reconstruction.
+    EndOfBitstream,
+}
+
+/// Role of a coded auxiliary plane. An occurrence stays inspectable even
+/// when ordinary playback only presents the texture. Unrecognized and
+/// conflicting declarations must not turn a mask into a colour picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuxiliaryPlane {
+    Alpha,
+    Depth,
+    ObjectMask,
+    Segmentation,
+    GainMap,
+    Unspecified(u8),
+    Reserved(u8),
+    Conflicting,
+}
+
 /// One presentation occurrence in trigger order. An implicit output keeps
 /// the composition time of its coded sample. Explicit redisplay uses the
 /// sample with the display instruction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisplayEvent {
     pub id: DisplayEventId,
+    /// For a terminal release this is the last frame instruction, used
+    /// only as a navigation anchor. It does not supply the picture's clock.
     pub trigger: DecodeActionId,
+    pub release: DisplayRelease,
     pub target: Result<PictureId, MissingDependency>,
 }
 
@@ -155,6 +194,9 @@ struct RecordLinks {
     // A container may timestamp a group without identifying the presentation
     // instant of any individual picture in it.
     unbound_display_time: bool,
+    // A movie edit is applied to the sample supplying composition time.
+    // The same action can still release another sample's pending picture.
+    excluded_clock: bool,
 }
 
 /// The vectors use copy-on-write pages. Completing a multi-unit action on
@@ -171,6 +213,9 @@ pub struct PresentationIndex {
     display_groups: imbl::HashMap<DecodeActionId, Range<usize>>,
     // Reverse links for later triggers, including first implicit output.
     repeats: imbl::HashMap<PictureId, SnapshotVec<DisplayEventId>>,
+    // The first coded unit identifies an auxiliary instruction even when
+    // its output is released by a different record or a different layer.
+    auxiliary: imbl::HashMap<SubUnitId, AuxiliaryPlane>,
     records: SnapshotVec<RecordLinks>,
     owners: SnapshotVec<Option<DecodeActionId>>,
     // A structurally valid record can have an invalid conditional header.
@@ -225,6 +270,56 @@ impl PresentationIndex {
             .or_else(|| self.redisplays(id).next())
     }
 
+    fn direct_display_action(&self, id: DisplayEventId) -> Option<&DecodeAction> {
+        let event = self.display(id)?;
+        let action = self.action(event.trigger)?;
+        (event.release == DisplayRelease::Instruction && action.display == Some(id))
+            .then_some(action)
+    }
+
+    /// The trigger instruction's own display. A terminal occurrence can
+    /// share both its anchor and picture with that instruction.
+    pub fn is_direct_display(&self, id: DisplayEventId) -> bool {
+        self.direct_display_action(id).is_some()
+    }
+
+    /// Only the show-existing instruction's own occurrence is explicit.
+    /// The same action may also release a pending output of the same picture.
+    pub fn is_explicit_redisplay(&self, id: DisplayEventId) -> bool {
+        self.direct_display_action(id)
+            .is_some_and(|a| matches!(a.kind, ActionKind::ShowExisting { .. }))
+    }
+
+    /// The output signalled by the reconstruction, excluding independent
+    /// requests to show it again. An earlier redisplay cannot satisfy a
+    /// pending implicit output or supply its composition timestamp.
+    pub fn reconstruction_display(&self, id: PictureId) -> Option<&DisplayEvent> {
+        let picture = self.picture(id)?;
+        match picture.output {
+            PictureOutput::Immediate => self.display(self.action(picture.producer)?.display?),
+            PictureOutput::Implicit => self
+                .action(picture.producer)?
+                .display
+                .and_then(|event| self.display(event))
+                .or_else(|| {
+                    self.redisplays(id)
+                        .find(|e| !self.is_explicit_redisplay(e.id))
+                }),
+            PictureOutput::Unknown | PictureOutput::Hidden => None,
+        }
+    }
+
+    /// The occurrence owned by this instruction, excluding other pictures
+    /// it releases and later redisplays of the picture it produced.
+    pub fn instruction_display(&self, id: DecodeActionId) -> Option<&DisplayEvent> {
+        let action = self.action(id)?;
+        match action.kind {
+            ActionKind::Reconstruct(picture) => self.reconstruction_display(picture),
+            ActionKind::ShowExisting { .. } => self.display(action.display?),
+            _ => None,
+        }
+    }
+
     /// All the occurrences triggered by this action, in presentation order.
     pub fn displays_for_action(&self, id: DecodeActionId) -> impl Iterator<Item = &DisplayEvent> {
         let range = self.display_groups.get(&id).cloned().unwrap_or_else(|| {
@@ -256,9 +351,130 @@ impl PresentationIndex {
         self.records.get(record.0 as usize)?.has_display
     }
 
+    /// The container excludes this record's clock from presentation. The
+    /// record can still release a visible picture with a different clock.
+    pub fn clock_excluded(&self, record: FrameId) -> bool {
+        self.records
+            .get(record.0 as usize)
+            .is_some_and(|r| r.excluded_clock)
+    }
+
+    /// Whether the sample itself can be used for a record-based preview.
+    /// An explicit display may still be addressed through its trigger.
+    pub fn allows_record_preview(&self, record: FrameId) -> bool {
+        !self.clock_excluded(record) && self.has_display(record) != Some(false)
+    }
+
+    /// The unique independent occurrence when an API cannot select among
+    /// siblings. The default card shows the last release.
+    pub fn sole_record_display(&self, record: FrameId) -> Option<&DisplayEvent> {
+        if !self.allows_record_preview(record) {
+            return None;
+        }
+        let mut displays = self.displays_for_record(record);
+        let only = displays.next()?;
+        displays.next().is_none().then_some(only)
+    }
+
+    /// Only record-oriented media may use the source clock directly.
+    /// Once coded pictures or show instructions are indexed, an occurrence
+    /// needs its own display clock. A pending producer does not supply one.
+    pub fn uses_record_presentation(&self, record: FrameId) -> bool {
+        !self
+            .records
+            .get(record.0 as usize)
+            .is_some_and(|r| r.has_display.is_some() || r.unbound_display_time)
+            && !self.actions_for_record(record).any(|a| {
+                matches!(
+                    a.kind,
+                    ActionKind::Reconstruct(_) | ActionKind::ShowExisting { .. }
+                )
+            })
+    }
+
+    /// Independent presentations. Auxiliary occurrences remain inspectable
+    /// on their actions and in the full display list.
     pub fn displays_for_record(&self, record: FrameId) -> impl Iterator<Item = &DisplayEvent> {
         self.actions_for_record(record)
             .flat_map(|a| self.displays_for_action(a.id))
+            .filter(|event| !self.is_auxiliary_display(event.id))
+    }
+
+    /// The last independent release for a record-oriented preview. A movie
+    /// edit may exclude the trigger while leaving another picture visible.
+    /// Such a release remains addressable by its explicit display ID.
+    pub fn default_display(&self, record: FrameId) -> Option<&DisplayEvent> {
+        if !self.allows_record_preview(record) {
+            return None;
+        }
+        self.displays_for_record(record).last()
+    }
+
+    /// Bind the auxiliary role to the instruction's first unit before indexing it.
+    pub fn mark_auxiliary(&mut self, first: SubUnitId, plane: AuxiliaryPlane) {
+        self.auxiliary.insert(first, plane);
+    }
+
+    fn instruction_plane(&self, action: &DecodeAction) -> Option<AuxiliaryPlane> {
+        self.auxiliary.get(action.units.first()?).copied()
+    }
+
+    /// The instruction supplying an occurrence's clock and associated
+    /// planes. An explicit redisplay and an implicit release may refer to
+    /// the same picture in one batch yet have different instructions.
+    pub fn display_instruction(&self, id: DisplayEventId) -> Option<&DecodeAction> {
+        let event = self.display(id)?;
+        if self.is_explicit_redisplay(id) {
+            return self.action(event.trigger);
+        }
+        let clock = event
+            .target
+            .ok()
+            .and_then(|picture| self.picture(picture))
+            .filter(|p| p.output == PictureOutput::Implicit)
+            .map_or(event.trigger, |p| p.producer);
+        self.action(clock)
+    }
+
+    /// Resolve the role at the output instruction, including a delayed
+    /// release whose trigger belongs to another layer or configuration.
+    pub fn auxiliary_plane(&self, id: DisplayEventId) -> Option<AuxiliaryPlane> {
+        if self.auxiliary.is_empty() {
+            return None;
+        }
+        self.instruction_plane(self.display_instruction(id)?)
+    }
+
+    /// A reconstruction keeps its own role even when a later instruction
+    /// presents it under another declaration or it is never displayed.
+    pub fn picture_plane(&self, id: PictureId) -> Option<AuxiliaryPlane> {
+        self.instruction_plane(self.action(self.picture(id)?.producer)?)
+    }
+
+    pub fn is_auxiliary_display(&self, id: DisplayEventId) -> bool {
+        self.auxiliary_plane(id).is_some()
+    }
+
+    /// A record with no output may still have one inspectable producer.
+    /// This does not create a display or make a hidden picture visible.
+    pub fn sole_reconstruction(&self, record: FrameId) -> Option<PictureId> {
+        if self.has_display(record).is_some() {
+            return None;
+        }
+        let mut actions = self
+            .actions_for_record(record)
+            .filter(|a| !matches!(a.kind, ActionKind::Configure(_)));
+        let producer = actions.next()?;
+        let ActionKind::Reconstruct(id) = producer.kind else {
+            return None;
+        };
+        (self.instruction_plane(producer).is_none()
+            && actions.next().is_none()
+            && matches!(
+                self.picture(id)?.output,
+                PictureOutput::Unknown | PictureOutput::Implicit
+            ))
+        .then_some(id)
     }
 
     /// Apply a container constraint after observing every codec action in
@@ -266,6 +482,13 @@ impl PresentationIndex {
     /// keep reconstructions in the reference graph for future pictures.
     pub fn suppress_output(&mut self, record: FrameId) {
         self.records[record.0 as usize].has_display = Some(false);
+    }
+
+    /// Register the edit before observing codec actions. An excluded sample
+    /// can remain a decode dependency or be shown again by a later instruction.
+    pub(crate) fn exclude_clock(&mut self, record: FrameId) {
+        self.records[record.0 as usize].excluded_clock = true;
+        self.no_display(record);
     }
 
     pub fn no_display(&mut self, record: FrameId) {
@@ -337,6 +560,7 @@ impl PresentationIndex {
             restart,
             has_display: None,
             unbound_display_time: false,
+            excluded_clock: false,
         });
     }
 
@@ -485,15 +709,15 @@ impl PresentationIndex {
         self.complete_with_implicit_outputs(producer, layer, output, &[], &[])
     }
 
-    /// Release previously reconstructed pictures before or after this picture's
-    /// own output. Their production records and coded unit links do not move.
+    /// Commit the picture before resolving output references. A refresh can
+    /// release this very picture, even if its instruction is not immediate.
     pub fn complete_with_implicit_outputs(
         &mut self,
         producer: DecodeActionId,
         layer: Option<PictureLayer>,
         output: PictureOutput,
-        before: &[PictureId],
-        after: &[PictureId],
+        before: &[SubUnitId],
+        after: &[SubUnitId],
     ) -> Picture {
         let id = PictureId(self.pictures.len() as u32);
         self.actions[producer.0 as usize].kind = ActionKind::Reconstruct(id);
@@ -504,21 +728,99 @@ impl PresentationIndex {
             output,
         };
         self.pictures.push(picture);
+        self.present_with_implicit_outputs(
+            producer,
+            (output == PictureOutput::Immediate).then_some(id),
+            before,
+            after,
+        );
+        picture
+    }
+
+    /// Resolve a batch of deferred outputs on either a reconstruction or
+    /// a show-existing action. An unresolved source invalidates the entire
+    /// inferred order, while the explicit output remains authoritative.
+    pub fn present_with_implicit_outputs(
+        &mut self,
+        trigger: DecodeActionId,
+        current: Option<PictureId>,
+        before: &[SubUnitId],
+        after: &[SubUnitId],
+    ) {
+        let track = self.actions[trigger.0 as usize].track;
+        let (before, after) = self
+            .resolve_implicit(track, before)
+            .zip(self.resolve_implicit(track, after))
+            .unwrap_or_default();
         let start = self.displays.len();
-        for &prior in before {
-            self.append_display(producer, Ok(prior));
+        for &prior in &before {
+            self.append_implicit(trigger, prior, DisplayRelease::Instruction);
         }
-        if output == PictureOutput::Immediate {
-            self.present(producer, Ok(id));
+        if let Some(picture) = current {
+            self.present(trigger, Ok(picture));
         }
-        for &prior in after {
-            self.append_display(producer, Ok(prior));
+        for &prior in &after {
+            self.append_implicit(trigger, prior, DisplayRelease::Instruction);
         }
         if !before.is_empty() || !after.is_empty() {
             self.display_groups
-                .insert(producer, start..self.displays.len());
+                .insert(trigger, start..self.displays.len());
         }
-        picture
+    }
+
+    fn resolve_implicit(&self, track: TrackId, units: &[SubUnitId]) -> Option<Vec<PictureId>> {
+        units
+            .iter()
+            .map(|&unit| {
+                let action = self.action_for_unit(unit)?;
+                let ActionKind::Reconstruct(picture) = action.kind else {
+                    return None;
+                };
+                (action.track == track && self.picture(picture)?.output == PictureOutput::Implicit)
+                    .then_some(picture)
+            })
+            .collect()
+    }
+
+    /// Append the codec's final batch while the last frame instruction is
+    /// still current. Its displays stay first, with their original causes.
+    /// Reject an incomplete or repeated batch before publishing any part.
+    #[must_use]
+    pub fn finish_implicit_outputs(&mut self, anchor: DecodeActionId, units: &[SubUnitId]) -> bool {
+        let Some(action) = self.actions.last().filter(|a| a.id == anchor) else {
+            return false;
+        };
+        if !matches!(
+            action.kind,
+            ActionKind::Reconstruct(_) | ActionKind::ShowExisting { .. }
+        ) || units.len() > self.pictures.len()
+        {
+            return false;
+        }
+        if units.is_empty() {
+            return true;
+        }
+        let Some(pictures) = self.resolve_implicit(action.track, units) else {
+            return false;
+        };
+        let mut seen = std::collections::HashSet::with_capacity(pictures.len());
+        for &picture in &pictures {
+            // Apply the movie edit at append_display, exactly as for an
+            // in-band release. An excluded producer is still a valid ID.
+            if !seen.insert(picture) || self.reconstruction_display(picture).is_some() {
+                return false;
+            }
+        }
+        let start = self
+            .displays_for_action(anchor)
+            .next()
+            .map_or(self.displays.len(), |e| e.id.0 as usize);
+        for picture in pictures {
+            self.append_implicit(anchor, picture, DisplayRelease::EndOfBitstream);
+        }
+        self.display_groups
+            .insert(anchor, start..self.displays.len());
+        true
     }
 
     pub fn present(
@@ -527,29 +829,59 @@ impl PresentationIndex {
         target: Result<PictureId, MissingDependency>,
     ) {
         debug_assert!(self.actions[trigger.0 as usize].display.is_none());
-        let id = self.append_display(trigger, target);
-        self.actions[trigger.0 as usize].display = Some(id);
+        let id = self.append_display(trigger, target, trigger, DisplayRelease::Instruction);
+        self.actions[trigger.0 as usize].display = id;
+    }
+
+    fn append_implicit(
+        &mut self,
+        trigger: DecodeActionId,
+        picture: PictureId,
+        release: DisplayRelease,
+    ) {
+        let producer = self.pictures[picture.0 as usize].producer;
+        self.append_display(trigger, Ok(picture), producer, release);
     }
 
     fn append_display(
         &mut self,
         trigger: DecodeActionId,
         target: Result<PictureId, MissingDependency>,
-    ) -> DisplayEventId {
+        clock: DecodeActionId,
+        release: DisplayRelease,
+    ) -> Option<DisplayEventId> {
+        let record = self.actions[trigger.0 as usize].record;
+        let time = self.actions[clock.0 as usize].record;
+        if self.records[time.0 as usize].excluded_clock {
+            return None;
+        }
         let id = DisplayEventId(self.displays.len() as u32);
         if let Ok(picture) = target
-            && self.picture(picture).is_some_and(|p| p.producer != trigger)
+            && let Some(produced) = self.picture(picture)
         {
-            self.repeats.entry(picture).or_default().push(id);
+            if produced.producer == trigger {
+                self.actions[trigger.0 as usize].display = Some(id);
+            } else {
+                self.repeats.entry(picture).or_default().push(id);
+            }
         }
-        let record = self.actions[trigger.0 as usize].record;
-        self.records[record.0 as usize].has_display = Some(true);
+        // An auxiliary occurrence says nothing about the other instructions
+        // in this record. Only the owner of the complete record can exclude
+        // it from the presentation-time index.
+        if self.auxiliary.is_empty()
+            || self
+                .instruction_plane(&self.actions[clock.0 as usize])
+                .is_none()
+        {
+            self.records[record.0 as usize].has_display = Some(true);
+        }
         self.displays.push(DisplayEvent {
             id,
             trigger,
+            release,
             target,
         });
-        id
+        Some(id)
     }
 }
 
@@ -558,22 +890,22 @@ impl AnalysisSession {
         &self.navigation().presentation
     }
 
+    /// Sample supplying the composition clock and duration. A deferred
+    /// output keeps the producer's sample even when a show-existing
+    /// instruction displayed the same picture earlier in the same batch.
+    /// This identity alone does not bind a group timestamp to an occurrence.
+    pub fn display_clock_record(&self, id: DisplayEventId) -> Option<FrameId> {
+        Some(self.presentation().display_instruction(id)?.record)
+    }
+
     pub fn display_time(&self, id: DisplayEventId) -> Option<FrameTime> {
-        let graph = self.presentation();
-        let event = graph.display(id)?;
-        let clock = event
-            .target
-            .ok()
-            .and_then(|picture| graph.picture(picture))
-            .filter(|p| {
-                p.output == PictureOutput::Implicit
-                    && graph
-                        .first_display_for_picture(p.id)
-                        .is_some_and(|first| first.id == id)
-            })
-            .map_or(event.trigger, |p| p.producer);
-        let record = graph.action(clock)?.record;
-        if graph.records.get(record.0 as usize)?.unbound_display_time {
+        let record = self.display_clock_record(id)?;
+        if self
+            .presentation()
+            .records
+            .get(record.0 as usize)?
+            .unbound_display_time
+        {
             return None;
         }
         self.frame_time(record)
@@ -597,6 +929,48 @@ impl AnalysisSession {
                 id > owner && self.frame(id).and_then(|f| graph.continuation_of(f)) == Some(owner)
             })
             .max()
+    }
+
+    /// Last physical input needed to preserve this record's presentation.
+    /// A deferred picture can be released by a later, independently coded
+    /// action. Separate redisplay requests have their own composition clock.
+    pub fn presentation_end_record(&self, owner: FrameId) -> FrameId {
+        let graph = self.presentation();
+        let mut end = self.picture_continuation(owner).unwrap_or(owner);
+        for action in graph.actions_for_record(owner) {
+            let ActionKind::Reconstruct(picture) = action.kind else {
+                continue;
+            };
+            let Some(display) = graph.reconstruction_display(picture) else {
+                continue;
+            };
+            if display.trigger != action.id
+                && let Some(trigger) = graph.action(display.trigger)
+            {
+                end = end.max(trigger.record);
+                if let Some(last) = self.action_last_record(trigger.id) {
+                    end = end.max(last);
+                }
+            }
+        }
+        end
+    }
+
+    /// Identify auxiliary tracks included in the primary presentation.
+    pub fn is_paired_auxiliary(&self, track: TrackId) -> bool {
+        self.queries()
+            .container()
+            .is_some_and(|c| c.is_paired_auxiliary(track))
+    }
+
+    /// Extend a presentation-time cut through the necessary release
+    /// instructions on the main track and any paired auxiliary planes.
+    pub fn presentation_clip_end(&self, owner: FrameId) -> FrameId {
+        let end = self.presentation_end_record(owner);
+        match (self.queries().container(), self.frame(owner)) {
+            (Some(container), Some(frame)) => container.paired_clip_end(frame.track_id, end),
+            _ => end,
+        }
     }
 
     /// Each origin remains in its own source coordinate system. Never
@@ -649,5 +1023,241 @@ impl AnalysisSession {
                 source: self.source_id,
                 range: range.clone(),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_redisplay_cannot_confirm_or_replace_the_reconstructions_implicit_output() {
+        let mut graph = PresentationIndex::default();
+        graph.begin(FrameId(0), Restart::Unknown);
+        let source = SubUnitId(0);
+        let producer = graph.push(
+            FrameId(0),
+            TrackId(0),
+            None,
+            ActionKind::Unresolved(MissingDependency::MissingPayload),
+            vec![source],
+        );
+        let picture = graph.complete_with_output(producer, None, PictureOutput::Implicit);
+        graph.begin(FrameId(1), Restart::Unknown);
+        let show = graph.push(
+            FrameId(1),
+            TrackId(0),
+            None,
+            ActionKind::ShowExisting { slot: 1 },
+            vec![SubUnitId(1)],
+        );
+        graph.present(show, Ok(picture.id));
+        let first = graph.first_display_for_picture(picture.id).unwrap();
+        assert!(graph.is_explicit_redisplay(first.id));
+        assert!(graph.reconstruction_display(picture.id).is_none());
+        graph.begin(FrameId(2), Restart::Unknown);
+        let next = graph.push(
+            FrameId(2),
+            TrackId(0),
+            None,
+            ActionKind::ShowExisting { slot: 1 },
+            vec![SubUnitId(2)],
+        );
+        graph.present_with_implicit_outputs(next, Some(picture.id), &[], &[source]);
+        assert!(graph.is_explicit_redisplay(DisplayEventId(1)));
+        let actual = graph.reconstruction_display(picture.id).unwrap();
+        assert_eq!(actual.id, DisplayEventId(2));
+        assert!(!graph.is_explicit_redisplay(actual.id));
+    }
+
+    #[test]
+    fn a_sole_display_at_its_producer_can_require_the_end_of_the_bitstream() {
+        for (output, direct) in [
+            (PictureOutput::Immediate, true),
+            (PictureOutput::Implicit, false),
+        ] {
+            let mut graph = PresentationIndex::default();
+            graph.begin(FrameId(0), Restart::Candidate);
+            let unit = SubUnitId(0);
+            let producer = graph.push(
+                FrameId(0),
+                TrackId(0),
+                None,
+                ActionKind::Unresolved(MissingDependency::MissingPayload),
+                vec![unit],
+            );
+            graph.complete_with_output(producer, None, output);
+            if !direct {
+                assert!(graph.finish_implicit_outputs(producer, &[unit]));
+            }
+            let event = graph.instruction_display(producer).unwrap();
+            assert_eq!(event.trigger, producer);
+            assert_eq!(graph.action(producer).unwrap().display, Some(event.id));
+            assert_eq!(graph.displays_for_action(producer).count(), 1);
+            assert_eq!(graph.is_direct_display(event.id), direct);
+            assert_eq!(graph.display_instruction(event.id).unwrap().id, producer);
+            assert_eq!(
+                serde_json::json!(event.release),
+                if direct {
+                    "instruction"
+                } else {
+                    "end_of_bitstream"
+                }
+            );
+        }
+        assert_eq!(DisplayRelease::default(), DisplayRelease::Instruction);
+    }
+
+    #[test]
+    fn terminal_batch_is_atomic_and_keeps_the_last_instructions_redisplay() {
+        let mut graph = PresentationIndex::default();
+        for (id, output) in [
+            PictureOutput::Implicit,
+            PictureOutput::Hidden,
+            PictureOutput::Implicit,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let record = FrameId(id as u32);
+            graph.begin(record, Restart::Unknown);
+            let action = graph.push(
+                record,
+                TrackId(0),
+                None,
+                ActionKind::Unresolved(MissingDependency::MissingPayload),
+                vec![SubUnitId(record.0)],
+            );
+            graph.complete_with_output(action, None, output);
+        }
+        graph.begin(FrameId(3), Restart::Unknown);
+        let show = graph.push(
+            FrameId(3),
+            TrackId(0),
+            None,
+            ActionKind::ShowExisting { slot: 1 },
+            vec![SubUnitId(3)],
+        );
+        graph.present_with_implicit_outputs(show, Some(PictureId(0)), &[SubUnitId(2)], &[]);
+        for bad in [0, 1, 2, 3, 4] {
+            assert!(!graph.finish_implicit_outputs(show, &[SubUnitId(0), SubUnitId(bad)]));
+            assert_eq!(graph.displays().len(), 2);
+            assert!(graph.reconstruction_display(PictureId(0)).is_none());
+        }
+        assert!(graph.finish_implicit_outputs(show, &[SubUnitId(0)]));
+        let events: Vec<_> = graph.displays_for_action(show).collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].release, DisplayRelease::Instruction);
+        assert_eq!(events[1].release, DisplayRelease::Instruction);
+        assert_eq!(events[2].release, DisplayRelease::EndOfBitstream);
+        assert_eq!(events[1].target, events[2].target);
+        assert_eq!(graph.instruction_display(show), Some(events[1]));
+        assert_eq!(graph.reconstruction_display(PictureId(0)), Some(events[2]));
+        assert_eq!(
+            graph.display_instruction(events[2].id).unwrap().record,
+            FrameId(0)
+        );
+        assert!(!graph.is_explicit_redisplay(events[2].id));
+        assert!(!graph.finish_implicit_outputs(show, &[SubUnitId(0)]));
+        assert_eq!(graph.displays().len(), 3);
+    }
+
+    #[test]
+    fn movie_edits_filter_explicit_and_delayed_occurrences_by_their_own_clocks() {
+        for excluded in [FrameId(0), FrameId(1)] {
+            let mut graph = PresentationIndex::default();
+            let source = SubUnitId(0);
+            graph.begin(FrameId(0), Restart::Unknown);
+            if excluded == FrameId(0) {
+                graph.exclude_clock(excluded);
+            }
+            let producer = graph.push(
+                FrameId(0),
+                TrackId(0),
+                None,
+                ActionKind::Unresolved(MissingDependency::MissingPayload),
+                vec![source],
+            );
+            let picture = graph.complete_with_output(producer, None, PictureOutput::Implicit);
+            graph.begin(FrameId(1), Restart::Unknown);
+            if excluded == FrameId(1) {
+                graph.exclude_clock(excluded);
+            }
+            let show = graph.push(
+                FrameId(1),
+                TrackId(0),
+                None,
+                ActionKind::ShowExisting { slot: 1 },
+                vec![SubUnitId(1)],
+            );
+            graph.present_with_implicit_outputs(show, Some(picture.id), &[], &[source]);
+            assert_eq!(graph.displays().len(), 1);
+            let display = graph.displays_for_action(show).next().unwrap();
+            assert_eq!(display.target, Ok(picture.id));
+            assert_eq!(
+                graph.is_explicit_redisplay(display.id),
+                excluded == FrameId(0)
+            );
+            assert_eq!(
+                graph.reconstruction_display(picture.id).is_some(),
+                excluded == FrameId(1)
+            );
+            assert_eq!(graph.has_display(FrameId(1)), Some(true));
+            assert_eq!(graph.displays_for_record(FrameId(1)).count(), 1);
+            let expected = (excluded == FrameId(0)).then_some(display.id);
+            assert_eq!(
+                graph.sole_record_display(FrameId(1)).map(|d| d.id),
+                expected
+            );
+            assert_eq!(graph.default_display(FrameId(1)).map(|d| d.id), expected);
+        }
+    }
+
+    #[test]
+    fn only_record_oriented_media_uses_the_sample_clock_directly() {
+        let mut graph = PresentationIndex::default();
+        graph.begin(FrameId(0), Restart::Unknown);
+        assert!(graph.uses_record_presentation(FrameId(0)));
+        for (record, output) in [
+            (1, PictureOutput::Immediate),
+            (2, PictureOutput::Implicit),
+            (3, PictureOutput::Unknown),
+            (4, PictureOutput::Hidden),
+        ] {
+            graph.begin(FrameId(record), Restart::Unknown);
+            let action = graph.push(
+                FrameId(record),
+                TrackId(0),
+                None,
+                ActionKind::Unresolved(MissingDependency::MissingPayload),
+                vec![],
+            );
+            let picture = graph.complete_with_output(action, None, output);
+            assert!(!graph.uses_record_presentation(FrameId(record)));
+            assert_eq!(
+                graph.sole_reconstruction(FrameId(record)),
+                matches!(output, PictureOutput::Unknown | PictureOutput::Implicit)
+                    .then_some(picture.id)
+            );
+        }
+        graph.begin(FrameId(5), Restart::Unknown);
+        graph.begin(FrameId(6), Restart::Unknown);
+        graph.suppress_output(FrameId(5));
+        graph.unbind_display_time(FrameId(6));
+        assert!(!graph.uses_record_presentation(FrameId(5)));
+        assert!(!graph.uses_record_presentation(FrameId(6)));
+        assert_eq!(graph.displays().len(), 1);
+        graph.begin(FrameId(7), Restart::Unknown);
+        for output in [PictureOutput::Implicit, PictureOutput::Unknown] {
+            let action = graph.push(
+                FrameId(7),
+                TrackId(0),
+                None,
+                ActionKind::Unresolved(MissingDependency::MissingPayload),
+                vec![],
+            );
+            graph.complete_with_output(action, None, output);
+        }
+        assert!(graph.sole_reconstruction(FrameId(7)).is_none());
     }
 }

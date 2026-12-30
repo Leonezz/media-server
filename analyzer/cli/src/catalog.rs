@@ -17,9 +17,15 @@ pub fn codec_name(codec: &CodecKind) -> Option<String> {
 pub fn presentation_available(s: &AnalysisSession, t: &MediaTrack) -> bool {
     // Some providers establish picture identity only for samples that
     // require it, such as AVC sequences with picture-adaptive fields.
+    // The container may identify a codec but leave its sample framing
+    // opaque. Installed views alone cannot supply an index for that track.
     let graph = s.presentation();
     t.codec
         .id()
+        .filter(|_| {
+            s.track_capabilities(t.id)
+                .is_none_or(|c| c.syntax_inspectable)
+        })
         .zip(s.queries().analyzers())
         .is_some_and(|(id, providers)| {
             providers
@@ -65,6 +71,8 @@ pub enum Availability {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Decode,
+    #[cfg(feature = "deep-analysis")]
+    CheckActions,
     DeepSyntax,
 }
 
@@ -118,6 +126,10 @@ fn media_status(
             Operation::Decode => !record.map_or(capabilities.preview_compatible, |frame| {
                 analyzer_inputs::record_preview_compatible(s, frame)
             }),
+            #[cfg(feature = "deep-analysis")]
+            Operation::CheckActions => {
+                !record.is_some_and(|frame| analyzer_inputs::record_actions_compatible(s, frame))
+            }
             Operation::DeepSyntax => !capabilities.syntax_inspectable,
         })
     {
@@ -134,7 +146,7 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
         return Availability::NotApplicable;
     }
     let frame = match s.presentation().continuation_of(frame) {
-        Some(_) if operation == Operation::Decode => return Availability::NotApplicable,
+        Some(_) if operation != Operation::DeepSyntax => return Availability::NotApplicable,
         Some(owner) => match s.frame(owner) {
             Some(first) => first,
             None => return Availability::MissingPrerequisite,
@@ -173,6 +185,11 @@ fn record_status(s: &AnalysisSession, frame: &MediaFrame, operation: Operation) 
         return Availability::UnsupportedConfiguration;
     }
     status
+}
+
+#[cfg(feature = "deep-analysis")]
+pub(super) fn action_decode_status(s: &AnalysisSession, frame: &MediaFrame) -> Availability {
+    record_status(s, frame, Operation::CheckActions)
 }
 
 pub fn decode_status(s: &AnalysisSession, frame: &MediaFrame) -> Availability {
@@ -265,6 +282,84 @@ fn video_probes(_codec: &CodecKind, decode: Availability, candidates: bool) -> V
                     probes[op] = json!(Availability::NotImplemented);
                 }
             }
+            VideoProbes::CodingUnits | VideoProbes::Av2Blocks => {
+                use analyzer_playback::PlaneLayout;
+                let (block, motion, denominator) = if video.probes == VideoProbes::Av2Blocks {
+                    (
+                        "av2_luma_blocks",
+                        "av2_reference_slots",
+                        analyzer_playback::model::Av2Translation::DENOMINATOR,
+                    )
+                } else {
+                    ("luma_coding_units", "spatial_pre_dmvr", 16)
+                };
+                probes["block_model"] = block.into();
+                probes["motion_model"] = motion.into();
+                probes["motion_denominator"] = denominator.into();
+                probes["trace_chroma_layouts"] = json!([
+                    PlaneLayout::Yuv420,
+                    PlaneLayout::Yuv422,
+                    PlaneLayout::Yuv444
+                ]);
+                probes["trace_model"] = if video.probes == VideoProbes::Av2Blocks {
+                    use analyzer_playback::dependencies::native::Av2Filter;
+                    probes["trace_modes"] = json!([
+                        "av2_inactive_copy",
+                        "av2_integer_translation",
+                        "av2_fractional_translation",
+                        "av2_scaled_translation",
+                        "av2_affine_prediction",
+                        "av2_compound_affine",
+                        "av2_compound_translation"
+                    ]);
+                    probes["trace_blends"] = json!([
+                        "single_reference",
+                        "equal_average",
+                        "implicit_mask",
+                        "cwp",
+                        "difference_mask",
+                        "wedge_mask"
+                    ]);
+                    probes["trace_difference_mask_components"] = json!(["y", "cb", "cr"]);
+                    probes["trace_wedge_max_luma_leaf_side"] =
+                        json!(analyzer_decode::AV2_TRACE_WEDGE_MAX_SIDE);
+                    probes["trace_difference_mask_max_luma_leaf_side"] =
+                        json!(analyzer_decode::AV2_TRACE_FRACTIONAL_MAX_SIDE);
+                    probes["trace_compound_max_luma_leaf_side"] =
+                        json!(analyzer_decode::AV2_TRACE_FRACTIONAL_MAX_SIDE);
+                    probes["trace_fractional_filters"] = json!(Av2Filter::ALL);
+                    probes["trace_fractional_max_luma_leaf_side"] =
+                        json!(analyzer_decode::AV2_TRACE_FRACTIONAL_MAX_SIDE);
+                    probes["trace_scaled_max_luma_leaf_side"] =
+                        json!(analyzer_decode::AV2_TRACE_FRACTIONAL_MAX_SIDE);
+                    probes["trace_scaled_blends"] = json!([
+                        "single_reference",
+                        "equal_average",
+                        "cwp",
+                        "difference_mask",
+                        "wedge_mask"
+                    ]);
+                    probes["trace_translation_components"] = json!(["y", "cb", "cr"]);
+                    probes["trace_translation_bit_depths"] = json!([8, 10]);
+                    "av2_unfiltered_translation"
+                } else {
+                    probes["trace_weighted_bit_depths"] = json!([8, 10, 12]);
+                    probes["trace_modes"] = json!(["vvc_skip", "vvc_amvp_no_residual"]);
+                    probes["trace_blends"] = json!(["single_list", "bidirectional_average"]);
+                    let (luma, chroma) = analyzer_decode::VVC_TRACE_DEBLOCKING_MARGINS;
+                    probes["trace_deblocking"] = json!({
+                        "scope": "outside_possible_writes",
+                        "luma_margin": luma,
+                        "chroma_margin": chroma,
+                    });
+                    "vvc_unfiltered_translation"
+                }
+                .into();
+                probes["max_trace_depth"] = analyzer_playback::dependencies::MAX_DEPTH.into();
+                if !video.probes.supports_reference_scan() {
+                    probes["verified_references"] = json!(Availability::NotImplemented);
+                }
+            }
             VideoProbes::Intra => {
                 for op in ["motion", "verified_references"] {
                     probes[op] = json!(Availability::NotApplicable);
@@ -318,18 +413,65 @@ fn installed_codecs(filter: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
+/// A producer's own scan and the last display it releases may use
+/// different decoder histories, even on opposite sides of a restart.
+fn preview_status(
+    s: &AnalysisSession,
+    target: crate::video::Target,
+    decode: Availability,
+) -> Availability {
+    if target.display.is_none() {
+        return if !s.presentation().allows_record_preview(target.record) {
+            Availability::NotApplicable
+        } else {
+            decode
+        };
+    }
+    #[cfg(feature = "deep-analysis")]
+    if target.picture.is_none() {
+        Availability::MissingPrerequisite
+    } else if analyzer_decode::playback()
+        .video()
+        .supports_thumbnail(s, target.record)
+    {
+        Availability::Available
+    } else {
+        Availability::UnsupportedConfiguration
+    }
+    #[cfg(not(feature = "deep-analysis"))]
+    Availability::NotBuilt
+}
+
 fn record_capabilities(s: &AnalysisSession, f: &MediaFrame) -> Value {
+    let decode = decode_status(s, f);
     let deep = record_status(s, f, Operation::DeepSyntax);
     let mut record = json!({
         "record": f.id, "kind": f.kind.filter_name(), "track": f.track_id,
         "codec": codec_name(&f.codec), "corrupted": f.is_corrupted,
         "error_propagated": f.is_error_propagated,
-        "decode": decode_status(s, f), "deep_syntax": deep,
+        "decode": decode, "deep_syntax": deep,
         "units": f.sub_units.len(), "packets": f.packet_ids.len(),
         "pictures": s.presentation().actions_for_record(f.id).filter(|a|
             matches!(a.kind, analyzer_core::presentation::ActionKind::Reconstruct(_))).count(),
         "displays": s.presentation().displays_for_record(f.id).count()
     });
+    crate::output::visual_fields(&mut record, s, f.id);
+    if (f.codec == codecs::VVC || f.codec == codecs::AV2)
+        && let Ok(target) = crate::video::Target::resolve(
+            s,
+            Some(f.id.0),
+            None,
+            None,
+            None,
+            None,
+            selection::Clock::default(),
+        )
+    {
+        let mut preview = target.selection(s);
+        preview["pts_us"] = json!(target.pts_us(s));
+        preview["status"] = json!(preview_status(s, target, decode));
+        record["preview"] = preview;
+    }
     #[cfg(feature = "deep-analysis")]
     {
         let playback = analyzer_decode::playback();

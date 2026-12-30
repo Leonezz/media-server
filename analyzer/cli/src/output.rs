@@ -2,7 +2,8 @@
 //! its requested window even when there are more rows to request.
 use std::io::Write;
 
-use analyzer_core::AnalysisSession;
+use analyzer_core::{AnalysisSession, FrameId};
+use analyzer_inputs::{Movie, MovieInventory};
 use clap::ValueEnum;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -36,12 +37,116 @@ pub struct Report {
     pub diagnostics: Vec<Value>,
 }
 
-pub fn source(s: &AnalysisSession) -> Value {
-    let mut source = json!({"name":s.name,"revision":s.revision,"format":s.format});
-    if let Some(live_source) = s.summary.live_source {
-        source["live_source"] = json!(live_source);
+pub(super) fn vvc_operating_point(point: analyzer_inputs::VvcOperatingPoint) -> Value {
+    json!({"ols_index":point.ols_index(), "highest_tid":point.highest_tid()})
+}
+
+/// The mapping belongs to a sample, even if a later packet triggers its display.
+/// Preserve the stored rational terms and one-based index in the selected table.
+pub(super) fn mp4_visual_groups(s: &AnalysisSession, id: FrameId) -> Option<Value> {
+    s.mp4_record(id)?.clock()?;
+    let track = s.frame(id)?.track_id;
+    let groups = s.mp4_visual_groups(id);
+    let conflict = s.mp4_visual_group_conflict(track);
+    let alpha_issue = s
+        .mp4_av2_alpha(track)
+        .and_then(|link| link.visual_issue(id));
+    if groups.is_none() && conflict.is_none() && alpha_issue.is_none() {
+        return None;
     }
-    source
+    let mut visual = json!({"record":id});
+    if let Some(g) = groups {
+        if let Some(p) = g.pixel_aspect_ratio {
+            visual["pasr"] = json!({"fragment_local":p.fragment_local, "index":p.index,
+                "h_spacing":p.entry.h_spacing, "v_spacing":p.entry.v_spacing});
+        }
+        if let Some(c) = g.clean_aperture {
+            let a = c.entry;
+            visual["casg"] = json!({"fragment_local":c.fragment_local, "index":c.index,
+                "width":[a.clean_aperture_width_n,a.clean_aperture_width_d],
+                "height":[a.clean_aperture_height_n,a.clean_aperture_height_d],
+                "horizontal_offset":[a.horiz_off_n,a.horiz_off_d],
+                "vertical_offset":[a.vert_off_n,a.vert_off_d]});
+        }
+        if let Some(kind) = g.unsupported {
+            visual["unsupported"] = kind.to_string().into();
+        }
+    }
+    if let Some(kind) = conflict {
+        visual["track_conflict"] = kind.to_string().into();
+    }
+    if let Some((source, kind)) = alpha_issue {
+        visual["alpha_issue"] = json!({"record":source,"group":kind.to_string()});
+    }
+    Some(visual)
+}
+
+pub(super) fn visual_fields(row: &mut Value, s: &AnalysisSession, record: FrameId) {
+    if let Some(groups) = mp4_visual_groups(s, record) {
+        row["mp4_visual_groups"] = groups;
+    }
+}
+
+pub fn source(s: &AnalysisSession) -> Value {
+    let mut value = json!({"name":s.name,"revision":s.revision,"format":s.format});
+    if let Some(live_source) = s.summary.live_source {
+        value["live_source"] = json!(live_source);
+    }
+    if let Some(index) = analyzer_inputs::ingest::elementary::assemblies(s) {
+        if let Some(point) = index.requested_vvc_operating_point() {
+            value["vvc_operating_point"] = vvc_operating_point(point);
+        }
+        if let Some(point) = index.requested_av2_operating_point() {
+            value["av2_operating_point"] = json!({
+                "xlayer_id": point.xlayer_id(), "ops_id": point.ops_id(), "op_index": point.op_index()
+            });
+        }
+        if index.av2_complete_stream() {
+            value["av2_complete_stream"] = true.into();
+        }
+    }
+    value
+}
+
+/// Ordinary display rows keep their original schema. An end-of-stream
+/// anchor is only a navigation target, not a coded release instruction.
+pub(super) fn display_release(
+    value: &mut Value,
+    s: &AnalysisSession,
+    id: analyzer_core::presentation::DisplayEventId,
+) {
+    if let Some(event) = s.presentation().display(id)
+        && event.release == analyzer_core::presentation::DisplayRelease::EndOfBitstream
+    {
+        value["release"] = json!(event.release);
+    }
+}
+
+fn source_label(value: &Value) -> Option<String> {
+    let name = value["name"].as_str()?.escape_default();
+    let av2 = &value["av2_operating_point"];
+    if let (Some(x), Some(set), Some(index)) = (
+        av2["xlayer_id"].as_u64(),
+        av2["ops_id"].as_u64(),
+        av2["op_index"].as_u64(),
+    ) {
+        let end = if value["av2_complete_stream"] == true {
+            " complete stream"
+        } else {
+            ""
+        };
+        return Some(format!("{name} [AV2 {x}:{set}:{index}{end}]"));
+    }
+    if value["av2_complete_stream"] == true {
+        return Some(format!("{name} [AV2 complete stream]"));
+    }
+    let point = &value["vvc_operating_point"];
+    Some(
+        match (point["ols_index"].as_u64(), point["highest_tid"].as_u64()) {
+            (Some(ols), Some(tid)) => format!("{name} [OLS {ols} / HTID {tid}]"),
+            _ => name.to_string(),
+        },
+    )
 }
 
 impl Report {
@@ -118,25 +223,19 @@ impl Report {
             }
             Format::Text => {
                 if let (Some(left), Some(right)) = (
-                    self.source["left"]["name"].as_str(),
-                    self.source["right"]["name"].as_str(),
+                    source_label(&self.source["left"]),
+                    source_label(&self.source["right"]),
                 ) {
                     writeln!(
                         out,
                         "{}  {} ↔ {}  {}",
-                        self.schema,
-                        left.escape_default(),
-                        right.escape_default(),
-                        self.status
+                        self.schema, left, right, self.status
                     )?;
-                } else if let Some(source) = self.source["name"].as_str() {
-                    writeln!(
-                        out,
-                        "{}  {}  {}",
-                        self.schema,
-                        source.escape_default(),
-                        self.status
-                    )?;
+                } else if let Some(source) = source_label(&self.source) {
+                    writeln!(out, "{}  {}  {}", self.schema, source, self.status)?;
+                }
+                if let Some(groups) = self.selection.get("mp4_visual_groups") {
+                    writeln!(out, "MP4 visual groups {groups}")?;
                 }
                 print_fields(out, &self.data, 0, self.text_layout)?;
                 for diagnostic in &self.diagnostics {

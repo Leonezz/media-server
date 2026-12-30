@@ -1,5 +1,7 @@
 //! Synchronous delivery decisions for one publication and one selected video layer.
 //! All time comes from the caller, including timer ticks on a quiet source.
+pub mod interleave;
+
 use crate::MediaFrame;
 use codec_common::video::VideoFrameUnit;
 use codec_vvc::VvcSuffixHistory;

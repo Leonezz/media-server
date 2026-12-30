@@ -26,20 +26,26 @@ fn decode(bytes: impl Into<Bytes>, format: InputFormat) -> DecodedVideoFrame {
         "display and native must use the active colour description"
     );
     let thumb = cursor.decode_thumbnail(&session, id, || false);
-    let rgba = frame.to_rgba(ChannelView::Rgb);
-    assert_eq!(rgba, thumb.frame().unwrap().to_rgba(ChannelView::Rgb));
+    let rgba = frame.to_rgba(ChannelView::Rgb).unwrap();
+    assert_eq!(
+        rgba,
+        thumb.frame().unwrap().to_rgba(ChannelView::Rgb).unwrap()
+    );
     for i in 0..16 {
         let (x, y) = ((i % 8) * 8, (i / 8) * 32);
         let p = frame.probe_pixel(x, y).unwrap();
         let offset = (y * 64 + x) as usize * 4;
-        assert_eq!(rgba[offset..offset + 4], [p.r, p.g, p.b, 255]);
+        assert_eq!(rgba[offset..offset + 4], {
+            let [r, g, b] = p.rgb.unwrap();
+            [r, g, b, 255]
+        });
     }
     assert_eq!(frame.probe_pixel(32, 0).unwrap().luma_y, 509);
     frame
 }
 
 fn check(f: &DecodedVideoFrame, mapping: DisplayMapping, neutral: [u8; 8], color: [u8; 3]) {
-    assert_eq!(f.color.mapping(), mapping);
+    assert_eq!(f.color.mapping().unwrap(), mapping);
     for (i, expected) in neutral
         .into_iter()
         .map(|v| [v; 3])
@@ -48,7 +54,7 @@ fn check(f: &DecodedVideoFrame, mapping: DisplayMapping, neutral: [u8; 8], color
     {
         let (x, y) = if i == 8 { (56, 32) } else { (i as u32 * 8, 0) };
         let p = f.probe_pixel(x, y).unwrap();
-        for (actual, target) in [p.r, p.g, p.b].into_iter().zip(expected) {
+        for (actual, target) in p.rgb.unwrap().into_iter().zip(expected) {
             assert!(
                 actual.abs_diff(target) <= 1,
                 "{mapping:?} patch {i} expected {target}, got {actual}"
@@ -93,7 +99,10 @@ fn the_same_codes_in_pq_and_hlg_produce_different_sdr_previews() {
         assert_eq!(f.planes, pq.planes);
         assert_eq!(f.color.effective(), VideoColor::new(9, 16, 9, false));
         assert!(!f.color.conflicting());
-        assert_eq!(f.to_rgba(ChannelView::Rgb), pq.to_rgba(ChannelView::Rgb));
+        assert_eq!(
+            f.to_rgba(ChannelView::Rgb).unwrap(),
+            pq.to_rgba(ChannelView::Rgb).unwrap()
+        );
     }
 }
 
@@ -112,7 +121,7 @@ fn the_sample_entry_only_fills_missing_colour_fields() {
     let f = decode(include_bytes!("nclx-hevc.mp4").as_slice(), formats::MP4);
     assert!(f.color.coded().transfer.is_none_or(|c| c == 2));
     assert_eq!(f.color.container(), Some(VideoColor::new(9, 16, 9, false)));
-    assert_eq!(f.color.mapping(), DisplayMapping::Bt2020Pq);
+    assert_eq!(f.color.mapping().unwrap(), DisplayMapping::Bt2020Pq);
 
     // Keep the vpcC and the VP9 access unit. Change only the nclx transfer.
     let mut mp4 = include_bytes!("pq-vp9.mp4").to_vec();
@@ -122,7 +131,7 @@ fn the_sample_entry_only_fills_missing_colour_fields() {
     assert_eq!(f.color.coded().transfer, Some(16));
     assert_eq!(f.color.container().unwrap().transfer, Some(18));
     assert!(f.color.conflicting());
-    assert_eq!(f.color.mapping(), DisplayMapping::Bt2020Pq);
+    assert_eq!(f.color.mapping().unwrap(), DisplayMapping::Bt2020Pq);
 }
 
 #[test]

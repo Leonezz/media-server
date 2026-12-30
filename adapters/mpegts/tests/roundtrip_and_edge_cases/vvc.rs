@@ -15,6 +15,9 @@ use yams_diagnostics::{Diagnostic, DiagnosticReport, find_source};
 
 use super::*;
 
+#[path = "temporal.rs"]
+mod temporal;
+
 // VTM 24.0, 128 x 96, 10-bit, three pictures. Independent reference bytes
 // are shared with Analyzer. The offsets are the three original AUDs.
 const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
@@ -306,6 +309,60 @@ fn vtm_roundtrip_keeps_complete_units_and_signed_pts_dts_across_wrap() {
     for (a, b) in out[1..].iter().zip(&frames[1..]) {
         assert_eq!(unit_of(a), unit_of(&b.frame));
     }
+}
+
+#[test]
+fn application_nals_survive_ts_while_discarded_headers_cannot_split_the_au() {
+    let raw = [
+        &VTM[..187],
+        &[0, 0, 0, 1, 0, 0xe1, 0x80],
+        &[0, 0, 0, 1, 0x40, 0x41, 0x80],
+        &VTM[187..306],
+        &[0, 0, 1, 0x40, 0xa1, 0x80],
+        &[0, 0, 0, 1, 0, 0xf1, 0x80],
+        &VTM[306..SECOND],
+    ]
+    .concat();
+    let mut cc = 0;
+    let ts = [
+        tables(),
+        pes(PID, &mut cc, Some(BASE), None, &raw),
+        pes(PID, &mut cc, Some(BASE + 3_000), None, &VTM[SECOND..THIRD]),
+    ]
+    .concat();
+    let frames = trace(&ts, 1, MpegTsDemuxConfig::default()).unwrap();
+    assert_eq!(frames.len(), 3);
+    let first = &frames[1];
+    let unit = unit_of(&first.frame);
+    assert!(unit.can_start_stream());
+    assert_eq!(unit.slices().len(), 1);
+    assert_eq!(
+        unit.units()[5].0.header().nal_unit_type,
+        VvcNaluType::Unspec28
+    );
+    assert_eq!(
+        unit.units()[7].0.header().nal_unit_type,
+        VvcNaluType::Unspec30
+    );
+    let source = first.vvc_source.as_ref().unwrap();
+    assert_eq!(source.nals.len(), 11);
+    assert_eq!(gather(&ts, &first.framed_slices), raw);
+    assert!(source.nals.iter().map(|n| n.unit_index).eq([
+        Some(0),
+        Some(1),
+        Some(2),
+        Some(3),
+        Some(4),
+        Some(5),
+        None,
+        Some(6),
+        None,
+        Some(7),
+        Some(8),
+    ]));
+    let output = mux([video(unit.clone(), BASE, BASE)], 0);
+    let remuxed = trace(&output, TS_PACKET_LEN, MpegTsDemuxConfig::default()).unwrap();
+    assert_eq!(unit_of(&remuxed[1].frame), unit);
 }
 
 #[test]
@@ -679,6 +736,57 @@ fn video_discontinuity_is_consumed_once_without_requesting_a_second_recovery_idr
     legacy.push_bytes(&raw, &mut out).unwrap();
     assert!(legacy.take_video_discontinuity());
     assert!(!legacy.has_pending_discontinuity());
+}
+
+#[test]
+fn late_opi_is_resolved_after_pes_and_segment_boundaries_at_true_eof() {
+    let d = include_bytes!("../../../../codec/vvc/tests/vvenc-cra.vvc");
+    let idr_aud = &[0, 0, 0, 1, 0, 0xa1, 0x88][..];
+    let radl_aud = &[0, 0, 0, 1, 0, 0xa2, 0x28][..];
+    let low = &[0, 0, 0, 1, 0, 0x61, 0x4a][..];
+    let high = &[0, 0, 0, 1, 0, 0x61, 0x6a][..];
+    let idr = [idr_aud, &d[..480]].concat();
+    let cra = &d[2540..3083];
+    let low_cra = [idr_aud, low, cra].concat();
+    let radl = [radl_aud, &d[480..761]].concat();
+    let mut cc = 0;
+    let mut input = tables();
+    for (i, au) in [&idr, &low_cra, &idr, &radl].into_iter().enumerate() {
+        input.extend(pes(PID, &mut cc, Some(BASE + 3000 * i as u64), None, au));
+    }
+    for late in [Some(high), None] {
+        let mut demux = MpegTsStreamDemuxEngine::new(Default::default());
+        let mut frames = Vec::new();
+        demux.push_bytes(&input, &mut frames).unwrap();
+        demux.finish_segment_traced(|_| {}).unwrap();
+        if let Some(opi) = late {
+            let end = [idr_aud, opi, cra].concat();
+            let mut last_cc = cc;
+            demux
+                .push_bytes(
+                    &pes(PID, &mut last_cc, Some(BASE + 12000), None, &end),
+                    &mut frames,
+                )
+                .unwrap();
+        }
+        let result = demux.finish_eof(&mut frames);
+        assert_eq!(result.is_ok(), late.is_some(), "{result:?}");
+        let tids: Vec<_> = frames
+            .iter()
+            .filter_map(|f| match f {
+                MediaFrame::Video {
+                    payload: VideoFrameUnit::Vvc { unit },
+                    ..
+                } => Some(unit.temporal_id()),
+                _ => None,
+            })
+            .collect();
+        if late.is_some() {
+            assert_eq!(tids, [0, 0, 0, 1, 0]);
+        } else {
+            assert!(tids.starts_with(&[0, 0, 0]));
+        }
+    }
 }
 
 #[test]
@@ -1130,7 +1238,11 @@ fn unsupported_programs_and_invalid_or_untimed_access_units_are_not_delivered() 
         vec![stream(Pid::NULL.get(), stream_type::VVC)],
         vec![stream(Pid::PAT.get(), stream_type::VVC)],
         vec![stream(DEFAULT_PMT_PID, stream_type::VVC)],
-        vec![base.clone(), subset],
+        vec![
+            base.clone(),
+            subset,
+            stream(PID + 2, stream_type::VVC_TEMPORAL_SUBSET),
+        ],
         vec![base.clone(), stream(PID + 1, stream_type::VVC)],
         vec![base.clone(), stream(PID, stream_type::AAC_ADTS)],
         vec![base, stream(PID + 1, stream_type::HEVC)],
@@ -1308,33 +1420,36 @@ fn pmt_video_descriptor_matches_stream_dci_without_requiring_every_sps_to_repeat
     ));
 }
 
+fn timed_vtm_picture(scale: u32, schedules: &[u8]) -> Vec<u8> {
+    use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
+
+    // The VTM SPS timing-present flag is NAL bit 895.
+    let annex = VvcAnnexB::decode_exact(&VTM[..SECOND]).unwrap();
+    let sps = &annex.units()[1];
+    let mut rbsp = unescape_ebsp_to_rbsp(sps.nal.payload()).into_owned();
+    assert_eq!(rbsp.split_off(109), [0x88, 0x10]);
+    rbsp.push(0x89);
+    rbsp.extend(1001u32.to_be_bytes());
+    rbsp.extend(scale.to_be_bytes());
+    rbsp.extend_from_slice(schedules);
+    let start = sps.nal_range.start + codec_vvc::VvcNaluHeader::LEN;
+    [
+        &VTM[..start],
+        &rbsp_vec_to_ebsp_bytes(rbsp),
+        &VTM[sps.nal_range.end..SECOND],
+    ]
+    .concat()
+}
+
 #[test]
-fn pmt_timing_matches_the_active_sps_tick_and_exact_clock_ratio() {
+fn pmt_timing_matches_the_active_sps_or_vps_tick_and_exact_clock_ratio() {
     use mpegts_formats::{
         TsDescriptor, VvcClock, VvcClockRatio, VvcTimingAndHrdDescriptor, VvcTimingInfo,
     };
     use std::num::NonZeroU32;
-    use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
 
-    // The VTM SPS timing-present flag is NAL bit 895. Use the fixed-rate,
-    // no-CPB syntax from codec-vvc's timing-only reference vector.
-    let picture = |scale: u32| {
-        let annex = VvcAnnexB::decode_exact(&VTM[..SECOND]).unwrap();
-        let sps = &annex.units()[1];
-        let mut rbsp = unescape_ebsp_to_rbsp(sps.nal.payload()).into_owned();
-        assert_eq!(rbsp.split_off(109), [0x88, 0x10]);
-        rbsp.push(0x89);
-        rbsp.extend(1001u32.to_be_bytes());
-        rbsp.extend(scale.to_be_bytes());
-        rbsp.push(0x31);
-        let start = sps.nal_range.start + codec_vvc::VvcNaluHeader::LEN;
-        [
-            &VTM[..start],
-            &rbsp_vec_to_ebsp_bytes(rbsp),
-            &VTM[sps.nal_range.end..SECOND],
-        ]
-        .concat()
-    };
+    // Fixed-rate, no-CPB syntax from codec-vvc's timing-only reference vector.
+    let picture = |scale| timed_vtm_picture(scale, &[0x31]);
     let transport = |clock, tick, body: &[u8]| {
         let mut es = stream(PID, stream_type::VVC);
         es.descriptors
@@ -1380,7 +1495,41 @@ fn pmt_timing_matches_the_active_sps_tick_and_exact_clock_ratio() {
             ));
         }
     }
-    // Absence of timing in SPS is not contrary evidence.
+    // A VPS clock covers every OLS (§7.4.6.1), including this base
+    // picture whose SPS does not repeat it. Keep VTM's AUD and base PU,
+    // select OLS 0 in the OPI and add the codec's OLS 1 HRD schedule.
+    use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
+    let data = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
+    let annex = VvcAnnexB::decode_exact(&data[..]).unwrap();
+    let vps = &annex.units()[2];
+    let mut rbsp = unescape_ebsp_to_rbsp(vps.nal.payload()).into_owned();
+    assert_eq!(rbsp.split_off(19), [0x56, 0x40]);
+    rbsp.push(0x57);
+    rbsp.extend(1u32.to_be_bytes());
+    rbsp.extend(25u32.to_be_bytes());
+    rbsp.extend([0xd0, 0, 0x12, 0xfe, 0x43, 0xce, 0x40]);
+    let coded = [
+        &data[..13],
+        &[0xe5],
+        &data[15..vps.nal_range.start + codec_vvc::VvcNaluHeader::LEN],
+        &rbsp_vec_to_ebsp_bytes(rbsp),
+        &data[vps.nal_range.end..328],
+    ]
+    .concat();
+    for (scale, tick) in [(25, 1), (25, 2), (30, 1)] {
+        let raw = transport(ratio(scale, 27_000_000), tick, &coded);
+        let result = trace(&raw, 41, Default::default());
+        if (scale, tick) == (25, 1) {
+            assert_eq!(result.unwrap().len(), 2);
+        } else {
+            assert!(
+                matches!(result,Err(MpegTsAdapterError::UnsupportedVvc {pid:PID, reason}) if reason.contains("PMT VVC")),
+                "{scale}/{tick}: {:?}",
+                result.as_ref().map(Vec::len)
+            );
+        }
+    }
+    // Absence of timing in both parameter sets is not contrary evidence.
     for body in [&VTM[..SECOND], &picture(90_000)] {
         let raw = transport(VvcClock::Khz90, 1001, body);
         assert_eq!(trace(&raw, 41, Default::default()).unwrap().len(), 2);
@@ -1666,6 +1815,81 @@ fn unused_suffix_aps_allows_idr_entry_without_becoming_available_on_the_new_outp
     let frames = trace(&raw, 97, Default::default()).unwrap();
     assert_eq!(unit_of(&frames.last().unwrap().frame), &dependent);
     assert_eq!(video_pes_random_access(&raw), [true, true, false]);
+}
+
+#[test]
+fn ordinary_vvc_clock_yields_to_avc_and_resumes_on_the_same_pid() {
+    let mut muxer = MpegTsMuxer::new(MpegTsMuxConfig {
+        base_timestamp_ticks: BASE,
+        ..Default::default()
+    })
+    .unwrap();
+    let idr = &vtm_units()[0];
+    let mut out = BytesMut::new();
+    muxer
+        .push_frame(&video(idr.clone(), 0, 0), &mut out)
+        .unwrap();
+    let avc = || [h264_config(0).0, h264_video(30_000_000, 30_000_000, true)];
+    let from = out.len();
+    for frame in avc() {
+        muxer.push_frame(&frame, &mut out).unwrap();
+    }
+    let payloads = |bytes: &[u8]| {
+        bytes
+            .as_chunks::<TS_PACKET_LEN>()
+            .0
+            .iter()
+            .map(|data| TsPacket::decode_exact(data.as_slice()).unwrap())
+            .filter(|p| p.pid.get() == PID)
+            .map(|p| (p.adaptation_field, p.payload))
+            .collect::<Vec<_>>()
+    };
+    let actual = payloads(&out[from..]);
+    assert_eq!(actual, payloads(&mux(avc(), BASE)));
+    assert_eq!(
+        actual[0].0.as_ref().unwrap().pcr.unwrap().ticks_27mhz(),
+        (BASE + 2700) * 300
+    );
+    let before = out.clone();
+    assert!(matches!(
+        muxer.push_frame(&video(idr.clone(), 2700, 2700), &mut out),
+        Err(MpegTsAdapterError::UnsupportedVvc { pid: PID, .. })
+    ));
+    assert_eq!(out, before);
+    muxer
+        .push_frame(&video(idr.clone(), 5400, 5400), &mut out)
+        .unwrap();
+    let maps = out
+        .as_chunks::<TS_PACKET_LEN>()
+        .0
+        .iter()
+        .map(|data| TsPacket::decode_exact(data.as_slice()).unwrap())
+        .filter(|p| p.pid.get() == DEFAULT_PMT_PID)
+        .map(|p| {
+            let map = PmtSection::decode_exact(&p.payload[1..]).unwrap();
+            assert_eq!(map.pcr_pid.get(), PID);
+            assert!(map.streams[0].descriptors.is_empty());
+            (map.version_number, map.streams[0].stream_type)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        maps,
+        [
+            (0, stream_type::VVC),
+            (1, stream_type::AVC),
+            (2, stream_type::VVC)
+        ]
+    );
+    let frames = trace(&out[before.len()..], 17, Default::default()).unwrap();
+    assert_eq!(unit_of(&frames[1].frame), idr);
+    assert_eq!(
+        frames[1].vvc_source.as_ref().unwrap().pes[0]
+            .header
+            .pts
+            .unwrap()
+            .get(),
+        BASE + 5400
+    );
 }
 
 #[test]

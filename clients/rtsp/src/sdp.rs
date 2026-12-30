@@ -6,6 +6,7 @@ use rtp_adapter::{
     errors::RtpAdapterError,
     sdp::{RtpMediaParameters, RtpPayloadSource, RtpTrackSpec},
 };
+use rtp_formats::codec::vvc::VvcSendMode;
 use rtp_session::srtp::SrtpProfile;
 use rtsp_formats::sdp_extension::{control::RtspSDPControl, presentation_sdp};
 use sdp_formats::{
@@ -24,6 +25,8 @@ use crate::{
     errors::{RtspClientError, RtspClientResult},
     url::resolve_rtsp_control_url,
 };
+
+pub(crate) const ANNOUNCE_PROFILE: SrtpProfile = SrtpProfile::AeadAes128Gcm;
 
 #[derive(Clone)]
 pub struct RtspTrackDescriptor {
@@ -220,6 +223,21 @@ pub fn build_announce_presentation_with_srtp(
     tracks_spec: &RtspPublishTracks,
     use_savpf: bool,
 ) -> RtspClientResult<RtspPresentationPlan> {
+    build_announce_presentation_with_vvc_mode(
+        base_url,
+        tracks_spec,
+        use_savpf,
+        VvcSendMode::IN_ORDER,
+    )
+}
+
+/// Build the presentation with an explicit H.266 sending policy.
+pub fn build_announce_presentation_with_vvc_mode(
+    base_url: &Url,
+    tracks_spec: &RtspPublishTracks,
+    use_savpf: bool,
+    vvc_send_mode: VvcSendMode,
+) -> RtspClientResult<RtspPresentationPlan> {
     if tracks_spec.is_empty() {
         return Err(RtspClientError::NoSupportedMediaTracks);
     }
@@ -237,10 +255,9 @@ pub fn build_announce_presentation_with_srtp(
             .audio
             .as_ref()
             .map(RtpMediaParameters::from_audio_config),
-        tracks_spec
-            .video
-            .as_ref()
-            .map(RtpMediaParameters::from_video_config),
+        tracks_spec.video.as_ref().map(|config| {
+            RtpMediaParameters::from_video_config_with_vvc_mode(config, vvc_send_mode)
+        }),
     ];
     for (idx, params) in tracks.into_iter().flatten().enumerate() {
         let mut media = params
@@ -250,11 +267,11 @@ pub fn build_announce_presentation_with_srtp(
             .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative(format!("streamid={idx}")));
         if use_savpf {
-            let mut key = vec![0u8; SrtpProfile::AeadAes128Gcm.master_key_salt_len()];
+            let mut key = vec![0u8; ANNOUNCE_PROFILE.master_key_salt_len()];
             rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
             media = media.attribute(SDPAttribute::Crypto(SdpCryptoAttribute::new(
                 1,
-                SrtpProfile::AeadAes128Gcm.sdes_suite_name(),
+                ANNOUNCE_PROFILE.sdes_suite_name(),
                 key,
             )));
         }
@@ -479,8 +496,8 @@ mod tests {
         for (binding, code) in [
             ("AV2/90000", "rtp.unsupported_video"),
             (
-                "H266/90000\r\na=fmtp:96 sprop-max-don-diff=1;sprop-depack-buf-bytes=512",
-                "rtp.vvc_interleaving_unsupported",
+                "H266/90000\r\na=fmtp:96 sprop-max-don-diff=1;sprop-depack-buf-bytes=4294967295",
+                "rtp.vvc_configuration",
             ),
             (
                 "H266/90000\r\na=ssrc:7 fmtp:96 sprop-sps=PRIVATE_SET;sprop-pps=PRIVATE_PPS",
@@ -662,6 +679,19 @@ mod tests {
         assert_eq!(vp8_plan.tracks.len(), 1);
         assert_eq!(vp8_plan.tracks[0].rtpmap.encoding_name, "VP8");
         assert_eq!(vp8_plan.video_layer_id(0), None);
+        let alternate = build_announce_presentation_with_vvc_mode(
+            &base_url,
+            &vp8_only,
+            false,
+            VvcSendMode::slice_first(512).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            alternate.tracks[0].rtpmap.to_string(),
+            vp8_plan.tracks[0].rtpmap.to_string()
+        );
+        assert!(alternate.tracks[0].fmtp.is_none());
+        assert!(!alternate.sdp_text.contains("sprop-max-don-diff"));
     }
 
     fn audio_source(config: AudioConfig) -> StreamDescription {

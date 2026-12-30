@@ -413,39 +413,332 @@ Neither lookup reconstructs a match from raw SDP, a nearby packet or an SSRC.
   Reference pictures follow the selected video PID's continuity independently
   of the parameter table. Losing a continuation packet can break a reference
   even when the damaged PES produces no picture.
-- **VVC and AV2.** The [elementary readers](inputs/src/ingest/elementary.rs)
-  keep one untimed record per VVC Annex B NAL or length-prefixed AV2 OBU.
-  The assembly index binds each resolved picture to its coded units and the
-  parameter records it used. A record can contribute to more than one picture.
-  IVF with FourCC `AV02` keeps its own timestamps. A single IVF record can carry
-  multiple AV2 temporal units. Output instructions distinguish immediate,
-  implicit, hidden and unknown presentation. From a closed-loop key, the
-  [AV2 output tracker](../codec/av2/src/assembly/output.rs) can resolve implicit
-  output for a single layer with one coded picture per temporal unit and at most
-  one refreshed slot per regular frame. A single action can trigger several
-  displays. The picture still points to the original coded bytes. A gap or
-  unsupported dependency invalidates the pending order, and a cut recording
-  does not establish a decoder flush. Neither codec has a preview decoder.
-  [MP4 input](inputs/src/ingest/mp4/av2.rs) uses the active AV2 sample description
-  and the physical sample boundary, retaining separate offsets for out-of-band
-  parameters. An implicit display uses the coded sample's composition time.
-  IVF record times are never assigned to individual AV2 displays.
-  VVC tracks in MP4 and Matroska keep opaque samples. The
-  [MPEG-TS reader](inputs/src/ingest/mpegts/vvc.rs) joins VVC pictures to
-  individual PES and transport packet fragments, including across PES boundaries.
-  For RTSP, [demuxed video](inputs/src/video/demuxed.rs) keeps each validated
-  VVC access unit with its reconstructed NALs. The capture associates RTP
-  packets with the whole record. Only in-band parameter bytes can supply
-  physical configuration spans in this reconstructed stream. A changed PPS or
-  a suffix APS keeps the origins of unchanged sets across consecutive pictures.
-  The assembler records adjacency at commit time, so a gap followed by an
-  identical SDP configuration cannot revive earlier byte locations.
-  AV2 recovery advances past a terminated zero length by its exact encoded
-  width. If the record exceeds `Av2ObuStream::MAX_OBUS`, the index retains
-  the remaining bytes as one `UninspectedTail`. Packet inspection uses the
-  same boundary and reports partial coverage. The `IVF_UNIT_LIMIT` warning
-  is independent of any syntax errors in the inspected prefix.
-  Raw export copies the requested units without adding configuration records.
+- **Physical units and pictures.** The [elementary readers](inputs/src/ingest/elementary.rs)
+  retain one untimed record per VVC Annex B NAL or length-prefixed AV2 OBU.
+  Assembly binds a picture to the source units and parameter records it used.
+  A picture may span records and a record may contribute to several pictures.
+  Raw export copies the selected units without adding configuration records.
+- **VVC layer selection and output.** The [Annex B projection](inputs/src/ingest/elementary/vvc_projection.rs)
+  applies an explicit [`InputOptions`](inputs/src/model.rs) selection or resolves
+  the operating point from OPI and VPS defaults. Both `yams-probe` and the
+  [desktop launcher](gpui/src/main.rs) accept `--vvc-operating-point OLS:HTID`
+  for local VVC Annex B recordings. A retry retains the launch selection.
+  Opening different files restores the default reader. Validate both the OLS
+  index and the temporal limit against the stream. The OLS index and
+  the NAL layer ID can differ. Each coded video sequence can change the
+  selection. Extraction respects its temporal limit. `VvcProjection`
+  records exclusions and rewrites for replay while inspection retains the
+  original NALs. The [timing index](../codec/vvc/src/access/inspection.rs)
+  attaches an unambiguous buffering period layout to each original picture
+  timing payload by RBSP offset. Inspecting a rewritten nested message uses
+  its input coordinates. A missing layout leaves the payload opaque. TS and
+  RTP capture bind the same context to the reassembled input NAL.
+  For an OLS with several decoded layers,
+  [layered assembly](../codec/vvc/src/output/layered.rs) commits one access unit
+  at a time. Each picture unit has its own record and parameter origins. Layer
+  histories share the VPS buffer limits. Inter-layer references retain the
+  source layer, picture order count and resampling geometry even when the
+  reference layer is never displayed. [Layered replay](decode/src/elementary/vvc_layered.rs)
+  decodes every required picture in the access unit before publishing any of
+  its results. A failed picture invalidates the group. Its position identifies
+  the original record, including failures in a hidden reference layer.
+  With multiple direct reference layers, a single 4:2:0 B slice can use
+  unscaled pictures in the same access unit. History-based merge and
+  deblocking compare both layer and POC. Spatial AMVP uses the POC test
+  from H.266 §8.5.2.10. Reconstruction and subblock projection query the
+  same affine predictor before applying motion vector differences.
+  The selected collocated slot identifies a specific layer. In a mixed
+  reference list, a second direct layer can require resampling even when
+  the collocated picture itself matches the current geometry. Temporal
+  prediction still uses the original motion grid from the selected slot.
+  If every active
+  reference of that source is short-term, none supplies eligible motion for
+  an inter-layer-only request. A long-term reference cannot be discarded by
+  this test, even when its POC matches that of another layer.
+  For an unscaled collocated picture with a single slice of resolved
+  long-term or inter-layer references, the native path checks the original
+  slots, POCs and long-term marks before using the field. An inter-layer-only
+  source has no symmetric short-term pair, so enabling SMVD on that source
+  does not introduce a coded `sym_mvd_flag` (§8.3.5). Subblock motion
+  may vary across the CU even when the selected slots stay the same.
+  [`VvcOutputOrder`](../codec/vvc/src/output.rs) consumes committed access units,
+  derives signed picture order counts, binds each slice's short- and long-term
+  L0/L1 entries and maintains the decoded picture buffer (DPB). Its reorder
+  and latency limits govern display events. HRD timing and PTS remain separate.
+  The HRD clock checks removal intervals as access units arrive. Output
+  intervals are checked at DPB release, including delayed releases at EOB.
+  An interval error points back to the original picture timing SEI. With a
+  bound low-delay VCL schedule, the byte that proves a CPB overflow may
+  arrive much later than the affected interval. The diagnostic identifies
+  the NAL containing that byte.
+  A change of operating point can hand pending pictures to the next sequence.
+  The first picture unit decides whether to release or discard them. Layer
+  and reference state start afresh. A gap or a failed assembly cancels the handoff.
+  An end-of-bitstream NAL drains pending output. An end-of-sequence NAL or a
+  physical file boundary alone leaves unproved displays pending.
+  The [field pairing check](../codec/vvc/src/output/fields.rs) follows actual
+  output within each coded layer video sequence. A queued picture carries
+  the original frame-field SEI location through reordering. When one nested
+  message covers several layers, the diagnostic points at its source NAL
+  even if a different layer fails later. Subpicture-only information cannot
+  establish a whole-picture pairing.
+  [DRAP and EDRAP](../codec/vvc/src/output/drap.rs) constrain active
+  same-layer references in decoding and output order. The order engine
+  tracks EDRAP IDs per associated IRAP and checks dependencies of the
+  listed pictures. `VvcOrderSignal` identifies the original field-pairing
+  or dependent RAP SEI, including messages carried by another layer.
+- **VVC containers and capture.** MP4 and Matroska retain opaque VVC samples,
+  timing and configuration bytes. The project lacks the ISO/IEC 14496-15:2024
+  text needed to implement the MP4 binding. The [MPEG-TS reader](inputs/src/ingest/mpegts/vvc.rs)
+  links a picture to individual PES and TS packet fragments across PES boundaries.
+  For a temporal subset on a separate PID, the logical track uses the base PID.
+  Each record retains the physical PID and the effective configuration generation.
+  A continuity failure on a subset invalidates the affected reconstruction chain.
+  For RTSP, the RFC 9328 receiver restores decoding order within the negotiated
+  DON and byte limits. [Demuxed video](inputs/src/video/demuxed.rs) associates
+  the access unit with its contributing RTP packets. NAL offsets belong to the
+  reconstructed media. Only in-band parameters have physical spans there.
+  Changed PPS or suffix APS records preserve the origins of unchanged sets.
+  The assembler commits adjacency with the picture. A gap followed by identical
+  SDP configuration cannot revive earlier byte locations.
+- **AV2 assembly and output.** [Frame syntax](../codec/av2/src/frame/info.rs)
+  binds prediction, quantization, segmentation, transform and filter parameters
+  to a tile layout. Continuation tile groups retain their own byte ranges.
+  A temporal unit can contain multiple coded pictures and a picture can refresh
+  multiple slots. [`Av2OutputOrder`](../codec/av2/src/assembly/output.rs)
+  keeps one queue per logical stream. The first MSDO maps existing physical
+  X histories to their declared stream indices, even for absent pictures.
+  Subsequent X changes preserve these logical queues.
+  In a recording that starts partway through a stream, each extended layer
+  can join at its own access point. Replay includes earlier waiting units
+  for their global declarations, even when several units share an IVF record.
+  A diagnostic picture with missing history cannot start another stream.
+  Temporal dependencies control which reference slots are visible. The unwrapped order hint and embedded layer ID
+  determine output order within that queue. One action can release several
+  implicit displays. Show-existing
+  frame (SEF) creates a display of an earlier producer without adding a picture.
+  Missing history, conflicting order or an unsupported dependency breaks
+  inference. Only a proven sequence boundary can release outstanding pictures
+  at a transition. End of input alone does not flush the queue.
+- **AV2 operating points.** `--av2-operating-point X:OPS:INDEX` selects an
+  explicit point in AV2 Annex B, AV02 IVF or an AV2 MP4 recording. X=31 addresses the
+  global set. The [selector](../codec/av2/src/assembly/selection.rs) follows
+  the active OPS declarations and maintains its own reference history.
+  [Indexing](inputs/src/ingest/elementary/av2_projection.rs) keeps physical
+  OBU IDs and snapshots for inspecting every original frame, including those
+  skipped for playback. Each selected group identifies the declaring OBU
+  and the source boundary needed for replay. A cold seek processes intervening
+  parameter updates even if an entire temporal unit supplied no selected frame.
+  MP4 binds separate histories for each track and sample description. External
+  parameter sets retain their physical configuration offsets. Every sample
+  advances the original history before filtering, including samples that supply
+  no pictures to the operating point. A change of entry hands off pending
+  displays at the first retained instruction without carrying parameters or
+  reference pictures into the new entry.
+  The presentation graph and decoder consume the same selected instructions.
+  The [planner](inputs/src/export/plan.rs) requires all records for source
+  export and copies every layer. [Explicit Annex B export](inputs/src/export/av2.rs)
+  accepts a complete OBU or AV02 IVF source or one clear MP4 video track.
+  With an explicit operating point, both cuts must follow physical temporal
+  unit boundaries, including the OBUs of discarded layers. Replay starts
+  from empty reference and display state. Only the real end of the source
+  or selected video track can release pending pictures. The planner never
+  moves the start back to a keyframe. Restore MP4 declarations from the active
+  physical sample entry and check embedded opacity against the original
+  display links. Compare each retained picture's metadata with the original
+  since another layer can cancel a declaration. Reassemble the selected
+  OBUs independently and check references and every display release,
+  including releases triggered at the cut and at end of stream,
+  before writing.
+  For a paired MP4 the source writer
+  streams the initialization and media sources in that order, including
+  original boxes and samples omitted from playback.
+- **Complete AV2 recordings.** For AV2 Annex B, AV02 IVF or AV2 MP4,
+  `--av2-complete-stream` selects [explicit finalization](inputs/src/ingest/elementary.rs).
+  Validate the last temporal unit, reference history and pending timecodes
+  before draining all logical streams in output order. Mark each appended
+  display with [`DisplayRelease::EndOfBitstream`](core/src/presentation.rs).
+  [MP4 indexing](inputs/src/ingest/mp4/av2.rs) accounts for all declared
+  samples on every AV2 track. [Pairing](inputs/src/indexing.rs) an initialization
+  file with a media segment uses the same reader and options as a single
+  file. Each byte keeps its offset in its original file. An excluded sample
+  has no reference uses. Replay checks continuity and consumes its syntax
+  on the way to the next selected picture. A continuous description change carries
+  pending outputs across parameter banks. Finalization happens only once
+  per track, after the last media extent, including for fragmented files.
+  Navigation uses each track's last coded instruction as an anchor. Playback selects
+  the display even when the anchor also produced that picture. This preserves
+  the original clock association without inventing a record or a timestamp.
+  A successful index still requires a separate pixel decode for verification.
+- **AV2 metadata.** The [frame index](inputs/src/ingest/elementary/av2_metadata.rs)
+  links active metadata, updates and cancellations to the actual OBU and
+  group index. A partially specified timecode can inherit hours, minutes
+  and seconds from three different declarations. The original payload ranges
+  stay in the source file. The index retains those origins and resolved
+  timecode without copying the payloads into each frame.
+- **AV2 record boundaries.** IVF with FourCC `AV02` may carry several temporal
+  units per record. Its clock belongs to the record. `IVF_AV2_TEMPORAL_POINT`
+  identifies conflicting presentation times by their original byte offsets.
+  Compare intervals in IVF ticks only when both records identify a single
+  temporal unit and the display clock and reference access point are known.
+  Missing timing evidence leaves the interval unknown. [MP4 input](inputs/src/ingest/mp4/av2.rs)
+  follows the [experimental AV2-ISOBMFF binding](../docs/reference.md#av2-isobmff)
+  at draft `5e2d7a3`. Each sample supplies one temporal unit. Operating point
+  selection limits the temporal point check to selected pictures. Composition
+  offsets still describe the physical samples. Each sample's active
+  description supplies either external sequence headers (`av02` / `av2C`) or
+  capability limits for in-band headers (`au02` / `au2C`). Keep configuration
+  offsets separate from sample offsets. An implicit display uses the producing
+  sample's composition time. Keep each sample's [SAP mapping](../adapters/mp4/src/inventory/visual/sap.rs)
+  in its original table or fragment order even when trafs are reordered by
+  decode time. The assembled TU determines the active layer and operating
+  point identifiers. Missing media still permits structural diagnostics.
+  SAP membership alone never establishes a closed random access point.
+  [MP4 clip export](inputs/src/export/mp4.rs)
+  preserves each validated description and reuses the original sample bytes.
+  The first video sample and a transition to a different declaration must
+  both be closed random access points. An in-band update within a declaration
+  is checked against the same entry's limits.
+  When a sample requires file-only layer semantics, the [file validator](../adapters/mp4/src/mux/av2/remux/file.rs)
+  replays the entire selection from its key. This preserves earlier typed
+  configurations and references for later deltas under the same entry.
+  It validates each stream's references, the physical sample description and
+  source and target clocks before any file is created. In-band opacity stays
+  in the original sample. Out-of-band embedded opacity cannot be written
+  with the current ISOBMFF edition. Linked tracks use the pair validator.
+  A continuous description change transfers only the pending producer IDs.
+  A new coded multistream video sequence releases all pending pictures.
+  Otherwise each stream with an unchanged allocation releases its own
+  pending pictures at its next closed-loop key, even in a later sample.
+  Neither references nor parameters cross entries. A gap cancels the transfer.
+  Oversized samples retain their inspected syntax with a diagnostic.
+  For flat MP4, export planning checks positive decode steps and the final
+  composition offset range using the [writer's clock](../adapters/mp4/src/mux/timing.rs).
+  Rounding uses the actual clip origin after any rewind. An edit can exclude
+  a sample from presentation while its bytes still supply a required reference
+  or release an earlier picture. The CLI's `extract --av2-annex-b` target and
+  the desktop export dialog use the [adapter extractor](../adapters/mp4/src/demux/annex_b.rs)
+  for a consecutive range from one clear sample entry. That stream carries
+  neither MP4 timestamps nor an associated alpha track. Planning checks the
+  entire range before creating a destination and rejects any required visual
+  association that the output would lose.
+- **Per-sample geometry.** The [visual group index](../adapters/mp4/src/inventory/visual.rs)
+  resolves track and fragment descriptions before clipping. A delayed display
+  carries its producer's sample mapping. An explicit redisplay carries the
+  mapping of its instruction. Default preview, thumbnails and scans check the
+  final display selected for that record. Explicit picture requests check the
+  coded sample. Keep the physical alpha link available even if the pair cannot
+  be composited. [Flat MP4 export](../adapters/mp4/src/mux/visual.rs) rebuilds
+  the runs and description indices for the selected range.
+- **AV2 component inspection.** The [direct-layer lookup](inputs/src/ingest/mod.rs)
+  binds the sample entry's colour and channel declarations to the physical X
+  and M layers of the output instruction. The [binding](../adapters/mp4/src/demux/annex_b/layers.rs)
+  follows the first MSDO even when a property cannot be used on that sample.
+  If the table omits the old X, its numeric label cannot select another
+  stream in the same description. Preserve unrelated layers, coded
+  colour tags and raw sample values. Unused, auxiliary or fourth-colour
+  components in a colour image disallow RGB conversion even when a matrix
+  coefficient is available. [Pixel probes](playback/src/frame.rs) expose an
+  optional RGB value. Interactive views fall back to plane P0 and identify
+  channels by plane index. RGB exports and thumbnails require a mapping.
+  A verified
+  monochrome alpha or depth image can be selected separately. An invalid
+  track association still blocks decoding.
+- **Embedded AV2 opacity.** The [layer resolver](../adapters/mp4/src/av2/embedded.rs)
+  follows the direct colour layer and matching auxiliary layers through stream
+  renumbering. Each sample binds its output instructions to physical OBU IDs.
+  The presentation index keeps auxiliary occurrences available for inspection
+  and excludes them from default playback. Resolve each occurrence through
+  its own clock instruction. An explicit redisplay can release an earlier
+  picture whose opacity belongs to another sample. A missing or ambiguous
+  match prevents compositing. Raw picture selection remains independent.
+- **AV2 alpha tracks.** The [association resolver](inputs/src/ingest/mp4/alpha.rs)
+  retains the physical auxiliary track and checks its `auxv` handler, `cdsc`
+  link and single alpha channel in `pixi`. A valid pair has one selectable
+  colour presentation. The [pair timeline](../adapters/mp4/src/av2/pair.rs)
+  checks the two decode clocks, then matches releases in presentation order.
+  Their producer and release records can differ on each track. A time selection
+  includes both release instructions. Preview replays the two histories
+  independently and attaches the matching opacity plane. MP4 export keeps both
+  sample sequences, their separate composition offsets and the shared edit.
+  A broken link or a missing match cannot silently turn the picture opaque.
+- **VVC auxiliary displays and depth.** The [metadata history](inputs/src/ingest/elementary/vvc_metadata.rs)
+  binds scalability and depth declarations to the original NAL unit and
+  RBSP payload offset. An OLS projection captures this history before
+  extraction can promote a nested message or discard its carrier. A depth
+  update replaces the entire declaration for its layer. Other layers keep
+  their own values across sparse access units until a new sequence starts.
+  Picture and display queries follow the producer. An SDI auxiliary role
+  keeps the picture individually addressable and out of default playback.
+  A role alone provides no compositing instructions.
+- **VVC object metadata.** Freeze the original SEI locations when parsing
+  the access unit. Apply annotated region and object mask changes when the
+  DPB releases the picture, in output order. Attach the result to its producer
+  even if a later unit or end-of-stream triggered output. The paginated
+  `query annotations` view follows separate origins for a label definition,
+  an object's label assignment and its bounding box.
+- **VVC hash and parameter set declarations.** `query picture-hashes` pages
+  the complete H.274 §8.8 declarations attached to each producer. Physical
+  and selected AUs use their own NAL indices and retain the original source.
+  The check uses the target SPS, even for a carrier in a different layer.
+  Only reconstruction can compare the digest with the sample planes.
+  For §8.7, index each layer’s running CLVS assertion separately from the
+  current picture’s update. A scoped message may supply a source without
+  making a whole-picture assertion. A zero does not cancel a previous one.
+- **VVC signed content.** `query signed-content` exposes the SEI 220–222
+  declarations and the original NAL and RBSP locations in both views. The
+  assembler tracks each system in decoding order. A declared association
+  gives the AU distance to its initialization. Missing context and a changed
+  verification scope after extraction leave the association unknown. No
+  credential lookup or signature verification runs during analysis.
+- **VVC face video.** `query face-video` reports GFV and GEFV instances
+  (H.274 §8.36) in physical and selected pictures. SEI inspection reuses the
+  predictor layout bound at the original NAL in decoding order. At release
+  the DPB supplies the base, fusion and translator references in output order.
+  Each emitted instance resolves to original NAL and RBSP coordinates. The
+  history budget admits all instances for one picture together or retains
+  only their count. No network is fetched and no picture is synthesized.
+- **VVC neural post-filters.** `query neural-filters` links physical and
+  selected 210 and 211 messages to each picture's effective declarations.
+  Decoding order selects the first base and the most recent pre-VCL update.
+  Output order determines when an activation takes effect or expires. Each
+  target keeps the earliest partial and whole-picture boundaries, including
+  those from hidden pictures. A DPB bump reports a proven conflict at the
+  original activation. Discarding a picture emits no activation. The analyzer
+  never fetches a model or runs inference.
+- **VVC processing orders.** `query processing-orders` compares physical
+  and extracted SPO and PON declarations at each producer. Both views
+  share the same index until C.6 changes a declaration or its coordinates.
+  The original unit and RBSP offset remain available after promotion.
+  The codec counts ignored and partial records against the AU target
+  budget. It bounds expanded comparisons and retained history separately
+  so one container can address all 256 orders with 256 nested messages
+  and up to 128 entries per order. The analyzer does
+  not select a processing chain or apply a nested effect to the picture.
+- **VVC text and image metadata.** `query text-descriptions` lists local
+  updates and effective (purpose, ID) pairs by producer. The selected
+  declaration resolves back to its original NAL and RBSP offset, including
+  nested messages promoted by C.6. Release snapshots share unchanged pages
+  per layer. Text and neural filters share a 64 MiB budget for distinct
+  snapshot pages. The index emits
+  an omission marker with the count when a new view does not fit. Text and
+  translations remain in the original syntax. The same output order governs
+  image format metadata and AI usage restriction requests. The analyzer
+  neither opens external URIs nor infers permission from a request.
+- **AV2 auxiliary displays.** For raw OBU, IVF and MP4 input, the graph
+  indexes the role selected by each frame instruction at its first unit.
+  Picture queries follow the producer. Display queries follow the explicit
+  show instruction or the producer of an implicitly released picture.
+  Auxiliary pictures, including unknown or conflicting roles, stay
+  addressable by ID without adding playback steps. A pending texture in
+  the same record keeps its own clock. Only an independently validated
+  MP4 alpha association can supply opacity.
+- **OBU stream recovery.**
+  For length-prefixed OBUs, advance past a terminated zero length by its exact
+  encoded width. On an incomplete length or payload keep the remaining bytes
+  in that record. Beyond `Av2ObuStream::MAX_OBUS`, inspection and indexing
+  share one `UninspectedTail`. The `IVF_UNIT_LIMIT` warning is independent of
+  syntax errors in the inspected prefix.
 - **Clocks.** `FrameTime` retains the source ticks, `ClockDomain` and rational time base.
   `checked_micros()` converts elapsed presentation ticks and reports overflow. Choose presentation time for display
   alignment, DTS for decode order and packet `arrival_us` for transport timing.
@@ -560,10 +853,13 @@ the effects and feeds results back. Some effects end in the adapter, such as a s
 Each tab owns one selection across five views. Changing views can project the
 same presentation instant onto another track. A missing interval has a
 `TrackTime` anchor with neighbors and no decoded picture or PCM of its own.
-[Locate](app/src/session_state/locate.rs) resolves record, time, byte and field
+[Locate](app/src/session_state/locate.rs) resolves record, picture, display, time, byte and field
 destinations. The [command palette and full location form](gpui/src/layout/locate.rs)
-share that resolver. The palette accepts a record (`#7`), presentation time
-(`54ms`), byte address (`0x10`) or a field in the current tree (`nalu_length`).
+share that resolver. Both accept a record (`#7`), a coded picture (`picture:1`)
+or a display occurrence (`display:2`). The palette also accepts a presentation
+time (`54ms`), byte address (`0x10`) or field in the current tree (`nalu_length`).
+A display anchor identifies the triggering action. Pixel requests follow it
+to the producer. Several displays can share the same record and action.
 Typing only previews results. Confirmation rechecks the session and destination,
 including the anchor for local byte and field addresses. History restores the
 view, syntax path, selected byte and media focus. A position mark captures the same [navigation entry](app/src/session_state/navigation.rs),
@@ -587,8 +883,8 @@ comparison instead projects the locked position through its motion vector.
    refreshes inspection. Explicit navigation also turns off live following.
 2. [`project_stage_data`](app/src/projection/stage.rs) maps the anchor to a `StageDataKind`.
    When a video stage needs a new picture, the tab emits `DecodeFrame` with the tab ID,
-   frame ID and `DecodeGen`. Inspection can proceed while the picture is pending.
-3. `EngineStore` adds the channel to the [`DecodeKey`](runtime/src/decode.rs).
+   frame ID, `VideoSelection` and `DecodeGen`. Inspection can proceed while the picture is pending.
+3. `EngineStore` includes the selection and channel in the [`DecodeKey`](runtime/src/decode.rs).
    The main `DecodeQueue` coalesces requests per tab and allows two concurrent jobs.
    [Paired references](#paired-references) use a separate serial queue on demand.
    The worker can cancel a superseded seek during GOP replay.
@@ -603,7 +899,7 @@ comparison instead projects the locked position through its motion vector.
 5. The provider reports the visible crop, source bit depth and
    [plane layout](playback/src/frame.rs). Probes use the native component grid.
    Preview conversion preserves monochrome and identity-matrix color semantics.
-6. The adapter checks the tab, target frame, generation and channel before installing
+6. The adapter checks the tab, target frame, selection, generation and channel before installing
    a picture. Reusing decoded planes requires the same source and either the
    same revision or a chain of verified appends. `extends_revision` checks the entire chain, including revisions skipped between requests. A late repair breaks that chain. The adapter keeps
    the pixels and sends `FrameDecoded(DecodeSummary)` to the engine for the pending
@@ -617,8 +913,8 @@ comparison instead projects the locked position through its motion vector.
 ### Inspecting a coding block
 
 The [canvas overlay](gpui/src/views/video/blocks.rs) draws boundaries and
-luma QP separately from the image. Pixel probes and histograms always sample the
-preview. The reference graph shows candidate lists and [measured coverage](#reference-coverage).
+luma QP separately from the image. Pixel probes and histograms sample the
+visible planes at their native precision. The reference graph shows candidate lists and [measured coverage](#reference-coverage).
 The [block projection](app/src/projection/stage.rs)
 resolves motion vectors under the pointer through the active slice lists to frame IDs.
 Lock a pixel to follow a reference or hover over the block readout for details. The
@@ -1009,8 +1305,230 @@ The decoder preserves the active coded colour description. The input reader
 exposes the colour declaration for the exact sample description. Playback
 resolves missing fields and owns range expansion, gamut conversion and HDR
 mapping for the SDR preview. Probes and thumbnails use the same conversion.
+Studio-range sRGB with identity coefficients requires three full-resolution
+planes and an unambiguous range. Expand G, B and R at native precision
+before converting to the display depth.
 Keep conflicting declarations visible and flag unsupported transforms as
 approximate. Never feed display-mapped RGB into sample or filter analysis.
+
+**Native VVC and AV2 reconstruction.** The [software providers](decode/src/elementary.rs)
+replay the selected producer in coding order. The desktop build and the CLI's
+`deep-analysis` feature install both providers. Both expose frames, native
+samples and histograms. VVC candidate lists come from the index and remain
+available without a pixel decoder. For `video refs --mode used`, VVC unites
+the visible luma regions that select each verified reference picture. AV2
+resolves pre-refresh slots to producer pictures, including separate pictures
+in one record, without inferring a sample count. Incomplete evidence leaves
+usage unverified.
+
+For `video trace`, the [native providers](decode/src/elementary/native.rs)
+verify each reconstructed component against its inputs. VVC can trace
+unscaled translational Skip and residual-free AMVP samples where loop
+filters cannot affect the result. A single list can have explicit weights.
+A default bidirectional average combines both interpolations before rounding.
+Refined motion and other unverified blends stop the trace. AV2 verifies
+co-located copies from a wholly inactive BRU picture without display grain.
+The [runtime](runtime/src/dependencies/native.rs) tracks each input separately
+and preserves a missing or unverifiable dependency at the requested depth.
+
+- [VVC](../codec/vvc/src/decode.rs) replays from a verified IDR, CRA or GDR.
+  Before layer selection, the assembler checks SEI composition under H.266
+  D.2.2. Filler and direct timing each require their own NAL units.
+  When picture timing is common to all output layer sets, PT messages
+  must be direct and can share a NAL only with other PT messages.
+  The active buffering period determines the syntax of picture timing and
+  decoding unit information for matching output layer sets and subpictures.
+  Suffix types 0, 1, 130 and 203 remain opaque. Their type codes affect NAL
+  composition and extraction but leave the active timing context intact.
+  Nested selections share a subpicture ID width across the CVS and agree
+  on the number of subpictures in targeted multi-subpicture layers.
+  Before extraction, the source CVS binds scalability dimensions, camera
+  parameters and view positions under H.274 §§8.19–8.21. It checks ordering,
+  view counts and repeated declarations even when inspection detail is capped.
+  A projected subset may lack the original declaration. Inspection keeps the
+  coded exponent and mantissa fields at their physical bit positions, including
+  shared camera parameters and emulation prevention bytes.
+  [Display properties](../codec/vvc/src/output/display.rs) advance per layer
+  when a picture leaves the DPB for output. Keep the local SEI position
+  with the producing access unit and the selected carrier with its active
+  state. A partial subpicture update leaves whole-picture results unknown.
+  On SARI cancellation use the producer's active VUI. The query preserves
+  the coded sample grid even when the bitstream declares a rotation.
+  Track preferred transfer and shutter interval in decoding order. Keep
+  the physical carrier separate from the selected copy, including nested
+  messages promoted during OLS extraction. Resolve the shutter interval
+  for the producer's temporal sublayer. Mastering display and ambient
+  viewing metadata persist from their carriers. Content light levels
+  describe the whole CLVS, so a later retained declaration also annotates
+  earlier producers on the same track and layer. Keep the update on its
+  original carrier. Content colour volume and source picture timing follow
+  the order of pictures released for output.
+  Source reference direction and temporal reversal are independent. Neither
+  changes the presentation clock.
+  Preserve the physical colour transform IDs and their carriers separately
+  from the selected group. Share the persistent subset across outputs.
+  Resolve phase by cropped grid and compute encoder optimization PicQuant
+  on each released picture. A persistent declaration cannot carry a source
+  picture flag to another picture. Apply the modality before deciding
+  colour volume eligibility. For infrared and ultraviolet output, omit the
+  VUI colour description from replay but keep the original SPS evidence.
+  Bind frame packing to the producer when it leaves the DPB. For temporal
+  interleaving, keep the signalled phase and the effective constituent
+  separate. Pair the second constituent with the previous output unit in
+  that layer, even when both pictures are released by a later EOB.
+  Resolve H.274 §8.15 projection, rotation, region packing and viewport
+  changes against that same layer's released packing and cropped grid.
+  Keep the physical update separate from the effective message after OLS
+  extraction. The picture query reports source coordinates and fixed-point
+  angles. Preview leaves the coded projection intact.
+  A constrained RASL encoding indication (H.266 §D.10.2) must cover the
+  first picture of the CVSS AU and persists through the CVS. Picture
+  assembly checks DMVR and reference wraparound. Reference binding checks
+  the selected collocated picture against the associated CRA in decoding
+  order. Reconstruction checks actual CCLM use in P and B slices, including
+  local chroma trees, independently of block-map collection.
+  The assembler counts restricted repetitions across direct and nested SEI
+  in the same picture unit. A fifth copy
+  of the same payload type and RBSP bytes fails even in a discarded layer.
+  Within an access unit, layer messages subject to the general equality
+  rule must agree on intersecting targets, including whole-layer and
+  subpicture selections. The comparison expands up to 65,536 associations.
+  Suffix APS dependencies can move the replay point into an earlier access
+  unit. A cold CRA skips associated RASL pictures. GDR recovery may require
+  suppressed reconstructions. During this interval, missing short-term
+  and long-term references in the same layer can use neutral sample planes
+  under H.266 §8.3.4. Generated inter-layer or resampled references, mixed
+  NAL types and unavailable active references prevent reconstruction. The decoder also
+  checks reference geometry. The [resampling path](../codec/vvc/src/decode/rpr.rs)
+  uses the post-merge motion field and the two scaling windows. For supported
+  blocks it combines scaled prediction, explicit weights and residuals
+  before in-loop filtering and insertion into the DPB. Match the decoded POC, crop
+  and plane layout to the indexed producer. Decoded picture hash SEI checks
+  use the uncropped component planes and belong to that producer.
+  [Wavefront decoding](../codec/vvc/src/decode/recovery/rows.rs) transfers
+  entropy contexts at row boundaries. A picture-local view applies signalled
+  partition overrides to the row reader and reconstruction walker together.
+  Row decoding preserves luma and chroma quantization group boundaries.
+  With a 32-sample transform limit, supported single-tree and dual-tree intra
+  pictures use transform order within each tile. Capture preserves the coded
+  partition. Dual-tree intra coding keeps separate
+  split neighbours for luma and chroma. The decoder reads each CTU's ALF
+  controls once before either tree. For multi-tile pictures, tile-local CTU
+  flags populate a picture-wide ALF grid. Filtering observes the signalled
+  tile boundaries after reconstruction. [Multi-tile inter pictures](../codec/vvc/tests/decode/blocks/native_tiles.rs)
+  keep references in picture coordinates. Disabling filtering across tiles
+  still allows prediction across the corresponding reference boundaries.
+  [Long-term references](../codec/vvc/tests/decode/long_term.rs) retain
+  the signalled marking at each slice's list position. The DPB uses the
+  full POC after resolving the optional MSB cycle. Native tile decoding
+  reports coding units during reconstruction, including when filters
+  operate across tiles. Running out of capture space only stops recording.
+  The same decoder owns the reference pictures when capture is disabled,
+  enabled or out of budget, including across a PPS change. For
+  [subpictures](../codec/vvc/tests/decode/subpictures.rs), the slice's ID
+  selects the region. When that region is treated as a picture, sample
+  tracing clips each interpolation tap to its component bounds before
+  reading the reference. The trace retains the requested coordinate as
+  `extended_from`. Filtering obeys separate boundary flags. For independent layers, the full-picture walker
+  uses the owning slice's deblocking offsets, SAO settings, ALF and
+  cross-component ALF flags. With ALF enabled in the SPS, ordinary
+  [multi-slice pictures](../codec/vvc/tests/decode/slices.rs) can use
+  different APS orders and component flags per slice. CABAC and filtering
+  resolve each CTB against the same slice, including at WPP row starts.
+  Multiple subpictures still require one rectangular slice per region.
+  Projected and independently filtered passes require shared ALF bindings.
+  [Subblock motion](../codec/vvc/src/decode/rpr/subblock.rs)
+  checks the reconstructed motion field against the selected collocated
+  picture and inter-layer slots before a picture can become a reference.
+  For two direct inter-layer references at the same POC, each active
+  list slot retains its own layer, prediction weights and scaling window.
+  Temporal prediction requires a compatible unscaled collocated picture.
+  The other reference can still be resampled during prediction.
+  The deblocking pass uses the original coding and transform boundaries
+  and the reconstructed subblock motion field.
+  [Coding unit capture](decode/src/elementary/vvc_blocks.rs) maps luma leaves
+  to the visible crop, with a 32 MiB budget per retained picture. Translational
+  units expose each selected reference slot and the spatial vector before
+  DMVR in sixteenths of a luma sample. Affine and SbTMVP units keep their
+  coded boundaries and resolve each visible 4×4 cell against its own slice.
+  The measured area describes reference selection before resampling and
+  refinement. Geometric partitions remain unmeasured. An unavailable block
+  map leaves decoded pixels accessible.
+- [AV2](../codec/av2/src/decode.rs) tracks continuity separately for each
+  logical stream. Embedded layers share a reference map within
+  that stream. The workspace pins a [rav2d revision](../Cargo.toml) for
+  8- and 10-bit monochrome, 4:2:0, 4:2:2 and 4:4:4 reconstruction. For
+  4:2:2, 4:4:4 and scaled embedded pictures the decoder checks any active
+  raw MD5 declaration against all components before applying film grain.
+  An explicit redisplay can supply the first declaration for a producer.
+  Reserved hash types remain unverified even alongside a valid MD5.
+  A known mismatch takes precedence over an unknown algorithm.
+  A grain slot belongs to its logical stream. On an MSDO permutation the
+  [decoder input](../codec/av2/src/decode/projection.rs) carries the new X ID
+  and the original temporal and embedded layer IDs. The indexed OBU keeps
+  its original bytes. The backend checks the selected slot against the
+  consuming header and commits slot updates after the complete frame.
+  The backend decodes Switch and RAS headers with their own refresh and
+  reference-distance rules. Open-loop keys retain leading references for
+  tile groups, TIP and explicit redisplays across temporal and embedded
+  layers. The first regular unit retires references not refreshed or
+  imported by the open key. A fresh stream can start reconstruction at
+  an open key or a [random access switch](../codec/av2/tests/decode/switch.rs)
+  with all required headers and an empty long-term reference list (§§7.4.4–5).
+  A declared key must be available even if only a later picture uses it.
+  A RAS may follow ordinary pictures in its temporal unit, including
+  inter predictions, Bridge, regular TIP and lower-layer redisplays
+  (§§7.3.3–6 and 7.4.1).
+  Replay starts with empty reference slots. All inputs to size derivation,
+  reference ordering and prediction must resolve within that unit.
+  Hidden pictures contribute references without becoming preview outputs.
+  Only the open key starts leading-picture suppression. Neither entry
+  promotes the sample to a closed key.
+  The assembler tracks entry per logical stream across X identifier changes.
+  Independent streams can replay local operating point updates and parentless
+  layer configurations on their own branch. Shared declarations and explicit
+  selection still require the physical assembly order.
+  A new stream can skip its leading pictures while an existing stream uses
+  its references. A shared restart requires every active stream to restart
+  in the same temporal unit (§7.4.6). Discarded leading instructions still
+  advance the physical cursor and retain available syntax and sources, but
+  produce no pictures, prediction edges or display events. A cold start
+  does not certify a closed entry for remuxing or complete input.
+  Complete bitstream consumers can call
+  `Av2OutputOrder::finish` to release the last pending pictures once per
+  logical stream. A segment or a recording cut alone leaves their display
+  status unresolved. The decoder joins complete tile groups without
+  changing the source index.
+  [Block inspection](decode/src/elementary/av2_blocks.rs) binds each luma
+  leaf to its coded tile group, including continuations, and resolves ranked
+  references through the pre-refresh map to the originating unit. Translations
+  use eighths of a luma sample before scaling. A model without a uniform
+  translation retains its known references. Redisplays inspect the producer.
+  [Reference scans](decode/src/elementary/av2_references.rs) for
+  `video refs --mode used` include both sources of a synthesized TIP
+  picture and the copied source of an inactive update even without a block
+  map. When TIP is a reference, a leaf must select it for the pair to count.
+  Map capture has a separate byte budget and can fail without losing pixels.
+  Multi-frame
+  headers can change the coded dimensions, segmentation table or tile grid.
+  The backend copy must preserve each effective boundary. [Bridge pictures](../codec/av2/src/decode/bridge.rs)
+  use ungrained references, including coded edges, and can feed ordinary inter
+  prediction or another bridge. Backwards reference updates (BRU) preserve inactive
+  tiles and reconstruct the active regions before the reference is committed. Picture
+  selection returns the reconstruction before film grain synthesis. Display
+  selection applies the model and seed of the actual display instruction
+  after cropping. SEF can add, replace or remove grain on a fresh display
+  copy. Reference planes stay unchanged. Whole-frame and per-plane MD5
+  declarations are checked at the requested reconstruction or display step.
+  A redisplay has its own verdict. A passing whole-frame declaration cannot
+  mask a failing plane or establish a separate result for each component.
+  [Custom quantization](../codec/av2/src/decode/quantization.rs) follows the
+  selected level and plane, including segment-specific choices. Both modes
+  expand coded order hints against eligible pictures and clip relative
+  distances to ±127 only where required by the prediction process. They
+  reject grid changes that cannot preserve tile boundaries.
+  The [selection tests](cli/tests/probe/video.rs) cover delayed and repeated
+  presentations, including two displays triggered by one IVF record.
 
 **Display backends.** The [desktop host](gpui/src/main.rs) installs a
 [`DisplayBackend`](playback/src/display.rs) factory for playback and thumbnails.

@@ -71,18 +71,23 @@ async fn cmaf_rejects_vvc_and_av2_before_claiming_a_mixed_publication() {
     ] {
         movie.tracks[0].mdia.minf.stbl.stsd.entries[0] = entry;
         let init = [ftyp.clone(), encode_box(FourCC::MOOV, &movie).unwrap()].concat();
-        let mut strict = Fmp4StreamDemuxEngine::new_cmaf(Default::default());
-        let mut out = Vec::new();
-        assert!(matches!(
-            strict.push_bytes(&init, &mut out),
-            Err(mp4_adapter::errors::Mp4AdapterError::UnsupportedCodec(_))
-        ));
-        assert!(out.is_empty() && strict.file_info().is_none());
+        for mut strict in [
+            Fmp4StreamDemuxEngine::new_http(Default::default()),
+            Fmp4StreamDemuxEngine::new_cmaf(Default::default()),
+        ] {
+            let mut out = Vec::new();
+            assert!(matches!(
+                strict.push_bytes(&init, &mut out),
+                Err(mp4_adapter::errors::Mp4AdapterError::UnsupportedCodec(_))
+            ));
+            assert!(out.is_empty() && strict.file_info().is_none());
+        }
         // Local inspection and an explicitly audio-only reader retain the AAC track.
         let mut audio_only = Fmp4StreamDemuxConfig::default();
         audio_only.demux.include_video = false;
         for mut demux in [
             Fmp4StreamDemuxEngine::new(Default::default()),
+            Fmp4StreamDemuxEngine::new_http(audio_only.clone()),
             Fmp4StreamDemuxEngine::new_cmaf(audio_only),
         ] {
             demux.push_bytes(&init, &mut Vec::new()).unwrap();
@@ -100,6 +105,90 @@ async fn cmaf_rejects_vvc_and_av2_before_claiming_a_mixed_publication() {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    owner.close().await.unwrap();
+    packager.shutdown_and_wait().await;
+    task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cmaf_av2_validates_the_first_sample_before_claiming_the_name() {
+    use codec_common::{
+        FrameType, MediaFrameTimestamp,
+        video::{
+            VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit,
+            reader::parse_to_nal_units,
+        },
+    };
+    use mp4_adapter::live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine};
+    use mp4_formats::{fourcc::FourCC, header::parse_child_boxes};
+    use stream_center::gop::MediaFrame;
+
+    let ivf = include_bytes!("../../../../../analyzer/inputs/tests/svt-av2.ivf");
+    let payload = parse_to_nal_units(&ivf[44..286], VideoCodecCommon::AV2, None).unwrap();
+    let VideoFrameUnit::Av2 { unit } = &payload else {
+        panic!()
+    };
+    let mut mux = Fmp4StreamMuxEngine::new_cmaf(Fmp4StreamMuxConfig {
+        expect_audio: false,
+        ..Default::default()
+    })
+    .unwrap();
+    mux.push_frame(&MediaFrame::VideoConfig {
+        timestamp_nano: 0,
+        config: Box::new(VideoConfig::from(unit.config().unwrap().clone())),
+        layer_id: None,
+    })
+    .unwrap();
+    let mut chunks = mux
+        .push_frame_traced(&MediaFrame::Video {
+            frame_info: VideoFrameInfo::new(
+                VideoCodecCommon::AV2,
+                FrameType::KeyFrame,
+                MediaFrameTimestamp::with_timestamp_nano(0),
+            ),
+            payload,
+        })
+        .unwrap()
+        .into_chunks();
+    chunks.extend(mux.flush_traced().unwrap());
+    let [init, media] = chunks.as_slice() else {
+        panic!()
+    };
+    assert!(init.is_init && media.video_samples == 1);
+    let records = parse_child_boxes(media.bytes.clone()).unwrap();
+    assert_eq!(records[1].header.box_type, FourCC::MDAT);
+    assert_eq!(records[1].payload.as_ref(), &ivf[68..286]);
+    let mut damaged = media.bytes.to_vec();
+    let sample_start = damaged.len() - records[1].payload.len();
+    damaged[sample_start] = 0;
+
+    let (handle, task) = super::spawn_center();
+    let packager = CmafPackagerManager::default();
+    let app = super::cmaf_app(&handle, &packager);
+    let sid = StreamIdentifier::new("live".into(), "av2".into()).unwrap();
+    let owner = handle
+        .publish(PublishRequest::new(PublishProtocol::RTSP, sid))
+        .await
+        .unwrap();
+    // A premature claim on the init or the moof would return 409.
+    for (suffix, expected) in [
+        (Bytes::new(), StatusCode::BAD_REQUEST),
+        (
+            records[0].encode_to_bytes().unwrap(),
+            StatusCode::BAD_REQUEST,
+        ),
+        (Bytes::from(damaged), StatusCode::BAD_REQUEST),
+        (media.bytes.clone(), StatusCode::CONFLICT),
+    ] {
+        let parts = vec![Ok::<_, std::io::Error>(init.bytes.clone()), Ok(suffix)];
+        let body = Body::from_stream(futures::stream::iter(parts));
+        let response = app
+            .clone()
+            .oneshot(request(Method::POST, "/cmaf/v1/live/av2", body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
     }
     owner.close().await.unwrap();
     packager.shutdown_and_wait().await;

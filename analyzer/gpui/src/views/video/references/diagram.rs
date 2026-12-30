@@ -9,6 +9,7 @@ pub(super) enum Action {
     Current,
     Compare(ReferenceSlot),
     Open(EntityAnchor),
+    Generated,
     Missing,
     Unavailable,
 }
@@ -117,10 +118,11 @@ fn card(
     cx: &App,
 ) -> impl IntoElement {
     let active = matches!(node.action, Action::Current);
-    let disabled = matches!(node.action, Action::Missing);
+    let generated = matches!(node.action, Action::Generated);
+    let disabled = generated || matches!(node.action, Action::Missing);
     let color = if active {
         colors::on_accent()
-    } else if disabled {
+    } else if matches!(node.action, Action::Missing) {
         colors::warning()
     } else if node.evidence == Some(Evidence::Used) || node.selected {
         colors::accent()
@@ -131,14 +133,20 @@ fn card(
         .frame
         .and_then(|id| tab.session.frame(id))
         .map(|f| analyzer_app::frame_badge(&tab.session, f))
-        .unwrap_or("?");
+        .unwrap_or(if generated { "" } else { "?" });
     let entry = node
         .frame
         .and_then(|id| services.previews.read(cx).image(tab, id, cx));
     let name = node
         .frame
         .map(|id| format!("#{}", id.0))
-        .unwrap_or_else(|| t!("ref_missing").into_owned());
+        .unwrap_or_else(|| {
+            if generated {
+                t!("ref_generated").into_owned()
+            } else {
+                t!("ref_missing").into_owned()
+            }
+        });
     let label = if active {
         t!("ref_current_name", frame = name, details = node.hint).into_owned()
     } else {
@@ -181,7 +189,9 @@ fn card(
                     .overflow_hidden()
                     .child(picture(
                         entry.clone().flatten(),
-                        if disabled {
+                        if generated {
+                            t!("ref_no_record")
+                        } else if disabled {
                             t!("ref_no_source")
                         } else if entry.is_some() {
                             t!("ref_no_preview")

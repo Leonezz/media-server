@@ -21,6 +21,24 @@ pub fn require_track(s: &AnalysisSession, track: Option<u32>) -> Result<(), Prob
     Ok(())
 }
 
+/// A paired opacity track contributes to the primary picture. Keep the
+/// physical stream addressable for explicit inspection and comparison.
+pub fn matches_media_track(s: &AnalysisSession, track: Option<u32>, id: TrackId) -> bool {
+    track.map_or_else(|| !s.is_paired_auxiliary(id), |wanted| wanted == id.0)
+}
+
+/// A paired auxiliary track is reachable only by explicit track selection.
+/// Its samples have clocks but never count as independent colour releases.
+/// Follow the instruction rather than the record that released its picture.
+pub fn has_presentation_sample(s: &AnalysisSession, f: &MediaFrame) -> bool {
+    let graph = s.presentation();
+    graph.has_display(f.id) != Some(false)
+        || (s.is_paired_auxiliary(f.track_id)
+            && graph
+                .actions_for_record(f.id)
+                .any(|action| graph.instruction_display(action.id).is_some()))
+}
+
 pub fn media_track(
     s: &AnalysisSession,
     track: Option<u32>,
@@ -28,7 +46,9 @@ pub fn media_track(
 ) -> Result<TrackId, ProbeError> {
     require_track(s, track)?;
     let mut matches = s.tracks.iter().filter(|t| {
-        t.kind == kind && track.map_or_else(|| s.indexed_samples(t.id) > 0, |id| t.id.0 == id)
+        t.kind == kind
+            && matches_media_track(s, track, t.id)
+            && (track.is_some() || s.indexed_samples(t.id) > 0)
     });
     let first = matches
         .next()
@@ -121,6 +141,15 @@ impl Clock {
     }
 }
 
+/// A conflicting selector can suppress Clap's required argument check.
+/// Validate the pair before opening the recording or starting a plan.
+pub fn validate_time_clock(time: Option<Time>, clock: Option<Clock>) -> Result<(), ProbeError> {
+    if clock.is_some() && time.is_none() {
+        return Err(ProbeError::Usage("--clock requires --time"));
+    }
+    Ok(())
+}
+
 /// Resolve a point on a single media track. Never silently pick one of
 /// several tracks or substitute a different clock.
 pub fn at_time(
@@ -131,10 +160,9 @@ pub fn at_time(
 ) -> Result<&MediaFrame, ProbeError> {
     require_track(s, track)?;
     clock.check(s)?;
-    let mut tracks = s
-        .tracks
-        .iter()
-        .filter(|t| track.map_or_else(|| s.indexed_samples(t.id) != 0, |id| t.id.0 == id));
+    let mut tracks = s.tracks.iter().filter(|t| {
+        matches_media_track(s, track, t.id) && (track.is_some() || s.indexed_samples(t.id) != 0)
+    });
     let t = tracks
         .next()
         .ok_or(ProbeError::Unavailable("no indexed media track"))?;
@@ -153,7 +181,7 @@ pub fn at_time(
                     | analyzer_core::FrameKind::Unit
             )
         })
-        .filter(|f| clock != Clock::Pts || s.presentation().has_display(f.id) != Some(false))
+        .filter(|f| clock != Clock::Pts || has_presentation_sample(s, f))
         .filter_map(|f| Some((clock.read(s, f)?.abs_diff(time.0), f)))
         .min_by_key(|p| p.0)
         .map(|p| p.1)
@@ -272,17 +300,46 @@ pub struct Page {
 
 impl Page {
     pub fn collect(&self, rows: impl IntoIterator<Item = Value>) -> Value {
-        self.project(rows, std::convert::identity)
+        self.collect_with(rows, std::convert::identity)
     }
 
-    /// Run the projection only for returned rows, never for the skipped
-    /// prefix or the extra item used to detect a following page.
-    pub fn project<T>(
+    /// Project only rows in this page. Skipped rows and the lookahead do
+    /// not contribute to page-local evidence or diagnostics.
+    pub fn collect_with<T>(
         &self,
         rows: impl IntoIterator<Item = T>,
         project: impl FnMut(T) -> Value,
     ) -> Value {
-        let mut iter = rows.into_iter().skip(self.cursor);
+        self.project(rows.into_iter().skip(self.cursor), project)
+    }
+
+    /// Each group carries its exact length. Skip entire groups before
+    /// enumerating rows, even when many groups share the same backing data.
+    pub fn collect_grouped<T, I: Iterator<Item = T>>(
+        &self,
+        groups: impl IntoIterator<Item = (usize, I)>,
+        project: impl FnMut(T) -> Value,
+    ) -> Value {
+        let mut skip = self.cursor;
+        let rows = groups
+            .into_iter()
+            .filter_map(move |(count, rows)| {
+                if skip >= count {
+                    skip -= count;
+                    None
+                } else {
+                    Some(rows.skip(std::mem::take(&mut skip)))
+                }
+            })
+            .flatten();
+        self.project(rows, project)
+    }
+
+    fn project<T>(
+        &self,
+        mut iter: impl Iterator<Item = T>,
+        project: impl FnMut(T) -> Value,
+    ) -> Value {
         let rows = iter
             .by_ref()
             .take(self.limit as usize)

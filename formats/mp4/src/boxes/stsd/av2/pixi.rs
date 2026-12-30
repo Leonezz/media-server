@@ -2,7 +2,12 @@
 //! referenced MPEG proposal puts *all* depths before the channel records.
 
 use bytes::Buf;
-use codec_av2::seq::{Av2BitDepth, Av2ChromaFormat, Av2SequenceHeaderPrefix};
+use codec_av2::{
+    assembly::{Av2CodedFrame, Av2TemporalUnit},
+    content::Av2ChromaPosition,
+    lcr::{Av2LcrAuxiliaryType, Av2LcrLayerType},
+    seq::{Av2BitDepth, Av2ChromaFormat, Av2SequenceHeaderPrefix},
+};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, WireDecode,
     WireEncode, WireInspect, WireSchema,
@@ -67,7 +72,7 @@ impl PixelChannelId {
         Self::FourthColour,
     ];
 
-    fn is_colour(self) -> bool {
+    pub(crate) fn is_colour(self) -> bool {
         matches!(
             self,
             Self::FirstColour | Self::SecondColour | Self::ThirdColour | Self::FourthColour
@@ -122,6 +127,54 @@ impl PixelSubsampling {
     const FULL: u8 = 0;
     const YUV422: u8 = 1;
     const YUV420: u8 = 2;
+
+    /// MPEG w25891 Table XX2 and AV2 §6.14 use the same six offsets for
+    /// 4:2:0. Only the two horizontal positions have AV2 codes for 4:2:2.
+    pub fn for_av2_chroma(
+        format: Av2ChromaFormat,
+        position: Av2ChromaPosition,
+    ) -> Mp4FormatResult<Self> {
+        use Av2ChromaPosition::{Center, Left, Unspecified};
+        let subsampling_type = match (format, position) {
+            (Av2ChromaFormat::Yuv422, Left | Center) => Self::YUV422,
+            (Av2ChromaFormat::Yuv420, p) if p != Unspecified => Self::YUV420,
+            _ => {
+                return Err(invalid(
+                    "subsampling_location",
+                    "AV2 chroma location does not apply to this sampling grid",
+                ));
+            }
+        };
+        Ok(Self {
+            subsampling_type,
+            subsampling_location: position.as_u8(),
+        })
+    }
+
+    /// MPEG w25891 Table XX2 maps all six defined positions of type 0
+    /// to the same (0, 0) offset. Reserved positions do not establish a grid.
+    pub fn is_full_resolution(self) -> bool {
+        self.subsampling_type == Self::FULL
+            && self.subsampling_location <= Av2ChromaPosition::Bottom.as_u8()
+    }
+
+    fn av2_chroma_position(self) -> Mp4FormatResult<Option<Av2ChromaPosition>> {
+        use Av2ChromaPosition::{Bottom, BottomLeft, Center, Left, Top, TopLeft};
+        if self.is_full_resolution() {
+            return Ok(None);
+        }
+        let pos = Av2ChromaPosition::try_from(self.subsampling_location).ok();
+        // The vertical location digits have no effect on the 4:2:2 grid.
+        match (self.subsampling_type, pos) {
+            (Self::YUV422, Some(Left | TopLeft | BottomLeft)) => Ok(Some(Left)),
+            (Self::YUV422, Some(Center | Top | Bottom)) => Ok(Some(Center)),
+            (Self::YUV420, Some(p)) if p != Av2ChromaPosition::Unspecified => Ok(Some(p)),
+            _ => Err(invalid(
+                "subsampling_location",
+                "no AV2 chroma location for this pixel grid",
+            )),
+        }
+    }
 }
 
 /// An AV2 channel always carries unsigned integers.
@@ -275,6 +328,83 @@ impl Av2PixelInformationBox {
         &self.channels
     }
 
+    /// Check only the physical (X, M) selected for this entry (§3.2.3).
+    /// The lowest layer present in a sparse TU can belong to another stream.
+    pub fn validate_direct(&self, unit: &Av2TemporalUnit, direct: (u8, u8)) -> Mp4FormatResult<()> {
+        for frame in unit.frames() {
+            let h = frame.header();
+            if (h.xlayer_id(), h.mlayer_id()) == direct {
+                self.validate_layer(frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Check the declarations actually selected by this picture. An
+    /// absent embedded-layer description does not imply a texture layer
+    /// for AV2-ISOBMFF §3.2.3.2, which constrains signalled values.
+    pub fn validate_layer(&self, frame: &Av2CodedFrame) -> Mp4FormatResult<()> {
+        self.validate_sequence(&frame.config().syntax().prefix)?;
+        let Some(selection) = frame.layer_selection() else {
+            return Ok(());
+        };
+        for source in selection.local().into_iter().chain(selection.global()) {
+            let Some(layer) = source
+                .xlayer_info(frame.header().xlayer_id())
+                .and_then(|x| x.lcr_embedded_layer_info.as_ref())
+                .and_then(|layers| layers.layer(frame.header().mlayer_id()))
+            else {
+                continue;
+            };
+            for channel in &self.channels {
+                let expected = match channel.channel_idc {
+                    PixelChannelId::Alpha => Some(Av2LcrAuxiliaryType::Alpha),
+                    PixelChannelId::Depth => Some(Av2LcrAuxiliaryType::Depth),
+                    PixelChannelId::Unused | PixelChannelId::Unspecified => continue,
+                    _ => None,
+                };
+                let kind = if expected.is_some() {
+                    Av2LcrLayerType::Auxiliary
+                } else {
+                    Av2LcrLayerType::Texture
+                };
+                if layer.lcr_layer_type != kind || layer.lcr_auxiliary_type != expected {
+                    return Err(invalid(
+                        "channel_idc",
+                        "conflicts with the selected AV2 layer configuration",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve the single position that can be expressed by AV2 CI.
+    /// Inspection alone preserves distinct or reserved channel locations.
+    pub fn av2_chroma_position(&self) -> Mp4FormatResult<Option<Av2ChromaPosition>> {
+        let mut position = None;
+        for grid in self
+            .channels
+            .iter()
+            .filter_map(|channel| match channel.channel_idc {
+                PixelChannelId::SecondColour | PixelChannelId::ThirdColour => channel.subsampling,
+                _ => None,
+            })
+        {
+            let Some(next) = grid.av2_chroma_position()? else {
+                continue;
+            };
+            if position.is_some_and(|prior| prior != next) {
+                return Err(invalid(
+                    "subsampling_location",
+                    "AV2 requires the same position for both chroma channels",
+                ));
+            }
+            position = Some(next);
+        }
+        Ok(position)
+    }
+
     /// Check the sequence activated for the layer described by this box.
     /// The caller resolves that layer for in-band and multistream entries.
     pub fn validate_sequence(&self, seq: &Av2SequenceHeaderPrefix) -> Mp4FormatResult<()> {
@@ -299,6 +429,9 @@ impl Av2PixelInformationBox {
                         }
                     }
                 }
+                // In 4:0:0 the sole plane is always on the reference grid,
+                // regardless of its role. SubsamplingX/Y apply only to chroma.
+                _ if seq.chroma_format_idc == Av2ChromaFormat::Monochrome => PixelSubsampling::FULL,
                 _ => continue,
             };
             if channel
@@ -408,7 +541,9 @@ impl WireEncode for Av2PixelInformationBox {
 }
 
 impl Av2CodecConfiguration {
-    pub(in crate::boxes::stsd) fn check_pixi(
+    /// Validate the direct pixel and colour descriptions. When several
+    /// sequences are declared, also check the one selected by each sample.
+    pub fn check_pixi(
         &self,
         pixi: Option<&Av2PixelInformationBox>,
         ext: &VisualSampleExtensions,

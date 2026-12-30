@@ -3,7 +3,7 @@
 //! and access units to the Analyzer's existing codec providers.
 mod catalog;
 mod sample;
-pub use sample::requires_separate_alpha;
+pub(super) use sample::separate_alpha;
 pub(crate) use sample::video_framing;
 #[cfg(test)]
 mod tests;
@@ -223,7 +223,11 @@ pub(super) fn read(
         let sample = configs.matroska.sample(id)?;
         Some(super::RecordMetadata {
             sample: true,
-            suppress_output: sample.suppress_output,
+            output: if sample.suppress_output {
+                super::RecordOutput::Suppress
+            } else {
+                super::RecordOutput::Unchanged
+            },
             ..Default::default()
         })
     });

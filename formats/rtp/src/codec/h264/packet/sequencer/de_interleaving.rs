@@ -1,6 +1,6 @@
 use super::RtpH264BufferItem;
 use crate::{
-    codec::h264::{paramters::rfc6184::RtpH264Fmtp, util::don_diff},
+    codec::{don::don_diff, h264::paramters::rfc6184::RtpH264Fmtp},
     errors::RtpError,
 };
 use std::{

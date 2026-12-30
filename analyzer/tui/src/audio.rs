@@ -204,7 +204,7 @@ impl Audio {
             session_id: tab.id,
             decode_gen: tab.decode_gen,
             frame_id,
-            action: tab.decode_action,
+            selection: tab.decode_selection,
             mode: DecodeMode::Audio,
         };
         let owner = (tab.session.source_id, key);

@@ -5,7 +5,7 @@ mod transfer;
 
 use analyzer_core::VideoColor;
 
-use crate::YuvMatrix;
+use crate::{PlaneLayout, YuvMatrix};
 
 /// The transfer and gamut work following the YCbCr to RGB matrix.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -43,15 +43,25 @@ pub enum DefaultMatrix {
 pub struct ColorConversion {
     coded: VideoColor,
     container: Option<VideoColor>,
-    default_matrix: DefaultMatrix,
+    // No matrix can turn a mixture of colour and unrelated channels into RGB.
+    default_matrix: Option<DefaultMatrix>,
 }
 
 impl ColorConversion {
     pub fn new(coded: VideoColor, default_matrix: DefaultMatrix) -> Self {
         Self {
             coded,
-            default_matrix,
+            default_matrix: Some(default_matrix),
             container: None,
+        }
+    }
+
+    /// Preserve both signals for inspection without assuming a colour layout.
+    pub fn components_only(coded: VideoColor) -> Self {
+        Self {
+            coded,
+            container: None,
+            default_matrix: None,
         }
     }
 
@@ -97,14 +107,14 @@ impl ColorConversion {
             || a.full_range.zip(b.full_range).is_some_and(|(x, y)| x != y)
     }
 
-    pub fn matrix(self) -> YuvMatrix {
+    pub fn matrix(self) -> Option<YuvMatrix> {
         self.matrix_with_default_range(false)
     }
 
     /// The surface format may supply a range when neither input did.
-    pub fn matrix_with_default_range(self, full: bool) -> YuvMatrix {
+    pub fn matrix_with_default_range(self, full: bool) -> Option<YuvMatrix> {
         let signal = self.effective();
-        let default = match self.default_matrix {
+        let default = match self.default_matrix? {
             DefaultMatrix::Bt601 => 6,
             DefaultMatrix::Bt709 => 1,
         };
@@ -113,15 +123,27 @@ impl ColorConversion {
             .filter(|&id| id != 2)
             .and_then(|v| u8::try_from(v).ok())
             .unwrap_or(default);
-        YuvMatrix::from_cicp(code, signal.full_range.unwrap_or(full))
+        Some(YuvMatrix::from_cicp(
+            code,
+            signal.full_range.unwrap_or(full),
+        ))
     }
 
-    pub fn mapping(self) -> DisplayMapping {
+    /// Mapping available without seeing decoded planes. A bounded frame
+    /// can additionally identify studio-swing sRGB on physical GBR planes.
+    pub fn mapping(self) -> Option<DisplayMapping> {
+        self.default_matrix.map(|_| self.signal_mapping())
+    }
+
+    fn signal_mapping(self) -> DisplayMapping {
         let v = self.effective();
         // H.273 tables 2–4. In particular, BT.2020 constant luminance
         // and ICtCp cannot be expanded by the non-constant-luminance matrix.
         let known = match v.matrix {
-            Some(0) => v.full_range == Some(true),
+            // A studio identity signal needs matching unsubsampled RGB
+            // planes. Unbound conversions must not assume that layout.
+            Some(0) if v.full_range != Some(true) => return DisplayMapping::Approximate,
+            Some(0) => true,
             Some(1 | 5 | 6 | 7 | 9) => true,
             None | Some(2) => false,
             _ => return DisplayMapping::Approximate,
@@ -138,15 +160,53 @@ impl ColorConversion {
         }
     }
 
-    pub(crate) fn renderer(self, depth: u8) -> Renderer {
-        self.renderer_with_default_range(depth, false)
-    }
-
-    pub(crate) fn renderer_with_default_range(self, depth: u8, full: bool) -> Renderer {
-        let matrix = self.matrix_with_default_range(full);
-        Renderer {
+    pub(crate) fn for_planes(
+        self,
+        layout: PlaneLayout,
+        depth: u8,
+        full: Option<bool>,
+    ) -> Option<DisplayColor> {
+        let matrix = self.matrix_with_default_range(full.unwrap_or(false))?;
+        if matrix == YuvMatrix::IdentityLimited {
+            // H.273 table 4 also permits YZX. Limit the new studio path to
+            // explicitly signalled sRGB and three equal-depth full grids.
+            if layout == PlaneLayout::Yuv444
+                && (8..=16).contains(&depth)
+                && self.effective() == VideoColor::new(1, 13, 0, false)
+                && !self.conflicting()
+            {
+                return Some(DisplayColor {
+                    matrix,
+                    mapping: DisplayMapping::Matrix,
+                    depth,
+                });
+            }
+            return Some(DisplayColor {
+                matrix: YuvMatrix::Bt601,
+                mapping: DisplayMapping::Approximate,
+                depth,
+            });
+        }
+        Some(DisplayColor {
             matrix,
-            transform: transfer::Transform::new(self.mapping(), matrix, depth),
+            mapping: self.signal_mapping(),
+            depth,
+        })
+    }
+}
+
+pub(crate) struct DisplayColor {
+    pub matrix: YuvMatrix,
+    pub mapping: DisplayMapping,
+    depth: u8,
+}
+
+impl DisplayColor {
+    pub(crate) fn renderer(self) -> Renderer {
+        let depth = self.depth;
+        Renderer {
+            matrix: self.matrix,
+            transform: transfer::Transform::new(self.mapping, self.matrix, depth),
             depth,
         }
     }
@@ -179,9 +239,9 @@ mod tests {
     #[test]
     fn do_not_infer_hdr_from_resolution_bit_depth_or_a_matrix() {
         let unknown = ColorConversion::new(VideoColor::default(), DefaultMatrix::Bt709);
-        assert_eq!(unknown.matrix(), YuvMatrix::Bt709);
+        assert_eq!(unknown.matrix().unwrap(), YuvMatrix::Bt709);
         assert_eq!(unknown.effective(), VideoColor::default());
-        assert_eq!(unknown.mapping(), DisplayMapping::Matrix);
+        assert_eq!(unknown.mapping().unwrap(), DisplayMapping::Matrix);
         for signal in [
             color(9, 2, 9, false),
             color(9, 16, 2, false),
@@ -193,7 +253,11 @@ mod tests {
             color(9, 16, 265, false),
             color(265, 16, 9, false),
         ] {
-            assert_eq!(signal.mapping(), DisplayMapping::Approximate, "{signal:?}");
+            assert_eq!(
+                signal.mapping().unwrap(),
+                DisplayMapping::Approximate,
+                "{signal:?}"
+            );
         }
     }
 
@@ -203,12 +267,58 @@ mod tests {
         let first = coded.with_container(Some(VideoColor::new(2, 16, 2, true)));
         assert!(first.conflicting());
         assert_eq!(first.effective(), VideoColor::new(9, 16, 9, false));
-        assert_eq!(first.matrix(), YuvMatrix::Bt2020);
+        assert_eq!(first.matrix().unwrap(), YuvMatrix::Bt2020);
         let next = first.with_container(Some(VideoColor::new(9, 18, 9, false)));
         assert!(!next.conflicting());
-        assert_eq!(next.mapping(), DisplayMapping::Bt2020Hlg);
-        assert_eq!(first.mapping(), DisplayMapping::Bt2020Pq);
+        assert_eq!(next.mapping().unwrap(), DisplayMapping::Bt2020Hlg);
+        assert_eq!(first.mapping().unwrap(), DisplayMapping::Bt2020Pq);
         assert_eq!(next.with_container(None), coded);
+    }
+
+    #[test]
+    fn studio_identity_requires_full_grids_and_an_unambiguous_srgb_signal() {
+        let srgb = VideoColor::new(1, 13, 0, false);
+        let studio = color(1, 13, 0, false);
+        let from_container = ColorConversion::new(VideoColor::default(), DefaultMatrix::Bt709)
+            .with_container(Some(srgb));
+        for signal in [studio, from_container] {
+            assert_eq!(signal.mapping().unwrap(), DisplayMapping::Approximate);
+            for depth in [8, 10, 12, 16] {
+                let plan = signal.for_planes(PlaneLayout::Yuv444, depth, None).unwrap();
+                assert_eq!(plan.mapping, DisplayMapping::Matrix);
+                assert_eq!(plan.matrix, YuvMatrix::IdentityLimited);
+                assert!(!plan.matrix.full_range());
+                let rgb = plan.renderer();
+                let step = 1 << (depth - 8);
+                assert_eq!(rgb.rgb([16 * step, 235 * step, 100 * step]), (98, 0, 255));
+            }
+            for layout in [
+                PlaneLayout::Monochrome,
+                PlaneLayout::Yuv420,
+                PlaneLayout::Yuv422,
+                PlaneLayout::Yuv440,
+            ] {
+                let plan = signal.for_planes(layout, 10, None).unwrap();
+                assert_eq!(plan.mapping, DisplayMapping::Approximate);
+                assert!(!plan.matrix.is_identity());
+            }
+        }
+        for signal in [
+            studio.with_container(Some(VideoColor::new(1, 13, 0, true))),
+            ColorConversion::new(
+                VideoColor {
+                    full_range: None,
+                    ..srgb
+                },
+                DefaultMatrix::Bt709,
+            ),
+            color(10, 17, 0, false), // YZX
+            color(9, 16, 0, false),
+        ] {
+            let plan = signal.for_planes(PlaneLayout::Yuv444, 10, None).unwrap();
+            assert_eq!(plan.mapping, DisplayMapping::Approximate);
+            assert!(!plan.matrix.is_identity());
+        }
     }
 
     #[test]
@@ -216,15 +326,24 @@ mod tests {
         for depth in 8..=16 {
             let max = u16::MAX >> (16 - depth);
             let center = 1u16 << (depth - 1);
-            let rgb = color(12, 13, 0, true).renderer(depth);
+            let rgb = color(12, 13, 0, true)
+                .for_planes(PlaneLayout::Yuv444, depth, None)
+                .unwrap()
+                .renderer();
             assert_eq!(rgb.rgb([0, 0, max]), (255, 0, 0));
             assert_eq!(rgb.rgb([max, 0, 0]), (0, 255, 0));
             assert_eq!(rgb.rgb([0, max, 0]), (0, 0, 255));
             for tr in [16, 18] {
-                let full = color(9, tr, 9, true).renderer(depth);
+                let full = color(9, tr, 9, true)
+                    .for_planes(PlaneLayout::Yuv444, depth, None)
+                    .unwrap()
+                    .renderer();
                 assert_eq!(full.rgb([0, center, center]), (0, 0, 0));
                 assert_eq!(full.rgb([max, center, center]), (255, 255, 255));
-                let limited = color(9, tr, 9, false).renderer(depth);
+                let limited = color(9, tr, 9, false)
+                    .for_planes(PlaneLayout::Yuv444, depth, None)
+                    .unwrap()
+                    .renderer();
                 let step = 1u16 << (depth - 8);
                 assert_eq!(limited.rgb([16 * step, center, center]), (0, 0, 0));
                 assert_eq!(limited.rgb([235 * step, center, center]), (255, 255, 255));

@@ -1,12 +1,19 @@
+mod av2;
 pub(crate) mod boxes;
 mod file;
 mod fragment;
 mod timing;
 mod tracks;
+mod visual;
 
+pub use av2::{
+    Av2AlphaEntry, Av2FileRemuxEntry, Av2FileValidator, Av2PairSample, Av2PairValidator,
+    Av2RemuxClock, Av2RemuxEntry, Av2VideoValidator,
+};
 pub use boxes::{encode_isoff_styp_box, encode_styp_box};
-pub use file::{Mp4Muxer, RemuxSample};
+pub use file::{Mp4Muxer, RemuxSample, VideoPresentation};
 pub(crate) use fragment::{Boundary, FragmentMux, InitKind, PreparedInit};
+pub use timing::{RemuxAudioStart, VideoClipTiming, VideoSourceClock};
 pub(crate) use tracks::{Input, PendingSample, Track, TrackSelection};
 
 use std::{
@@ -24,7 +31,7 @@ use codec_common::{
 use codec_mp3::Mp3Frame;
 use codec_opus::access_unit::OpusAccessUnit;
 use media_core::MediaFrame;
-use mp4_formats::boxes::SampleEntry;
+use mp4_formats::boxes::{Av2SampleEntryKind, SampleEntry};
 use wire_codec::{ByteWriter, NaluPackaging, WireDecode, WireEncodeWith};
 
 use crate::{
@@ -229,16 +236,7 @@ impl MuxAudioConfig {
 
     /// Trim encoder padding without interpreting a timestamp gap as a longer packet.
     fn sample_ticks(&self, info: &AudioFrameInfo, packet: u32) -> u32 {
-        // ETSI TS 102 366 F.2 requires a complete sample_delta. Presentation
-        // trimming is independent of the coded audio duration.
-        if self.codec == AudioCodecCommon::EAC3 {
-            return packet;
-        }
-        let packet = packet.max(1);
-        info.duration_nano.map_or(packet, |duration| {
-            timing::rescale_ns_to_ticks(duration.get(), self.timescale.get())
-                .clamp(1, u64::from(packet)) as u32
-        })
+        timing::audio_sample_ticks(self.codec, self.timescale, info.duration_nano, packet)
     }
 }
 
@@ -267,6 +265,14 @@ pub fn audio_sample_duration_ns(
     ))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum BufferedDuration {
+    /// Only the last sample of a continuous run can use this hint.
+    Video(Option<timing::VideoDuration>),
+    /// An audio packet occupies its native ticks even with lookahead.
+    Audio(u32),
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BufferedSample {
     pub(crate) ingested_at: std::time::Instant,
@@ -276,14 +282,56 @@ pub(crate) struct BufferedSample {
     pub(crate) is_sync: bool,
     /// A missing interval cannot be expressed by stretching the previous trun.
     pub(crate) gap_before: bool,
-    pub(crate) intrinsic_duration_ticks: Option<u32>,
+    duration: BufferedDuration,
     pub(crate) payload: Bytes,
 }
 
-impl BufferedSample {
-    #[inline]
-    pub(crate) fn video_cts_ticks(&self) -> i64 {
-        timing::rescale_signed_ns_to_ticks(self.pts_ns - i128::from(self.dts_ns), VIDEO_TIMESCALE)
+/// AV2-ISOBMFF §2.1. Preserve the presentation instant of each TU on
+/// the same grid as its decode timestamp, including across fragment cuts.
+/// Other codecs retain their existing relative-offset convention.
+#[derive(Clone, Copy)]
+enum VideoComposition {
+    Av2 { origin_ns: u64 },
+    Relative,
+}
+
+impl VideoComposition {
+    fn new(codec: VideoCodecCommon, origin_ns: u64) -> Self {
+        match codec {
+            VideoCodecCommon::AV2 => Self::Av2 { origin_ns },
+            _ => Self::Relative,
+        }
+    }
+
+    fn offset(self, dts_ns: u64, pts_ns: i128) -> i64 {
+        let tick = |ns| timing::rescale_signed_ns_to_ticks(ns, VIDEO_TIMESCALE);
+        let dts_ns = i128::from(dts_ns);
+        match self {
+            Self::Av2 { origin_ns } => {
+                let origin = i128::from(origin_ns);
+                tick(pts_ns - origin) - tick(dts_ns - origin)
+            }
+            Self::Relative => tick(pts_ns - dts_ns),
+        }
+    }
+
+    fn checked_offset(self, dts_ns: u64, pts_ns: i128) -> Mp4AdapterResult<i64> {
+        let offset = self.offset(dts_ns, pts_ns);
+        // ISO/IEC 14496-12 §§8.6.1.1 and 8.8.8. Unlike ctts, a trun has
+        // no final shift that could move a visible TU off this marker.
+        if matches!(self, Self::Av2 { .. })
+            && offset == crate::timeline::VideoEdit::NON_OUTPUT_OFFSET
+        {
+            return Err(Mp4AdapterError::InvalidFragment(
+                "AV2 output would use the trun non-output marker".into(),
+            ));
+        }
+        if !(i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&offset) {
+            return Err(Mp4AdapterError::InvalidFragment(format!(
+                "video composition offset {offset} does not fit ISO BMFF trun"
+            )));
+        }
+        Ok(offset)
     }
 }
 
@@ -323,6 +371,12 @@ pub struct Fmp4Muxer<W: Write> {
 
 impl<W: Write> Fmp4Muxer<W> {
     pub fn new(writer: W, config: Fmp4MuxConfig) -> Self {
+        Self::new_with_av2_entry(writer, config, Av2SampleEntryKind::Av02)
+    }
+
+    /// Select the AV2-ISOBMFF draft binding for fragmented file output.
+    /// Live and CMAF muxers negotiate their profiles independently.
+    pub fn new_with_av2_entry(writer: W, config: Fmp4MuxConfig, kind: Av2SampleEntryKind) -> Self {
         Self {
             writer,
             config,
@@ -331,7 +385,7 @@ impl<W: Write> Fmp4Muxer<W> {
                     expect_audio: false,
                 },
                 config.max_fragment_bytes,
-                InitKind::Fmp4,
+                InitKind::Fmp4(kind),
             ),
         }
     }
