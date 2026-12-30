@@ -219,6 +219,60 @@ fn coupling_changes_predict_from_the_transmitted_indices() {
 }
 
 #[test]
+fn coupled_prediction_checks_the_reconstructed_balance_domain() {
+    // Right indices inherited across a coupling change need not be
+    // representable on the balance grid. Doubling only the zero delta
+    // cannot restore an odd reference to that grid.
+    let pair = &[0x1b, 0x10, 0x20, 0x59, 0];
+    let delta = Bytes::from_static(&[
+        0, 0, 0, 0, 0, 0x08, 0x3c, 0, 0, 0, 0, 0x03, 0, 0x01, 0x80, 0,
+    ]);
+    for (first, kind, value) in [
+        (
+            [
+                0x80, 0, 0, 0, 0, 0x01, 0, 0, 0, 0x08, 0, 0, 0x32, 0, 0x02, 0x83, 0x06, 0, 0x03, 0,
+                0,
+            ]
+            .as_slice(),
+            SbrScaleKind::Envelope,
+            25,
+        ),
+        (
+            &[
+                0x80, 0, 0, 0, 0, 0x01, 0, 0, 0, 0x08, 0, 0, 0x30, 0, 0x02, 0x83, 0x46, 0, 0x03, 0,
+                0,
+            ],
+            SbrScaleKind::Noise,
+            13,
+        ),
+    ] {
+        let mut d = decoder(pair);
+        let mut reference = decoder(pair);
+        assert_eq!(decode(&mut d, first), decode(&mut reference, first));
+        assert!(matches!(
+            d.decode_pcm(delta.clone()),
+            Err(DecodeError::SbrScale {channel:1, row:0, band:0, kind:k, value:v, ..})
+                if k == kind && v == value
+        ));
+        assert_eq!(decode(&mut d, first), decode(&mut reference, first));
+    }
+    // An absolute noise balance above 24 has a different upper bound
+    // from an envelope balance even when both fit their start fields.
+    let large_noise = Bytes::from_static(&[
+        0x80, 0, 0, 0, 0, 0x01, 0x80, 0x01, 0, 0, 0x0a, 0x06, 0, 0x68, 0xc0, 0, 0x60, 0, 0,
+    ]);
+    assert!(matches!(
+        decoder(pair).decode(large_noise),
+        Err(DecodeError::SbrScale {
+            kind: SbrScaleKind::Noise,
+            channel: 1,
+            value: 26,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn an_invalid_scale_cannot_commit_a_new_core_or_change_the_qmf_state() {
     let mut d = decoder(CONFIG);
     let mut reference = decoder(CONFIG);

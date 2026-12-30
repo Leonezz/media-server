@@ -122,6 +122,28 @@ fn fixed_grids_use_the_asc_without_a_fill_header_or_a_doubled_transform() {
 }
 
 #[test]
+fn explicit_ld_amplitude_changes_reuse_the_transmitted_index() {
+    // With FIXFIX-1 ELD signals the step, unlike the GA override. FDK
+    // AAC 2.0.3 gives identical PCM for these time deltas and absolute
+    // index 16 on both sides of each change. Rescaling to 32 differs.
+    let mut delta = decoder(MONO);
+    let mut absolute = decoder(MONO);
+    let coarse = Bytes::from_static(&[0xa0, 0x14, 0x0a, 0x06, 0x02, 0, 0x01, 0xb5, 0x98]);
+    let fine = Bytes::from_static(&[0xa0, 0x14, 0x0a, 0x02, 0x01, 0, 0, 0, 0x6d, 0x66]);
+    let time_fine = Bytes::from_static(&[0xa0, 0x14, 0x0a, 0x03, 0, 0, 0, 0x0d, 0xac, 0xc0]);
+    let time_coarse = Bytes::from_static(&[0xa0, 0x14, 0x0a, 0x07, 0, 0, 0x36, 0xb3, 0]);
+    for (packet, reference) in [
+        (coarse.clone(), coarse.clone()),
+        (time_fine, fine),
+        (time_coarse, coarse),
+    ] {
+        let decoded = delta.decode_inspected(packet).unwrap();
+        assert_eq!(decoded.pcm, absolute.decode_pcm(reference).unwrap());
+        assert!(decoded.tree.unwrap().diagnostics.is_empty());
+    }
+}
+
+#[test]
 fn aacf_in_band_header_then_coupled_grid_reuse_the_same_physical_bits() {
     let asc = AudioSpecificConfig::parse(&[0xf8, 0xe6, 0x41, 0x34, 0xe0, 0]).unwrap();
     let mut stream = Decoder::try_new(&asc).unwrap();

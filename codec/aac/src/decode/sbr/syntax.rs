@@ -280,7 +280,8 @@ fn read_payload(
     for (i, ch) in channels.iter().enumerate() {
         // Keep the cold missing-header diagnosis. With a reference,
         // a new SBR header starts frequency prediction anew. LD grids
-        // have a separate amplitude syntax from the FIXFIX exception.
+        // explicitly signal the step and retain the quantized index
+        // across changes (see the paired ELD vectors).
         let prior = previous(i);
         let start = DifferentialStart::explicit(
             header == SbrHeaderSource::InBand && prior.is_some(),

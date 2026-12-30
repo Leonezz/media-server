@@ -78,6 +78,9 @@ impl Coding {
 
     pub(super) fn resolve(&self, base: i16, coded: i16) -> Result<i16, i16> {
         // The start widths and centered codebooks bound the coded term.
+        // Check the reconstructed index as well. On a transition to
+        // coupling, the previous right channel can supply an odd base
+        // even though every transmitted balance step is doubled.
         let value = base + self.multiplier * coded;
         if (0..=self.max).contains(&value) && value % self.multiplier == 0 {
             Ok(value)
