@@ -328,6 +328,9 @@ fn segmented_decode_and_trace_share_pixels_references_and_fields() {
         let basic = Vp9Frame::inspect_slice(input);
         assert_eq!(basic.parsed.unwrap().header, frame.header);
         check_coverage(&basic.tree, input.len());
+        // Stateful inspection decodes the header and tiles hidden by the frame probe.
+        assert_eq!(basic.tree.coverage().opaque_ranges, 1);
+        assert_eq!(t.coverage().opaque_ranges, 0);
         for path in ["header_bits.frame_marker", "coded_frame"] {
             let shallow = basic.tree.find_by_path(path).unwrap();
             let deep = t.find_by_path(path).unwrap();
@@ -458,6 +461,14 @@ fn every_prefix_has_the_same_error_and_committed_cursor() {
         );
         assert_eq!(suffix, left, "length {n}");
         assert_eq!(symbols.tree.nodes, b.tree.nodes, "length {n}");
+        for node in b
+            .tree
+            .nodes
+            .iter()
+            .filter(|node| node.status == NodeStatus::Truncated)
+        {
+            assert!(node.value_info().is_none(), "{} at length {n}", node.name());
+        }
         assert_eq!(
             symbols.parsed.as_ref().err().map(std::mem::discriminant),
             b.parsed.as_ref().err().map(std::mem::discriminant),
@@ -750,6 +761,39 @@ fn point_capture_keeps_only_the_requested_transform_and_preserves_all_tiles() {
 }
 
 #[test]
+fn raw_vp9_codes_stay_distinct_from_derived_modes() {
+    let f = Syntax::F;
+    let frame = f
+        .raw_interpolation_filter
+        .descriptor()
+        .semantics
+        .values
+        .unwrap();
+    let block = f.interp_filter.descriptor().semantics.values.unwrap();
+    assert_eq!(frame.lookup(0).unwrap().label, "EIGHTTAP_SMOOTH");
+    assert_eq!(block.lookup(0).unwrap().label, "EIGHTTAP");
+    assert_eq!(
+        frame.lookup(1).unwrap().label,
+        block.lookup(0).unwrap().label
+    );
+    assert_eq!(
+        frame.lookup(0).unwrap().label,
+        block.lookup(1).unwrap().label
+    );
+    assert!(frame.lookup(4).is_none());
+    let transform = f.tx_mode.descriptor().semantics.values.unwrap();
+    assert_eq!(transform.lookup(3).unwrap().label, "Extended");
+    assert!(transform.lookup(4).is_none());
+    let compound = f.comp_mode.descriptor().semantics.values.unwrap();
+    assert_eq!(compound.lookup(1).unwrap().label, "COMPOUND_REFERENCE");
+    assert!(compound.lookup(2).is_none());
+    assert_eq!(
+        f.comp_ref.descriptor().semantics.domain,
+        Some(wire_codec::ValueDomain::Contextual)
+    );
+}
+
+#[test]
 fn decoded_vp9_syntax_report_exposes_fine_grained_clauses_and_locations() {
     let mut decoder = Decoder::new();
     let key_report = Decoded::inspect_slice_with(KEY, request(&mut decoder, 0, &mut || false));
@@ -771,6 +815,10 @@ fn decoded_vp9_syntax_report_exposes_fine_grained_clauses_and_locations() {
         .unwrap();
     assert_eq!(token.value, SyntaxValue::UInt(10));
     assert_eq!(kt.node_at_bit(BitPos::new(21, 2)), BitHit::Node(token.id));
+    assert_eq!(token.value_info().unwrap().label, "DCT_VAL_CAT6");
+    let tokens = token.desc.semantics.values.unwrap();
+    assert_eq!(tokens.lookup(0).unwrap().label, "ZERO_TOKEN");
+    assert!(tokens.lookup(11).is_none());
     let token_refs: Vec<_> = token.semantics().refs().map(|r| r.citation()).collect();
     assert!(token_refs.iter().any(|c| c == "VP9 §6.4.24"));
     assert!(token_refs.iter().any(|c| c == "VP9 §7.4"));
@@ -783,6 +831,16 @@ fn decoded_vp9_syntax_report_exposes_fine_grained_clauses_and_locations() {
     assert_eq!(
         it.node_at_bit(inter_mode.span.start),
         BitHit::Node(inter_mode.id)
+    );
+    assert_eq!(inter_mode.value_info().unwrap().label, "NEARESTMV");
+    assert!(
+        inter_mode
+            .desc
+            .semantics
+            .values
+            .unwrap()
+            .lookup(10)
+            .is_none()
     );
     let mode_refs: Vec<_> = inter_mode
         .semantics()

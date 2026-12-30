@@ -339,8 +339,9 @@ impl From<VpChromaSubsampling> for u8 {
 )]
 #[wire_transient(
     codec_initialization_data_size,
+    domain = Fixed,
     unit = "bytes",
-    doc = "16-bit big-endian byte length of trailing codec initialization data.",
+    doc = "Codec initialization byte count, fixed to zero for VP8 and VP9.",
     note = "Must be 0 for VP8 and VP9."
 )]
 pub struct VpCodecConfigurationRecord {
@@ -374,6 +375,7 @@ pub struct VpCodecConfigurationRecord {
     pub chroma_subsampling: VpChromaSubsampling,
     /// 1-bit range flag selecting studio/limited swing (0) or full range (1).
     #[wire(
+        domain = Flag,
         rename = "videoFullRangeFlag",
         note = "0 for studio swing; 1 for full range."
     )]
@@ -730,19 +732,22 @@ impl InspectLabel for VpcCFlags {}
 )]
 #[wire_transient(
     version,
+    domain = Fixed,
     reference(spec = media_standards::ISO_14496_12_2026, clause = "4.2.2", role = syntax),
-    doc = "ISO-BMFF FullBox version byte.",
+    doc = "VPCodecConfigurationBox requires FullBox version 1.",
     note = "Must be 1 for VPCodecConfigurationBox version 1."
 )]
 pub struct VpcCFullBox {
-    /// 24-bit ISO-BMFF FullBox flags field.
+    /// The 24 FullBox flag bits are reserved as zero in version 1.
     #[wire(
+        domain = Reserved,
         hex,
         reference(spec = media_standards::ISO_14496_12_2026, clause = "4.2.2", role = syntax),
         note = "Must be 0 for vpcC version 1."
     )]
     pub flags: VpcCFlags,
     /// 8-byte VPCodecConfigurationRecord payload.
+    #[wire(domain = Structure)]
     pub record: VpCodecConfigurationRecord,
 }
 

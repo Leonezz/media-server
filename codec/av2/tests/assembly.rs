@@ -465,6 +465,17 @@ fn contextual_fields_cover_exact_bits_and_share_all_failure_paths() {
     let parsed = report.parsed.unwrap();
     assert_eq!(&parsed, assemble_fixture()[0].frames()[0].info());
     assert_eq!(parsed.tile_group_payload, Some(6..payload.len()));
+    let mode = report
+        .tree
+        .find_by_path("frame_header_info.key_frame_tail.tx_mode_select")
+        .unwrap();
+    assert_eq!(mode.value_info().unwrap().label, "TX_MODE_LARGEST");
+    let set = report
+        .tree
+        .find_by_path("frame_header_info.key_frame_tail.reduced_tx_set")
+        .unwrap();
+    assert_eq!(set.value_info().unwrap().label, "Full set");
+    assert!(set.desc.semantics.values.unwrap().lookup(4).is_none());
     assert_eq!(
         parsed
             .key_frame_tail

@@ -318,6 +318,7 @@ impl Vp8Clamping {
 )]
 #[wire_transient(
     start_code,
+    domain = Fixed,
     syntax = "9.1",
     constraint = "9.1",
     doc = "RFC 6386 3-byte keyframe sync code 0x9D 0x01 0x2A",
@@ -325,12 +326,14 @@ impl Vp8Clamping {
 )]
 #[wire_computed(
     display_dimensions,
+    domain = Text,
     semantics = "9.1",
-    doc = "Upscaled display width x height"
+    doc = "Upscaled display dimensions in pixels, formatted as width x height."
 )]
 pub struct Vp8KeyFrameHeader {
     /// Coded frame width in luma samples (14-bit non-zero unsigned integer).
     #[wire(
+        domain = Numeric,
         syntax = "9.1",
         unit = "px",
         constraint = "9.1",
@@ -342,6 +345,7 @@ pub struct Vp8KeyFrameHeader {
     pub horizontal_scale: Vp8UpscaleFactor,
     /// Coded frame height in luma samples (14-bit non-zero unsigned integer).
     #[wire(
+        domain = Numeric,
         syntax = "9.1",
         unit = "px",
         constraint = "9.1",
@@ -429,9 +433,11 @@ pub struct Vp8FrameHeader {
     #[wire(values = Vp8Version, constraint = "9.1", note = "Only versions 0..=3 are defined; 4..=7 are invalid.")]
     pub version: Vp8Version,
     /// 1-bit display flag: 1 displays the decoded frame, 0 keeps it hidden as a reference update.
+    #[wire(domain = Flag)]
     pub show_frame: bool,
     /// 19-bit byte length of Partition 0 (control and prediction header boolean stream).
     #[wire(
+        domain = Numeric,
         unit = "bytes",
         constraint = "9.1",
         note = "19-bit unsigned byte count (0..=524287)."
@@ -588,12 +594,14 @@ impl Vp8FrameHeader {
 #[wire(name = "vp8_frame", spec = media_standards::RFC6386, syntax = "9.1", syntax = "9.5", syntax = "19.1")]
 #[wire_transient(
     control_partition,
+    domain = Structure,
     syntax = "9.1",
     semantics = "9.2",
     doc = "First boolean-coded partition (Partition 0) carrying the compressed frame header and macroblock prediction records."
 )]
 #[wire_transient(
     token_partitions,
+    domain = Structure,
     syntax = "9.5",
     semantics = "13",
     doc = "Remaining DCT coefficient token partitions and optional 24-bit partition size table when multiple partitions are used."
@@ -602,7 +610,7 @@ pub struct Vp8Frame {
     #[wire(skip)]
     pub header: Vp8FrameHeader,
     /// Compressed partition bytes following the 3-byte interframe or 10-byte keyframe uncompressed header.
-    #[wire(rename = "compressed_partitions", syntax = "9.1", syntax = "9.5")]
+    #[wire(domain = Structure, rename = "compressed_partitions", syntax = "9.1", syntax = "9.5")]
     pub compressed_data: Bytes,
 }
 

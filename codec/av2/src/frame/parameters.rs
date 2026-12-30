@@ -11,13 +11,21 @@ use wire_codec::{BitCursor, WireSchema};
 
 const REFS_PER_FRAME: u8 = 7;
 
+wire_codec::value_table! {
+    PrimaryReference, "av2.primary_ref_frame", media_standards::AV2, "6.17.2",
+    [
+        (Range(0, REFS_PER_FRAME as u64 - 1), Assigned, "Reference index", "Index into the current frame's reference list, below NumTotalRefs."),
+        (Exact(REFS_PER_FRAME as u64), Assigned, "PRIMARY_REF_NONE", "No primary reference supplies the initial frame state."),
+    ]
+}
+
 /// Frame-local references and size. A selected reference slot is not proof that
 /// the slot contains a valid, decoded picture.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "frame_parameters", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
-#[wire_transient(signal_primary_ref_frame, doc = "Primary reference index follows.")]
-#[wire_transient(has_refresh_frame_flags, doc = "A short refresh index follows.")]
-#[wire_transient(num_total_refs, doc = "Length of the explicit reference list.")]
+#[wire_transient(signal_primary_ref_frame, domain = Flag, doc = "Primary reference index follows.")]
+#[wire_transient(has_refresh_frame_flags, domain = Flag, doc = "A short refresh index follows.")]
+#[wire_transient(num_total_refs, domain = Numeric, doc = "Length of the explicit reference list.")]
 #[wire_scope(reference, doc = "Explicit reference slot.")]
 #[wire_scope(
     size_reference,
@@ -25,34 +33,41 @@ const REFS_PER_FRAME: u8 = 7;
     doc = "One reference considered for image size."
 )]
 pub struct Av2FrameParameters {
-    /// Explicit primary reference index. Absent when chosen by the decoder.
+    /// Reference for the initial frame state. An explicit PRIMARY_REF_NONE differs from an omitted code.
+    #[wire(values = PrimaryReference)]
     pub primary_ref_frame: Option<u8>,
     /// Disable probability initialization from a previous frame.
+    #[wire(domain = Flag)]
     pub disable_cross_frame_cdf_init: Option<bool>,
-    /// Replace the default bridge refresh behaviour.
+    /// Signal a refresh mask instead of refreshing only the bridge source slot.
+    #[wire(domain = Flag)]
     pub bridge_frame_overwrite_flag: Option<bool>,
     /// Single reference slot to refresh with short refresh syntax.
+    #[wire(domain = Numeric)]
     pub frame_to_refresh: Option<u8>,
-    /// Full refresh mask when explicitly coded.
+    /// Each set bit i replaces reference slot i with the decoded frame.
+    #[wire(domain = Bitmask)]
     pub refresh_frame_flags: Option<u16>,
     /// Frame-level selection of explicit reference mapping.
+    #[wire(domain = Flag)]
     pub frame_explicit_ref_frame_map: Option<bool>,
     /// Explicitly indexed references in coding order, including the empty list.
+    #[wire(domain = Numeric)]
     pub ref_frame_idx: Option<Vec<u8>>,
-    /// Ordered selection bits up to and including the first match, if any.
-    #[wire(syntax = "5.18.4.3", semantics = "6.17.4.3")]
+    /// Use this reference's frame size when set. A clear bit continues the search.
+    #[wire(syntax = "5.18.4.3", semantics = "6.17.4.3", domain = Flag)]
     pub found_ref: Vec<bool>,
     /// Signalled frame width minus one, in luma samples.
-    #[wire(syntax = "5.18.4.1", semantics = "6.17.4.1")]
+    #[wire(syntax = "5.18.4.1", semantics = "6.17.4.1", domain = Numeric)]
     pub frame_width_minus_1: Option<u16>,
     /// Signalled frame height minus one, in luma samples.
-    #[wire(syntax = "5.18.4.1", semantics = "6.17.4.1")]
+    #[wire(syntax = "5.18.4.1", semantics = "6.17.4.1", domain = Numeric)]
     pub frame_height_minus_1: Option<u16>,
     /// Bridge width upper bound. Actual dimensions require the reference picture.
-    #[wire(syntax = "5.18.4.2", semantics = "6.17.4.2")]
+    #[wire(syntax = "5.18.4.2", semantics = "6.17.4.2", domain = Numeric)]
     pub bridge_frame_width_minus_1: Option<u16>,
     /// Bridge height upper bound.
-    #[wire(syntax = "5.18.4.2", semantics = "6.17.4.2")]
+    #[wire(syntax = "5.18.4.2", semantics = "6.17.4.2", domain = Numeric)]
     pub bridge_frame_height_minus_1: Option<u16>,
 }
 

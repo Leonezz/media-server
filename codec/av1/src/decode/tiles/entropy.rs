@@ -12,10 +12,12 @@ use super::{
 #[wire(spec = media_standards::AV1, syntax = "8.2")]
 #[wire_transient(
     trailing_one_bit,
+    domain = Fixed,
     doc = "Mandatory one bit marking the end of the arithmetic-coded tile data."
 )]
 #[wire_transient(
     padding_zero_bits,
+    domain = Reserved,
     doc = "Zero bits padding the rest of the tile buffer after the trailing stop bit."
 )]
 struct End;

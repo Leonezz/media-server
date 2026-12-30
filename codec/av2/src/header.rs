@@ -25,8 +25,10 @@ pub const GLOBAL_XLAYER_ID: u8 = (1 << XLAYER_BITS) - 1;
 #[wire(name = "obu_header_extension", spec = media_standards::AV2, syntax = "5.2.2", semantics = "6.2.2")]
 struct Extension {
     /// Embedded layer of this OBU.
+    #[wire(domain = Identifier)]
     obu_mlayer_id: u8,
-    /// Extended layer or GLOBAL_XLAYER_ID.
+    /// Extended layer identifier, with 31 applying to all extended layers.
+    #[wire(domain = Identifier)]
     obu_xlayer_id: u8,
 }
 
@@ -36,16 +38,18 @@ struct Extension {
 #[wire_scope(bits, doc = "First header byte, in MSB-first transmission order.")]
 #[wire_transient(
     obu_header_extension_flag,
-    doc = "Presence of an explicit second header byte."
+    domain = Flag,
+    doc = "Set for explicit embedded and extended layer IDs. Clear to infer both from the OBU type."
 )]
 pub struct Av2ObuHeader {
     /// Payload syntax selector from Table 6.1.
     #[wire(values = Av2ObuType)]
     pub obu_type: Av2ObuType,
     /// Temporal layer of this OBU.
+    #[wire(domain = Identifier)]
     obu_tlayer_id: u8,
     /// Optional embedded and extended layer identifiers.
-    #[wire(rename = "obu_header_extension")]
+    #[wire(rename = "obu_header_extension", domain = Structure)]
     extension: Option<Extension>,
 }
 

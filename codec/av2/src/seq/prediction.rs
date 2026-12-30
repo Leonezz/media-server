@@ -14,12 +14,16 @@ const MAX_REF_BV_STACK_SIZE: u32 = 4;
 #[inspect(table = "av2.enable_opfl_refine", spec = media_standards::AV2, clause = "6.4.6")]
 #[repr(u8)]
 pub enum Av2OpticalFlow {
+    /// Disable optical flow refinement throughout the sequence.
     #[inspect(label = "REFINE_NONE")]
     None = 0,
+    /// Signal the refinement choice for each eligible block.
     #[inspect(label = "REFINE_SWITCHABLE")]
     Switchable = 1,
+    /// Apply refinement to all eligible blocks without a per-block choice.
     #[inspect(label = "REFINE_ALL")]
     All = 2,
+    /// Select the refinement mode in each frame header.
     #[inspect(label = "REFINE_AUTO")]
     Auto = 3,
 }
@@ -52,81 +56,117 @@ impl From<Av2OpticalFlow> for u8 {
 )]
 #[wire_transient(
     explicit_num_ref_frames,
+    domain = Flag,
     doc = "Signals an explicit reference slot count."
 )]
 pub struct Av2SequenceInterConfig {
-    /// Sequence motion mode switches. Simple translation has no coded flag.
+    /// Enable the indexed motion mode. Simple translation has no coded flag.
+    #[wire(domain = Flag)]
     pub seq_enabled_motion_modes: [bool; MOTION_MODES],
     /// Allow individual frames to override the sequence motion modes.
+    #[wire(domain = Flag)]
     pub seq_frame_motion_modes_present_flag: bool,
     /// Allow six-parameter warp deltas.
+    #[wire(domain = Flag)]
     pub enable_six_param_warp_delta: bool,
     /// Allow masked compound prediction.
+    #[wire(domain = Flag)]
     pub enable_masked_compound: bool,
     /// Allow reference-frame motion vectors.
+    #[wire(domain = Flag)]
     pub enable_ref_frame_mvs: bool,
     /// Limit processing to one motion field.
+    #[wire(domain = Flag)]
     pub reduced_ref_frame_mvs_mode: bool,
     /// Width of order hints minus one, absent for a single picture.
+    #[wire(domain = Numeric)]
     pub order_hint_bits_minus_1: Option<u8>,
     /// Use a bank of previously observed motion vectors.
+    #[wire(domain = Flag)]
     pub enable_refmvbank: bool,
     /// Disable dynamic reference list reordering.
+    #[wire(domain = Flag)]
     pub disable_drl_reorder: bool,
-    /// Apply the constrained reordering mode.
+    /// Constrain DRL reordering when set, otherwise reorder unconditionally if enabled.
+    #[wire(domain = Flag)]
     pub constrain_drl_reorder: bool,
     /// Signal the reference mapping explicitly.
+    #[wire(domain = Flag)]
     pub explicit_ref_frame_map: bool,
     /// Explicit reference slot count minus one.
+    #[wire(domain = Numeric)]
     pub num_ref_frames_minus_1: Option<u8>,
     /// Width of a long-term reference identifier.
+    #[wire(domain = Numeric)]
     pub long_term_frame_id_bits: u8,
     /// Maximum DRL width for inter blocks minus one.
+    #[wire(domain = Numeric)]
     pub seq_max_drl_bits_minus_1: u8,
     /// Allow frame overrides of the inter DRL width.
+    #[wire(domain = Flag)]
     pub allow_frame_max_drl_bits: bool,
     /// Maximum DRL width for block vector prediction minus one.
+    #[wire(domain = Numeric)]
     pub seq_max_bvp_drl_bits_minus_1: u8,
     /// Allow frame overrides of the block-vector DRL width.
+    #[wire(domain = Flag)]
     pub allow_frame_max_bvp_drl_bits: bool,
     /// Reference count available to same-reference compound prediction.
+    #[wire(domain = Numeric)]
     pub num_same_ref_compound: u8,
     /// Allow temporal interpolated prediction (TIP).
+    #[wire(domain = Flag)]
     pub enable_tip: bool,
     /// Disallow a TIP frame as output.
+    #[wire(domain = Flag)]
     pub disable_tip_output: bool,
     /// Fill holes in the TIP motion field.
+    #[wire(domain = Flag)]
     pub enable_tip_hole_fill: bool,
     /// Enable motion vector trajectory analysis.
+    #[wire(domain = Flag)]
     pub enable_mv_traj: bool,
     /// Enable block-adaptive weighted prediction.
+    #[wire(domain = Flag)]
     pub enable_bawp: bool,
     /// Enable compound weighted prediction.
+    #[wire(domain = Flag)]
     pub enable_cwp: bool,
     /// Allow implicit mask blending.
+    #[wire(domain = Flag)]
     pub enable_imp_msk_bld: bool,
     /// Allow filtering within prediction units.
+    #[wire(domain = Flag)]
     pub enable_df_sub_pu: bool,
     /// Signal quantizer parameters for TIP output.
+    #[wire(domain = Flag)]
     pub enable_tip_explicit_qp: bool,
     /// Optical flow refinement selection from Table 6.5.
     #[wire(values = Av2OpticalFlow)]
     pub enable_opfl_refine: Av2OpticalFlow,
     /// Enable motion vector refinement.
+    #[wire(domain = Flag)]
     pub enable_refinemv: bool,
     /// Enable motion refinement for TIP.
+    #[wire(domain = Flag)]
     pub enable_tip_refinemv: bool,
-    /// Allow block reference updates.
+    /// Allow backwards reference updates on inter frames.
+    #[wire(domain = Flag)]
     pub enable_bru: bool,
     /// Enable adaptive motion vector difference coding.
+    #[wire(domain = Flag)]
     pub enable_adaptive_mvd: bool,
     /// Derive motion vector difference signs.
+    #[wire(domain = Flag)]
     pub enable_mvd_sign_derive: bool,
     /// Enable flexible motion vector resolution.
+    #[wire(domain = Flag)]
     pub enable_flex_mvres: bool,
     /// Enable global motion.
+    #[wire(domain = Flag)]
     pub enable_global_motion: bool,
     /// Allow abbreviated reference refresh signalling.
+    #[wire(domain = Flag)]
     pub enable_short_refresh_frame_flags: bool,
 }
 
@@ -261,16 +301,20 @@ impl Av2SequenceInterConfig {
 #[wire(name = "sequence_scc_config", spec = media_standards::AV2, syntax = "5.4.7", semantics = "6.4.7")]
 #[wire_transient(
     seq_choose_screen_content_tools,
+    domain = Flag,
     doc = "Delegate the screen-content choice to the frame."
 )]
 #[wire_transient(
     seq_choose_integer_mv,
+    domain = Flag,
     doc = "Delegate the integer motion vector choice to the frame."
 )]
 pub struct Av2SequenceSccConfig {
-    /// Forced screen content tool setting when present.
+    /// Allow screen-content tools when set, otherwise forbid them for the sequence.
+    #[wire(domain = Flag)]
     pub seq_force_screen_content_tools: Option<bool>,
-    /// Forced integer motion vector setting when present.
+    /// Require integer motion vectors when set, otherwise allow fractional precision.
+    #[wire(domain = Flag)]
     pub seq_force_integer_mv: Option<bool>,
 }
 
@@ -298,51 +342,80 @@ impl Av2SequenceSccConfig {
     }
 }
 
+wire_codec::value_table! {
+    CdfAveragingMode, "av2.avg_cdf_type", media_standards::AV2, "6.4.8",
+    [
+        (Exact(0), Assigned, "Reference frames", "Allow blending of CDFs saved with different reference frames."),
+        (Exact(1), Assigned, "Tiles", "Average CDFs across tiles in the frame."),
+    ]
+}
+
 /// Transform, quantization and entropy coding settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "sequence_transform_quant_entropy_config", spec = media_standards::AV2, syntax = "5.4.8", semantics = "6.4.8")]
 pub struct Av2SequenceTransformQuantEntropyConfig {
     /// Enable forward skip coding.
+    #[wire(domain = Flag)]
     pub enable_fsc: bool,
     /// Allow intra identity transforms.
+    #[wire(domain = Flag)]
     pub enable_idtx_intra: bool,
     /// Enable intra secondary transforms.
+    #[wire(domain = Flag)]
     pub enable_intra_ist: bool,
     /// Enable inter secondary transforms.
+    #[wire(domain = Flag)]
     pub enable_inter_ist: bool,
     /// Limit chroma to the DCT.
+    #[wire(domain = Flag)]
     pub enable_chroma_dctonly: bool,
     /// Enable directional transforms for inter prediction.
+    #[wire(domain = Flag)]
     pub enable_inter_ddt: bool,
     /// Use the reduced transform partition set.
+    #[wire(domain = Flag)]
     pub reduced_tx_part_set: bool,
     /// Enable cross-component transforms.
+    #[wire(domain = Flag)]
     pub enable_cctx: bool,
     /// Enable trellis-coded quantization.
+    #[wire(domain = Flag)]
     pub enable_tcq: bool,
     /// Allow per-frame selection of trellis-coded quantization.
+    #[wire(domain = Flag)]
     pub choose_tcq_per_frame: bool,
     /// Enable coefficient parity hiding.
+    #[wire(domain = Flag)]
     pub enable_parity_hiding: bool,
     /// Allow probability distribution averaging.
+    #[wire(domain = Flag)]
     pub enable_avg_cdf: bool,
-    /// Select the averaging type when averaging is active.
+    /// Source of probability distributions when CDF averaging is enabled.
+    #[wire(values = CdfAveragingMode)]
     pub avg_cdf_type: bool,
     /// Use independent U and V quantizer offsets.
+    #[wire(domain = Flag)]
     pub separate_uv_delta_q: bool,
     /// Use a common quantizer for AC and DC coefficients.
+    #[wire(domain = Flag)]
     pub equal_ac_dc_q: bool,
-    /// Raw five-bit luma DC quantizer offset.
+    /// Add DELTA_DCQUANT_MIN to this five-bit value for the base luma DC offset.
+    #[wire(domain = Numeric)]
     pub base_y_dc_delta_q: Option<u8>,
     /// Permit frame-level luma DC quantizer offsets.
+    #[wire(domain = Flag)]
     pub y_dc_delta_q_enabled: bool,
-    /// Raw five-bit chroma DC quantizer offset.
+    /// Add DELTA_DCQUANT_MIN to this five-bit value for the base chroma DC offset.
+    #[wire(domain = Numeric)]
     pub base_uv_dc_delta_q: Option<u8>,
     /// Permit frame-level chroma DC quantizer offsets.
+    #[wire(domain = Flag)]
     pub uv_dc_delta_q_enabled: bool,
-    /// Raw five-bit chroma AC quantizer offset.
+    /// Add DELTA_DCQUANT_MIN to this five-bit value for the base chroma AC offset.
+    #[wire(domain = Numeric)]
     pub base_uv_ac_delta_q: Option<u8>,
     /// Permit frame-level chroma AC quantizer offsets.
+    #[wire(domain = Flag)]
     pub uv_ac_delta_q_enabled: bool,
 }
 

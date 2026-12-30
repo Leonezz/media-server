@@ -16,6 +16,7 @@ use crate::{
 #[wire(spec=media_standards::AV1,syntax="5.8.3",semantics="6.7.3")]
 pub struct ContentLightLevel {
     #[wire(
+        domain = Numeric,
         unit = "cd/m²",
         syntax = "5.8.3",
         semantics = "6.7.3",
@@ -23,6 +24,7 @@ pub struct ContentLightLevel {
     )]
     pub max_cll: u16,
     #[wire(
+        domain = Numeric,
         unit = "cd/m²",
         syntax = "5.8.3",
         semantics = "6.7.3",
@@ -35,6 +37,7 @@ pub struct ContentLightLevel {
 #[wire(spec=media_standards::AV1,syntax="5.8.4",semantics="6.7.4")]
 pub struct Primary {
     #[wire(
+        domain = Numeric,
         unit = "1/65536",
         syntax = "5.8.4",
         semantics = "6.7.4",
@@ -42,6 +45,7 @@ pub struct Primary {
     )]
     pub primary_chromaticity_x: u16,
     #[wire(
+        domain = Numeric,
         unit = "1/65536",
         syntax = "5.8.4",
         semantics = "6.7.4",
@@ -56,6 +60,7 @@ pub struct Primary {
 #[wire(spec=media_standards::AV1,syntax="5.8.4",semantics="6.7.4")]
 pub struct MasteringDisplay {
     #[wire(
+        domain = Structure,
         rename = "primary",
         syntax = "5.8.4",
         semantics = "6.7.4",
@@ -63,6 +68,7 @@ pub struct MasteringDisplay {
     )]
     pub primaries: [Primary; 3],
     #[wire(
+        domain = Numeric,
         unit = "1/65536",
         syntax = "5.8.4",
         semantics = "6.7.4",
@@ -70,6 +76,7 @@ pub struct MasteringDisplay {
     )]
     pub white_point_chromaticity_x: u16,
     #[wire(
+        domain = Numeric,
         unit = "1/65536",
         syntax = "5.8.4",
         semantics = "6.7.4",
@@ -77,6 +84,7 @@ pub struct MasteringDisplay {
     )]
     pub white_point_chromaticity_y: u16,
     #[wire(
+        domain = Numeric,
         unit = "1/256 cd/m²",
         syntax = "5.8.4",
         semantics = "6.7.4",
@@ -84,6 +92,7 @@ pub struct MasteringDisplay {
     )]
     pub luminance_max: u32,
     #[wire(
+        domain = Numeric,
         unit = "1/16384 cd/m²",
         syntax = "5.8.4",
         semantics = "6.7.4",
@@ -193,13 +202,15 @@ impl From<u32> for MetadataType {
 )]
 #[wire_transient(
     trailing_one_bit,
+    domain = Fixed,
     direct_only,
     syntax = "5.3.4",
     semantics = "6.2.4",
-    doc = "One bit terminating the metadata payload."
+    doc = "Required one bit terminating the metadata payload."
 )]
 #[wire_transient(
     trailing_zero_bit,
+    domain = Reserved,
     direct_only,
     syntax = "5.3.4",
     semantics = "6.2.4",

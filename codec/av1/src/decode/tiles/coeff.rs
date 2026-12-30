@@ -13,82 +13,169 @@ use super::{
     tx_class,
 };
 
+// EOB is one past the last nonzero coefficient in scan order. The raw
+// arithmetic symbol selects a bucket before the extra bits are read.
+wire_codec::value_table! {
+    Eob1024, "av1.eob_pt_1024", media_standards::AV1, "5.11.39",
+    [
+        (Exact(0), Assigned, "EOB 1", "Only the first coefficient is nonzero."),
+        (Exact(1), Assigned, "EOB 2", "The second coefficient is the last nonzero one."),
+        (Exact(2), Assigned, "EOB 3-4", "Refine the end position with 1 extra bit."),
+        (Exact(3), Assigned, "EOB 5-8", "Refine the end position with 2 extra bits."),
+        (Exact(4), Assigned, "EOB 9-16", "Refine the end position with 3 extra bits."),
+        (Exact(5), Assigned, "EOB 17-32", "Refine the end position with 4 extra bits."),
+        (Exact(6), Assigned, "EOB 33-64", "Refine the end position with 5 extra bits."),
+        (Exact(7), Assigned, "EOB 65-128", "Refine the end position with 6 extra bits."),
+        (Exact(8), Assigned, "EOB 129-256", "Refine the end position with 7 extra bits."),
+        (Exact(9), Assigned, "EOB 257-512", "Refine the end position with 8 extra bits."),
+        (Exact(10), Assigned, "EOB 513-1024", "Refine the end position with 9 extra bits."),
+    ]
+}
+
+// A smaller transform can only signal a prefix of the same buckets.
+macro_rules! eob_prefix {
+    ($ty:ident, $name:literal) => {
+        struct $ty;
+        impl wire_codec::InspectValues for $ty {
+            const TABLE: &'static wire_codec::ValueTable = &wire_codec::ValueTable::new(
+                $name,
+                Eob1024::TABLE.refs,
+                Eob1024::TABLE.entries().split_at(Model::$ty.alphabet()).0,
+            );
+        }
+    };
+}
+eob_prefix!(EobPt16, "av1.eob_pt_16");
+eob_prefix!(EobPt32, "av1.eob_pt_32");
+eob_prefix!(EobPt64, "av1.eob_pt_64");
+eob_prefix!(EobPt128, "av1.eob_pt_128");
+eob_prefix!(EobPt256, "av1.eob_pt_256");
+eob_prefix!(EobPt512, "av1.eob_pt_512");
+
+wire_codec::value_table! {
+    LastCoefficientBase, "av1.coeff_base_eob", media_standards::AV1, "5.11.39",
+    [
+        (Exact(0), Assigned, "1", "The last nonzero coefficient has magnitude one."),
+        (Exact(1), Assigned, "2", "The last nonzero coefficient has magnitude two."),
+        (Exact(2), Assigned, "3+", "Start at magnitude three and read range increments."),
+    ]
+}
+
+wire_codec::value_table! {
+    CoefficientBase, "av1.coeff_base", media_standards::AV1, "5.11.39",
+    [
+        (Exact(0), Assigned, "0", "This coefficient is zero."),
+        (Exact(1), Assigned, "1", "This coefficient has magnitude one."),
+        (Exact(2), Assigned, "2", "This coefficient has magnitude two."),
+        (Exact(3), Assigned, "3+", "Start at magnitude three and read range increments."),
+    ]
+}
+
+wire_codec::value_table! {
+    CoefficientIncrement, "av1.coeff_br", media_standards::AV1, "5.11.39",
+    [
+        (Exact(0), Assigned, "+0", "Keep the current magnitude and stop."),
+        (Exact(1), Assigned, "+1", "Add one and stop."),
+        (Exact(2), Assigned, "+2", "Add two and stop."),
+        (Exact(3), Assigned, "+3", "Add three and continue with another increment or the Golomb extension at level 15."),
+    ]
+}
+
 #[derive(WireSchema)]
 #[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_transient(
     all_zero,
+    domain = Flag,
     doc = "Adaptive flag indicating that all coefficients in the transform block are zero, skipping transform type, EOB, and coefficient coding."
 )]
 #[wire_transient(
     intra_tx_type,
-    doc = "Index in the intra transform set for nonzero lossy luma blocks with positive segment quantizer index and both sides shorter than 32 samples."
+    domain = Contextual,
+    doc = "Index in the intra transform set selected by reduced_tx_set and the transform dimensions for nonzero lossy luma blocks."
 )]
 #[wire_transient(
     inter_tx_type,
-    doc = "Index in the inter transform set for nonzero lossy luma blocks with positive segment quantizer index and longest side at most 32 samples."
+    domain = Contextual,
+    doc = "Index in the inter transform set selected by reduced_tx_set and the transform dimensions for nonzero lossy luma blocks."
 )]
 #[wire_transient(
     eob_pt_16,
+    values = EobPt16,
     doc = "Adaptive EOB position bucket symbol for a 16-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
 )]
 #[wire_transient(
     eob_pt_32,
+    values = EobPt32,
     doc = "Adaptive EOB position bucket symbol for a 32-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
 )]
 #[wire_transient(
     eob_pt_64,
+    values = EobPt64,
     doc = "Adaptive EOB position bucket symbol for a 64-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
 )]
 #[wire_transient(
     eob_pt_128,
+    values = EobPt128,
     doc = "Adaptive EOB position bucket symbol for a 128-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
 )]
 #[wire_transient(
     eob_pt_256,
+    values = EobPt256,
     doc = "Adaptive EOB position bucket symbol for a 256-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
 )]
 #[wire_transient(
     eob_pt_512,
+    values = EobPt512,
     doc = "Adaptive EOB position bucket symbol for a 512-coefficient transform block. Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
 )]
 #[wire_transient(
     eob_pt_1024,
+    values = Eob1024,
     doc = "Adaptive EOB position bucket symbol for a 1024-coefficient coded region (including larger transforms capped at 32x32). Values 0-1 give EOB 1-2 directly and higher values trigger eob_extra refinement."
 )]
 #[wire_transient(
     eob_extra,
+    domain = Numeric,
     doc = "Adaptive flag supplying the most significant offset bit within an EOB bucket when the EOB position bucket symbol is at least 2."
 )]
 #[wire_transient(
     eob_extra_bit,
+    domain = Numeric,
     doc = "Equiprobable bypass bit, repeated from most to least significant, refining the exact EOB offset after eob_extra."
 )]
 #[wire_transient(
     coeff_base_eob,
+    values = LastCoefficientBase,
     doc = "Adaptive base-magnitude symbol (0-2, representing level 1-3) for the last nonzero coefficient at EOB. Value 2 triggers coeff_br refinement."
 )]
 #[wire_transient(
     coeff_base,
+    values = CoefficientBase,
     doc = "Adaptive base-magnitude symbol (0-3) for a coefficient before EOB in reverse scan order. Value 3 triggers coeff_br refinement."
 )]
 #[wire_transient(
     coeff_br,
+    values = CoefficientIncrement,
     doc = "Adaptive magnitude-range increment (0-3), repeated up to four times per level-3 coefficient until below 3. Reaching level 15 triggers Golomb coding."
 )]
 #[wire_transient(
     dc_sign,
+    domain = Flag,
     doc = "Adaptive sign flag for a nonzero DC coefficient (false = positive, true = negative)."
 )]
 #[wire_transient(
     sign_bit,
+    domain = Flag,
     doc = "Equiprobable bypass sign bit for a nonzero AC coefficient in forward scan order (false = positive, true = negative)."
 )]
 #[wire_transient(
     golomb_length_bit,
+    domain = Flag,
     doc = "Unary Golomb prefix bit for a coefficient at level 15. Up to 19 zeros before the first one set the suffix width."
 )]
 #[wire_transient(
     golomb_data_bit,
+    domain = Numeric,
     doc = "Golomb suffix bit following the implicit leading one, read most significant bit first. Add 14 to the resulting value and keep the low 20 bits for the magnitude."
 )]
 struct Coeff;
@@ -402,4 +489,35 @@ fn signs(
         }
     }
     Ok(context)
+}
+
+#[test]
+fn coefficient_codes_follow_the_coded_region_and_last_position() {
+    use wire_codec::ValueDomain;
+
+    let f = &Coeff::F;
+    for (field, last) in [
+        (f.eob_pt_16, 4),
+        (f.eob_pt_32, 5),
+        (f.eob_pt_64, 6),
+        (f.eob_pt_128, 7),
+        (f.eob_pt_256, 8),
+        (f.eob_pt_512, 9),
+        (f.eob_pt_1024, 10),
+    ] {
+        let table = field.descriptor().semantics.values.unwrap();
+        assert!(table.lookup(last).is_some());
+        assert!(table.lookup(last + 1).is_none());
+    }
+    let base = f.coeff_base.descriptor().semantics.values.unwrap();
+    let last = f.coeff_base_eob.descriptor().semantics.values.unwrap();
+    assert_eq!(base.lookup(0).unwrap().label, "0");
+    assert_eq!(last.lookup(0).unwrap().label, "1");
+    assert_eq!(base.lookup(3).unwrap().label, "3+");
+    assert!(last.lookup(3).is_none());
+    for field in [f.intra_tx_type, f.inter_tx_type] {
+        let semantics = field.descriptor().semantics;
+        assert_eq!(semantics.domain, Some(ValueDomain::Contextual));
+        assert!(semantics.values.is_none());
+    }
 }

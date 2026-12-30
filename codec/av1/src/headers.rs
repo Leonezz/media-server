@@ -122,6 +122,18 @@ pub struct HeaderContext<'a> {
     pub previous_frame_id: Option<u16>,
 }
 
+// SWITCHABLE is inferred from is_filter_switchable, never a coded filter.
+// The block symbol uses the same assignments (§6.10.22).
+wire_codec::value_table! {
+    pub(crate) InterpolationFilter, "av1.interpolation_filter", media_standards::AV1, "6.8.9",
+    [
+        (Exact(0), Assigned, "EIGHTTAP", "Regular eight-tap interpolation."),
+        (Exact(1), Assigned, "EIGHTTAP_SMOOTH", "Smooth eight-tap interpolation."),
+        (Exact(2), Assigned, "EIGHTTAP_SHARP", "Sharp eight-tap interpolation."),
+        (Exact(3), Assigned, "BILINEAR", "Bilinear interpolation."),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av1_frame_header", spec = media_standards::AV1, syntax = "5.9")]
 #[wire_scope(
@@ -134,6 +146,7 @@ pub struct HeaderContext<'a> {
 )]
 #[wire_transient(
     zero_bit,
+    domain = Reserved,
     doc = "Zero bit padding the frame header to a byte boundary."
 )]
 #[wire_scope(
@@ -146,30 +159,37 @@ pub struct HeaderContext<'a> {
 )]
 #[wire_transient(
     allow_intrabc,
+    domain = Flag,
     doc = "Enables intra block copy on intra frames without super-resolution, which disables in-loop filters and delta loop-filter coding."
 )]
 #[wire_transient(
     allow_high_precision_mv,
+    domain = Flag,
     doc = "Enables eighth-pel motion vector precision and higher-precision global translation parameters on inter frames when integer MVs are not forced."
 )]
 #[wire_transient(
     is_filter_switchable,
+    domain = Flag,
     doc = "Selects per-block switchable interpolation filtering on inter frames. When zero, a fixed 2-bit interpolation_filter follows."
 )]
 #[wire_transient(
     interpolation_filter,
+    values = InterpolationFilter,
     doc = "Raw 2-bit frame-wide sub-pixel interpolation filter selection when is_filter_switchable is zero."
 )]
 #[wire_transient(
     is_motion_mode_switchable,
+    domain = Flag,
     doc = "Enables per-block motion mode selection beyond simple translation on inter frames."
 )]
 #[wire_transient(
     use_ref_frame_mvs,
+    domain = Flag,
     doc = "Enables temporal motion vector prediction from reference frames on non-error-resilient inter frames."
 )]
 #[wire_transient(
     disable_frame_end_update_cdf,
+    domain = Flag,
     doc = "Prevents the context-update tile from saving adapted CDF tables at the end of the frame."
 )]
 #[wire_scope(
@@ -186,30 +206,37 @@ pub struct HeaderContext<'a> {
 )]
 #[wire_transient(
     delta_q_present,
+    domain = Flag,
     doc = "Enables per-superblock quantizer deltas and gates their resolution and the loop-filter delta syntax."
 )]
 #[wire_transient(
     delta_q_res,
+    domain = Numeric,
     doc = "Raw 2-bit left-shift exponent scaling superblock quantizer deltas when delta_q_present is set."
 )]
 #[wire_transient(
     delta_lf_present,
+    domain = Flag,
     doc = "Signals superblock-level loop-filter delta coding when delta_q_present is set and allow_intrabc is clear."
 )]
 #[wire_transient(
     delta_lf_res,
+    domain = Numeric,
     doc = "Raw 2-bit left-shift exponent scaling superblock loop-filter deltas when delta_lf_present is set."
 )]
 #[wire_transient(
     delta_lf_multi,
+    domain = Flag,
     doc = "Signals separate loop-filter deltas for the luma directions and any chroma planes. A clear bit uses one shared delta."
 )]
 #[wire_computed(
     coded_lossless,
+    domain = Flag,
     doc = "True when every segment has quantizer index zero and all plane quantizer deltas are zero."
 )]
 #[wire_computed(
     all_lossless,
+    domain = Flag,
     doc = "True when coded_lossless holds and the coded and upscaled widths match."
 )]
 #[wire_scope(
@@ -226,22 +253,27 @@ pub struct HeaderContext<'a> {
 )]
 #[wire_transient(
     tx_mode_select,
+    domain = Flag,
     doc = "Allows per-block transform size selection. A clear bit uses the largest allowed size for frames with lossy coding."
 )]
 #[wire_transient(
     reference_select,
+    domain = Flag,
     doc = "Enables compound inter prediction using two reference frames and gates skip_mode_present on inter frames."
 )]
 #[wire_transient(
     skip_mode_present,
+    domain = Flag,
     doc = "Enables compound skip-mode signaling in tiles when reference_select is set and a valid reference pair is derived from order hints."
 )]
 #[wire_transient(
     allow_warped_motion,
+    domain = Flag,
     doc = "Enables local warped-motion prediction on non-error-resilient inter frames when allowed by the sequence."
 )]
 #[wire_transient(
     reduced_tx_set,
+    domain = Flag,
     doc = "Restricts coded blocks to the reduced set of transform types."
 )]
 #[wire_scope(
@@ -728,27 +760,44 @@ impl Restoration {
     }
 }
 
-/// §7.17.3. Radii are two and one respectively unless the corresponding
-/// epsilon is zero, in which case that pass is disabled.
+// Keep the reconstruction parameters and the labels for lr_sgr_set in sync.
 #[cfg(feature = "decode")]
-pub(crate) const SGR_EPSILON: [[u16; 2]; 16] = [
-    [12, 4],
-    [15, 6],
-    [18, 8],
-    [21, 9],
-    [24, 10],
-    [29, 11],
-    [36, 12],
-    [45, 13],
-    [56, 14],
-    [68, 15],
-    [0, 5],
-    [0, 8],
-    [0, 11],
-    [0, 14],
-    [30, 0],
-    [75, 0],
-];
+macro_rules! sgr_sets {
+    ($($index:literal => [$wide:literal, $narrow:literal],)+) => {
+        /// §7.17.3. Radii are two and one respectively unless the corresponding
+        /// epsilon is zero, in which case that pass is disabled.
+        pub(crate) const SGR_EPSILON: [[u16; 2]; 16] = [$( [$wide, $narrow], )+];
+
+        wire_codec::value_table! {
+            pub(crate) SgrSet, "av1.lr_sgr_set", media_standards::AV1, "7.17.3",
+            [
+                $( (Exact($index), Assigned, concat!("SGR ", stringify!($index)),
+                    concat!("Epsilon values for radii 2 and 1 are ", stringify!($wide),
+                        " and ", stringify!($narrow), ". Zero disables that pass.")), )+
+            ]
+        }
+    };
+}
+
+#[cfg(feature = "decode")]
+sgr_sets! {
+    0 => [12, 4],
+    1 => [15, 6],
+    2 => [18, 8],
+    3 => [21, 9],
+    4 => [24, 10],
+    5 => [29, 11],
+    6 => [36, 12],
+    7 => [45, 13],
+    8 => [56, 14],
+    9 => [68, 15],
+    10 => [0, 5],
+    11 => [0, 8],
+    12 => [0, 11],
+    13 => [0, 14],
+    14 => [30, 0],
+    15 => [75, 0],
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalMotion {

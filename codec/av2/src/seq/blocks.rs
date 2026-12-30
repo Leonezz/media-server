@@ -12,22 +12,30 @@ const SB_256: u32 = 256;
 #[wire(name = "sequence_partition_config", spec = media_standards::AV2, syntax = "5.4.3", semantics = "6.4.3")]
 #[wire_transient(
     reduce_pb_aspect_ratio,
+    domain = Flag,
     doc = "Presence of an explicit reduced aspect ratio exponent."
 )]
 pub struct Av2SequencePartitionConfig {
-    /// Use 256 × 256 superblocks.
+    /// Use 256 × 256 superblocks for inter frames, otherwise read the smaller-size selector.
+    #[wire(domain = Flag)]
     pub use_256x256_superblock: bool,
     /// Use 128 × 128 superblocks instead of 64 × 64 when the larger size is disabled.
+    #[wire(domain = Flag)]
     pub use_128x128_superblock: bool,
     /// Allow separate luma and chroma partition trees.
+    #[wire(domain = Flag)]
     pub enable_sdp: bool,
-    /// Enable separate partitioning for additional frame types.
+    /// Permit separate luma and chroma partitioning in inter frames.
+    #[wire(domain = Flag)]
     pub enable_extended_sdp: bool,
     /// Enable extended partition types.
+    #[wire(domain = Flag)]
     pub enable_ext_partitions: bool,
     /// Enable asymmetric four-way partitions.
+    #[wire(domain = Flag)]
     pub enable_uneven_4way_partitions: bool,
-    /// Explicit reduced aspect ratio exponent minus one.
+    /// Maximum block aspect ratio exponent minus one. Zero limits the ratio to 2, one to 4.
+    #[wire(domain = Numeric)]
     pub max_pb_aspect_ratio_log2_minus_1: Option<bool>,
 }
 
@@ -82,9 +90,11 @@ const ALT_Q_SIGNED_BITS: u32 = 10;
 #[wire(name = "seg_info", spec = media_standards::AV2, syntax = "5.4.9", semantics = "6.4.9")]
 #[wire_scope(feature, doc = "One segment feature in ALT_Q, SKIP, GLOBALMV order.")]
 pub struct Av2Segment {
-    /// Enabled flags for alternate quantizer, skip and global motion.
+    /// Enable the indexed feature, in alternate quantizer, skip and global motion order.
+    #[wire(domain = Flag)]
     pub feature_enabled: [bool; SEG_LVL_MAX],
     /// Signed raw quantizer adjustment before clipping, inferred zero when disabled.
+    #[wire(domain = Numeric)]
     pub feature_value: i16,
 }
 
@@ -129,15 +139,18 @@ impl Av2Segment {
 #[wire(name = "sequence_segment_config", spec = media_standards::AV2, syntax = "5.4.4", semantics = "6.4.4")]
 #[wire_transient(
     seq_seg_info_present_flag,
+    domain = Flag,
     doc = "Whether the sequence supplies a segment feature table."
 )]
 pub struct Av2SequenceSegmentConfig {
     /// Increase the segment limit from eight to sixteen.
+    #[wire(domain = Flag)]
     pub enable_ext_seg: bool,
     /// Allow frame-level segment changes when a table is present.
+    #[wire(domain = Flag)]
     pub seq_allow_seg_info_change: bool,
     /// Feature rows in increasing segment order, empty if omitted.
-    #[wire(rename = "seg_info")]
+    #[wire(rename = "seg_info", domain = Structure)]
     pub segments: Vec<Av2Segment>,
 }
 
@@ -159,23 +172,40 @@ impl Av2SequenceSegmentConfig {
     }
 }
 
+wire_codec::value_table! {
+    CflDownsamplingFilter, "av2.cfl_ds_filter_index", media_standards::AV2, "6.4.5",
+    [
+        (Exact(0), Assigned, "Average", "Average the corresponding luma samples for subsampled chroma."),
+        (Exact(1), Assigned, "Horizontal weighting", "Apply horizontal 1:2:1 weights, averaging two rows for 4:2:0."),
+        (Exact(2), Assigned, "Centred", "Use a cross-shaped filter for 4:2:0 or the centre sample for 4:2:2."),
+        (Exact(3), Assigned, "Average (alternate code)", "Select the same downsampling filters as code 0."),
+    ]
+}
+
 /// Intra prediction tool selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "sequence_intra_config", spec = media_standards::AV2, syntax = "5.4.5", semantics = "6.4.5")]
 pub struct Av2SequenceIntraConfig {
     /// Allow the DIP intra prediction mode.
+    #[wire(domain = Flag)]
     pub enable_dip: bool,
     /// Filter intra reference samples.
+    #[wire(domain = Flag)]
     pub enable_intra_edge_filter: bool,
     /// Allow multiple reference line selection.
+    #[wire(domain = Flag)]
     pub enable_mrls: bool,
     /// Allow chroma-from-luma intra prediction.
+    #[wire(domain = Flag)]
     pub enable_cfl_intra: bool,
-    /// Chroma-from-luma downsampling filter index.
+    /// Luma downsampling selector for chroma-from-luma prediction and loop restoration.
+    #[wire(values = CflDownsamplingFilter, semantics = "7.13.5")]
     pub cfl_ds_filter_index: u8,
     /// Allow multi-hypothesis cross-component prediction.
+    #[wire(domain = Flag)]
     pub enable_mhccp: bool,
     /// Allow the IBP prediction tool.
+    #[wire(domain = Flag)]
     pub enable_ibp: bool,
 }
 
@@ -210,12 +240,16 @@ impl Av2SequenceIntraConfig {
 #[wire(name = "restoration_tools", spec = media_standards::AV2, syntax = "5.4.10", semantics = "6.4.10")]
 pub struct Av2RestorationTools {
     /// Disable PC Wiener for luma.
+    #[wire(domain = Flag)]
     pub luma_pc_wiener_disabled: bool,
     /// Disable nonseparable Wiener for luma.
+    #[wire(domain = Flag)]
     pub luma_nonsep_disabled: bool,
     /// Chroma restoration control is independently signalled.
+    #[wire(domain = Flag)]
     pub lr_tools_uv_present: bool,
     /// Disable nonseparable Wiener for chroma.
+    #[wire(domain = Flag)]
     pub chroma_nonsep_disabled: bool,
 }
 
@@ -244,26 +278,37 @@ impl Av2RestorationTools {
 #[wire(name = "sequence_filter_config", spec = media_standards::AV2, syntax = "5.4.10", semantics = "6.4.10")]
 pub struct Av2SequenceFilterConfig {
     /// Prevent filtering across tile boundaries.
+    #[wire(domain = Flag)]
     pub disable_loopfilters_across_tiles: bool,
     /// Enable constrained directional enhancement filtering.
+    #[wire(domain = Flag)]
     pub enable_cdef: bool,
     /// Enable the GDF loop filter.
+    #[wire(domain = Flag)]
     pub enable_gdf: bool,
-    /// GDF units match the superblock size.
+    /// Use the superblock size for GDF units, otherwise derive their size from tile alignment.
+    #[wire(domain = Flag)]
     pub gdf_unit_matches_sb_size: bool,
     /// Enable loop restoration.
+    #[wire(domain = Flag)]
     pub enable_restoration: bool,
     /// Luma PC Wiener, luma nonseparable Wiener and optional chroma nonseparable Wiener disable flags.
+    #[wire(domain = Structure)]
     pub lr_tools_disable: Option<Av2RestorationTools>,
     /// Enable cross-component sample offset.
+    #[wire(domain = Flag)]
     pub enable_ccso: bool,
-    /// CCSO units use the superblock size.
+    /// Use the superblock size for CCSO units, otherwise derive their size from tile alignment.
+    #[wire(domain = Flag)]
     pub ccso_unit_matches_sb_size: bool,
     /// Apply CDEF on skipped transforms unconditionally.
+    #[wire(domain = Flag)]
     pub cdef_on_skip_txfm_always_on: bool,
-    /// Disable CDEF for skipped transform blocks.
+    /// Disable CDEF on skipped transforms when set, otherwise defer to the frame setting.
+    #[wire(domain = Flag)]
     pub cdef_on_skip_txfm_disabled: bool,
     /// Deblocking parameter width minus two.
+    #[wire(domain = Numeric)]
     pub df_par_bits_minus_2: u8,
 }
 

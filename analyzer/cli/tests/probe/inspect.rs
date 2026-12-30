@@ -1023,7 +1023,20 @@ fn structured_syntax_selectors_are_scoped_and_validate_before_reading() {
         args.extend(pair);
         probe(&args, 2);
     }
+    // A complete selection can disprove the path. The first two VP9 units
+    // contain undecoded frame data, so they cannot support that conclusion.
     probe(
+        &[
+            "inspect",
+            "--demo",
+            "--record",
+            "0",
+            "--path",
+            "no.such.field",
+        ],
+        2,
+    );
+    let missing = json_status(
         &[
             "inspect",
             VP9,
@@ -1033,8 +1046,17 @@ fn structured_syntax_selectors_are_scoped_and_validate_before_reading() {
             "unit",
             "--path",
             "no.such.field",
+            "--require-complete",
         ],
-        2,
+        5,
+    );
+    assert_eq!(missing["data"]["rows"], json!([]));
+    assert_eq!(
+        missing["diagnostics"],
+        json!([
+            {"code":"opaque_payload","tree":0},
+            {"code":"opaque_payload","tree":1}
+        ])
     );
     probe(
         &[
@@ -1236,9 +1258,38 @@ fn indexed_paths_replay_folded_groups_without_guessing_a_byte() {
 }
 
 #[test]
+fn strict_inspection_reports_even_one_unparsed_frame_header_bit() {
+    let result = json_status(
+        &[
+            "inspect",
+            "../decode/tests/av1-10.ivf",
+            "--record",
+            "0",
+            "--layer",
+            "unit",
+            "--require-complete",
+        ],
+        5,
+    );
+    let raw = result["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["opaque"] == true)
+        .collect::<Vec<_>>();
+    assert_eq!(raw.len(), 1);
+    assert_eq!(raw[0]["name"], "unparsed_header_bits");
+    assert_eq!(raw[0]["span"]["effective_bits"], 1);
+    assert_eq!(
+        result["diagnostics"],
+        json!([{"code":"opaque_payload","tree":raw[0]["tree"]}])
+    );
+}
+
+#[test]
 fn hdr_inspection_distinguishes_unknown_content_and_broken_syntax_from_framing() {
-    // Insert complete metadata OBUs after the first sequence header of this
-    // IVF sample. The last CLL message remains readable in every case.
+    // Isolate the sequence header and metadata in one IVF record. A coded
+    // frame would contribute its own, unrelated opaque header bits.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("hdr.ivf");
     let original = include_bytes!("../../../decode/tests/av1-10.ivf");
@@ -1256,11 +1307,12 @@ fn hdr_inspection_distinguishes_unknown_content_and_broken_syntax_from_framing()
             Some("syntax_diagnostic"),
         ),
     ] {
-        let mut file = original.to_vec();
-        let size = u32::from_le_bytes(file[32..36].try_into().unwrap());
-        let added = (prefix.len() + cll.len()) as u32;
-        file[32..36].copy_from_slice(&(size + added).to_le_bytes());
-        file.splice(58..58, prefix.iter().chain(&cll).copied());
+        let mut file = original[..58].to_vec();
+        file[24..28].copy_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(prefix);
+        file.extend_from_slice(&cll);
+        let size = u32::try_from(file.len() - 44).unwrap();
+        file[32..36].copy_from_slice(&size.to_le_bytes());
         std::fs::write(&path, file).unwrap();
         let result = json_status(
             &[
