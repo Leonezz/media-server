@@ -19,7 +19,10 @@ pub struct DecodedFrame {
 pub struct ChannelEvidence {
     /// Entire core element, relative to the selected access unit.
     pub bits: Range<usize>,
+    /// Signalled window sequence, shape and scalefactor band layout.
     pub info: IcsInfo,
+    /// Actual ramps selected using the preceding transform as well.
+    pub windowing: Windowing,
     pub global_gain: u8,
     /// All spectral lines in natural order within each transform.
     pub quantized: Vec<i32>,
@@ -66,6 +69,7 @@ impl Capture {
         channel: &Channel<'_>,
         previous: Option<&Overlap>,
         bits: &Range<usize>,
+        windowing: Windowing,
         imdct: Vec<f32>,
         block: &[f32],
     ) {
@@ -78,7 +82,8 @@ impl Capture {
         let mut start = 0;
         if let Some(prior) = previous {
             // A short right ramp leaves a zero-padded suffix. Attribute
-            // only the supported part to the preceding transform.
+            // only the supported part to the preceding transform. Both
+            // forms of LONG_START (including STOP_START) end identically.
             start = Windowing::Standard(prior.info.window_sequence)
                 .short_tail_len(n)
                 .unwrap_or(n);
@@ -101,6 +106,7 @@ impl Capture {
         self.channels.push(ChannelEvidence {
             bits: bits.clone(),
             info: channel.info,
+            windowing,
             global_gain: channel.global_gain,
             quantized: channel
                 .quantized

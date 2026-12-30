@@ -7,7 +7,8 @@ mod evidence;
 mod spectrum;
 mod stereo;
 
-use super::filterbank::{self, Windowing};
+use super::filterbank;
+pub use super::filterbank::Windowing;
 use crate::{
     errors::AACCodecError,
     mpeg4_configuration::usac_specific_config::UsacConfig,
@@ -264,7 +265,7 @@ impl Output {
             info.window_shape.into(),
         );
         if let Some(capture) = capture {
-            capture.record(channel, previous, bits, imdct, &block);
+            capture.record(channel, previous, bits, windowing, imdct, &block);
         }
         let tail = block.split_off(channel.values.len());
         if let Some(p) = previous {

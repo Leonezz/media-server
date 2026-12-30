@@ -1213,6 +1213,14 @@ fn usac_wav_keeps_element_order_and_applies_the_edit_once() {
             analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[packet])], Some(78..558)),
         )
         .unwrap();
+        let frame = report(&["audio", "frame", file.to_str().unwrap(), "--record", "1"]);
+        assert_eq!(frame["status"], "ok");
+        let rows = frame["data"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), channels);
+        for (channel, row) in rows.iter().enumerate() {
+            assert_eq!(row["channels"]["outputs"], json!([channel]));
+        }
+        assert!(frame["data"]["probe"]["synthesis"].get("overlap").is_none());
         let output = dir.path().join(format!("ordered-{channels}.wav"));
         // The first coded PTS is normalized to zero. The edit preserves
         // [78, 558) on its sample clock, so an earlier interval has a gap.

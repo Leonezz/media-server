@@ -339,8 +339,8 @@ fn left_shape(
 /// The effective pair of ramps is distinct from the on-wire sequence.
 /// USAC can signal LONG_START twice, with a short ramp at both ends
 /// of the second long transform (ISO/IEC 23003-3:2020, Table 93).
-#[derive(Clone, Copy)]
-pub(super) enum Windowing {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Windowing {
     Standard(WindowSequence),
     StopStart,
 }

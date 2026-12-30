@@ -1,7 +1,7 @@
 //! Selected-sample evidence. Clock edits and speaker order stay with the
 //! playback layer. Each region covers one output of its coded element.
 use analyzer_playback::{AudioChannels, AudioProbe, AudioRegion, AudioSynthesis, ChannelLayout};
-use codec_aac::decode::usac::ChannelEvidence;
+use codec_aac::decode::usac::{ChannelEvidence, Windowing};
 
 use crate::{
     aac_evidence::{append_windows, plot},
@@ -48,19 +48,23 @@ pub(super) fn build(
         if !ch.overlap.is_empty() {
             series.push(plot("Prior overlap", "Core sample", "FS", ch.overlap));
         }
+        let mut fields = vec![
+            ("Window sequence", format!("{:?}", ch.info.window_sequence)),
+            ("Window shape", format!("{:?}", ch.info.window_shape)),
+            ("Window groups", ch.info.groups().to_string()),
+            ("Maximum SFB", ch.info.max_sfb.to_string()),
+            ("Global gain", ch.global_gain.to_string()),
+        ];
+        if ch.windowing == Windowing::StopStart {
+            fields.push(("Effective window", "StopStart".into()));
+        }
         regions.push(AudioRegion {
             sample_codes: None,
             channels: AudioChannels::Output(channel),
             label: format!("USAC FD · {}", layout.label(channel)),
             samples: 0..n,
             sources: access.origins(ch.bits)?,
-            fields: vec![
-                ("Window sequence", format!("{:?}", ch.info.window_sequence)),
-                ("Window shape", format!("{:?}", ch.info.window_shape)),
-                ("Window groups", ch.info.groups().to_string()),
-                ("Maximum SFB", ch.info.max_sfb.to_string()),
-                ("Global gain", ch.global_gain.to_string()),
-            ],
+            fields,
             series,
         });
     }

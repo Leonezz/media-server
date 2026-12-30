@@ -104,6 +104,10 @@ fn selected_measurements_match_pcm_across_window_switches_and_failures() {
                 panic!("expected one channel")
             };
             assert_eq!(ch.overlap, prior);
+            assert_eq!(ch.windowing == Windowing::StopStart, i == 3);
+            if i == 3 {
+                assert_eq!(ch.info.window_sequence, WindowSequence::LongStart);
+            }
             assert_eq!(ch.spectrum.len(), n);
             assert_eq!(ch.quantized.len(), n);
             assert_eq!(ch.imdct.len(), 2 * n);
