@@ -1294,6 +1294,29 @@ fn dependent_colpic_replay_attributes_const6_and_sbcol_to_their_actual_layers() 
 }
 
 #[test]
+fn dependent_colpic_zero_padding_keeps_the_upper_and_middle_reference_identities() {
+    for (case, hash) in gpm::SpatialProf::DEPENDENT_ZERO_VTM {
+        let s = open(
+            "zero.vvc",
+            ended(&without_hashes(&case.dependent_zero_chain())),
+        );
+        let frames = assemblies(&s).unwrap().frames();
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11], |i, units| {
+            if i == 11 {
+                // Both MVs are zero. The second reference at POC 3 is
+                // the middle PU, not the base PU with the same POC.
+                let vectors = case.pair(
+                    spatial_vector(frames[8].record, 2, 0, 0, 0),
+                    spatial_vector(frames[10].record, 3, 0, 0, 0),
+                );
+                assert_eq!(units.subblock_at(16, 16).unwrap().vectors, vectors);
+                assert_eq!(units.subblock_at(28, 28).unwrap().vectors, vectors);
+            }
+        });
+    }
+}
+
+#[test]
 fn dependent_colpic_replay_keeps_the_middle_source_distinct_from_the_base() {
     for (case, [_, hash]) in gpm::SpatialProf::DEPENDENT_EXPORT_VTM {
         let s = open(
