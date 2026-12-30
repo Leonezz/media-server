@@ -5232,6 +5232,20 @@ fn repeated_ilrp_slots_keep_their_own_motion_and_weights() {
                 weighted.then_some([-50, 57])
             );
         }
+        if matches!(case, gpm::RepeatedIlrp::NativeFirst) {
+            let steps = preflight_three_layers(&aus);
+            let refs = &steps[3][2].batch.references[0];
+            assert_eq!(
+                refs.collocated,
+                Some(VvcReferenceSource::Picture { id: 8, poc: 2 })
+            );
+            assert_eq!(refs.lists[1][0].source.id(), Some(10));
+            assert!(!refs.lists[1][0].scale.unwrap().constraints_active);
+            for list in &refs.lists {
+                assert_eq!(list[14].source.id(), Some(9));
+                assert!(list[14].scale.unwrap().constraints_active);
+            }
+        }
         check_resampled_outputs(&aus, [gpm::RETAINED_TMVP_HASHES[0], hash], |i, _, top| {
             if i == 3 {
                 assert_eq!(
@@ -5370,6 +5384,7 @@ fn a_direct_colpic_and_its_source_must_bind_their_own_pus() {
     check_direct_colpic_bindings(&gpm::RepeatedIlrp::DirectSbCol.chain(), [14, 0], true);
     check_direct_colpic_bindings(&gpm::RepeatedIlrp::UnscaledSbCol.chain(), [14, 0], false);
     check_direct_colpic_bindings(&gpm::MixedGpm::temporal_middle_chain(), [0, 14], false);
+    check_direct_colpic_bindings(&gpm::MixedGpm::ScaledMiddleFirst.chain(), [0, 14], true);
 }
 
 fn check_direct_colpic_bindings(data: &[u8], [col_slot, base_slot]: [usize; 2], scaled: bool) {
@@ -5511,9 +5526,9 @@ fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
         };
         let (dx, dy, x, y) = match case {
             gpm::MixedGpm::Native => (16, 0, 16, -10),
-            gpm::MixedGpm::UnscaledDirectColPic | gpm::MixedGpm::UnscaledMiddleFirst => {
-                (16, -4, 9, -7)
-            }
+            gpm::MixedGpm::UnscaledDirectColPic
+            | gpm::MixedGpm::UnscaledMiddleFirst
+            | gpm::MixedGpm::ScaledMiddleFirst => (16, -4, 9, -7),
             gpm::MixedGpm::UnscaledBaseColPic | gpm::MixedGpm::UnscaledLateBase => (0, 0, -7, -10),
             _ => (12, -4, 19, -7),
         };
@@ -5664,23 +5679,40 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
 }
 
 #[test]
-fn mixed_ilrps_reject_a_nonleading_scaled_base_with_either_colpic() {
-    for (bad, good) in gpm::MixedGpm::nonleading_scaled_base_chains() {
+fn a_nonleading_scaled_ilrp_still_requires_a_native_colpic() {
+    for (bad, good) in gpm::MixedGpm::nonleading_base_without_tmvp() {
         let bad = without_suffix_sei(&bad);
         let good = without_suffix_sei(&good);
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-        for au in &bad[..3] {
+        let mut support = LayeredDecodeSupport::default();
+        for (i, au) in bad[..3].iter().enumerate() {
+            preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
             decoder.decode_without_block_maps(au).unwrap();
         }
-        assert!(matches!(
+        let status = support
+            .advance(&bad[3], &[9, 10, 11], |_, _| unreachable!())
+            .unwrap();
+        assert_eq!(status.batches[2].batch.references[0].collocated, None);
+        for error in [
+            failure(status.support, Some(2)),
             failure(decoder.decode(&bad[3]), Some(2)),
-            DecodeError::Unsupported("mixed or subpicture RPR")
-        ));
-        assert!(matches!(
+        ] {
+            assert!(matches!(
+                error,
+                DecodeError::Unsupported("mixed or subpicture RPR")
+            ));
+        }
+        let next = support
+            .advance(&bad[4], &[12, 13, 14], |_, _| unreachable!())
+            .unwrap();
+        for error in [
+            failure(next.support, None),
             failure(decoder.decode(&bad[4]), None),
-            DecodeError::MissingReference
-        ));
-        for au in &good {
+        ] {
+            assert!(matches!(error, DecodeError::MissingReference));
+        }
+        for (i, au) in good.iter().enumerate() {
+            preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
             decoder.decode(au).unwrap();
         }
     }

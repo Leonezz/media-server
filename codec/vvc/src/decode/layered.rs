@@ -324,7 +324,7 @@ pub(super) fn native_colpic_tools<S>(pu: &crate::access::CodedPicture<'_, S>) ->
 
 // §§7.4.8 (139), 8.3.2–3. An inactive STRP can preserve a DPB
 // entry for a later picture or be missing. It cannot supply motion.
-// Check both the selected RPL and the externally supplied bindings.
+// Check the selected RPL against its committed output-order bindings.
 pub(super) fn active_with_strp_tails<'a, S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
     refs: &'a crate::output::VvcSliceReferences<T>,
@@ -360,7 +360,8 @@ pub(super) fn active_with_strp_tails<'a, S, T>(
 
 // §§8.3.2, 8.5.2.11 and 8.5.5.3. Temporal merge and SbCol use
 // slot zero of each list, one native STRP and one ILRP. Later
-// slots can repeat either source or select another native picture.
+// slots can repeat either source or select another picture. At most
+// one of the two direct layers can require resampling here.
 // The plan checks ColPic's exact source and field.
 // AMVP and weighting use each CU's actual slot (§8.5.6.6.3).
 pub(super) fn mixed_prediction_lists<S, T>(
@@ -376,11 +377,11 @@ pub(super) fn mixed_prediction_lists<S, T>(
         _ => return false,
     };
     let slot = picture.slices()[0].collocated_reference(picture.picture_header());
-    let Some(scale) = direct.scale else {
+    let Some(leading_scale) = direct.scale else {
         return false;
     };
-    if scale.constraints_active {
-        if scale.translation.is_some() {
+    if leading_scale.constraints_active {
+        if leading_scale.translation.is_some() {
             return false;
         }
     } else if !slot.is_some_and(|(list, index)| {
@@ -406,7 +407,15 @@ pub(super) fn mixed_prediction_lists<S, T>(
         if r.target == direct.target {
             actual == poc && r.scale == direct.scale
         } else if let VvcReferenceTarget::InterLayer { poc: lower, .. } = r.target {
-            actual == poc && lower == poc && r.scale.is_some_and(|s| !s.constraints_active)
+            // §§8.3.2 and 8.5.6.3.1. At most one direct source may
+            // require resampling. It need not occupy slot zero. Keep
+            // translated unit-ratio windows out of both paths.
+            actual == poc
+                && lower == poc
+                && r.scale.is_some_and(|s| {
+                    !s.constraints_active
+                        || (!leading_scale.constraints_active && s.translation.is_none())
+                })
         } else {
             matches!(r.target, VvcReferenceTarget::ShortTerm(_))
                 && super::same_layer_poc(picture.config(), poc, r).is_ok()
@@ -668,10 +677,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         && lower.len() == 1
                         && picture.config().picture().tile_count() == 1
                     {
-                        // §§8.3.6 and 8.5.2.12. Check ColPic's own
-                        // active binding, including the PU and geometry.
-                        // In native mixed lists it can occur in either
-                        // active prefix. Keep scaling on the leading ILRP.
+                        // §§8.3.6 and 8.5.2.12. ColPic's active binding
+                        // must match the same PU and geometry in either
+                        // active prefix, independently of its slot.
                         let single = plans[source.index].1.len() == 1;
                         let shared_base = mixed
                             && single
@@ -679,10 +687,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                             && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
                             && active().next().is_some_and(|base| {
                                 matches!(base.target, VvcReferenceTarget::InterLayer { .. })
-                                    && refs.lists.iter().any(|list| {
-                                        list.first() == Some(base)
-                                            || (decode.sampling.unshifted() && list.contains(base))
-                                    })
+                                    && refs.lists.iter().any(|list| list.contains(base))
                                     && active().all(|r| r == base)
                             });
                         let unshifted = (!mixed || shared_base)

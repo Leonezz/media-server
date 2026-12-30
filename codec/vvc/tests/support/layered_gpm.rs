@@ -849,7 +849,8 @@ fn unscale_base(data: &mut [u8]) {
 
 // VTM 24.0, OLS 2. L0[0] is the previous upper picture. The two
 // weight controls repeat the scaled base in all 29 remaining slots.
-// OtherLayer instead picks the native middle layer at L1[14].
+// OtherLayer selects the native middle layer at L1[14]. NativeFirst
+// exchanges that binding with L1[0], leaving the weights in place.
 #[derive(Clone, Copy)]
 pub enum RepeatedIlrp {
     WeightFirst,
@@ -863,7 +864,7 @@ pub enum RepeatedIlrp {
 
 impl RepeatedIlrp {
     // SHA-256 over the five upper pictures in display order.
-    pub const VTM: [(Self, &str); 3] = [
+    pub const VTM: [(Self, &str); 4] = [
         (
             Self::WeightFirst,
             "70aa803bf8a454b5173b5e1deb66d2dbb82380413e8994c28fd43c536707ed5f",
@@ -875,6 +876,10 @@ impl RepeatedIlrp {
         (
             Self::OtherLayer,
             "0225b265c69668f0b55d68baf2a7c905eecf4859d396fd85d4399bbd012ab9c5",
+        ),
+        (
+            Self::NativeFirst,
+            "1426db9af41e73376021c8b781627447a96ff45a0e35b0aaffc9e23dcd292c2d",
         ),
     ];
 
@@ -992,7 +997,7 @@ pub enum MixedGpm {
 }
 
 impl MixedGpm {
-    pub const VTM: [(Self, [&str; 2]); 7] = [
+    pub const VTM: [(Self, [&str; 2]); 8] = [
         (
             Self::Horizontal,
             [
@@ -1042,6 +1047,13 @@ impl MixedGpm {
                 "cb02ca9acbb041673b362e196084aaf915de3c8cd45b079bfd552858e8f861d4",
             ],
         ),
+        (
+            Self::ScaledMiddleFirst,
+            [
+                RETAINED_TMVP_HASHES[0],
+                "3ffa409bba89aee34ec07f6dcefecd47f7d826a0ca295b1b1e261cb783c2ff06",
+            ],
+        ),
     ];
 
     pub const LOCAL_COLPIC_VTM: [(Self, [&str; 2]); 4] = [
@@ -1084,14 +1096,25 @@ impl MixedGpm {
         current
     }
 
-    pub fn nonleading_scaled_base_chains() -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
-        RepeatedIlrp::DIRECT_COLPIC_VTM
-            .into_iter()
-            .map(|(case, _)| (RepeatedIlrp::NativeFirst.chain(), case.chain()))
-            .chain([(
-                Self::ScaledMiddleFirst.chain(),
-                Self::UnscaledMiddleFirst.chain(),
-            )])
+    pub fn nonleading_base_without_tmvp() -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+        // VTM 24.0. Disable TMVP at upper POC 3 and remove the two
+        // collocated fields. Reuse the aligned weights and keep both
+        // original active lists and all CABAC bytes.
+        let weights = RepeatedIlrp::WeightFirst.payload();
+        [
+            RepeatedIlrp::NativeFirst.payload(),
+            Self::ScaledMiddleFirst.payload(),
+        ]
+        .into_iter()
+        .map(move |mut current| {
+            let good = mixed_const4_chain(&current, false);
+            assert_eq!(current[0], 0xd4);
+            current[0] = 0xd0;
+            assert!(matches!(current[13], 0xf6 | 0xf2));
+            current[13] = 0xf3;
+            current[14..40].copy_from_slice(&weights[14..40]);
+            (mixed_const4_chain(&current, false), good)
+        })
     }
 
     pub const TEMPORAL_MIDDLE_VTM: [&str; 2] = [
@@ -1110,7 +1133,7 @@ impl MixedGpm {
         data
     }
 
-    pub fn chain(self) -> Vec<u8> {
+    fn payload(self) -> Vec<u8> {
         let mut current = match self {
             Self::UnscaledMiddleFirst | Self::ScaledMiddleFirst => Self::middle_payload(),
             Self::LocalColPic | Self::LocalTemporal | Self::UnscaledDual => {
@@ -1157,7 +1180,11 @@ impl MixedGpm {
                 current[7..12].copy_from_slice(&[0x85, 0x7f, 0xff, 0xff, 0xfc]);
             }
         }
-        let mut data = mixed_const4_chain(&current, false);
+        current
+    }
+
+    pub fn chain(self) -> Vec<u8> {
+        let mut data = mixed_const4_chain(&self.payload(), false);
         if matches!(self, Self::Vertical) {
             // Change the base PPS scaling window from 62x64 to 64x66.
             assert_eq!(data[152], 0x0a);

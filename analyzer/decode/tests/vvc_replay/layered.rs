@@ -1253,10 +1253,24 @@ fn repeated_ilrp_slots_replay_the_selected_layers_at_delayed_display() {
         );
         check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
             let expected = match i {
-                11 => [
-                    spatial_vector(frames[9].record, 3, 14, -4, 0),
-                    spatial_vector(frames[second].record, 3, 14, 0, 4),
-                ],
+                11 => {
+                    let first = if matches!(case, gpm::RepeatedIlrp::NativeFirst) {
+                        10
+                    } else {
+                        9
+                    };
+                    assert_eq!(
+                        units.at(0, 0).unwrap().motion,
+                        SpatialMotion::Translational([
+                            spatial_vector(frames[8].record, 2, 0, 16, -16),
+                            spatial_vector(frames[first].record, 3, 0, 0, -4),
+                        ])
+                    );
+                    [
+                        spatial_vector(frames[9].record, 3, 14, -4, 0),
+                        spatial_vector(frames[second].record, 3, 14, 0, 4),
+                    ]
+                }
                 14 => [
                     spatial_vector(frames[11].record, 3, 0, 0, 0),
                     spatial_vector(frames[12].record, 4, 0, 0, 4),
@@ -1346,9 +1360,9 @@ fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
         };
         let (dx, dy, x, y) = match case {
             gpm::MixedGpm::Native => (16, 0, 16, -10),
-            gpm::MixedGpm::UnscaledDirectColPic | gpm::MixedGpm::UnscaledMiddleFirst => {
-                (16, -4, 9, -7)
-            }
+            gpm::MixedGpm::UnscaledDirectColPic
+            | gpm::MixedGpm::UnscaledMiddleFirst
+            | gpm::MixedGpm::ScaledMiddleFirst => (16, -4, 9, -7),
             gpm::MixedGpm::UnscaledBaseColPic | gpm::MixedGpm::UnscaledLateBase => (0, 0, -7, -10),
             _ => (12, -4, 19, -7),
         };
@@ -1356,7 +1370,9 @@ fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
         // layer 0. L1[0] names layer 2 at the same POC.
         let (first, last) = if matches!(
             case,
-            gpm::MixedGpm::UnscaledLateBase | gpm::MixedGpm::UnscaledMiddleFirst
+            gpm::MixedGpm::UnscaledLateBase
+                | gpm::MixedGpm::UnscaledMiddleFirst
+                | gpm::MixedGpm::ScaledMiddleFirst
         ) {
             (10, 9)
         } else {
@@ -1492,9 +1508,9 @@ fn mixed_gpm_replay_keeps_the_local_colpic_and_both_slot_14_bindings() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_after_an_unsupported_nonleading_base() {
+fn mixed_ilrp_replay_recovers_after_a_nonleading_scaled_base_without_tmvp() {
     use codec_vvc::decode::DecodeError;
-    for (bad, good) in gpm::MixedGpm::nonleading_scaled_base_chains() {
+    for (bad, good) in gpm::MixedGpm::nonleading_base_without_tmvp() {
         let bad = without_hashes(&bad);
         let good = without_hashes(&good);
         let control = open("clean.vvc", ended(&good));
