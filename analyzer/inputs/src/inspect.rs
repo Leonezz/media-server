@@ -174,8 +174,7 @@ fn inspect_builtin(
         }
         _ => &VideoParameters::Missing,
     };
-    let mut error_node = None;
-    let (raw_bytes, mut tree, mut error_message) = match target {
+    let (raw_bytes, tree, error_message) = match target {
         target if let Some(syntax) = crate::audio::by_target(target) => {
             let (tree, error) = (syntax.trace)(
                 slice.clone(),
@@ -307,12 +306,7 @@ fn inspect_builtin(
                 from_report(&slice, Raw::inspect_bytes(slice.clone()))
             }
         }
-        crate::targets::MP4_SAMPLE => {
-            let (bytes, tree, issue) = mp4::inspect_sample(session, frame, &slice, parameters);
-            let (owner, message) = issue.unzip();
-            error_node = owner;
-            (bytes, tree, message)
-        }
+        crate::targets::MP4_SAMPLE => mp4::inspect_sample(session, frame, &slice),
         crate::targets::MP4_AV2_CONFIG => mp4::inspect_av2_config(session, frame, &slice),
         crate::targets::MPEGTS_PACKET => {
             from_report(&slice, TsPacket::inspect_bytes(slice.clone()))
@@ -387,21 +381,6 @@ fn inspect_builtin(
         },
     };
 
-    if let Some(frame) = media
-        && let Some(binding) = bindings.get(&frame.codec)
-        && let Some(mount) = binding.mount
-        && (binding.syntax(target).is_some()
-            && binding
-                .configuration
-                .as_ref()
-                .is_none_or(|config| config.target != target)
-            || crate::syntax::profile(bindings, target).embeds_units)
-        && let ByteBacking::StreamSlice { layer_range, .. } = &backing
-    {
-        let failure = mount(session, frame, layer_range.start, &raw_bytes, &mut tree);
-        error_message = error_message.or(failure);
-    }
-
     let mut view = InspectView::new(
         session,
         target,
@@ -411,9 +390,32 @@ fn inspect_builtin(
         tree,
         error_message.map(analyzer_core::InspectMessage::Invalid),
     );
-    if let Some(node) = error_node {
-        view.attribute_error_to(node);
+    if target == crate::targets::MP4_SAMPLE {
+        mp4::mount_sample(&mut view, session, media, parameters);
     }
+    if let Some(frame) = media
+        && let Some(binding) = bindings.get(&frame.codec)
+        && let Some(mount) = binding.mount
+        && (binding.syntax(target).is_some()
+            && binding
+                .configuration
+                .as_ref()
+                .is_none_or(|config| config.target != target)
+            || crate::syntax::profile(bindings, target).embeds_units)
+        && let ByteBacking::StreamSlice { layer_range, .. } = &view.backing
+    {
+        let failure = mount(
+            session,
+            frame,
+            layer_range.start,
+            &view.raw_bytes,
+            &mut view.tree,
+        );
+        if view.error_message.is_none() {
+            view.error_message = failure.map(analyzer_core::InspectMessage::Invalid);
+        }
+    }
+
     if let Some(binding) = media.and_then(|f| bindings.get(&f.codec)) {
         view.profile.codec_roots = binding.roots;
     }

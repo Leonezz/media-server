@@ -376,7 +376,11 @@ impl InspectView {
         }
         let reject = |e| ExpansionError::rejected(e, Some(region.branch));
         let ids = next.tree.clear_children(region.branch).map_err(reject)?;
-        next.error_node = next.error_node.and_then(|node| ids[node.index()]);
+        next.error_node = next
+            .error_node
+            .and_then(|node| ids.get(node.index()).copied().flatten());
+        next.limits
+            .replace(&ids, region, whole, &mut next.tree, source);
         if raw {
             // The basic read can own escapes in a header that overlaps this
             // blob. Reloading a symbols page must keep their physical offsets.
@@ -435,11 +439,16 @@ impl InspectView {
         }
         next.snapshot = session.snapshot_ref();
         let pages = next.unit_pages.get_or_insert_with(|| {
-            let mut pages = UnitPages::default();
-            pages.record.observe(&self.tree, 0, 0);
-            pages
+            let mut record = super::RecordFailures::default();
+            record.observe(&self.tree, &self.limits, 0, 0);
+            UnitPages {
+                record: Some(record),
+                ..UnitPages::default()
+            }
         });
-        pages.record.remap(&ids, region, old.parent);
+        if let Some(record) = &mut pages.record {
+            record.remap(&ids, region, old.parent);
+        }
         pages.by_unit.insert(region.unit, outcome);
         Ok(next)
     }

@@ -182,6 +182,20 @@ fn a_standalone_unit_replaces_its_cold_budget_and_omitted_failure() {
         Err(ExpansionError::NoMatch)
     ));
 
+    let mut unsupported = detail.clone();
+    unsupported.tree.nodes[0].status = wire_codec::NodeStatus::Invalid;
+    unsupported.error_message = Some(analyzer_core::InspectMessage::Unsupported {
+        summary: "tool".into(),
+        cause: yams_diagnostics::reason!("test.usac.unsupported"),
+    });
+    let reported = view.with_unit_page(&s, region, unsupported).unwrap();
+    assert_eq!(
+        reported.inspection_summary().decode,
+        DecodeState::Unsupported
+    );
+    assert!(reported.unit_error(uid).is_some());
+    assert!(reported.error_message.is_none());
+
     let mut limited = detail;
     limited.tree.output_budget_exhausted = true;
     limited.tree.omitted_child_failure = true;
@@ -189,6 +203,75 @@ fn a_standalone_unit_replaces_its_cold_budget_and_omitted_failure() {
     assert!(refreshed.tree.output_budget_exhausted);
     assert!(refreshed.tree.omitted_child_failure);
     assert_eq!(refreshed.inspection_summary().decode, DecodeState::Failed);
+}
+
+#[test]
+fn replacing_nested_usac_limits_keeps_other_samples_and_independent_record_errors() {
+    use analyzer_core::{DecodeState, EntityAnchor, Expansion, inspect_lineage_node};
+
+    let s = file(&[(MONO, &[FIRST, FIRST])]);
+    let f = s.frame(FrameId(1)).unwrap();
+    let stack = s.resolve_lineage(EntityAnchor::Packet(f.packet_ids[0]));
+    let mut view = inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap();
+    let sample = |v: &analyzer_core::InspectView, id| {
+        v.tree
+            .nodes
+            .iter()
+            .find(|n| v.sample_at(n.id) == Some(id))
+            .unwrap()
+            .id
+    };
+    // Simulate a failed field omitted by the cold codec reader. Both mounts
+    // move the node ids and coalesce the codec's limit into a root notice.
+    let inspect = |anchor| {
+        let stack = s.resolve_lineage(anchor);
+        inspect_lineage_node(&s, stack.active_node().unwrap()).unwrap()
+    };
+    let mut child = inspect(EntityAnchor::Frame(f.id));
+    let parent = child.tree.find_by_path("sample_data").unwrap().id;
+    child.tree.clear_children(parent).unwrap();
+    let mut cold = inspect(EntityAnchor::SubUnit(f.sub_units[0])).tree;
+    cold.output_budget_exhausted = true;
+    cold.omitted_child_failure = true;
+    child.mount_unit(parent, cold, None);
+    let first = sample(&view, f.id);
+    let offset = view.tree.get(first).unwrap().span.start.byte;
+    view.mount_record(first, offset, child.clone()).unwrap();
+    let attach = |view: &analyzer_core::InspectView, id, clipped| {
+        let uid = s.frame(id).unwrap().sub_units[0];
+        let read = crate::playback().unit_inspector(&s, uid).unwrap();
+        let mut detail = read(&s, s.sub_unit(uid).unwrap(), None, &mut || false).unwrap();
+        detail.tree.output_budget_exhausted = clipped;
+        detail.tree.omitted_child_failure = clipped;
+        view.with_unit_page(&s, view.region_for_unit(&s, uid).unwrap(), detail)
+            .unwrap()
+    };
+    for record in [&child, &view] {
+        assert_eq!(record.inspection_summary().decode, DecodeState::Failed);
+        assert!(record.tree.diagnostics.iter().any(|d| d.is_budget_notice()));
+        let repaired = attach(record, f.id, false);
+        assert_eq!(repaired.inspection_summary().decode, DecodeState::Ok);
+        assert!(!repaired.tree.output_budget_exhausted && !repaired.tree.omitted_child_failure);
+        assert!(repaired.tree.diagnostics.is_empty());
+    }
+    let mut view = attach(&view, FrameId(1), true);
+    let second = sample(&view, FrameId(2));
+    assert!(view.expand(&s, Expansion::Node(second)).unwrap());
+    let view = attach(&view, FrameId(2), true);
+    let view = attach(&view, FrameId(1), false);
+    assert_eq!(view.inspection_summary().decode, DecodeState::Failed);
+    assert!(view.tree.output_budget_exhausted && view.tree.omitted_child_failure);
+    assert!(view.tree.diagnostics.iter().any(|d| d.is_budget_notice()));
+    let mut damaged = view.clone();
+    damaged.error_message = Some(analyzer_core::InspectMessage::Invalid(
+        "sample table".into(),
+    ));
+    let damaged = attach(&damaged, FrameId(2), false);
+    assert_eq!(damaged.inspection_summary().decode, DecodeState::Failed);
+    let view = attach(&view, FrameId(2), false);
+    assert_eq!(view.inspection_summary().decode, DecodeState::Ok);
+    assert!(!view.tree.output_budget_exhausted && !view.tree.omitted_child_failure);
+    assert!(view.tree.diagnostics.is_empty());
 }
 
 #[test]

@@ -1,4 +1,6 @@
 mod explanation;
+mod mount;
+use mount::ScopedLimits;
 mod transport;
 mod unit;
 use crate::{
@@ -56,6 +58,7 @@ pub struct InspectView {
     // A record can relay the message of a mounted child. By default
     // the message belongs to the record itself.
     error_node: Option<NodeId>,
+    limits: ScopedLimits,
     snapshot: crate::SnapshotRef,
     source_frame: Option<crate::FrameId>,
     expansion: Option<&'static dyn NodeExpansion>,
@@ -69,7 +72,9 @@ pub struct InspectView {
 /// even when another unit is expanded first.
 #[derive(Debug, Clone, Default)]
 struct UnitPages {
-    record: RecordFailures,
+    // A standalone whole-unit page has no independent record. Its
+    // reader can explain a rejected root with a typed unsupported tool.
+    record: Option<RecordFailures>,
     by_unit: std::collections::HashMap<crate::SubUnitId, UnitOutcome>,
 }
 
@@ -80,8 +85,18 @@ struct RecordFailures {
 }
 
 impl RecordFailures {
-    fn observe(&mut self, tree: &SyntaxTree, first_node: usize, first_issue: usize) {
-        self.omitted |= tree.omitted_child_failure;
+    fn observe(
+        &mut self,
+        tree: &SyntaxTree,
+        limits: &ScopedLimits,
+        first_node: usize,
+        first_issue: usize,
+    ) {
+        if tree.omitted_child_failure {
+            let before = self.nodes.len();
+            self.nodes.extend(limits.failed_since(first_node));
+            self.omitted |= before == self.nodes.len();
+        }
         self.nodes.extend(
             tree.nodes
                 .iter()
@@ -115,12 +130,8 @@ impl RecordFailures {
         });
     }
 
-    fn decode(&self) -> DecodeState {
-        if self.omitted || !self.nodes.is_empty() {
-            DecodeState::Failed
-        } else {
-            DecodeState::Ok
-        }
+    fn failed(&self) -> bool {
+        self.omitted || !self.nodes.is_empty()
     }
 }
 
@@ -315,19 +326,12 @@ impl InspectView {
             payload_kind: PayloadKind::Binary,
             error_message: None,
             error_node: None,
+            limits: ScopedLimits::default(),
             expansion: None,
             transport: None,
             unit_pages: Default::default(),
             blocked_ranges: Default::default(),
         })
-    }
-
-    /// Identify the mounted subtree whose error the containing record
-    /// reports. Independent record errors keep their original ownership.
-    pub fn attribute_error_to(&mut self, node: NodeId) {
-        if self.error_message.is_some() && self.tree.get(node).is_some() {
-            self.error_node = Some(node);
-        }
     }
 
     pub fn new(
@@ -372,6 +376,7 @@ impl InspectView {
             tree,
             error_message,
             error_node: None,
+            limits: ScopedLimits::default(),
         };
         view.append_transport_packets(session, 0);
         view
@@ -526,8 +531,16 @@ impl InspectView {
     pub fn inspection_summary(&self) -> CoverageSummary {
         let mut summary = CoverageSummary::for_tree(&self.tree, None);
         let record = match &self.unit_pages {
-            Some(pages) if summary.coverage.root_ok => pages.record.decode(),
-            _ => summary.decode,
+            None => summary.decode,
+            Some(pages) => {
+                if pages.record.as_ref().is_some_and(|failures| {
+                    failures.failed() || (!summary.coverage.root_ok && self.error_message.is_none())
+                }) {
+                    summary.decode = DecodeState::Failed;
+                    return summary;
+                }
+                DecodeState::Ok
+            }
         };
         summary.decode = DecodeState::resolve(
             self.error_message.as_ref(),
@@ -733,19 +746,18 @@ impl InspectView {
     // unit verdicts. Check only that suffix, even when a later step of the
     // request fails. A unit's existing diagnostic must not be counted twice.
     fn append_record_syntax<T>(&mut self, expand: impl FnOnce(&mut Self) -> T) -> T {
-        if self.unit_pages.is_none() {
+        if self.unit_pages.is_none() && self.limits.is_empty() {
             return expand(self);
         }
         let first_node = self.tree.nodes.len();
         let first_issue = self.tree.diagnostics.len();
-        // An earlier unit may have lost a failed child. Observe only
-        // omissions added by this expansion before restoring the union.
-        let previous = std::mem::take(&mut self.tree.omitted_child_failure);
+        let previous = self.limits.begin_append(&mut self.tree);
         let result = expand(self);
-        if let Some(pages) = &mut self.unit_pages {
-            pages.record.observe(&self.tree, first_node, first_issue);
+        if let Some(record) = self.unit_pages.as_mut().and_then(|p| p.record.as_mut()) {
+            record.observe(&self.tree, &self.limits, first_node, first_issue);
         }
-        self.tree.omitted_child_failure |= previous;
+        self.limits
+            .finish_append(&mut self.tree, first_node, previous);
         result
     }
 
@@ -901,6 +913,7 @@ mod tests {
             tree,
             error_message: None,
             error_node: None,
+            limits: ScopedLimits::default(),
             snapshot: crate::SnapshotRef {
                 source_id: crate::SourceId::allocate(),
                 revision: 0,
@@ -909,7 +922,7 @@ mod tests {
             expansion: None,
             transport: None,
             unit_pages: Some(UnitPages {
-                record: RecordFailures::default(),
+                record: Some(RecordFailures::default()),
                 by_unit: [(unit, UnitOutcome::Reported(issue))].into(),
             }),
             blocked_ranges: Default::default(),
@@ -947,6 +960,12 @@ mod tests {
         });
         assert_eq!(state(&failed), DecodeState::Failed);
         assert!(format_view_text(&failed).contains("parse error"));
+        let mut unsupported = failed.clone();
+        unsupported.error_message = Some(InspectMessage::Unsupported {
+            summary: "tool".into(),
+            cause: reason!("test.unsupported"),
+        });
+        assert_eq!(state(&unsupported), DecodeState::Failed);
         let mut damaged = view.clone();
         damaged.append_record_syntax(|v| {
             let mut child = Raw::inspect_bytes(Bytes::from_static(&[0])).tree;
@@ -957,10 +976,16 @@ mod tests {
         view.tree.nodes[0].status = wire_codec::NodeStatus::Invalid;
         assert_eq!(state(&view), DecodeState::Failed);
         view.tree.nodes[0].status = wire_codec::NodeStatus::Ok;
-        view.unit_pages.as_mut().unwrap().record.omitted = true;
+        view.unit_pages
+            .as_mut()
+            .unwrap()
+            .record
+            .as_mut()
+            .unwrap()
+            .omitted = true;
         assert_eq!(state(&view), DecodeState::Failed);
         let pages = view.unit_pages.as_mut().unwrap();
-        pages.record.omitted = false;
+        pages.record.as_mut().unwrap().omitted = false;
         pages.by_unit.insert(unit, UnitOutcome::SyntaxFailure);
         assert!(view.unit_loaded(unit));
         assert!(view.unit_error(unit).is_none());
