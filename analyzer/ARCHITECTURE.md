@@ -1370,6 +1370,13 @@ FAC and LPC share the inverse algebraic vector quantizer. Inspection
 keeps the transmitted codebook and Voronoi indices and exposes the
 eight signed RE8 coefficients at the end of each complete index. These
 derived values consume no bits and precede FAC gain and LPC weighting.
+Each complete LPC filter can then expose 16 ordered line spectral
+frequencies in the 12.8 kHz reference domain. The reader reconstructs
+them on demand in transmission order. Only the terminal absolute LPC4
+indices of each complete LPD channel enter syntax history. They supply
+LPC0 on a continuous transition. Missing history leaves interpolated
+LPC1 unresolved while independently recoverable filters remain available.
+Omitted boundaries inside a long TCX block retain a distinct state.
 TCX shares the arithmetic decoder with FD. Within a superframe the next
 transform uses the preceding transform's model. An ACELP-only
 superframe carries forward the last available model of that channel,

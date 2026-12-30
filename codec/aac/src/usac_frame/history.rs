@@ -6,8 +6,8 @@ pub use saved::{FdHistory, SyntaxHistory};
 
 use super::{
     AACCodecError, AACCodecResult, ChannelPrefix, ChannelSlot, CoreElement, CoreMode, Division,
-    Element, Extension, FdChannel, FdTools, FrameElement, FrameEnd, IcsInfo, SecondChannel,
-    Spectrum, UsacConfig, UsacFrame, extension::PreRoll, spectral::Model,
+    Element, Extension, FdChannel, FdTools, FrameElement, FrameEnd, IcsInfo, LpcFilter,
+    SecondChannel, Spectrum, UsacConfig, UsacFrame, extension::PreRoll, spectral::Model,
 };
 
 use crate::mpeg4_configuration::usac_specific_config::{
@@ -22,9 +22,9 @@ pub(crate) enum Side {
 }
 
 /// Parsed and retained channels use the same mode and window rules.
-/// Only the representation of an available arithmetic model differs.
+/// Arithmetic models and terminal LPC parameters can be borrowed or owned.
 #[derive(Clone, Copy)]
-pub(super) enum ChannelState<M> {
+pub(super) enum ChannelState<M, L> {
     Unknown,
     /// Both mode bits precede the streams, even if the first one stalled.
     Pending(CoreMode),
@@ -35,16 +35,24 @@ pub(super) enum ChannelState<M> {
     Lpd {
         last: Division,
         window: Option<M>,
+        lpc4: Option<L>,
     },
 }
 
-pub(super) type Previous<'a> = ChannelState<Model<'a>>;
+pub(super) type Previous<'a> = ChannelState<Model<'a>, &'a LpcFilter>;
 
 impl<'a> Previous<'a> {
     pub(super) fn window(self) -> Option<Model<'a>> {
         match self {
             Self::Fd { window, .. } | Self::Lpd { window, .. } => window,
             Self::Unknown | Self::Pending(_) => None,
+        }
+    }
+
+    pub(super) fn lpc4(self) -> Option<&'a LpcFilter> {
+        match self {
+            Self::Lpd { lpc4, .. } => lpc4,
+            _ => None,
         }
     }
 
@@ -329,6 +337,7 @@ impl<'a> CoreContext<'a> {
             ChannelPrefix::LinearPrediction(lpd) => Previous::Lpd {
                 last: lpd.lpd_mode.divisions()[3],
                 window: lpd.last_model(),
+                lpc4: lpd.terminal_lpc(),
             },
         }
     }
