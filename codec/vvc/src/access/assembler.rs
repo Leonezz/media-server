@@ -1430,17 +1430,29 @@ impl<T> VvcAccessUnitAssembler<T> {
                     // A later BP is also eligible for an independent byte
                     // check. It does not restart any running HRD clock.
                     let htid = operating_point.highest_tid();
-                    let initial =
-                        checked
-                            .targets
-                            .hrd
-                            .bind_level(&picture.config, htid, external_htid);
+                    let mut crossing = None;
+                    let initial = match checked.targets.hrd.bind_level(
+                        &picture.config,
+                        htid,
+                        external_htid,
+                        &self.units,
+                        &mut crossing,
+                    ) {
+                        Ok(initial) => initial,
+                        Err(error) => {
+                            if let Some(i) = crossing {
+                                at(&self.units[i].1);
+                            }
+                            return Err(error);
+                        }
+                    };
                     if picture.header.temporal_id() == htid
-                        && let Some(rate) = initial
+                        && let Some((rate, delay)) = initial
                     {
                         if matches!(self.sequence, Sequence::Start)
                             && refresh
                             && let Some((slice, reason)) = rate.initial_partition_issue(
+                                delay,
                                 picture.config.picture().tile_count(),
                                 picture.slices.len(),
                             )
@@ -1456,7 +1468,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                             at(tag);
                             return Err(VvcCodecError::picture(reason));
                         }
-                        if let Some(i) = rate.initial_bytes().excess(&self.units) {
+                        if let Some(i) = rate.initial_bytes(delay).excess(&self.units) {
                             at(&self.units[i].1);
                             return Err(VvcCodecError::picture(
                                 "VVC AU exceeds the initial HRD byte limit",

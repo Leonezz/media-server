@@ -64,9 +64,9 @@ pub struct VvcSeiSource<T> {
 /// to the complete `units()` of the picture's original access unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcOrderSignal {
-    /// The later output picture's PT, even when another AU released it.
+    /// The PT at the later removal or display endpoint, even on a delayed release.
     PictureTiming(usize),
-    /// The first NAL crossing the current AU's removal interval byte limit.
+    /// The first NAL crossing the current removal interval or CPB byte limit.
     HrdBytes(usize),
     /// The first field can belong to an earlier access unit.
     FieldPair(usize),
@@ -403,6 +403,11 @@ impl<T: Copy> VvcOutputOrder<T> {
                                 reason,
                             }
                         }
+                        (VvcCodecError::InvalidPicture { reason }, None) => OutputError::Signal {
+                            id,
+                            signal: VvcOrderSignal::PictureTiming(nal),
+                            reason,
+                        },
                         (error, _) => OutputError::Codec(error),
                     })?
             } else {

@@ -461,6 +461,12 @@ Neither lookup reconstructs a match from raw SDP, a nearby packet or an SSRC.
   derives signed picture order counts, binds each slice's short- and long-term
   L0/L1 entries and maintains the decoded picture buffer (DPB). Its reorder
   and latency limits govern display events. HRD timing and PTS remain separate.
+  The HRD clock checks removal intervals as access units arrive. Output
+  intervals are checked at DPB release, including delayed releases at EOB.
+  An interval error points back to the original picture timing SEI. With a
+  bound low-delay VCL schedule, the byte that proves a CPB overflow may
+  arrive much later than the affected interval. The diagnostic identifies
+  the NAL containing that byte.
   A change of operating point can hand pending pictures to the next sequence.
   The first picture unit decides whether to release or discard them. Layer
   and reference state start afresh. A gap or a failed assembly cancels the handoff.

@@ -325,7 +325,7 @@ impl VvcReferenceIndex {
         {
             source = Some(message.unit);
             (
-                "Inconsistent VVC picture timing in output order",
+                "Inconsistent VVC removal or output timing",
                 yams_diagnostics::frame!(
                     "references.vvc_picture_timing",
                     frame_id = id.frame.0,

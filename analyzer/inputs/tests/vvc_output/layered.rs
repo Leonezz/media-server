@@ -281,6 +281,67 @@ fn sole_assembly_error(s: &AnalysisSession, record: usize, range: &str) {
     assert!(s.sub_units[record].label.contains(" (assembly:"));
 }
 
+const LOW_DELAY: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-hrd-low-delay.vvc");
+
+#[test]
+fn one_late_vcl_byte_changes_the_following_removal_and_output_constraints() {
+    assert_eq!(raw(LOW_DELAY.to_vec()).presentation().displays().len(), 7);
+    for (byte, mask, reason) in [
+        (604, 4, "VVC removal interval violates FrVal"),
+        (394, 0x20, "VVC output interval violates FrVal"),
+    ] {
+        let mut bytes = LOW_DELAY.to_vec();
+        bytes[byte] ^= mask;
+        let s = raw(bytes.clone());
+        sole_assembly_error(&s, 12, "600..608");
+        let frames = assemblies(&s).unwrap().frames();
+        let error = s.reference_error(frames[2].record).unwrap();
+        assert!(matches!(
+            yams_diagnostics::find_source::<VvcCodecError>(error),
+            Some(VvcCodecError::InvalidPicture { reason: r }) if *r == reason
+        ));
+        let report = yams_diagnostics::DiagnosticReport::capture(error).to_string();
+        assert!(report.contains("references.vvc_picture_timing"), "{report}");
+
+        // One fewer FD byte keeps AU 1 on its nominal removal tick.
+        assert_eq!(bytes.remove(442), 0xff);
+        let exact = raw(bytes);
+        assert!(exact.diagnostics.is_empty(), "{:?}", exact.diagnostics);
+        assert_eq!(exact.presentation().displays().len(), 7);
+    }
+}
+
+#[test]
+fn earlier_cbr_backlog_is_proven_by_the_last_filler_nal() {
+    let mut bytes = LOW_DELAY.to_vec();
+    // Clear the AU 2 output delay, move a shorter FD to AU 6 and
+    // signal a 256-byte CBR buffer with the corresponding initial pair.
+    bytes[605] = 0;
+    let mut filler: Vec<_> = bytes[437..538].to_vec();
+    filler.drain(5..11);
+    bytes.splice(1068..1068, filler);
+    bytes.drain(437..538);
+    bytes[161..163].copy_from_slice(&[0x16, 0x80]);
+    bytes.splice(128..131, [0x04, 0x88]);
+    let s = raw(bytes.clone());
+    sole_assembly_error(&s, 25, "969..1061");
+    let frames = assemblies(&s).unwrap().frames();
+    let error = s.reference_error(frames[6].record).unwrap();
+    assert!(matches!(
+        yams_diagnostics::find_source::<VvcCodecError>(error),
+        Some(VvcCodecError::InvalidPicture {
+            reason: "VVC coded picture buffer overflow"
+        })
+    ));
+    let report = yams_diagnostics::DiagnosticReport::capture(error).to_string();
+    assert!(report.contains("references.vvc_hrd_bytes"), "{report}");
+    // The VBR schedule has a real idle interval and fits the same CPB.
+    bytes[129] &= !0x80;
+    let vbr = raw(bytes);
+    assert!(vbr.diagnostics.is_empty(), "{:?}", vbr.diagnostics);
+    assert_eq!(vbr.presentation().displays().len(), 7);
+}
+
 #[test]
 fn reordered_output_interval_points_to_the_original_pt_even_at_a_later_eob() {
     const B: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-pt-spacing-b.vvc");

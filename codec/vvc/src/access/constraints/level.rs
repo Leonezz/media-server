@@ -395,21 +395,33 @@ pub(in crate::access) struct AuByteLimit {
     nal_hrd: bool,
 }
 
+// §C.1. Both the HSS and MinCr use the same Type I selection.
+// Type II framing belongs to the HSS only, never to MinCr.
+pub(in crate::access) fn nal_bytes(nal: &VvcNalUnit, nal_hrd: bool) -> usize {
+    let kind = nal.header().nal_unit_type;
+    if !nal.must_discard()
+        && (nal_hrd || kind.is_vcl() || matches!(kind, VvcNaluType::PhNut | VvcNaluType::FdNut))
+    {
+        nal.encoded_len()
+    } else {
+        0
+    }
+}
+
 impl AuByteLimit {
+    pub(in crate::access) fn type_i(bytes: u64) -> Self {
+        Self {
+            bytes: bytes.into(),
+            nal_hrd: false,
+        }
+    }
+
     /// First retained NAL crossing the limit, in physical AU order. Include
     /// the header and emulation prevention, never Annex B or transport framing.
     pub(in crate::access) fn excess<T>(self, units: &[(VvcNalUnit, T)]) -> Option<usize> {
         let mut remaining = self.bytes;
         for (index, (nal, _)) in units.iter().enumerate() {
-            let kind = nal.header().nal_unit_type;
-            if nal.must_discard()
-                || !(self.nal_hrd
-                    || kind.is_vcl()
-                    || matches!(kind, VvcNaluType::PhNut | VvcNaluType::FdNut))
-            {
-                continue;
-            }
-            let Some(left) = remaining.checked_sub(nal.encoded_len() as u128) else {
+            let Some(left) = remaining.checked_sub(nal_bytes(nal, self.nal_hrd) as u128) else {
                 return Some(index);
             };
             remaining = left;
@@ -432,6 +444,22 @@ pub(in crate::access) struct RemovalRate {
     area: u32,
     format: ProfileFormat,
     nal_hrd: bool,
+}
+
+// Extra time between nominal and actual removal of AU 0, in seconds.
+#[derive(Clone, Copy)]
+pub(in crate::access) struct InitialDelay {
+    n: u128,
+    d: u128,
+}
+impl InitialDelay {
+    pub(in crate::access) const ZERO: Self = Self { n: 0, d: 1 };
+    pub(in crate::access) fn new(late: u64, units: u32, scale: u32) -> Self {
+        Self {
+            n: u128::from(late) * u128::from(units),
+            d: u128::from(scale),
+        }
+    }
 }
 
 enum Spacing {
@@ -483,7 +511,7 @@ impl RemovalRate {
         }
         let hrd = sps.timing_hrd.as_ref()?;
         let row = VvcHrdSublayer::for_tid(&hrd.sublayers, p.sps_max_sublayers_minus1, htid)?;
-        if row.low_delay_hrd_flag == Some(true) || row.schedule_count() == 0 {
+        if row.schedule_count() == 0 {
             return None;
         }
         let code = if config.vps().is_some() || external_htid {
@@ -537,13 +565,15 @@ impl RemovalRate {
         }
     }
 
-    // §A.4.2 g. One decoded picture in this OLS. The non-low-delay
-    // schedule has no arrival-dependent correction to nominal removal.
-    pub(in crate::access) fn initial_bytes(self) -> AuByteLimit {
+    // §A.4.2 g. Keep the arrival correction as a fraction through MinCr.
+    // On saturation the limit already exceeds any representable AU.
+    pub(in crate::access) fn initial_bytes(self, delay: InitialDelay) -> AuByteLimit {
         let hz = self.max_hz();
+        let sr = u128::from(self.limits().samples_per_second);
+        let base = (u128::from(self.area) * hz).max(sr) * delay.d;
         self.byte_limit(
-            (u128::from(self.area) * hz).max(u128::from(self.limits().samples_per_second)),
-            hz,
+            base.saturating_add(delay.n.saturating_mul(sr * hz)),
+            hz * delay.d,
         )
     }
 
@@ -566,29 +596,36 @@ impl RemovalRate {
         Limits::for_level(self.level).expect("finite level")
     }
 
-    /// §§A.4.2 c/i, C.1 and C.2.3. With a non-low-delay schedule,
-    /// AU 0 is removed at its nominal time, for both AU and DU operation.
-    /// Return the first excess slice, or the first VCL for a PPS grid issue.
+    /// §§A.4.2 c/i, C.1 and C.2.3. Both partition limits saturate
+    /// within one second. The first term is common to slices and tiles.
     pub(in crate::access) fn initial_partition_issue(
         self,
+        delay: InitialDelay,
         tiles: u32,
         slices: usize,
     ) -> Option<(usize, &'static str)> {
         let limits = self.limits();
-        let allowed = |count| partition_limit(count, self.area.into(), limits.samples.into());
-        if tiles as usize > allowed(limits.tiles) {
+        let samples = u128::from(limits.samples);
+        let allowed = |count, rate| {
+            partition_limit(
+                count,
+                u128::from(self.area) * delay.d + delay.n.min(delay.d) * rate,
+                samples * delay.d,
+            )
+        };
+        if tiles as usize > allowed(limits.tiles, 120 * samples) {
             return Some((0, "tile count exceeds the initial HRD AU limit"));
         }
-        let limit = allowed(limits.slices);
+        let limit = allowed(limits.slices, u128::from(limits.samples_per_second));
         (slices > limit).then_some((limit, "slice count exceeds the initial HRD AU limit"))
     }
 
-    /// §A.4.2 a/d/j for consecutive, non-low-delay removal times. The
-    /// preceding SPS sets the sample bound, the new AU sets both counts.
+    /// §A.4.2 a uses nominal removal minus the previous actual removal.
+    /// For d/j both endpoints are actual removals.
     pub(in crate::access) fn check_interval(
         self,
         previous: Self,
-        ticks: u64,
+        (nominal, actual): (u64, u64),
         num_units_in_tick: u32,
         time_scale: u32,
         tiles: u32,
@@ -596,13 +633,14 @@ impl RemovalRate {
     ) -> VvcCodecResult<()> {
         let d = u128::from(time_scale);
         // At a second or more all rates saturate, even at level 1.
-        let n = (u128::from(ticks) * u128::from(num_units_in_tick)).min(d);
-        if let Some(issue) = previous.spacing(self, n, d) {
+        let elapsed = |ticks: u64| (u128::from(ticks) * u128::from(num_units_in_tick)).min(d);
+        if let Some(issue) = previous.spacing(self, elapsed(nominal), d) {
             return Err(VvcCodecError::picture(match issue {
                 Spacing::Samples => "VVC removal interval violates MaxLumaSr",
                 Spacing::Frequency => "VVC removal interval violates FrVal",
             }));
         }
+        let n = elapsed(actual);
         let limits = self.limits();
         let max_slices = partition_limit(
             limits.slices,
@@ -805,24 +843,38 @@ fn removal_bounds_keep_table_a3_precision_through_full_width_delays() {
     assert_eq!(full.limits().samples_per_second, 4_812_963_840);
     for ticks in [1_u64 << 8, 1 << 16, 1 << 32, u64::MAX] {
         if let Ok(scale) = u32::try_from(u128::from(ticks) * 60) {
-            full.check_interval(full, ticks, 1, scale, 990, 1000)
+            full.check_interval(full, (ticks, ticks), 1, scale, 990, 1000)
                 .unwrap();
             assert!(
-                full.check_interval(full, ticks, 1, scale + 1, 1, 1)
+                full.check_interval(full, (ticks, ticks), 1, scale + 1, 1, 1)
                     .is_err()
             );
         }
-        full.check_interval(full, ticks, u32::MAX, u32::MAX, 990, 1000)
+        full.check_interval(full, (ticks, ticks), u32::MAX, u32::MAX, 990, 1000)
             .unwrap();
     }
     // 960 Hz at High tier. Floor(1000×60/960) slices and
     // floor(990×120/960) tiles, with no rounding up at either limit.
     let small = RemovalRate { area: 4096, ..full };
-    small.check_interval(small, 1, 1, 960, 123, 62).unwrap();
+    let late = InitialDelay::new(1, 1, 960);
+    assert_eq!(small.initial_partition_issue(late, 123, 62), None);
+    assert_eq!(small.initial_partition_issue(late, 123, 63).unwrap().0, 62);
+    assert_eq!(small.initial_partition_issue(late, 124, 62).unwrap().0, 0);
+    small
+        .check_interval(small, (1, 2), 1, 960, 247, 125)
+        .unwrap();
+    assert!(
+        small
+            .check_interval(small, (0, 2), 1, 960, 247, 125)
+            .is_err()
+    );
+    small
+        .check_interval(small, (1, 1), 1, 960, 123, 62)
+        .unwrap();
     for (scale, tiles, slices) in [(961, 1, 1), (960, 123, 63), (960, 124, 62)] {
         assert!(
             small
-                .check_interval(small, 1, 1, scale, tiles, slices)
+                .check_interval(small, (1, 1), 1, scale, tiles, slices)
                 .is_err()
         );
     }
@@ -830,8 +882,8 @@ fn removal_bounds_keep_table_a3_precision_through_full_width_delays() {
         high: false,
         ..small
     };
-    small.check_interval(main, 1, 1, 960, 1, 1).unwrap();
-    assert!(main.check_interval(small, 1, 1, 961, 1, 1).is_err());
+    small.check_interval(main, (1, 1), 1, 960, 1, 1).unwrap();
+    assert!(main.check_interval(small, (1, 1), 1, 961, 1, 1).is_err());
 }
 
 #[test]
@@ -844,18 +896,22 @@ fn min_cr_combines_profile_tier_level_and_the_exact_removal_interval() {
         nal_hrd: false,
     };
     // MaxLumaSr / 300 dominates 32x32 but not 64x64 at level 1.
-    assert_eq!(small.initial_bytes().bytes, 1728);
+    assert_eq!(small.initial_bytes(InitialDelay::ZERO).bytes, 1728);
+    assert_eq!(
+        small.initial_bytes(InitialDelay::new(1, 1, 600)).bytes,
+        2592
+    );
     let full = RemovalRate {
         area: 64 * 64,
         ..small
     };
-    assert_eq!(full.initial_bytes().bytes, 3840);
+    assert_eq!(full.initial_bytes(InitialDelay::ZERO).bytes, 3840);
     assert_eq!(
         RemovalRate {
             level: VvcLevelIdc::L2,
             ..full
         }
-        .initial_bytes()
+        .initial_bytes(InitialDelay::ZERO)
         .bytes,
         11520
     );
@@ -869,13 +925,13 @@ fn min_cr_combines_profile_tier_level_and_the_exact_removal_interval() {
         format: ProfileFormat::Main12_444,
         ..full
     };
-    assert_eq!(high.initial_bytes().bytes, 174_080);
+    assert_eq!(high.initial_bytes(InitialDelay::ZERO).bytes, 174_080);
     assert_eq!(
         RemovalRate {
             format: ProfileFormat::Main10_444,
             ..high
         }
-        .initial_bytes()
+        .initial_bytes(InitialDelay::ZERO)
         .bytes,
         87_040
     );

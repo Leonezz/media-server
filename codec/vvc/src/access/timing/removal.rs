@@ -1,15 +1,20 @@
 //! H.266 §§C.2.3, C.3.3 and D.4.2. A clock for a continuous sequence of
 //! whole AUs, measured from the first removal. No transport or wall clock.
+mod low_delay;
+
 use super::VvcHrdSublayer;
 use crate::{
     VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, VvcConfig, VvcLayerId,
-    access::constraints::level::RemovalRate, params::MAX_TEMPORAL_ID,
+    VvcNalUnit,
+    access::constraints::level::{AuByteLimit, InitialDelay, RemovalRate, nal_bytes},
+    params::MAX_TEMPORAL_ID,
 };
 use codec_h26x::{VvcBufferingPeriod, VvcPtSublayer, VvcSeiTiming};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Period {
+    initial: Option<low_delay::Initial>,
     width: u8,
     increment_minus1: u32,
     highest: u8,
@@ -59,17 +64,45 @@ impl Signal {
     // Keep the selected level, including the distinction between a
     // signalled OPI and an external Htid. Return a rate for AU 0 only
     // when this AU actually carries an applicable whole-picture BP.
-    pub(in crate::access) fn bind_level(
+    pub(in crate::access) fn bind_level<T>(
         &mut self,
         config: &VvcConfig,
         htid: u8,
         external_htid: bool,
-    ) -> Option<RemovalRate> {
-        let has_bp = matches!(&self.bp, Binding::Bound(period) if period.covers(htid));
-        if has_bp || matches!(self.pt, Binding::Bound(_)) {
+        units: &[(VvcNalUnit, T)],
+        crossing: &mut Option<usize>,
+    ) -> VvcCodecResult<Option<(RemovalRate, InitialDelay)>> {
+        let bp = match &self.bp {
+            Binding::Bound(period) if period.covers(htid) => Some(period),
+            _ => None,
+        };
+        if bp.is_some() || matches!(self.pt, Binding::Bound(_)) {
             self.rate = RemovalRate::bind(config, htid, external_htid);
         }
-        if has_bp { self.rate } else { None }
+        let (Some(period), Some(rate)) = (bp, self.rate) else {
+            return Ok(None);
+        };
+        let sps = config.sequence();
+        let hrd = sps.timing_hrd.as_ref().expect("bound HRD rate");
+        let row =
+            VvcHrdSublayer::for_tid(&hrd.sublayers, sps.prefix.sps_max_sublayers_minus1, htid)
+                .expect("bound HRD sublayer");
+        let delay = if row.low_delay_hrd_flag == Some(true) {
+            // This independent AU-0 test does not mutate a running clock.
+            let mut arrival = match period.arrival(config) {
+                Ok(arrival) => arrival,
+                Err(VvcCodecError::Unsupported { .. }) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+            InitialDelay::new(
+                arrival.receive(0, units, crossing)?,
+                hrd.general.num_units_in_tick,
+                hrd.general.time_scale,
+            )
+        } else {
+            InitialDelay::ZERO
+        };
+        Ok(Some((rate, delay)))
     }
 
     pub(in crate::access) fn note(
@@ -82,6 +115,7 @@ impl Signal {
             self.bp = bp.map_or(Binding::Unresolved, |bp| {
                 let table = &bp.bp_cpb_removal_delay_delta_val;
                 Binding::Bound(Period {
+                    initial: low_delay::Initial::from_bp(bp),
                     width: bp.bp_cpb_removal_delay_length_minus1 + 1,
                     increment_minus1: bp.bp_cpb_removal_delay_delta_minus1,
                     highest: bp.bp_max_sublayers_minus1,
@@ -158,9 +192,9 @@ impl<T> VvcAccessUnit<T> {
     }
 }
 
-/// Nominal removal and display times in units of one HRD ClockTick.
-/// The first nominal removal is the local origin. The BP's initial filling
-/// delay concerns delivery before that origin, not the composition offset.
+/// CPB removal and display times in units of one HRD ClockTick.
+/// Relative to the first removal on the selected timeline. Initial BP
+/// filling occurs before removal and is not a composition offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VvcHrdTime {
     pub num_units_in_tick: u32,
@@ -337,6 +371,8 @@ struct Active {
     witnessed: bool,
     rate: Option<RemovalRate>,
     time: VvcHrdTime,
+    nominal: u64,
+    low_delay: Option<Box<low_delay::Schedule>>,
     period: Period,
     base: u64,
     predictor: Predictors,
@@ -349,11 +385,47 @@ struct Active {
 /// certifying the interval across the join. Use a fresh clock at a timeline
 /// discontinuity. Unbound messages and schedules requiring external
 /// arrival times fail without advancing.
-/// This does not simulate buffer occupancy or validate transport arrival times.
+/// Low delay requires one uninterrupted T0 VCL schedule. Its input is
+/// modelled by the HSS, independent of actual transport arrival times.
 #[derive(Clone, Default, Debug)]
 pub struct VvcHrdClock(Option<Active>);
 
 impl VvcHrdClock {
+    /// True when the Annex C CPB overflow check covers the whole observed
+    /// prefix. A VBR proof that exhausts the retained limit budget still
+    /// detects proven overflows and preserves the exact removal timeline.
+    pub fn cpb_occupancy_complete(&self) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|a| a.low_delay.as_ref())
+            .is_some_and(|s| s.occupancy_complete())
+    }
+
+    /// Most recently committed times relative to the first *nominal*
+    /// removal. On a low-delay schedule, keep the signalled output delay
+    /// but omit (1608)'s late-arrival adjustment on both timestamps.
+    /// H.222.0 §2.4.3.7 uses this pair for PES. The decoding process
+    /// uses the actual times returned by [Self::observe] (§2.23.1 note 4).
+    pub fn nominal_time(&self) -> Option<VvcHrdTime> {
+        let a = self.0.as_ref()?;
+        let mut time = a.time;
+        if a.low_delay.is_some() {
+            let delay = time.output - time.removal;
+            time.removal = a.nominal;
+            time.output = a.nominal + delay;
+        }
+        Some(time)
+    }
+
+    /// Offset of the first actual removal from the first nominal removal,
+    /// in ClockTicks. Zero without a bound low-delay schedule.
+    pub fn initial_lateness(&self) -> u64 {
+        self.0
+            .as_ref()
+            .and_then(|a| a.low_delay.as_ref())
+            .map_or(0, |s| s.first_late)
+    }
+
     // Output ordering can continue without a usable HRD clock. Never
     // bridge a gap using a prior counter or synthesize a time from POC.
     pub(crate) fn output_time<T>(
@@ -362,9 +434,12 @@ impl VvcHrdClock {
         nal: usize,
     ) -> Result<Option<OutputTime>, (VvcCodecError, Option<usize>)> {
         let mut crossing = None;
-        let mut read = |this: &Self| this.candidate(unit, |i| crossing = Some(i));
+        let mut read = |this: &Self| this.candidate(unit, &mut crossing);
         let mut result = read(self);
-        if matches!(result, Err(VvcCodecError::Unsupported { .. })) && self.0.take().is_some() {
+        if matches!(result, Err(VvcCodecError::Unsupported { .. }))
+            && let Some(previous) = self.0.take()
+            && previous.low_delay.is_none()
+        {
             // A new BP may independently establish a supported schedule.
             result = read(self);
         }
@@ -392,13 +467,19 @@ impl VvcHrdClock {
     }
 
     /// As [Self::observe], reporting the first NAL that crosses the
-    /// interval byte limit. A rejected AU does not advance the clock.
+    /// interval or CPB byte limit. A rejected AU does not advance the clock.
     pub fn observe_tracked<T>(
         &mut self,
         unit: &VvcAccessUnit<T>,
         at: impl FnOnce(&T),
     ) -> VvcCodecResult<Option<VvcHrdTime>> {
-        let Some(next) = self.candidate(unit, |index| at(&unit.units()[index].1))? else {
+        let mut crossing = None;
+        let Some(next) = self.candidate(unit, &mut crossing).inspect_err(|_| {
+            if let Some(index) = crossing {
+                at(&unit.units()[index].1);
+            }
+        })?
+        else {
             return Ok(None);
         };
         let time = next.time;
@@ -412,7 +493,7 @@ impl VvcHrdClock {
     fn candidate<T>(
         &self,
         unit: &VvcAccessUnit<T>,
-        at: impl FnOnce(usize),
+        crossing: &mut Option<usize>,
     ) -> VvcCodecResult<Option<Active>> {
         let (signal, reference) = unit.hrd_signal();
         let active = self.0.as_ref();
@@ -455,7 +536,6 @@ impl VvcHrdClock {
             || !period.covers(htid)
             || period.alternative
             || (active.is_some() && start && period.concatenation)
-            || row.low_delay_hrd_flag == Some(true)
         {
             return Err(VvcCodecError::unsupported(
                 "unsupported VVC AU timing operation",
@@ -463,7 +543,7 @@ impl VvcHrdClock {
         }
         let num_units_in_tick = hrd.general.num_units_in_tick;
         let time_scale = hrd.general.time_scale;
-        let (removal, top_removal, base, predictor) = if let Some(active) = active {
+        let (nominal, top_removal, base, predictor) = if let Some(active) = active {
             // (1632) predicts each sublayer independently. A new BP can
             // change the selected Htid without breaking assembly order.
             // A new BP supplies this AU's timing layout even if the
@@ -480,7 +560,7 @@ impl VvcHrdClock {
             }
             let (counter, delay, highest) = active.predictor.advance(period, pt, start)?;
             let removal = active.base.checked_add(delay).ok_or_else(clock_overflow)?;
-            if removal <= active.time.removal {
+            if removal <= active.nominal {
                 return Err(VvcCodecError::picture(
                     "VVC nominal removal time does not advance",
                 ));
@@ -502,25 +582,72 @@ impl VvcHrdClock {
             }
             (0, 0, 0, Predictors::RESET)
         };
+        let ols = unit.operating_point().ols_index();
+        let layer = unit.layer_id();
+        let adjacent =
+            active.filter(|a| unit.follows(&a.previous) && a.ols == ols && a.layer == layer);
+        let (removal, output_base, low_delay) = if row.low_delay_hrd_flag == Some(true) {
+            let arrival = period.arrival(unit.config())?;
+            if let Some(a) = active {
+                let Some(mut schedule) =
+                    a.low_delay.clone().filter(|_| !start && adjacent.is_some())
+                else {
+                    return Err(VvcCodecError::unsupported(
+                        "discontinuous low-delay VVC HRD schedule",
+                    ));
+                };
+                let actual = schedule.advance(
+                    arrival,
+                    unit.units(),
+                    crossing,
+                    nominal,
+                    nominal - a.nominal,
+                )?;
+                if actual <= a.time.removal {
+                    return Err(VvcCodecError::picture(
+                        "VVC CPB removal time does not advance",
+                    ));
+                }
+                (actual, actual, Some(schedule))
+            } else {
+                (
+                    0,
+                    0,
+                    Some(Box::new(low_delay::Schedule::start(
+                        arrival,
+                        unit.units(),
+                        crossing,
+                    )?)),
+                )
+            }
+        } else {
+            if active.is_some_and(|a| a.low_delay.is_some()) {
+                return Err(VvcCodecError::unsupported("changed VVC low-delay flag"));
+            }
+            (nominal, top_removal, None)
+        };
         let time = VvcHrdTime {
             num_units_in_tick,
             time_scale,
             removal,
             // (1610), (1634) cancel CpbRemovalDelayVal[Htid]. Use
             // the old BP base for both delays, even on the next BP's AU.
-            output: top_removal
+            output: output_base
                 .checked_add(u64::from(pt.output))
                 .and_then(|v| v.checked_add(period.offset))
                 .ok_or_else(clock_overflow)?,
         };
+        // The nominal origin can precede the actual one. Check both
+        // timelines before committing even at the last representable tick.
+        if low_delay.is_some() {
+            nominal
+                .checked_add(time.output - removal)
+                .ok_or_else(clock_overflow)?;
+        }
         // Annex C requires an actual VCL at the selected opTid. An
         // assembler can restart at a BP, but its predecessor is then
         // unknown. Keep the clock's BP join semantics without inferring
         // adjacency from the counter values or POC alone.
-        let ols = unit.operating_point().ols_index();
-        let layer = unit.layer_id();
-        let adjacent =
-            active.filter(|a| unit.follows(&a.previous) && a.ols == ols && a.layer == layer);
         let witnessed = unit.temporal_id() == htid || adjacent.is_some_and(|a| a.witnessed);
         let rate = signal.rate;
         if witnessed
@@ -531,7 +658,12 @@ impl VvcHrdClock {
             if let Some(previous) = a.rate {
                 current.check_interval(
                     previous,
-                    ticks,
+                    (
+                        low_delay
+                            .as_ref()
+                            .map_or(ticks, |s| s.nominal_gap(nominal, a.time.removal)),
+                        ticks,
+                    ),
                     num_units_in_tick,
                     time_scale,
                     unit.config().picture().tile_count(),
@@ -544,7 +676,7 @@ impl VvcHrdClock {
                 .interval_bytes(ticks, num_units_in_tick, time_scale)
                 .excess(unit.units())
             {
-                at(source);
+                *crossing = Some(source);
                 return Err(VvcCodecError::picture(
                     "VVC AU exceeds the HRD removal interval byte limit",
                 ));
@@ -558,6 +690,8 @@ impl VvcHrdClock {
             witnessed,
             rate,
             time,
+            nominal,
+            low_delay,
             period: period.clone(),
             base,
             predictor,
@@ -698,6 +832,95 @@ mod tests {
             order.observe_final(&units[5], 5),
             Err(VvcCodecError::InvalidPicture { reason: FR })
         ));
+    }
+
+    // VTM 24, Main 10 T0 with a single 128 kbit/s VCL CPB, 900 ticks
+    // at 90 kHz initial delay and 600 Hz removal clock. Added FD makes
+    // AU 1 one byte too large for its nominal time. Only PT on AU 2
+    // has a non-zero output delay. All seven original DPHs are retained.
+    const LOW_DELAY: &[u8] = include_bytes!("../../../tests/vtm-hrd-low-delay.vvc");
+
+    fn low_delay_times(data: &[u8], first_late: u64) -> Vec<(u64, u64)> {
+        let units = assemble(data, None);
+        let mut clock = VvcHrdClock::default();
+        assert!(!clock.cpb_occupancy_complete());
+        assert_eq!(clock.nominal_time(), None);
+        assert_eq!(clock.initial_lateness(), 0);
+        let mut times = Vec::new();
+        for (i, au) in units.iter().enumerate() {
+            if i == 1 {
+                let before = clock.nominal_time();
+                assert!(clock.observe(&units[2]).is_err());
+                assert_eq!(clock.nominal_time(), before);
+            }
+            let time = clock.observe(au).unwrap().unwrap();
+            assert_eq!(
+                u64::from(time.num_units_in_tick) * 600,
+                u64::from(time.time_scale)
+            );
+            assert!(clock.cpb_occupancy_complete());
+            let nominal = clock.nominal_time().unwrap();
+            assert_eq!(nominal.removal, i as u64 * 3);
+            assert_eq!(nominal.output, nominal.removal + u64::from(i == 2));
+            assert_eq!(clock.initial_lateness(), first_late);
+            times.push((time.removal, time.output));
+        }
+        times
+    }
+
+    #[test]
+    fn late_vcl_removal_adjusts_only_the_present_au() {
+        let expected = [(0, 0), (4, 4), (6, 7), (9, 9), (12, 12), (15, 15), (18, 18)];
+        assert_eq!(low_delay_times(LOW_DELAY, 0), expected);
+        check_spacing(LOW_DELAY, None);
+
+        // Exactly 240 Type I bytes have arrived by tick 3. Removing one
+        // byte of filler brings AU 1 back to the nominal timeline.
+        let mut exact = LOW_DELAY.to_vec();
+        assert_eq!(exact.remove(442), 0xff);
+        let mut nominal = expected;
+        nominal[1] = (3, 3);
+        assert_eq!(low_delay_times(&exact, 0), nominal);
+
+        // Move a 55-byte FD to AU 0, bringing it to 161 bytes. One late
+        // tick at the origin shortens every subsequent relative timestamp.
+        let mut first = LOW_DELAY.to_vec();
+        let mut filler: Vec<_> = first.drain(437..538).collect();
+        filler.drain(5..48);
+        first.splice(327..327, filler);
+        assert_eq!(
+            low_delay_times(&first, 1),
+            [(0, 0), (2, 2), (5, 6), (8, 8), (11, 11), (14, 14), (17, 17)]
+        );
+    }
+
+    #[test]
+    fn low_delay_partitions_removal_and_display_intervals_use_distinct_endpoints() {
+        // §A.4.2 b. Display at tick 6 leaves one tick before AU 2.
+        let mut data = LOW_DELAY.to_vec();
+        data[394] ^= 0x20;
+        check_spacing(&data, Some((2, FR)));
+        data.remove(442);
+        check_spacing(&data, None);
+
+        // §A.4.2 a. Nominal removal at tick 5 is only one tick after
+        // actual removal at 4, despite two ticks between nominal times.
+        let mut data = LOW_DELAY.to_vec();
+        data[604] ^= 4;
+        let units = assemble(&data, None);
+        let mut clock = VvcHrdClock::default();
+        clock.observe(&units[0]).unwrap();
+        clock.observe(&units[1]).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                clock.observe(&units[2]),
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "VVC removal interval violates FrVal"
+                })
+            ));
+        }
+        data.remove(442);
+        check_spacing(&data, None);
     }
 
     fn sample(skip: Option<usize>) -> Vec<VvcAccessUnit<()>> {
@@ -842,6 +1065,7 @@ mod tests {
     #[test]
     fn a_missing_row_inherits_the_next_value_and_a_delta_may_have_an_implicit_index() {
         let mut period = Period {
+            initial: None,
             width: 6,
             increment_minus1: 0,
             highest: 2,
