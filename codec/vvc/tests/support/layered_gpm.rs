@@ -988,10 +988,11 @@ pub enum MixedGpm {
     UnscaledBaseColPic,
     UnscaledLateBase,
     UnscaledMiddleFirst,
+    ScaledMiddleFirst,
 }
 
 impl MixedGpm {
-    pub const VTM: [(Self, [&str; 2]); 6] = [
+    pub const VTM: [(Self, [&str; 2]); 7] = [
         (
             Self::Horizontal,
             [
@@ -1034,6 +1035,13 @@ impl MixedGpm {
                 "95fb22e571249f17251719a9717b6957b0153e918250f9280e71ce05801dcbc7",
             ],
         ),
+        (
+            Self::UnscaledMiddleFirst,
+            [
+                UNSCALED_MIDDLE,
+                "cb02ca9acbb041673b362e196084aaf915de3c8cd45b079bfd552858e8f861d4",
+            ],
+        ),
     ];
 
     pub const LOCAL_COLPIC_VTM: [(Self, [&str; 2]); 4] = [
@@ -1067,16 +1075,50 @@ impl MixedGpm {
         ),
     ];
 
+    // Same active lists as UnscaledLateBase. Select L1[0] (layer 2)
+    // instead of L0[0] in the NativeFirst slice header.
+    fn middle_payload() -> Vec<u8> {
+        let mut current = RepeatedIlrp::NativeFirst.payload();
+        assert_eq!(current[13], 0xf6);
+        current[13] = 0xf2;
+        current
+    }
+
+    pub fn nonleading_scaled_base_chains() -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+        RepeatedIlrp::DIRECT_COLPIC_VTM
+            .into_iter()
+            .map(|(case, _)| (RepeatedIlrp::NativeFirst.chain(), case.chain()))
+            .chain([(
+                Self::ScaledMiddleFirst.chain(),
+                Self::UnscaledMiddleFirst.chain(),
+            )])
+    }
+
+    pub const TEMPORAL_MIDDLE_VTM: [&str; 2] = [
+        UNSCALED_MIDDLE,
+        "defa8b97d41ebf5a8e6faa24affc333bf1fd0ed924bc221c92351724076d0387",
+    ];
+
+    pub fn temporal_middle_chain() -> Vec<u8> {
+        // VTM 24.0, OLS 2. Recode the last CU at (32,32) as GPM.
+        // Its centre in layer 2 supplies L1[0] motion (16,0).
+        let mut current = Self::middle_payload();
+        current.truncate(current.len() - 7);
+        current.extend_from_slice(&[0xb1, 0xa6, 0xfd, 0x53, 0xe0]);
+        let mut data = mixed_const4_chain(&current, false);
+        unscale_base(&mut data);
+        data
+    }
+
     pub fn chain(self) -> Vec<u8> {
-        let source = match self {
-            Self::UnscaledMiddleFirst => RepeatedIlrp::NativeFirst,
+        let mut current = match self {
+            Self::UnscaledMiddleFirst | Self::ScaledMiddleFirst => Self::middle_payload(),
             Self::LocalColPic | Self::LocalTemporal | Self::UnscaledDual => {
-                RepeatedIlrp::OtherLayer
+                RepeatedIlrp::OtherLayer.payload()
             }
-            Self::UnscaledTemporal => RepeatedIlrp::WeightFirst,
-            _ => RepeatedIlrp::DirectColPic,
+            Self::UnscaledTemporal => RepeatedIlrp::WeightFirst.payload(),
+            _ => RepeatedIlrp::DirectColPic.payload(),
         };
-        let mut current = source.payload();
         current.truncate(current.len() - 17);
         current.extend_from_slice(&[0x7a, 0xb9, 0xfc]);
         current.extend_from_slice(match self {
@@ -1090,7 +1132,8 @@ impl MixedGpm {
             | Self::UnscaledDirectColPic
             | Self::UnscaledBaseColPic
             | Self::UnscaledLateBase
-            | Self::UnscaledMiddleFirst => &[
+            | Self::UnscaledMiddleFirst
+            | Self::ScaledMiddleFirst => &[
                 0xf4, 0x00, 0x6e, 0xdb, 0x06, 0x7d, 0xf3, 0xd9, 0x7d, 0xdf, 0x6d, 0xd0, 0x41, 0xf4,
                 0xa8, 0xfd, 0xae, 0xe0,
             ],
@@ -1102,11 +1145,6 @@ impl MixedGpm {
         if matches!(self, Self::UnscaledTemporal) {
             // The single-source control disables PROF in POC 3.
             current[1] |= 0x80;
-        } else if matches!(self, Self::UnscaledMiddleFirst) {
-            // Same RPLs as UnscaledLateBase. Select L1[0] (layer 2)
-            // instead of L0[0] in the NativeFirst slice header.
-            assert_eq!(current[13], 0xf6);
-            current[13] = 0xf2;
         } else if matches!(self, Self::UnscaledBaseColPic | Self::UnscaledLateBase) {
             // Change only sh_collocated_ref_idx from L1[14] (layer 2)
             // to L1[13] (layer 0). Keep both active lists and all MVDs.

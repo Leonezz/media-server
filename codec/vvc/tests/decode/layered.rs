@@ -5252,13 +5252,13 @@ fn mixed_lists_use_the_middle_layers_native_field_with_either_base_geometry() {
 
 #[test]
 fn a_direct_colpic_and_its_source_must_bind_their_own_pus() {
-    check_direct_colpic_bindings(gpm::RepeatedIlrp::DirectSbCol);
-    check_direct_colpic_bindings(gpm::RepeatedIlrp::UnscaledSbCol);
+    check_direct_colpic_bindings(&gpm::RepeatedIlrp::DirectSbCol.chain(), [14, 0], true);
+    check_direct_colpic_bindings(&gpm::RepeatedIlrp::UnscaledSbCol.chain(), [14, 0], false);
+    check_direct_colpic_bindings(&gpm::MixedGpm::temporal_middle_chain(), [0, 14], false);
 }
 
-fn check_direct_colpic_bindings(case: gpm::RepeatedIlrp) {
-    let scaled = matches!(case, gpm::RepeatedIlrp::DirectSbCol);
-    let aus = without_suffix_sei(&case.chain());
+fn check_direct_colpic_bindings(data: &[u8], [col_slot, base_slot]: [usize; 2], scaled: bool) {
+    let aus = without_suffix_sei(data);
     let mut order = VvcLayeredOutputOrder::default();
     let steps: Vec<_> = aus
         .iter()
@@ -5270,8 +5270,8 @@ fn check_direct_colpic_bindings(case: gpm::RepeatedIlrp) {
         })
         .collect();
     let upper = &steps[3][2].batch.references[0];
-    let col = upper.lists[1][14];
-    let base = upper.lists[1][0];
+    let col = upper.lists[1][col_slot];
+    let base = upper.lists[1][base_slot];
     assert_eq!(upper.collocated, Some(col.source));
     assert_eq!(col.source, VvcReferenceSource::Picture { id: 10, poc: 3 });
     assert_eq!(base.source, VvcReferenceSource::Picture { id: 9, poc: 3 });
@@ -5284,9 +5284,9 @@ fn check_direct_colpic_bindings(case: gpm::RepeatedIlrp) {
 
     let mut support = LayeredDecodeSupport::default();
     for (pu, list, slot, wrong) in [
-        (2, 1, 14, base.source),
+        (2, 1, col_slot, base.source),
         (2, 0, 14, col.source),
-        (2, 1, 0, col.source),
+        (2, 1, base_slot, col.source),
         (1, 0, 0, col.source),
         (1, 1, 0, col.source),
     ] {
@@ -5295,14 +5295,14 @@ fn check_direct_colpic_bindings(case: gpm::RepeatedIlrp) {
         }
         let mut bad = steps[3].clone();
         let refs = &mut bad[pu].batch.references[0];
-        if slot == 14 && !scaled {
+        if slot == 14 && col_slot == 14 && !scaled {
             // Even a complete binding from the opposite list has the
             // wrong layer despite identical POC, slot and geometry.
             refs.lists[list][slot] = upper.lists[1 - list][slot];
         } else {
             refs.lists[list][slot].source = wrong;
         }
-        if list == 1 && slot == 14 {
+        if pu == 2 && list == 1 && slot == col_slot {
             // The selected slot and its collocated ID agree with each
             // other, but the layer signalled by ilrp_idx still differs.
             refs.collocated = Some(wrong);
@@ -5468,7 +5468,9 @@ fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
         };
         let (dx, dy, x, y) = match case {
             gpm::MixedGpm::Native => (16, 0, 16, -10),
-            gpm::MixedGpm::UnscaledDirectColPic => (16, -4, 9, -7),
+            gpm::MixedGpm::UnscaledDirectColPic | gpm::MixedGpm::UnscaledMiddleFirst => {
+                (16, -4, 9, -7)
+            }
             gpm::MixedGpm::UnscaledBaseColPic | gpm::MixedGpm::UnscaledLateBase => (0, 0, -7, -10),
             _ => (12, -4, 19, -7),
         };
@@ -5526,6 +5528,30 @@ fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
             }
         });
     }
+}
+
+#[test]
+fn a_native_middle_colpic_supplies_the_last_geometric_partition_and_its_successor() {
+    let aus = without_suffix_sei(&gpm::MixedGpm::temporal_middle_chain());
+    check_resampled_outputs(&aus, gpm::MixedGpm::TEMPORAL_MIDDLE_VTM, |i, _, top| {
+        if i == 3 {
+            assert_eq!(top.at(32, 32).unwrap().motion, InterMotion::Geometric);
+            assert_eq!(
+                top.at(0, 0).unwrap().motion,
+                InterMotion::Translational([direct_vector(2)(4, 0), direct_vector(3)(16, -4)])
+            );
+        } else if i == 4 {
+            // POC 4 reads the long-term partition at (32,32) and (48,48).
+            assert_eq!(
+                top.subblock_at(16, 16),
+                Some([None, direct_vector(4)(-12, 0)])
+            );
+            assert_eq!(
+                top.at(32, 32).unwrap().motion,
+                InterMotion::Translational([direct_vector(3)(0, 0), direct_vector(4)(12, 0)])
+            );
+        }
+    });
 }
 
 #[test]
@@ -5595,21 +5621,8 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
 }
 
 #[test]
-fn mixed_ilrps_reject_a_nonleading_base_for_scaling_or_a_dependent_colpic() {
-    let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
-        .into_iter()
-        .map(|(case, _)| {
-            (
-                gpm::RepeatedIlrp::NativeFirst.chain(),
-                case.chain(),
-                "mixed or subpicture RPR",
-            )
-        });
-    for (bad, good, reason) in cases.chain([(
-        gpm::MixedGpm::UnscaledMiddleFirst.chain(),
-        gpm::MixedGpm::UnscaledLateBase.chain(),
-        "inter-layer collocated picture",
-    )]) {
+fn mixed_ilrps_reject_a_nonleading_scaled_base_with_either_colpic() {
+    for (bad, good) in gpm::MixedGpm::nonleading_scaled_base_chains() {
         let bad = without_suffix_sei(&bad);
         let good = without_suffix_sei(&good);
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
@@ -5618,7 +5631,7 @@ fn mixed_ilrps_reject_a_nonleading_base_for_scaling_or_a_dependent_colpic() {
         }
         assert!(matches!(
             failure(decoder.decode(&bad[3]), Some(2)),
-            DecodeError::Unsupported(why) if why == reason
+            DecodeError::Unsupported("mixed or subpicture RPR")
         ));
         assert!(matches!(
             failure(decoder.decode(&bad[4]), None),

@@ -699,11 +699,10 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         && lower.len() == 1
                         && picture.config().picture().tile_count() == 1
                     {
-                        // §§8.3.3 and 8.5.2.12. A mixed direct ColPic must
-                        // use the current slice's leading ILRP in every active
-                        // slot. Match the binding, including the source PU and
-                        // geometry. Scaling that base leaves ColPic's own grid
-                        // in native coordinates.
+                        // §§8.3.6 and 8.5.2.12. Check ColPic's own
+                        // active binding, including the PU and geometry.
+                        // In native mixed lists it can occur in either
+                        // active prefix. Keep scaling on the leading ILRP.
                         let single = plans[source.index].1.len() == 1;
                         let shared_base = mixed
                             && single
@@ -711,7 +710,10 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                             && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
                             && active().next().is_some_and(|base| {
                                 matches!(base.target, VvcReferenceTarget::InterLayer { .. })
-                                    && refs.lists.iter().any(|list| list.first() == Some(base))
+                                    && refs.lists.iter().any(|list| {
+                                        list.first() == Some(base)
+                                            || (decode.sampling.unshifted() && list.contains(base))
+                                    })
                                     && active().all(|r| r == base)
                             });
                         let unshifted = (!mixed || shared_base)
