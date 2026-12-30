@@ -71,6 +71,9 @@ enum OpiPolicy {
     Sent {
         nal: std::sync::Arc<VvcNalUnit>,
         completion: Option<VvcOperatingPoint>,
+        // Completion can map different source declarations to identical
+        // bytes. Check the original fields as well as the emitted payload.
+        declared: Option<crate::VvcOpi>,
     },
 }
 
@@ -89,12 +92,17 @@ impl VvcOpiHistory {
         &self,
         unit: &super::VvcAccessUnit<T>,
         opi: Option<&crate::VvcOpi>,
+        first: bool,
     ) -> VvcCodecResult<Option<VvcOperatingPoint>> {
         let point = unit.operating_point();
         let ols = opi.and_then(|o| o.opi_ols_idx);
         let htid = opi.and_then(|o| o.opi_htid_plus1);
+        // §8.1.1: only a first-AU OPI can select Htid. A later declaration
+        // may have a wider bound (§7.4.3.2). Signal the selected substream
+        // per §C.6 step 6 before that same OPI can be replayed at a join.
+        let narrow = !first && htid.is_some_and(|h| h > point.htid_plus1());
         if ols.is_some_and(|i| i != u32::from(point.ols_index()))
-            || htid.is_some_and(|h| h != point.htid_plus1())
+            || (!narrow && htid.is_some_and(|h| h != point.htid_plus1()))
         {
             return Err(VvcCodecError::picture(
                 "OPI conflicts with output operating point",
@@ -113,7 +121,7 @@ impl VvcOpiHistory {
                 || self
                     .selected
                     .is_some_and(|p| p.htid_plus1() != point.htid_plus1()));
-        if !need_ols && !need_htid {
+        if !need_ols && !need_htid && !narrow {
             return Ok(None);
         }
         Ok(Some(if inherited_zero {
@@ -142,14 +150,24 @@ impl VvcOpiHistory {
         } else {
             self.policy.clone()
         };
-        let replacement = if let OpiPolicy::Sent { nal, completion } = &policy {
+        let replacement = if let OpiPolicy::Sent {
+            nal,
+            completion,
+            declared,
+        } = &mut policy
+        {
             if let Some((input, opi)) = explicit {
+                if declared.replace(*opi).is_some_and(|old| old != *opi) {
+                    return Err(VvcCodecError::picture("OPI changes within a CVS"));
+                }
                 let edited = if let Some(point) = completion {
                     if opi
                         .opi_ols_idx
                         .is_some_and(|i| i != u32::from(point.ols_index()))
                         || opi.opi_htid_plus1.is_some_and(|h| {
                             h != point.htid_plus1()
+                                && !(h > point.htid_plus1()
+                                    && unit.operating_point().highest_tid() == point.highest_tid())
                                 && !(h == 0
                                     && point.htid_plus1() == 1
                                     && unit.operating_point().htid_plus1() == 0)
@@ -174,8 +192,8 @@ impl VvcOpiHistory {
                 (self.segment_start && refresh).then(|| nal.as_ref().clone())
             }
         } else {
-            let completion = if refresh && (first || self.segment_start) {
-                self.completion(unit, explicit.map(|(_, fields)| fields))?
+            let completion = if refresh && (first || self.segment_start || explicit.is_some()) {
+                self.completion(unit, explicit.map(|(_, fields)| fields), first)?
             } else {
                 None
             };
@@ -193,6 +211,7 @@ impl VvcOpiHistory {
                 policy = OpiPolicy::Sent {
                     nal: std::sync::Arc::new(nal.detached()),
                     completion,
+                    declared: explicit.map(|(_, opi)| *opi),
                 };
             }
             replacement

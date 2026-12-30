@@ -1864,14 +1864,20 @@ fn nal_hrd_transmits_the_external_sublayer_used_by_the_pes_clock() {
         }
     }
 }
-#[test]
-fn inherited_zero_allows_a_later_opi_to_describe_the_whole_cvs() {
+
+fn late_opi(p: u8) -> Vec<VvcAccessUnit> {
     // Htid+1 = 0 restricts the first CVS to immediate refresh. The second starts
     // without an OPI. Its CRA carries that CVS's first declaration.
     let src = access_units(CRA);
     let mut asm = VvcAccessUnitAssembler::default();
     let mut aus = Vec::new();
-    for (i, payload) in [(0, Some(0x42)), (0, None), (16, Some(0x4a))] {
+    for (i, payload) in [
+        (0, Some(0x42)),
+        (0, None),
+        (16, Some(p)),
+        (16, Some(p)),
+        (16, None),
+    ] {
         let mut nals = src[i].clone().into_nals();
         if let Some(p) = payload {
             let at = usize::from(nals[0].header().nal_unit_type == VvcNaluType::AudNut);
@@ -1885,13 +1891,60 @@ fn inherited_zero_allows_a_later_opi_to_describe_the_whole_cvs() {
         }
         aus.push(asm.finish_access_unit().unwrap().unwrap());
     }
+    aus
+}
+
+#[test]
+fn late_partial_opi_preserves_the_inherited_tid_on_refresh() {
+    check_late_opi(0xa8);
+}
+#[test]
+fn late_wider_opi_cannot_change_the_cold_start_tid() {
+    check_late_opi(0x52);
+}
+
+#[test]
+fn inherited_zero_allows_a_later_opi_to_describe_the_whole_cvs() {
+    check_late_opi(0x4a);
+}
+
+#[test]
+fn late_opi_preserves_extension_bits_and_checks_the_original_before_rewriting() {
+    let mut history = codec_vvc::access::VvcOpiHistory::default();
+    // htid+1 = 2, extension flag, one zero extension data bit, stop bit.
+    let aus = late_opi(0x55);
+    for au in &aus[..2] {
+        history.advance(au).unwrap();
+    }
+    let written = history.advance(&aus[2]).unwrap().unwrap();
+    assert_eq!(written.payload().as_ref(), &[0xe6, 0x80]);
+    history.start_segment();
+    // A wider source indication would yield the same narrowed payload.
+    // A different extension would have the same known syntax fields.
+    for changed in [0x5d, 0x57] {
+        assert!(history.advance(&late_opi(changed)[3]).is_err());
+    }
+    let replay = history.advance(&aus[4]).unwrap().unwrap();
+    assert_eq!(replay.payload(), written.payload());
+    assert_eq!(
+        history.advance(&aus[3]).unwrap().unwrap().payload(),
+        written.payload()
+    );
+}
+
+fn check_late_opi(p: u8) {
+    let aus = late_opi(p);
     assert_eq!(
         aus.iter()
             .map(|au| au.operating_point().htid_plus1())
             .collect::<Vec<_>>(),
-        [0, 0, 1]
+        if p == 0xa8 {
+            [0, 0, 0, 0, 0]
+        } else {
+            [0, 0, 1, 1, 1]
+        }
     );
-    for join in [None, Some(1), Some(2)] {
+    for join in [Some(4), Some(3), Some(2), Some(1), None] {
         for layout in [None, Some(plan(&[(BASE, 0, 0)]))] {
             let mut mux = MpegTsMuxPlan::try_new(config(), layout).unwrap().muxer();
             let mut out = BytesMut::new();
@@ -1901,7 +1954,8 @@ fn inherited_zero_allows_a_later_opi_to_describe_the_whole_cvs() {
                     offset = Some(out.len());
                     mux.mark_segment_boundary();
                 }
-                let t = i as u64 * 3000;
+                // Space successive random access pictures for the level 1 TS buffer.
+                let t = i as u64 * 9_000;
                 mux.push_frame(&video(au, t, t), &mut out).unwrap();
             }
             if let Some(offset) = offset {
@@ -1918,7 +1972,7 @@ fn inherited_zero_allows_a_later_opi_to_describe_the_whole_cvs() {
                 .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
                 .map(picture)
                 .collect::<Vec<_>>();
-            assert_eq!(pics.len(), 3);
+            assert_eq!(pics.len(), aus.len());
             if join == Some(1) {
                 assert_eq!(pics[1].operating_point().htid_plus1(), 1);
             } else {
@@ -1929,7 +1983,7 @@ fn inherited_zero_allows_a_later_opi_to_describe_the_whole_cvs() {
                         .all(|(n, _)| n.header().nal_unit_type != VvcNaluType::OpiNut)
                 );
             }
-            assert_eq!(pics[2].operating_point().htid_plus1(), 1);
+            assert!(pics.iter().all(|u| u.operating_point().highest_tid() == 0));
         }
     }
 }
