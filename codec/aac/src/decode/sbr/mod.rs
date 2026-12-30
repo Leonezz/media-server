@@ -51,7 +51,7 @@ pub(super) enum Payload {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Envelope {
-    /// Time in QMF slots (32 samples at the core rate), not PCM samples.
+    /// Time in QMF slots. A variable grid can extend past the output frame.
     pub slots: Range<usize>,
     pub high_resolution: bool,
     /// Explicit gamma zero and absent shaping have distinct syntax.
@@ -73,6 +73,8 @@ pub enum SbrHeaderSource {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SbrEvidence {
     pub channel: u8,
+    /// Nominal QMF block length, excluding overlap and predictor rows.
+    pub frame_slots: usize,
     pub bits: Range<usize>,
     pub header: SbrHeaderSource,
     pub coupled: bool,
@@ -174,8 +176,9 @@ impl Packet {
         }
     }
 
-    pub(super) fn evidence(&self) -> SbrEvidence {
+    pub(super) fn evidence(&self, frame_slots: usize) -> SbrEvidence {
         SbrEvidence {
+            frame_slots,
             channel: self.channel,
             bits: self.bits.clone(),
             header: self.header,
@@ -313,12 +316,11 @@ impl Channel {
         bank: qmf::Bank,
         frame_index: u64,
     ) -> Vec<qmf::Row> {
-        let slots = core.len() / channels / 32;
         let low = self.analysis.split(core, channels, i, bank);
         if let Some(p) = &self.last {
             self.adjustment.process(
                 &low,
-                slots,
+                bank,
                 p,
                 previous.and_then(|c| c.last.as_ref()),
                 frame_index,
@@ -338,7 +340,7 @@ impl Channel {
     ) -> (Self, Vec<qmf::Row>) {
         let mut next = Self::stage(previous, Some(packet), false);
         let mut rows = next.subbands(previous, core, 1, 0, qmf::Bank::Spatial, frame_index);
-        rows.truncate(core.len() / 32);
+        rows.truncate(qmf::Bank::Spatial.slots(core.len()));
         (next, rows)
     }
 
@@ -388,7 +390,7 @@ pub(super) fn advance_predictors(
     frame_index: u64,
 ) {
     debug_assert!(config.needs_ordered_syntax());
-    let slots = config.samples_per_frame() / 32;
+    let slots = qmf::Bank::Standard.slots(config.samples_per_frame());
     channels.resize_with(config.channels(), Channel::default);
     for (channel, packet) in channels
         .iter_mut()
@@ -421,7 +423,7 @@ pub(super) fn render(
     } else {
         qmf::Bank::Standard
     };
-    let double = !config.has_sbr() || config.output_sample_rate() > config.sample_rate();
+    let full_width = !config.has_sbr() || config.output_sample_rate() > config.sample_rate();
     let ps_active = config.has_ps()
         || previous.first().is_some_and(Channel::has_ps)
         || packets.iter().any(|p| p.ps.is_some());
@@ -437,7 +439,7 @@ pub(super) fn render(
     Synthesis {
         channels,
         bank,
-        double,
+        full_width,
         mode,
         frame_index,
     }
@@ -457,7 +459,7 @@ enum ChannelMode {
 struct Synthesis {
     channels: usize,
     bank: qmf::Bank,
-    double: bool,
+    full_width: bool,
     mode: ChannelMode,
     frame_index: u64,
 }
@@ -475,24 +477,24 @@ impl Synthesis {
         let Self {
             channels,
             bank,
-            double,
+            full_width,
             mode,
             frame_index,
         } = self;
         let ps_active = matches!(mode, ChannelMode::ParametricStereo);
         let stereo = !matches!(mode, ChannelMode::Elements);
         let width = if stereo { 2 } else { channels };
-        let slots = core.len() / channels / 32;
+        let slots = bank.slots(core.len() / channels);
         let mut output = Output {
             channels: Vec::with_capacity(channels),
             evidence: Vec::new(),
-            pcm: vec![0.; slots * width * if double { 64 } else { 32 }],
+            pcm: vec![0.; slots * width * if full_width { 64 } else { 32 }],
         };
         for (i, packet) in channel_packets(packets, channels).enumerate() {
             let old = previous.get(i);
             let mut next = Channel::stage(old, packet, ps_active);
             if evidence && let Some(p) = &next.last {
-                output.evidence.push(p.evidence());
+                output.evidence.push(p.evidence(slots));
             }
             let rows = next.subbands(old, core, channels, i, bank, frame_index);
             let mut write = |index: usize, samples: Vec<f32>| {
@@ -512,20 +514,20 @@ impl Synthesis {
                     .and_then(|p| p.ps.as_ref().map(|ps| (ps, p.bands.range().end)))
                 {
                     let (left, right) = state.stereo(&rows, ps, upper);
-                    write(0, next.synthesis.join(&left, double, bank))?;
-                    write(1, state.right.join(&right, double, bank))?;
+                    write(0, next.synthesis.join(&left, full_width, bank))?;
+                    write(1, state.right.join(&right, full_width, bank))?;
                 } else {
                     // A missing PS element resets decorrelation while the
                     // two output filterbanks retain their own delayed samples.
                     let mut right = std::mem::take(&mut state.right);
-                    write(0, next.synthesis.join(&rows[..slots], double, bank))?;
-                    write(1, right.join(&rows[..slots], double, bank))?;
+                    write(0, next.synthesis.join(&rows[..slots], full_width, bank))?;
+                    write(1, right.join(&rows[..slots], full_width, bank))?;
                     *state = ps::State::default();
                     state.right = right;
                 }
             } else {
                 next.stereo = None;
-                write(i, next.synthesis.join(&rows[..slots], double, bank))?;
+                write(i, next.synthesis.join(&rows[..slots], full_width, bank))?;
             }
             output.channels.push(next);
         }

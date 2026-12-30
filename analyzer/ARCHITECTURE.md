@@ -1415,19 +1415,25 @@ signalled side of M/S or complex stereo upmix. Each pair keeps its own
 last reconstructed L/R window and final group's prediction coefficients.
 Only short windows within a frame unconditionally reuse the preceding
 window for the imaginary downmix. Unsupported tools fail the whole AU.
-Conventional 2:1 eSBR uses a 1024-sample core and produces 2048 samples
-per output channel. The USAC reader owns the header selection, frequency
-tables, grid and differential symbols. The decoder reuses the AAC level
+Conventional eSBR uses a 1024-sample core with 32 analysis bands at 2:1
+or a 768-sample core with 24 analysis bands at 8:3. Both produce 32 QMF
+slots and 2048 samples per output channel. The probe uses the renderer's
+nominal slot count to place envelope edges on the output clock, including
+when the final envelope extends into the next block.
+The USAC reader owns the header selection, frequency tables, grid and
+differential symbols. The decoder reuses the AAC level
 predictor, patch construction, high-band adjustment and QMF banks. Coupled
 channels share timing and inverse filtering while retaining separate
 predictors. Embedded pre-roll primes the entire signal path. Publish the
 new history only after all elements have rendered successfully.
-Reject other ratios, LFE with SBR and MPEG Surround at binding. Check
+Reject 4:1, LFE with SBR and MPEG Surround at binding. Check
 harmonic transposition and PVC mode on the actual frame, including any
 required pre-roll children. For conventional patches, the effective SBR
 info controls pre-processing even when the frequency header is inherited.
 Fit each channel's low-band power over the active grid up to the first
-master border. Apply the resulting gain to the transposed signal only.
+master border. When that border exceeds the analysis width, retain the
+missing bands as neutral points in the fit and leave their samples zero.
+Apply the resulting gain to the transposed signal only.
 Apply inter-TES independently to each channel and envelope after gain
 and noise adjustment and before adding tones. The probe distinguishes
 explicit zero from an absent mode. Enabling HBE in the configuration

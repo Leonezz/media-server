@@ -1,7 +1,10 @@
-//! Hand-packed 2:1 conventional SBR. PCM checkpoints are from FDK AAC
+//! Hand-packed conventional SBR. PCM checkpoints are from FDK AAC
 //! 2.0.3, signed 16-bit output with DRC, limiter and concealment disabled.
 use super::*;
-use crate::{decode::SbrHeaderSource, mpeg4_configuration::usac_specific_config::StereoConfig};
+use crate::{
+    decode::SbrHeaderSource,
+    mpeg4_configuration::usac_specific_config::{FrameLength, StereoConfig},
+};
 
 const CONFIG: &[u8] = &[0x1b, 0x08, 0, 0x59, 0];
 // Nonzero FD core, default header, FIXFIX, absolute level 12 and three tones.
@@ -10,6 +13,29 @@ const START: &[u8] = &[
 ];
 // Inherit the header. Increase frequency resolution and reuse levels in time.
 const REUSE: &[u8] = &[0x14, 0x80, 0x17, 0xd1, 0x70, 0x1c, 0, 0, 0, 0, 0, 0];
+
+#[test]
+fn eight_to_three_uses_768_core_samples_and_keeps_a_full_synthesis_block() {
+    let config = &[0x1a, 0x08, 0, 0x59, 0];
+    let mut d = decoder(config);
+    let mut plain = decoder(config);
+    let first = d.decode(Bytes::from_static(START)).unwrap();
+    assert_eq!(first.channels[0].spectrum.len(), 768);
+    assert_eq!(first.pcm.len(), 2048);
+    assert_eq!(first.pcm, decode(&mut plain, START));
+    assert_eq!(first.sbr[0].frame_slots, 32);
+    assert_eq!(first.sbr[0].envelopes[0].slots, 0..32);
+    check(first.pcm[959], 51);
+    check(first.pcm[1477], -680);
+    assert!(d.decode_pcm(Bytes::from_static(&REUSE[..6])).is_err());
+    let second = d.decode(Bytes::from_static(REUSE)).unwrap();
+    assert_eq!(second.pcm, decode(&mut plain, REUSE));
+    check(second.pcm[577], 1806);
+    check(second.pcm[953], 2199);
+    check(second.pcm[2047], 1202);
+    d.reset();
+    assert_eq!(decode(&mut d, START), first.pcm);
+}
 
 #[test]
 fn changing_resolution_preserves_predictors_across_both_decode_paths() {

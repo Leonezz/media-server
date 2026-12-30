@@ -21,14 +21,27 @@ mod prototype;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bank {
     Standard,
+    /// USAC with a 768-sample core and the full SBR synthesis bank.
+    Usac8To3,
     LowDelay,
     Spatial,
 }
 
 impl Bank {
+    pub(super) const fn analysis_bands(self) -> usize {
+        match self {
+            Self::Usac8To3 => 24,
+            Self::Standard | Self::LowDelay | Self::Spatial => 32,
+        }
+    }
+
+    pub(super) const fn slots(self, samples: usize) -> usize {
+        samples / self.analysis_bands()
+    }
+
     pub(super) const fn history(self) -> usize {
         match self {
-            Self::Standard => 8,
+            Self::Standard | Self::Usac8To3 => 8,
             Self::LowDelay | Self::Spatial => 2,
         }
     }
@@ -47,10 +60,23 @@ impl Plan {
         let unit = PI / size as f64;
         let n = size / 2;
         let (analysis_phase, synthesis_phase, window) = match bank {
-            Bank::Standard => (
-                -0.5 * unit,
+            // ISO/IEC 23003-3:2020 §7.5.1.6, Figure 5. The 24-band bank
+            // samples the same prototype at fractional offsets. The phase
+            // shift is 3/8 of a sample instead of 1/2 for 32 bands.
+            Bank::Standard | Bank::Usac8To3 => (
+                -(n as f64 / 64.) * unit,
                 -255. * PI / 128.,
-                (0..n * 10).map(|i| prototype(i * (64 / n))).collect(),
+                (0..n * 10)
+                    .map(|i| {
+                        let (index, rem) = (i * 64 / n, i * 64 % n);
+                        let a = prototype(index);
+                        if rem == 0 {
+                            a
+                        } else {
+                            a + (prototype(index + 1) - a) * (rem as f64 / n as f64)
+                        }
+                    })
+                    .collect(),
             ),
             // Low-delay MPEG Surround works directly on these subbands,
             // including when the low bands are supplied by LD-SBR.
@@ -81,22 +107,30 @@ impl Plan {
         }
     }
 
-    fn bank(size: usize, bank: Bank) -> &'static Self {
+    fn analysis(bank: Bank) -> &'static Self {
+        static USAC_24: OnceLock<Plan> = OnceLock::new();
+        match bank {
+            Bank::Usac8To3 => USAC_24.get_or_init(|| Self::new(2 * bank.analysis_bands(), bank)),
+            Bank::Standard | Bank::LowDelay | Bank::Spatial => Self::bank(false, bank),
+        }
+    }
+
+    fn bank(full_width: bool, bank: Bank) -> &'static Self {
         static SMALL: OnceLock<Plan> = OnceLock::new();
         static LARGE: OnceLock<Plan> = OnceLock::new();
         static LD_SMALL: OnceLock<Plan> = OnceLock::new();
         static LD_LARGE: OnceLock<Plan> = OnceLock::new();
         static MPS_SMALL: OnceLock<Plan> = OnceLock::new();
         static MPS_LARGE: OnceLock<Plan> = OnceLock::new();
-        let plan = match (bank, size) {
-            (Bank::Spatial, 64) => &MPS_SMALL,
-            (Bank::Spatial, _) => &MPS_LARGE,
-            (Bank::Standard, 64) => &SMALL,
-            (Bank::Standard, _) => &LARGE,
-            (Bank::LowDelay, 64) => &LD_SMALL,
-            (Bank::LowDelay, _) => &LD_LARGE,
+        let plan = match (bank, full_width) {
+            (Bank::Spatial, false) => &MPS_SMALL,
+            (Bank::Spatial, true) => &MPS_LARGE,
+            (Bank::Standard | Bank::Usac8To3, false) => &SMALL,
+            (Bank::Standard | Bank::Usac8To3, true) => &LARGE,
+            (Bank::LowDelay, false) => &LD_SMALL,
+            (Bank::LowDelay, true) => &LD_LARGE,
         };
-        plan.get_or_init(|| Self::new(size, bank))
+        plan.get_or_init(|| Self::new(if full_width { 128 } else { 64 }, bank))
     }
 }
 
@@ -112,10 +146,10 @@ impl Analysis {
     /// every analysis band until the current packet chooses its patches.
     pub fn split(&mut self, pcm: &[f32], channels: usize, channel: usize, bank: Bank) -> Vec<Row> {
         let history = bank.history();
-        let mut rows = Vec::with_capacity(history + pcm.len() / (32 * channels));
+        let mut rows = Vec::with_capacity(history + bank.slots(pcm.len() / channels));
         self.delayed.resize(history, SILENCE);
         rows.extend_from_slice(&self.delayed);
-        self.transform(pcm, channels, channel, Plan::bank(64, bank), &mut rows);
+        self.transform(pcm, channels, channel, Plan::analysis(bank), &mut rows);
         self.delayed.copy_from_slice(&rows[rows.len() - history..]);
         rows
     }
@@ -123,7 +157,7 @@ impl Analysis {
     /// Without SBR the mono ELD core directly drives a full-width bank.
     pub(super) fn downmix(&mut self, pcm: &[f32], bands: usize) -> Vec<Row> {
         let mut rows = Vec::with_capacity(pcm.len() / bands);
-        self.transform(pcm, 1, 0, Plan::bank(bands * 2, Bank::Spatial), &mut rows);
+        self.transform(pcm, 1, 0, Plan::bank(bands == 64, Bank::Spatial), &mut rows);
         rows
     }
 
@@ -169,10 +203,10 @@ pub(super) struct Synthesis {
 }
 
 impl Synthesis {
-    pub fn join(&mut self, rows: &[Row], double: bool, bank: Bank) -> Vec<f32> {
-        let n = if double { 64 } else { 32 };
+    pub fn join(&mut self, rows: &[Row], full_width: bool, bank: Bank) -> Vec<f32> {
+        let n = if full_width { 64 } else { 32 };
         let size = 2 * n;
-        let plan = Plan::bank(size, bank);
+        let plan = Plan::bank(full_width, bank);
         let mut output = Vec::with_capacity(n * rows.len());
         let v = &mut self.history;
         v.resize(size * 10, 0.);
@@ -203,6 +237,32 @@ impl Synthesis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usac_24_band_impulses_follow_the_fractional_window_and_phase() {
+        // Figure 5 with one nonzero input. Walk every window tap and
+        // compare each complex bin against the direct modulation matrix.
+        let bank = Bank::Usac8To3;
+        for position in 0..24 {
+            let mut core = [0.; 2 * 240];
+            core[2 * position + 1] = 1. / 32768.;
+            let rows = Analysis::default().split(&core, 2, 1, bank);
+            assert_eq!(rows.len(), bank.history() + 10);
+            for (slot, row) in rows[bank.history()..].iter().enumerate() {
+                let tap = slot * 24 + (23 - position);
+                let i = tap * 8 / 3;
+                let rem = (tap * 8 % 3) as f64;
+                let window = ((3. - rem) * prototype(i) + rem * prototype(i + 1)) / 3.;
+                let n = (tap % 48) as f64;
+                for (k, &bin) in row[..24].iter().enumerate() {
+                    let angle = PI * (k as f64 + 0.5) * (2. * n - 0.375) / 48.;
+                    let direct = C::from_polar(8. / 3., angle) * window;
+                    assert!((bin - direct).norm() < 1e-12, "{tap} {k}");
+                }
+                assert_eq!(row[24..], SILENCE[24..]);
+            }
+        }
+    }
 
     #[test]
     fn overlap_keeps_analysis_bands_above_the_previous_crossover() {
@@ -296,7 +356,7 @@ mod tests {
                 "{observed} {reference}"
             );
         }
-        for (double, band, slot, position, reference) in [
+        for (full_width, band, slot, position, reference) in [
             (false, 0, 0, 0, 6_762_496),
             (false, 7, 1, 5, -554_034_176),
             (false, 37, 2, 3, -92_720_128),
@@ -306,7 +366,7 @@ mod tests {
             (true, 69, 2, 3, -235_196_416),
             (true, 63, 3, 63, -3_448_832),
         ] {
-            let n = if double { 64 } else { 32 };
+            let n = if full_width { 64 } else { 32 };
             let mut rows = [SILENCE; 10];
             let unit = 64. * 32768.;
             rows[0][band % n] = if band < n {
@@ -314,7 +374,7 @@ mod tests {
             } else {
                 C::new(0., unit)
             };
-            let pcm = Synthesis::default().join(&rows, double, bank);
+            let pcm = Synthesis::default().join(&rows, full_width, bank);
             let actual = pcm[slot * n + position];
             // Synthesis input 2^27 with fourfold output scaling.
             let expected = reference as f32 / (1 << 29) as f32;

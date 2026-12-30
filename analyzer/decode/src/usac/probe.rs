@@ -121,7 +121,6 @@ pub(super) fn build(
         let qmf = QmfFrame {
             core: layout,
             layout,
-            core_samples,
             rate,
             pcm: &pcm,
         };

@@ -687,7 +687,6 @@ pub(super) fn build(
     let qmf = QmfFrame {
         core: &core,
         layout,
-        core_samples: config.samples_per_frame(),
         rate,
         pcm: &decoded.pcm,
     };

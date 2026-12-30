@@ -629,7 +629,7 @@ impl Decoder {
             let source = if self.config.has_sbr() {
                 let [packet] = <[_; 1]>::try_from(packets).map_err(|_| SpatialError::Downmix)?;
                 if evidence {
-                    sbr.push(packet.evidence());
+                    sbr.push(packet.evidence(qmf::Bank::Spatial.slots(pcm.len())));
                 }
                 let (channel, rows) =
                     sbr::Channel::downmix(self.sbr.first(), packet, &pcm, self.frame_index);

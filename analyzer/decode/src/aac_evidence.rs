@@ -85,7 +85,6 @@ fn window_term(
 pub(super) struct QmfFrame<'a> {
     pub core: &'a ChannelLayout,
     pub layout: &'a ChannelLayout,
-    pub core_samples: usize,
     pub rate: u32,
     pub pcm: &'a [f32],
 }
@@ -100,9 +99,17 @@ impl QmfFrame<'_> {
     ) -> Result<(), AudioIssue> {
         let n = self.pcm.len() / self.layout.len();
         let core = self.core;
-        // Each QMF time slot spans 32 core samples. A variable-resolution
-        // grid can extend beyond the end of the current output block.
-        let slot = 32 * n / self.core_samples;
+        // Use the renderer's nominal grid, not the final variable border
+        // or a fixed number of core samples per QMF slot.
+        let Some(first) = packets.first() else {
+            return Ok(());
+        };
+        let slots = first.frame_slots;
+        if slots == 0 || !n.is_multiple_of(slots) || packets.iter().any(|p| p.frame_slots != slots)
+        {
+            return Err(AudioIssue::InvalidUnit);
+        }
+        let slot = n / slots;
         let interval =
             |slots: &std::ops::Range<usize>| (slots.start * slot).min(n)..(slots.end * slot).min(n);
         // A coupled element shares the grid and inverse filtering. Harmonics
