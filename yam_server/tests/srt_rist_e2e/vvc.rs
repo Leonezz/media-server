@@ -773,8 +773,7 @@ async fn rtsp_record_reordered(
         let push = async { client().push(&url, &mut upload, None).await.unwrap() };
         let pull = async {
             let id = StreamIdentifier::new("live".into(), "vvc-ts".into()).unwrap();
-            // Keep the first GOP in the receiver's reorder window until
-            // DESCRIBE and PLAY see the initial declaration.
+            // DESCRIBE waits for both declarations before PLAY requests GOP replay.
             while !handle
                 .describe(&id)
                 .await
@@ -805,12 +804,26 @@ async fn rtsp_record_reordered(
                 }
                 frames.sort_by_key(|f| (!f.is_sequence_header(), f.get_decode_timestamp_ns()));
             }
-            let mut frames = frames.into_iter();
-            for f in frames.by_ref().take(if audio { 4 } else { 2 }) {
+            // RECORD can see AAC before VVC on separate UDP sockets. Feed
+            // the reorder window before waiting for PLAY, or the receiver
+            // may need to expire A/V synchronization just to publish audio.
+            let prefix = if audio {
+                frames
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, f)| matches!(f, MediaFrame::Video { .. }))
+                    .nth(fixture.pictures.len())
+                    .unwrap()
+                    .0
+            } else {
+                2
+            };
+            let rest = frames.split_off(prefix);
+            for f in frames {
                 tx.send(f).await.unwrap();
             }
             wait_for_players(&handle, "vvc-ts", 1).await;
-            for f in frames {
+            for f in rest {
                 tx.send(f).await.unwrap();
             }
             let config = mpegts_adapter::MpegTsMuxConfig::default();
@@ -907,10 +920,11 @@ async fn rtsp_record_reordered(
                     "{transport:?} POC 0 at {video} ns, first AAC at {first_audio} ns"
                 );
             }
-            let packets = bytes.chunks_exact(mpegts_formats::TS_PACKET_LEN);
-            assert!(packets.remainder().is_empty());
+            let (packets, remainder) = bytes.as_chunks::<{ mpegts_formats::TS_PACKET_LEN }>();
+            assert!(remainder.is_empty());
             let pts_dts: Vec<_> = packets
-                .map(|packet| TsPacket::decode_exact(packet).unwrap())
+                .iter()
+                .map(|packet| TsPacket::decode_exact(packet.as_slice()).unwrap())
                 .filter(|p| {
                     p.payload_unit_start_indicator
                         && (p.pid == config.video_pid || p.pid == config.audio_pid)
