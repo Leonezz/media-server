@@ -595,9 +595,11 @@ impl SpatialProf {
     // VTM 24.0, OLS 2. Select layer 2 at slot 5 on the indicated
     // list. The same merge index 0 picks Const6 on L0 (missing
     // centre) and SbCol on L1. POC 4 uses this upper PU as ColPic.
-    pub const DEPENDENT_MERGE_VTM: [(Self, [&str; 2]); 2] = [
+    // Each order is decoded with both native and scaled production.
+    pub const DEPENDENT_MERGE_VTM: [(Self, bool, [&str; 2]); 4] = [
         (
             Self::L0,
+            false,
             [
                 UNSCALED_MIDDLE,
                 "74ee74628b2d720429bbc764a7582095ef6a000ab5d276448fe41ebec9f41e13",
@@ -605,9 +607,26 @@ impl SpatialProf {
         ),
         (
             Self::L1,
+            false,
             [
                 UNSCALED_MIDDLE,
                 "3857e5dabf25439c00c146649ddfc31034f1fcae422736557f3215b945c1a93e",
+            ],
+        ),
+        (
+            Self::L0,
+            true,
+            [
+                RETAINED_TMVP_HASHES[0],
+                "0de24106cc6b7c883649720072774444992f86c929fa28f14a8543d7950f3bc2",
+            ],
+        ),
+        (
+            Self::L1,
+            true,
+            [
+                RETAINED_TMVP_HASHES[0],
+                "d9f99dccdf430f1e3df37963255beecf3382fe724014dc76fd3aa2cf7599b473",
             ],
         ),
     ];
@@ -635,6 +654,24 @@ impl SpatialProf {
         if !scaled_base {
             unscale_base(&mut data);
         }
+        data
+    }
+
+    pub fn translated_dependent_merge_chain(self) -> Vec<u8> {
+        let mut data = self.dependent_merge_chain(true);
+        // Layer 0 keeps a 64×64 window with offsets (+1, −1).
+        // POCs 0 and 4 bind only layer 2 as a direct source so that
+        // the shifted base is used only by the ColPic producer.
+        data[152..161].copy_from_slice(&[0x0a, 0x9e, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62]);
+        data[585..614].copy_from_slice(&[
+            0xd5, 0x3a, 0xaa, 0x46, 0xfd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x51, 0x98, 0x0a, 0x54,
+            0x07, 0xcf, 0x20, 0x7d, 0x81, 0x95, 0x01, 0xc8, 0xa5, 0x40, 0x6e, 0x60, 0x23, 0xc7,
+            0xf8,
+        ]);
+        let start = data.len() - 28;
+        Self::L0.dependent_colpic_header(&mut data[start..start + 17]);
+        data[start] |= 1; // ph_mvd_l1_zero_flag
+        data[start + 3] |= 0x20; // sh_collocated_from_l0_flag
         data
     }
 

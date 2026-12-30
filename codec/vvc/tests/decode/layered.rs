@@ -5252,8 +5252,8 @@ fn mixed_motion_without_tmvp_exports_the_ilrp_marking_to_the_next_colpic() {
 
 #[test]
 fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
-    for (case, hashes) in gpm::SpatialProf::DEPENDENT_MERGE_VTM {
-        let aus = without_suffix_sei(&case.dependent_merge_chain(false));
+    for (case, scaled, hashes) in gpm::SpatialProf::DEPENDENT_MERGE_VTM {
+        let aus = without_suffix_sei(&case.dependent_merge_chain(scaled));
         let steps = preflight_three_layers(&aus);
         let refs = &steps[3][2].batch.references[0];
         let [direct, local] = case.pair(0, 1);
@@ -5268,8 +5268,15 @@ fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
                 list[0].source,
                 VvcReferenceSource::Picture { id: 9, poc: 3 }
             );
-            assert!(!list[0].scale.unwrap().constraints_active);
+            let scale = list[0].scale.unwrap();
+            assert_eq!(scale.constraints_active, scaled);
+            assert_eq!(
+                [scale.x, scale.y],
+                [if scaled { 15872 } else { 16384 }, 16384]
+            );
+            assert_eq!(scale.translation, (!scaled).then_some([0, 0]));
         }
+        assert!(!refs.lists[direct][5].scale.unwrap().constraints_active);
         let col = refs.lists[direct][5].source;
         assert_eq!(col, VvcReferenceSource::Picture { id: 10, poc: 3 });
         assert_eq!(refs.collocated, Some(col));
@@ -5281,9 +5288,21 @@ fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
             steps[4][2].batch.references[0].collocated,
             Some(VvcReferenceSource::Picture { id: 11, poc: 3 })
         );
-        check_resampled_outputs(&aus, hashes, |i, _, top| {
+        check_resampled_outputs(&aus, hashes, |i, middle, top| {
             if i < 3 {
                 return;
+            }
+            if i == 3 {
+                // The base window changes ColPic samples but not its
+                // original motion at the displaced inter centre.
+                assert_eq!(
+                    middle.rows(0).nth(8).unwrap()[24],
+                    if scaled { 312 } else { 341 }
+                );
+                assert_eq!(
+                    middle.block_map().unwrap().at(24, 8).unwrap().motion,
+                    InterMotion::Translational([direct_vector(3)(16, 0), None])
+                );
             }
             // VTM MotionBuf. At POC 3 the displaced centre is intra
             // at (24,24) on L0 and inter at (24,8) on L1.
@@ -5330,10 +5349,14 @@ fn a_sole_dependent_colpic_can_use_zero_padding_after_the_last_affine_candidate(
 }
 
 #[test]
-fn a_scaled_base_still_projects_sbcol_and_declines_the_native_affine_fallback() {
+fn a_translated_colpic_base_still_requires_the_projection_path() {
     use gpm::SpatialProf;
-    let bad = without_suffix_sei(&SpatialProf::L0.dependent_merge_chain(true));
-    let good = without_suffix_sei(&SpatialProf::L1.dependent_merge_chain(true));
+    let bad = without_suffix_sei(&SpatialProf::L0.translated_dependent_merge_chain());
+    let good = without_suffix_sei(&SpatialProf::L1.translated_dependent_merge_chain());
+    let steps = preflight_three_layers(&bad);
+    let base = &steps[3][1].batch.references[0].lists[0][0];
+    assert_eq!(base.source, VvcReferenceSource::Picture { id: 9, poc: 3 });
+    assert_eq!(base.scale.unwrap().translation, Some([2, 0]));
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for au in &bad[..3] {
         decoder.decode_without_block_maps(au).unwrap();
@@ -5352,8 +5375,8 @@ fn a_scaled_base_still_projects_sbcol_and_declines_the_native_affine_fallback() 
     check_resampled_outputs(
         &good,
         [
-            gpm::RETAINED_TMVP_HASHES[0],
-            "d9f99dccdf430f1e3df37963255beecf3382fe724014dc76fd3aa2cf7599b473",
+            "5e160750452b7bd1357223a368046c3ae1e36ec634ff701f1e157e1f7b0ff73d",
+            "7b97f5443d2822b1039222336f2204489bf271cca5ed2bf66284b6e4f99173ff",
         ],
         |_, _, _| {},
     );

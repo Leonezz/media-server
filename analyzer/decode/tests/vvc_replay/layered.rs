@@ -1267,12 +1267,44 @@ fn native_mixed_motion_replays_both_sources_after_a_picture_without_tmvp() {
 }
 
 #[test]
+fn translated_colpic_replay_declines_affine_and_recovers_with_sbcol() {
+    use codec_vvc::decode::DecodeError;
+    use gpm::SpatialProf;
+
+    let bad = without_hashes(&SpatialProf::L0.translated_dependent_merge_chain());
+    let good = without_hashes(&SpatialProf::L1.translated_dependent_merge_chain());
+    let control = open("clean.vvc", ended(&good));
+    let s = open("shifted.vvc", ended(&[bad, good].concat()));
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 30);
+    let mut cursor = playback().video();
+    let _ = ready(&mut cursor, &s, 8);
+    let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, 11) else {
+        panic!("published a partial AU with an unavailable affine candidate")
+    };
+    assert_eq!(missing_prereq.frame_id(), frames[11].record);
+    assert_eq!(missing_prereq.stage(), "picture.decode");
+    assert!(matches!(
+        yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
+        Some(DecodeError::Unsupported(
+            "inter-layer affine merge requires native 4:2:0 ILRPs"
+        ))
+    ));
+    for i in [14, 11] {
+        assert_eq!(
+            ready(&mut cursor, &s, 15 + i),
+            ready(&mut playback().video(), &control, i)
+        );
+    }
+}
+
+#[test]
 fn dependent_colpic_replay_attributes_const6_and_sbcol_to_their_actual_layers() {
     use gpm::SpatialProf;
-    for (case, [_, hash]) in SpatialProf::DEPENDENT_MERGE_VTM {
+    for (case, scaled, [_, hash]) in SpatialProf::DEPENDENT_MERGE_VTM {
         let s = open(
             "merge.vvc",
-            ended(&without_hashes(&case.dependent_merge_chain(false))),
+            ended(&without_hashes(&case.dependent_merge_chain(scaled))),
         );
         let frames = assemblies(&s).unwrap().frames();
         check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
