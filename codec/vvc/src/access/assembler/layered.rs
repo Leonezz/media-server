@@ -812,7 +812,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 self.reader.dci.begin_au(
                     starts_cvs.then_some(au.cvs_layers),
                     picture.config.operating_points().timing_ols(),
-                    false,
+                    Default::default(),
                 );
             }
             self.reader.dci.bind_ptl(

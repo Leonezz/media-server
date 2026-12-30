@@ -574,8 +574,10 @@ impl VvcConfig {
         )
     }
 
-    pub(super) fn inferred_one_au(&self) -> bool {
-        self.0.constraints.single.one_au
+    pub(super) fn inferred_picture_limit(&self) -> super::constraints::PictureLimit {
+        super::constraints::PictureLimit::for_profile(
+            self.sequence().prefix.profile_tier_level.as_deref(),
+        )
     }
 
     pub(super) fn inferred_aps_scope(&self) -> (VvcLayerId, u8, bool) {

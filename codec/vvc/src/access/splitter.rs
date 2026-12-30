@@ -412,6 +412,7 @@ struct LayerGraph {
 pub(super) struct PhysicalVideo {
     limits: BpLimits,
     timing_ols: TimingOls,
+    inferred_limit: super::constraints::PictureLimit,
     pub(super) same_timing: bool,
     pub(super) vps: Option<VvcNalUnit>,
     pub(super) layer: VvcLayerId,
@@ -565,7 +566,7 @@ impl SourceSequence {
             profiles.begin_au(
                 starts_cvs.then_some(layers),
                 &video.timing_ols,
-                pictures[0].constraints.one_au,
+                video.inferred_limit,
             );
         }
         let refresh = same_refresh_class && (starts_cvs || layers == self.layers);
@@ -1458,6 +1459,9 @@ impl<T> VvcAccessUnitSplitter<T> {
                 },
             },
             PhysicalVideo {
+                inferred_limit: super::constraints::PictureLimit::for_profile(
+                    prefix.profile_tier_level.as_deref(),
+                ),
                 limits: bound.limits,
                 timing_ols,
                 vps,

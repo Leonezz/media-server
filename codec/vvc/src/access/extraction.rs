@@ -451,7 +451,11 @@ impl VvcIndependentSubBitstream {
         if let Some(profiles) = &mut profiles {
             // A global layer census can straddle CVSs. Do not assume
             // all its layers have VCL in this CVS.
-            profiles.begin_au(Some(cvs.unwrap_or_default()), &self.timing_ols, false);
+            profiles.begin_au(
+                Some(cvs.unwrap_or_default()),
+                &self.timing_ols,
+                Default::default(),
+            );
         }
         let mut contents = AuSei::for_source(
             cvs.unwrap_or(layers),

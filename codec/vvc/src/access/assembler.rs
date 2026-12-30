@@ -1270,7 +1270,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             self.dci.begin_au(
                 start.then_some(layer),
                 ols,
-                picture.config.inferred_one_au(),
+                picture.config.inferred_picture_limit(),
             );
             self.dci.bind_ptl(
                 self.sets.profile_updates,

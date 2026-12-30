@@ -1,7 +1,7 @@
 //! H.266 §§7.4.3.1, 7.4.4.1–2. Each actual OLS in each CVS must
 //! satisfy one whole DCI PTL. Neither intersect the alternatives nor
 //! choose a new alternative for each picture.
-use super::{Constraints, Limits, NAMES, TimingOls, enabled};
+use super::{Constraints, Limits, NAMES, PictureLimit, TimingOls, enabled};
 use crate::access::{MAX_OLS_INDEX, config::ProfileUpdates};
 use crate::params::SPS_VPS_ID_BITS;
 use crate::{
@@ -9,6 +9,40 @@ use crate::{
 };
 use bytes::Bytes;
 use std::sync::Arc;
+
+// A single AU may contain several pictures, each with several slices.
+// The layer mask is per OLS after C.6 filtering, never a raw NAL count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum PictureCount {
+    #[default]
+    One,
+    SeveralInAu,
+    SeveralAus,
+}
+
+impl PictureCount {
+    fn observed(earlier_au: bool, layers: u64) -> Self {
+        if earlier_au {
+            Self::SeveralAus
+        } else if layers.count_ones() > 1 {
+            Self::SeveralInAu
+        } else {
+            Self::One
+        }
+    }
+
+    fn violation(self, limit: PictureLimit) -> Option<&'static str> {
+        match limit {
+            PictureLimit::OneAu if self == Self::SeveralAus => {
+                Some("gci_one_au_only_constraint_flag")
+            }
+            PictureLimit::Still if self != Self::One => {
+                Some("Still Picture profile allows only one picture")
+            }
+            _ => None,
+        }
+    }
+}
 
 // Facts form a partial order: a PTL covering the union covers each
 // constituent. The converse does not hold for separate OLSs or CVSs.
@@ -28,7 +62,7 @@ pub(in crate::access) struct Evidence {
     multiple: bool,
     aps: bool,
     inter: bool,
-    multiple_aus: bool,
+    count: PictureCount,
 }
 
 impl Evidence {
@@ -102,7 +136,7 @@ impl Evidence {
             multiple: self.multiple || other.multiple,
             aps: self.aps || other.aps,
             inter: self.inter || other.inter,
-            multiple_aus: self.multiple_aus || other.multiple_aus,
+            count: self.count.max(other.count),
         }
     }
 
@@ -119,7 +153,7 @@ impl Evidence {
                 && (!self.multilayer || c.multilayer)
                 && (!self.aps || !constraints.no_aps)
                 && (!self.inter || !constraints.intra_only)
-                && (!self.multiple_aus || !constraints.one_au)
+                && self.count.violation(c.picture_limit).is_none()
                 && constraints.violation.is_none()
                 && constraints
                     .check_types(self.kinds, !self.standalone, !self.multiple)
@@ -148,6 +182,7 @@ impl Evidence {
 }
 
 struct Candidate {
+    picture_limit: PictureLimit,
     fields: bool,
     multilayer: bool,
     limits: Limits,
@@ -156,6 +191,7 @@ struct Candidate {
 impl From<&VvcProfileTierLevel> for Candidate {
     fn from(ptl: &VvcProfileTierLevel) -> Self {
         Self {
+            picture_limit: PictureLimit::for_profile(Some(ptl)),
             fields: !ptl.ptl_frame_only_constraint_flag,
             multilayer: ptl.ptl_multilayer_enabled_flag,
             limits: ptl.known_constraints().map(Limits::new).unwrap_or_default(),
@@ -224,12 +260,12 @@ impl Earlier {
 
 #[derive(Clone, Default)]
 struct OlsPictures {
-    first: Option<VvcLayerId>,
+    layers: u64,
     facts: Evidence,
     // A known active OLS can reject a prefix APS before its first VCL.
     active: bool,
     prior_au: bool,
-    one_au_only: bool,
+    limit: PictureLimit,
     prior_cvs: bool,
 }
 
@@ -243,15 +279,18 @@ impl OlsPictures {
 
     fn include(
         &mut self,
-        layer: VvcLayerId,
+        layers: u64,
+        complete: bool,
         allow_multilayer: bool,
         mut facts: Evidence,
         candidates: Option<&[Candidate]>,
     ) -> VvcCodecResult<()> {
-        // §7.4.4.2 counts AUs of this OLS, not slices or PUs.
-        facts.multiple_aus = self.prior_au;
+        self.layers = layers;
+        if complete {
+            facts.count = PictureCount::observed(self.prior_au, layers);
+        }
         self.active = true;
-        facts.multilayer = *self.first.get_or_insert(layer) != layer;
+        facts.multilayer = layers.count_ones() > 1;
         if facts.multilayer && !allow_multilayer {
             return Err(VvcCodecError::picture(
                 "multiple layers excluded by VPS profile",
@@ -287,27 +326,27 @@ struct VpsUsage {
 }
 
 #[derive(Clone, Default)]
-struct OneAuHistory {
+struct PictureHistory {
     slot: Option<PtlSlot>,
     sps: u16,
     vps: Option<Box<[VpsUsage; VPS_SLOTS]>>,
 }
 
-impl OneAuHistory {
+impl PictureHistory {
     // The first retained VCL consumes the allowance. A bare, externally
     // delimited AU with no parameter history cannot prove earlier use.
-    fn check(
+    fn observe(
         &mut self,
         picture: &mut OlsPictures,
         ols: &TimingOls,
         index: usize,
         header: crate::VvcNaluHeader,
         immediate: bool,
-    ) -> VvcCodecResult<()> {
-        let covered = match self.slot {
+    ) -> bool {
+        match self.slot {
             Some(PtlSlot::Sps(id)) => {
                 let mask = 1 << id;
-                if picture.first.is_none() {
+                if picture.layers == 0 {
                     picture.prior_cvs = self.sps & mask != 0;
                     self.sps |= mask;
                 }
@@ -316,7 +355,7 @@ impl OneAuHistory {
             Some(PtlSlot::Vps(id)) => {
                 let slots = self.vps.get_or_insert_with(Box::default);
                 let slot = &mut slots[usize::from(id) - 1];
-                if picture.first.is_none() {
+                if picture.layers == 0 {
                     let word = &mut slot.used[index / u64::BITS as usize];
                     let mask = 1 << (index % u64::BITS as usize);
                     picture.prior_cvs = *word & mask != 0;
@@ -334,11 +373,7 @@ impl OneAuHistory {
                 ols.layers_observed(index, slot.tid0, slot.refresh)
             }
             None => false,
-        };
-        if covered && (picture.prior_cvs || picture.prior_au) {
-            return Err(VvcCodecError::picture("gci_one_au_only_constraint_flag"));
         }
-        Ok(())
     }
 }
 
@@ -348,7 +383,7 @@ impl OneAuHistory {
 pub(in crate::access) struct DciProfiles {
     declared: Option<(Bytes, Arc<[Candidate]>)>,
     earlier: Earlier,
-    one_au: OneAuHistory,
+    history: PictureHistory,
     single: OlsPictures,
     pictures: Vec<OlsPictures>,
     seen: Evidence,
@@ -404,12 +439,12 @@ impl DciProfiles {
     /// Begin one complete AU. A new CVS supplies its own layer set.
     /// §§7.4.3.1, 7.4.4.1 and 8.1 allow a different VPS, OLS or PTL at
     /// a CVSS. A lone CLVSS inside a multi-layer CVS does not reset it.
-    pub fn begin_au(&mut self, new_cvs: Option<u64>, ols: &TimingOls, inferred_one_au: bool) {
+    pub fn begin_au(&mut self, new_cvs: Option<u64>, ols: &TimingOls, inferred: PictureLimit) {
         let Some(layers) = new_cvs else {
             // Only VCL retained by C.6 can establish an earlier AU here.
             // In particular, an APS alone does not make an AU.
             for p in std::iter::once(&mut self.single).chain(&mut self.pictures) {
-                p.prior_au = p.first.is_some();
+                p.prior_au = p.layers != 0;
             }
             return;
         };
@@ -424,11 +459,11 @@ impl DciProfiles {
         self.pictures.clear();
         if ols.count() == 1 {
             self.single.active = layers != 0;
-            self.single.one_au_only = ols.one_au_only(0, inferred_one_au);
+            self.single.limit = ols.picture_limit(0, inferred);
         } else {
             self.pictures.extend((0..ols.count()).map(|i| {
                 OlsPictures {
-                    one_au_only: ols.one_au_only(i, false),
+                    limit: ols.picture_limit(i, PictureLimit::Unlimited),
                     active: ols
                         .layers(i as u16)
                         .is_some_and(|mask| mask & layers == mask),
@@ -443,9 +478,9 @@ impl DciProfiles {
     /// After a redefinition even reinstalling the old bytes is a new
     /// binding (§§7.4.3.3–4), so prior use is no longer established.
     pub fn bind_ptl(&mut self, updates: ProfileUpdates, vps: Option<&VvcNalUnit>, sps: u8) {
-        self.one_au.sps &= !updates.changed_sps;
+        self.history.sps &= !updates.changed_sps;
         if updates.changed_vps != 0
-            && let Some(slots) = &mut self.one_au.vps
+            && let Some(slots) = &mut self.history.vps
         {
             for (i, used) in slots.iter_mut().enumerate() {
                 if updates.changed_vps & (1 << (i + 1)) != 0 {
@@ -453,7 +488,7 @@ impl DciProfiles {
                 }
             }
         }
-        self.one_au.slot = Some(match vps {
+        self.history.slot = Some(match vps {
             Some(vps) => PtlSlot::Vps(vps.parameter_set_id().expect("bound VPS")),
             None => PtlSlot::Sps(sps),
         });
@@ -516,10 +551,20 @@ impl DciProfiles {
         let candidates = self.declared.as_ref().map(|(_, c)| c.as_ref());
         for (index, allow_multilayer) in applicable {
             let picture = self.pictures.get_mut(index).unwrap_or(&mut self.single);
-            if picture.one_au_only {
-                self.one_au.check(picture, ols, index, h, immediate)?;
+            let layers = picture.layers | crate::access::layers::bit(layer);
+            // An externally delimited AU may itself prove every layer,
+            // even without any evidence from earlier CVSs.
+            let complete = ols.layers(index as u16).is_none_or(|mask| mask == layers);
+            if picture.limit != PictureLimit::Unlimited {
+                let witnessed = self.history.observe(picture, ols, index, h, immediate);
+                let count = PictureCount::observed(picture.prior_cvs || picture.prior_au, layers);
+                if (complete || witnessed)
+                    && let Some(reason) = count.violation(picture.limit)
+                {
+                    return Err(VvcCodecError::picture(reason));
+                }
             }
-            picture.include(layer, allow_multilayer, facts, candidates)?;
+            picture.include(layers, complete, allow_multilayer, facts, candidates)?;
         }
         Ok(())
     }
@@ -539,6 +584,7 @@ mod tests {
 
     fn candidate(prohibited: u64) -> Candidate {
         Candidate {
+            picture_limit: PictureLimit::Unlimited,
             fields: true,
             multilayer: true,
             limits: Limits {

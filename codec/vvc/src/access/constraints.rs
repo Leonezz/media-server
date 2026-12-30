@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     VvcCodecError, VvcCodecResult, VvcGeneralConstraints, VvcNaluHeader, VvcNaluType,
-    params::MAX_TEMPORAL_ID,
+    VvcProfileTierLevel, params::MAX_TEMPORAL_ID,
 };
 use std::sync::Arc;
 pub(super) mod dci;
@@ -119,6 +119,35 @@ tools! {
     gci_no_chroma_qp_offset_constraint_flag => pps.pps_cu_chroma_qp_offset_list_enabled_flag == Some(true),
 }
 
+// Annex A.1, A.3.1–2 and A.3.5 refer to the operation point. A
+// decoder's obligation to decode the first picture of some ordinary
+// video streams does not make those streams Still Picture streams.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum PictureLimit {
+    #[default]
+    Unlimited,
+    OneAu,
+    Still,
+}
+
+impl PictureLimit {
+    pub fn for_profile(profile: Option<&VvcProfileTierLevel>) -> Self {
+        let Some(ptl) = profile else {
+            return Self::Unlimited;
+        };
+        if ptl.is_still_picture() {
+            Self::Still
+        } else if ptl
+            .known_constraints()
+            .is_some_and(|g| g.gci_one_au_only_constraint_flag)
+        {
+            Self::OneAu
+        } else {
+            Self::Unlimited
+        }
+    }
+}
+
 // Only the checks remaining for a particular picture or slice.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Constraints {
@@ -129,7 +158,6 @@ pub(super) struct Constraints {
     no_partial_irap: bool,
     all_rap: bool,
     embedded: bool,
-    pub one_au: bool,
     pub one_slice: bool,
     pub intra_only: bool,
     pub no_aps: bool,
@@ -165,7 +193,6 @@ impl Constraints {
                 .as_ref()
                 .is_some_and(|x| x.gci_all_rap_pictures_constraint_flag),
             embedded: g.gci_pic_header_in_slice_header_constraint_flag,
-            one_au: g.gci_one_au_only_constraint_flag,
             one_slice: g.gci_one_slice_per_pic_constraint_flag
                 || g.gci_pic_header_in_slice_header_constraint_flag,
             intra_only: g.gci_intra_only_constraint_flag,
@@ -181,7 +208,6 @@ impl Constraints {
         self.no_partial_irap |= other.no_partial_irap;
         self.all_rap |= other.all_rap;
         self.embedded |= other.embedded;
-        self.one_au |= other.one_au;
         self.one_slice |= other.one_slice;
         self.intra_only |= other.intra_only;
         self.no_aps |= other.no_aps;

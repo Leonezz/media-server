@@ -14,7 +14,9 @@ pub(in crate::access) use subpicture::SliLayer;
 use super::{Content, MAX_IDENTICAL, Scope, payload, rbsp};
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType,
-    access::{VvcTimingContext, VvcVideoParameters, inspection::TimingBindings},
+    access::{
+        VvcTimingContext, VvcVideoParameters, constraints::PictureLimit, inspection::TimingBindings,
+    },
     params::MAX_TEMPORAL_ID,
 };
 use bytes::Bytes;
@@ -28,7 +30,7 @@ struct Ols {
     layers: u64,
     outputs: u64,
     multilayer_enabled: bool,
-    one_au_only: bool,
+    picture_limit: PictureLimit,
     level: Option<u8>,
     ordinary: SublayerMasks,
     class: u16,
@@ -97,7 +99,7 @@ impl TimingOls {
                     layers,
                     outputs,
                     multilayer_enabled: profile.is_none_or(|p| p.ptl_multilayer_enabled_flag),
-                    one_au_only: limits.is_some_and(|g| g.gci_one_au_only_constraint_flag),
+                    picture_limit: PictureLimit::for_profile(profile),
                     level: profile.map(|p| p.general_level_idc),
                     ordinary,
                     class,
@@ -176,10 +178,14 @@ impl TimingOls {
     }
 
     /// The inferred single-layer OLS gets its PTL from the active SPS.
-    pub(in crate::access) fn one_au_only(&self, index: usize, inferred: bool) -> bool {
+    pub(in crate::access) fn picture_limit(
+        &self,
+        index: usize,
+        inferred: PictureLimit,
+    ) -> PictureLimit {
         self.entries
             .as_ref()
-            .map_or(inferred, |v| v[index].one_au_only)
+            .map_or(inferred, |v| v[index].picture_limit)
     }
 
     /// C.6 needs actual retained VCL for every layer, including reference

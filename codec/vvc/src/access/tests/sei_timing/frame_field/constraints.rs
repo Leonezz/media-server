@@ -3,6 +3,7 @@ use super::*;
 use wire_codec::WireEncode;
 
 mod dci;
+mod still;
 
 fn field_au(frame_only: bool) -> Vec<VvcNalUnit> {
     let mut units = vtm()[..7].to_vec();
@@ -431,12 +432,12 @@ fn bitstream_profile_zero_sublayers_only_count_an_immediate_recovery() {
         history.check_slice(&ols, &n, true, immediate, Default::default())
     };
     let mut history = DciProfiles::default();
-    history.begin_au(Some(layers), &ols, false);
+    history.begin_au(Some(layers), &ols, Default::default());
     check(&mut history, reference, false).unwrap();
     check(&mut history, output, false).unwrap();
     // The output PU need not occur again in this AU. A GDR with
     // recovery_poc_cnt = 0 now proves a second layer within this CVS.
     assert!(check(&mut history, reference, true).is_err());
-    history.begin_au(Some(layers), &ols, false);
+    history.begin_au(Some(layers), &ols, Default::default());
     check(&mut history, reference, true).unwrap();
 }

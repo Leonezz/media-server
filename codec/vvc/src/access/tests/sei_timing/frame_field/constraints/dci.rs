@@ -7,7 +7,7 @@ use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
 
 // Reuse the exact Main 12 single-sublayer PTL (incl. its sub-profile
 // count). Only the listed GCI bits differ between DCI alternatives.
-fn capability(profiles: &[fn(&mut [u8])]) -> VvcNalUnit {
+pub(super) fn capability(profiles: &[fn(&mut [u8])]) -> VvcNalUnit {
     let template = sample(|_| {});
     let sps = unescape_ebsp_to_rbsp(template[0].payload());
     let mut bytes = vec![u8::try_from(profiles.len() - 1).unwrap()];
@@ -628,6 +628,10 @@ fn one_au_across_cvs_counts_independent_ols_using_one_vps_ptl_separately() {
     assert_eq!(vps[7], 0x80);
     vps.splice(7..8, sps[4..15].iter().copied());
     units[2] = VvcNalUnit::try_new(units[2].header(), rbsp_vec_to_ebsp_bytes(vps)).unwrap();
+    check_independent_ptl(&units, "gci_one_au_only_constraint_flag");
+}
+
+pub(super) fn check_independent_ptl(units: &[VvcNalUnit], reason: &str) {
     let plan = VvcIndependentSubBitstream::try_new(
         &units[2],
         VvcOperatingPoint::try_new(1, 0).unwrap(),
@@ -636,7 +640,7 @@ fn one_au_across_cvs_counts_independent_ols_using_one_vps_ptl_separately() {
     .unwrap();
     let mut selected = plan.assembler().unwrap();
     for second in [false, true] {
-        let source = physical(units.clone()).unwrap();
+        let source = physical(units.to_vec()).unwrap();
         for (n, tag) in plan.extract_au(source.into_units()).unwrap() {
             assert!(selected.push(n, tag).unwrap().is_none());
         }
@@ -644,6 +648,9 @@ fn one_au_across_cvs_counts_independent_ols_using_one_vps_ptl_separately() {
         let result = selected.finish_tracked(|source| at = Some(*source.original()), Err, |_| {});
         assert_eq!(result.is_err(), second, "{:?}", result.err());
         if second {
+            assert!(
+                matches!(result, Err(VvcCodecError::InvalidPicture {reason:got}) if got==reason)
+            );
             assert_eq!(at, Some(13));
         }
     }
@@ -658,7 +665,7 @@ fn one_au_across_cvs_counts_independent_ols_using_one_vps_ptl_separately() {
     let mut again = upper.clone();
     // A different POC proves the boundary from layer 0 to layer 3.
     again[7] = edited(&again[7], |v| v[1] |= 1);
-    check_source(&[(&upper, None), (&lower, None), (&again, Some(7))]);
+    check_source_reason(&[(&upper, None), (&lower, None), (&again, Some(7))], reason);
 }
 
 #[test]
@@ -718,6 +725,10 @@ fn one_au_across_cvs_defers_until_every_target_layer_is_present() {
 }
 
 fn check_source(sequence: &[(&[VvcNalUnit], Option<usize>)]) {
+    check_source_reason(sequence, "gci_one_au_only_constraint_flag");
+}
+
+fn check_source_reason(sequence: &[(&[VvcNalUnit], Option<usize>)], reason: &str) {
     let mut reader = VvcAccessUnitSplitter::default();
     for &(au, expected) in sequence {
         for (i, n) in au.iter().enumerate() {
@@ -728,9 +739,7 @@ fn check_source(sequence: &[(&[VvcNalUnit], Option<usize>)]) {
         if let Some(index) = expected {
             assert!(matches!(
                 result,
-                Err(VvcCodecError::InvalidPicture {
-                    reason: "gci_one_au_only_constraint_flag"
-                })
+                Err(VvcCodecError::InvalidPicture {reason:got}) if got == reason
             ));
             assert_eq!(at, Some(index));
         } else {
@@ -783,7 +792,9 @@ fn one_au_across_cvs_can_witness_tid_zero_without_the_vps_maximum() {
         assert!(map.layers_observed(1, 3, 3));
         assert!(!map.layers_observed(1, 1, 1));
         // This stream actually supplies only IDRs (TID 0). C.6
-        // therefore has a valid tIdTarget even though MaxTid is 2.
+        // therefore has a valid tIdTarget below this PTL's maximum.
+        let profile = video.output_layer_sets[1].vps_ols_ptl_idx;
+        assert!(video.profiles[usize::from(profile)].vps_ptl_max_tid > 0);
         check_source(&[(&units, None), (&units, Some(6))]);
     }
 }

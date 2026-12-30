@@ -295,6 +295,10 @@ impl VvcProfileTierLevel {
             .filter(|_| !matches!(self.profile_class(), ProfileClass::Reserved))
     }
 
+    pub(crate) fn is_still_picture(&self) -> bool {
+        matches!(self.profile_class(), ProfileClass::Still)
+    }
+
     fn profile_class(&self) -> ProfileClass {
         // §§A.3, A.4.2. High tier doubles the bit rate factor only for
         // range extension profiles. Table A.2 and §A.4.1 g) still bound
