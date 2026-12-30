@@ -847,6 +847,46 @@ fn unscale_base(data: &mut [u8]) {
     data[152..161].copy_from_slice(&[0x0b, 0xeb, 0x80, 0x20, 0x7b, 0x21, 0x65, 0x96, 0x20]);
 }
 
+// VTM 24.0, OLS 2. POC 3 disables TMVP and PROF and predicts
+// four 32×32 CUs from POC 2 and the native base. POC 4 selects
+// POC 3 as ColPic and uses both the ST and LT motion at (32,32).
+pub const MIXED_EXPORT_VTM: [&str; 2] = [
+    UNSCALED_MIDDLE,
+    "22300ef692988cdf4b136406b8628b4cf7002b3806fb41d170002117ae5a6198",
+];
+
+pub fn mixed_export_chain(mmvd: bool) -> Vec<u8> {
+    let mut data = mixed_const4_chain(
+        &[
+            0xd0, 0xa4, 0xd6, 0x6f, 0x61, 0x24, 0x06, 0x66, 0x05, 0xdc, 0x81, 0xf6, 0x06, 0x54,
+            0x07, 0x23, 0x78, 0xf5, 0x1b, 0x57, 0xe1, 0x3e, 0x5a, 0x1e, 0x06, 0x51,
+        ],
+        false,
+    );
+    unscale_base(&mut data);
+    if !mmvd {
+        // Remove ph_fpel_mmvd_enabled_flag from each upper picture
+        // header. Only POC 0 loses an alignment byte. Keep CABAC intact.
+        for (start, end, first) in [
+            (583, 614, 0x69),
+            (884, 901, 0xd0),
+            (1188, 1205, 0xd4),
+            (1482, 1499, 0xd1),
+            (1724, 1741, 0xd6),
+        ] {
+            data[start] = first;
+            for i in start + 1..end - 1 {
+                data[i] = data[i] << 1 | data[i + 1] >> 7;
+            }
+            data[end - 1] <<= 1;
+        }
+        assert_eq!(data.remove(613), 0);
+        // Clear sps_mmvd_enabled_flag and omit sps_mmvd_fullpel_only_enabled_flag.
+        data.splice(534..540, [0x0f, 0xbe, 0xbb, 0x18, 0x81]);
+    }
+    data
+}
+
 // VTM 24.0, OLS 2. L0[0] is the previous upper picture. The two
 // weight controls repeat the scaled base in all 29 remaining slots.
 // OtherLayer selects the native middle layer at L1[14]. NativeFirst

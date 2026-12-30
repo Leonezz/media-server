@@ -1236,6 +1236,37 @@ fn mixed_temporal_replay_resolves_each_active_slot_before_the_next_colpic() {
 }
 
 #[test]
+fn native_mixed_motion_replays_both_sources_after_a_picture_without_tmvp() {
+    for mmvd in [false, true] {
+        replay_weighted_upper(
+            &gpm::mixed_export_chain(mmvd),
+            gpm::MIXED_EXPORT_VTM[1],
+            |i, [base, _], previous, units| {
+                if i == 11 {
+                    assert_eq!(
+                        units.at(0, 0).unwrap().motion,
+                        SpatialMotion::Translational([
+                            spatial_vector(previous.unwrap(), 2, 0, 4, 0),
+                            spatial_vector(base, 3, 0, 0, -4),
+                        ])
+                    );
+                } else if i == 14 {
+                    for (p, d) in [(16, 7), (28, 1)] {
+                        assert_eq!(
+                            units.subblock_at(p, p).unwrap().vectors,
+                            [
+                                spatial_vector(previous.unwrap(), 3, 0, d, 0),
+                                spatial_vector(base, 4, 0, 0, -d),
+                            ]
+                        );
+                    }
+                }
+            },
+        );
+    }
+}
+
+#[test]
 fn repeated_ilrp_slots_replay_the_selected_layers_at_delayed_display() {
     for (case, hash) in gpm::RepeatedIlrp::VTM {
         let s = open("slots.vvc", ended(&without_hashes(&case.chain())));

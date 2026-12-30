@@ -5216,6 +5216,49 @@ fn mixed_temporal_slots_keep_their_own_weights_and_colocated_motion() {
 }
 
 #[test]
+fn mixed_motion_without_tmvp_exports_the_ilrp_marking_to_the_next_colpic() {
+    for mmvd in [false, true] {
+        let aus = without_suffix_sei(&gpm::mixed_export_chain(mmvd));
+        let producer = aus[3].pictures().nth(2).unwrap();
+        assert_eq!(producer.config().sequence().sps_mmvd_enabled_flag, mmvd);
+        assert_eq!(
+            producer.picture_header().ph_temporal_mvp_enabled_flag,
+            Some(false)
+        );
+        assert_eq!(producer.picture_header().ph_prof_disabled_flag, Some(true));
+        let steps = preflight_three_layers(&aus);
+        let refs = &steps[3][2].batch.references[0];
+        assert_eq!(refs.collocated, None);
+        assert_eq!(refs.lists[0][0].source.id(), Some(8));
+        assert_eq!(refs.lists[1][0].source.id(), Some(9));
+        assert_eq!(
+            steps[4][2].batch.references[0].collocated,
+            Some(VvcReferenceSource::Picture { id: 11, poc: 3 })
+        );
+        check_resampled_outputs(&aus, gpm::MIXED_EXPORT_VTM, |i, _, top| {
+            if i == 3 {
+                assert_eq!(
+                    top.at(0, 0).unwrap().motion,
+                    InterMotion::Translational([direct_vector(2)(4, 0), direct_vector(3)(0, -4)])
+                );
+            } else if i == 4 {
+                assert_eq!(top.at(16, 16).unwrap().motion, InterMotion::Subblock);
+                // VTM MotionBuf, Const4. The two lists have different gradients.
+                for row in 0..4 {
+                    for col in 0..4 {
+                        let d = 7 - row - col;
+                        assert_eq!(
+                            top.subblock_at(16 + 4 * col as u32, 16 + 4 * row as u32),
+                            Some([direct_vector(3)(d, 0), direct_vector(4)(0, -d)])
+                        );
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[test]
 fn repeated_ilrp_slots_keep_their_own_motion_and_weights() {
     for (case, hash) in gpm::RepeatedIlrp::VTM {
         let aus = without_suffix_sei(&case.chain());

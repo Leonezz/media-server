@@ -759,15 +759,13 @@ impl Recovery {
         let picture = Picture::checked(decoded, au, batch.poc)?;
         if retain {
             let field = temporal.unwrap_or_else(|| {
-                // §§8.3.3 and 8.5.2.12. With TMVP off, defer the ILRP
-                // marking until export. The native STRPs in a mixed RPL
-                // have different POCs from all ILRPs and stay short-term.
+                // §§8.3.3 and 8.5.2.12. Even when this picture does not use
+                // TMVP, a later ColPic lookup needs the ILRP's LT marking.
+                // All active ILRPs share this AU's POC, distinct from every
+                // native STRP, regardless of the sampling path.
                 if !inter_layer.is_empty()
-                    && !sampling.unshifted()
                     && let [refs] = batch.references.as_slice()
                     && refs.collocated.is_none()
-                    && (super::layered::resampled_ilrp_field(au, &batch.references)
-                        || super::layered::mixed_prediction_lists(au, refs))
                 {
                     walker.mark_long_term_reference(batch.poc);
                 }
