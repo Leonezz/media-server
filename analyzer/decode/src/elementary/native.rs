@@ -151,10 +151,11 @@ fn av2_picture(
         target,
         purpose: DecodePurpose::Analysis,
     };
+    let mut cold = None;
     let frame = replay(
         session,
         selection,
-        &mut None,
+        |_| &mut cold,
         stop,
         &mut None,
         |decoder: &mut Av2, input, chosen, stop| {

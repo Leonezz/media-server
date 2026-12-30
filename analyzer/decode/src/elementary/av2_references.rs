@@ -5,8 +5,8 @@ use analyzer_playback::regions::{PictureUse, PictureUses};
 use codec_av2::{assembly::Av2CodedFrame, frame::Av2FrameSources};
 
 use super::{
-    AnalysisSession, Av2, Configuration, DecodePurpose, FrameError, FrameKind, MediaFrame, Record,
-    Replay, ReplayGoal, ReplayPlan, Seek, SubUnitId, VideoIssue, assemblies,
+    AnalysisSession, Av2Cursor, Av2Path, Configuration, DecodePurpose, FrameError, FrameKind,
+    MediaFrame, Record, ReplayGoal, ReplayPlan, Seek, SubUnitId, VideoIssue, assemblies,
 };
 
 #[derive(Clone, Copy)]
@@ -126,7 +126,7 @@ fn usage(
 pub(super) fn scan(
     session: &AnalysisSession,
     target: &MediaFrame,
-    cursor: &mut Option<Box<Replay<Av2>>>,
+    cursor: &mut Av2Cursor,
     cancelled: &mut dyn FnMut() -> bool,
 ) -> PictureUses {
     let index = assemblies(session).ok_or_else(|| {
@@ -145,6 +145,7 @@ pub(super) fn scan(
         }
         return Ok(Vec::new());
     }
+    let path = Av2Path::resolve(session, index, target.id, None);
     let mut result: PictureUses = Ok(Vec::new());
     let seek = Seek {
         session,
@@ -155,10 +156,10 @@ pub(super) fn scan(
     seek.run_from(
         ReplayPlan {
             configuration: Configuration::PerUnit,
-            anchor: None,
+            anchor: path.anchor,
             fork: None,
         },
-        cursor,
+        cursor.select(&path.branches),
         cancelled,
         &mut None,
         |decoder, frame, stop| {
@@ -188,7 +189,7 @@ pub(super) fn scan(
                     }
                 ) {
                     // These instructions advance the coded order without a picture action.
-                    if decoder.advance(&input, false, stop)?.is_some() {
+                    if path.includes(assembly) && decoder.advance(&input, false, stop)?.is_some() {
                         return Err("Discarded AV2 leading frame produced a picture".into());
                     }
                     continue;
@@ -201,6 +202,9 @@ pub(super) fn scan(
                     .next()
                     .filter(|a| a.units.first() == Some(&first) && a.track == frame.track_id)
                     .ok_or("Missing AV2 picture action")?;
+                if !path.includes(assembly) {
+                    continue;
+                }
                 let picture = match action.kind {
                     ActionKind::Reconstruct(id) => Some(id),
                     ActionKind::ShowExisting { .. } => None,

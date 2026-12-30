@@ -117,6 +117,8 @@ pub enum FrameSyntax {
         step: Av2DecodeStep,
         /// First coded OBU of the preceding TU on this uninterrupted assembly branch.
         previous: Option<SubUnitId>,
+        /// Present only for independently replayable single-X groups.
+        branch: Option<Av2ReplayBranch>,
         header: Av2ObuHeader,
         /// Sampling layout from this instruction's active sequence.
         chroma_format: Av2ChromaFormat,
@@ -154,7 +156,23 @@ pub struct FrameAssembly {
     pub syntax: FrameSyntax,
 }
 
+/// The first coded OBU of this stream's restart and its last complete TU.
+/// These are positions on the original assembler branch, not X identifiers
+/// that might be reused after a hole, configuration change or new sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Av2ReplayBranch {
+    pub restart: SubUnitId,
+    pub previous: Option<SubUnitId>,
+}
+
 impl FrameAssembly {
+    pub fn av2_branch(&self) -> Option<Av2ReplayBranch> {
+        match self.syntax {
+            FrameSyntax::Av2 { branch, .. } => branch,
+            _ => None,
+        }
+    }
+
     // Waiting TUs carry original configuration and are replayed with the
     // next picture. Keep the coded group's ownership and wire spans separate.
     fn replay_units(&self) -> Range<usize> {
@@ -255,6 +273,7 @@ pub(super) struct Av2History {
     order: Av2OutputOrder<SubUnitId>,
     reconstruction: Option<codec_av2::decode::ReconstructionHistory>,
     last: Option<(Av2AssemblyPosition, SubUnitId)>,
+    branches: std::collections::BTreeMap<u8, Av2ReplayBranch>,
     recording_start: Option<SubUnitId>,
     sources: std::collections::BTreeMap<u8, Av2ReferenceSources<SubUnitId>>,
 }
@@ -262,6 +281,43 @@ pub(super) struct Av2History {
 impl Av2History {
     // AV2 §§7.3.1–7.3.2, 7.3.6 and 7.4.6. A stream joining later
     // needs its own CLK. Follow logical streams across X-ID reassignment.
+    // §7.6 mode 0. Only skip another X's TU when every OBU belongs
+    // to its own stream. Waiting prefixes, extraction and shared layer
+    // configuration require the complete physical assembly order.
+    fn branch(&self, tu: &Av2TemporalUnit, coded: SubUnitId) -> Option<(u8, Av2ReplayBranch)> {
+        let x = tu.frames().first()?.header().xlayer_id();
+        if tu.waiting_xlayers() != 0
+            || tu.ends_previous_multistream()
+            || tu
+                .frames()
+                .iter()
+                .any(|f| f.layer_selection().is_some() || f.is_discarded())
+            || tu.obus().iter().any(|r| {
+                let h = r.obu.header();
+                match h.obu_type {
+                    Av2ObuType::TemporalDelimiter | Av2ObuType::Padding => false,
+                    Av2ObuType::OperatingPointSet | Av2ObuType::LayerConfigurationRecord => true,
+                    _ => h.xlayer_id() != x,
+                }
+            })
+        {
+            return None;
+        }
+        let branch = if tu.decode_step() == Av2DecodeStep::Restart {
+            Av2ReplayBranch {
+                restart: coded,
+                previous: None,
+            }
+        } else {
+            let (last, _) = self.last.as_ref()?;
+            if !tu.follows(last) {
+                return None;
+            }
+            *self.branches.get(&x)?
+        };
+        Some((x, branch))
+    }
+
     fn accepts_complete(&self, tu: &Av2TemporalUnit) -> bool {
         // Independent single-X sequences can occupy successive TUs (§7.6,
         // Annex F.3.1). Require a common declaration for a shared TU, not
@@ -1189,6 +1245,14 @@ impl AssemblyIndex {
             .last
             .as_ref()
             .and_then(|(position, id)| tu.follows(position).then_some(*id));
+        let branch = if input.selected.is_none()
+            && recording_start.is_none_or(|id| id == first)
+            && !tu.frames().is_empty()
+        {
+            history.branch(tu, units[start + input.coded(0)?.start].id)
+        } else {
+            None
+        };
         let reconstruction =
             codec_av2::decode::ReconstructionHistory::advance(history.reconstruction.as_ref(), tu)
                 .ok();
@@ -1308,6 +1372,7 @@ impl AssemblyIndex {
                         Av2DecodeStep::Continue
                     },
                     previous,
+                    branch: branch.map(|(_, link)| link),
                     header: frame.header(),
                     chroma_format: config.syntax().prefix.chroma_format_idc,
                     auxiliary_plane: av2_auxiliary_plane(frame),
@@ -1336,6 +1401,12 @@ impl AssemblyIndex {
                     history.sources.insert(stream, sources);
                 }
             }
+        }
+        if let Some((x, mut link)) = branch {
+            link.previous = Some(units[self.frames[begin].coded.start].id);
+            history.branches.insert(x, link);
+        } else {
+            history.branches.clear();
         }
         history.reconstruction = reconstruction;
         let mut layers = 0u32;

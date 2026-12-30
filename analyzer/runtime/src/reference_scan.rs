@@ -438,7 +438,19 @@ fn scan_pictures(
                 // An optional observation can fail after the decoder has
                 // committed this picture. Only a failed prerequisite in the
                 // same replay interval can prevent later scans.
-                blocked = key.filter(|&start| (start..id).contains(&error.frame_id()));
+                // Independent extended layers can cross another layer's
+                // key. Only share a failed prefix when the record belongs
+                // to the ordinary, track-wide replay interval.
+                blocked = key.filter(|&start| {
+                    (start..id).contains(&error.frame_id())
+                        && graph.actions_for_record(id).all(|a| match a.kind {
+                            ActionKind::Configure(_) => true,
+                            ActionKind::Reconstruct(p) => graph
+                                .picture(p)
+                                .is_some_and(|p| p.layer.is_none_or(|l| l.extended.is_none())),
+                            _ => false,
+                        })
+                });
                 continue;
             }
         };
@@ -705,6 +717,29 @@ mod tests {
         assert_eq!(scan.users(FrameId(0)), [FrameId(1)]);
         assert!(scan.users(FrameId(1)).is_empty());
         assert!(scan.frame(FrameId(1)).unwrap().edges.is_empty());
+    }
+
+    #[test]
+    fn av2_independent_x_failed_branch_does_not_block_a_sibling_after_the_same_key() {
+        let raw = include_bytes!("../../../codec/av2/tests/data/avm-x-closed.obu");
+        let [a, mut b, p, q] =
+            [11..49, 49..89, 91..101, 101..112].map(|r| [&raw[..2], &raw[r]].concat());
+        // The X1 header survives a short tile. Both X1's key and its P
+        // picture fail before the dependent X0 picture is scanned.
+        b[27] -= 1;
+        b.pop();
+        let data = [a, b, q, p].concat();
+        let s = analyzer_inputs::Inputs::from_bytes("isolated.obu", data.into(), None).unwrap();
+        let g = s.presentation();
+        let record = |i: usize| g.action(g.pictures()[i].producer).unwrap().record;
+        assert_eq!(s.nearest_restart_before(record(3)), Some(record(1)));
+        let scan = scan_references(analyzer_decode::playback(), &s, record(0), None, || false);
+        assert_eq!(
+            scan.frame(record(2)).unwrap().status,
+            ScanStatus::Unavailable
+        );
+        assert_eq!(scan.frame(record(3)).unwrap().status, ScanStatus::Verified);
+        assert_eq!(scan.picture_users(PictureId(0)), [PictureId(3)]);
     }
 
     #[test]

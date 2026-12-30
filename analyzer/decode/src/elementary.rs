@@ -43,8 +43,75 @@ pub(super) struct VvcDecoder(Option<Box<Replay<Vvc>>>);
 
 #[derive(Default)]
 pub(super) struct Av2Decoder {
-    colour: Option<Box<Replay<Av2>>>,
-    alpha: Option<Box<Replay<Av2>>>,
+    colour: Av2Cursor,
+    alpha: Av2Cursor,
+}
+
+// Two independent coded sequences can start in the same IVF sample.
+// A completed record for one branch is not a checkpoint for its sibling.
+#[derive(Default)]
+struct Av2Cursor {
+    branches: Vec<SubUnitId>,
+    checkpoint: Option<Box<Replay<Av2>>>,
+}
+
+impl Av2Cursor {
+    fn select(&mut self, branches: &[SubUnitId]) -> &mut Option<Box<Replay<Av2>>> {
+        if self.branches != branches {
+            self.branches.clear();
+            self.branches.extend_from_slice(branches);
+            self.checkpoint = None;
+        }
+        &mut self.checkpoint
+    }
+}
+
+#[derive(Default)]
+struct Av2Path {
+    anchor: Option<FrameId>,
+    branches: Vec<SubUnitId>,
+}
+
+impl Av2Path {
+    fn resolve(
+        s: &AnalysisSession,
+        index: &AssemblyIndex,
+        id: FrameId,
+        selected: Option<SubUnitId>,
+    ) -> Self {
+        let mut branches = Vec::new();
+        for assembly in index.for_record(id) {
+            if selected.is_some_and(|u| !assembly.coded.contains(&(u.0 as usize))) {
+                continue;
+            }
+            let Some(link) = assembly.av2_branch() else {
+                return Self::default();
+            };
+            branches.push(link.restart);
+        }
+        // A scan consuming several branches needs the earlier physical
+        // restart and reads all their groups in original order.
+        branches.sort_unstable();
+        branches.dedup();
+        let Some(anchor) = branches
+            .first()
+            .and_then(|&u| s.sub_unit(u))
+            .and_then(|u| s.nearest_restart_before(u.frame_id))
+        else {
+            return Self::default();
+        };
+        Self {
+            anchor: Some(anchor),
+            branches,
+        }
+    }
+
+    fn includes(&self, assembly: &FrameAssembly) -> bool {
+        self.branches.is_empty()
+            || assembly
+                .av2_branch()
+                .is_some_and(|link| self.branches.binary_search(&link.restart).is_ok())
+    }
 }
 
 struct Record<'a> {
@@ -148,14 +215,14 @@ impl<'a> Selection<'a> {
 /// The replay owner commits a checkpoint only after all pictures in the
 /// record are consumed. For an early selection the remaining bytes belong
 /// to a different picture and are never needed to decode this one.
-fn replay<D: Default>(
+fn replay<'a, D: Default + 'a>(
     session: &AnalysisSession,
     Selection {
         record,
         purpose,
         target: selection,
     }: Selection<'_>,
-    cursor: &mut Option<Box<Replay<D>>>,
+    cursor: impl FnOnce(&[SubUnitId]) -> &'a mut Option<Box<Replay<D>>>,
     cancelled: impl FnMut() -> bool,
     blocked: &mut Option<FrameId>,
     mut push: impl FnMut(
@@ -178,22 +245,26 @@ fn replay<D: Default>(
     let index = assemblies(session).ok_or_else(|| invalid("Missing picture assembly index"))?;
     // A VVC suffix APS belongs to an earlier picture even when a later IDR
     // itself has no need for it. Seek from the original delivery in that case.
-    let anchor = if target.codec == analyzer_inputs::codecs::VVC {
+    let path = if target.codec == analyzer_inputs::codecs::VVC {
         // An unsupported AU has no checkpoint. Report the rejecting PU
         // before a seek can turn that absence into a generic input error.
         if let Some((frame, error)) = index.vvc_preflight_error(target.id) {
             return Err(VideoIssue::from(error).at(frame, "picture.preflight"));
         }
-        session
+        let anchor = session
             .reference_lists(target.id)
             .and_then(|lists| lists.replay_start(session, target.id))
             .filter(|&start| {
                 session
                     .nearest_restart_before(target.id)
                     .is_some_and(|key| start < key)
-            })
+            });
+        Av2Path {
+            anchor,
+            ..Default::default()
+        }
     } else {
-        None
+        Av2Path::resolve(session, index, target.id, Some(*first))
     };
     let goal = ReplayGoal::Picture(purpose);
     let seek = Seek {
@@ -206,10 +277,10 @@ fn replay<D: Default>(
     seek.run_from(
         ReplayPlan {
             configuration: Configuration::PerUnit,
-            anchor,
+            anchor: path.anchor,
             fork: None,
         },
-        cursor,
+        cursor(&path.branches),
         cancelled,
         blocked,
         |decoder, frame, stop| {
@@ -223,6 +294,9 @@ fn replay<D: Default>(
             while let Some(assembly) = frames.next() {
                 if stop() {
                     return Err(VideoIssue::Cancelled);
+                }
+                if !path.includes(assembly) {
+                    continue;
                 }
                 let chosen = frame.id == target.id && assembly.coded.contains(&(first.0 as usize));
                 let input = Record {
@@ -652,6 +726,7 @@ struct Av2 {
     operating_point: Option<Box<Av2PointReplay>>,
     decoder: av2::Decoder,
     last: Option<SubUnitId>,
+    last_by_x: std::collections::BTreeMap<u8, SubUnitId>,
     pending: Option<PendingAv2>,
 }
 
@@ -888,6 +963,7 @@ impl Av2 {
         let frame = record.assembly;
         let FrameSyntax::Av2 {
             previous,
+            header,
             step,
             recording_start,
             ..
@@ -895,11 +971,19 @@ impl Av2 {
         else {
             return Err("Expected an AV2 temporal unit".into());
         };
-        // Re-parsing the available OBUs creates a new, apparently continuous
-        // assembler. Only the original index knows if a failed TU intervened.
+        // Only the original index can distinguish intentionally skipped
+        // siblings from a gap in the selected stream.
+        let branch = frame.av2_branch();
         if step == codec_av2::assembly::Av2DecodeStep::Restart {
-            *self = Self::default();
-        } else if previous.is_none() || previous != self.last {
+            if previous.is_none() || branch.is_none() {
+                *self = Self::default();
+            }
+        } else if previous.is_none()
+            || (previous != self.last
+                && !branch
+                    .and_then(|link| link.previous)
+                    .is_some_and(|id| self.last_by_x.get(&header.xlayer_id()) == Some(&id)))
+        {
             return Err(av2::DecodeError::MissingReference.into());
         }
         if self.assembler.is_none() {
@@ -1089,7 +1173,13 @@ impl Av2 {
                 })
         };
         if index + 1 == tu.frames().len() {
-            self.last = Some(SubUnitId(pending.coded(0)?.start as u32));
+            let first = SubUnitId(pending.coded(0)?.start as u32);
+            self.last = Some(first);
+            if input.assembly.av2_branch().is_some() {
+                self.last_by_x.insert(frame.header().xlayer_id(), first);
+            } else {
+                self.last_by_x.clear();
+            }
         } else {
             pending.next += 1;
             self.pending = Some(pending);
@@ -1268,7 +1358,7 @@ impl PictureDecoder for VvcDecoder {
         replay(
             s,
             selection,
-            &mut self.0,
+            |_| &mut self.0,
             cancelled,
             blocked,
             |decoder, input, chosen, stop| {
@@ -1288,7 +1378,7 @@ fn av2_replay(
     s: &AnalysisSession,
     selection: Selection<'_>,
     inspection: Inspection,
-    cursor: &mut Option<Box<Replay<Av2>>>,
+    cursor: &mut Av2Cursor,
     cancelled: &mut dyn FnMut() -> bool,
     blocked: &mut Option<FrameId>,
 ) -> Result<DecodedVideoFrame, FrameError> {
@@ -1297,7 +1387,7 @@ fn av2_replay(
     replay(
         s,
         selection,
-        cursor,
+        |branch| cursor.select(branch),
         cancelled,
         blocked,
         |decoder, input, chosen, stop| {
@@ -1439,7 +1529,7 @@ impl PictureDecoder for Av2Decoder {
             blocked,
         )?;
         let Some(alpha) = alpha else {
-            self.alpha = None;
+            self.alpha = Av2Cursor::default();
             return Ok(image);
         };
         // Never use the mask's failure to mark a colour GOP as damaged.

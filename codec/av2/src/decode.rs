@@ -89,18 +89,21 @@ fn restarting_layers(unit: &Av2TemporalUnit) -> u32 {
 }
 
 impl ReconstructionHistory {
+    // In §7.6 mode 0 a single-X CLK is a valid cold entry for that
+    // stream, but it does not end an absent sibling's CVS. Retain the
+    // sibling only for consecutive units on this exact assembler branch.
+    fn carries_into(&self, unit: &Av2TemporalUnit) -> bool {
+        unit.follows(&self.position)
+            && (unit.decode_step() != Av2DecodeStep::Restart || !unit.has_multistream_declaration())
+    }
+
     /// Plan the next complete unit. On a discontinuity or an error discard
     /// the old history and require a new assembler-proven restart.
     pub fn advance(previous: Option<&Self>, unit: &Av2TemporalUnit) -> Result<Self, DecodeError> {
-        let previous = if unit.decode_step() == Av2DecodeStep::Restart {
-            None
-        } else {
-            Some(
-                previous
-                    .filter(|h| unit.follows(&h.position))
-                    .ok_or(DecodeError::MissingReference)?,
-            )
-        };
+        let previous = previous.filter(|h| h.carries_into(unit));
+        if previous.is_none() && unit.decode_step() != Av2DecodeStep::Restart {
+            return Err(DecodeError::MissingReference);
+        }
         Self::check(previous, unit, true)
     }
 
@@ -153,9 +156,7 @@ impl ReconstructionHistory {
                 reservations[x] = check_frame(frame, other)?;
             }
         }
-        if reservations.iter().filter(|&&n| n != 0).count() > 1
-            && !unit.has_multistream_declaration()
-        {
+        if unit.extended_layers().nth(1).is_some() && !unit.has_multistream_declaration() {
             return Err(DecodeError::Unsupported("undeclared multistream"));
         }
         Ok(Self {
@@ -290,6 +291,48 @@ fn assembled_units(input: &[u8]) -> Vec<Av2TemporalUnit> {
     }
     units.extend(parser.finish().unwrap());
     units
+}
+
+#[test]
+fn x_restart_keeps_sibling_slots_only_on_the_same_assembly_branch() {
+    let raw = include_bytes!("../tests/data/avm-x-closed.obu");
+    let stream = [11..49, 49..89, 91..101, 101..112]
+        .map(|r| [&raw[..2], &raw[r]].concat())
+        .concat();
+    let units = assembled_units(&stream);
+    let [a, b, p, q] = units.as_slice() else {
+        panic!()
+    };
+    assert_eq!(b.decode_step(), Av2DecodeStep::Restart);
+    assert!(!b.has_multistream_declaration());
+    let first = ReconstructionHistory::advance(None, a).unwrap();
+    let both = ReconstructionHistory::advance(Some(&first), b).unwrap();
+    assert!(both.reservations[0] > 0 && both.reservations[1] > 0);
+    let continued = ReconstructionHistory::advance(Some(&both), p).unwrap();
+    ReconstructionHistory::advance(Some(&continued), q).unwrap();
+
+    // A fresh K1 is a valid entry, but neither a cold start there nor
+    // equal bytes from another assembler supply the missing K0 slots.
+    let clone = assembled_units(&stream);
+    let other = ReconstructionHistory::advance(None, &clone[0]).unwrap();
+    for prior in [None, Some(&other)] {
+        let cold = ReconstructionHistory::advance(prior, b).unwrap();
+        assert_eq!(cold.reservations[0], 0);
+        assert!(matches!(
+            ReconstructionHistory::advance(Some(&cold), p),
+            Err(DecodeError::MissingReference)
+        ));
+    }
+
+    #[cfg(feature = "decode")]
+    {
+        let mut decoder = Decoder::default();
+        for (tu, y) in units.iter().zip([16, 191, 16, 191]) {
+            let pic = decoder.decode_frame(tu, 0).unwrap().unwrap();
+            assert_eq!(pic.rows_u8(0).next().unwrap()[0], y);
+            assert!(pic.rows_u8(0).flatten().all(|&v| v == y));
+        }
+    }
 }
 
 #[test]
@@ -724,10 +767,8 @@ impl Decoder {
             .get(index)
             .ok_or(DecodeError::InconsistentPicture)?;
         if index == 0 {
-            if unit.decode_step() == Av2DecodeStep::Restart {
+            if self.next != 0 || !self.history.as_ref().is_some_and(|h| h.carries_into(unit)) {
                 self.reset();
-            } else if self.next != 0 {
-                return Err(DecodeError::MissingReference);
             }
             self.history = Some(ReconstructionHistory::advance(self.history.as_ref(), unit)?);
         } else if self.next != index

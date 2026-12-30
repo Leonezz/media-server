@@ -452,15 +452,20 @@ fn av2_ras_preserves_the_output_from_the_lower_layer() {
 }
 
 fn ivf64(records: &[&[u8]]) -> Bytes {
-    let mut ivf = IVF[..32].to_vec();
+    let mut ivf = ivf_records(records);
     ivf[12..16].copy_from_slice(&[64, 0, 64, 0]);
+    ivf.into()
+}
+
+fn ivf_records(records: &[&[u8]]) -> Vec<u8> {
+    let mut ivf = IVF[..32].to_vec();
     ivf[24..28].copy_from_slice(&(records.len() as u32).to_le_bytes());
     for (i, record) in records.iter().enumerate() {
         ivf.extend_from_slice(&(record.len() as u32).to_le_bytes());
         ivf.extend_from_slice(&(i as u64).to_le_bytes());
         ivf.extend_from_slice(record);
     }
-    ivf.into()
+    ivf
 }
 
 #[test]
@@ -972,6 +977,229 @@ fn av2_partial_start_does_not_redisplay_a_missing_sibling_slot() {
         let cold = ready(playback().video().decode_thumbnail(&s, id, || false));
         assert!(cold.planes.as_u8().unwrap()[0].iter().all(|&v| v == y));
     }
+}
+
+// Separate §7.6 decoder contexts, with no MSDO and a single X in each TU.
+// AVM 1.0.0 --rawvideo on each extracted K/P pair gives solid Y=16 or Y=191.
+fn independent_av2_units() -> [Vec<u8>; 4] {
+    let raw = include_bytes!("../../../codec/av2/tests/data/avm-x-closed.obu");
+    [11..49, 49..89, 91..101, 101..112].map(|r| [&raw[..2], &raw[r]].concat())
+}
+
+fn check_independent_av2(s: &AnalysisSession, levels: [u8; 4]) {
+    let graph = s.presentation();
+    let pictures = graph.pictures();
+    assert_eq!(pictures.len(), levels.len());
+    let mut warm = playback().video();
+    let mut scan = playback().video();
+    for (i, y) in levels.into_iter().enumerate() {
+        let picture = &pictures[i];
+        let record = graph.action(picture.producer).unwrap().record;
+        let display = graph.reconstruction_display(picture.id).unwrap();
+        for video in [&mut warm, &mut playback().video()] {
+            let selected = VideoSelection::Display(display.id);
+            let frame = ready(video.decode_selection(s, record, selected, || false));
+            assert!(frame.planes.as_u8().unwrap()[0].iter().all(|&v| v == y));
+        }
+        let uses = scan.scan_pictures(s, record, || false).unwrap().unwrap();
+        let usage = uses.iter().find(|u| u.picture == picture.id).unwrap();
+        let expected = i.checked_sub(2).map(|j| pictures[j].id);
+        assert!(usage.references.iter().copied().eq(expected));
+    }
+}
+
+#[test]
+fn av2_independent_x_interleaving_preserves_each_prediction_source() {
+    let [a, b, p, q] = independent_av2_units();
+    check_independent_av2(
+        &open("ab.obu", [&a[..], &b, &p, &q].concat()),
+        [16, 191, 16, 191],
+    );
+    check_independent_av2(
+        &open("ba.obu", [&b[..], &a, &q, &p].concat()),
+        [191, 16, 191, 16],
+    );
+}
+
+#[test]
+fn av2_independent_x_replay_does_not_treat_an_ivf_tick_as_a_single_layer() {
+    let [a, b, p, q] = independent_av2_units();
+    // A record can start with X1's key before an X0 delta. Two unrelated
+    // restarts can also share the same record and therefore the same clock.
+    for records in [
+        ivf_records(&[&a, &[&b[..], &p].concat(), &q]),
+        ivf_records(&[&[&a[..], &b].concat(), &[&p[..], &q].concat()]),
+        ivf_records(&[&[&a[..], &b, &p, &q].concat()]),
+    ] {
+        check_independent_av2(&open("mixed.ivf", records), [16, 191, 16, 191]);
+    }
+}
+
+#[test]
+fn av2_independent_x_tile_failure_belongs_only_to_its_own_stream() {
+    use analyzer_decode::VideoDecoder;
+
+    let [a, mut bad, p, _] = independent_av2_units();
+    // Keep the complete X1 header but remove the final byte of tile data.
+    assert_eq!(bad[27], 14);
+    bad[27] -= 1;
+    bad.pop();
+    for (data, peer) in [
+        ([&bad[..], &a, &p].concat(), 0),
+        ([&a[..], &bad, &p].concat(), 1),
+    ] {
+        let s = open("bad-peer.obu", data);
+        let graph = s.presentation();
+        let pictures = graph.pictures();
+        let record = |i: usize| graph.action(pictures[i].producer).unwrap().record;
+        let mut video = playback().video();
+        let DecodeState::Undecodable { missing_prereq, .. } = video.decode_frame(&s, record(peer))
+        else {
+            panic!("truncated X1 tile unexpectedly decoded");
+        };
+        assert_eq!(missing_prereq.frame_id(), record(peer));
+        let delta = ready(video.decode_frame(&s, record(2)));
+        assert!(delta.planes.as_u8().unwrap()[0].iter().all(|&v| v == 16));
+        let uses = video
+            .scan_pictures(&s, record(2), || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(uses[0].references, [pictures[1 - peer].id]);
+    }
+}
+
+#[test]
+fn av2_independent_x_scan_skips_a_damaged_prior_sequence_in_a_mixed_record() {
+    let [a, b, p, q] = independent_av2_units();
+    let mut bad = b.clone();
+    bad[27] -= 1;
+    bad.pop();
+    // The mixed sample needs the first X0 key and a fresh X1 key.
+    // A damaged X1 can even share the seek record with that X0 key.
+    for file in [
+        ivf_records(&[&a, &bad, &[&p[..], &b].concat(), &q]),
+        ivf_records(&[&[&a[..], &bad].concat(), &[&p[..], &b].concat(), &q]),
+    ] {
+        let s = open("mixed.ivf", file);
+        let graph = s.presentation();
+        let pictures = graph.pictures();
+        assert_eq!(pictures.len(), 5);
+        let record = |i: usize| graph.action(pictures[i].producer).unwrap().record;
+        let mut cursor = playback().video();
+        for (i, y) in [(2, 16), (3, 191)] {
+            let state = cursor.decode_selection(
+                &s,
+                record(i),
+                VideoSelection::Picture(pictures[i].id),
+                || false,
+            );
+            assert_eq!(ready(state).planes.as_u8().unwrap()[0][0], y);
+        }
+        for (i, previous) in [(2, 0), (4, 3), (2, 0)] {
+            let uses = cursor
+                .scan_pictures(&s, record(i), || false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(uses.len(), if i == 2 { 2 } else { 1 });
+            assert_eq!(uses[0].references, [pictures[previous].id]);
+        }
+        assert!(
+            cursor
+                .scan_pictures(&s, record(1), || false)
+                .unwrap()
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn av2_independent_x_scans_and_pictures_share_only_their_own_restart() {
+    let [a, b, p, q] = independent_av2_units();
+    let s = open("restart.obu", [&a[..], &b, &p, &a, &q, &p].concat());
+    let graph = s.presentation();
+    let pictures = graph.pictures();
+    assert_eq!(pictures.len(), 6);
+    let record = |i: usize| graph.action(pictures[i].producer).unwrap().record;
+    let mut cursor = playback().video();
+    // Continue X0 past X1, restart X0 and continue X1 past that
+    // restart. The two identical X0 keys have distinct producers.
+    for (i, next, y) in [(0, 2, 16), (3, 5, 16), (1, 4, 191)] {
+        let state = cursor.decode_selection(
+            &s,
+            record(i),
+            VideoSelection::Picture(pictures[i].id),
+            || false,
+        );
+        assert_eq!(ready(state).planes.as_u8().unwrap()[0][0], y);
+        let uses = cursor
+            .scan_pictures(&s, record(next), || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(uses[0].references, [pictures[i].id]);
+        let uses = cursor
+            .scan_pictures(&s, record(i), || false)
+            .unwrap()
+            .unwrap();
+        assert!(uses[0].references.is_empty());
+        let state = cursor.decode_selection(
+            &s,
+            record(next),
+            VideoSelection::Picture(pictures[next].id),
+            || false,
+        );
+        assert_eq!(ready(state).planes.as_u8().unwrap()[0][0], y);
+    }
+}
+
+#[test]
+fn av2_independent_x_cannot_restore_slots_across_a_broken_tu() {
+    let [a, b, p, q] = independent_av2_units();
+    // An empty TU breaks continuity. Repeating X0's SH makes the next
+    // inter picture inspectable, but cannot supply its missing reference.
+    let data = [&a[..], &a[..2], &a[..26], &p[2..], &b, &q, &a, &p].concat();
+    let s = open("gap.obu", data);
+    let graph = s.presentation();
+    assert_eq!(graph.pictures().len(), 6);
+    let mut cursor = playback().video();
+    for (i, expected) in [Some(16), None, Some(191), Some(191), Some(16), Some(16)]
+        .into_iter()
+        .enumerate()
+    {
+        let picture = &graph.pictures()[i];
+        let record = graph.action(picture.producer).unwrap().record;
+        let state =
+            cursor.decode_selection(&s, record, VideoSelection::Picture(picture.id), || false);
+        if let Some(y) = expected {
+            assert_eq!(ready(state).planes.as_u8().unwrap()[0][0], y);
+        } else {
+            assert!(state.frame().is_none());
+        }
+    }
+}
+
+#[test]
+fn av2_independent_x_late_release_replays_the_original_colour_producer() {
+    let [_, b, _, q] = independent_av2_units();
+    let key = &IVF[44..286];
+    let data = [key, &b, &IVF[298..530], &q, key].concat();
+    let s = open("delayed.obu", data);
+    let graph = s.presentation();
+    let display = &graph.displays()[3];
+    let trigger = graph.action(display.trigger).unwrap().record;
+    let target = &graph.pictures()[2];
+    assert_eq!(display.target, Ok(target.id));
+    assert_ne!(trigger, graph.action(target.producer).unwrap().record);
+    let selected = VideoSelection::Display(display.id);
+    let frame = ready(
+        playback()
+            .video()
+            .decode_selection(&s, trigger, selected, || false),
+    );
+    // AVM 1.0.0 --rawvideo, second output of the isolated X0 stream.
+    assert_eq!(
+        av2_digest(frame),
+        "c05d7c771a1fbe79a097ac5e086f473213e6f1c83e62656231f2142280e3f28e"
+    );
 }
 
 #[test]
