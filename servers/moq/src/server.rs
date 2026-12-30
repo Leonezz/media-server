@@ -442,7 +442,7 @@ impl PreparedMoqServer {
                             self.server.obs_hub.clone(),
                             router.map(|r| r.register(src_addr)),
                         );
-                        let task = tasks.spawn(task.run());
+                        let task = tasks.spawn(task.into_task());
                         sessions.insert(
                             ch,
                             SessionRoute {

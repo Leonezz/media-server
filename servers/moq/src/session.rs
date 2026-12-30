@@ -175,7 +175,15 @@ impl MoqSessionTask {
         }
     }
 
-    pub async fn run(mut self) {
+    // This driver is large enough for Tokio to box it at spawn time.
+    // Erase it once here, before pinning, so downstream executables do
+    // not have to prove Send through the nested media futures again.
+    pub(crate) fn into_task(self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let driver: Box<dyn Future<Output = ()> + Send> = Box::new(self.run());
+        Box::into_pin(driver)
+    }
+
+    async fn run(mut self) {
         let mut tx_buf = Vec::with_capacity(65536);
         let mut stats_tick = time::interval(Duration::from_millis(250));
         stats_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
