@@ -1267,6 +1267,35 @@ fn native_mixed_motion_replays_both_sources_after_a_picture_without_tmvp() {
 }
 
 #[test]
+fn projected_colpic_replay_keeps_the_middle_source_distinct_from_the_base() {
+    for (case, [_, hash]) in gpm::SpatialProf::PROJECTED_EXPORT_VTM {
+        let s = open(
+            "projected.vvc",
+            ended(&without_hashes(&case.projected_export_chain())),
+        );
+        let frames = assemblies(&s).unwrap().frames();
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
+            let mv = |j: usize, poc, x, y| spatial_vector(frames[j].record, poc, 0, x, y);
+            if i == 11 {
+                let [(a, pa), (b, pb)] = case.pair((8, 2), (10, 3));
+                assert_eq!(
+                    units.at(0, 0).unwrap().motion,
+                    SpatialMotion::Translational([mv(a, pa, 4, 0), mv(b, pb, 0, -4)])
+                );
+            } else if i == 14 {
+                let [(a, pa), (b, pb)] = case.pair((11, 3), (12, 4));
+                for (p, d) in [(16, 7), (28, 1)] {
+                    assert_eq!(
+                        units.subblock_at(p, p).unwrap().vectors,
+                        [mv(a, pa, d, 0), mv(b, pb, 0, -d)]
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
 fn repeated_ilrp_slots_replay_the_selected_layers_at_delayed_display() {
     for (case, hash) in gpm::RepeatedIlrp::VTM {
         let s = open("slots.vvc", ended(&without_hashes(&case.chain())));

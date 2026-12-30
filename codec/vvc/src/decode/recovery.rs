@@ -761,14 +761,12 @@ impl Recovery {
         let picture = Picture::checked(decoded, au, batch.poc)?;
         if retain {
             let field = temporal.unwrap_or_else(|| {
-                // §§8.3.3 and 8.5.2.12. Even when this picture does not use
-                // TMVP, a later ColPic lookup needs the ILRP's LT marking.
-                // All active ILRPs share this AU's POC, distinct from every
-                // native STRP, regardless of the sampling path.
-                if !inter_layer.is_empty()
-                    && let [refs] = batch.references.as_slice()
-                    && refs.collocated.is_none()
-                {
+                // §§8.3.3 and 8.5.2.12. A later ColPic lookup needs
+                // the ILRP marking even when this picture had TMVP off
+                // or used the sampler's slot correction. Mark the field
+                // after prediction so the projection itself is unchanged.
+                // Only ILRPs share the current POC.
+                if !inter_layer.is_empty() && batch.references.len() == 1 {
                     walker.mark_long_term_reference(batch.poc);
                 }
                 walker.motion_field_for_temporal()

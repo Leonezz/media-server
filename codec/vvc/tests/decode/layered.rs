@@ -5242,19 +5242,65 @@ fn mixed_motion_without_tmvp_exports_the_ilrp_marking_to_the_next_colpic() {
                     InterMotion::Translational([direct_vector(2)(4, 0), direct_vector(3)(0, -4)])
                 );
             } else if i == 4 {
-                assert_eq!(top.at(16, 16).unwrap().motion, InterMotion::Subblock);
-                // VTM MotionBuf, Const4. The two lists have different gradients.
-                for row in 0..4 {
-                    for col in 0..4 {
-                        let d = 7 - row - col;
-                        assert_eq!(
-                            top.subblock_at(16 + 4 * col as u32, 16 + 4 * row as u32),
-                            Some([direct_vector(3)(d, 0), direct_vector(4)(0, -d)])
-                        );
-                    }
-                }
+                check_exported_const4(top, gpm::SpatialProf::L0);
             }
         });
+    }
+}
+
+#[test]
+fn projected_colpic_exports_the_middle_ilrp_for_a_later_same_layer_lookup() {
+    for (case, hashes) in gpm::SpatialProf::PROJECTED_EXPORT_VTM {
+        let aus = without_suffix_sei(&case.projected_export_chain());
+        let steps = preflight_three_layers(&aus);
+        let [local, direct] = case.pair(0, 1);
+        let middle = &steps[3][1].batch.references[0];
+        for list in &middle.lists {
+            assert_eq!(
+                list[0].source,
+                VvcReferenceSource::Picture { id: 9, poc: 3 }
+            );
+        }
+        let producer = &steps[3][2].batch.references[0];
+        let col = producer.lists[direct][0].source;
+        assert_eq!(col, VvcReferenceSource::Picture { id: 10, poc: 3 });
+        assert_eq!(producer.collocated, Some(col));
+        assert_eq!(producer.lists[local][0].source.id(), Some(8));
+        let consumer = &steps[4][2].batch.references[0];
+        let col = consumer.lists[local][0].source;
+        assert_eq!(col, VvcReferenceSource::Picture { id: 11, poc: 3 });
+        assert_eq!(consumer.collocated, Some(col));
+        assert_eq!(consumer.lists[direct][0].source.id(), Some(12));
+        check_resampled_outputs(&aus, hashes, |i, middle, top| {
+            if i == 3 {
+                assert_eq!(
+                    middle.block_map().unwrap().at(16, 48).unwrap().motion,
+                    InterMotion::Translational([direct_vector(3)(16, 0), None])
+                );
+                let [a, b] = case.pair(2, 3);
+                assert_eq!(
+                    top.at(0, 0).unwrap().motion,
+                    InterMotion::Translational([direct_vector(a)(4, 0), direct_vector(b)(0, -4)])
+                );
+            } else if i == 4 {
+                check_exported_const4(top, case);
+            }
+        });
+    }
+}
+
+fn check_exported_const4(top: &BlockMap, case: gpm::SpatialProf) {
+    assert_eq!(top.at(16, 16).unwrap().motion, InterMotion::Subblock);
+    // VTM MotionBuf, Const4. The two lists have different gradients.
+    let [a, b] = case.pair(3, 4);
+    for row in 0..4 {
+        for col in 0..4 {
+            let d = 7 - row - col;
+            assert_eq!(
+                top.subblock_at(16 + 4 * col as u32, 16 + 4 * row as u32),
+                Some([direct_vector(a)(d, 0), direct_vector(b)(0, -d)])
+            );
+        }
     }
 }
 

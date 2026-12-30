@@ -548,14 +548,47 @@ impl SpatialProf {
     // Its field references the base as an ILRP instead of an STRP.
     pub fn dependent_colpic_chain(self) -> Vec<u8> {
         let mut data = self.native_mixed_chain(false);
+        self.dependent_colpic_header(&mut data[884..901]);
+        data
+    }
+
+    fn dependent_colpic_header(self, header: &mut [u8]) {
         let prefix = match self {
             Self::L0 => [0xd4, 0x24, 0xd5, 0x0d],
             Self::L1 => [0xd4, 0x25, 0x49, 0xad],
         };
-        data[884..888].copy_from_slice(&prefix);
-        data[888..901].copy_from_slice(&[
+        header[..4].copy_from_slice(&prefix);
+        header[4..].copy_from_slice(&[
             0xec, 0x24, 0x80, 0xcc, 0xc0, 0xbb, 0x90, 0x3e, 0xc0, 0xca, 0x80, 0xe4, 0x6f,
         ]);
+    }
+
+    // VTM 24.0, OLS 2. POC 3 projects the middle layer's field.
+    // POC 4 uses POC 3 as ColPic on the same list as the STRP.
+    pub const PROJECTED_EXPORT_VTM: [(Self, [&str; 2]); 2] = [
+        (
+            Self::L0,
+            [
+                UNSCALED_MIDDLE,
+                "bb182ae1c3002e53734e66425220b5e7fb92f96f144ce0e24214ad577bea6383",
+            ],
+        ),
+        (
+            Self::L1,
+            [
+                UNSCALED_MIDDLE,
+                "65f2d0cb8059fa108ffd4d19347eb80c26b94c40c3024ca74e1d344d74b22038",
+            ],
+        ),
+    ];
+
+    pub fn projected_export_chain(self) -> Vec<u8> {
+        let mut data = mixed_export_chain(true);
+        self.dependent_colpic_header(&mut data[1482..1499]);
+        data[1483] |= 0x80; // ph_prof_disabled_flag
+        if self == Self::L1 {
+            reverse_const4(&mut data);
+        }
         data
     }
 
