@@ -14,6 +14,8 @@ pub const SCTE35_TABLE_ID: u8 = 0xFC;
 pub const SCTE35_SCHEME_ID_URI: &str = "urn:scte:scte35:2013:bin";
 pub const MAX_SCTE35_DESCRIPTORS: usize = 64;
 const CUEI_IDENTIFIER: u32 = u32::from_be_bytes(*b"CUEI");
+/// The all-ones authorization tier is ignored by receivers (§9.6.1).
+const LEGACY_TIER: u16 = 0x0FFF;
 
 use wire_codec::crc::{crc32_mpeg2, crc32_mpeg2_chunks};
 
@@ -62,7 +64,7 @@ fn hex_nibble(b: u8) -> Scte35Result<u8> {
 
 /// Optional 33-bit 90 kHz PTS splice time (`splice_time()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_time", spec = media_standards::SCTE_35_2023, syntax = "9.4.1")]
+#[wire(name = "scte35_splice_time", spec = media_standards::SCTE_35_2023, syntax = "9.8.1")]
 #[wire_scope(bits, doc = "Bit-aligned splice_time syntax fields.")]
 #[wire_transient(
     reserved,
@@ -127,7 +129,7 @@ impl SpliceTime {
 
 /// Optional 33-bit 90 kHz break duration (`break_duration()`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_break_duration", spec = media_standards::SCTE_35_2023, syntax = "9.4.2")]
+#[wire(name = "scte35_break_duration", spec = media_standards::SCTE_35_2023, syntax = "9.8.2")]
 #[wire_scope(bits, doc = "Bit-aligned break_duration syntax fields.")]
 #[wire_transient(reserved, doc = "Six reserved bits between auto_return and duration.")]
 pub struct BreakDuration {
@@ -169,7 +171,7 @@ impl BreakDuration {
 
 /// Component-level splice entry inside [`SpliceInsert`] when `program_splice_flag == false`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_insert_component", spec = media_standards::SCTE_35_2023, syntax = "9.3.3")]
+#[wire(name = "scte35_splice_insert_component", spec = media_standards::SCTE_35_2023, syntax = "9.7.3")]
 pub struct SpliceInsertComponent {
     /// Elementary stream component tag targeted by this splice point.
     pub component_tag: u8,
@@ -179,22 +181,26 @@ pub struct SpliceInsertComponent {
 
 /// SCTE-35 `splice_insert()` command (command type `0x05`).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_insert", spec = media_standards::SCTE_35_2023, syntax = "9.3.3")]
+#[wire(name = "scte35_splice_insert", spec = media_standards::SCTE_35_2023, syntax = "9.7.3")]
 #[wire_scope(
     cancel_byte,
     doc = "Byte carrying splice_event_cancel_indicator and trailing reserved bits."
 )]
 #[wire_scope(
     flags_byte,
-    doc = "Byte carrying splice_insert control flags and trailing reserved bits."
+    doc = "Splice control flags, event ID compliance indication and reserved bits."
 )]
 #[wire_transient(
     reserved,
-    doc = "Reserved bits filled with ones in splice_insert flag bytes."
+    doc = "Seven reserved bits in cancel_byte or three reserved bits in flags_byte."
 )]
 #[wire_transient(
     component_count,
     doc = "Number of component splice entries present when program_splice_flag is false."
+)]
+#[wire_transient(
+    splice_event_cancel_indicator,
+    doc = "Cancels the identified splice event and omits its control flags and payload."
 )]
 #[wire_transient(
     duration_flag,
@@ -204,8 +210,10 @@ pub struct SpliceInsert {
     /// Unique identifier for the splice event.
     #[wire(hex)]
     pub splice_event_id: u32,
-    /// Indicates that a previously sent splice event with the same identifier is cancelled.
-    pub splice_event_cancel_indicator: bool,
+    /// Absent for cancellation. Zero asserts that splice_event_id meets the event ID constraints.
+    /// One makes no assertion about compliance.
+    #[wire(semantics = "9.7.3.1", constraint = "9.9.3")]
+    pub event_id_compliance_flag: Option<bool>,
     /// Indicates whether the splice event exits (true) or re-enters (false) the network feed.
     pub out_of_network_indicator: bool,
     /// Indicates that the splice applies to all program components together.
@@ -227,6 +235,11 @@ pub struct SpliceInsert {
 }
 
 impl SpliceInsert {
+    /// Cancellation omits the entire flags byte, including event_id_compliance_flag.
+    pub const fn splice_event_cancel_indicator(&self) -> bool {
+        self.event_id_compliance_flag.is_none()
+    }
+
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Scte35Result<Self> {
         let f = &Self::F;
         let cf = &SpliceInsertComponent::F;
@@ -240,7 +253,7 @@ impl SpliceInsert {
         if splice_event_cancel_indicator {
             return Ok(Self {
                 splice_event_id,
-                splice_event_cancel_indicator,
+                event_id_compliance_flag: None,
                 out_of_network_indicator: false,
                 program_splice_flag: false,
                 splice_immediate_flag: false,
@@ -252,15 +265,21 @@ impl SpliceInsert {
                 avails_expected: 0,
             });
         }
-        let (out_of_network_indicator, program_splice_flag, duration_flag, splice_immediate_flag) =
-            c.msb_fields::<1, _, _, Scte35Error, _>(f.flags_byte, |b| {
-                let oon = b.bit(f.out_of_network_indicator)?;
-                let prog = b.bit(f.program_splice_flag)?;
-                let dur = b.bit(f.duration_flag)?;
-                let imm = b.bit(f.splice_immediate_flag)?;
-                let _ = b.u8_bits(f.reserved, 4)?;
-                Ok((oon, prog, dur, imm))
-            })?;
+        let (
+            out_of_network_indicator,
+            program_splice_flag,
+            duration_flag,
+            splice_immediate_flag,
+            event_id_compliance_flag,
+        ) = c.msb_fields::<1, _, _, Scte35Error, _>(f.flags_byte, |b| {
+            let oon = b.bit(f.out_of_network_indicator)?;
+            let prog = b.bit(f.program_splice_flag)?;
+            let dur = b.bit(f.duration_flag)?;
+            let imm = b.bit(f.splice_immediate_flag)?;
+            let compliance = b.bit(f.event_id_compliance_flag)?;
+            let _ = b.u8_bits(f.reserved, 3)?;
+            Ok((oon, prog, dur, imm, compliance))
+        })?;
         let splice_time = if program_splice_flag && !splice_immediate_flag {
             Some(c.scope(f.splice_time, SpliceTime::decode_wire)?)
         } else {
@@ -304,7 +323,7 @@ impl SpliceInsert {
         let avails_expected = c.u8(f.avails_expected)?;
         Ok(Self {
             splice_event_id,
-            splice_event_cancel_indicator,
+            event_id_compliance_flag: Some(event_id_compliance_flag),
             out_of_network_indicator,
             program_splice_flag,
             splice_immediate_flag,
@@ -325,15 +344,16 @@ impl SpliceInsert {
             });
         }
         w.write_u32_be(self.splice_event_id);
-        w.write_u8((u8::from(self.splice_event_cancel_indicator) << 7) | 0x7F);
-        if self.splice_event_cancel_indicator {
+        w.write_u8((u8::from(self.splice_event_cancel_indicator()) << 7) | 0x7F);
+        let Some(compliance) = self.event_id_compliance_flag else {
             return Ok(());
-        }
+        };
         let flags = (u8::from(self.out_of_network_indicator) << 7)
             | (u8::from(self.program_splice_flag) << 6)
             | (u8::from(self.break_duration.is_some()) << 5)
             | (u8::from(self.splice_immediate_flag) << 4)
-            | 0x0F;
+            | (u8::from(compliance) << 3)
+            | 0x07;
         w.write_u8(flags);
         if self.program_splice_flag && !self.splice_immediate_flag {
             let st = self.splice_time.unwrap_or(SpliceTime { pts_time: None });
@@ -366,7 +386,7 @@ impl SpliceInsert {
 
 /// SCTE-35 `splice_command_type` discriminated payload.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_command", spec = media_standards::SCTE_35_2023, syntax = "9.3", variant_scopes)]
+#[wire(name = "scte35_splice_command", spec = media_standards::SCTE_35_2023, syntax = "9.7", variant_scopes)]
 #[wire_transient(
     command_identifier,
     hex,
@@ -485,7 +505,7 @@ pub struct SegmentationComponent {
 #[wire(name = "scte35_segmentation_descriptor", spec = media_standards::SCTE_35_2023, syntax = "10.3.3")]
 #[wire_scope(
     cancel_byte,
-    doc = "Byte carrying segmentation_event_cancel_indicator and trailing reserved bits."
+    doc = "Segmentation cancellation, event ID compliance indication and reserved bits."
 )]
 #[wire_scope(
     flags_byte,
@@ -502,7 +522,7 @@ pub struct SegmentationComponent {
 )]
 #[wire_transient(
     reserved,
-    doc = "Reserved bits filled with ones in segmentation_descriptor headers."
+    doc = "Six reserved bits in cancel_byte or five reserved bits in flags_byte."
 )]
 #[wire_transient(
     upid_length,
@@ -514,6 +534,10 @@ pub struct SegmentationDescriptor {
     pub segmentation_event_id: u32,
     /// Indicates that a previously sent segmentation event with the same identifier is cancelled.
     pub segmentation_event_cancel_indicator: bool,
+    /// Zero asserts that segmentation_event_id meets the event ID constraints. One makes no assertion.
+    /// This bit is present even when the event is cancelled.
+    #[wire(semantics = "10.3.3.1", constraint = "9.9.3")]
+    pub segmentation_event_id_compliance_indicator: bool,
     /// Indicates that segmentation applies to the full program rather than individual components.
     pub program_segmentation_flag: bool,
     /// Indicates that delivery restrictions are absent when true.
@@ -559,15 +583,18 @@ impl SegmentationDescriptor {
         let f = &Self::F;
         let cf = &SegmentationComponent::F;
         let segmentation_event_id = c.u32_be(f.segmentation_event_id)?;
-        let cancel = c.msb_fields::<1, _, _, Scte35Error, _>(f.cancel_byte, |b| {
-            let v = b.bit(f.segmentation_event_cancel_indicator)?;
-            let _ = b.u8_bits(f.reserved, 7)?;
-            Ok(v)
-        })?;
+        let (cancel, segmentation_event_id_compliance_indicator) = c
+            .msb_fields::<1, _, _, Scte35Error, _>(f.cancel_byte, |b| {
+                let cancel = b.bit(f.segmentation_event_cancel_indicator)?;
+                let compliance = b.bit(f.segmentation_event_id_compliance_indicator)?;
+                let _ = b.u8_bits(f.reserved, 6)?;
+                Ok((cancel, compliance))
+            })?;
         if cancel {
             return Ok(Self {
                 segmentation_event_id,
                 segmentation_event_cancel_indicator: true,
+                segmentation_event_id_compliance_indicator,
                 program_segmentation_flag: false,
                 delivery_not_restricted_flag: false,
                 web_delivery_allowed_flag: None,
@@ -662,6 +689,7 @@ impl SegmentationDescriptor {
         Ok(Self {
             segmentation_event_id,
             segmentation_event_cancel_indicator: false,
+            segmentation_event_id_compliance_indicator,
             program_segmentation_flag,
             delivery_not_restricted_flag,
             web_delivery_allowed_flag,
@@ -682,7 +710,11 @@ impl SegmentationDescriptor {
 
     fn encode_to(&self, w: &mut ByteWriter<'_>) -> Scte35Result<()> {
         w.write_u32_be(self.segmentation_event_id);
-        w.write_u8((u8::from(self.segmentation_event_cancel_indicator) << 7) | 0x7F);
+        w.write_u8(
+            (u8::from(self.segmentation_event_cancel_indicator) << 7)
+                | (u8::from(self.segmentation_event_id_compliance_indicator) << 6)
+                | 0x3F,
+        );
         if self.segmentation_event_cancel_indicator {
             return Ok(());
         }
@@ -886,7 +918,7 @@ impl SpliceDescriptor {
 
 /// Complete ANSI/SCTE 35 `splice_info_section()`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "scte35_splice_info_section", spec = media_standards::SCTE_35_2023, syntax = "9.2")]
+#[wire(name = "scte35_splice_info_section", spec = media_standards::SCTE_35_2023, syntax = "9.6")]
 #[wire_scope(
     section_header,
     doc = "Two-byte section header carrying syntax flags, SAP type, and section_length."
@@ -941,7 +973,7 @@ pub struct SpliceInfoSection {
     pub pts_adjustment: u64,
     /// Control word index used when decrypting encrypted sections.
     pub cw_index: u8,
-    /// 12-bit authorization tier value filtering downstream splicers.
+    /// Provider-assigned authorization tier. Receivers ignore the legacy value 0xFFF.
     #[wire(hex)]
     pub tier: u16,
     /// Eight-bit discriminator identifying the splice command structure.
@@ -966,7 +998,7 @@ impl SpliceInfoSection {
             encryption_algorithm: 0,
             pts_adjustment,
             cw_index: 0,
-            tier: 0x0FFF,
+            tier: LEGACY_TIER,
             splice_command_type: command.command_type(),
             command,
             descriptors: Vec::new(),
@@ -996,7 +1028,7 @@ impl SpliceInfoSection {
     /// Return `Some(true)` for `SpliceInsert` OUT, `Some(false)` for IN, `None` otherwise.
     pub fn splice_out_of_network(&self) -> Option<bool> {
         match &self.command {
-            SpliceCommand::SpliceInsert(ins) if !ins.splice_event_cancel_indicator => {
+            SpliceCommand::SpliceInsert(ins) if !ins.splice_event_cancel_indicator() => {
                 Some(ins.out_of_network_indicator)
             }
             _ => None,
@@ -1215,6 +1247,12 @@ impl WireEncode for SpliceInfoSection {
                 reason: "exceeds 33 bits",
             });
         }
+        if self.tier > LEGACY_TIER {
+            return Err(Scte35Error::InvalidField {
+                field: "tier",
+                reason: "exceeds 12 bits",
+            });
+        }
         let cmd_bytes = self.command.encode_to_bytes()?;
         let cmd_len = u16::try_from(cmd_bytes.len())
             .ok()
@@ -1261,7 +1299,7 @@ impl WireEncode for SpliceInfoSection {
             w.write_u8(pts_b0);
             w.write_u32_be(self.pts_adjustment as u32);
             w.write_u8(self.cw_index);
-            let tier_cmd = (u32::from(self.tier & 0x0FFF) << 12) | u32::from(cmd_len);
+            let tier_cmd = (u32::from(self.tier) << 12) | u32::from(cmd_len);
             w.write_u24_be(tier_cmd)?;
             w.write_u8(self.command.command_type());
             w.write_slice(&cmd_bytes);
@@ -1282,12 +1320,187 @@ mod tests {
     use super::*;
 
     #[test]
+    fn event_id_compliance_bits_keep_their_wire_positions_and_values() {
+        use wire_codec::{FieldRole, SyntaxValue};
+
+        // Independently packed sections with tier 0xABC, splice_insert and a
+        // CUEI segmentation_descriptor. The final four bytes are MPEG-2 CRCs.
+        for (insert_bit, segment_bit, hex) in [
+            (
+                Some(false),
+                true,
+                "0xfc302c00000000000000abc00a05123456787fd7000101020011020f43554549abcdef127fbf00001001017a463ebd",
+            ),
+            (
+                Some(true),
+                false,
+                "0xfc302c00000000000000abc00a05123456787fdf000101020011020f43554549abcdef123fbf0000100101523011aa",
+            ),
+            (
+                None,
+                false,
+                "0xfc302100000000000000abc0050512345678ff000b020943554549abcdef12bfc8dd2797",
+            ),
+            (
+                None,
+                true,
+                "0xfc302100000000000000abc0050512345678ff000b020943554549abcdef12fffc5b57e0",
+            ),
+        ] {
+            let raw = decode_hex_0x(hex).unwrap();
+            let section = SpliceInfoSection::decode_exact(raw.clone()).unwrap();
+            let report = SpliceInfoSection::inspect_bytes(raw.clone());
+            assert_eq!(report.parsed.unwrap(), section);
+            assert_eq!(section.tier, 0xabc);
+            let SpliceCommand::SpliceInsert(insert) = &section.command else {
+                panic!()
+            };
+            let [SpliceDescriptor::Segmentation(segment)] = section.descriptors.as_slice() else {
+                panic!()
+            };
+            let cancelled = insert_bit.is_none();
+            assert_eq!(insert.splice_event_cancel_indicator(), cancelled);
+            assert_eq!(insert.event_id_compliance_flag, insert_bit);
+            assert_eq!(segment.segmentation_event_cancel_indicator, cancelled);
+            assert_eq!(
+                segment.segmentation_event_id_compliance_indicator,
+                segment_bit
+            );
+            assert_eq!(section.splice_out_of_network(), insert_bit.map(|_| true));
+            let check = |path: &str, start, width, value| {
+                let node = report
+                    .tree
+                    .find_by_path(path)
+                    .unwrap_or_else(|| panic!("missing {path}"));
+                assert_eq!(node.value, value, "{path}");
+                assert_eq!(node.span.start.to_wire_bits(), start, "{path}");
+                assert_eq!(node.span.wire_bits(), width, "{path}");
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+                node.desc.role
+            };
+            assert_eq!(
+                check("tier_and_cmd_len.tier", 80, 12, SyntaxValue::UInt(0xabc)),
+                FieldRole::Stored
+            );
+            check(
+                "splice_insert.cancel_byte.splice_event_cancel_indicator",
+                144,
+                1,
+                SyntaxValue::Bool(cancelled),
+            );
+            check(
+                "splice_insert.cancel_byte.reserved",
+                145,
+                7,
+                SyntaxValue::UInt(127),
+            );
+            if let Some(bit) = insert_bit {
+                assert_eq!(
+                    check(
+                        "splice_insert.flags_byte.event_id_compliance_flag",
+                        156,
+                        1,
+                        SyntaxValue::Bool(bit)
+                    ),
+                    FieldRole::Stored
+                );
+                check(
+                    "splice_insert.flags_byte.reserved",
+                    157,
+                    3,
+                    SyntaxValue::UInt(7),
+                );
+                check(
+                    "segmentation.flags_byte.reserved",
+                    299,
+                    5,
+                    SyntaxValue::UInt(31),
+                );
+            } else {
+                assert!(
+                    report
+                        .tree
+                        .find_by_path("splice_insert.flags_byte")
+                        .is_none()
+                );
+                assert!(
+                    report
+                        .tree
+                        .find_by_path("segmentation.flags_byte")
+                        .is_none()
+                );
+            }
+            let start = if cancelled { 249 } else { 289 };
+            assert_eq!(
+                check(
+                    "segmentation.cancel_byte.segmentation_event_id_compliance_indicator",
+                    start,
+                    1,
+                    SyntaxValue::Bool(segment_bit)
+                ),
+                FieldRole::Stored
+            );
+            check(
+                "segmentation.cancel_byte.reserved",
+                start + 1,
+                6,
+                SyntaxValue::UInt(63),
+            );
+            assert_eq!(section.encode_to_bytes().unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn missing_event_control_bytes_do_not_borrow_the_following_fields() {
+        // Valid outer lengths and CRC. The command or descriptor ends before its control byte.
+        for (hex, missing) in [
+            (
+                "0xfc301600000000000000abc00505123456787f0000f6b2d9f9",
+                "event_id_compliance_flag",
+            ),
+            (
+                "0xfc302000000000000000abc0050512345678ff000a020843554549abcdef12a17613de",
+                "segmentation_event_id_compliance_indicator",
+            ),
+        ] {
+            let bytes = decode_hex_0x(hex).unwrap();
+            let mut plain = ByteReader::from_bytes(bytes.clone());
+            let error = SpliceInfoSection::decode(&mut plain).unwrap_err();
+            let (report, remaining) = SpliceInfoSection::inspect_prefix(bytes);
+            assert_eq!(error.to_string(), report.parsed.unwrap_err().to_string());
+            assert_eq!(plain.into_inner(), remaining);
+            assert!(report.tree.find_by_path(missing).is_none());
+            assert!(!report.tree.diagnostics.is_empty());
+        }
+    }
+
+    #[test]
+    fn tier_overflow_fails_before_writing() {
+        let mut section = SpliceInfoSection::new(0, SpliceCommand::SpliceNull);
+        for tier in [0, 0xfff] {
+            section.tier = tier;
+            let raw = section.encode_to_bytes().unwrap();
+            assert_eq!(SpliceInfoSection::decode_exact(raw).unwrap(), section);
+        }
+        let mut prefixed = BytesMut::from(&b"prefix"[..]);
+        section.tier = 0x1000;
+        assert!(matches!(
+            section.encode(&mut ByteWriter::new(&mut prefixed)),
+            Err(Scte35Error::InvalidField { field: "tier", .. })
+        ));
+        assert_eq!(prefixed.as_ref(), b"prefix");
+    }
+
+    #[test]
     fn splice_insert_roundtrip_inspect_and_crc_check() {
         let section = SpliceInfoSection::new(
             90_000,
             SpliceCommand::SpliceInsert(SpliceInsert {
                 splice_event_id: 0x1020_3040,
-                splice_event_cancel_indicator: false,
+                event_id_compliance_flag: Some(true),
                 out_of_network_indicator: true,
                 program_splice_flag: true,
                 splice_immediate_flag: false,
@@ -1358,6 +1571,7 @@ mod tests {
             SegmentationDescriptor {
                 segmentation_event_id: 77,
                 segmentation_event_cancel_indicator: false,
+                segmentation_event_id_compliance_indicator: true,
                 program_segmentation_flag: true,
                 delivery_not_restricted_flag: true,
                 web_delivery_allowed_flag: None,
@@ -1398,7 +1612,7 @@ mod tests {
             123,
             SpliceCommand::SpliceInsert(SpliceInsert {
                 splice_event_id: 0xAA,
-                splice_event_cancel_indicator: false,
+                event_id_compliance_flag: Some(true),
                 out_of_network_indicator: false,
                 program_splice_flag: false,
                 splice_immediate_flag: false,
@@ -1425,6 +1639,7 @@ mod tests {
             SegmentationDescriptor {
                 segmentation_event_id: 55,
                 segmentation_event_cancel_indicator: false,
+                segmentation_event_id_compliance_indicator: true,
                 program_segmentation_flag: false,
                 delivery_not_restricted_flag: false,
                 web_delivery_allowed_flag: Some(false),

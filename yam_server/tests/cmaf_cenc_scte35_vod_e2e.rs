@@ -245,7 +245,7 @@ fn sample_scte35(event_id: u32) -> Bytes {
         0,
         SpliceCommand::SpliceInsert(SpliceInsert {
             splice_event_id: event_id,
-            splice_event_cancel_indicator: false,
+            event_id_compliance_flag: Some(true),
             out_of_network_indicator: true,
             program_splice_flag: true,
             splice_immediate_flag: true,

@@ -639,7 +639,7 @@ fn encrypted_hls_playlists_fail_fast_without_keys_and_deduplicate_scte35_dateran
         0,
         SpliceCommand::SpliceInsert(SpliceInsert {
             splice_event_id: 42,
-            splice_event_cancel_indicator: false,
+            event_id_compliance_flag: Some(true),
             out_of_network_indicator: true,
             program_splice_flag: true,
             splice_immediate_flag: true,
@@ -708,7 +708,7 @@ fn hls_rejects_aes128_even_with_cenc_keys_derives_event_timestamps_and_forwards_
         90_000,
         SpliceCommand::SpliceInsert(SpliceInsert {
             splice_event_id: 77,
-            splice_event_cancel_indicator: false,
+            event_id_compliance_flag: Some(true),
             out_of_network_indicator: true,
             program_splice_flag: true,
             splice_immediate_flag: false,
