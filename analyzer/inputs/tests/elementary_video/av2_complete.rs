@@ -133,6 +133,181 @@ fn sole_terminal_output_uses_the_true_instruction_even_with_a_padding_tail() {
 }
 
 #[test]
+fn discarded_leading_tus_keep_the_last_real_display_instruction() {
+    use codec_av2::assembly::Av2DecodeStep;
+    let tip = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    // A supplied hidden CLK satisfies an OLK's LT0 (§7.3.9.1). Skip one
+    // or seven leading TUs (§7.4.4), even if they refer to absent slots.
+    for (raw, key_end, regular, count, pictures) in [
+        (
+            &include_bytes!("../../../../codec/av2/tests/data/avm-olk-import.obu")[..],
+            68,
+            85,
+            1,
+            &[1, 2][..],
+        ),
+        (
+            &include_bytes!("../../../../codec/av2/tests/data/avm-olk-import-long.obu")[..],
+            263,
+            403,
+            7,
+            &[1, 3, 4, 2][..],
+        ),
+    ] {
+        let (key, leading) = raw[..regular].split_at(key_end);
+        let selected = complete()
+            .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap());
+        for (options, data, format, record) in [
+            (
+                complete(),
+                Bytes::from_static(&raw[..regular]),
+                formats::AV2_OBU,
+                3,
+            ),
+            (
+                complete(),
+                ivf_records(&[(42, key), (10, leading)]),
+                formats::IVF,
+                0,
+            ),
+            (
+                complete(),
+                ivf_records(&[(42, &raw[..regular])]),
+                formats::IVF,
+                0,
+            ),
+            (
+                selected,
+                [&key[..2], &tip[8..17], &key[2..], leading].concat().into(),
+                formats::AV2_OBU,
+                4,
+            ),
+        ] {
+            let session = options
+                .open_source(ByteSource::from_bytes("import", data), format)
+                .unwrap();
+            let graph = session.presentation();
+            let index = assemblies(&session).unwrap();
+            assert_eq!(graph.pictures().len(), 2);
+            assert_eq!(graph.displays().len(), 1);
+            let event = &graph.displays()[0];
+            assert_eq!(event.target, Ok(PictureId(1)));
+            assert_eq!(event.release, DisplayRelease::EndOfBitstream);
+            assert_eq!(event.trigger, graph.pictures()[1].producer);
+            assert_eq!(graph.action(event.trigger).unwrap().record, FrameId(record));
+            assert_eq!(
+                session.display_clock_record(event.id),
+                Some(FrameId(record))
+            );
+            assert_eq!(session.display_time(event.id), None);
+            assert_eq!(index.frames().len(), 2 + count);
+            for f in index.frames().iter().skip(2) {
+                assert!(matches!(
+                    f.syntax,
+                    FrameSyntax::Av2 {
+                        step: Av2DecodeStep::DiscardLeading,
+                        ..
+                    }
+                ));
+                let id = SubUnitId(f.coded.start as u32);
+                assert!(index.av2_sources(id).is_none());
+                assert!(graph.action_for_unit(id).is_none());
+            }
+        }
+        // With a regular continuation AVM produces the tail of the warm
+        // stream. No extra end release may duplicate the imported picture.
+        let whole = open(Bytes::from_static(raw), formats::AV2_OBU).unwrap();
+        assert!(
+            whole
+                .presentation()
+                .displays()
+                .iter()
+                .map(|d| d.target.unwrap().0)
+                .eq(pictures.iter().copied())
+        );
+        assert!(open(Bytes::from_static(&raw[..regular - 1]), formats::AV2_OBU).is_err());
+    }
+    // Losing a regular reference after the leading interval is still fatal.
+    let long = include_bytes!("../../../../codec/av2/tests/data/avm-olk-import-long.obu");
+    assert!(
+        open(
+            [&long[..403], &long[446..]].concat().into(),
+            formats::AV2_OBU
+        )
+        .is_err()
+    );
+    // A supplied OLK without a prior CLK is still an open entry.
+    let unclosed = include_bytes!("../../../../codec/av2/tests/data/avm-olk-imported-open.obu");
+    assert!(open(Bytes::from_static(unclosed), formats::AV2_OBU).is_err());
+}
+
+#[allow(dead_code)]
+#[path = "../../../../codec/av2/tests/support/open_multistream.rs"]
+mod open_multistream;
+
+#[test]
+fn discarded_peer_does_not_hide_the_last_instruction_in_a_mixed_tu() {
+    use open_multistream::{MSDO, TD, closed, upper};
+    let b = include_bytes!("../../../../codec/av2/tests/data/avm-olk-import.obu");
+    // The newly joined stream's CLK shares order hint 1 with the other
+    // stream's discarded leading picture. Try both physical X orders.
+    for (first, second) in [
+        (
+            [TD, MSDO, &b[2..68]].concat(),
+            [TD, MSDO, &b[70..85], &upper(&closed(1))].concat(),
+        ),
+        (
+            [TD, MSDO, &upper(&b[2..68])].concat(),
+            [TD, MSDO, &closed(1), &upper(&b[70..85])].concat(),
+        ),
+    ] {
+        let session = open(ivf_records(&[(8, &first), (4, &second)]), formats::IVF).unwrap();
+        let graph = session.presentation();
+        assert_eq!(graph.displays().len(), 2);
+        let immediate = &graph.displays()[0];
+        let pending = &graph.displays()[1];
+        assert_eq!(immediate.target, Ok(PictureId(3)));
+        assert_eq!(immediate.release, DisplayRelease::Instruction);
+        assert_eq!(pending.target, Ok(PictureId(1)));
+        assert_eq!(pending.release, DisplayRelease::EndOfBitstream);
+        assert_eq!(pending.trigger, immediate.trigger);
+        assert_eq!(graph.action(pending.trigger).unwrap().record, FrameId(1));
+        assert_eq!(session.display_clock_record(pending.id), Some(FrameId(0)));
+    }
+}
+
+#[test]
+fn a_discarded_final_tu_keeps_each_streams_own_producer_in_logical_order() {
+    use open_multistream::{MSDO, SWAPPED, TD, upper};
+    let b = include_bytes!("../../../../codec/av2/tests/data/avm-olk-import.obu");
+    for (msdo, order) in [(MSDO, [(1, 4), (3, 7)]), (SWAPPED, [(3, 7), (1, 4)])] {
+        let data = [
+            TD,
+            msdo,
+            &b[2..68],
+            &upper(&b[2..68]),
+            TD,
+            msdo,
+            &b[70..85],
+            &upper(&b[70..85]),
+        ]
+        .concat();
+        let session = open(data.into(), formats::AV2_OBU).unwrap();
+        let graph = session.presentation();
+        assert_eq!(graph.displays().len(), order.len());
+        for (event, (picture, source)) in graph.displays().iter().zip(order) {
+            assert_eq!(event.target, Ok(PictureId(picture)));
+            assert_eq!(event.trigger, graph.pictures()[3].producer);
+            assert_eq!(event.release, DisplayRelease::EndOfBitstream);
+            assert_eq!(
+                session.display_clock_record(event.id),
+                Some(FrameId(source))
+            );
+        }
+    }
+}
+
+#[test]
 fn complete_stream_without_a_tail_keeps_redisplays_and_hidden_reconstructions() {
     for (data, format) in [
         (Bytes::from_static(IVF), formats::IVF),

@@ -233,7 +233,7 @@ pub struct AssemblyIndex {
     // Only complete inputs have terminal batches. Each AV2 track contributes
     // one entry at its last instruction, even if its queue was empty.
     av2_point: Option<Box<Av2PointView>>,
-    av2_end: Option<imbl::HashMap<FrameId, Box<[SubUnitId]>>>,
+    av2_end: Option<imbl::HashMap<FrameId, Av2EndBatch>>,
     // First coded unit of the trigger -> first coded units of earlier pictures.
     implicit: imbl::HashMap<SubUnitId, ImplicitOutputs>,
     av2_snapshots: imbl::HashMap<SubUnitId, Av2ReferenceSnapshot>,
@@ -275,6 +275,9 @@ pub(super) struct Av2History {
     order: Av2OutputOrder<SubUnitId>,
     reconstruction: Option<codec_av2::decode::ReconstructionHistory>,
     last: Option<(Av2AssemblyPosition, SubUnitId)>,
+    // A §7.4.4 leading TU advances the replay position even when it
+    // contributes no instruction to the presentation graph.
+    last_instruction: Option<(FrameId, SubUnitId)>,
     branches: std::collections::BTreeMap<u8, Av2ReplayBranch>,
     recording_start: Option<SubUnitId>,
     sources: std::collections::BTreeMap<u8, Av2ReferenceSources<SubUnitId>>,
@@ -373,6 +376,12 @@ pub enum VvcRestartParameter<'a> {
     },
 }
 
+#[derive(Debug, Clone)]
+struct Av2EndBatch {
+    anchor: SubUnitId,
+    pending: Box<[SubUnitId]>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ImplicitOutputs {
     before: Vec<SubUnitId>,
@@ -459,17 +468,12 @@ impl AssemblyIndex {
     // AV2 §§7.1 and 7.21.5. A delimiter, a sample count or the end of
     // a movie fragment cannot by itself establish this boundary.
     pub(super) fn finish_av2(&mut self, history: Av2History) -> AnalyzerResult<()> {
-        let (_, first) = history
-            .last
-            .as_ref()
+        let (record, anchor) = history
+            .last_instruction
             .ok_or(AnalyzerError::EmptyInput("AV2"))?;
-        let record = self
-            .for_unit(*first)
-            .last()
-            .ok_or(AnalyzerError::EmptyInput("AV2"))?
-            .record;
         let batches = self.av2_end.as_mut().expect("declared complete stream");
-        batches.insert(record, history.into_output().finish().into_boxed_slice());
+        let pending = history.into_output().finish().into_boxed_slice();
+        batches.insert(record, Av2EndBatch { anchor, pending });
         Ok(())
     }
 
@@ -480,7 +484,7 @@ impl AssemblyIndex {
 
     /// A complete track has a final batch (possibly empty) at one record.
     pub(crate) fn av2_end_outputs(&self, id: FrameId) -> Option<&[SubUnitId]> {
-        self.av2_end.as_ref()?.get(&id).map(AsRef::as_ref)
+        self.av2_end.as_ref()?.get(&id).map(|b| b.pending.as_ref())
     }
 
     /// Producers released by the codec around this physical instruction.
@@ -1423,7 +1427,7 @@ impl AssemblyIndex {
                 .insert(producer, state.snapshot_for(frame));
             let mask = 1u32 << stream;
             let sources = state.observe(frame, layers & mask == 0, producer);
-            if self.av2_complete_stream() {
+            if self.av2_complete_stream() && !frame.is_discarded() {
                 let resolved = match &sources {
                     Some(Av2FrameSources::ShowExisting(_)) => {
                         frame.output() == Av2Output::ShowExisting
@@ -1441,6 +1445,7 @@ impl AssemblyIndex {
                 {
                     return None;
                 }
+                history.last_instruction = Some((self.frames[begin + i].record, producer));
             }
             if let Some(sources) = sources {
                 self.av2_sources.insert(producer, sources);
@@ -1456,7 +1461,10 @@ impl AssemblyIndex {
         } else {
             history.order.observe_unit(tu, producer)
         };
-        if self.av2_complete_stream() && releases.is_none() {
+        if self.av2_complete_stream()
+            && releases.is_none()
+            && tu.decode_step() != Av2DecodeStep::DiscardLeading
+        {
             return None;
         }
         if let Some(releases) = releases {
@@ -1657,15 +1665,11 @@ impl AssemblyIndex {
             );
             graph.complete_with_implicit_outputs(action, Some(layer), output, before, after);
         }
-        if let Some(pending) = self.av2_end_outputs(frame.id)
-            && let Some(last) = self.for_record(frame.id).last()
-        {
-            // The final OBU can be metadata, padding or a tile continuation.
-            // Anchor the batch to the last real frame instruction, after its
-            // ordinary outputs and before linking this record's navigation.
-            let anchor = record.units[last.coded.start].id;
-            let action = graph.action_for_unit(anchor).map(|a| a.id);
-            if !action.is_some_and(|id| graph.finish_implicit_outputs(id, pending)) {
+        if let Some(batch) = self.av2_end.as_ref().and_then(|b| b.get(&frame.id)) {
+            // The last physical frame can be a discarded leading peer
+            // within this very record. Use the actual final instruction.
+            let action = graph.action_for_unit(batch.anchor).map(|a| a.id);
+            if !action.is_some_and(|id| graph.finish_implicit_outputs(id, &batch.pending)) {
                 return Err(AnalyzerError::InvalidRange(
                     "Cannot resolve the final AV2 display batch".into(),
                 ));
