@@ -3,9 +3,110 @@
 
 use super::{
     Av2AssemblyError as Problem, Av2AssemblyPosition, Av2CodedFrame, Av2Output, Av2TemporalUnit,
+    unit::random_access_kind,
 };
 use crate::{frame::leading, obu::Av2ObuType as Kind, seq::MAX_NUM_MLAYERS};
 use std::collections::BTreeMap;
+
+// Before the first MSDO an extended layer is keyed by X. Its eventual
+// stream index can equal a different layer's old physical number (§7.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PresentationStream {
+    Physical(u8),
+    Assigned(u8),
+}
+
+/// §§6.16.11, 7.4.1 and E.5.7. The two most recent random access
+/// points of one extended layer. The caller supplies native timestamps or
+/// TU identities, establishes continuity and checks the actual display order.
+#[derive(Debug, Clone, Copy)]
+pub struct Av2PresentationAnchors<T> {
+    latest: Option<(PresentationStream, T)>,
+    previous: Option<T>,
+}
+
+impl<T> Default for Av2PresentationAnchors<T> {
+    fn default() -> Self {
+        Self {
+            latest: None,
+            previous: None,
+        }
+    }
+}
+
+impl<T: Copy> Av2PresentationAnchors<T> {
+    /// Prepare the next anchors in decoding order, paired with this X's
+    /// output instructions and their individual reference points. A missing
+    /// reference is not time zero. The first actual display instead uses
+    /// InitialPresentationDelay (§E.5.7). Retain the new anchors only after
+    /// accepting the TU, even when no frame has temporal metadata.
+    ///
+    /// Pass the current physical X. On the first MSDO also advance any
+    /// absent, previously anchored X to transfer its identity (no outputs).
+    /// Other absent layers, discarded layers and mismatched streams return
+    /// None. Start fresh after a discontinuity or a CMVS boundary.
+    pub fn advance(
+        self,
+        unit: &Av2TemporalUnit,
+        xlayer_id: u8,
+        at: T,
+    ) -> Option<(Self, impl Iterator<Item = (&Av2CodedFrame, Option<T>)>)> {
+        use PresentationStream::{Assigned, Physical};
+
+        let group = unit
+            .extended_layers()
+            .find(|g| g[0].header().xlayer_id() == xlayer_id);
+        let assignment = unit.initial_stream_assignment();
+        let stream = match group {
+            Some([first, ..]) if !first.is_discarded() => {
+                if first.layer_selection().is_some_and(|s| s.msdo().is_some()) {
+                    Assigned(first.stream_id())
+                } else {
+                    Physical(xlayer_id)
+                }
+            }
+            None if self.latest.is_some() => Assigned(assignment?.stream_index(xlayer_id)?),
+            _ => return None,
+        };
+        if let Some((old, _)) = self.latest {
+            let expected = match (old, assignment) {
+                (Physical(x), Some(msdo)) => Assigned(msdo.stream_index(x)?),
+                (_, None) => old,
+                _ => return None,
+            };
+            if unit.ends_previous_multistream() || stream != expected {
+                return None;
+            }
+        }
+        let frames = group.unwrap_or_default();
+        // A lower M output can precede the RAS in this coded extended
+        // layer unit. A RAP in another X does not change this stream.
+        let access = frames
+            .iter()
+            .any(|f| random_access_kind(f.header().obu_type));
+        let latest = self.latest.map(|(_, id)| id);
+        let next = if access {
+            Self {
+                latest: Some((stream, at)),
+                previous: latest,
+            }
+        } else {
+            Self {
+                latest: latest.map(|id| (stream, id)),
+                previous: self.previous,
+            }
+        };
+        let outputs = frames.iter().filter(|f| f.has_output()).map(move |frame| {
+            let reference = if access || leading(frame.header().obu_type) {
+                next.previous
+            } else {
+                latest
+            };
+            (frame, reference)
+        });
+        Some((next, outputs))
+    }
+}
 
 /// Implicit pictures released around one frame instruction. The current
 /// immediate output or show-existing display is supplied by the instruction

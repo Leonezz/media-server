@@ -23,7 +23,7 @@ use crate::{
 };
 pub use config::Av2FrameConfig;
 pub use metadata::Av2MetadataSource;
-pub use output::{Av2ImplicitOutputs, Av2OutputOrder};
+pub use output::{Av2ImplicitOutputs, Av2OutputOrder, Av2PresentationAnchors};
 pub use selection::{Av2OperatingPoint, Av2OperatingPointAssembler, Av2OperatingPointSelection};
 use std::{ops::Range, sync::Arc};
 use thiserror::Error;
@@ -229,6 +229,9 @@ impl Av2CodedFrame {
     pub const fn output(&self) -> Av2Output {
         self.info.output()
     }
+    fn has_output(&self) -> bool {
+        !self.is_discarded() && self.output() != Av2Output::NotOutput
+    }
     /// Known fixed grid. A grid alone is not proof of tile data completeness.
     pub const fn tile_grid(&self) -> Option<Av2TileGrid> {
         self.tile_grid
@@ -414,10 +417,7 @@ impl Av2TemporalUnit {
     }
     /// All output frames must have the same known, cropped dimensions.
     pub fn display_size(&self) -> Option<(u32, u32)> {
-        let mut output = self
-            .frames
-            .iter()
-            .filter(|f| !f.is_discarded() && f.output() != Av2Output::NotOutput);
+        let mut output = self.frames.iter().filter(|f| f.has_output());
         let first = output.next()?.display_size()?;
         output
             .all(|f| f.display_size() == Some(first))

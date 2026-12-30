@@ -5,12 +5,12 @@ use super::{
     config::{self, Origin, Parameter},
 };
 use crate::{
-    content::Av2ScanType,
+    content::{Av2ScanType, Av2TimingInfo},
     errors::{Av2CodecError, Av2CodecResult},
     metadata::{
         Av2HdrCll, Av2HdrMdcv, Av2MetadataLayer as Layer, Av2MetadataPayload as Payload,
         Av2MetadataPersistence as Persistence, Av2MetadataType as Kind, Av2MetadataUnit,
-        Av2ResolvedTimecode, Av2Timecode,
+        Av2ResolvedTimecode, Av2TemporalPointInfo, Av2Timecode,
     },
     obu::{Av2Obu, Av2ObuHeader, Av2ObuStream, GLOBAL_XLAYER_ID},
     seq::{Av2SequenceHeader, MAX_NUM_MLAYERS, MAX_NUM_TLAYERS},
@@ -90,6 +90,31 @@ impl Av2CodedFrame {
     /// ones superseded later in the same frame. Unselected layers are omitted.
     pub fn metadata_updates(&self) -> &[Av2MetadataSource] {
         &self.metadata.updates
+    }
+
+    /// §6.16.11. Active temporal points for this output instruction, in
+    /// update order. A SEF has its own presentation, and an implicit picture
+    /// keeps its declarations until release. A hidden frame has no such time.
+    pub fn temporal_points(
+        &self,
+    ) -> impl Iterator<Item = (&Av2MetadataSource, &Av2TemporalPointInfo)> {
+        let active = if self.has_output() {
+            self.metadata()
+        } else {
+            &[]
+        };
+        active
+            .iter()
+            .filter_map(|source| match source.unit().syntax()? {
+                Payload::TemporalPointInfo(point) => Some((source, point)),
+                _ => None,
+            })
+    }
+
+    /// §§6.4.12, 7.3.8.11. The display clock resolved for this embedded
+    /// layer. Do not infer DispCT from an external sample clock.
+    pub fn display_timing(&self) -> Option<Av2TimingInfo> {
+        self.config().content_interpretation()?.timing_info
     }
 
     /// The final selected clock timestamp, after decoding-order inheritance.

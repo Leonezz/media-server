@@ -4,11 +4,12 @@
 use bytes::Bytes;
 use codec_av2::{
     assembly::{
-        Av2AssemblyError, Av2CodedFrame, Av2OutputOrder, Av2RandomAccess, Av2TemporalAssembler,
+        Av2AssemblyError, Av2CodedFrame, Av2OutputOrder, Av2PresentationAnchors, Av2RandomAccess,
+        Av2TemporalAssembler,
     },
     errors::Av2CodecError,
     metadata::{Av2MetadataPayload as Payload, Av2MetadataType as Type},
-    obu::{Av2Obu, Av2ObuHeader, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
+    obu::{Av2Obu, Av2ObuHeader, Av2ObuStream, Av2ObuType as Kind, GLOBAL_XLAYER_ID},
 };
 use wire_codec::{BitWrite, MsbBitWriter, WireDecode, WireEncode};
 
@@ -919,4 +920,294 @@ fn cold_open_entry_checks_its_queued_timecode_at_end_of_stream() {
     )
     .unwrap();
     assert_clock_regression(a.finish_bitstream().unwrap_err(), 500);
+}
+
+fn point(ticks: u8) -> Av2Obu {
+    metadata(&[0x22, 9, ticks, 0x80])
+}
+
+fn points(frame: &Av2CodedFrame) -> Vec<(usize, u32)> {
+    frame
+        .temporal_points()
+        .map(|(source, point)| (source.offset(), point.frame_presentation_time))
+        .collect()
+}
+
+#[test]
+fn temporal_points_belong_to_display_instructions_even_on_the_same_picture() {
+    let mut a = assembler();
+    let clock = obu(&[0x0b, 0x60, 4, 0, 0, 0, 1, 0, 0, 0, 50, 0x20]);
+    let first = a
+        .assemble_external_unit(
+            100,
+            vec![clock, metadata(&[0x21, 9, 9, 0x80]), point(0), key()],
+        )
+        .unwrap();
+    let implicit = a
+        .assemble_external_unit(500, vec![point(4), hidden()])
+        .unwrap();
+    let repeat = a
+        .assemble_external_unit(900, vec![point(2), obu(&[3, 0x30, 0xc8, 0x0c])])
+        .unwrap();
+    assert_eq!(first.frames()[0].metadata_updates().len(), 2);
+    let mut history = Av2PresentationAnchors::default();
+    let mut order = Av2OutputOrder::default();
+    for (unit, at, expected, source) in [
+        (&first, 0, None, 118),
+        (&implicit, 4, Some(0), 500),
+        (&repeat, 2, Some(0), 900),
+    ] {
+        let (next, mut displays) = history.advance(unit, 0, at).unwrap();
+        let (frame, anchor) = displays.next().unwrap();
+        assert!(displays.next().is_none());
+        assert_eq!(anchor, expected);
+        assert_eq!(points(frame), [(source, at)]);
+        let ci = frame.display_timing().unwrap();
+        assert_eq!(
+            (ci.num_units_in_display_tick.get(), ci.time_scale.get()),
+            (1, 50)
+        );
+        assert_eq!(ci.num_ticks_per_picture_minus_1, None);
+        let released = order.observe_unit(unit, |_| at).unwrap();
+        assert!(released[0].before.is_empty());
+        assert_eq!(released[0].after, if at == 2 { &[4][..] } else { &[] });
+        history = next;
+    }
+    assert!(order.finish().is_empty());
+}
+
+#[test]
+fn temporal_points_filter_cancelled_hidden_and_discarded_metadata() {
+    let mut a = assembler();
+    let first = a
+        .assemble_external_unit(
+            100,
+            vec![
+                metadata(&[0x21, 9, 2, 0x80]),
+                metadata(&[0x23, 9, 3, 0x80]),
+                key(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(points(&first.frames()[0]), [(100, 2), (106, 3)]);
+    assert!(first.frames()[0].display_timing().is_none());
+    let cancelled = a
+        .assemble_external_unit(500, vec![metadata(&[0x28, 9, 0x80]), hidden()])
+        .unwrap();
+    assert!(points(&cancelled.frames()[0]).is_empty());
+    let suffix = metadata(&[0xa2, 9, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x80]);
+    let end = a
+        .assemble_external_unit(900, vec![shown(), suffix])
+        .unwrap();
+    assert_eq!(
+        points(&end.frames()[0]),
+        [(900 + shown().encoded_len(), u32::MAX)]
+    );
+
+    let raw = include_bytes!("data/avm-order-projection.obu");
+    let unit = Av2TemporalAssembler::default()
+        .assemble_external_unit(
+            0,
+            vec![
+                obu(&raw[2..27]),
+                point(3),
+                obu(&raw[27..153]),
+                obu(&raw[153..170]),
+            ],
+        )
+        .unwrap();
+    assert_eq!(unit.frames()[0].metadata().len(), 1);
+    assert!(points(&unit.frames()[0]).is_empty());
+    let (_, mut output) = Av2PresentationAnchors::default()
+        .advance(&unit, 0, 0)
+        .unwrap();
+    assert!(std::ptr::eq(output.next().unwrap().0, &unit.frames()[1]));
+    assert!(output.next().is_none());
+
+    let mut a = assembler();
+    let open = a.assemble_external_unit(100, vec![open_key()]).unwrap();
+    let leading = a
+        .assemble_external_unit(500, vec![point(2), intra(Kind::LeadingTileGroup, 2)])
+        .unwrap();
+    let (anchors, _) = Av2PresentationAnchors::default()
+        .advance(&open, 0, 0)
+        .unwrap();
+    assert!(leading.frames()[0].is_discarded());
+    assert!(points(&leading.frames()[0]).is_empty());
+    assert!(anchors.advance(&leading, 0, 1).is_none());
+}
+
+#[test]
+fn sparse_embedded_layers_have_independent_points_but_one_rap() {
+    let data = include_bytes!("data/avm-mlayer-tip.obu");
+    let mut headers = Av2ObuStream::decode_exact(&data[2..86]).unwrap().obus;
+    headers.insert(3, obu(CLOCK));
+    let mut a = Av2TemporalAssembler::default();
+    let initial = a.assemble_external_unit(100, headers).unwrap();
+    assert!(
+        initial.frames()[0]
+            .display_timing()
+            .unwrap()
+            .num_ticks_per_picture_minus_1
+            .is_some()
+    );
+    let (anchors, frames) = Av2PresentationAnchors::default()
+        .advance(&initial, 0, 33)
+        .unwrap();
+    assert_eq!(frames.map(|(_, at)| at).collect::<Vec<_>>(), [None, None]);
+    for layers in [
+        [Some(2), None],
+        [None, Some(3)],
+        [Some(2), Some(2)],
+        [Some(2), Some(3)],
+    ] {
+        let mut obus = Vec::new();
+        for (m, frame) in [obu(&data[88..100]), obu(&data[100..113])]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some(ticks) = layers[m] {
+                obus.push(layer(point(ticks), m as u8, 0));
+            }
+            obus.push(frame);
+        }
+        let unit = a.clone().assemble_external_unit(500, obus).unwrap();
+        let (_, frames) = anchors.advance(&unit, 0, 80).unwrap();
+        let mut points_per_layer = Vec::new();
+        for (frame, reference) in frames {
+            assert_eq!(reference, Some(33));
+            assert_eq!(frame.display_timing(), initial.frames()[0].display_timing());
+            points_per_layer.push(
+                frame
+                    .temporal_points()
+                    .next()
+                    .map(|(_, p)| p.frame_presentation_time as u8),
+            );
+        }
+        assert_eq!(points_per_layer, layers);
+    }
+}
+
+#[path = "support/local_ras.rs"]
+pub mod local_ras;
+
+#[test]
+fn prior_rap_applies_to_open_leading_and_ras_but_an_ordinary_switch_is_not_a_rap() {
+    let references = |raw: &[u8]| {
+        let mut a = Av2TemporalAssembler::default();
+        let mut offset = 0;
+        let mut units = Vec::new();
+        for obu in Av2ObuStream::decode_exact(raw).unwrap().obus {
+            let size = obu.encoded_len();
+            units.extend(a.push(offset, obu).unwrap());
+            offset += size;
+        }
+        units.extend(a.finish_bitstream().unwrap());
+        let mut anchors = Av2PresentationAnchors::default();
+        let mut ids = Vec::new();
+        for (index, unit) in units.iter().enumerate() {
+            let (next, frames) = anchors.advance(unit, 0, index).unwrap();
+            ids.extend(frames.map(|(_, id)| id));
+            anchors = next;
+        }
+        ids
+    };
+    assert_eq!(
+        references(include_bytes!("data/avm-olk-warm.obu")),
+        [None, Some(0), Some(0), Some(1)]
+    );
+    assert_eq!(
+        references(include_bytes!("data/avm-ras-retained.obu")),
+        [None, Some(0), Some(1)]
+    );
+    assert_eq!(
+        references(include_bytes!("data/avm-switch-explicit.obu")),
+        [None, Some(0), Some(0), Some(0), Some(0), Some(0)]
+    );
+    // A regular M0 presentation precedes the only RAS (M7). Both refer
+    // to TU 0. The next two-layer CLK sees the RAS as its predecessor.
+    for implicit in [false, true] {
+        let mut data = local_ras::lower_output_ras(implicit);
+        data.extend_from_within(..local_ras::LAYERED_CUT);
+        assert_eq!(
+            references(&data),
+            [None, None, Some(0), Some(0), Some(1), Some(1)]
+        );
+    }
+}
+
+#[test]
+fn another_streams_key_cannot_advance_the_display_anchor() {
+    let mut a = Av2TemporalAssembler::default();
+    let start = a
+        .assemble_external_unit(10, vec![layer(seq(), 0, 1), layer(key(), 0, 1)])
+        .unwrap();
+    let (anchors, _) = Av2PresentationAnchors::default()
+        .advance(&start, 1, 10)
+        .unwrap();
+    let data = include_bytes!("data/avm-x-closed.obu");
+    let mut peer_key = key().encode_to_vec().unwrap();
+    peer_key[4] = 2 << 1; // Match the X1 order hint in this TU (§7.3.7).
+    let peer = a
+        .assemble_external_unit(
+            500,
+            vec![
+                obu(&data[114..123]),
+                layer(hidden(), 0, 1),
+                layer(seq(), 0, 2),
+                layer(obu(&peer_key), 0, 2),
+            ],
+        )
+        .unwrap();
+    assert!(anchors.advance(&peer, 2, 20).is_none());
+    assert!(anchors.advance(&peer, GLOBAL_XLAYER_ID, 20).is_none());
+    let (next, mut frames) = anchors.advance(&peer, 1, 20).unwrap();
+    assert_eq!(frames.next().unwrap().1, Some(10));
+    assert!(frames.next().is_none());
+    let after = a
+        .assemble_external_unit(1100, vec![layer(shown(), 0, 1)])
+        .unwrap();
+    let (_, mut frames) = next.advance(&after, 1, 30).unwrap();
+    assert_eq!(frames.next().unwrap().1, Some(10));
+}
+
+#[test]
+fn an_absent_x_moves_with_the_first_msdo_even_without_a_presentation() {
+    let mut a = Av2TemporalAssembler::default();
+    let start = a
+        .assemble_external_unit(10, vec![layer(seq(), 0, 1), layer(key(), 0, 1)])
+        .unwrap();
+    let (anchors, _) = Av2PresentationAnchors::default()
+        .advance(&start, 1, 10)
+        .unwrap();
+    // §7.6: X1 initially stores its state under 1. The first MSDO assigns
+    // X1 to stream 0 and X2 to stream 1. Only X2 has a picture in this TU.
+    let msdo = obu(&include_bytes!("data/avm-x-closed.obu")[114..123]);
+    let peer = a
+        .assemble_external_unit(500, vec![msdo, layer(seq(), 0, 2), layer(key(), 0, 2)])
+        .unwrap();
+    let later = a
+        .assemble_external_unit(1000, vec![layer(hidden(), 0, 2)])
+        .unwrap();
+    assert_eq!(later.frames()[0].stream_id(), 1);
+    // Missing the first assignment must not transfer the anchor to X2.
+    assert!(anchors.advance(&later, 2, 30).is_none());
+    let (next, frames) = anchors.advance(&peer, 1, 20).unwrap();
+    assert_eq!(frames.count(), 0);
+    assert!(next.advance(&later, 2, 30).is_none());
+    // A further label change maps stream 0 to X0.
+    let shifted = a
+        .assemble_external_unit(1500, vec![operation(false), seq(), key()])
+        .unwrap();
+    let (current, mut frames) = next.advance(&shifted, 0, 40).unwrap();
+    assert_eq!(frames.next().unwrap().1, Some(10));
+    let end = a
+        .assemble_external_unit(1900, vec![operation(true), seq(), key()])
+        .unwrap();
+    assert!(end.ends_previous_multistream());
+    assert!(current.advance(&end, 0, 50).is_none());
+    let (_, mut fresh) = Av2PresentationAnchors::default()
+        .advance(&end, 0, 50)
+        .unwrap();
+    assert_eq!(fresh.next().unwrap().1, None);
 }
