@@ -30,6 +30,28 @@ pub const BIDIRECTIONAL_STRPS: [(&[u8], [i32; 2], &str); 2] = [
     ),
 ];
 
+// Original VTM 24.0, OLS 2. Layer N is a native 64×64 ColPic.
+// The other independent layer is 48×48. At POC 1 its two repeated
+// slots precede ColPic on the list opposite to the producing list N.
+pub const BIDIRECTIONAL_RPR: [(&[u8], [i32; 2], &str); 2] = [
+    (
+        include_bytes!("../vtm-ilrp-bidir-rpr-l0.vvc"),
+        [32, 0],
+        "03188f01cc9a884e00628a852e27448a7882add4570683a83e00f14ea8915431",
+    ),
+    (
+        include_bytes!("../vtm-ilrp-bidir-rpr-l1.vvc"),
+        [64, -32],
+        "f216b2dd4c6d0c7060d35c159d80f1df912cc92d2fb0d22b70c28b162c9f6ee1",
+    ),
+];
+
+pub fn scaled_colpic_instead_of_native() -> Vec<u8> {
+    let mut data = BIDIRECTIONAL_RPR[0].0.to_vec();
+    data[1126] &= !1; // Upper POC 1 sh_collocated_ref_idx, ue(v) 011 → 010.
+    data
+}
+
 const LEFT_WINDOW: [u8; 9] = [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88];
 
 const SHIFTED_WINDOW_X: [u8; 9] = [0x0a, 0x9e, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62];

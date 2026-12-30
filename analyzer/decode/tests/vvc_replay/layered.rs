@@ -1957,6 +1957,83 @@ fn bidirectional_colpic_replays_both_lists_and_the_reordered_successor() {
 }
 
 #[test]
+fn a_scaled_ilrp_cannot_replace_the_native_bidirectional_colpic_on_replay() {
+    use codec_vvc::VvcCodecError;
+    let bad = without_hashes(&gpm::scaled_colpic_instead_of_native());
+    let original = gpm::BIDIRECTIONAL_RPR[0].0;
+    let session = open(
+        "restart.vvc",
+        ended(&[bad, without_hashes(original)].concat()),
+    );
+    let frames = assemblies(&session).unwrap().frames();
+    let mut cursor = playback().video();
+    let _ = ready(&mut cursor, &session, 5);
+    for i in [8, 11] {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &session, i)
+        else {
+            panic!("published PU {i}")
+        };
+        assert_eq!(missing_prereq.frame_id(), frames[6].record);
+        assert_eq!(missing_prereq.stage(), "picture.decode");
+        assert!(matches!(
+            yams_diagnostics::find_source::<VvcCodecError>(&missing_prereq),
+            Some(VvcCodecError::InvalidPicture {
+                reason: "incompatible collocated reference geometry"
+            })
+        ));
+    }
+    let clean = open("original.vvc", ended(original));
+    for i in [23, 14, 20, 17, 23] {
+        assert_eq!(
+            ready(&mut cursor, &session, i),
+            ready(&mut playback().video(), &clean, i - 12)
+        );
+    }
+
+    for (n, (data, [dx, dy], digest)) in gpm::BIDIRECTIONAL_RPR.into_iter().enumerate() {
+        let control = open("original.vvc", ended(data));
+        let s = open("reordered.vvc", ended(&without_hashes(data)));
+        let frames = assemblies(&s).unwrap().frames();
+        check_upper_displays(&s, &control, 3, digest, &[2, 8, 5, 11], |i, units| {
+            let mv = |j: usize, poc, slot, x, y| spatial_vector(frames[j].record, poc, slot, x, y);
+            let at = |x, y| units.at(x, y).unwrap().motion;
+            if i == 8 {
+                let mut slots = [0, 0];
+                slots[1 - n] = 3;
+                assert_eq!(
+                    at(0, 0),
+                    SpatialMotion::Translational([
+                        mv(2, 0, slots[0], dx, dy),
+                        mv(5, 2, slots[1], -dx, -dy)
+                    ])
+                );
+                if n == 0 {
+                    assert_eq!(
+                        at(32, 0),
+                        SpatialMotion::Translational([mv(2, 0, 0, 0, 0), mv(7, 1, 0, 0, 0)])
+                    );
+                    // Slot 1 on each list names a different lower PU.
+                    assert_eq!(
+                        at(32, 48),
+                        SpatialMotion::Translational([mv(6, 1, 1, 0, 0), mv(7, 1, 1, 0, 0)])
+                    );
+                } else {
+                    assert_eq!(
+                        at(32, 0),
+                        SpatialMotion::Translational([mv(6, 1, 0, 0, -12), None])
+                    );
+                }
+            } else if i == 11 {
+                assert_eq!(
+                    at(0, 0),
+                    SpatialMotion::Translational([mv(8, 1, 0, 2 * dx, 2 * dy), None])
+                );
+            }
+        });
+    }
+}
+
+#[test]
 fn native_colpic_replay_recovers_after_an_unusable_future_strp() {
     use codec_vvc::VvcCodecError;
     let clean = open("native.vvc", ended(gpm::NATIVE_STRPS));

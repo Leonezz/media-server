@@ -6239,6 +6239,92 @@ fn a_bidirectional_colpic_supplies_both_symmetric_mvps_and_the_next_picture() {
 }
 
 #[test]
+fn a_bidirectional_colpic_keeps_the_other_scaled_layer_and_its_original_slots() {
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    let mut support = LayeredDecodeSupport::default();
+    let ids = [[91, 42, 5], [26, 23, 71], [7, 111, 13], [32, 6, 8]];
+    let bad = without_suffix_sei(&gpm::scaled_colpic_instead_of_native());
+    for (i, au) in bad[..2].iter().enumerate() {
+        preflight(&mut support, au, &ids[i]);
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    assert!(matches!(
+        support.advance(&bad[2], &ids[2], |_, _| unreachable!()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "incompatible collocated reference geometry"
+        })
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&bad[2]), None),
+        DecodeError::Syntax(VvcCodecError::InvalidPicture {
+            reason: "incompatible collocated reference geometry"
+        })
+    ));
+
+    for (n, (data, [dx, dy], _)) in gpm::BIDIRECTIONAL_RPR.into_iter().enumerate() {
+        for (i, au) in projected(data).iter().enumerate() {
+            let steps = preflight(&mut support, au, &ids[i]);
+            let pics = decoder.decode(au).unwrap();
+            let refs = &steps[2].batch.references[0];
+            let map = pics[2].as_ref().unwrap().block_map().unwrap();
+            if i == 2 {
+                let upper = au.pictures().nth(2).unwrap();
+                let list = 1 - n;
+                assert_eq!(
+                    upper.slices()[0].collocated_reference(upper.picture_header()),
+                    Some((list, 2))
+                );
+                let rpl = &refs.lists[list];
+                assert_eq!(refs.collocated.unwrap().id(), Some(ids[i][n]));
+                assert!(!rpl[2].scale.unwrap().constraints_active);
+                for r in &rpl[..2] {
+                    assert!(r.active);
+                    assert_eq!(r.source.id(), Some(ids[i][1 - n]));
+                    let scale = r.scale.unwrap();
+                    assert_eq!((scale.x, scale.y), (12288, 12288));
+                }
+                // The symmetric STRP pair skips both scaled slots and
+                // ColPic. Both ILRPs are long-term and share POC 1.
+                let mut slots = [0, 0];
+                slots[list] = 3;
+                let mv = |slot, poc, x, y| {
+                    Some(Translation {
+                        ref_idx: slot,
+                        ..direct_vector(poc)(x, y).unwrap()
+                    })
+                };
+                assert_eq!(
+                    map.at(0, 0).unwrap().motion,
+                    InterMotion::Translational([
+                        mv(slots[0], 0, dx, dy),
+                        mv(slots[1], 2, -dx, -dy)
+                    ])
+                );
+                if n == 0 {
+                    // Two different direct layers, both at slot 1.
+                    assert_eq!(
+                        map.at(32, 48).unwrap().motion,
+                        InterMotion::Translational([mv(1, 1, 0, 0), mv(1, 1, 0, 0)])
+                    );
+                } else {
+                    assert_eq!(
+                        map.at(32, 0).unwrap().motion,
+                        InterMotion::Translational([direct_vector(1)(0, -12), None])
+                    );
+                }
+            } else if i == 3 {
+                assert_eq!(refs.collocated.unwrap().id(), Some(ids[2][2]));
+                assert_eq!(
+                    map.at(0, 0).unwrap().motion,
+                    InterMotion::Translational([direct_vector(1)(2 * dx, 2 * dy), None])
+                );
+            }
+            verified(pics);
+        }
+    }
+}
+
+#[test]
 fn native_colpic_recovers_after_an_unusable_future_strp() {
     let bad = without_suffix_sei(&gpm::unavailable_future_strp());
     let future = bad[1].pictures().nth(1).unwrap();

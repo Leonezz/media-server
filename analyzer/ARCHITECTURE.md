@@ -447,7 +447,11 @@ Neither lookup reconstructs a match from raw SDP, a nearby packet or an SSRC.
   deblocking compare both layer and POC. Spatial AMVP uses the POC test
   from H.266 §8.5.2.10. Reconstruction and subblock projection query the
   same affine predictor before applying motion vector differences.
-  The selected collocated slot identifies a specific layer. If every active
+  The selected collocated slot identifies a specific layer. In a mixed
+  reference list, a second direct layer can require resampling even when
+  the collocated picture itself matches the current geometry. Temporal
+  prediction still uses the original motion grid from the selected slot.
+  If every active
   reference of that source is short-term, none supplies eligible motion for
   an inter-layer-only request. A long-term reference cannot be discarded by
   this test, even when its POC matches that of another layer.

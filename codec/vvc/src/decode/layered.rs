@@ -651,6 +651,10 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     {
                         continue;
                     }
+                    let sole = local
+                        && !multiple
+                        && decode.mixed_prediction_lists
+                        && decode.sampling.unshifted();
                     // §§8.3.3 and 8.5.2.12. An independent ColPic can
                     // supply the current STRP even though ColPic itself is
                     // an ILRP. Use the slot selected by §8.3.6, which can
@@ -660,8 +664,10 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // NoBackwardPredFlag from its active slots (§§8.3.5–6).
                     // Borrow the final field. The consumer selects a list
                     // and scales with both signed distances (§8.5.2.12).
-                    if decode.mixed_prediction_lists
-                        && decode.sampling.unshifted()
+                    // §7.4.8 requires matching geometry for ColPic only.
+                    // With two direct layers the per-sample walker can
+                    // resample the other ILRP independently (§8.5.6.3.1).
+                    if (sole || mixed)
                         && picture.is_independent_layer()
                         && plans[source.index].0.sampling.unshifted()
                         && direct_tools(&picture.coded_picture())
@@ -679,10 +685,6 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // §8.5.5.9 derives PROF from each current reference.
                     // The mixed-tool check below applies the picture's
                     // constraints after the ColPic field has been bound.
-                    let sole = local
-                        && !multiple
-                        && decode.mixed_prediction_lists
-                        && decode.sampling.unshifted();
                     if (native || resampled || mixed || sole)
                         && lower.len() == 1
                         && picture.config().picture().tile_count() == 1
