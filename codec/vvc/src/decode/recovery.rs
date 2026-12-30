@@ -481,7 +481,7 @@ impl Recovery {
             }
             // §8.3.3. The direct lists use this AU's POC. A mixed
             // temporal pair uses that same marking only for the ILRP,
-            // since its native STRP is strictly earlier.
+            // since its native STRP has a different POC.
             if !inter_layer.is_empty()
                 && let [refs] = batch.references.as_slice()
             {
@@ -812,7 +812,7 @@ impl Recovery {
             let field = temporal.unwrap_or_else(|| {
                 // §§8.3.3 and 8.5.2.12. With TMVP off, defer the ILRP
                 // marking until export. In the mixed pair the native STRP
-                // has a distinct, earlier POC and remains short-term.
+                // has a distinct POC and remains short-term.
                 if inter_layer.len() == 1
                     && !sampling.unshifted()
                     && let [refs] = batch.references.as_slice()

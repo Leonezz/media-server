@@ -125,17 +125,17 @@ impl<'a> Sampler<'a> {
             let current =
                 super::layered::active_ilrp_poc(refs).ok_or(DecodeError::MissingReference)?;
             let target = refs.lists[list][index].target;
-            let VvcReferenceTarget::ShortTerm(past) = target else {
+            let VvcReferenceTarget::ShortTerm(col_poc) = target else {
                 return Err(DecodeError::InconsistentPicture);
             };
-            let col = pictures.get(target, past)?;
+            let col = pictures.get(target, col_poc)?;
             let field = col
                 .picture
                 .motion_field
                 .as_deref()
                 .ok_or(DecodeError::MissingReference)?;
             mixed_rpr_pair = walker.motion_field().is_long_term(current)
-                && (field.is_long_term(past) || col.native_strps.is_some());
+                && (field.is_long_term(col_poc) || col.native_strps.is_some());
         }
         Ok(Self {
             pictures,

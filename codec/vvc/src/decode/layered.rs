@@ -311,15 +311,17 @@ pub(super) fn mixed_rpr_pair<S, T>(
     } else {
         (b, a, 1)
     };
-    let (VvcReferenceTarget::ShortTerm(past), VvcReferenceTarget::InterLayer { poc, .. }) =
+    let (VvcReferenceTarget::ShortTerm(local_poc), VvcReferenceTarget::InterLayer { poc, .. }) =
         (local.target, direct.target)
     else {
         return false;
     };
-    past < poc
-        && [local, direct]
-            .iter()
-            .all(|r| matches!(r.source, VvcReferenceSource::Picture { .. }))
+    // §§8.3.6 and 8.5.2.12. A decoded STRP can follow this AU in
+    // output order. Its signed distance determines NoBackwardPredFlag.
+    // Only the ILRP shares this AU's POC and long-term marking.
+    matches!(local.source, VvcReferenceSource::Picture { .. })
+        && super::same_layer_poc(picture.config(), poc, local).is_ok()
+        && matches!(direct.source, VvcReferenceSource::Picture { poc: actual, .. } if actual == poc)
         && local.scale.is_some_and(|s| !s.constraints_active)
         && direct
             .scale
@@ -330,7 +332,7 @@ pub(super) fn mixed_rpr_pair<S, T>(
             Some((list, 0)) => {
                 list == native_list
                     && picture.config().sequence().sps_affine_enabled_flag
-                    && matches!(refs.collocated, Some(VvcReferenceSource::Picture { poc, .. }) if poc == past)
+                    && matches!(refs.collocated, Some(VvcReferenceSource::Picture { poc, .. }) if poc == local_poc)
             }
             _ => false,
         }

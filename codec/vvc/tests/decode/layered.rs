@@ -5108,6 +5108,89 @@ fn a_native_colpic_scales_motion_from_a_later_output_picture() {
 }
 
 #[test]
+fn a_mixed_slice_can_reference_a_later_output_picture_and_supply_the_next_colpic() {
+    for (temporal, hash, _) in gpm::MIXED_REORDERED_VTM {
+        let aus = without_suffix_sei(&gpm::mixed_reordered_chain(temporal));
+        let mut order = VvcLayeredOutputOrder::default();
+        for (i, au) in aus.iter().enumerate() {
+            let step = order
+                .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
+                .unwrap();
+            let batch = &step[2].batch;
+            let refs = &batch.references[0];
+            if i == 2 {
+                assert_eq!(batch.poc, 1);
+                let list = usize::from(temporal);
+                let future = VvcReferenceSource::Picture { id: 5, poc: 2 };
+                assert_eq!(refs.lists[list][0].source, future);
+                assert_eq!(
+                    refs.lists[1 - list][0].source,
+                    VvcReferenceSource::Picture { id: 6, poc: 1 }
+                );
+                assert_eq!(refs.collocated, temporal.then_some(future));
+            } else if i == 3 {
+                assert_eq!(
+                    refs.collocated,
+                    Some(VvcReferenceSource::Picture { id: 8, poc: 1 })
+                );
+            }
+        }
+        check_resampled_outputs(&aus, [gpm::SHARED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 2 {
+                let (x, y, expected) = if temporal {
+                    // §8.5.2.12. NoBackwardPredFlag=0. The bottom-right
+                    // temporal corner uses ColPic's L0 for the L1 STRP.
+                    (20, 24, [None, direct_vector(2)(-8, 8)])
+                } else {
+                    (32, 0, [direct_vector(2)(-2, -34), direct_vector(1)(2, 34)])
+                };
+                let block = top.at(x, y).unwrap();
+                assert!(block.merge && block.skip);
+                assert_eq!(top.subblock_at(x, y), Some(expected));
+            } else if i == 3 {
+                let expected = if temporal {
+                    [direct_vector(3)(0, 0), direct_vector(1)(8, -4)]
+                } else {
+                    [direct_vector(1)(-28, 36), direct_vector(3)(-12, 16)]
+                };
+                assert_eq!(top.subblock_at(20, 24), Some(expected));
+            }
+        });
+    }
+}
+
+#[test]
+fn a_reordered_mixed_slice_cannot_use_the_scaled_base_as_colpic() {
+    let mut data = gpm::mixed_reordered_chain(true);
+    let good = without_suffix_sei(&data);
+    data[1196] |= 0x80; // sh_collocated_from_l0_flag, upper POC 1.
+    let bad = without_suffix_sei(&data);
+    let upper = bad[2].pictures().nth(2).unwrap();
+    assert_eq!(upper.poc(), 1);
+    assert_eq!(
+        upper.slices()[0].collocated_reference(upper.picture_header()),
+        Some((0, 0))
+    );
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for au in &bad[..2] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    assert!(matches!(
+        failure(decoder.decode(&bad[2]), None),
+        DecodeError::Syntax(VvcCodecError::InvalidPicture {
+            reason: "incompatible collocated reference geometry"
+        })
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&good[3]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &good {
+        decoder.decode(au).unwrap();
+    }
+}
+
+#[test]
 fn a_later_output_picture_must_already_be_a_usable_reference() {
     let mut data = gpm::reordered_tmvp_chain(true);
     data[886] |= 0x20; // ph_non_ref_pic_flag on the upper POC 2.

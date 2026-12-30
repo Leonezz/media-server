@@ -987,6 +987,44 @@ pub fn reordered_tmvp_chain(future_l1: bool) -> Vec<u8> {
     data
 }
 
+// VTM 24.0, OLS 2. Upper-layer SHA-256 in decoding and output order.
+// The future STRP is active in the mixed slice itself at POC 1.
+pub const MIXED_REORDERED_VTM: [(bool, &str, &str); 2] = [
+    (
+        false,
+        "76203291af75bdbec1f764bce5fc03604496eab07e99e293c786ee3d3fac8d16",
+        "b6c708c6c4e1af0d63930988dd1cc16f1dd3e33bae893dc1d214bf714ee9659a",
+    ),
+    (
+        true,
+        "d84240cd965a6ff8f6d4766415d4282426c6f113ada3eb273340be0ed93a3a70",
+        "7c7ed072ab23f1ad1eabc7c6771cea4dee92f3c1840ee80778b9af6d3505ac79",
+    ),
+];
+
+pub fn mixed_reordered_chain(temporal: bool) -> Vec<u8> {
+    let mut data = reordered_tmvp_chain(temporal);
+    // Replace only the upper POC 1 slice. Both cases use the scaled base
+    // in the opposite list and supply ColPic to POC 3.
+    if temporal {
+        // L1[0] is POC 2. Reuse POC 3's QP 45 Const4 CABAC.
+        data[1193..1210].copy_from_slice(&[
+            0xd4, 0x25, 0xa4, 0x37, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xee, 0x40, 0xfb, 0x03, 0x2a,
+            0x03, 0x91, 0xbc,
+        ]);
+        data.copy_within(1515.., 1210);
+        data.remove(1222);
+    } else {
+        // L0[0] is POC 2. Disable TMVP and inherit from the left at (32,0).
+        data[1193..1210].copy_from_slice(&[
+            0xd0, 0x24, 0x96, 0x6f, 0x61, 0x24, 0x06, 0x66, 0x05, 0xdc, 0x81, 0xf6, 0x06, 0x54,
+            0x07, 0x23, 0x78,
+        ]);
+        data[1218..1223].copy_from_slice(&[0xcf, 0xb9, 0x68, 0x3d, 0x40]);
+    }
+    data
+}
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();
