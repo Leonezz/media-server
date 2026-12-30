@@ -1140,6 +1140,11 @@ fn sparse_embedded_layers_have_independent_points_but_one_rap() {
             );
         }
         assert_eq!(points_per_layer, layers);
+        let mismatch = unit.coincident_temporal_point_conflict();
+        assert_eq!(mismatch.is_some(), layers == [Some(2), Some(3)]);
+        if let Some(source) = mismatch {
+            assert_eq!(source.offset(), points(&unit.frames()[1])[0].0);
+        }
     }
 }
 
@@ -1189,6 +1194,32 @@ fn prior_rap_applies_to_open_leading_and_ras_but_an_ordinary_switch_is_not_a_rap
             [None, None, Some(0), Some(0), Some(1), Some(1)]
         );
     }
+}
+
+#[test]
+fn independent_extended_layers_need_not_count_from_the_same_rap() {
+    let mut a = Av2TemporalAssembler::default();
+    let unit = a
+        .assemble_external_unit(
+            10,
+            vec![
+                layer(seq(), 0, 1),
+                layer(point(2), 0, 1),
+                layer(key(), 0, 1),
+                layer(seq(), 0, 2),
+                layer(point(3), 0, 2),
+                layer(key(), 0, 2),
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        unit.frames()
+            .iter()
+            .flat_map(|f| f.temporal_points().map(|(_, p)| p.frame_presentation_time))
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    assert!(unit.coincident_temporal_point_conflict().is_none());
 }
 
 #[test]

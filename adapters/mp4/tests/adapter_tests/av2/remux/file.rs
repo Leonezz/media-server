@@ -108,6 +108,62 @@ fn roundtrip(bytes: Bytes, stream: &[u8], spans: &[usize], external: usize) {
 }
 
 #[test]
+fn coincident_temporal_points_require_a_single_instant_even_with_zero_ctts() {
+    let config = [&[0, 2][..], &TIP[2..42]].concat();
+    let second = |tick| {
+        [
+            &[5, 0x20, 0x22, 9, 2, 0x80][..],
+            &TIP[88..100],
+            &[6, 0xa0, 0x20, 0x22, 9, tick, 0x80],
+            &TIP[100..113],
+        ]
+        .concat()
+    };
+    let bad = second(3);
+    let ok = second(2);
+    for (bytes, start) in [
+        (declaration(Av02, &config, (64, 64), Some(COLOUR)), 42),
+        (declaration(Au02, AU2C, (64, 64), None), 2),
+    ] {
+        let entry = Av2FileRemuxEntry::decode_exact(bytes.clone(), 7).unwrap();
+        let mut validator = Av2FileValidator::default();
+        let mut out = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut out);
+        let mut extractor = Av2AnnexBExtractor::decode_exact(bytes).unwrap();
+        let first = &TIP[start..86];
+        for (i, at, payload, fail) in [
+            (0, start, first, false),
+            (1, 88, &bad[..], true),
+            (1, 88, &ok[..], false),
+        ] {
+            let selected = sample(payload, i, i == 0);
+            let checked = validator.validate(&entry, None, at as u64, &selected);
+            let input =
+                extractor.extract_file_sample(at as u64, selected.clock, selected.payload.clone());
+            let written = mux.write_av2_file_sample(&entry, None, at as u64, selected);
+            if fail {
+                for err in [checked.err(), input.err(), written.err()] {
+                    assert!(
+                        matches!(
+                            err,
+                            Some(Mp4AdapterError::Av2TemporalPointConflict { offset: 111 })
+                        ),
+                        "{err:?}"
+                    );
+                }
+            } else {
+                checked.unwrap();
+                input.unwrap();
+                written.unwrap();
+            }
+        }
+        validator.finish().unwrap();
+        assert_eq!(mux.finish().unwrap().video_frames, 2);
+        assert_eq!(media(&out.into_inner()), [first, &ok].concat());
+    }
+}
+
+#[test]
 fn copy_all_embedded_and_extended_layers_with_original_description_and_samples() {
     let config = [&[0, 2][..], &TIP[2..42]].concat();
     roundtrip(

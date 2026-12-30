@@ -58,6 +58,9 @@ pub enum Mp4AdapterError {
     #[error("AV2 sample sync declaration disagrees with its random access point")]
     Av2SyncMismatch,
 
+    #[error("AV2 temporal points at the same presentation time disagree at offset {offset}")]
+    Av2TemporalPointConflict { offset: usize },
+
     #[error("AV2 dependent sample does not follow the last committed temporal unit")]
     Av2Discontinuity,
 
@@ -261,6 +264,9 @@ impl Diagnostic for Mp4AdapterError {
                 actual_height
             ),
             Self::Av2SyncMismatch => reason!("mp4.av2_sync_mismatch"),
+            Self::Av2TemporalPointConflict { offset } => {
+                reason!("mp4.av2_temporal_point_conflict", offset)
+            }
             Self::Av2Discontinuity => reason!("mp4.av2_input_discontinuity"),
             Self::Vp8(ref error) => return error.diagnostic(),
             Self::InvisibleVp8Sample => reason!("mp4.invisible_vp8_sample"),

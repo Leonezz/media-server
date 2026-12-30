@@ -2,8 +2,8 @@
 //! the explicit end of a complete bitstream can release implicit pictures.
 
 use super::{
-    Av2AssemblyError as Problem, Av2AssemblyPosition, Av2CodedFrame, Av2Output, Av2TemporalUnit,
-    unit::random_access_kind,
+    Av2AssemblyError as Problem, Av2AssemblyPosition, Av2CodedFrame, Av2MetadataSource, Av2Output,
+    Av2TemporalUnit, unit::random_access_kind,
 };
 use crate::{frame::leading, obu::Av2ObuType as Kind, seq::MAX_NUM_MLAYERS};
 use std::collections::BTreeMap;
@@ -105,6 +105,29 @@ impl<T: Copy> Av2PresentationAnchors<T> {
             (frame, reference)
         });
         Some((next, outputs))
+    }
+}
+
+impl Av2TemporalUnit {
+    /// Compare the outputs assigned one presentation instant. Pass the
+    /// extracted TU when analysing an operating point. The full extended
+    /// layer must also stand on its own (§E.7.9).
+    ///
+    /// Within each X, all pictures are leading or none are (§7.3.6), and
+    /// a RAP applies to the whole TU (§7.4.1). The same reference instant
+    /// and DispCT therefore apply to every output (§§6.4.12, 6.16.11).
+    /// Independent X streams can count from different RAPs.
+    pub fn coincident_temporal_point_conflict(&self) -> Option<&Av2MetadataSource> {
+        for group in self.extended_layers() {
+            let mut points = group.iter().flat_map(Av2CodedFrame::temporal_points);
+            if let Some((_, first)) = points.next()
+                && let Some((source, _)) =
+                    points.find(|(_, p)| p.frame_presentation_time != first.frame_presentation_time)
+            {
+                return Some(source);
+            }
+        }
+        None
     }
 }
 

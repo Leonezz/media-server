@@ -42,10 +42,35 @@ use wire_codec::{
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
+/// AV2 ISOBMFF §§2.1 and 3.3. Check the common composition instant
+/// even if the original sample clock is missing. The MP4 timescale does
+/// not define DispCT, but different counts from one RAP cannot agree.
+pub fn validate_av2_temporal_points(unit: &Av2TemporalUnit) -> Mp4AdapterResult<()> {
+    if let Some(source) = unit.coincident_temporal_point_conflict() {
+        return Err(Mp4AdapterError::Av2TemporalPointConflict {
+            offset: source
+                .payload_range()
+                .map_or_else(|| source.offset(), |span| span.start),
+        });
+    }
+    Ok(())
+}
+
 /// AV2-ISOBMFF §§2.1 and 3.3.1. Check the original sample clock before
 /// edits or rounding. AV2 §§6.4.1 and 7.3.1 give every output of a TU
 /// the same time, including in a multistream sequence.
 pub fn validate_av2_sample_clock(
+    unit: &Av2TemporalUnit,
+    clock: SampleClock,
+) -> Mp4AdapterResult<()> {
+    validate_av2_temporal_points(unit)?;
+    validate_av2_composition_offset(unit, clock)
+}
+
+/// Check the original ctts field against every layer of the source
+/// sample. When analysing an operating point, check this on the source
+/// and [validate_av2_temporal_points] on the selected temporal unit.
+pub fn validate_av2_composition_offset(
     unit: &Av2TemporalUnit,
     clock: SampleClock,
 ) -> Mp4AdapterResult<()> {
@@ -61,6 +86,7 @@ pub(crate) fn validate_av2_frame_timestamp(
     unit: &Av2TemporalUnit,
     timestamp: MediaFrameTimestamp,
 ) -> Mp4AdapterResult<()> {
+    validate_av2_temporal_points(unit)?;
     // The non-output sentinel belongs to ctts, not to media nanoseconds.
     validate_output_offset(
         unit,

@@ -21,16 +21,12 @@ pub(super) fn timing(config: &Av2FrameConfig) -> Option<Av2TimingInfo> {
 
 fn needs_tick_units(frame: &Av2CodedFrame) -> bool {
     !frame.removal_timings().is_empty()
+        || frame.temporal_points().next().is_some()
         || frame
             .metadata()
             .iter()
             .chain(frame.metadata_updates())
-            .any(|source| {
-                matches!(
-                    source.unit().syntax(),
-                    Some(Metadata::Timecode(_) | Metadata::TemporalPointInfo(_))
-                )
-            })
+            .any(|source| matches!(source.unit().syntax(), Some(Metadata::Timecode(_))))
 }
 
 // §6.4.12. The interval is expressed in units of 1/time_scale seconds.

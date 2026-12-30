@@ -336,6 +336,19 @@ async fn hidden_and_cancelled_temporal_points_do_not_request_a_display_clock() {
         &TIP[88..],
     ]
     .concat();
+    let timed = [&cancel[..42], VARIABLE_50, &cancel[42..]].concat();
+    check(
+        &timed,
+        "25",
+        &[
+            (0, 0, 3600, &TIP[42..86]),
+            (3600, 3600, 3600, &cancel[88..124]),
+            (7200, 7200, 3600, &TIP[115..]),
+        ],
+    )
+    .await;
+    let timed = [&hidden[..27], VARIABLE_50, &hidden[27..]].concat();
+    check(&timed, "25", &[(0, 0, 3600, &hidden[27..])]).await;
     for (data, count) in [(hidden, 1), (cancel, 3)] {
         fs::write(&input, data).unwrap();
         let report = pipe(

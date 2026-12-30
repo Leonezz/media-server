@@ -39,7 +39,8 @@ mod manifest;
 pub use crate::av2::{
     Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, Av2EmbeddedLayer, Av2PairLayout, Av2PairTimeline,
     Av2PlaneMatch, Av2PlaneTime, av2_allows_colour_preview, av2_transport_config,
-    av2_unmapped_channels, validate_av2_paired_plane, validate_av2_sample_clock,
+    av2_unmapped_channels, validate_av2_composition_offset, validate_av2_paired_plane,
+    validate_av2_sample_clock, validate_av2_temporal_points,
 };
 pub use manifest::ManifestCodecs;
 
