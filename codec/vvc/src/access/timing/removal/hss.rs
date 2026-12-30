@@ -1,11 +1,11 @@
-//! H.266 V4 §§C.2.2–3. One uninterrupted Type I, AU-level, T0 schedule.
+//! H.266 V4 §§C.2.2–3. AU-level T0 hypothetical stream scheduler.
 //! Keep the exact final arrival relative to the current nominal removal.
 //! The correction in (1608) affects this AU only, never the HSS or next BP.
 
 use super::{AuByteLimit, Period, clock_overflow, nal_bytes};
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcConfig, VvcNalUnit,
-    access::{VvcGeneralTimingHrd, VvcHrdSublayer},
+    VvcAccessUnit, VvcCodecError, VvcCodecResult, VvcConfig, VvcNalUnit,
+    access::{VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdSublayer, VvcTypeIIBytes},
 };
 use codec_h26x::VvcBufferingPeriod;
 use std::sync::Arc;
@@ -18,8 +18,14 @@ pub(super) struct Initial {
     offset: u32,
 }
 
-impl Initial {
-    /// Extract just the selected initial pair while the complete BP is available.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Initials {
+    vcl: Option<Initial>,
+    nal: Option<Initial>,
+}
+
+impl Initials {
+    /// Retain each signalled conformance point independently.
     pub(super) fn from_bp(bp: &VvcBufferingPeriod) -> Option<Self> {
         let [row] = bp.sublayers.as_slice() else {
             return None;
@@ -30,13 +36,31 @@ impl Initial {
             || bp.bp_use_alt_cpb_params_flag.is_some()
             || bp.bp_concatenation_flag
             || bp.bp_max_initial_removal_delay_for_concatenation.is_some()
-            || cpb.bp_nal_initial_cpb_removal_delay.is_some()
         {
             return None;
         }
+        if cpb.bp_nal_initial_cpb_removal_delay.is_some()
+            != cpb.bp_nal_initial_cpb_removal_offset.is_some()
+            || cpb.bp_vcl_initial_cpb_removal_delay.is_some()
+                != cpb.bp_vcl_initial_cpb_removal_offset.is_some()
+        {
+            return None;
+        }
+        let pair = |delay: Option<u32>, offset: Option<u32>| {
+            Some(Initial {
+                delay: delay?,
+                offset: offset?,
+            })
+        };
         Some(Self {
-            delay: cpb.bp_vcl_initial_cpb_removal_delay?,
-            offset: cpb.bp_vcl_initial_cpb_removal_offset?,
+            vcl: pair(
+                cpb.bp_vcl_initial_cpb_removal_delay,
+                cpb.bp_vcl_initial_cpb_removal_offset,
+            ),
+            nal: pair(
+                cpb.bp_nal_initial_cpb_removal_delay,
+                cpb.bp_nal_initial_cpb_removal_offset,
+            ),
         })
     }
 }
@@ -136,11 +160,74 @@ impl Period {
         }
         let hrd = sps.timing_hrd.as_ref().ok_or_else(unsupported)?;
         let row = hrd.sublayers.first().ok_or_else(unsupported)?;
-        Arrival::new(self.initial.ok_or_else(unsupported)?, &hrd.general, row)
+        let Some(Initials {
+            vcl: Some(initial),
+            nal: None,
+        }) = self.initial
+        else {
+            return Err(unsupported());
+        };
+        Arrival::new(initial, &hrd.general, row)
     }
 }
 
+// §C.2.3. Only low delay can defer removal to a later ClockTick.
+// A subsequent BP uses (1602) on its first AU instead of (1601).
+#[derive(Clone, Copy)]
+enum Removal {
+    LowDelay,
+    Nominal,
+    Subsequent(Phase),
+}
+
+fn type_i_len<T>(units: &[(VvcNalUnit, T)]) -> VvcCodecResult<u64> {
+    units.iter().try_fold(0_u64, |total, (nal, _)| {
+        total
+            .checked_add(nal_bytes(nal, false) as u64)
+            .ok_or_else(clock_overflow)
+    })
+}
+
 impl Arrival {
+    fn subsequent(
+        &mut self,
+        next: &Self,
+        initial: Initial,
+        delta: u64,
+        bp_tick: i128,
+    ) -> VvcCodecResult<Removal> {
+        // (1612)–(1614). The previous final arrival, relative to
+        // this removal, must be strictly below (1 - delay)/90000,
+        // and for CBR strictly above (-1 - delay)/90000. Keeping the
+        // thresholds as phases handles both exact and fractional ticks.
+        let previous = self.previous(delta)?;
+        let boundary =
+            |offset: i128| Phase::new((offset - i128::from(initial.delay)) * bp_tick, self.tick);
+        if previous >= boundary(1)
+            || (matches!(self.supply, Supply::Constant { .. }) && previous <= boundary(-1))
+        {
+            return Err(VvcCodecError::picture(
+                "VVC initial removal delay conflicts with previous arrival",
+            ));
+        }
+        if let (Supply::Variable { earliest, .. }, Supply::Variable { earliest: new, .. }) =
+            (&mut self.supply, &next.supply)
+        {
+            *earliest = *new;
+        }
+        Ok(Removal::Subsequent(next.end))
+    }
+
+    fn previous(&self, delta: u64) -> VvcCodecResult<Phase> {
+        Ok(Phase(
+            self.end
+                .0
+                .checked_sub(i128::from(delta))
+                .ok_or_else(clock_overflow)?,
+            self.end.1,
+        ))
+    }
+
     // The clock already checks the time base. The remaining schedule
     // parameters are fixed by a single BP, one CPB and its HSS.
     fn same_schedule(&self, other: &Self) -> bool {
@@ -156,12 +243,7 @@ impl Arrival {
         units: &[(VvcNalUnit, T)],
         crossing: &mut Option<usize>,
     ) -> VvcCodecResult<u64> {
-        let bytes = units.iter().try_fold(0_u64, |total, (nal, _)| {
-            total
-                .checked_add(nal_bytes(nal, false) as u64)
-                .ok_or_else(clock_overflow)
-        })?;
-        self.advance_tracked(delta, bytes, |limit| {
+        self.advance_tracked(delta, type_i_len(units)?, Removal::LowDelay, |limit| {
             *crossing = AuByteLimit::type_i(limit).excess(units);
         })
     }
@@ -186,6 +268,22 @@ impl Arrival {
             return Err(unsupported());
         }
         let (rate, capacity_bits) = cpb.au_limits(general).ok_or_else(unsupported)?;
+        Ok(Self::bounded(
+            initial,
+            general,
+            rate,
+            capacity_bits,
+            cpb.cbr_flag,
+        ))
+    }
+
+    fn bounded(
+        initial: Initial,
+        general: &VvcGeneralTimingHrd,
+        rate: u64,
+        capacity_bits: u64,
+        cbr: bool,
+    ) -> Self {
         // The BP parser and operation-point check already bound the delay.
         // In units of 1 / (BitRate * 90000 * time_scale) seconds, (109)
         // limits BitRate to 2^53. Even the sum of both u32 BP values
@@ -193,11 +291,11 @@ impl Arrival {
         let tick = i128::from(rate) * BP_HZ * i128::from(general.num_units_in_tick);
         let bp_tick = i128::from(rate) * i128::from(general.time_scale);
         let first = -i128::from(initial.delay) * bp_tick;
-        Ok(Self {
+        Self {
             tick,
             scale: general.time_scale,
             capacity_bits,
-            supply: if cpb.cbr_flag {
+            supply: if cbr {
                 Supply::Constant { free: None }
             } else {
                 Supply::Variable {
@@ -209,7 +307,7 @@ impl Arrival {
             // AU 0 starts arriving at zero, (1604) schedules removal at delay/90000.
             end: Phase::new(first, tick),
             started: false,
-        })
+        }
     }
 
     /// Whether §C.4 item 2 has been checked without losing a pending
@@ -226,12 +324,12 @@ impl Arrival {
     }
 
     /// Delta between nominal removals (zero only at AU 0). Count complete
-    /// VCL, PH and FD NAL units without byte-stream framing, §C.1 step 4.
-    /// Return the added ClockTicks of (1608) without rounding the HSS state.
+    /// Use exact end-of-arrival times even when (1608) adds whole ticks.
     fn advance_tracked(
         &mut self,
         nominal_delta: u64,
         bytes: u64,
+        removal: Removal,
         at: impl FnOnce(u64),
     ) -> VvcCodecResult<u64> {
         if self.started == (nominal_delta == 0) {
@@ -248,18 +346,15 @@ impl Arrival {
             ));
         }
         let bits = bytes * 8;
-        let previous = Phase(
-            self.end
-                .0
-                .checked_sub(i128::from(nominal_delta))
-                .ok_or_else(clock_overflow)?,
-            self.end.1,
-        );
+        let previous = self.previous(nominal_delta)?;
         // (1598)–(1601). CBR follows the previous final arrival, VBR
         // may require a later start. The BP offset never delays AU 0.
         let start = match self.supply {
             Supply::Constant { .. } => previous,
-            Supply::Variable { earliest, .. } => previous.max(earliest),
+            Supply::Variable { earliest, .. } => previous.max(match removal {
+                Removal::Subsequent(first) => first,
+                _ => earliest,
+            }),
         };
         // (1603). Only a fractional tick and one AU enter this product.
         let added = Phase::new(
@@ -267,11 +362,22 @@ impl Arrival {
             self.tick,
         );
         let whole = start.0.checked_add(added.0).ok_or_else(clock_overflow)?;
+        let end = Phase(whole, added.1);
+        if end > Phase(0, 0) && !matches!(removal, Removal::LowDelay) {
+            // At a proven crossing the non-negative time left cannot
+            // exceed this AU's size at the declared supply rate.
+            let remaining = if start < Phase(0, 0) {
+                (-start.0 * self.tick - start.1) / (8 * BP_HZ * i128::from(self.scale))
+            } else {
+                0
+            };
+            at(remaining as u64);
+            return Err(VvcCodecError::picture("VVC coded picture buffer underflow"));
+        }
         let late = u64::try_from(whole.max(0))
             .ok()
             .and_then(|v| v.checked_add(u64::from(whole >= 0 && added.1 != 0)))
             .ok_or_else(clock_overflow)?;
-        let end = Phase(whole, added.1);
         self.check_capacity(previous, start, end, late, bits)
             .map_err(|bits_left| {
                 at(bits_left / 8);
@@ -432,16 +538,200 @@ impl Schedule {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Format {
+    Nals,
+    ByteStream,
+}
+
+/// §C.1: test the two conformance points in parallel when both are
+/// signalled. A missing original byte count cannot invalidate the VCL
+/// proof and cannot be replaced by a re-encoding.
+#[derive(Clone, Debug)]
+pub(super) struct Ordinary {
+    vcl: Option<Arrival>,
+    nal: Option<(Format, Arrival)>,
+    complete: bool,
+}
+
+// One nominal removal interval shared by the two conformance points.
+// Only an unbroken prefix proves occupancy at every previous removal.
+struct Interval<'a> {
+    general: &'a VvcGeneralTimingHrd,
+    start: bool,
+    delta: Option<u64>,
+    complete: bool,
+}
+
+impl Interval<'_> {
+    fn check(
+        &mut self,
+        prior: Option<&Arrival>,
+        initial: Option<Initial>,
+        table: &[VvcCpbSchedule],
+        bytes: u64,
+        at: impl FnOnce(u64),
+    ) -> VvcCodecResult<Option<Arrival>> {
+        let (Some(initial), [cpb]) = (initial, table) else {
+            return Ok(None);
+        };
+        let Some((rate, capacity)) = cpb.au_limits(self.general) else {
+            return Ok(None);
+        };
+        let next = Arrival::bounded(initial, self.general, rate, capacity, cpb.cbr_flag);
+        let (mut state, elapsed, removal) = match (prior, self.delta) {
+            (Some(prior), Some(delta)) if prior.same_schedule(&next) => {
+                let mut state = prior.clone();
+                let removal = if self.start {
+                    state.subsequent(
+                        &next,
+                        initial,
+                        delta,
+                        i128::from(rate) * i128::from(self.general.time_scale),
+                    )?
+                } else {
+                    Removal::Nominal
+                };
+                (state, delta, removal)
+            }
+            _ if self.start => {
+                // A BP can establish a new schedule, but it cannot restore
+                // evidence for arrivals before it.
+                self.complete &= self.delta.is_none();
+                (next, 0, Removal::Nominal)
+            }
+            _ => return Ok(None),
+        };
+        state.advance_tracked(elapsed, bytes, removal, at)?;
+        Ok(Some(state))
+    }
+}
+
+impl Ordinary {
+    pub(super) fn receive<T>(
+        unit: &VvcAccessUnit<T>,
+        period: &Period,
+        start: bool,
+        old: Option<&Self>,
+        delta: Option<u64>,
+        crossing: &mut Option<usize>,
+    ) -> VvcCodecResult<Option<Self>> {
+        let sps = unit.config().sequence();
+        let Some(initials) = period.initial else {
+            return Ok(None);
+        };
+        let Some(hrd) = &sps.timing_hrd else {
+            return Ok(None);
+        };
+        let general = &hrd.general;
+        if sps.prefix.sps_max_sublayers_minus1 != 0
+            || !period.covers(0)
+            || general.tick_divisor_minus2.is_some()
+            || general.num_units_in_tick == 0
+            || general.time_scale == 0
+            || (!start && old.is_none())
+        {
+            return Ok(None);
+        }
+        let Some(row) = hrd.sublayers.first() else {
+            return Ok(None);
+        };
+        let mut interval = Interval {
+            general,
+            start,
+            delta,
+            complete: match old {
+                None => delta.is_none(),
+                Some(s) => {
+                    s.complete
+                        && s.vcl.is_some() == general.general_vcl_hrd_params_present_flag
+                        && s.nal.is_some() == general.general_nal_hrd_params_present_flag
+                }
+            },
+        };
+
+        let mut first = None;
+        let vcl = if general.general_vcl_hrd_params_present_flag {
+            interval.check(
+                old.and_then(|s| s.vcl.as_ref()),
+                initials.vcl,
+                &row.vcl_schedules,
+                type_i_len(unit.units())?,
+                |limit| first = AuByteLimit::type_i(limit).excess(unit.units()),
+            )
+        } else {
+            Ok(None)
+        };
+        let mut second = None;
+        let nal = if general.general_nal_hrd_params_present_flag
+            && let Some(size) = unit.type_ii_bytes()
+        {
+            let (format, bytes) = match size {
+                VvcTypeIIBytes::NalUnitStream(bytes) => (Format::Nals, bytes),
+                VvcTypeIIBytes::AnnexB(bytes) => (Format::ByteStream, bytes),
+            };
+            let prior = old
+                .and_then(|s| s.nal.as_ref())
+                .filter(|(f, _)| *f == format)
+                .map(|(_, state)| state);
+            interval
+                .check(prior, initials.nal, &row.nal_schedules, bytes, |limit| {
+                    second = unit.type_ii_excess(limit)
+                })
+                .map(|state| state.map(|s| (format, s)))
+        } else {
+            Ok(None)
+        };
+        // Report the first crossing in physical order even when both
+        // conformance points fail on the same input.
+        let (vcl, nal) = match (vcl, nal) {
+            (Ok(vcl), Ok(nal)) => (vcl, nal),
+            (Err(_), Err(e)) if matches!((first, second), (Some(a), Some(b)) if b < a) => {
+                *crossing = second;
+                return Err(e);
+            }
+            (Err(e), _) => {
+                *crossing = first;
+                return Err(e);
+            }
+            (_, Err(e)) => {
+                *crossing = second;
+                return Err(e);
+            }
+        };
+        let complete = interval.complete
+            && (!general.general_vcl_hrd_params_present_flag
+                || vcl.as_ref().is_some_and(Arrival::occupancy_complete))
+            && (!general.general_nal_hrd_params_present_flag
+                || nal.as_ref().is_some_and(|(_, a)| a.occupancy_complete()));
+        Ok(Some(Self { vcl, nal, complete }))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum State {
+    LowDelay(Schedule),
+    Ordinary(Ordinary),
+}
+
+impl State {
+    pub(super) fn occupancy_complete(&self) -> bool {
+        match self {
+            Self::LowDelay(s) => s.occupancy_complete(),
+            Self::Ordinary(s) => s.complete,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::access::VvcCpbSchedule;
     use codec_h26x::{Sei, VvcSei};
     use wire_codec::ByteReader;
 
     impl Arrival {
         fn advance(&mut self, delta: u64, bytes: u64) -> VvcCodecResult<u64> {
-            self.advance_tracked(delta, bytes, |_| {})
+            self.advance_tracked(delta, bytes, Removal::LowDelay, |_| {})
         }
     }
 
@@ -481,6 +771,105 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_underflow_does_not_need_a_representable_late_removal() {
+        let (mut general, _) = schedule();
+        general.num_units_in_tick = 1;
+        general.time_scale = u32::MAX;
+        let mut state = Arrival::bounded(
+            Initial {
+                delay: 90_000,
+                offset: 0,
+            },
+            &general,
+            64,
+            1 << 44,
+            true,
+        );
+        let mut limit = None;
+        assert!(matches!(
+            state.advance_tracked(0, 1 << 40, Removal::Nominal, |n| limit = Some(n)),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "VVC coded picture buffer underflow"
+            })
+        ));
+        assert_eq!(limit, Some(8));
+    }
+
+    #[test]
+    fn subsequent_period_rounds_only_the_annex_c_delay_bounds() {
+        // One byte at 128 kbit/s spans 5.625 BP units. Removing 80 bytes
+        // leaves exactly 900 BP units until the next nominal removal;
+        // removing 79 leaves 905.625. CBR checks both bounds, VBR the upper.
+        for cbr in [false, true] {
+            for (bytes, floor, ceil) in [(80, 900, 900), (79, 905, 906)] {
+                let mut prior = arrival(900, 0, cbr);
+                prior.advance(0, bytes).unwrap();
+                for delay in floor - 1..=ceil + 1 {
+                    let mut state = prior.clone();
+                    let next = arrival(delay, 0, cbr);
+                    let bp_tick = 128_000 * i128::from(next.scale);
+                    let result = state.subsequent(&next, Initial { delay, offset: 0 }, 3, bp_tick);
+                    assert_eq!(
+                        result.is_ok(),
+                        delay <= ceil && (!cbr || delay >= floor),
+                        "cbr={cbr}, bytes={bytes}, delay={delay}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_vbr_period_uses_the_offset_only_after_its_first_au() {
+        let mut prior = arrival(450, 0, false);
+        prior.advance(0, 80).unwrap();
+        let next = arrival(450, 225, false);
+        let bp_tick = 128_000 * i128::from(next.scale);
+        let mut state = prior.clone();
+        let first = state
+            .subsequent(
+                &next,
+                Initial {
+                    delay: 450,
+                    offset: 225,
+                },
+                6,
+                bp_tick,
+            )
+            .unwrap();
+        // (1602) 450/90000 permits exactly 80 bytes at the BP.
+        assert!(
+            state
+                .advance_tracked(6, 81, first, |v| assert_eq!(v, 80))
+                .is_err()
+        );
+        let first = prior
+            .subsequent(
+                &next,
+                Initial {
+                    delay: 450,
+                    offset: 225,
+                },
+                6,
+                bp_tick,
+            )
+            .unwrap();
+        prior
+            .advance_tracked(6, 80, first, |_| unreachable!())
+            .unwrap();
+        // (1601) 675/90000 permits 120 bytes on the next AU.
+        assert!(
+            prior
+                .clone()
+                .advance_tracked(6, 121, Removal::Nominal, |v| assert_eq!(v, 120))
+                .is_err()
+        );
+        prior
+            .advance_tracked(6, 120, Removal::Nominal, |_| unreachable!())
+            .unwrap();
+    }
+
+    #[test]
     fn only_one_t0_vcl_schedule_can_supply_an_initial_pair() {
         // VTM 24 traced BP, 900/90000 s initial delay, no offset.
         let ebsp = [0, 8, 0x5e, 0x52, 0x80, 4, 0x0e, 0x10, 0, 1, 0x80];
@@ -497,7 +886,7 @@ mod tests {
             .buffering_period
             .unwrap()
             .clone();
-        let pair = Initial::from_bp(&bp).unwrap();
+        let pair = Initials::from_bp(&bp).unwrap().vcl.unwrap();
         assert_eq!(
             pair,
             Initial {
@@ -506,13 +895,13 @@ mod tests {
             }
         );
         bp.bp_max_sublayers_minus1 = 1;
-        assert_eq!(Initial::from_bp(&bp), None);
+        assert_eq!(Initials::from_bp(&bp), None);
         bp.bp_max_sublayers_minus1 = 0;
         bp.bp_use_alt_cpb_params_flag = Some(false);
-        assert_eq!(Initial::from_bp(&bp), None);
+        assert_eq!(Initials::from_bp(&bp), None);
         bp.bp_use_alt_cpb_params_flag = None;
         bp.sublayers[0][0].bp_nal_initial_cpb_removal_delay = Some(900);
-        assert_eq!(Initial::from_bp(&bp), None);
+        assert_eq!(Initials::from_bp(&bp), None);
 
         let (mut g, mut row) = schedule();
         g.tick_divisor_minus2 = Some(0);

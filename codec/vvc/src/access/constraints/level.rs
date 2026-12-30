@@ -419,15 +419,24 @@ impl AuByteLimit {
     /// First retained NAL crossing the limit, in physical AU order. Include
     /// the header and emulation prevention, never Annex B or transport framing.
     pub(in crate::access) fn excess<T>(self, units: &[(VvcNalUnit, T)]) -> Option<usize> {
-        let mut remaining = self.bytes;
-        for (index, (nal, _)) in units.iter().enumerate() {
-            let Some(left) = remaining.checked_sub(nal_bytes(nal, self.nal_hrd) as u128) else {
-                return Some(index);
-            };
-            remaining = left;
-        }
-        None
+        first_excess(
+            self.bytes,
+            units.iter().map(|(nal, _)| nal_bytes(nal, self.nal_hrd)),
+        )
     }
+}
+
+pub(in crate::access) fn first_excess(
+    mut remaining: u128,
+    mut lengths: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    lengths.position(|len| {
+        let Some(left) = remaining.checked_sub(len as u128) else {
+            return true;
+        };
+        remaining = left;
+        false
+    })
 }
 
 // Min(Max(1, count * n / d), count). Clamp before multiplying. All

@@ -1,6 +1,8 @@
 //! H.266 §§C.2.3, C.3.3 and D.4.2. A clock for a continuous sequence of
 //! whole AUs, measured from the first removal. No transport or wall clock.
-mod low_delay;
+#[cfg(test)]
+mod conformance;
+mod hss;
 
 use super::VvcHrdSublayer;
 use crate::{
@@ -14,7 +16,7 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Period {
-    initial: Option<low_delay::Initial>,
+    initial: Option<hss::Initials>,
     width: u8,
     increment_minus1: u32,
     highest: u8,
@@ -135,7 +137,7 @@ impl Signal {
                 .map_or(Binding::Unresolved(issue), |bp| {
                     let table = &bp.bp_cpb_removal_delay_delta_val;
                     Binding::Bound(Period {
-                        initial: low_delay::Initial::from_bp(bp),
+                        initial: hss::Initials::from_bp(bp),
                         width: bp.bp_cpb_removal_delay_length_minus1 + 1,
                         increment_minus1: bp.bp_cpb_removal_delay_delta_minus1,
                         highest: bp.bp_max_sublayers_minus1,
@@ -409,10 +411,26 @@ struct Active {
     rate: Option<RemovalRate>,
     time: VvcHrdTime,
     nominal: u64,
-    low_delay: Option<Box<low_delay::Schedule>>,
+    supply: Option<Box<hss::State>>,
     period: Period,
     base: u64,
     predictor: Predictors,
+}
+
+impl Active {
+    fn low_delay(&self) -> Option<&hss::Schedule> {
+        match self.supply.as_deref()? {
+            hss::State::LowDelay(s) => Some(s),
+            hss::State::Ordinary(_) => None,
+        }
+    }
+
+    fn ordinary(&self) -> Option<&hss::Ordinary> {
+        match self.supply.as_deref()? {
+            hss::State::Ordinary(s) => Some(s),
+            hss::State::LowDelay(_) => None,
+        }
+    }
 }
 
 /// Derives the AU-level timestamps of an independent layer in delivery order.
@@ -422,6 +440,8 @@ struct Active {
 /// certifying the interval across the join. Use a fresh clock at a timeline
 /// discontinuity. Unbound messages and schedules requiring external
 /// arrival times fail without advancing.
+/// Normal-delay T0 checks both signalled CPBs when their input sizes are
+/// known, including original framing for a Type II Annex B byte stream.
 /// Low delay requires one uninterrupted T0 VCL schedule. Its input is
 /// modelled by the HSS, independent of actual transport arrival times.
 #[derive(Clone, Default, Debug)]
@@ -434,7 +454,7 @@ impl VvcHrdClock {
     pub fn cpb_occupancy_complete(&self) -> bool {
         self.0
             .as_ref()
-            .and_then(|a| a.low_delay.as_ref())
+            .and_then(|a| a.supply.as_deref())
             .is_some_and(|s| s.occupancy_complete())
     }
 
@@ -446,7 +466,7 @@ impl VvcHrdClock {
     pub fn nominal_time(&self) -> Option<VvcHrdTime> {
         let a = self.0.as_ref()?;
         let mut time = a.time;
-        if a.low_delay.is_some() {
+        if a.low_delay().is_some() {
             let delay = time.output - time.removal;
             time.removal = a.nominal;
             time.output = a.nominal + delay;
@@ -459,7 +479,7 @@ impl VvcHrdClock {
     pub fn initial_lateness(&self) -> u64 {
         self.0
             .as_ref()
-            .and_then(|a| a.low_delay.as_ref())
+            .and_then(|a| a.low_delay())
             .map_or(0, |s| s.first_late)
     }
 
@@ -475,7 +495,7 @@ impl VvcHrdClock {
         let mut result = read(self);
         if matches!(result, Err(VvcCodecError::Unsupported { .. }))
             && let Some(previous) = self.0.take()
-            && previous.low_delay.is_none()
+            && previous.low_delay().is_none()
         {
             // A new BP may independently establish a supported schedule.
             result = read(self);
@@ -624,8 +644,10 @@ impl VvcHrdClock {
         let (removal, output_base, low_delay) = if row.low_delay_hrd_flag == Some(true) {
             let arrival = period.arrival(unit.config())?;
             if let Some(a) = active {
-                let Some(mut schedule) =
-                    a.low_delay.clone().filter(|_| !start && adjacent.is_some())
+                let Some(mut schedule) = a
+                    .low_delay()
+                    .cloned()
+                    .filter(|_| !start && adjacent.is_some())
                 else {
                     return Err(VvcCodecError::unsupported(
                         "discontinuous low-delay VVC HRD schedule",
@@ -648,15 +670,11 @@ impl VvcHrdClock {
                 (
                     0,
                     0,
-                    Some(Box::new(low_delay::Schedule::start(
-                        arrival,
-                        unit.units(),
-                        crossing,
-                    )?)),
+                    Some(hss::Schedule::start(arrival, unit.units(), crossing)?),
                 )
             }
         } else {
-            if active.is_some_and(|a| a.low_delay.is_some()) {
+            if active.is_some_and(|a| a.low_delay().is_some()) {
                 return Err(VvcCodecError::unsupported("changed VVC low-delay flag"));
             }
             (nominal, top_removal, None)
@@ -717,6 +735,14 @@ impl VvcHrdClock {
                 ));
             }
         }
+        let supply = if let Some(schedule) = low_delay {
+            Some(hss::State::LowDelay(schedule))
+        } else {
+            let prior = adjacent.and_then(Active::ordinary);
+            let delta = active.map(|a| nominal - a.nominal);
+            hss::Ordinary::receive(unit, period, start, prior, delta, crossing)?
+                .map(hss::State::Ordinary)
+        };
         Ok(Some(Active {
             origin: adjacent.map_or_else(|| unit.position(), |a| a.origin.clone()),
             previous: unit.position(),
@@ -726,7 +752,7 @@ impl VvcHrdClock {
             rate,
             time,
             nominal,
-            low_delay,
+            supply: supply.map(Box::new),
             period: period.clone(),
             base,
             predictor,

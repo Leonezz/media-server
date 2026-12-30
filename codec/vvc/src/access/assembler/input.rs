@@ -1,7 +1,7 @@
 //! H.266 V4 §§6.1, B.2.2, C.1 and C.2.2 (1603).
 //! Preserve the measured input size separately from the decoded NALs.
 use super::{VvcAccessUnit, VvcAccessUnitAssembler, VvcCodecResult, VvcNalUnit};
-use crate::{VvcAnnexB, VvcAnnexBUnit};
+use crate::{VvcAnnexB, VvcAnnexBUnit, access::constraints::level::first_excess};
 use std::ops::Range;
 
 /// One complete, unfiltered input in decoding order. Use ordinary push
@@ -118,6 +118,18 @@ impl Coverage {
 }
 
 impl<T> VvcAccessUnit<T> {
+    pub(in crate::access) fn type_ii_excess(&self, limit: u64) -> Option<usize> {
+        match self.type_ii_bytes.as_ref()? {
+            Measurement::NalUnitStream(_) => first_excess(
+                limit.into(),
+                self.units().iter().map(|(nal, _)| nal.encoded_len()),
+            ),
+            Measurement::AnnexB(lengths) => {
+                first_excess(limit.into(), lengths.iter().map(|&len| len as usize))
+            }
+        }
+    }
+
     /// Original size for a complete, single-format AU. No estimate is made
     /// from a retained subset or as a replacement for missing start codes.
     pub fn type_ii_bytes(&self) -> Option<VvcTypeIIBytes> {
@@ -246,10 +258,17 @@ mod tests {
             for (au, bytes) in actual.iter().zip([369, 98, 95]) {
                 let count = Some(VvcTypeIIBytes::AnnexB(bytes));
                 assert_eq!(au.type_ii_bytes(), count);
+                assert_eq!(au.type_ii_excess(bytes), None);
+                assert_eq!(au.type_ii_excess(bytes - 1), Some(au.units().len() - 1));
+                assert_eq!(au.type_ii_excess(0), Some(0));
                 assert_eq!(au.clone().without_sources().type_ii_bytes(), count);
             }
         }
+        assert_eq!(annex[0].type_ii_excess(8), Some(0));
+        assert_eq!(annex[0].type_ii_excess(9), Some(1));
         for (au, bytes) in nals.iter().zip([338, 88, 83]) {
+            assert_eq!(au.type_ii_excess(bytes), None);
+            assert_eq!(au.type_ii_excess(bytes - 1), Some(au.units().len() - 1));
             assert_eq!(
                 au.type_ii_bytes(),
                 Some(VvcTypeIIBytes::NalUnitStream(bytes))
