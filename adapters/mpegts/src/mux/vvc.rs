@@ -5,8 +5,9 @@ use std::{collections::VecDeque, fmt, sync::Arc};
 
 use bytes::{Bytes, BytesMut};
 use codec_vvc::{
-    VvcAccessUnit, VvcAccessUnitAssembler, VvcConfig, VvcDci, VvcLayerId, VvcNaluType,
-    VvcProfileTierLevel, VvcSyntax, access::VvcNalHrdLimits,
+    VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexBUnit, VvcConfig, VvcDci, VvcLayerId,
+    VvcNaluType, VvcProfileTierLevel, VvcSyntax,
+    access::{VvcHrdInput, VvcNalHrdLimits, VvcTypeIIBytes},
 };
 use mpeg2_formats::{HALF_MODULO_33, nonnegative_ticks_to_ns, signed_mod33_diff};
 use mpegts_formats::{
@@ -14,7 +15,7 @@ use mpegts_formats::{
     TS_HEADER_LEN, TS_MAX_PAYLOAD_LEN, TS_PACKET_LEN, Timestamp33, TsPacket, VvcHdrWcg,
     VvcVideoDescriptor, VvcVideoProperties, psi::VvcTemporalPlan,
 };
-use wire_codec::{ByteWriter, WireEncode};
+use wire_codec::{ByteWriter, WireEncode, nalu::start_code_len};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
 use crate::{
@@ -41,8 +42,8 @@ pub(super) struct TemporalMux {
 }
 
 // The single-PID case (§2.23.2) has the same clock and the same leak
-// model as a one-member prefix of §2.23.3. It needs no temporal plan,
-// hierarchy descriptors or secondary access-unit assembler.
+// model as a one-member prefix of §2.23.3. Only NAL HRD requires
+// re-binding the exact Annex B output of a single PID.
 #[derive(Clone)]
 struct ClockPid {
     pid: Pid,
@@ -57,6 +58,9 @@ pub(super) struct VvcClock {
     interval: i128,
     last_dts: Option<(u64, Timestamp33, i128)>,
     pes_clock: crate::clock::VvcPesClock,
+    // The full, continuous representation on which the PES clock runs.
+    // Share the highest temporal assembler until a cold segment starts.
+    continuous: Option<Arc<VvcAccessUnitAssembler>>,
     anchor: ClockAnchor,
     // A PCR in the last TS packet precedes the end of its PES.
     tail_deadline: Option<i128>,
@@ -203,7 +207,9 @@ struct BufferedAu {
 }
 
 pub(super) struct DecodePosition {
-    index: usize,
+    pub(super) index: usize,
+    pub(super) dts: Timestamp33,
+    pub(super) pts: Timestamp33,
     decode: i128,
 }
 
@@ -495,48 +501,37 @@ impl TemporalMux {
         Ok((index, pid, changed))
     }
 
-    pub(super) fn check_representations(
+    fn highest(&self) -> &Arc<VvcAccessUnitAssembler> {
+        &self
+            .representations
+            .last()
+            .expect("checked base PID")
+            .assembler
+    }
+
+    fn check_representations(
         &mut self,
         index: usize,
         unit: &VvcAccessUnit,
-    ) -> Result<()> {
+        annex_b: Option<&[u8]>,
+    ) -> Result<VvcAccessUnit> {
         let pid = self.plan.ranges()[index].0;
         let highest_tid = self.highest_tid();
-        for (member, &(target, _)) in Arc::make_mut(&mut self.representations)[index..]
+        let mut complete = None;
+        for (member, &(target, range)) in Arc::make_mut(&mut self.representations)[index..]
             .iter_mut()
             .zip(&self.plan.ranges()[index..])
         {
-            let assembler = Arc::make_mut(&mut member.assembler);
-            for (nal, ()) in unit.units() {
-                let prior =
-                    assembler
-                        .push(nal.clone(), ())
-                        .ctx(Error::EncodeVideoAccessUnit, |e| {
-                            frame!(
-                                "mpegts.mux.vvc.temporal_nal",
-                                pid = pid.get(),
-                                target = target.get()
-                            )
-                            .with_reason(e.diagnostic())
-                        })?;
-                if prior.is_some() {
-                    return Err(unsupported(
-                        pid,
-                        "VVC temporal PES contains more than one picture",
-                    ));
-                }
-            }
-            let bound = assembler
-                .finish_access_unit()
-                .ctx(Error::EncodeVideoAccessUnit, |e| {
-                    frame!(
-                        "mpegts.mux.vvc.temporal_au",
-                        pid = pid.get(),
-                        target = target.get()
-                    )
-                    .with_reason(e.diagnostic())
-                })?
-                .ok_or_else(|| unsupported(pid, "VVC temporal PES has no complete picture"))?;
+            // Only the last representation sees every PID in decoding
+            // order. A lower prefix is a different HRD input (§C.1).
+            let full = range.temporal_id_max() == highest_tid;
+            let bound = bind_representation(
+                &mut member.assembler,
+                pid,
+                target,
+                unit,
+                if full { annex_b } else { None },
+            )?;
             // An external OLS selection at the source need not be available
             // to a receiver that only sees the elementary streams.
             if bound.operating_point().highest_tid() < highest_tid {
@@ -545,20 +540,11 @@ impl TemporalMux {
                     "in-band VVC operating point excludes a planned sublayer",
                 ));
             }
-            if !bound.config().same_base_sets(unit.config())
-                || unit
-                    .config()
-                    .aps()
-                    .iter()
-                    .any(|set| unit.references_aps(set) && !bound.config().aps().contains(set))
-            {
-                return Err(unsupported(
-                    pid,
-                    "VVC representation depends on parameter sets from a higher PID",
-                ));
+            if full {
+                complete = Some(bound);
             }
         }
-        Ok(())
+        Ok(complete.expect("the highest representation contains every PID"))
     }
 
     pub(super) fn destination(&mut self, index: usize) -> (Pid, &mut u8, Option<u8>) {
@@ -575,6 +561,84 @@ impl TemporalMux {
     }
 }
 
+// Bind NALs against the actual emitted sequence. The one-AU rewrite
+// in prepare_vvc_au cannot carry a preceding BP to the current PT.
+fn bind_representation(
+    assembler: &mut Arc<VvcAccessUnitAssembler>,
+    pid: Pid,
+    target: Pid,
+    unit: &VvcAccessUnit,
+    annex_b: Option<&[u8]>,
+) -> Result<VvcAccessUnit> {
+    let assembler = Arc::make_mut(assembler);
+    let mut offset = 0;
+    for (nal, ()) in unit.units() {
+        let pushed = if let Some(bytes) = annex_b {
+            // The canonical writer adds no leading or trailing padding.
+            // Use the written prefix and the retained escaped NAL size to
+            // bound one packet. from_record checks both header and EBSP.
+            let rest = &bytes[offset..];
+            let packet = start_code_len(rest)
+                .checked_add(nal.encoded_len())
+                .and_then(|len| rest.get(..len))
+                .ok_or_else(|| unsupported(pid, "truncated emitted VVC Annex B packet"))?;
+            let record = VvcAnnexBUnit::from_record(packet, offset, nal.clone());
+            offset += packet.len();
+            record.and_then(|record| assembler.push_input(VvcHrdInput::AnnexB(record), ()))
+        } else {
+            assembler.push(nal.clone(), ())
+        };
+        if pushed
+            .ctx(Error::EncodeVideoAccessUnit, |e| {
+                frame!(
+                    "mpegts.mux.vvc.temporal_nal",
+                    pid = pid.get(),
+                    target = target.get()
+                )
+                .with_reason(e.diagnostic())
+            })?
+            .is_some()
+        {
+            return Err(unsupported(
+                pid,
+                "VVC temporal PES contains more than one picture",
+            ));
+        }
+    }
+    let bound = assembler
+        .finish_access_unit()
+        .ctx(Error::EncodeVideoAccessUnit, |e| {
+            frame!(
+                "mpegts.mux.vvc.temporal_au",
+                pid = pid.get(),
+                target = target.get()
+            )
+            .with_reason(e.diagnostic())
+        })?
+        .ok_or_else(|| unsupported(pid, "VVC temporal PES has no complete picture"))?;
+    if let Some(bytes) = annex_b
+        && bound.type_ii_bytes() != Some(VvcTypeIIBytes::AnnexB(bytes.len() as u64))
+    {
+        return Err(unsupported(
+            pid,
+            "incomplete emitted VVC Annex B access unit",
+        ));
+    }
+    if !bound.config().same_base_sets(unit.config())
+        || unit
+            .config()
+            .aps()
+            .iter()
+            .any(|set| unit.references_aps(set) && !bound.config().aps().contains(set))
+    {
+        return Err(unsupported(
+            pid,
+            "VVC representation depends on parameter sets from a higher PID",
+        ));
+    }
+    Ok(bound)
+}
+
 impl VvcClock {
     pub(super) fn new(interval_ns: u64) -> Self {
         Self {
@@ -582,6 +646,7 @@ impl VvcClock {
             interval: clock_interval(interval_ns),
             last_dts: None,
             pes_clock: Default::default(),
+            continuous: None,
             anchor: ClockAnchor::Initial,
             tail_deadline: None,
             audio: None,
@@ -681,6 +746,52 @@ impl VvcClock {
         Ok(())
     }
 
+    pub(super) fn bind_output(
+        &mut self,
+        temporal: Option<&mut TemporalMux>,
+        index: usize,
+        original: &VvcAccessUnit,
+        emitted: &VvcAccessUnit,
+        bytes: &[u8],
+    ) -> Result<Option<VvcAccessUnit>> {
+        let nal_hrd = original
+            .config()
+            .general_timing_hrd()
+            .is_some_and(|h| h.general_nal_hrd_params_present_flag);
+        let mut annex_b = nal_hrd.then_some(bytes);
+        if let Some(plan) = temporal {
+            if plan.highest_tid() != original.operating_point().highest_tid() {
+                annex_b = None;
+            }
+            // mark_segment_boundary resets every cold-start check. Keep
+            // the continuous BP across that reset, without retaining a
+            // chain of snapshots when more segments arrive.
+            let shared = self
+                .continuous
+                .as_ref()
+                .is_none_or(|a| Arc::ptr_eq(a, plan.highest()));
+            let bound = plan.check_representations(index, emitted, annex_b.filter(|_| shared))?;
+            if nal_hrd && shared {
+                self.continuous = Some(plan.highest().clone());
+                return Ok(Some(bound));
+            }
+        }
+        if !nal_hrd {
+            self.continuous = None;
+            return Ok(None);
+        }
+        let pid = self.pids[index].pid;
+        let target = self.pids.last().expect("bound VVC clock").pid;
+        bind_representation(
+            self.continuous.get_or_insert_default(),
+            pid,
+            target,
+            emitted,
+            annex_b,
+        )
+        .map(Some)
+    }
+
     pub(super) fn advance_clock(
         &mut self,
         unit: &VvcAccessUnit,
@@ -688,7 +799,7 @@ impl VvcClock {
         dts_ns: u64,
         pts_ns: u64,
         base: u64,
-    ) -> Result<(DecodePosition, Timestamp33, Timestamp33)> {
+    ) -> Result<DecodePosition> {
         // Check in the actual PES timebase, where distinct nanosecond
         // instants can coincide. An omitted DTS is represented by PTS.
         let pid = self.pids[index].pid;
@@ -718,14 +829,12 @@ impl VvcClock {
             |(_, last, extended)| extended + signed_mod33_diff(dts.get(), last.get()),
         );
         self.last_dts = Some((dts_ns, dts, decoded));
-        Ok((
-            DecodePosition {
-                index,
-                decode: decoded * i128::from(PCR_EXTENSION_MOD),
-            },
+        Ok(DecodePosition {
+            index,
             dts,
             pts,
-        ))
+            decode: decoded * i128::from(PCR_EXTENSION_MOD),
+        })
     }
 
     pub(super) fn initial(&self) -> bool {
@@ -755,6 +864,7 @@ impl VvcClock {
             self.pending = None;
             self.last_dts = None;
             self.pes_clock = Default::default();
+            self.continuous = None;
             self.audio = None;
             self.audio_free = None;
             self.last_period = None;
@@ -1069,7 +1179,7 @@ impl VvcClock {
     /// stuffing. Nothing depends on a future frame or on a frame rate.
     pub(super) fn schedule(
         &mut self,
-        DecodePosition { index, decode }: DecodePosition,
+        DecodePosition { index, decode, .. }: DecodePosition,
         header: &PesHeader,
         payload_len: usize,
         random_access: bool,

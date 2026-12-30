@@ -720,28 +720,30 @@ impl MpegTsMuxer {
         if from_audio {
             self.bump_pmt();
         }
-        let (au, is_keyframe, index) = match (codec, payload) {
-            (VideoCodecCommon::AVC, VideoFrameUnit::H264 { nal_units }) => {
-                (self.build_h264_au(is_keyframe, nal_units)?, is_keyframe, 0)
+        let (au, is_keyframe, decode) = match (codec, payload) {
+            (VideoCodecCommon::AVC, VideoFrameUnit::H264 { nal_units }) => (
+                self.build_h264_au(is_keyframe, nal_units)?,
+                is_keyframe,
+                None,
+            ),
+            (VideoCodecCommon::HEVC, VideoFrameUnit::Hevc { nal_units }) => (
+                self.build_hevc_au(is_keyframe, nal_units)?,
+                is_keyframe,
+                None,
+            ),
+            (VideoCodecCommon::VVC, _) => {
+                let (au, key, position) = self.build_vvc_au(payload, dts_ns, pts_ns)?;
+                (au, key, Some(position))
             }
-            (VideoCodecCommon::HEVC, VideoFrameUnit::Hevc { nal_units }) => {
-                (self.build_hevc_au(is_keyframe, nal_units)?, is_keyframe, 0)
-            }
-            (VideoCodecCommon::VVC, _) => self.build_vvc_au(payload)?,
             _ => return Err(MpegTsAdapterError::UnsupportedVideoCodec(codec)),
         };
 
         let base = self.config.base_timestamp_ticks;
-        let (decode, dts, pts) = if let VideoFrameUnit::Vvc { unit } = payload {
-            // Obtain the nominal pair before preparing both the PES and
-            // its T-STD transmission window. The input frame stays actual.
-            let (decode, dts, pts) = self
-                .vvc_clock
-                .advance_clock(unit, index, dts_ns, pts_ns, base)?;
-            (Some(decode), dts, pts)
+        let (index, dts, pts) = if let Some(position) = &decode {
+            (position.index, position.dts, position.pts)
         } else {
             (
-                None,
+                0,
                 ns_to_ticks_mod33(dts_ns, base),
                 ns_to_ticks_mod33(pts_ns, base),
             )
@@ -804,7 +806,9 @@ impl MpegTsMuxer {
     fn build_vvc_au(
         &mut self,
         payload: &VideoFrameUnit,
-    ) -> MpegTsAdapterResult<(BytesMut, bool, usize)> {
+        dts_ns: u64,
+        pts_ns: u64,
+    ) -> MpegTsAdapterResult<(BytesMut, bool, vvc::DecodePosition)> {
         let VideoFrameUnit::Vvc { unit } = payload else {
             return Err(MpegTsAdapterError::UnsupportedVideoCodec(
                 VideoCodecCommon::VVC,
@@ -868,11 +872,6 @@ impl MpegTsMuxer {
                 frame!("mpegts.mux.vvc.suffix_aps", pid).with_reason(e.diagnostic())
             })?;
         let payload = prepared.as_ref().unwrap_or(payload);
-        if let Some(temporal) = &mut self.vvc_temporal
-            && let VideoFrameUnit::Vvc { unit: on_wire } = payload
-        {
-            temporal.check_representations(index, on_wire)?;
-        }
         let mut out = BytesMut::new();
         payload
             .encode_with(
@@ -884,6 +883,19 @@ impl MpegTsMuxer {
             .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
                 frame!("mpegts.mux.vvc", pid).with_reason(e.diagnostic())
             })?;
+        let VideoFrameUnit::Vvc { unit: on_wire } = payload else {
+            unreachable!()
+        };
+        let bound =
+            self.vvc_clock
+                .bind_output(self.vvc_temporal.as_mut(), index, unit, on_wire, &out)?;
+        let position = self.vvc_clock.advance_clock(
+            bound.as_ref().unwrap_or(unit),
+            index,
+            dts_ns,
+            pts_ns,
+            self.config.base_timestamp_ticks,
+        )?;
         if !matches!(self.video, Some(VideoTrackState::Vvc { .. })) {
             self.bump_pmt();
         }
@@ -892,7 +904,7 @@ impl MpegTsMuxer {
             sent_suffix_aps,
             refresh: next_refresh,
         });
-        Ok((out, random_access, index))
+        Ok((out, random_access, position))
     }
 
     fn build_h264_au(

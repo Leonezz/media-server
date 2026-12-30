@@ -1617,6 +1617,165 @@ fn check_received_timing_error(damaged: &[u8], expected_pid: u16, reason: &str, 
     );
 }
 
+fn nal_hrd_pair(index: usize, segment: bool, excess: bool) -> Vec<VvcAccessUnit> {
+    use codec_vvc::access::{VvcHrdInput, VvcTypeIIBytes};
+
+    // The original Annex B samples arrive exactly at the AU 0 / AU 1
+    // deadline. Shorten the corresponding FD so that writing the missing
+    // AUD and new start codes will land exactly there or one byte beyond.
+    let (source, mut remove, mut lengths): (&[u8], usize, _) = match index {
+        0 => (
+            include_bytes!("../../../codec/vvc/tests/vtm-hrd-nal-au0-eq.vvc"),
+            7,
+            [505, 160],
+        ),
+        1 => (
+            include_bytes!("../../../codec/vvc/tests/vtm-hrd-nal-au1-eq.vvc"),
+            13,
+            [400, 279],
+        ),
+        _ => unreachable!(),
+    };
+    if segment {
+        // Repeated SPS (127 bytes) and PPS (15 bytes) each need a
+        // four-byte prefix in the second PES.
+        remove += 150;
+        lengths[1] -= 150;
+    }
+    let stream = VvcAnnexB::decode_exact(source).unwrap();
+    let fd = stream
+        .units()
+        .iter()
+        .filter(|u| u.nal.header().nal_unit_type == VvcNaluType::FdNut)
+        .nth(index)
+        .unwrap();
+    let end = fd.nal_range.end - 1;
+    let mut data = source.to_vec();
+    assert!(
+        data.drain(end - remove + usize::from(excess)..end)
+            .all(|b| b == 0xff)
+    );
+    let mut reader = VvcAccessUnitAssembler::default();
+    let mut units = Vec::new();
+    for item in VvcAnnexB::decode_exact(Bytes::from(data)).unwrap().units() {
+        units.extend(
+            reader
+                .push_input(VvcHrdInput::AnnexB(item.clone()), ())
+                .unwrap(),
+        );
+    }
+    units.extend(reader.finish().unwrap());
+    assert_eq!(units.len(), 2);
+    for (i, unit) in units.iter().enumerate() {
+        assert_eq!(
+            unit.type_ii_bytes(),
+            Some(VvcTypeIIBytes::AnnexB(
+                lengths[i] + u64::from(i == index && excess)
+            ))
+        );
+    }
+    units
+}
+
+fn check_nal_hrd_egress(index: usize, segment: bool) {
+    // At 288 kbit/s, the 1280/90000 s initial delay admits 512 bytes,
+    // followed by 180 more over the next three 600 Hz clock ticks.
+    let valid = nal_hrd_pair(index, segment, false);
+    let excess = nal_hrd_pair(index, segment, true);
+    for layout in [Some(plan(&[(BASE, 0, 0)])), None] {
+        let plan = MpegTsMuxPlan::try_new(config(), layout).unwrap();
+        let mut clean = plan.muxer();
+        let mut expected = BytesMut::new();
+        for (i, (unit, tick)) in valid.iter().zip([0, 450]).enumerate() {
+            if segment && i == 1 {
+                clean.mark_segment_boundary();
+            }
+            clean
+                .push_frame(&video(unit, tick, tick), &mut expected)
+                .unwrap();
+        }
+        assert_eq!(check_clock(&expected, 288_000, 2_700_000), 2);
+        let frames = demux(&expected);
+        let sizes = frames
+            .iter()
+            .filter_map(|f| Some(f.vvc_source.as_ref()?.nals.last()?.packet.end))
+            .collect::<Vec<_>>();
+        assert_eq!(sizes, [[512, 166], [407, 285]][index]);
+        // With the AUD already present the writer must neither insert
+        // a duplicate nor charge any transport or parameter bytes twice.
+        let mut replay = plan.muxer();
+        let mut recorded = BytesMut::new();
+        for (i, f) in frames
+            .iter()
+            .filter(|f| !f.is_synthesized_config)
+            .enumerate()
+        {
+            if segment && i == 1 {
+                replay.mark_segment_boundary();
+            }
+            replay.push_frame(&f.frame, &mut recorded).unwrap();
+        }
+        assert_eq!(recorded, expected);
+        let mut mux = plan.muxer();
+        let mut out = BytesMut::new();
+        for (i, (unit, tick)) in valid.iter().zip([0, 450]).enumerate() {
+            if segment && i == 1 {
+                mux.mark_segment_boundary();
+            }
+            if i == index {
+                let prefix = out.clone();
+                if i == 1 {
+                    // A segment boundary refreshes parameter sets. It does
+                    // not release the PES clock from the preceding BP.
+                    let drift = mux
+                        .push_frame(&video(unit, tick, tick + 7), &mut out)
+                        .unwrap_err();
+                    assert!(
+                        matches!(drift, MpegTsAdapterError::UnsupportedVvc {pid:BASE,reason} if reason.contains("VVC DTS")),
+                        "{drift:?}"
+                    );
+                    assert_eq!(out, prefix);
+                }
+                let frame = video(&excess[i], tick, tick);
+                let error = mux.push_frame(&frame, &mut out).unwrap_err();
+                assert_eq!(
+                    mux.video_rejection(&frame, &error),
+                    Some(mpegts_adapter::VideoRejection::Transport),
+                    "{error:?}"
+                );
+                assert!(
+                    matches!(
+                        error,
+                        MpegTsAdapterError::UnsupportedVvc {
+                            pid: BASE,
+                            reason: "VVC coded picture buffer underflow"
+                        }
+                    ),
+                    "{error:?}"
+                );
+                assert_eq!(out, prefix);
+            }
+            mux.push_frame(&video(unit, tick, tick), &mut out).unwrap();
+        }
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn nal_hrd_binds_the_first_au_to_the_emitted_annex_b_bytes() {
+    check_nal_hrd_egress(0, false);
+}
+
+#[test]
+fn nal_hrd_preserves_the_bp_when_an_aud_precedes_the_next_pt() {
+    check_nal_hrd_egress(1, false);
+}
+
+#[test]
+fn nal_hrd_counts_repeated_parameter_sets_across_a_segment_boundary() {
+    check_nal_hrd_egress(1, true);
+}
+
 #[test]
 fn vtm_nal_hrd_rate_and_cpb_are_checked_before_delivery() {
     check_hrd(MpegTsMuxer::new(config()).unwrap());
