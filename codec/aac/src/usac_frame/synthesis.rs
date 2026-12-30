@@ -7,7 +7,9 @@ use super::{
     extension::PreRoll,
     history::{ChannelState, Side},
 };
-use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType, StereoConfig};
+use crate::mpeg4_configuration::usac_specific_config::{
+    Element, ExtensionType, Mps212Config, StereoConfig, TemporalShaping,
+};
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
@@ -29,12 +31,48 @@ pub enum UnsupportedTool {
     SbrPatchCount { limit: usize },
 }
 
+/// Spatial configurations that need an additional signal path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum MpsLimit {
+    #[error("two SBR inputs")]
+    StereoSbr,
+    #[error("pseudo-L/R rotation")]
+    PseudoLr,
+    #[error("{0} residual bands")]
+    ResidualBands(u8),
+    #[error("inter-channel phase coding")]
+    Phase,
+    #[error("{0:?} temporal shaping")]
+    TemporalShaping(TemporalShaping),
+}
+
+impl MpsLimit {
+    fn for_config(mode: StereoConfig, spatial: &Mps212Config) -> Option<Self> {
+        if mode == StereoConfig::ResidualStereoSbr {
+            return Some(Self::StereoSbr);
+        }
+        if let Some(residual) = spatial.residual {
+            if residual.bs_pseudo_lr {
+                return Some(Self::PseudoLr);
+            }
+            if residual.bs_residual_bands != 0 {
+                return Some(Self::ResidualBands(residual.bs_residual_bands));
+            }
+        }
+        if spatial.bs_phase_coding {
+            return Some(Self::Phase);
+        }
+        (spatial.bs_temp_shape_config != TemporalShaping::Off)
+            .then_some(Self::TemporalShaping(spatial.bs_temp_shape_config))
+    }
+}
+
 /// A recognized coding choice. Damaged data and missing references are
 /// decode failures, never a reason to disable an otherwise usable track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum SynthesisLimit {
-    #[error("USAC stereo synthesis unavailable for {0:?}")]
-    Mps(StereoConfig),
+    #[error("USAC stereo configuration {mode:?} requires {tool}")]
+    Mps { mode: StereoConfig, tool: MpsLimit },
     #[error("USAC time-warped MDCT is unsupported")]
     TimeWarp,
     #[error("USAC extension {0:?} is unsupported")]
@@ -48,7 +86,22 @@ pub enum SynthesisLimit {
 impl Diagnostic for SynthesisLimit {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
-            Self::Mps(mode) => reason!("aac.usac.mps", index = u8::from(mode)),
+            Self::Mps { mode, tool } => {
+                let index = u8::from(mode);
+                match tool {
+                    MpsLimit::ResidualBands(bands) => {
+                        reason!("aac.usac.mps.residual", index, bands)
+                    }
+                    MpsLimit::PseudoLr => reason!("aac.usac.mps.pseudo_lr", index),
+                    MpsLimit::StereoSbr => reason!("aac.usac.mps.stereo_sbr", index),
+                    MpsLimit::Phase => reason!("aac.usac.mps.phase", index),
+                    MpsLimit::TemporalShaping(shape) => reason!(
+                        "aac.usac.mps.temporal_shaping",
+                        index,
+                        shape = u8::from(shape)
+                    ),
+                }
+            }
             Self::TimeWarp => reason!("aac.usac.time_warp"),
             Self::Extension(kind) => reason!("aac.usac.extension", kind = u32::from(kind)),
             Self::Layout => reason!("aac.usac.layout"),
@@ -78,10 +131,11 @@ impl UsacConfig {
             let channel = match element {
                 Element::Single(ch) => ch,
                 Element::Pair(pair) => {
-                    if let Some(mode) = pair.stereo_config_index
-                        && mode != StereoConfig::Regular
-                    {
-                        return Err(SynthesisLimit::Mps(mode));
+                    if let Some(spatial) = pair.mps212_config {
+                        let mode = pair.stereo_config_index.ok_or(SynthesisLimit::Layout)?;
+                        if let Some(tool) = MpsLimit::for_config(mode, &spatial) {
+                            return Err(SynthesisLimit::Mps { mode, tool });
+                        }
                     }
                     &pair.channel
                 }
@@ -235,23 +289,45 @@ impl UsacFrame {
             Some(self.bits.start)
         } else if self.end != FrameEnd::Aligned {
             Some(self.tail().start)
-        } else if has_previous {
-            None
         } else {
             self.elements.iter().find_map(|element| {
-                let FrameElement::Channel { core, .. } = element else {
+                let FrameElement::Channel { core, mps, .. } = element else {
                     return None;
                 };
-                core.element.needs_previous().then_some(core.bits.start)
+                if !has_previous && core.element.needs_previous() {
+                    return Some(core.bits.start);
+                }
+                mps.as_deref()
+                    .filter(|m| !m.resolved())
+                    .map(|m| m.bits.start)
             })
         }
     }
 
     pub(super) fn check_tools(&self, context: FrameContext<'_>) -> Result<(), SynthesisLimit> {
         for (index, element) in self.elements.iter().enumerate() {
-            let FrameElement::Channel { core, sbr, .. } = element else {
+            let FrameElement::Channel { core, sbr, mps } = element else {
                 continue;
             };
+            let slot = context
+                .config
+                .elements()
+                .get(index)
+                .ok_or(SynthesisLimit::Layout)?;
+            // Syntax recovery can discard just an invalid predictor.
+            // Rendering needs every row in the current frame to fit.
+            if let Some(data) = mps {
+                let Element::Pair(pair) = slot else {
+                    return Err(SynthesisLimit::Layout);
+                };
+                if !pair
+                    .mps212_config
+                    .as_ref()
+                    .is_some_and(|p| data.matches_config(p, context.config.frame_length()))
+                {
+                    return Err(SynthesisLimit::Layout);
+                }
+            }
             if let Some(prefix) = sbr
                 && let Some(tool) = prefix.unsupported_tool()
             {
@@ -325,6 +401,7 @@ impl UsacFrame {
                         Some(SecondChannel::Pending(CoreMode::LinearPrediction)) => {
                             check_lpd(None, Side::Second)?
                         }
+                        None if slot.core_channels() == 1 => {}
                         None => return Err(SynthesisLimit::Layout),
                     }
                 }

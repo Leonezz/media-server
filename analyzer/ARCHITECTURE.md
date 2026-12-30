@@ -1558,11 +1558,28 @@ predictors. Embedded pre-roll primes the entire signal path. Publish the
 new history only after all elements have rendered successfully.
 With an SBR output clock, every LFE advances its own QMF bank using only
 the low bands. An LFE carries no SBR data (ISO/IEC 23003-3:2020 §6.2.6).
-Use the core channel index for predictor history and PCM placement, even
-when the packet list omits preceding LFEs. The probe follows the configured
-clock even for LFE-only layouts and attributes those outputs to their core
-ranges. Reject MPEG Surround at binding. Check
-harmonic transposition and PVC mode on the actual frame, including any
+Keep core inputs separate from output positions. SBR packets and predictor
+history use the first output index of each analysis input, even when the
+packet list omits preceding LFEs. The probe follows the configured clock
+even for LFE-only layouts and attributes those outputs to their core ranges.
+
+For a USAC 2-1-2 pair, use the mono eSBR rows before QMF synthesis. Split
+the three lowest bands with the same 13-tap hybrid analysis used by PS.
+Read the six following low-band slots from the existing analysis delay.
+Maintain independent decorrelation, mixing and hybrid state per pair,
+then fold the 71 bins into two separate QMF synthesis banks. Use the
+28-band energy grid for all seven parameter resolutions. Share all-pass
+sections and matrix interpolation with LD-MPS while keeping the profile's
+own delays, normalization and startup rules. A variable grid ending
+early repeats its last controls through the remaining slots, advancing
+matrix smoothing without inventing a transmitted set. A single-core pair
+consumes one coded channel. A two-core pair with zero residual bands still commits
+both core histories. Mark the unused residual as unmapped. Both outputs
+share the downmix, SBR and spatial controls, including the immediate
+spatial predecessor. Reject nonzero residual bands, pseudo-L/R, stereo
+SBR in a spatial pair, phase coding and temporal shaping at binding.
+
+Check harmonic transposition and PVC mode on the actual frame, including any
 required pre-roll children. For conventional patches, the effective SBR
 info controls pre-processing even when the frequency header is inherited.
 Fit each channel's low-band power over the active grid up to the first

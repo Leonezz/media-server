@@ -24,7 +24,7 @@ use bytes::Bytes;
 use evidence::Capture;
 pub use evidence::{
     ChannelEvidence, CoreEvidence, DecodedFrame, FadeIn, FdEvidence, FdInput, FdOverlap,
-    LpdBlockEvidence, LpdEvidence, LpdInput, LpdKind,
+    LpdBlockEvidence, LpdEvidence, LpdInput, LpdKind, SpatialEvidence,
 };
 use spectrum::{Channel, Noise};
 use thiserror::Error;
@@ -116,7 +116,7 @@ struct History {
 #[derive(Default)]
 struct Signal {
     elements: Vec<ElementHistory>,
-    sbr: Vec<sbr::Channel>,
+    sbr: sbr::UsacState,
 }
 
 enum ElementHistory {
@@ -283,7 +283,7 @@ impl Decoder {
         let mut output = Output {
             signal: Signal {
                 elements: Vec::with_capacity(frame.elements.len()),
-                sbr: Vec::new(),
+                sbr: sbr::UsacState::default(),
             },
             next: 0,
             pcm: vec![0.; count * table.core_samples()],
@@ -309,9 +309,10 @@ impl Decoder {
                 capture.as_deref().map(|c| c.inputs_back),
             )?;
             if let Some(capture) = capture {
-                capture.sbr = rendered.evidence;
+                capture.sbr = rendered.sbr;
+                capture.spatial = rendered.spatial;
             }
-            output.signal.sbr = rendered.channels;
+            output.signal.sbr = rendered.state;
             output.pcm = rendered.pcm;
         }
         Ok(output)
@@ -392,10 +393,12 @@ impl Output {
                 .map(ChannelHistory::Lpd),
         };
         match &core.element {
-            CoreElement::Single(channel) => {
-                individual(channel, Side::First, Previous::single(prior)?)
-                    .map(ElementHistory::Single)
-            }
+            CoreElement::Single(channel)
+            | CoreElement::Pair {
+                first: channel,
+                second: None,
+            } => individual(channel, Side::First, Previous::single(prior)?)
+                .map(ElementHistory::Single),
             CoreElement::Lfe(fd) => {
                 let mut channel =
                     Channel::new(table, fd, None, Side::First, Previous::single(prior)?, bit)?;

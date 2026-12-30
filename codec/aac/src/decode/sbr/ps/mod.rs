@@ -139,7 +139,7 @@ impl State {
             self.previous = mix::remap(&self.previous, wide);
         }
         for (band, delay) in plan.iter().zip(&mut self.delays) {
-            if band.source >= upper {
+            if band.analysis.source >= upper {
                 *delay = Delay::default();
             }
         }
@@ -165,7 +165,7 @@ impl State {
             for t in range {
                 let mut energy = [0.; 34];
                 for (value, band) in mono.iter_mut().zip(plan) {
-                    *value = band.analyze(&self.past[t..t + 13]);
+                    *value = band.analysis.analyze(&self.past[t..t + 13]);
                     energy[band.parameter] += value.norm_sqr();
                 }
                 for (power, state) in energy.iter_mut().zip(&mut self.transients) {
@@ -183,8 +183,8 @@ impl State {
                         let coeff = self.previous[b][j] * (1. - fraction) + target[b][j] * fraction;
                         if band.conjugate { coeff.conj() } else { coeff }
                     });
-                    left[t][band.source] += h[0] * x + h[2] * y;
-                    right[t][band.source] += h[1] * x + h[3] * y;
+                    left[t][band.analysis.source] += h[0] * x + h[2] * y;
+                    right[t][band.analysis.source] += h[1] * x + h[3] * y;
                 }
             }
             self.previous = target;

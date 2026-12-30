@@ -67,7 +67,7 @@ pub use sbr::{
     SbrUpdate,
 };
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
-pub use synthesis::{SynthesisEntry, SynthesisLimit, SynthesisPriming, UnsupportedTool};
+pub use synthesis::{MpsLimit, SynthesisEntry, SynthesisLimit, SynthesisPriming, UnsupportedTool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placement {
@@ -236,10 +236,7 @@ impl UsacFrame {
                 } else {
                     None
                 };
-                let mps = if sbr.as_ref().and_then(|p| p.spectrum()).is_some()
-                    && let ChannelSlot::Pair(pair) = slot
-                    && let Some(config) = &pair.mps212_config
-                {
+                let mps = if let Some(config) = slot.mps(sbr.as_deref()) {
                     Some(b.scope(f.mps212_data, |b| {
                         Mps212Data::read(
                             b,

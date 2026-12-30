@@ -26,7 +26,7 @@ use grid::{EnvelopeCoding, Grid};
 pub use ps::{PsEnvelope, PsEvidence};
 pub use pvc::PvcModel;
 pub(super) use syntax::{read, read_low_delay};
-pub(super) use usac::render_usac;
+pub(super) use usac::{UsacState, render_usac};
 
 /// A seek needs an independent starting point. A continuous decoder can
 /// already render the LC core when the ASC specifies the output rate.
@@ -496,6 +496,33 @@ impl Channel {
         }
     }
 
+    fn finish(
+        &mut self,
+        old: Option<&Self>,
+        slots: usize,
+        evidence_inputs_back: Option<usize>,
+        evidence: &mut Vec<SbrEvidence>,
+    ) {
+        // PVC obtains target energies from the actual analysis samples.
+        if let Some(p) = &mut self.last {
+            if let Some(inputs_back) = evidence_inputs_back {
+                let prior = old.and_then(|c| c.last.as_ref()).map(|p| (p, inputs_back));
+                let input = match (&self.held, old.and_then(|c| c.held.as_ref())) {
+                    (None, _) => LowBandInput::Current,
+                    (Some(_), None) => LowBandInput::StartupSilence,
+                    (Some(_), Some(held)) => LowBandInput::Delayed(WindowInput {
+                        bits: held.bits.clone(),
+                        inputs_back,
+                    }),
+                };
+                evidence.push(p.evidence(slots, prior, input));
+            }
+            // Only quantized levels and the grouped PVC history are
+            // predictors. Release per-bin targets before retaining the AU.
+            p.energy.clear();
+        }
+    }
+
     pub(super) fn downmix(
         previous: Option<&Self>,
         packet: Packet,
@@ -527,6 +554,26 @@ pub(super) struct Output {
     pub channels: Vec<Channel>,
     pub evidence: Vec<SbrEvidence>,
     pub pcm: Vec<f32>,
+}
+
+impl Output {
+    fn new(channels: usize, samples: usize) -> Self {
+        Self {
+            channels: Vec::with_capacity(channels),
+            evidence: Vec::new(),
+            pcm: vec![0.; samples],
+        }
+    }
+
+    fn write(&mut self, index: usize, width: usize, samples: Vec<f32>) -> Result<(), NonFinite> {
+        for (j, sample) in samples.into_iter().enumerate() {
+            if !sample.is_finite() {
+                return Err(NonFinite(index));
+            }
+            self.pcm[j * width + index] = sample;
+        }
+        Ok(())
+    }
 }
 
 /// Match the transmitted packets to PCM channels. LFE, an absent FIL and
@@ -653,42 +700,13 @@ impl Synthesis {
         let stereo = !matches!(mode, ChannelMode::Elements);
         let width = if stereo { 2 } else { channels };
         let slots = bank.slots(core.len() / channels);
-        let mut output = Output {
-            channels: Vec::with_capacity(channels),
-            evidence: Vec::new(),
-            pcm: vec![0.; slots * width * if full_width { 64 } else { 32 }],
-        };
+        let mut output = Output::new(channels, slots * width * if full_width { 64 } else { 32 });
         for (i, packet) in channel_packets(packets, channels).enumerate() {
             let old = previous.get(i);
             let mut next = Channel::stage(old, packet, ps_active);
             let rows = next.subbands(old, core, channels, i, bank, frame_index);
-            // PVC obtains target energies from the actual analysis samples.
-            if let Some(p) = &mut next.last {
-                if let Some(inputs_back) = evidence_inputs_back {
-                    let prior = old.and_then(|c| c.last.as_ref()).map(|p| (p, inputs_back));
-                    let input = match (&next.held, old.and_then(|c| c.held.as_ref())) {
-                        (None, _) => LowBandInput::Current,
-                        (Some(_), None) => LowBandInput::StartupSilence,
-                        (Some(_), Some(held)) => LowBandInput::Delayed(WindowInput {
-                            bits: held.bits.clone(),
-                            inputs_back,
-                        }),
-                    };
-                    output.evidence.push(p.evidence(slots, prior, input));
-                }
-                // Only quantized levels and the grouped PVC history are
-                // predictors. Release per-bin targets before retaining the AU.
-                p.energy.clear();
-            }
-            let mut write = |index: usize, samples: Vec<f32>| {
-                for (j, sample) in samples.into_iter().enumerate() {
-                    if !sample.is_finite() {
-                        return Err(NonFinite(index));
-                    }
-                    output.pcm[j * width + index] = sample;
-                }
-                Ok(())
-            };
+            next.finish(old, slots, evidence_inputs_back, &mut output.evidence);
+            let mut write = |index, samples| output.write(index, width, samples);
             if stereo {
                 let state = next.stereo.get_or_insert_default();
                 if let Some((ps, upper)) = next

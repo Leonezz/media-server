@@ -89,14 +89,15 @@ pub(super) fn reconstruct(
     if let Some(window) = &tools.window {
         let max_sfb = left.info.max_sfb.max(right.info.max_sfb);
         match &window.mask {
-            StereoMask::None => {}
+            // ISO/IEC 23003-3:2020 Table 122 and §7.7.2.3.4. Code 3
+            // disables M/S, but only stereoConfigIndex 0 transmits
+            // prediction data and performs the complex upmix.
+            StereoMask::None | StereoMask::Complex(None) => {}
             StereoMask::All => mid_side(left, right, max_sfb, None),
             StereoMask::PerBand(mask) => mid_side(left, right, max_sfb, Some(mask)),
             StereoMask::Complex(Some(data)) => {
                 prediction = predict(left, right, data, max_sfb, previous, bit)?;
             }
-            // Prediction data is omitted only for MPS stereo modes.
-            StereoMask::Complex(None) => return Err(DecodeError::Layout),
         }
     }
     if on_lr {

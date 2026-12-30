@@ -2,14 +2,13 @@
 //! One coded ELD channel feeds two independent synthesis banks. No
 //! hybrid delay is inserted between the QMF input and the OTT matrix.
 mod decor;
-mod matrix;
 
+use super::mps::{Mixer, Mixing, downmix_gain, periods};
 use super::{DecodeError, ExtensionPayload, SynthesisMode, qmf, spatial};
 use crate::{
     mpeg4_configuration::eld_specific_config::SpatialResolution, raw_data_block::low_delay::Spatial,
 };
 use decor::Decorrelator;
-use matrix::Mixer;
 use spatial::{DataMode, Smoothing};
 use std::ops::Range;
 use yams_diagnostics::{Diagnostic, Reason, reason};
@@ -192,7 +191,7 @@ impl<'a> Plan<'a> {
                 analysis: qmf::Analysis::default(),
                 synthesis: Default::default(),
                 decorrelator: Decorrelator::new(self.width),
-                mixer: Mixer::new(self.config.resolution.bands()),
+                mixer: Mixer::new(self.config.resolution.bands(), Mixing::LowDelay),
             });
         let mut left = match source {
             Downmix::Core(input) => filters.analysis.downmix(input, self.width),
@@ -203,27 +202,18 @@ impl<'a> Plan<'a> {
         }
         let mut right = vec![qmf::SILENCE; left.len()];
         let stereo = &self.config.stereo;
-        let gain = match stereo.bs_fixed_gain_dmx {
-            7 => 4.,
-            index => (f64::from(index) / 4.).exp2(),
-        };
-        let mut start = 0;
+        let gain = downmix_gain(stereo.bs_fixed_gain_dmx);
         let mixer = &mut filters.mixer;
-        for (i, params) in self.sets.iter().enumerate() {
-            let period = params.end - start;
+        for (i, range) in periods(self.sets.iter().map(|p| p.end), left.len()) {
+            let params = &self.sets[i];
+            let start = range.start;
+            let period = range.len();
             mixer.prepare(params.cld, params.icc, params.smoothing, period);
-            // A variable final position can precede the last slot. Hold
-            // the last target matrix for the remaining time.
-            let end = if i + 1 == self.sets.len() {
-                left.len()
-            } else {
-                params.end
-            };
-            for t in start..end {
+            for t in range {
                 let diffuse = filters
                     .decorrelator
                     .apply(&left[t], stereo.bs_decorr_config);
-                let alpha = ((t + 1 - start) as f64 / period as f64).min(1.);
+                let alpha = (t + 1 - start) as f64 / period as f64;
                 for (b, range) in bands(self.config.resolution, self.width).enumerate() {
                     let m = mixer.previous[b].toward(mixer.target[b], alpha);
                     for k in range {
@@ -234,7 +224,6 @@ impl<'a> Plan<'a> {
                     }
                 }
             }
-            start = end;
         }
         let mut pcm = vec![0.; 2 * self.width * left.len()];
         for (i, rows) in [left, right].into_iter().enumerate() {

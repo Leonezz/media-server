@@ -397,12 +397,12 @@ impl ChannelPrefix {
 
 impl FrameElement {
     fn matches_slot(&self, slot: &Element) -> bool {
-        let (core, sbr) = match self {
+        let (core, sbr, mps) = match self {
             Self::Extension(ext) => {
                 return matches!(slot, Element::Extension(e)
                 if e.usac_ext_element_type == ext.kind);
             }
-            Self::Channel { core, sbr, .. } => (core, sbr),
+            Self::Channel { core, sbr, mps } => (core, sbr, mps),
         };
         if !core.element.tools_match_modes() {
             return false;
@@ -417,8 +417,13 @@ impl FrameElement {
             }
             _ => return false,
         };
-        sbr.as_ref()
-            .is_none_or(|previous| Some(previous.slot) == channel.sbr())
+        let expected = if core.element.is_complete() {
+            channel.sbr()
+        } else {
+            None
+        };
+        sbr.as_ref().map(|p| p.slot) == expected
+            && channel.mps(sbr.as_deref()).is_some() == mps.is_some()
     }
 }
 
