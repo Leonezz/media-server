@@ -738,6 +738,69 @@ fn mixed_strps_reject_actual_affine_without_relying_on_picture_hashes() {
     }
 }
 
+// VTM 24.0 low-delay P, synthetic 128x96, QP 27, RPR order 0,2,0,0,
+// ALF, CCALF, affine and SbTMVP off. POC 1 is cropped to 86x64.
+const RPR_CIIP_P: &[u8] = include_bytes!("vtm-rpr-ciip-p.vvc");
+
+#[test]
+fn mixed_strps_combine_planar_with_the_selected_scaled_or_native_slot() {
+    let pictures = reference_output(
+        RPR_CIIP_P,
+        4,
+        "3791d46e7174a59c7d0ee5442fe5047e5df97cd7d96c1951598707c83bb29560",
+    );
+    // DecoderApp CiipFlag=1. On POC 2 merge indices 0 and 2 select
+    // different reference sizes, both with residuals on all three planes.
+    for (p, x, y, slot, source, mv) in [
+        (1, 0, 0, 0, 0, [0, 0]),
+        (2, 80, 0, 0, 1, [768, 832]),
+        (2, 72, 16, 1, 0, [0, 0]),
+    ] {
+        let cu = pictures[p].block_map().unwrap().at(x, y).unwrap();
+        assert!(cu.merge && !cu.skip);
+        assert_eq!(cu.hpel_if_idx, None);
+        assert_motion(&pictures[p], (x, y), slot, source, mv);
+    }
+    assert_motion(&pictures[3], (0, 0), 0, 2, [64, 0]);
+}
+
+#[test]
+fn mixed_strps_reject_ciip_with_wpp_and_recover_without_picture_hashes() {
+    // Re-encoding with --WaveFrontSynchro=1 changes only this SPS bit.
+    let mut wpp = RPR_CIIP_P.to_vec();
+    wpp[16] ^= 0x08;
+    let bad = blocks::without_suffix_sei_from(&wpp, 0);
+    assert!(
+        bad[1]
+            .config()
+            .sequence()
+            .prefix
+            .sample_format
+            .unwrap()
+            .sps_entropy_coding_sync_enabled_flag
+    );
+    let good = blocks::without_suffix_sei_from(RPR_CIIP_P, 0);
+    let mut decoder = Decoder::with_block_maps(128 * 1024);
+    decoder.decode(&bad[0]).unwrap().unwrap();
+    assert!(matches!(
+        decoder.decode(&bad[1]),
+        Err(DecodeError::Unsupported(
+            "RPR subblock, geometric or combined prediction"
+        ))
+    ));
+    assert!(matches!(
+        decoder.decode(&bad[2]),
+        Err(DecodeError::MissingReference)
+    ));
+    for au in &good[..3] {
+        decoder.decode_without_block_map(au).unwrap().unwrap();
+    }
+    assert_eq!(
+        native_sha256(&decoder.decode(&good[3]).unwrap().unwrap()),
+        "36b4b3debfc5b5b243e94aa7e366e4739594a87206e5ba2c5055496e5902a9ef"
+    );
+}
+
 #[test]
 fn stream_preflight_checks_only_active_resampled_references() {
     let native = assemble(include_bytes!("vtm-cu-rows.vvc"));

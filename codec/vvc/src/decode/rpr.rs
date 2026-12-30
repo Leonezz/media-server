@@ -12,6 +12,7 @@ use crate::{
     output::{VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences},
 };
 use oxideav_h266::{
+    coding_tree::TreeType,
     ctu::{CtuCu, CtuWalker},
     inter::{ExplicitWpTables, MotionVector, MvField},
     leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
@@ -79,6 +80,7 @@ pub(super) struct Sampler<'a> {
     prof_disabled: bool,
     col_slot: Option<(usize, usize)>,
     single_region: bool,
+    strp_ciip: bool,
     mixed_prediction_lists: bool,
     chroma_qps: Vec<Vec<i32>>,
     lmcs: Option<Mapping>,
@@ -100,6 +102,7 @@ impl<'a> Sampler<'a> {
         ph: &PictureHeader,
         aps: ResidualAps<'a>,
     ) -> Result<Self> {
+        const MAX_STRP_CIIP_BIT_DEPTH: u32 = 12;
         let config = au.config();
         let seq = config.sequence();
         let sh = walker.slice_header();
@@ -157,6 +160,14 @@ impl<'a> Sampler<'a> {
             prof_disabled: ph.ph_prof_disabled_flag,
             col_slot,
             mixed_prediction_lists,
+            // §§8.5.6.1 and 8.5.6.7. Regular P merge keeps its native
+            // prediction or replaces only the selected scaled slot.
+            // Both paths combine Planar before adding the residual.
+            strp_ciip: seq.sps_ciip_enabled_flag
+                && weights.is_none()
+                && !sps.sps_entropy_coding_sync_enabled_flag
+                && sps.bit_depth_y() <= MAX_STRP_CIIP_BIT_DEPTH
+                && super::resampled_p_strps(au, refs),
             single_region: au.slices().len() == 1
                 && config.picture().tile_count() == 1
                 && seq.subpictures.is_none(),
@@ -345,6 +356,7 @@ impl<'a> Sampler<'a> {
             || inter.merge_data.merge_subblock_flag
             || inter.non_merge.inter_affine_flag
             || (inter.merge_data.ciip_flag
+                && !(self.strp_ciip && info.tree == TreeType::SingleTree)
                 && refs
                     .lists
                     .iter()

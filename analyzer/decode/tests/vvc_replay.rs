@@ -692,6 +692,43 @@ fn rpr_with_prof_replays_both_slots_after_an_unsupported_affine_picture() {
 }
 
 #[test]
+fn rpr_with_ciip_replays_the_scaled_and_native_merge_sources() {
+    use analyzer_core::ReferenceSource;
+    use analyzer_playback::model::SpatialMotion;
+
+    let data = include_bytes!("../../../codec/vvc/tests/vtm-rpr-ciip-p.vvc");
+    let session = open("rpr-ciip.vvc", data.to_vec());
+    let frames = assemblies(&session).unwrap().frames();
+    let expected = sequential(data);
+    let mut cursor = playback().video();
+    for i in [3, 1, 2, 3, 0, 2] {
+        let DecodeState::Ready(image) = select(&mut cursor, &session, i) else {
+            panic!("picture {i}");
+        };
+        assert_eq!(image.planes, expected[i]);
+        assert_eq!(image.planes, ready(&mut playback().video(), &session, i));
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        if i == 2 {
+            let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+            for (x, y, slot, poc, dx, dy) in [(80, 0, 0, 1, 768, 832), (72, 16, 1, 0, 0, 0)] {
+                let block = units
+                    .visible()
+                    .find(|cu| (cu.coded_rect.x, cu.coded_rect.y) == (x, y))
+                    .unwrap();
+                let SpatialMotion::Translational([Some(mv), None]) = block.motion else {
+                    panic!("missing prediction at ({x},{y})");
+                };
+                assert_eq!((mv.slot, mv.poc, mv.dx_16, mv.dy_16), (slot, poc, dx, dy));
+                assert_eq!(
+                    mv.source,
+                    ReferenceSource::Coded(frames[poc as usize].record)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn long_term_reference_survives_a_matching_lsb_and_reverse_seek() {
     use analyzer_core::ReferenceSource;
     use analyzer_playback::model::SpatialMotion;
