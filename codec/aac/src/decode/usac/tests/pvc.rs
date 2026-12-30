@@ -267,6 +267,85 @@ fn pvc_low_power_restarts_after_a_crossover_change_or_conventional_sbr() {
     assert_ne!(back, targets(&[BASE, START_AT_FIVE], START_AT_FIVE));
 }
 
+const EXTENDED: &[u8] = &[0x80, 0, 0x04, 0x16, 0x30, 0, 0x09, 0x90, 0x2c, 0];
+const RESUME: &[u8] = &[0, 0, 0x02, 0x82, 0xa0, 0, 0x02, 0x26, 0x0a, 0];
+
+#[test]
+fn a_variable_pvc_tail_uses_new_predictions_and_previous_controls() {
+    // The first frame ends at 19. ID 17 is already active at zero,
+    // but the last noise floor from ID 19 covers the first three slots.
+    for (config, rate) in [(TWO, 2), (FRACTIONAL, 2), (FOUR, 4)] {
+        let mut d = decoder(config);
+        let first = d.decode(Bytes::from_static(EXTENDED)).unwrap();
+        let prior = &first.sbr[0];
+        assert!(prior.pvc_overlap.is_none());
+        assert_eq!(prior.envelopes.last().unwrap().slots.end, 16 * rate);
+        let next = d.decode(Bytes::from_static(RESUME)).unwrap();
+        let current = &next.sbr[0];
+        let lead = current.pvc_overlap.as_ref().unwrap();
+        assert_eq!(lead.slots, 3 * rate);
+        assert_eq!(lead.input.inputs_back, 1);
+        assert_eq!(lead.input.bits, prior.bits);
+        assert_eq!(current.envelopes.len(), 16);
+        for (i, row) in current.envelopes.iter().enumerate() {
+            assert_eq!(row.slots, i * rate..(i + 1) * rate);
+            assert!(matches!(row.source, EnvelopeSource::Pvc { id: 17, .. }));
+            let noise = match i {
+                0..=2 => 0.03125,
+                3..=9 => 1.,
+                _ => 0.0625,
+            };
+            assert_eq!(row.noise, [noise; 4]);
+        }
+        d.reset();
+        assert!(matches!(
+            d.decode_pcm(Bytes::from_static(RESUME)),
+            Err(DecodeError::MissingHistory { .. })
+        ));
+        assert_eq!(decode(&mut d, EXTENDED), first.pcm);
+        // Reject a FIXFIX frame before changing any of the held samples.
+        assert!(matches!(
+            d.decode_pcm(Bytes::from_static(&[
+                0, 0, 0x02, 0, 0, 0, 0x3c, 0, 0x03, 0x80
+            ])),
+            Err(DecodeError::Syntax(_))
+        ));
+        assert_eq!(decode(&mut d, RESUME), next.pcm);
+        let last = d
+            .decode(Bytes::from_static(&[0, 0, 0, 0, 0, 0x08, 0xac, 0]))
+            .unwrap();
+        assert!(last.sbr[0].pvc_overlap.is_none());
+    }
+}
+
+#[test]
+fn pvc_tones_can_start_in_the_pending_rows_of_the_next_frame() {
+    // FDK AAC 2.0.3 checkpoints for positions 18 and 19. Both transmit
+    // the same flags and finish at 19, only 18 falls inside the tail.
+    const LATE_START: &[u8] = &[
+        0x80, 0, 0x04, 0x16, 0x30, 0, 0x09, 0x90, 0x2c, 0x72, 0, 0x72,
+    ];
+    const AT_END: &[u8] = &[
+        0x80, 0, 0x04, 0x16, 0x30, 0, 0x09, 0x90, 0x2c, 0x72, 0, 0x73,
+    ];
+    for (config, rate, at, active, absent) in [
+        (TWO, 2, 635, -45, 6),
+        (FRACTIONAL, 2, 635, -45, 6),
+        (FOUR, 4, 901, -37, 5),
+    ] {
+        let mut a = decoder(config);
+        let mut b = decoder(config);
+        assert_eq!(decode(&mut a, LATE_START), decode(&mut b, AT_END));
+        let started = decode(&mut a, RESUME);
+        let quiet = decode(&mut b, RESUME);
+        let onset = 2 * rate * 64;
+        assert_eq!(started[..onset], quiet[..onset]);
+        assert_ne!(started[onset..onset + 64], quiet[onset..onset + 64]);
+        check(started[at], active);
+        check(quiet[at], absent);
+    }
+}
+
 #[test]
 fn pvc_entering_after_an_adjusted_tail_observes_absolute_tone_slots() {
     const LEAD: &[u8] = &[0x80, 0, 0, 0x05, 0xc0, 0, 0x70, 0, 0x07, 0];

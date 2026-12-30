@@ -6,7 +6,6 @@ use analyzer_playback::{
     AudioWindowKind, AudioWindowValues, ChannelLayout,
 };
 use codec_aac::decode::{EnvelopeSource, SbrEvidence, SbrHeaderSource, WindowInput, WindowSpan};
-use std::ops::Range;
 
 use crate::{audio::Access, errors::AudioIssue};
 
@@ -118,7 +117,7 @@ impl<'a> RenderedPcm<'a> {
         &self,
         regions: &mut Vec<AudioRegion>,
         packets: Vec<SbrEvidence>,
-        origins: impl Fn(Range<usize>) -> Result<Vec<AudioOrigin>, AudioIssue>,
+        origins: impl Fn(WindowInput) -> Result<Vec<AudioOrigin>, AudioIssue>,
         output: impl Fn(usize) -> AudioChannels,
     ) -> Result<(), AudioIssue> {
         let n = self.samples_per_channel();
@@ -134,6 +133,20 @@ impl<'a> RenderedPcm<'a> {
             return Err(AudioIssue::InvalidUnit);
         }
         let slot = n / slots;
+        let current = |bits| {
+            origins(WindowInput {
+                inputs_back: 0,
+                bits,
+            })
+        };
+        let harmonic_flags = |harmonic: &[bool]| {
+            plot(
+                "Harmonic addition",
+                "High band",
+                "flag",
+                harmonic.iter().map(|&x| f32::from(u8::from(x))).collect(),
+            )
+        };
         let interval =
             |slots: &std::ops::Range<usize>| (slots.start * slot).min(n)..(slots.end * slot).min(n);
         // A coupled element shares the grid and inverse filtering. Harmonics
@@ -206,8 +219,8 @@ impl<'a> RenderedPcm<'a> {
                 sample_codes: None,
                 channels,
                 label: format!("SBR · {speaker}"),
-                samples: 0..n,
-                sources: origins(ext.bits.clone())?,
+                samples: ext.pvc_overlap.as_ref().map_or(0, |o| o.slots * slot)..n,
+                sources: current(ext.bits.clone())?,
                 fields,
                 series: vec![
                     edges("High-resolution grid", "High band edge", &ext.high_bands),
@@ -228,23 +241,37 @@ impl<'a> RenderedPcm<'a> {
         for ext in packets {
             let channel = usize::from(ext.channel);
             let speaker = core.label(channel);
-            let extension_sources = origins(ext.bits)?;
+            let extension_sources = current(ext.bits)?;
+            // An overlap combines this frame's ID and energy with the
+            // preceding frame's last noise floor, tone flags and grid.
+            let previous = if let Some(o) = &ext.pvc_overlap {
+                let sources = origins(o.input.clone())?;
+                regions.push(AudioRegion {
+                    sample_codes: None,
+                    channels: output(channel),
+                    label: format!("SBR PVC overlap · {speaker}"),
+                    samples: 0..o.slots * slot,
+                    sources: sources.clone(),
+                    fields: vec![("Controls", "Previous SBR frame".into())],
+                    series: vec![
+                        edges("High-resolution grid", "High band edge", &o.high_bands),
+                        edges("Low-resolution grid", "Low band edge", &o.low_bands),
+                        edges("Noise grid", "Noise band edge", &o.noise_bands),
+                        harmonic_flags(&o.harmonic),
+                    ],
+                });
+                Some((o, sources))
+            } else {
+                None
+            };
             regions.push(AudioRegion {
                 sample_codes: None,
                 channels: output(channel),
                 label: format!("SBR harmonics · {speaker}"),
-                samples: 0..n,
+                samples: ext.pvc_overlap.as_ref().map_or(0, |o| o.slots * slot)..n,
                 sources: extension_sources.clone(),
                 fields: Vec::new(),
-                series: vec![plot(
-                    "Harmonic addition",
-                    "High band",
-                    "flag",
-                    ext.harmonic
-                        .into_iter()
-                        .map(|x| f32::from(u8::from(x)))
-                        .collect(),
-                )],
+                series: vec![harmonic_flags(&ext.harmonic)],
             });
             let mut bins = Vec::new();
             for (i, e) in ext.envelopes.into_iter().enumerate() {
@@ -253,6 +280,7 @@ impl<'a> RenderedPcm<'a> {
                     continue;
                 }
                 let mut fields = vec![("QMF slots", format!("{}..{}", e.slots.start, e.slots.end))];
+                let mut sources = extension_sources.clone();
                 let (bands, axis) = match e.source {
                     EnvelopeSource::Bands {
                         high_resolution,
@@ -280,9 +308,19 @@ impl<'a> RenderedPcm<'a> {
                             ("pvcID", id.to_string()),
                             ("Smoothing slots", smoothing_slots.to_string()),
                         ]);
-                        if bins.is_empty() {
-                            let end = *ext.high_bands.last().ok_or(AudioIssue::Configuration)?;
-                            bins.extend(ext.kx..=end);
+                        let grid = match &previous {
+                            Some((o, prior)) if e.slots.start < o.slots => {
+                                fields.push(("Noise and tones", "Previous SBR frame".into()));
+                                sources.extend_from_slice(prior);
+                                &o.high_bands
+                            }
+                            _ => &ext.high_bands,
+                        };
+                        if bins.first() != grid.first() || bins.last() != grid.last() {
+                            let start = *grid.first().ok_or(AudioIssue::Configuration)?;
+                            let end = *grid.last().ok_or(AudioIssue::Configuration)?;
+                            bins.clear();
+                            bins.extend(start..=end);
                         }
                         (&bins, "QMF band")
                     }
@@ -296,7 +334,7 @@ impl<'a> RenderedPcm<'a> {
                     channels: output(usize::from(ext.channel)),
                     label: format!("SBR {i} · {speaker}"),
                     samples,
-                    sources: extension_sources.clone(),
+                    sources,
                     fields,
                     series: vec![
                         plot("Envelope energy", axis, "energy", e.energy),
@@ -307,7 +345,7 @@ impl<'a> RenderedPcm<'a> {
                 });
             }
             if let Some(ps) = ext.ps {
-                let sources = origins(ps.bits)?;
+                let sources = current(ps.bits)?;
                 for (i, e) in ps.envelopes.into_iter().enumerate() {
                     let samples = interval(&e.slots);
                     if samples.is_empty() {

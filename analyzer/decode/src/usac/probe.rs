@@ -46,7 +46,7 @@ pub(super) fn build(
                 inputs_back: 0,
                 bits,
             };
-            let mut sources = Vec::with_capacity(2);
+            let mut sources = Vec::with_capacity(2 + usize::from(packet.pvc_overlap.is_some()));
             match ch.core_input {
                 CoreInput::Current => sources.push(current(ch.bits.clone())),
                 CoreInput::StartupSilence => timing = Some("Startup silence"),
@@ -58,6 +58,9 @@ pub(super) fn build(
                     });
                     sources.push(input);
                 }
+            }
+            if let Some(overlap) = &packet.pvc_overlap {
+                sources.push(overlap.input.clone());
             }
             sources.push(current(packet.bits.clone()));
             inputs.push(sources);
@@ -119,9 +122,9 @@ pub(super) fn build(
     }
     let mut fields = vec![("Core channels", layout.len().to_string())];
     let synthesis = if extended {
-        let origins = |bits| access.origins(bits);
+        let origins = |input| input_origins(access, input);
         rendered.append_sbr(&mut regions, sbr, origins, AudioChannels::Output)?;
-        rendered.append_pcm(&mut regions, &inputs, |input| input_origins(access, input))?;
+        rendered.append_pcm(&mut regions, &inputs, origins)?;
         fields.push(("Core samples", core_samples.to_string()));
         fields.push(("Output samples", n.to_string()));
         fields.push(("Sampling rate", format!("{rate} Hz")));

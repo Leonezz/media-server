@@ -46,10 +46,11 @@ impl From<FrameClass> for u8 {
 #[derive(Clone, Copy)]
 pub(crate) enum GridFormat {
     #[cfg(feature = "decode")]
-    Aac {
-        slots: u8,
+    Aac { slots: u8 },
+    Usac {
+        /// Trailing offset of a preceding grid when continuity is known.
+        previous_end: Option<u8>,
     },
-    Usac,
 }
 
 impl EnvelopeGrid {
@@ -222,14 +223,27 @@ impl EnvelopeGrid {
         format: GridFormat,
     ) -> Result<Self, R::Error> {
         let f = &Self::F;
-        let (slots, max_fixed) = match format {
+        let (slots, max_fixed, previous_end) = match format {
             #[cfg(feature = "decode")]
-            GridFormat::Aac { slots } => (slots, MAX_AAC_FIXED),
-            GridFormat::Usac => (USAC_SLOTS, MAX_FIXED),
+            GridFormat::Aac { slots } => (slots, MAX_AAC_FIXED, None),
+            GridFormat::Usac { previous_end } => (USAC_SLOTS, MAX_FIXED, previous_end),
         };
         let raw = r.number(b, f.bs_frame_class, 2)?;
         let class = FrameClass::try_from(raw)
             .map_err(|_| r.invalid(b, f.bs_frame_class, 2, raw, "invalid SBR frame class"))?;
+        // ISO/IEC 14496-26:2010 §7.17.1.2.1.3. A fixed leading
+        // border already commits to offset zero at the class field.
+        if matches!(class, FrameClass::FixFix | FrameClass::FixVar)
+            && previous_end.is_some_and(|end| end != 0)
+        {
+            return Err(r.invalid(
+                b,
+                f.bs_frame_class,
+                2,
+                raw,
+                "fixed SBR start overlaps the preceding frame",
+            ));
+        }
         let mut grid = Self {
             slots,
             bs_frame_class: class,
@@ -248,7 +262,7 @@ impl EnvelopeGrid {
             grid.bs_num_env = Some(exponent);
             grid.bs_freq_res[..1 << exponent].fill(r.flag(b, f.bs_freq_res)?);
         } else {
-            grid.read_variable(b, r)?;
+            grid.read_variable(b, r, previous_end)?;
         }
         Ok(grid)
     }
@@ -257,11 +271,24 @@ impl EnvelopeGrid {
         &mut self,
         b: &mut impl BitCursor,
         r: &mut R,
+        previous_end: Option<u8>,
     ) -> Result<(), R::Error> {
         let f = &Self::F;
         let lead = matches!(self.bs_frame_class, FrameClass::VarFix | FrameClass::VarVar);
         let trail = matches!(self.bs_frame_class, FrameClass::FixVar | FrameClass::VarVar);
-        self.bs_var_bord_0 = lead.then(|| r.number(b, f.bs_var_bord_0, 2)).transpose()?;
+        if lead {
+            let offset = r.number(b, f.bs_var_bord_0, 2)?;
+            if previous_end.is_some_and(|end| offset != end) {
+                return Err(r.invalid(
+                    b,
+                    f.bs_var_bord_0,
+                    2,
+                    offset,
+                    "SBR start does not match the preceding frame",
+                ));
+            }
+            self.bs_var_bord_0 = Some(offset);
+        }
         self.bs_var_bord_1 = trail.then(|| r.number(b, f.bs_var_bord_1, 2)).transpose()?;
         self.bs_num_rel_0 = lead.then(|| r.number(b, f.bs_num_rel_0, 2)).transpose()?;
         self.bs_num_rel_1 = trail.then(|| r.number(b, f.bs_num_rel_1, 2)).transpose()?;

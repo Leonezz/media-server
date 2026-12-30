@@ -319,7 +319,7 @@ impl Decoder {
                 frame,
                 &previous.sbr,
                 &output.pcm,
-                capture.is_some(),
+                capture.as_deref().map(|c| c.inputs_back),
             )?;
             if let Some(capture) = capture {
                 capture.sbr = rendered.evidence;

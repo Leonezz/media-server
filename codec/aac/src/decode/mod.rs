@@ -41,7 +41,7 @@ pub use ld_mps::{SpatialError, SpatialReconstruction};
 pub use prediction::PredictionSource;
 pub use sbr::{
     Envelope, EnvelopeSource, LowDelayGrid, PendingSbr, PsEnvelope, PsEvidence, PvcModel,
-    SbrEvidence, SbrHeaderSource, SbrStartup,
+    PvcOverlap, SbrEvidence, SbrHeaderSource, SbrStartup,
 };
 pub use syntax::{
     CouplingEvidence, CouplingPoint, CouplingTarget, ExtensionPayload, ExtensionType,
@@ -629,7 +629,7 @@ impl Decoder {
             let source = if self.config.has_sbr() {
                 let [packet] = <[_; 1]>::try_from(packets).map_err(|_| SpatialError::Downmix)?;
                 if evidence {
-                    sbr.push(packet.evidence(qmf::Bank::Spatial.slots(pcm.len())));
+                    sbr.push(packet.evidence(qmf::Bank::Spatial.slots(pcm.len()), None));
                 }
                 let (channel, rows) =
                     sbr::Channel::downmix(self.sbr.first(), packet, &pcm, self.frame_index);

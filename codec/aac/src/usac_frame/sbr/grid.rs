@@ -199,7 +199,14 @@ impl SbrTiming {
                     let start = previous.and_then(|p| p.grid).map(|grid| grid.overhang);
                     PvcGrid::read(b, start).map(SbrGrid::Pvc)
                 } else {
-                    EnvelopeGrid::read(b, &mut Usac, GridFormat::Usac).map(SbrGrid::Envelope)
+                    // A PVC frame can leave up to three transposed slots.
+                    // The ordinary grid must resume at its trailing border.
+                    let previous_end = previous
+                        .and_then(|p| p.grid)
+                        .filter(|g| matches!(g.envelope, LastEnvelope::Pvc(_)))
+                        .map(|g| g.overhang);
+                    EnvelopeGrid::read(b, &mut Usac, GridFormat::Usac { previous_end })
+                        .map(SbrGrid::Envelope)
                 }
             })?);
         }

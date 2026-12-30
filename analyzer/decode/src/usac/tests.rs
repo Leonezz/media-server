@@ -887,63 +887,181 @@ fn active_pvc_mode_uses_the_in_band_frequency_table() {
 }
 
 #[test]
-fn active_sbr_tools_report_a_sample_limit_and_keep_the_selected_syntax() {
-    for (asc, sample, path, bit, tool) in [
-        (
-            [0xf9, 0x46, 0x23, 0x61, 0, 0x2b, 0x20].as_slice(),
-            [
+fn pvc_overlap_tracks_the_crossover_and_both_physical_inputs() {
+    // A three-slot overhang followed by a one-band crossover increase.
+    let first = &[0x80, 0, 0x04, 0x16, 0x30, 0, 0x09, 0x90, 0x2c, 0];
+    let second = &[0, 0, 0x02, 0x8a, 0xa0, 0, 0x08, 0x98, 0x50];
+    for (asc, rate) in [
+        ([0xf9, 0x46, 0x23, 0x61, 0, 0x2b, 0x20].as_slice(), 2),
+        (&[0xf9, 0x46, 0x23, 0x41, 0, 0x2b, 0x20], 2),
+        (&[0xf9, 0x42, 0x21, 0x81, 0, 0x31, 0x20], 4),
+    ] {
+        let s = file(&[(asc, &[first, second])]);
+        let mut decoder = UsacDecoder::default();
+        let id = FrameId(2);
+        let seek = decoder.decode_audio(&s, id).unwrap();
+        decoder
+            .decode_request(&s, FrameId(1), AudioPurpose::Pcm, &mut || false)
+            .unwrap();
+        let frame = decoder.decode_audio(&s, id).unwrap();
+        assert_eq!(frame.samples, seek.samples);
+        let probe = frame.probe.unwrap();
+        let [_, prior, current] = probe.regions.last().unwrap().sources.as_slice() else {
+            panic!()
+        };
+        let base = |f| (s.frame(f).unwrap().payload_range.start * 8) as u64;
+        assert_eq!(prior.frame_id, FrameId(1));
+        assert_eq!(prior.bits, base(FrameId(1)) + 21..base(FrameId(1)) + 74);
+        assert_eq!(current.frame_id, id);
+        assert_eq!(current.bits, base(id) + 22..base(id) + 72);
+        let overlap = probe
+            .regions
+            .iter()
+            .find(|r| r.label.starts_with("SBR PVC overlap"))
+            .unwrap();
+        let end = 3 * rate * 64;
+        assert_eq!(overlap.samples, 0..end);
+        assert_eq!(overlap.sources, std::slice::from_ref(prior));
+        let rows: Vec<_> = probe
+            .regions
+            .iter()
+            .filter(|r| r.series.iter().any(|s| s.label == "Envelope energy"))
+            .collect();
+        assert_eq!(rows.len(), 16);
+        for row in &rows[..3] {
+            assert_eq!(row.sources, [current.clone(), prior.clone()]);
+            assert_eq!(row.series[3].values, [0.03125; 4]);
+        }
+        assert_eq!(rows[3].samples.start, end);
+        assert_eq!(rows[3].sources, std::slice::from_ref(current));
+        assert_eq!(rows[3].series[3].values, [1.; 3]);
+        assert!(rows[2].series[0].values.len() > rows[3].series[0].values.len());
+        assert!(rows[2].series[1].values[0] < rows[3].series[1].values[0]);
+    }
+}
+
+#[test]
+fn embedded_pvc_overlap_keeps_both_ranges_in_the_selected_access_unit() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0x1c, 0xc0, 0x02, 0xb2, 0];
+    // One ten-byte pre-roll frame at bit 35 and the outer core at bit 115.
+    let entry = &[
+        0x41, 0xa0, 0x20, 0x01, 0x50, 0, 0, 0x41, 0x63, 0, 0, 0x99, 0x02, 0xc0, 0, 0, 0, 0xa0,
+        0xa8, 0, 0, 0x89, 0x82, 0x80,
+    ];
+    let s = file(&[(asc, &[entry])]);
+    let id = FrameId(1);
+    let output = UsacDecoder::default().decode_audio(&s, id).unwrap();
+    let probe = output.probe.unwrap();
+    let [core, prior, current] = probe.regions.last().unwrap().sources.as_slice() else {
+        panic!()
+    };
+    let base = (s.frame(id).unwrap().payload_range.start * 8) as u64;
+    assert_eq!(
+        (core.frame_id, prior.frame_id, current.frame_id),
+        (id, id, id)
+    );
+    assert_eq!(prior.bits, base + 57..base + 110);
+    assert_eq!(current.bits, base + 136..base + 190);
+    let regular = file(&[(
+        &[0xf9, 0x46, 0x23, 0x61, 0, 0x2b, 0x20],
+        &[
+            &[0x80, 0, 0x04, 0x16, 0x30, 0, 0x09, 0x90, 0x2c, 0],
+            &[0, 0, 0x02, 0x82, 0xa0, 0, 0x02, 0x26, 0x0a, 0],
+        ],
+    )]);
+    assert_eq!(
+        output.samples,
+        UsacDecoder::default()
+            .decode_audio(&regular, FrameId(2))
+            .unwrap()
+            .samples
+    );
+}
+
+#[test]
+fn active_harmonic_sbr_reports_a_sample_limit_and_keeps_the_selected_syntax() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20];
+    let sample = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    let s = file(&[(asc, &[sample])]);
+    let id = FrameId(1);
+    let frame = s.frame(id).unwrap();
+    assert!(!frame.is_corrupted, "{:?}", s.diagnostics);
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(!caps.preview_compatible && caps.syntax_inspectable);
+    assert_eq!(
+        s.diagnostics
+            .iter()
+            .filter(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+            .count(),
+        1
+    );
+    assert!(!record_preview_compatible(&s, frame));
+    let tree = crate::audio::expanded_unit(&s, id);
+    assert!(
+        tree.tree
+            .find_by_path("patching[0].sbr_patching_mode")
+            .is_some()
+    );
+    let err = UsacDecoder::default().decode_audio(&s, id).unwrap_err();
+    let DecodeError::UnsupportedTrack(failure) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(
+        find_source::<SynthesisLimit>(&failure),
+        Some(&SynthesisLimit::Unsupported {
+            bit: 47,
+            tool: UnsupportedTool::HarmonicSbr
+        })
+    );
+}
+
+#[test]
+fn a_variable_pvc_border_is_decodable_and_a_missing_header_needs_history() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x2b, 0x20];
+    let s = file(&[(
+        asc,
+        &[
+            &[
                 0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x03, 0x8c, 0, 0x08, 0x67, 0x04, 0x18, 0, 0x4c,
                 0x40,
-            ]
-            .as_slice(),
-            "sbr_grid[0].bs_var_len_hf",
-            47,
-            UnsupportedTool::PvcVariableBorder,
-        ),
-        // Explicit info and timing are visible without the inherited header.
-        (
-            &[0xf9, 0x46, 0x23, 0x61, 0, 0x2b, 0x20],
-            &[0, 0, 0x02, 0x82, 0x0a, 0, 0x04, 0x33, 0x8c, 0, 0x20],
-            "sbr_grid[0].bs_var_len_hf",
-            22,
-            UnsupportedTool::PvcVariableBorder,
-        ),
-        (
-            &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20],
-            &[
-                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0,
-                0x40,
             ],
-            "patching[0].sbr_patching_mode",
-            47,
-            UnsupportedTool::HarmonicSbr,
-        ),
-    ] {
-        let s = file(&[(asc, &[sample])]);
-        let id = FrameId(1);
-        let frame = s.frame(id).unwrap();
-        assert!(!frame.is_corrupted, "{:?}", s.diagnostics);
-        let caps = s.track_capabilities(TrackId(0)).unwrap();
-        assert!(!caps.preview_compatible && caps.syntax_inspectable);
-        assert_eq!(
-            s.diagnostics
-                .iter()
-                .filter(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
-                .count(),
-            1
-        );
-        assert!(!record_preview_compatible(&s, frame));
-        let tree = crate::audio::expanded_unit(&s, id);
-        assert!(tree.tree.find_by_path(path).is_some());
-        let err = UsacDecoder::default().decode_audio(&s, id).unwrap_err();
-        let DecodeError::UnsupportedTrack(failure) = err else {
-            panic!("{err:?}")
-        };
-        assert_eq!(
-            find_source::<SynthesisLimit>(&failure),
-            Some(&SynthesisLimit::Unsupported { bit, tool })
-        );
-    }
+            &[
+                0x14, 0x80, 0x17, 0xd1, 0x70, 0xa0, 0, 0x27, 0x04, 0x18, 0, 0x40,
+            ],
+        ],
+    )]);
+    assert!(s.track_capabilities(TrackId(0)).unwrap().preview_compatible);
+    let mut decoder = UsacDecoder::default();
+    let one = decoder.decode_audio(&s, FrameId(1)).unwrap();
+    let two = decoder.decode_audio(&s, FrameId(2)).unwrap();
+    assert_eq!((one.samples.len(), two.samples.len()), (2048, 2048));
+    // Explicit info and timing survive inspection without an inherited header.
+    let s = file(&[(
+        asc,
+        &[&[0, 0, 0x02, 0x82, 0x0a, 0, 0x04, 0x33, 0x8c, 0, 0x20]],
+    )]);
+    let id = FrameId(1);
+    let view = crate::audio::expanded_unit(&s, id);
+    assert!(
+        view.tree
+            .find_by_path("sbr_grid[0].bs_var_len_hf")
+            .is_some()
+    );
+    assert!(
+        !s.diagnostics
+            .iter()
+            .any(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+    );
+    let err = decoder.decode_audio(&s, id).unwrap_err();
+    let DecodeError::DecoderFailed(failure) = err else {
+        panic!("{err:?}")
+    };
+    assert!(matches!(
+        find_source::<codec_aac::decode::usac::DecodeError>(&failure),
+        Some(codec_aac::decode::usac::DecodeError::MissingHistory { bit: 0 })
+    ));
 }
 
 #[test]

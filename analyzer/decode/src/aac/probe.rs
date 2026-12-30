@@ -685,7 +685,17 @@ pub(super) fn build(
             series: Vec::new(),
         });
     }
-    rendered.append_sbr(&mut regions, decoded.sbr, origins, output)?;
+    rendered.append_sbr(
+        &mut regions,
+        decoded.sbr,
+        |input| {
+            if input.inputs_back != 0 {
+                return Err(AudioIssue::InvalidUnit);
+            }
+            origins(input.bits)
+        },
+        output,
+    )?;
     if let OutputProfile::EldMps(decision) = decoded.profile {
         let (bits, frame) = decoded
             .extensions
