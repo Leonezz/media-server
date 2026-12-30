@@ -644,12 +644,12 @@ fn sequential(data: &[u8]) -> Vec<VideoPlanes> {
 }
 
 #[test]
-fn rpr_with_prof_replays_both_slots_after_an_unsupported_affine_picture() {
+fn rpr_with_prof_replays_both_slots_after_an_unsupported_temporal_merge() {
     use analyzer_core::ReferenceSource;
     use analyzer_playback::model::SpatialMotion;
     use codec_vvc::decode::DecodeError;
 
-    let bad = include_bytes!("../../../codec/vvc/tests/vtm-rpr-prof-affine.vvc");
+    let bad = include_bytes!("../../../codec/vvc/tests/vtm-rpr-affine-temporal.vvc");
     let good = include_bytes!("../../../codec/vvc/tests/vtm-rpr-prof-p.vvc");
     let s = open("rpr-prof.vvc", [bad.as_slice(), good.as_slice()].concat());
     let frames = assemblies(&s).unwrap().frames();
@@ -658,14 +658,14 @@ fn rpr_with_prof_replays_both_slots_after_an_unsupported_affine_picture() {
     let mut cursor = playback().video();
     for i in [2, 3] {
         let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
-            panic!("decoded the unsupported affine reference");
+            panic!("decoded the unsupported temporal merge");
         };
         assert_eq!(missing_prereq.stage(), "picture.decode");
         assert_eq!(missing_prereq.frame_id(), frames[2].record);
         assert!(matches!(
             yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
             Some(DecodeError::Unsupported(
-                "RPR subblock, geometric or combined prediction"
+                "RPR P slice temporal subblock merge"
             ))
         ));
     }
@@ -689,6 +689,49 @@ fn rpr_with_prof_replays_both_slots_after_an_unsupported_affine_picture() {
                 };
                 assert_eq!(mv.slot, slot);
                 assert_eq!(mv.source, ReferenceSource::Coded(frames[source].record));
+            }
+        }
+    }
+}
+
+#[test]
+fn rpr_affine_replay_preserves_subblock_sources_across_size_switches() {
+    use analyzer_core::ReferenceSource;
+    use analyzer_playback::model::SpatialTranslation;
+
+    let data = include_bytes!("../../../codec/vvc/tests/vtm-rpr-affine-mixed.vvc");
+    let session = open("rpr-affine.vvc", data.to_vec());
+    let frames = assemblies(&session).unwrap().frames();
+    let expected = sequential(data);
+    let mut cursor = playback().video();
+    for i in [3, 1, 2, 3, 0, 2] {
+        let DecodeState::Ready(image) = select(&mut cursor, &session, i) else {
+            panic!("picture {i}");
+        };
+        assert_eq!(image.planes, expected[i]);
+        assert_eq!(image.planes, ready(&mut playback().video(), &session, i));
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        if i == 2 {
+            let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+            for (x, y, slot, poc, dx_16, dy_16) in [
+                (0, 16, 1, 0, -28, -92),
+                (0, 48, 1, 0, -60, -64),
+                (64, 0, 0, 1, 48, -40),
+                (104, 48, 0, 1, 40, 44),
+            ] {
+                assert_eq!(
+                    units.subblock_at(x, y).unwrap().vectors,
+                    [
+                        Some(SpatialTranslation {
+                            source: ReferenceSource::Coded(frames[poc as usize].record),
+                            slot,
+                            poc,
+                            dx_16,
+                            dy_16,
+                        }),
+                        None
+                    ]
+                );
             }
         }
     }

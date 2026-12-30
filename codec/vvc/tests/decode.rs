@@ -710,20 +710,71 @@ fn mixed_strps_preserve_the_selected_slots_when_prof_is_signalled() {
     }
 }
 
+// Same VTM settings. MIXED swaps the textured and flat halves at POC 1.
+// TEMPORAL repeats the first texture and switches sizes in order 2,0,0,0.
+const RPR_AFFINE_MIXED: &[u8] = include_bytes!("vtm-rpr-affine-mixed.vvc");
+const RPR_AFFINE_TEMPORAL: &[u8] = include_bytes!("vtm-rpr-affine-temporal.vvc");
+
 #[test]
-fn mixed_strps_reject_actual_affine_without_relying_on_picture_hashes() {
-    let bad = blocks::without_suffix_sei_from(RPR_PROF_AFFINE, 0);
-    let good = blocks::without_suffix_sei_from(RPR_PROF_P, 0);
+fn mixed_strps_refine_only_native_affine_blocks_in_the_selected_list() {
+    let native = reference_output(
+        RPR_PROF_AFFINE,
+        4,
+        "72956163f3450601723daca6fa4843f0d3e65d42b245647d8647f9bf0be89d9f",
+    );
+    let mixed = reference_output(
+        RPR_AFFINE_MIXED,
+        4,
+        "0910d83ca68e7cf30d54060fc62c0351a75cd5c7e2f9e31682fbb7ebaca81f3f",
+    );
+    // DecoderApp spatial MvL0 in 1/16 luma units. POC 1 selects the
+    // larger picture for six-parameter AMVP and inherited merge. At
+    // POC 2, explicit and merged blocks use both slots, even inside
+    // the same CTU. Only slot 1 (POC 0) is native there.
+    for (picture, x, y, slot, poc, dx_16, dy_16) in [
+        (&native[2], 0, 8, 1, 0, -24, -100),
+        (&native[2], 28, 20, 1, 0, -8, -60),
+        (&native[2], 0, 24, 1, 0, -40, -84),
+        (&mixed[1], 64, 0, 0, 0, -912, 0),
+        (&mixed[1], 80, 0, 0, 0, -916, 0),
+        (&mixed[2], 0, 16, 1, 0, -28, -92),
+        (&mixed[2], 0, 48, 1, 0, -60, -64),
+        (&mixed[2], 64, 0, 0, 1, 48, -40),
+        (&mixed[2], 92, 60, 0, 1, 20, 36),
+        (&mixed[2], 104, 48, 0, 1, 40, 44),
+    ] {
+        let map = picture.block_map().unwrap();
+        assert_eq!(map.at(x, y).unwrap().motion, InterMotion::Subblock);
+        assert_eq!(
+            map.subblock_at(x, y),
+            Some([
+                Some(Translation {
+                    ref_idx: slot,
+                    reference: VvcReferenceSource::Picture { id: (), poc },
+                    dx_16,
+                    dy_16,
+                }),
+                None
+            ])
+        );
+    }
+    assert_motion(&mixed[3], (0, 0), 0, 2, [40, 20]);
+}
+
+#[test]
+fn mixed_strps_reject_temporal_subblock_merge_without_relying_on_picture_hashes() {
+    let bad = blocks::without_suffix_sei_from(RPR_AFFINE_TEMPORAL, 0);
+    let good = blocks::without_suffix_sei_from(RPR_AFFINE_MIXED, 0);
     for mut decoder in [Decoder::default(), Decoder::with_block_maps(128 * 1024)] {
         for au in &bad[..2] {
             decoder.decode(au).unwrap().unwrap();
         }
-        // Same two active slots, but the native slot carries an affine
-        // 32x16 block at (0,8). No picture or history may be committed.
+        // At (0,24), SbCol takes slot 0 before the inherited candidate
+        // at index 1. Do not commit an approximation or its history.
         assert!(matches!(
             decoder.decode(&bad[2]),
             Err(DecodeError::Unsupported(
-                "RPR subblock, geometric or combined prediction"
+                "RPR P slice temporal subblock merge"
             ))
         ));
         assert!(matches!(
@@ -735,7 +786,7 @@ fn mixed_strps_reject_actual_affine_without_relying_on_picture_hashes() {
         }
         assert_eq!(
             native_sha256(&decoder.decode(&good[3]).unwrap().unwrap()),
-            "52969c9290f2da4b4effa016f68e6e4d223b0433578a2aaf66ab1df4f2b699a9"
+            "7d86aa939ba07f3dc15c05b1c9c5c51f4a3903528e6e12c87f12d0ed14a1c62d"
         );
     }
 }

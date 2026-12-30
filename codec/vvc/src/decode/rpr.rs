@@ -14,7 +14,7 @@ use crate::{
 use oxideav_h266::{
     coding_tree::TreeType,
     ctu::{CtuCu, CtuWalker},
-    inter::{ExplicitWpTables, MotionVector, MvField},
+    inter::{ExplicitWpTables, MotionField, MotionVector, MvField},
     leaf_cu::{CuPredMode, LeafCuInfo, LeafCuResidual},
     picture_header::PictureHeader,
     reconstruct::{PictureBuffer, PicturePlane},
@@ -69,6 +69,19 @@ impl Projection {
     }
 }
 
+const UNSUPPORTED_PREDICTION: &str = "RPR subblock, geometric or combined prediction";
+
+// One Sampler owns one slice and borrows its actual native ColPic.
+// Defer the bounded field scan until the first subblock merge.
+enum StrpAffine<'a> {
+    Disabled,
+    Spatial,
+    Collocated {
+        field: &'a MotionField,
+        has_inter: std::cell::OnceCell<bool>,
+    },
+}
+
 pub(super) struct Sampler<'a> {
     pictures: PredictionSources<'a>,
     unavailable: Option<&'a PictureBuffer>,
@@ -81,6 +94,7 @@ pub(super) struct Sampler<'a> {
     col_slot: Option<(usize, usize)>,
     single_region: bool,
     strp_ciip: bool,
+    strp_affine: StrpAffine<'a>,
     mixed_prediction_lists: bool,
     chroma_qps: Vec<Vec<i32>>,
     lmcs: Option<Mapping>,
@@ -102,7 +116,7 @@ impl<'a> Sampler<'a> {
         ph: &PictureHeader,
         aps: ResidualAps<'a>,
     ) -> Result<Self> {
-        const MAX_STRP_CIIP_BIT_DEPTH: u32 = 12;
+        const MAX_STRP_BIT_DEPTH: u32 = 12;
         let config = au.config();
         let seq = config.sequence();
         let sh = walker.slice_header();
@@ -146,6 +160,36 @@ impl<'a> Sampler<'a> {
                 return Err(DecodeError::InconsistentPicture);
             }
         }
+        let strp = (seq.sps_ciip_enabled_flag || seq.sps_affine_enabled_flag)
+            && sps.bit_depth_y() <= MAX_STRP_BIT_DEPTH
+            && super::resampled_p_strps(au, refs);
+        let strp_affine = if !strp
+            || !seq.sps_affine_enabled_flag
+            || sps.sps_entropy_coding_sync_enabled_flag
+            || weights.is_some()
+            || seq.subpictures.is_some()
+        {
+            StrpAffine::Disabled
+        } else if let Some((list, slot)) = col_slot {
+            let entry = refs.lists[list]
+                .get(slot)
+                .filter(|r| r.active && r.scale.is_some_and(|s| !s.constraints_active))
+                .ok_or(DecodeError::MissingReference)?;
+            let VvcReferenceSource::Picture { poc, .. } = entry.source else {
+                return Err(DecodeError::MissingReference);
+            };
+            let col = pictures.get(entry.target, poc)?;
+            StrpAffine::Collocated {
+                field: col
+                    .picture
+                    .motion_field
+                    .as_deref()
+                    .ok_or(DecodeError::MissingReference)?,
+                has_inter: std::cell::OnceCell::new(),
+            }
+        } else {
+            StrpAffine::Spatial
+        };
         Ok(Self {
             pictures,
             unavailable,
@@ -165,9 +209,8 @@ impl<'a> Sampler<'a> {
             // before LMCS, Planar blending and residual addition.
             // §6.4.4. begin_reconstruction_ctu sets the WPP column bound
             // for both merge derivation and the replacement Planar predictor.
-            strp_ciip: seq.sps_ciip_enabled_flag
-                && sps.bit_depth_y() <= MAX_STRP_CIIP_BIT_DEPTH
-                && super::resampled_p_strps(au, refs),
+            strp_ciip: strp && seq.sps_ciip_enabled_flag,
+            strp_affine,
             single_region: au.slices().len() == 1
                 && config.picture().tile_count() == 1
                 && seq.subpictures.is_none(),
@@ -366,9 +409,7 @@ impl<'a> Sampler<'a> {
                     // The walker's Planar predictor stores samples in i16.
                     || walker.sps().bit_depth_y() >= i16::BITS))
         {
-            return Err(DecodeError::Unsupported(
-                "RPR subblock, geometric or combined prediction",
-            ));
+            return Err(DecodeError::Unsupported(UNSUPPORTED_PREDICTION));
         }
         let mv = Capture::uniform_motion(walker.motion_field(), rect)
             .map_err(|_| DecodeError::InconsistentPicture)?;

@@ -105,6 +105,7 @@ fn corner(field: Option<MvField>) -> AffineCpRecord {
 // leading SbCol and fourth (temporal) corner may differ.
 #[derive(Clone, Copy)]
 struct Spatial {
+    slice_type_b: bool,
     inherited: [InheritedAffineCandidate; 2],
     corners: [AffineCpRecord; 3],
 }
@@ -132,6 +133,7 @@ fn inherited(
 impl Spatial {
     fn read(walker: &CtuWalker<'_, '_>, info: &LeafCuInfo, prior: &ProjectedSbCol) -> Result<Self> {
         Ok(Self {
+            slice_type_b: walker.slice_header().sh_slice_type == super::SliceType::B,
             corners: prior.spatial(
                 walker.motion_field(),
                 info,
@@ -261,12 +263,12 @@ fn candidates(
         &[tl, tr, bl, corner(fourth)],
         ConstructedAffineFlags {
             sps_6param_affine_enabled_flag: six,
-            slice_type_b: true,
+            slice_type_b: spatial.slice_type_b,
         },
     );
     build_subblock_merge_cand_list(SubblockMergeListInputs {
         max_num_cand: max,
-        slice_type_b: true,
+        slice_type_b: spatial.slice_type_b,
         sb_col_available,
         inherited_a,
         inherited_b,
@@ -352,7 +354,7 @@ fn fold_mvd(
 }
 
 impl Affine {
-    // §§8.5.5.7–8. On direct ILRP lists the walker has the original
+    // §§8.5.5.7–8. For STRPs and direct ILRPs the walker has the original
     // neighbours and any eligible temporal predictor. Query it before
     // reconstruction, preserving each list's slot, MVP flag and MVD.
     fn direct_amvp<R>(
@@ -571,6 +573,7 @@ mod tests {
 
     fn spatial(corners: [AffineCpRecord; 3]) -> Spatial {
         Spatial {
+            slice_type_b: true,
             inherited: Default::default(),
             corners,
         }

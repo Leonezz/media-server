@@ -1,8 +1,8 @@
 //! H.266 V4 §§8.5.2.9–12. Resolve the selected collocated picture and
 //! preserve its reference POCs for long-term inter-layer marking.
 use super::{
-    DecodeError, Projection, Result, Sampler, SliceType, VvcChromaFormat, VvcReferenceSource,
-    VvcReferenceTarget, VvcSliceReferences, backend, mmvd, subblock,
+    DecodeError, Projection, Result, Sampler, SliceType, StrpAffine, VvcChromaFormat,
+    VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences, backend, mmvd, subblock,
 };
 use oxideav_h266::{
     amvp::{AmvpRefContext, MAX_MVP_CAND, RefList, derive_spatial_mvp_candidates},
@@ -49,6 +49,25 @@ impl Sampler<'_> {
         }
         let merge = &info.inter.merge_data;
         let subblock = merge.merge_subblock_flag || info.inter.non_merge.inter_affine_flag;
+        if subblock && walker.slice_header().sh_slice_type == SliceType::P {
+            if info.tree != TreeType::SingleTree || matches!(self.strp_affine, StrpAffine::Disabled)
+            {
+                return Err(DecodeError::Unsupported(super::UNSUPPORTED_PREDICTION));
+            }
+            // §§8.5.5.2–3 and 8.5.5.6. Without inter motion neither
+            // SbCol nor the bottom-right corner can change the merge list.
+            // Explicit affine AMVP queries the original walker directly.
+            if merge.merge_subblock_flag
+                && let StrpAffine::Collocated { field, has_inter } = &self.strp_affine
+                && *has_inter
+                    .get_or_init(|| field.field.iter().any(|m| m.available && m.mode_inter))
+            {
+                return Err(DecodeError::Unsupported(
+                    "RPR P slice temporal subblock merge",
+                ));
+            }
+            return subblock::resampled_affine(walker, refs, info, &self.projected_sbcol).map(Some);
+        }
         let direct = (self.col_slot.is_some() || merge.gpm_flag || subblock)
             && self.resampled_direct_prediction(walker, info, refs);
         if direct && !merge.gpm_flag && !subblock {
