@@ -315,6 +315,29 @@ fn b_picture_releases_in_poc_order_and_only_eob_proves_a_final_flush() {
 }
 
 #[test]
+fn a_declared_complete_input_releases_the_reordered_tail_once_with_or_without_eob() {
+    for end in [None, Some(VvcNaluType::EosNut), Some(VvcNaluType::EobNut)] {
+        let mut nals = reordered();
+        nals.extend(end.map(|kind| nal(kind, &[])));
+        let pictures = assemble(nals);
+        let last = &pictures[2];
+        let count = last.units().len();
+        let mut order = VvcOutputOrder::default();
+        order.observe(&pictures[0], 'I').unwrap();
+        assert_eq!(order.observe(&pictures[1], 'P').unwrap().before, ['I']);
+        let batch = order.observe_final(last, 'B').unwrap();
+        assert!(batch.before.is_empty());
+        assert_eq!(batch.output, VvcPictureOutput::Immediate);
+        assert_eq!(batch.after, ['P']);
+        assert_eq!(last.units().len(), count);
+        assert_eq!(
+            last.units().last().unwrap().0.header().nal_unit_type,
+            end.unwrap_or(VvcNaluType::TrailNut)
+        );
+    }
+}
+
+#[test]
 fn cvss_uses_its_own_prior_output_flag_even_after_eos_and_a_parameter_change() {
     for discard in [false, true] {
         let mut stream = reordered();

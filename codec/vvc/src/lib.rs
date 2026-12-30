@@ -35,7 +35,7 @@ mod unit;
 pub use unit::VvcNalUnit;
 
 pub mod annexb;
-pub use annexb::{VvcAnnexB, VvcAnnexBUnit};
+pub use annexb::{VvcAnnexB, VvcAnnexBStream, VvcAnnexBUnit};
 
 #[cfg(test)]
 mod tests;

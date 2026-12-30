@@ -88,8 +88,9 @@ impl VvcNaluHeader {
 /// the preceding VCL proves an AU boundary. For an increasing layer ID
 /// the POC would also be needed. A prefix SEI or application NAL can
 /// instead be between two slices, so defer its check until the next PH.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct AuPrefixes {
+    consumed: usize,
     previous_vcl: Option<VvcLayerId>,
     candidate: Option<Range<usize>>,
 }
@@ -180,8 +181,56 @@ impl WireInspectWith<Boundaries<'_>> for VvcAnnexB {
         c: &mut C,
         boundaries: Boundaries<'_>,
     ) -> VvcCodecResult<Self> {
+        Self::decode_part(c, boundaries, &mut AuPrefixes::default())
+    }
+}
+
+/// Strict Annex B parsing for a continuous sequence of complete byte-stream
+/// NAL packets. Keeps deferred AU prefix checks across packet boundaries.
+/// Use [wire_codec::nalu::AnnexBScanner] to delimit growing input.
+#[derive(Default)]
+pub struct VvcAnnexBStream {
+    prefixes: AuPrefixes,
+}
+
+impl VvcAnnexBStream {
+    /// A failure leaves the preceding packet history unchanged. Positions in
+    /// the returned unit refer to the supplied packet, including its prefix.
+    pub fn decode_packet(&mut self, packet: Bytes) -> VvcCodecResult<VvcAnnexBUnit> {
+        let mut next = self.prefixes.clone();
+        let end =
+            next.consumed
+                .checked_add(packet.len())
+                .ok_or(WireCodecError::LengthOverflow {
+                    value: packet.len(),
+                    max: usize::MAX - next.consumed,
+                })?;
+        let bounds = Boundaries {
+            data: &packet,
+            first_in_stream: next.consumed == 0,
+        };
+        let part = VvcAnnexB::decode_part(&mut ByteReader::new(packet.clone()), bounds, &mut next)?;
+        let [unit]: [VvcAnnexBUnit; 1] =
+            part.units
+                .try_into()
+                .map_err(|units: Vec<VvcAnnexBUnit>| VvcCodecError::AnnexB {
+                    offset: units.get(1).map_or(0, |u| u.packet.start),
+                    reason: "expected one Annex B packet",
+                })?;
+        next.consumed = end;
+        self.prefixes = next;
+        Ok(unit)
+    }
+}
+
+impl VvcAnnexB {
+    fn decode_part<C: ByteCursor>(
+        c: &mut C,
+        boundaries: Boundaries<'_>,
+        prefixes: &mut AuPrefixes,
+    ) -> VvcCodecResult<Self> {
         let (leading_zero_8bits, units) =
-            Self::read_stream(c, boundaries, |sub, _, packet, nal_range| {
+            Self::read_stream(c, boundaries, prefixes, |sub, _, packet, nal_range| {
                 let nal = VvcNalUnit::decode_wire(sub)?;
                 Ok((
                     nal.header(),
@@ -239,19 +288,24 @@ impl WireInspectWith<Inspection<'_, '_, '_>> for VvcInspectedAnnexB {
         c: &mut C,
         ctx: Inspection<'_, '_, '_>,
     ) -> VvcCodecResult<Self> {
-        let (_, units) = VvcAnnexB::read_stream(c, ctx.bounds, |sub, index, _, range| {
-            let nal = VvcInspectedNal::decode_wire_with(sub, (ctx.resolve)(index, range))?;
-            let has_ph = match &nal.syntax {
-                VvcInspectedSyntax::PictureHeader(_) => true,
-                VvcInspectedSyntax::Slice(sh) => sh.picture_header.is_some(),
-                VvcInspectedSyntax::Basic { syntax, .. } => {
-                    matches!(syntax, VvcSyntax::PictureHeader(_))
-                        || matches!(syntax, VvcSyntax::Slice(sh) if sh.picture_header.is_some())
-                }
-                _ => false,
-            };
-            Ok((nal.header, has_ph, nal))
-        })?;
+        let (_, units) = VvcAnnexB::read_stream(
+            c,
+            ctx.bounds,
+            &mut AuPrefixes::default(),
+            |sub, index, _, range| {
+                let nal = VvcInspectedNal::decode_wire_with(sub, (ctx.resolve)(index, range))?;
+                let has_ph = match &nal.syntax {
+                    VvcInspectedSyntax::PictureHeader(_) => true,
+                    VvcInspectedSyntax::Slice(sh) => sh.picture_header.is_some(),
+                    VvcInspectedSyntax::Basic { syntax, .. } => {
+                        matches!(syntax, VvcSyntax::PictureHeader(_))
+                            || matches!(syntax, VvcSyntax::Slice(sh) if sh.picture_header.is_some())
+                    }
+                    _ => false,
+                };
+                Ok((nal.header, has_ph, nal))
+            },
+        )?;
         Ok(Self { units })
     }
 }
@@ -263,6 +317,7 @@ impl VvcAnnexB {
             data,
             first_in_stream,
         }: Boundaries<'_>,
+        prefixes: &mut AuPrefixes,
         mut parse: impl FnMut(
             &mut C::Sub,
             usize,
@@ -307,7 +362,6 @@ impl VvcAnnexB {
             });
         }
         let base = c.current_byte_offset();
-        let mut prefixes = AuPrefixes::default();
         let mut units = Vec::new();
         let mut leading_zero_8bits = 0;
         for (index, (packet, nal_range)) in find_annexb_nalu_ranges(data).enumerate() {
@@ -354,12 +408,12 @@ impl VvcAnnexB {
             if let Some(offset) = prefixes.missing_zero_byte(
                 header,
                 has_ph,
-                packet.start..nal_range.start,
+                prefixes.consumed + packet.start..prefixes.consumed + nal_range.start,
                 first_in_stream && index == 0,
             ) {
                 return Err(c.field_error_at(
                     VvcAnnexBUnit::F.start_code_prefix_one_3bytes,
-                    BitPos::new((base + offset) as u32, 0),
+                    BitPos::new((base + offset.saturating_sub(prefixes.consumed)) as u32, 0),
                     VvcCodecError::AnnexB {
                         offset,
                         reason: VvcCodecError::MISSING_REQUIRED_ZERO_BYTE,
@@ -413,5 +467,69 @@ impl WireEncode for VvcAnnexB {
     }
     fn encoded_size_hint(&self) -> usize {
         self.units.last().map_or(0, |unit| unit.packet.end)
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+    use wire_codec::nalu::AnnexBScanner;
+
+    const VTM: &[u8] = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
+
+    #[test]
+    fn incremental_annex_b_observes_the_same_packets_and_retries_after_bad_input() {
+        let bytes = Bytes::from_static(VTM);
+        let full = VvcAnnexB::decode_exact(bytes.clone()).unwrap();
+        let mut scanner = AnnexBScanner::default();
+        let mut stream = VvcAnnexBStream::default();
+        let mut start = 0;
+        for entry in full.units() {
+            let len = scanner.packet_len(&bytes[start..], true).unwrap();
+            let packet = bytes.slice(start..start + len);
+            let unit = stream.decode_packet(packet).unwrap();
+            assert_eq!(entry.nal, unit.nal);
+            assert_eq!(unit.nal_range.start + start, entry.nal_range.start);
+            assert_eq!(unit.nal_range.end + start, entry.nal_range.end);
+            start += len;
+        }
+        assert_eq!(start, bytes.len());
+        let mut stream = VvcAnnexBStream::default();
+        assert!(stream.decode_packet(bytes.clone()).is_err());
+        assert!(
+            stream
+                .decode_packet(bytes.slice(1..full.units()[0].packet.end))
+                .is_err()
+        );
+        assert!(
+            stream
+                .decode_packet(bytes.slice(full.units()[0].packet.clone()))
+                .is_ok()
+        );
+    }
+    #[test]
+    fn the_next_picture_can_prove_a_previous_packet_lacked_its_zero_byte() {
+        let bytes = Bytes::from_static(VTM);
+        let mut stream = VvcAnnexBStream::default();
+        for (p, _) in find_annexb_nalu_ranges(&bytes[..364]) {
+            stream.decode_packet(bytes.slice(p)).unwrap();
+        }
+        // A short prefix on a prefix SEI is not by itself conclusive.
+        let prefix = Bytes::from_static(&[
+            0, 0, 1, 0, 0xb9, 5, 16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0x80,
+        ]);
+        stream.decode_packet(prefix.clone()).unwrap();
+        let following = bytes.slice(371..404);
+        let data = [&VTM[..364], prefix.as_ref(), following.as_ref()].concat();
+        let expected = VvcAnnexB::inspect_bytes(data.into()).parsed.unwrap_err();
+        let error = stream.decode_packet(following).unwrap_err();
+        assert!(matches!(
+            error,
+            VvcCodecError::AnnexB {
+                offset: 364,
+                reason: VvcCodecError::MISSING_REQUIRED_ZERO_BYTE
+            }
+        ));
+        assert_eq!(error.to_string(), expected.to_string());
     }
 }

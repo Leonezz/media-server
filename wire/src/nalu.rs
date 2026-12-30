@@ -47,6 +47,55 @@ pub fn start_code_len(data: &[u8]) -> usize {
     }
 }
 
+// Keep a partial prefix at the end of an incremental buffer. A complete
+// start code can be committed as soon as its final byte is present.
+fn next_start_code(data: &[u8], offset: &mut usize) -> Option<usize> {
+    while data.len().saturating_sub(*offset) >= 3 {
+        let start = *offset;
+        let len = start_code_len(&data[start..]);
+        if len != 0 {
+            *offset += len;
+            return Some(start);
+        }
+        if data.len() - start == 3 && data[start..] == [0; 3] {
+            break;
+        }
+        *offset += 1;
+    }
+    None
+}
+
+/// H.264, H.265 and H.266 Annex B packet boundaries on a growing input.
+/// Keep the entire unconsumed prefix on `None` and drop exactly the returned
+/// number of bytes on `Some`. A new scanner starts a new byte stream.
+/// The caller bounds the buffer and validates the framing with its codec.
+#[derive(Debug, Default)]
+pub struct AnnexBScanner {
+    offset: usize,
+    started: bool,
+}
+
+impl AnnexBScanner {
+    /// The first packet also contains any bytes before the first start code.
+    /// Only pass `eof` at a real end of input. The final packet has no delimiter.
+    pub fn packet_len(&mut self, data: &[u8], eof: bool) -> Option<usize> {
+        if !self.started {
+            self.started = next_start_code(data, &mut self.offset).is_some();
+        }
+        if self.started
+            && let Some(end) = next_start_code(data, &mut self.offset)
+        {
+            self.offset -= end;
+            return Some(end);
+        }
+        if eof && !data.is_empty() {
+            *self = Self::default();
+            return Some(data.len());
+        }
+        None
+    }
+}
+
 /// Return (packet, NAL) ranges in source coordinates. The packet includes the
 /// start code and any trailing_zero_8bits, so export retains the original wire bytes.
 /// Scanning is lazy so probes can stop before indexing an entire recording.
@@ -54,17 +103,7 @@ pub fn start_code_len(data: &[u8]) -> usize {
 /// elementary stream input. Callers inferring framing must check the prefix.
 pub fn find_annexb_nalu_ranges(data: &[u8]) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
     let mut offset = 0;
-    let mut starts = std::iter::from_fn(move || {
-        while offset + 3 <= data.len() {
-            let start = offset;
-            let len = start_code_len(&data[start..]);
-            offset += len.max(1);
-            if len != 0 {
-                return Some(start);
-            }
-        }
-        None
-    });
+    let mut starts = std::iter::from_fn(move || next_start_code(data, &mut offset));
     let mut next = starts.next().or_else(|| (!data.is_empty()).then_some(0));
     std::iter::from_fn(move || {
         let start = next?;
@@ -145,6 +184,39 @@ pub fn write_length_prefixed_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annex_b_packets_survive_every_split_without_swallowing_partial_prefixes() {
+        for data in [
+            &[][..],
+            &[8],
+            &[0, 0, 0],
+            &[0, 0, 1],
+            &[0, 0, 0, 1, 0, 0, 1],
+            &[
+                0, 0, 0, 0, 1, 8, 0, 0, 3, 1, 0, 0, 0, 0, 0, 1, 9, 0, 0, 1, 7, 0,
+            ],
+            &[5, 0, 0, 1, 8, 0, 0, 0, 1, 2, 0, 0, 0, 1],
+        ] {
+            let expected: Vec<_> = find_annexb_nalu_ranges(data).map(|(p, _)| p.end).collect();
+            for chunk in 1..=data.len() + 1 {
+                let mut scanner = AnnexBScanner::default();
+                let mut ends = Vec::new();
+                let mut start = 0;
+                for stop in (0..data.len()).step_by(chunk).chain([data.len()]) {
+                    while let Some(len) = scanner.packet_len(&data[start..stop], false) {
+                        start += len;
+                        ends.push(start);
+                    }
+                }
+                assert_eq!(scanner.packet_len(&data[start..], false), None);
+                if let Some(len) = scanner.packet_len(&data[start..], true) {
+                    ends.push(start + len);
+                }
+                assert_eq!(ends, expected, "{data:?} chunks of {chunk}");
+            }
+        }
+    }
 
     #[test]
     fn packet_and_payload_ranges_preserve_framing_and_bare_units() {

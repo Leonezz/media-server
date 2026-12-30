@@ -351,6 +351,27 @@ impl<T: Copy> VvcOutputOrder<T> {
         self.observe_tracked(au, id, |_, _| {})
     }
 
+    /// Observe the last AU of a source explicitly declared to contain a
+    /// complete bitstream, including the final DPB bumping process (H.266
+    /// Annex C.5). Does not add a physical EOB NAL or change the AU.
+    ///
+    /// Consumes the tracker. A transport EOF, an excerpt or a cancelled
+    /// read is insufficient evidence for this operation. In those cases use
+    /// [Self::observe] and retain or drop the pending output as appropriate.
+    pub fn observe_final<S>(
+        mut self,
+        au: &VvcAccessUnit<S>,
+        id: T,
+    ) -> VvcCodecResult<VvcOutputBatch<T>> {
+        let mut batch = self.observe(au, id)?;
+        if Boundary::of(au.units()) != Boundary::EndOfBitstream {
+            self.dpb
+                .end_bitstream(au.config().layer_id(), &mut batch)
+                .map_err(|error| error.report(|_, _| {}))?;
+        }
+        Ok(batch)
+    }
+
     /// As [Self::observe], reporting a proven SEI
     /// violation at its original picture ID and SEI. Other failures do not
     /// invent a source or invoke the callback.
