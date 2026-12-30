@@ -580,6 +580,144 @@ fn complete_pre_roll_recovers_after_damage_but_never_replaces_continuous_overlap
 }
 
 #[test]
+fn analysis_shows_stop_start_and_ends_short_overlap_before_zero_padding() {
+    let start = &[0x94, 0x8c, 0x10, 0x49, 0xe3, 0x6c][..];
+    let short = &[0x94, 0x94, 0x3f, 0x80][..];
+    for (asc, end) in [(MONO, 576), (MONO_768, 432)] {
+        let s = file(&[(asc, &[start, start, short, start])]);
+        let mut cursor = UsacDecoder::default();
+        for id in 1..=4 {
+            let output = cursor.decode_audio(&s, FrameId(id)).unwrap();
+            let region = &output.probe.as_ref().unwrap().regions[0];
+            assert_eq!(
+                region
+                    .fields
+                    .iter()
+                    .any(|&(label, ref value)| label == "Effective window" && value == "StopStart"),
+                matches!(id, 2 | 4),
+            );
+            if id == 1 {
+                continue;
+            }
+            let analysis = output.analysis();
+            let before = analysis
+                .region_page(Some(0), Some(end - 1), 0, 1)
+                .window
+                .unwrap();
+            let last = before.previous.unwrap();
+            assert_eq!(last.sources[0].frame_id, FrameId(id - 1));
+            assert_eq!(
+                last.value as f32 + before.current.value as f32,
+                output.samples[end - 1]
+            );
+            let after = analysis
+                .region_page(Some(0), Some(end), 0, 1)
+                .window
+                .unwrap();
+            assert!(after.previous.is_none());
+            assert_eq!(after.current.value as f32, output.samples[end]);
+        }
+    }
+}
+
+#[test]
+fn a_pair_shares_coded_bits_but_keeps_each_channels_window_and_gain() {
+    // Independent windows, the same four coefficients, gains 164 and
+    // 160. The left channel signals LONG_START, the right ONLY_LONG.
+    let asc = &[0xf9, 0x46, 0x43, 0x22, 0x04, 0x00];
+    let pair = &[
+        0x85, 0x23, 0x04, 0x12, 0x78, 0xdb, 0x50, 0x00, 0x41, 0x27, 0x8d, 0xb0,
+    ][..];
+    let s = file(&[(asc, &[pair, pair])]);
+    let output = UsacDecoder::default().decode_audio(&s, FrameId(2)).unwrap();
+    let analysis = output.analysis();
+    let probe = output.probe.as_ref().unwrap();
+    let [left, right] = probe.regions.as_slice() else {
+        panic!("expected two outputs")
+    };
+    let base = (s.frame(FrameId(2)).unwrap().payload_range.start * 8) as u64;
+    assert_eq!(left.sources, right.sources);
+    let spectrum = |region: &analyzer_playback::AudioRegion| {
+        region
+            .series
+            .iter()
+            .find(|s| s.label == "Reconstructed spectrum")
+            .unwrap()
+            .values[0]
+    };
+    assert_ne!(spectrum(left), 0.);
+    assert_eq!(spectrum(left), 2. * spectrum(right));
+    assert_eq!(left.sources[0].bits, base + 1..base + 93);
+    let before = |ch| {
+        analysis
+            .region_page(Some(ch), Some(575), 0, 1)
+            .window
+            .unwrap()
+    };
+    assert_eq!(
+        before(0).previous.unwrap().sources,
+        before(1).previous.unwrap().sources
+    );
+    for channel in 0..2 {
+        let term = analysis
+            .region_page(Some(channel), Some(576), 0, 1)
+            .window
+            .unwrap();
+        assert_eq!(term.previous.is_some(), channel == 1);
+        let old = term.previous.map_or(0., |v| v.value as f32);
+        assert_eq!(
+            term.current.value as f32 + old,
+            output.samples[2 * 576 + channel]
+        );
+    }
+}
+
+#[test]
+fn analysis_distinguishes_embedded_overlap_from_an_actual_predecessor() {
+    let s = file(&[(PRE_ROLL, &[IPF, IPF])]);
+    let mut decoder = UsacDecoder::default();
+    let first = decoder.decode_audio(&s, FrameId(1)).unwrap();
+    let from_child = first.analysis().region_page(Some(0), Some(318), 0, 1);
+    let child = from_child.window.unwrap();
+    let source = &child.previous.as_ref().unwrap().sources[0];
+    let start = |id| (s.frame(FrameId(id)).unwrap().payload_range.start * 8) as u64;
+    assert_eq!(source.frame_id, FrameId(1));
+    // The child starts at bit 35. Independence and extension presence
+    // occupy the first two bits. Its core ends before the outer core.
+    assert_eq!(source.bits, start(1) + 37..start(1) + 83);
+    // The outer zero-band core consumes 20 bits. The final alignment
+    // bit has no contribution to the transform.
+    let inspected = crate::audio::expanded_unit(&s, FrameId(1));
+    let alignment = inspected.tree.find_by_path("byte_alignment").unwrap();
+    assert_eq!(alignment.span.start.to_wire_bits(), 103);
+    assert_eq!(child.current.sources[0].bits, start(1) + 83..start(1) + 103);
+    assert_eq!(child.previous.unwrap().value as f32, first.samples[318]);
+
+    // Neither monitoring nor verification captures an analysis. Both
+    // preserve the live first transform for the next selection.
+    for purpose in [AudioPurpose::Pcm, AudioPurpose::Verify] {
+        let mut cursor = UsacDecoder::default();
+        let plain = cursor
+            .decode_request(&s, FrameId(1), purpose, &mut || false)
+            .unwrap();
+        assert!(plain.probe.is_none());
+        assert_eq!(plain.samples, first.samples);
+        let second = cursor.decode_audio(&s, FrameId(2)).unwrap();
+        let selected = second.analysis().region_page(Some(0), Some(318), 0, 1);
+        let window = selected.window.unwrap();
+        assert_eq!(window.current.sources[0].frame_id, FrameId(2));
+        assert_eq!(
+            window.current.sources[0].bits,
+            start(2) + 83..start(2) + 103
+        );
+        let preceding = window.previous.unwrap();
+        assert_eq!(preceding.value, 0.);
+        assert_eq!(preceding.sources, child.current.sources);
+        assert_eq!(second.samples[318], 0.);
+    }
+}
+
+#[test]
 fn missing_arithmetic_history_does_not_hide_a_later_complete_pre_roll() {
     let s = file(&[(PRE_ROLL, &[ROLL_MISSING, IPF, EMPTY])]);
     assert!(!s.frame(FrameId(1)).unwrap().is_corrupted);
@@ -668,6 +806,15 @@ fn recovery_only_moves_forward_to_a_complete_entry() {
         assert_eq!(plan.restart_after(1), Some(0));
         let output = UsacDecoder::default().decode_audio(&s, target).unwrap();
         assert!((output.samples[318] - 0.043246284).abs() < 1e-7);
+        let window = output
+            .analysis()
+            .region_page(Some(0), Some(318), 0, 1)
+            .window
+            .unwrap();
+        let child = window.previous.unwrap();
+        let start = (s.frame(target).unwrap().payload_range.start * 8) as u64;
+        assert_eq!(child.sources[0].frame_id, target);
+        assert_eq!(child.sources[0].bits, start + 37..start + 83);
     }
     packets.extend([EMPTY, IPF]);
     let s = file(&[(PRE_ROLL, &packets)]);

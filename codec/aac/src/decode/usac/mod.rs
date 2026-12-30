@@ -3,10 +3,12 @@
 //! A decoder owns one continuous stream. Output is unclipped, interleaved
 //! in configured element order, before loudness normalization, edit lists
 //! or container trimming. One outer access unit yields one core frame.
+mod evidence;
 mod spectrum;
 mod stereo;
 
-use super::filterbank::{self, Windowing};
+use super::filterbank;
+pub use super::filterbank::Windowing;
 use crate::{
     errors::AACCodecError,
     mpeg4_configuration::usac_specific_config::UsacConfig,
@@ -17,6 +19,8 @@ use crate::{
     },
 };
 use bytes::Bytes;
+use evidence::Capture;
+pub use evidence::{ChannelEvidence, DecodedFrame};
 use spectrum::{Channel, Noise};
 use thiserror::Error;
 use wire_codec::WireDecodeWith;
@@ -78,6 +82,9 @@ struct PairHistory {
 }
 
 struct Overlap {
+    // The physical element is still needed if a PCM-only request is
+    // followed by a selected-sample analysis. Never retain its bytes.
+    bits: std::ops::Range<usize>,
     info: IcsInfo,
     noise: Noise,
     tail: Vec<f32>,
@@ -105,6 +112,14 @@ impl Decoder {
     /// transform in a continuous run. Only cold starts consume embedded
     /// pre-roll for an unchanged configuration (§§4.4.1 and 7.18).
     pub fn decode_pcm(&mut self, bytes: Bytes) -> Result<Vec<f32>, DecodeError> {
+        self.decode_inner(bytes, None)
+    }
+
+    fn decode_inner(
+        &mut self,
+        bytes: Bytes,
+        capture: Option<&mut Capture>,
+    ) -> Result<Vec<f32>, DecodeError> {
         let ctx = FrameContext::new(&self.config);
         let ctx = self
             .history
@@ -113,13 +128,13 @@ impl Decoder {
         let frame = UsacFrame::decode_with_exact(bytes, ctx)?;
         let mut primed = Vec::new();
         for child in frame.fd_priming(ctx)? {
-            primed = self.synthesize(child, &primed)?.elements;
+            primed = self.synthesize(child, &primed, None)?.elements;
         }
         let previous = self
             .history
             .as_ref()
             .map_or(primed.as_slice(), |h| h.elements.as_slice());
-        let output = self.synthesize(&frame, previous)?;
+        let output = self.synthesize(&frame, previous, capture)?;
         // Publish both syntax and synthesis state only after the last
         // channel and every contributing child have succeeded.
         self.history = Some(History {
@@ -133,6 +148,7 @@ impl Decoder {
         &self,
         frame: &UsacFrame,
         previous: &[ElementHistory],
+        mut capture: Option<&mut Capture>,
     ) -> Result<Output, DecodeError> {
         if !frame.usac_independency_flag && previous.is_empty() {
             return Err(DecodeError::MissingHistory {
@@ -157,6 +173,9 @@ impl Decoder {
             };
             let bit = core.bits.start;
             let prior = previous.get(output.elements.len());
+            let mut emit = |channel: &Channel<'_>, prior: Option<&Overlap>| {
+                output.push(channel, prior, count, &core.bits, capture.as_deref_mut())
+            };
             let single = match &core.element {
                 CoreElement::Lfe(channel) => channel.as_ref(),
                 CoreElement::Single(ChannelPrefix::FrequencyDomain(fd)) => &fd.fd_channel_stream,
@@ -192,8 +211,8 @@ impl Decoder {
                     )?;
                     let prediction = stereo::reconstruct(&mut a, &mut b, tools, previous, bit)?;
                     let pair = PairHistory {
-                        left: output.push(&a, left, count)?,
-                        right: output.push(&b, right, count)?,
+                        left: emit(&a, left)?,
+                        right: emit(&b, right)?,
                         prediction,
                         last_window: [a.into_last_window(), b.into_last_window()],
                     };
@@ -210,7 +229,7 @@ impl Decoder {
             let mut channel =
                 Channel::new(table, single, None, Side::First, left.map(|p| p.noise), bit)?;
             channel.filter();
-            let overlap = output.push(&channel, left, count)?;
+            let overlap = emit(&channel, left)?;
             output.elements.push(ElementHistory::Single(overlap));
         }
         if output.next != count {
@@ -232,17 +251,22 @@ impl Output {
         channel: &Channel<'_>,
         previous: Option<&Overlap>,
         count: usize,
+        bits: &std::ops::Range<usize>,
+        capture: Option<&mut Capture>,
     ) -> Result<Overlap, DecodeError> {
         let info = channel.info;
         let windowing = resolved_windowing(info, previous.map(|p| p.info));
         // §7.9.3.2 uses the same shape on both halves at startup.
         let shape = previous.map_or(info.window_shape, |p| p.info.window_shape);
-        let (_, mut block) = filterbank::symmetric(
+        let (imdct, mut block) = filterbank::symmetric(
             &channel.values,
             windowing,
             shape.into(),
             info.window_shape.into(),
         );
+        if let Some(capture) = capture {
+            capture.record(channel, previous, bits, windowing, imdct, &block);
+        }
         let tail = block.split_off(channel.values.len());
         if let Some(p) = previous {
             for (new, old) in block.iter_mut().zip(&p.tail) {
@@ -258,6 +282,7 @@ impl Output {
         }
         self.next += 1;
         Ok(Overlap {
+            bits: bits.clone(),
             info,
             noise: channel.noise,
             tail,

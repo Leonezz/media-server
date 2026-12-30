@@ -339,10 +339,25 @@ fn left_shape(
 /// The effective pair of ramps is distinct from the on-wire sequence.
 /// USAC can signal LONG_START twice, with a short ramp at both ends
 /// of the second long transform (ISO/IEC 23003-3:2020, Table 93).
-#[derive(Clone, Copy)]
-pub(super) enum Windowing {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Windowing {
     Standard(WindowSequence),
     StopStart,
+}
+
+impl Windowing {
+    fn short_right(self) -> bool {
+        matches!(
+            self,
+            Self::StopStart
+                | Self::Standard(WindowSequence::LongStart | WindowSequence::EightShort)
+        )
+    }
+
+    /// Support of the outgoing symmetric half, before zero padding.
+    pub(super) fn short_tail_len(self, n: usize) -> Option<usize> {
+        self.short_right().then(|| switched_ramp(n).end)
+    }
 }
 
 pub(super) fn symmetric(
@@ -407,10 +422,7 @@ fn window_long(
         windowing,
         Windowing::StopStart | Windowing::Standard(WindowSequence::LongStop)
     );
-    let start = matches!(
-        windowing,
-        Windowing::StopStart | Windowing::Standard(WindowSequence::LongStart)
-    );
+    let start = windowing.short_right();
     for i in 0..n {
         out[i] = signal(i) * rising(i, previous_shape, stop);
         let j = 2 * n - 1 - i;

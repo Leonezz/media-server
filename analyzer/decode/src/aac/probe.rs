@@ -2,18 +2,22 @@
 //! band index separate from the deinterleaved bin and the PCM sample index.
 use analyzer_playback::{
     AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioSeries, AudioSharing, AudioSynthesis,
-    AudioTerm, AudioWindow, AudioWindowKind, AudioWindowValues, ChannelLayout, Speaker,
+    ChannelLayout, Speaker,
 };
 use codec_aac::{
     decode::{
         AdtsBlock, BandEvidence, ChannelEvidence, CouplingPoint, DecodedFrame, OutputProfile,
-        SbrHeaderSource, SpatialReconstruction, StereoBand, WindowInput, WindowSequence,
+        SbrHeaderSource, SpatialReconstruction, StereoBand, WindowSequence,
         spatial::{SmoothMode, SpatialFrame},
     },
     raw_data_block::{AacCoreConfig, MsMask, RawDataBlockPrefix},
 };
 
-use crate::{audio::Access, errors::AudioIssue};
+use crate::{
+    aac_evidence::{append_windows, plot},
+    audio::Access,
+    errors::AudioIssue,
+};
 
 pub(super) fn layout(config: AacCoreConfig, output: usize) -> Result<ChannelLayout, AudioIssue> {
     use codec_aac::raw_data_block::Speaker as Position;
@@ -59,16 +63,6 @@ pub(super) fn layout(config: AacCoreConfig, output: usize) -> Result<ChannelLayo
         })
         .collect();
     Ok(ChannelLayout::new(speakers))
-}
-
-fn plot(label: &str, axis: &'static str, unit: &'static str, values: Vec<f32>) -> AudioSeries {
-    AudioSeries {
-        label: label.into(),
-        axis,
-        first_index: 0,
-        unit,
-        values,
-    }
 }
 
 fn channel_tool_fields(ch: &ChannelEvidence, fields: &mut Vec<(&'static str, String)>) {
@@ -323,27 +317,6 @@ fn spatial_regions(
     }
 }
 
-// The codec has already located each block within its payload, including
-// earlier blocks of the same ADTS frame. Map each slice exactly once, in
-// the original record's byte domain, preserving fragment boundaries.
-fn window_term(
-    access: &Access<'_>,
-    values: &[f32],
-    inputs: Vec<WindowInput>,
-) -> Result<AudioTerm<AudioWindowValues>, AudioIssue> {
-    let mut sources = Vec::new();
-    for input in inputs {
-        let owner = access
-            .prior(input.inputs_back)?
-            .ok_or(AudioIssue::InvalidUnit)?;
-        sources.extend(owner.origins(input.bits)?);
-    }
-    Ok(AudioTerm {
-        value: AudioWindowValues::F32(values.into()),
-        sources: sources.into(),
-    })
-}
-
 pub(super) fn build(
     access: &Access<'_>,
     decoded: DecodedFrame,
@@ -491,20 +464,14 @@ pub(super) fn build(
         ];
         channel_tool_fields(&ch, &mut fields);
         let mut series = spectra(&ch);
-        for span in ch.windows {
-            let term = |values: &[f32], inputs: Vec<WindowInput>| {
-                window_term(access, &values[span.samples.clone()], inputs)
-            };
-            windows.push(AudioWindow {
-                kind: AudioWindowKind::OverlapAdd,
-                channel,
-                first_sample: span.samples.start,
-                current: term(&ch.windowed, span.current)?,
-                previous: (!span.previous.is_empty())
-                    .then(|| term(&ch.overlap, span.previous))
-                    .transpose()?,
-            });
-        }
+        append_windows(
+            &mut windows,
+            access,
+            channel,
+            &ch.windowed,
+            &ch.overlap,
+            ch.windows,
+        )?;
 
         series.extend([
             plot(

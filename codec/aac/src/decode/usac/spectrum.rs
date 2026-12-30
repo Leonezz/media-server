@@ -7,8 +7,8 @@ use crate::{
     mpeg4_configuration::audio_specific_config::sampling_frequency_index::KnownFrequencyIndex,
     transform::window_groups,
     usac_frame::{
-        BandTable, FdChannel, IcsInfo, NoiseFilling, Side, Spectrum, StereoTools, TnsData,
-        TnsPlacement,
+        BandTable, FdChannel, IcsInfo, NoiseFilling, Side, SpectralWindow, Spectrum, StereoTools,
+        TnsData, TnsPlacement,
     },
 };
 use std::ops::Range;
@@ -97,6 +97,8 @@ impl Bands {
 
 pub(super) struct Channel<'a> {
     pub info: IcsInfo,
+    pub global_gain: u8,
+    pub quantized: &'a [SpectralWindow],
     pub values: Vec<f32>,
     pub noise: Noise,
     bands: Bands,
@@ -129,6 +131,8 @@ impl<'a> Channel<'a> {
         }
         let mut result = Self {
             info,
+            global_gain: channel.global_gain,
+            quantized: windows,
             values,
             bands: Bands::new(table, info.is_short()),
             noise: previous.unwrap_or_else(|| Noise::initial(side)),

@@ -2,6 +2,7 @@
 //! Keep a single continuous decoder per cursor and warm cold seeks in
 //! coded order. Edit-list trimming belongs to the presentation consumer.
 mod inspect;
+mod probe;
 #[cfg(test)]
 mod tests;
 
@@ -41,7 +42,7 @@ impl AudioDecoder for UsacDecoder {
         &mut self,
         session: &AnalysisSession,
         id: FrameId,
-        _purpose: AudioPurpose,
+        purpose: AudioPurpose,
         cancelled: &mut dyn FnMut() -> bool,
     ) -> DecodeResult<DecodedAudioChunk> {
         let previous = self.active.take();
@@ -76,9 +77,19 @@ impl AudioDecoder for UsacDecoder {
         if cancelled() {
             return Err(DecodeError::Cancelled);
         }
-        let samples = decoder
-            .decode_pcm(bytes)
-            .map_err(|e| AudioIssue::from(e).at(frame, "usac.decode"))?;
+        let failure = |e| AudioIssue::from(e).at(frame, "usac.decode");
+        let (samples, probe) = match purpose {
+            AudioPurpose::Analysis => {
+                let decoded = decoder.decode(bytes).map_err(failure)?;
+                check(cancelled).map_err(|e| e.at(frame, "usac.probe"))?;
+                let probe = probe::build(&access, &layout, decoded.channels)
+                    .map_err(|e| e.at(frame, "usac.probe"))?;
+                (decoded.pcm, Some(probe.into()))
+            }
+            AudioPurpose::Pcm | AudioPurpose::Verify => {
+                (decoder.decode_pcm(bytes).map_err(failure)?, None)
+            }
+        };
         if cancelled() {
             return Err(DecodeError::Cancelled);
         }
@@ -91,7 +102,7 @@ impl AudioDecoder for UsacDecoder {
             sample_rate: config.frequency().hz(),
             layout,
             samples,
-            probe: None,
+            probe,
             gaps: Vec::new(),
         })
     }
