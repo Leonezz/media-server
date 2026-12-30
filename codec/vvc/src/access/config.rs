@@ -316,7 +316,7 @@ impl ApsSummary {
 #[derive(PartialEq, Eq)]
 struct Snapshot {
     layer: LayerRules,
-    constraints: super::constraints::Constraints,
+    constraints: super::constraints::BoundConstraints,
     vps: Option<VvcNalUnit>,
     sps: VvcNalUnit,
     pps: VvcNalUnit,
@@ -508,7 +508,7 @@ impl VvcConfig {
             p.cropped_size(s.sps_chroma_format_idc, picture.conformance_offsets(s));
         Ok(Self(Arc::new(Snapshot {
             layer,
-            constraints: super::constraints::Constraints::new(&sequence, Some(&picture)),
+            constraints: super::constraints::BoundConstraints::new(&sequence, Some(&picture)),
             vps,
             sps,
             pps,
@@ -568,7 +568,7 @@ impl VvcConfig {
     pub(super) fn check_aps_presence(&self, header: VvcNaluHeader) -> VvcCodecResult<()> {
         self.operating_points().timing_ols().check_aps_presence(
             header,
-            self.0.constraints.no_aps.then_some((
+            self.0.constraints.single.no_aps.then_some((
                 self.layer_id(),
                 self.sequence().prefix.sps_max_sublayers_minus1,
             )),
@@ -687,6 +687,7 @@ impl VvcConfig {
         let s = self.sequence();
         let mut bytes = size_of::<Snapshot>()
             + size_of_val(self.0.layer.direct.as_ref())
+            + self.0.layer.multilayer_limits.retained_bytes()
             + 2 * size_of::<usize>()
             + allocation(&self.0.aps)
             + allocation(&self.0.aps_info)

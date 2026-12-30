@@ -1,6 +1,8 @@
 //! H.266 V4 §§7.4.3.1, 7.4.3.3–6 and 7.4.4.1. Layer ID, VPS index and direct-reference
 //! index have different domains. Keep the mapping in the codec.
-use super::{VvcVideoParameters, VvcVpsProfile, assembler::TimingOls};
+use super::{
+    VvcVideoParameters, VvcVpsProfile, assembler::TimingOls, constraints::MultiLayerLimits,
+};
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType,
     VvcSpsPrefix, VvcSyntax,
@@ -175,6 +177,7 @@ pub(super) struct LayerRules {
     single_layer_sublayers: Option<u8>,
     pub(super) all_independent: bool,
     frame_only_sublayers: Option<u8>,
+    pub(super) multilayer_limits: MultiLayerLimits,
 }
 
 impl LayerRules {
@@ -187,6 +190,7 @@ impl LayerRules {
             single_layer_sublayers: Some(crate::params::MAX_TEMPORAL_ID + 1),
             all_independent: true,
             frame_only_sublayers: None,
+            multilayer_limits: MultiLayerLimits::default(),
         }
     }
 
@@ -350,12 +354,16 @@ impl VvcVideoParameters {
         let mut single_layer_sublayers = None;
         let mut frame_only_sublayers = None;
         let mut profile = SingleProfile::Absent;
+        let mut multilayer_limits = MultiLayerLimits::default();
         let (mut width, mut height) = (u32::MAX, u32::MAX);
         let (mut chroma, mut depth_minus8) = (u8::MAX, u8::MAX);
         for ols in &self.output_layer_sets {
             if let Some(n) = ols.sublayers[index] {
                 let ptl = &self.profiles[usize::from(ols.vps_ols_ptl_idx)].profile_tier_level;
                 if let Some(dpb) = ols.dpb {
+                    if let Some(g) = ptl.known_constraints() {
+                        multilayer_limits.include(n, g);
+                    }
                     width = width.min(dpb.vps_ols_dpb_pic_width);
                     height = height.min(dpb.vps_ols_dpb_pic_height);
                     chroma = chroma.min(dpb.vps_ols_dpb_chroma_format as u8);
@@ -390,6 +398,7 @@ impl VvcVideoParameters {
             single_layer_sublayers,
             all_independent: self.prefix.vps_all_independent_layers_flag.unwrap_or(true),
             frame_only_sublayers,
+            multilayer_limits,
         };
         Ok(LayerBinding {
             rules,

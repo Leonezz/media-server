@@ -210,7 +210,7 @@ fn sps_gci_does_not_follow_a_borrowed_sps_or_an_excluded_sublayer() {
     let seq = VvcSequenceHeader::inspect_bytes(nals[0].payload().clone())
         .parsed
         .unwrap();
-    let g = super::super::constraints::Constraints::new(&seq, None);
+    let g = super::super::constraints::BoundConstraints::new(&seq, None);
     let vps = |bytes: &'static [u8]| {
         VvcVideoParameters::inspect_bytes(Bytes::from_static(bytes))
             .parsed
@@ -249,11 +249,9 @@ fn gci_no_aps_permits_fixed_luma_alf_and_no_unrelated_tool_is_inferred() {
     seq.sps_lmcs_enabled_flag = false;
     seq.sps_explicit_scaling_list_enabled_flag = false;
     let check = |s: &VvcSequenceHeader| {
-        super::super::constraints::Constraints::new(s, None).check_slice(
-            VvcNaluType::IdrNLp,
-            true,
-            true,
-        )
+        super::super::constraints::BoundConstraints::new(s, None)
+            .single
+            .check_slice(VvcNaluType::IdrNLp, true, true)
     };
     check(&seq).unwrap();
     seq.sps_ccalf_enabled_flag = Some(true);
@@ -610,5 +608,202 @@ fn physical_profile_compares_gci_extension_length_and_known_flags_but_not_reserv
             VvcConfig::try_new(Some(vps.clone()), sps, original[2].clone()).is_err(),
             reject
         );
+    }
+}
+
+// Replace only the second VPS PTL's empty GCI. Both VTM 24 streams
+// keep the base SPS PTL and OLS 0 unchanged (Main 10).
+fn multilayer_gci(units: &mut [VvcNalUnit], at: usize, change: impl FnOnce(&mut Vec<u8>)) {
+    let template = sample(|s| {
+        s[4] |= 0x40; // preserve ptl_multilayer_enabled_flag
+        change(s);
+    });
+    let gci = unescape_ebsp_to_rbsp(template[0].payload());
+    let mut rbsp = unescape_ebsp_to_rbsp(units[2].payload()).into_owned();
+    assert_eq!(rbsp[at], 0xc0);
+    rbsp.splice(at..at + 1, gci[4..15].iter().copied());
+    units[2] = VvcNalUnit::try_new(units[2].header(), rbsp_vec_to_ebsp_bytes(rbsp)).unwrap();
+}
+
+#[test]
+fn gci_multilayer_intersects_the_base_ols_and_the_reference_layer_restrictions() {
+    let mut good = spatial();
+    multilayer_gci(&mut good, 15, |_| {});
+    physical(good).unwrap();
+    for (byte, mask, reason) in [
+        (4, 8, "gci_all_layers_independent_constraint_flag"),
+        (4, 2, "gci_sixteen_minus_max_bitdepth_constraint_idc"),
+        (6, 0x40, "VCL NAL type excluded by general constraints"),
+        (12, 8, "gci_no_sao_constraint_flag"),
+        (12, 4, "gci_no_alf_constraint_flag"),
+    ] {
+        let mut units = spatial();
+        multilayer_gci(&mut units, 15, |s| s[byte] |= mask);
+        // The OLS 1 PTL also governs the lower reference layer, even
+        // when only OLS 0 will subsequently be extracted for playback.
+        assert_eq!(physical(units.clone()).err(), Some(6), "{reason}");
+        assert!(
+            matches!(
+                check_slice(&units[2..7], 4), VvcCodecError::InvalidPicture {reason:r} if r == reason
+            ),
+            "{reason}"
+        );
+    }
+    let mut grouped = first_au(include_bytes!("../../../tests/vtm-grouped.vvc"), 13);
+    multilayer_gci(&mut grouped, 12, |s| s[4] |= 8);
+    physical(grouped).unwrap();
+}
+
+#[test]
+fn gci_multilayer_only_checks_full_pps_facts_after_activation() {
+    let mut units = spatial();
+    multilayer_gci(&mut units, 15, |s| s[7] |= 0x40);
+    physical(units.clone()).unwrap();
+    assert!(matches!(
+        check_slice(&units[2..7], 4),
+        VvcCodecError::InvalidPicture {
+            reason: "gci_no_rectangular_slice_constraint_flag"
+        }
+    ));
+}
+
+#[test]
+fn gci_multilayer_rap_preserves_the_first_group_and_the_physical_flag() {
+    let mut units = first_au(include_bytes!("../../../tests/vtm-spatial.vvc"), 19);
+    multilayer_gci(&mut units, 15, |s| s[14] |= 0x20);
+    let body = units[2].payload().clone();
+    let report = VvcVideoParameters::inspect_bytes(body.clone());
+    assert_eq!(
+        report.parsed.unwrap(),
+        VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(body.clone())).unwrap()
+    );
+    assert_coverage(&report.tree, body.len());
+    let flag = report.tree.find_by_path(
+        "rbsp.profile_tier_level[1].general_constraints_info.gci_all_rap_pictures_constraint_flag"
+    ).unwrap();
+    assert_eq!(flag.span.start, BitPos::new(29, 2));
+    assert_eq!(
+        report.tree.node_at_bit(flag.span.start),
+        BitHit::Node(flag.id)
+    );
+    let mut reader = VvcAccessUnitSplitter::default();
+    for (i, n) in units.into_iter().enumerate() {
+        assert_eq!(reader.push(n, i).unwrap().is_some(), i == 14);
+    }
+    let mut at = None;
+    assert!(
+        reader
+            .finish_tracked(|&i| at = Some(i), Err, |_| {})
+            .is_err()
+    );
+    assert_eq!(at, Some(15));
+}
+
+#[test]
+fn gci_multilayer_temporal_filter_applies_before_independent_selection() {
+    // VTM 24 spatial ILRP, then only the lower TID 2 TRAIL PU. The
+    // enhancement PU is intentionally absent so it cannot require the
+    // excluded reference. OLS 0 keeps this TRAIL at either threshold.
+    for (limit, prohibited) in [(3, true), (2, false), (0, false)] {
+        let mut units = first_au(include_bytes!("../../../tests/vtm-spatial.vvc"), 17);
+        multilayer_gci(&mut units, 15, |s| s[5] |= 4); // no TRAIL in OLS 1
+        units[2] = edited(&units[2], |v| {
+            // vps_max_tid_il_ref_pics_plus1[1][0] occupies VPS bits 30..33.
+            v[3] = (v[3] & !3) | (limit >> 1);
+            v[4] = (v[4] & 0x7f) | (limit << 7);
+        });
+        let video = VvcVideoParameters::inspect_bytes(units[2].payload().clone())
+            .parsed
+            .unwrap();
+        assert_eq!(video.output_layer_sets[1].sublayers[0], Some(limit));
+        let config = VvcConfig::try_from_active_parameter_sets(&units[2..6]).unwrap();
+        let slice = &units[15];
+        let ctx = VvcSliceContext {
+            config: &config,
+            kind: slice.header().nal_unit_type,
+            temporal_id: slice.header().temporal_id(),
+            picture_header: None,
+        };
+        let mut bytes = ByteReader::from_bytes(slice.payload().clone());
+        let direct = VvcSliceHeader::decode_wire_with(&mut bytes, ctx);
+        let (traced, remaining) = VvcSliceHeader::inspect_prefix_with(slice.payload().clone(), ctx);
+        assert_eq!(direct.is_err(), prohibited);
+        assert_eq!(
+            direct.map_err(|e| e.to_string()),
+            traced.parsed.map_err(|e| e.to_string())
+        );
+        assert_eq!(remaining.len(), bytes.remaining());
+        let mut reader = VvcAccessUnitSplitter::default();
+        for (i, n) in units.into_iter().enumerate() {
+            assert_eq!(reader.push(n, i).unwrap().is_some(), i == 14);
+        }
+        let mut at = None;
+        let result = reader.finish_tracked(|&i| at = Some(i), Err, |_| {});
+        assert_eq!(result.is_err(), prohibited);
+        if prohibited {
+            assert_eq!(at, Some(15));
+        } else {
+            assert_eq!(result.unwrap().unwrap().units()[1].1, 15);
+        }
+    }
+}
+
+#[test]
+fn gci_multilayer_applies_each_temporal_cutoff_and_the_refresh_exception() {
+    use super::super::{
+        constraints::BoundConstraints,
+        layers::{LayerRules, immediate_refresh},
+    };
+    use VvcNaluType::*;
+    let seq = |nals: Vec<VvcNalUnit>| {
+        VvcSequenceHeader::inspect_bytes(nals[0].payload().clone())
+            .parsed
+            .unwrap()
+    };
+    let bound = BoundConstraints::new(&seq(sample(|_| {})), None);
+    for limit in [2, 0] {
+        let mut data = video::EXPLICIT.to_vec();
+        if limit == 0 {
+            data[5] &= !0x08;
+        } // vps_max_tid_il_ref_pics_plus1[2][1]
+        let mut graph =
+            VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(data.into())).unwrap();
+        let reference = graph.layer_id(1).unwrap();
+        assert_eq!(graph.output_layer_sets[2].sublayers[1], Some(limit));
+        let baseline = graph.layer_binding(reference).unwrap().rules;
+        assert_eq!(baseline.multilayer_limits.retained_bytes(), 0);
+        let gci = |trail, rap| {
+            seq(sample(|s| {
+                s[5] |= trail;
+                s[6] |= rap;
+            }))
+            .prefix
+            .profile_tier_level
+            .unwrap()
+            .constraints
+        };
+        graph.profiles[0].profile_tier_level.constraints = gci(4, 0x40); // TRAIL, IDR
+        graph.profiles[1].profile_tier_level.constraints = gci(2, 0x20); // STSA, CRA
+        // OLS 2 applies through the reference cutoff. OLS 3 also
+        // retains TID 2. Both profiles apply to an immediate refresh.
+        let rules = graph.layer_binding(reference).unwrap().rules;
+        assert!(rules.multilayer_limits.retained_bytes() > 0);
+        let check = |rules: &LayerRules, tid, kind| {
+            bound
+                .for_picture(rules, tid, immediate_refresh(kind, false, None), false)
+                .check_slice(kind, true, true)
+        };
+        for tid in 0..=3 {
+            assert_eq!(check(&rules, tid, TrailNut).is_err(), tid < limit);
+            if tid > 0 {
+                assert_eq!(check(&rules, tid, StsaNut).is_err(), tid <= 2);
+            }
+        }
+        assert!(check(&rules, 0, IdrNLp).is_err());
+        assert!(check(&rules, 0, CraNut).is_err());
+        graph.profiles[0].profile_tier_level.general_profile_idc = 127;
+        let known = graph.layer_binding(reference).unwrap().rules;
+        assert!(check(&known, 0, IdrNLp).is_ok());
+        assert!(check(&known, 0, CraNut).is_err());
     }
 }

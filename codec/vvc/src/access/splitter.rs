@@ -9,7 +9,7 @@ use super::{
         check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
-    constraints::Constraints,
+    constraints::{BoundConstraints, Constraints},
     inspection::{TimingIndex, VvcTimingContext},
     layers::{LayerBinding, LayerRules, SourceProfiles, bit, immediate_refresh},
     operating_point::{OperatingInfo, opi_unit},
@@ -65,7 +65,7 @@ pub(super) struct SpsTiming {
 }
 
 struct SpsSyntax {
-    constraints: Constraints,
+    constraints: BoundConstraints,
     order: OrderSyntax,
     limits: BpLimits,
     timing: SpsTiming,
@@ -1292,7 +1292,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 ))?;
                 self.same_timing |= sequence.common_picture_timing();
                 slot.insert(SpsSyntax {
-                    constraints: Constraints::new(&sequence, None),
+                    constraints: BoundConstraints::new(&sequence, None),
                     order: OrderSyntax::new(&sequence),
                     limits: BpLimits::sequence(&sequence),
                     timing: SpsTiming {
