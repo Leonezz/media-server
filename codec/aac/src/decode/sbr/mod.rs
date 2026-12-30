@@ -76,7 +76,7 @@ pub struct SbrEvidence {
     pub bits: Range<usize>,
     pub header: SbrHeaderSource,
     pub coupled: bool,
-    /// The effective USAC header enabled low-band envelope flattening.
+    /// The effective USAC SBR info enabled low-band envelope flattening.
     pub preprocessing: bool,
     pub low_delay_grid: Option<LowDelayGrid>,
     pub kx: u8,

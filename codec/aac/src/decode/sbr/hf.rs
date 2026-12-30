@@ -41,20 +41,32 @@ fn predictor(low: &[Row], band: usize) -> (C, C) {
 // ISO/IEC 23003-3:2020, 7.5.2.2 and Table 117. Fit the low-band
 // log-power envelope up to the first master border, before the crossover.
 fn pre_gains(rows: &[Row], k0: usize) -> [f64; 32] {
-    let mut db = [0.; 32];
-    for (band, level) in db[..k0].iter_mut().enumerate() {
-        let power = rows.iter().map(|row| row[band].norm_sqr()).sum::<f64>() / rows.len() as f64;
-        // A completely silent source band contributes zero dB to the fit.
-        if power > 0. {
-            *level = 10. * power.log10();
-        }
+    let mut gains = [1.; 32];
+    let levels = &mut gains[..k0];
+    for (band, power) in levels.iter_mut().enumerate() {
+        *power = rows.iter().map(|row| row[band].norm_sqr()).sum::<f64>() / rows.len() as f64;
     }
-    flatten(&mut db[..k0]);
-    db
+    let peak = levels.iter().copied().fold(0., f64::max);
+    if peak == 0. {
+        return [1.; 32];
+    }
+    // Subtracting a common level cancels in the mean minus the fitted
+    // envelope. Limit the relative amplitude range to 31 magnitude bits
+    // so exact zero and sub-precision FFT residuals have the same weight.
+    const MIN_RELATIVE_POWER: f64 = 1. / (1_u64 << 62) as f64;
+    for power in &mut *levels {
+        *power = 10. * (*power / peak).max(MIN_RELATIVE_POWER).log10();
+    }
+    flatten(levels);
+    gains
 }
 
 // Replace each log-power sample by its compensating amplitude factor.
 fn flatten(levels: &mut [f64]) {
+    if levels.len() < 2 {
+        levels.fill(1.);
+        return;
+    }
     // The constant term is the mean in an orthogonal basis. Centering
     // the frequency indices leaves only three zero-mean terms to fit.
     let n = levels.len() as f64;
@@ -247,13 +259,10 @@ impl Adjustment {
                 - 1;
             let bw = self.bw[group];
             let (a, b) = (a * bw, b * bw * bw);
+            let gain = gains.as_ref().map(|g| g[source]);
             for t in time.clone() {
-                rows[t][k] = low[t + 2][source] + a * low[t + 1][source] + b * low[t][source];
-            }
-            if let Some(gains) = &gains {
-                for row in &mut rows[time.clone()] {
-                    row[k] *= gains[source];
-                }
+                let sample = low[t + 2][source] + a * low[t + 1][source] + b * low[t][source];
+                rows[t][k] = gain.map_or(sample, |g| sample * g);
             }
         }
         rows
@@ -486,6 +495,37 @@ mod tests {
         let gains = pre_gains(&rows, 4);
         for (gain, expected) in gains.into_iter().zip([2., 2., 0.5, 0.5]) {
             assert!((gain - expected).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn preprocessing_has_a_continuous_floor_relative_to_the_signal() {
+        let mut rows = [[C::default(); 64]; 2];
+        for row in &mut rows {
+            row[1] = C::new(0.125, 0.);
+            row[2] = C::new(0., 0.25);
+            row[3] = C::new(0., 0.5);
+        }
+        let gains = pre_gains(&rows, 4);
+        assert!(gains[..4].windows(2).all(|pair| pair[0] > pair[1]));
+        for row in &mut rows {
+            row[0] = C::new(1e-150, 0.);
+        }
+        assert_eq!(pre_gains(&rows, 4), gains);
+        for row in &mut rows {
+            for sample in &mut row[..4] {
+                *sample *= 32768.;
+            }
+        }
+        assert_eq!(pre_gains(&rows, 4), gains);
+        let mut zero = rows;
+        for row in &mut zero {
+            row[0] = C::default();
+        }
+        for bands in 5..=32 {
+            let curve = pre_gains(&rows, bands);
+            assert!(curve[..bands].iter().all(|v| v.is_finite() && *v > 0.));
+            assert_eq!(pre_gains(&zero, bands), curve);
         }
     }
 

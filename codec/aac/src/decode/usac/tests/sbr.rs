@@ -534,11 +534,68 @@ fn preprocessing_follows_info_updates_independently_of_the_header() {
             let evidence = &output.sbr[0];
             assert_eq!(evidence.header, SbrHeaderSource::PreviousFrame);
             assert_eq!(evidence.preprocessing, enabled);
-            if enabled {
-                let (sample, expected) = [(949, 1665), (203, 1519)][i];
-                check(output.pcm[sample], expected);
-            }
+            let (sample, expected) = if enabled {
+                [(949, 1665), (203, 1519)][i]
+            } else {
+                [(307, 1734), (189, 1490)][i]
+            };
+            check(output.pcm[sample], expected);
         }
+    }
+}
+
+#[test]
+fn changing_preprocessing_preserves_the_six_carried_slots() {
+    // FIXVAR extends to slot 38. VARFIX starts at slot 6 of the next
+    // block. Only the second frame's SBR info differs between runs.
+    let first = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x0d, 0xc0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    let second = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x06, 0xc0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    let mut enabled = *second;
+    enabled[6] |= 0x08;
+    let mut switched = decoder(CONFIG);
+    let mut steady = decoder(CONFIG);
+    assert_eq!(decode(&mut switched, first), decode(&mut steady, first));
+    let off = decode(&mut switched, second);
+    let on = decode(&mut steady, &enabled);
+    assert_eq!(&off[..6 * 64], &on[..6 * 64]);
+    check(off[628], 1407);
+    check(off[949], 1679);
+    check(on[949], 1664);
+}
+
+#[test]
+fn coupled_preprocessing_uses_each_channels_own_low_bands() {
+    // Shared timing and balanced levels. Move the only nonzero FD core
+    // between the two channels. The other side still has noise and a tone.
+    let left = &[
+        0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0, 0, 0, 0xe0, 0, 0x40, 0, 0x02, 0x81, 0x80, 0x0c,
+        0x30, 0, 0x18, 0, 0,
+    ];
+    let right = &[
+        0x80, 0, 0x01, 0x48, 0x01, 0x04, 0x9e, 0x36, 0xc0, 0xe0, 0, 0x40, 0, 0x02, 0x81, 0x80,
+        0x0c, 0x30, 0, 0x18, 0, 0,
+    ];
+    let pair = &[0x1b, 0x10, 0x20, 0x59, 0];
+    let active = decode(&mut decoder(pair), left);
+    let swapped = decode(&mut decoder(pair), right);
+    let mut disabled = *left;
+    disabled[9] &= !0x80;
+    let bypass = decode(&mut decoder(pair), &disabled);
+    check(active[2 * 893], -30);
+    check(bypass[2 * 893], 85);
+    assert_eq!(active.len(), 2 * 2048);
+    assert_eq!(active.len(), swapped.len());
+    assert_eq!(active.len(), bypass.len());
+    let (active, _) = active.as_chunks::<2>();
+    let (swapped, _) = swapped.as_chunks::<2>();
+    let (bypass, _) = bypass.as_chunks::<2>();
+    for ((&[l, r], &other), &dry) in active.iter().zip(swapped).zip(bypass) {
+        assert_eq!(other, [r, l]);
+        assert_eq!(r, dry[1]);
     }
 }
 
