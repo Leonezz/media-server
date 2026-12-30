@@ -11,6 +11,7 @@ use wire_codec::{
 mod activation;
 mod format;
 mod properties;
+mod signals;
 mod tensor;
 pub use activation::{
     VvcNeuralActivation, VvcNeuralActivationExtension, VvcNeuralFilterActivation,
@@ -22,6 +23,8 @@ pub use format::{
 pub use properties::{
     VvcNeuralComplexity, VvcNeuralMetadata, VvcNeuralProperties, VvcNeuralScanType,
 };
+pub(super) use signals::Index;
+pub use signals::VvcNeuralSignal;
 pub use tensor::{VvcNeuralColour, VvcNeuralTensor, VvcNeuralTensorFormat, VvcNeuralTensorOrder};
 
 const MAX_INPUTS: u8 = 64;
@@ -186,13 +189,18 @@ impl VvcNeuralFilterCharacteristics {
                     "NNPFC base requires properties",
                 ))
         })?;
-        let properties = present
+        let mut properties = present
             .then(|| {
                 b.scope(f.properties, |b| {
                     VvcNeuralProperties::decode(b, nnpfc_purpose, &mut left)
                 })
             })
             .transpose()?;
+        if let Some(p) = &mut properties
+            && let Some(offset) = &mut p.format.tensor.prompt_byte
+        {
+            *offset -= start / 8;
+        }
         let nnpfc_payload_byte = if nnpfc_mode_idc == VvcNeuralMode::Inline {
             align(b, f.data_alignment, f.nnpfc_alignment_zero_bit_b)?;
             let offset = (b.position() - start) / 8;

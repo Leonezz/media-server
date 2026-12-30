@@ -100,6 +100,10 @@ pub struct VvcNeuralTensor {
     pub nnpfc_inband_prompt_flag: Option<bool>,
     /// A null prompt requires a prompt update at activation.
     pub nnpfc_prompt: Option<VvcNeuralText>,
+    // Starting byte of the actual st(v), relative to the containing payload.
+    // Comparison still needs this range if optional text details were omitted.
+    #[wire(skip)]
+    pub(super) prompt_byte: Option<u32>,
     /// Request the seed from the bitstream.
     pub nnpfc_inband_seed_flag: Option<bool>,
     /// Seed before any per-activation replacement.
@@ -162,8 +166,10 @@ impl VvcNeuralTensor {
         let nnpfc_inband_prompt_flag = (nnpfc_auxiliary_inp_idc & 2 != 0)
             .then(|| b.bit(f.nnpfc_inband_prompt_flag))
             .transpose()?;
+        let mut prompt_byte = None;
         let nnpfc_prompt = if nnpfc_inband_prompt_flag == Some(true) {
             align(b, f.prompt_alignment, f.nnpfc_alignment_zero_bit_c)?;
+            prompt_byte = Some(b.position() / 8);
             Some(string(b, f.nnpfc_prompt, TextKind::Prompt, left, None)?)
         } else {
             None
@@ -245,6 +251,7 @@ impl VvcNeuralTensor {
             nnpfc_auxiliary_inp_idc,
             nnpfc_inband_prompt_flag,
             nnpfc_prompt,
+            prompt_byte,
             nnpfc_inband_seed_flag,
             nnpfc_seed,
             nnpfc_inp_order_idc,

@@ -6,10 +6,12 @@ mod declarations;
 mod depth;
 mod lighting;
 mod masks;
+mod neural;
 mod omni;
 mod optimization;
 mod packed;
 mod processing;
+pub use neural::{VvcNeuralUpdate, VvcNeuralUpdateKind};
 pub use omni::VvcOmnidirectionalSources;
 pub use processing::{VvcProcessingUpdate, VvcProcessingUpdateKind};
 mod regions;
@@ -72,6 +74,7 @@ pub(in crate::access) struct PuSei {
     total: usize,
     pending: [Option<usize>; MAX_IDENTICAL],
     counts: Option<Counts>,
+    neural: neural::Pu,
 }
 
 impl PuSei {
@@ -97,6 +100,7 @@ impl PuSei {
             }
             .into());
         }
+        self.neural.observe(nal, messages, index)?;
         if total <= MAX_IDENTICAL {
             self.pending[self.total] = Some(index);
         } else {
@@ -289,6 +293,7 @@ pub(in crate::access) struct CvsNesting {
     pub(in crate::access) depth: DepthBindings,
     transfer: transfer::History,
     processing: processing::History,
+    neural: neural::History,
     region_format: Option<codec_h26x::VvcRegionFormat>,
     packed_formats: packed::Formats,
     ended_layers: u64,
@@ -302,6 +307,7 @@ impl CvsNesting {
         self.depth.end(layers);
         self.transfer.end(layers);
         self.processing.end(layers);
+        self.neural.end(layers);
     }
 
     pub(in crate::access) fn begin<'a>(
@@ -337,6 +343,7 @@ impl CvsNesting {
         current.depth.end(starts);
         current.transfer.end(starts);
         current.processing.end(starts);
+        current.neural.end(starts);
         let mut single = layers;
         if let Some(counts) = current.counts.as_ref() {
             for (i, &count) in counts.iter().enumerate() {
@@ -553,6 +560,7 @@ pub(in crate::access) struct AuSei<'a> {
     text: text::Pending,
     transforms: transforms::Pending,
     processing: processing::Pending,
+    neural: neural::Pending,
     content: Content,
     pub(in crate::access) drap: DrapTargets,
 }
@@ -629,6 +637,7 @@ impl<'a> AuSei<'a> {
             text: text::Pending::default(),
             transforms: transforms::Pending::default(),
             processing: processing::Pending::default(),
+            neural: neural::Pending::default(),
             content: Content::default(),
             drap: DrapTargets::default(),
         }
@@ -651,6 +660,7 @@ impl<'a> AuSei<'a> {
         projected: bool,
     ) -> Self {
         self.processing.projected = projected;
+        self.neural.projected = projected;
         pictures.select(self.timing.map, self.layers, point);
         self.timing.pictures = Some(pictures);
         self
@@ -689,6 +699,8 @@ impl<'a> AuSei<'a> {
         let packed = self
             .check_packed(units)
             .map_err(|(raw, e)| (&units[raw].1, e))?;
+        self.check_neural(self.targets.packing.layers)
+            .map_err(|(raw, e)| (&units[raw].1, e))?;
         self.check_processing(self.targets.packing.layers)
             .map_err(|(raw, e)| (&units[raw].1, e))?;
         self.timing.finish().map_err(|(layer, error)| {
@@ -723,6 +735,7 @@ impl<'a> AuSei<'a> {
         if h.nal_unit_type != VvcNaluType::TrailNut || h.temporal_id() != 0 {
             self.drap.ineligible |= bit(h.nuh_layer_id);
         }
+        self.neural.vcl |= bit(h.nuh_layer_id);
         self.packed.vcl(h.nuh_layer_id);
         self.timing.vcl(h, delayed_gdr);
     }
@@ -763,6 +776,7 @@ impl<'a> AuSei<'a> {
             &mut bytes,
         )?;
         self.observe_processing(nal, messages, raw, index, &mut bytes)?;
+        self.observe_neural(nal, messages, raw, index, &mut bytes)?;
         for (header, offset, mask, ids) in messages.layer_payloads(nal.header().nuh_layer_id.get())
         {
             let mut layers = mask & self.layers;

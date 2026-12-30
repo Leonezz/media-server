@@ -127,6 +127,7 @@ pub struct VvcSeiMessages {
     // the PU repetition check but cannot cancel non-PON messages.
     omitted_pon_payloads: Vec<(SeiPayload, u32)>,
     processing: Option<Box<processing_nesting::Index>>,
+    neural: Option<Box<neural::Index>>,
     omitted_pri: Option<Box<packed_regions::Omitted>>,
     omitted_picture_signals: Vec<(u32, repetition::PictureSignal)>,
     // Keep fixed arrays out of the much smaller scalar update table.
@@ -233,6 +234,7 @@ impl VvcSeiMessages {
                 .processing
                 .as_deref()
                 .map_or(0, processing_nesting::Index::heap_bytes)
+            + self.neural.as_deref().map_or(0, neural::Index::heap_bytes)
             + buffer_bytes(&self.omitted_picture_signals)
             + buffer_bytes(&self.omitted_arrays)
             + self.omitted_depth.as_ref().map_or(0, |d| d.heap_bytes())

@@ -112,6 +112,14 @@ impl<T> VvcLayeredAccessUnit<T> {
     ) -> impl Iterator<Item = crate::access::VvcProcessingUpdate> + '_ {
         self.targets.processing_updates(layer, false)
     }
+    /// H.274 §8.28 announcements in decoding order, with source NAL
+    /// indices relative to the entire AU. They do not imply execution.
+    pub fn neural_updates(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl Iterator<Item = crate::access::VvcNeuralUpdate> + '_ {
+        self.targets.neural_updates(layer, false)
+    }
     /// Local CTI declarations by ID for this layer in the selected AU.
     pub fn colour_transforms(
         &self,
@@ -430,6 +438,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     ) -> impl Iterator<Item = crate::access::VvcProcessingUpdate> + '_ {
         self.targets.processing_updates(self.layer_id(), false)
     }
+    /// H.274 §8.28 announcements in decoding order, with source NAL
+    /// indices relative to the entire AU. They do not imply execution.
+    pub fn neural_updates(&self) -> impl Iterator<Item = crate::access::VvcNeuralUpdate> + '_ {
+        self.targets.neural_updates(self.layer_id(), false)
+    }
     /// Local CTI sources by ID, relative to the complete AU containing this PU.
     pub fn colour_transforms(
         &self,
@@ -741,6 +754,10 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 }
             }
             let mut picture = self.reader.take_picture()?;
+            if let Err((index, error)) = self.reader.sei.check_neural_output(&picture) {
+                at(&self.reader.units[index].1);
+                return Err(error);
+            }
             picture.field = pu.field;
             if let Err((index, error)) = self.reader.bind_crei(&mut picture, au.crei_active) {
                 at(&self.reader.units[index].1);

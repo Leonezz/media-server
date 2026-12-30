@@ -68,6 +68,7 @@ pub(in crate::access) struct PictureTargets {
     pub(super) text: super::text::Groups,
     pub(super) transforms: super::transforms::Groups,
     pub(super) processing: super::processing::Updates,
+    pub(super) neural: super::neural::Updates,
     pub(super) omni: Option<Box<super::omni::OmniTargets>>,
     pub(in crate::access) lighting: super::lighting::Lighting,
     pub(in crate::access) packing: Targets<codec_h26x::VvcFramePacking>,
@@ -118,6 +119,7 @@ impl PictureTargets {
             text: super::text::Groups::default(),
             transforms: super::transforms::Groups::default(),
             processing: super::processing::Updates::default(),
+            neural: super::neural::Updates::default(),
             omni: None,
             lighting: super::lighting::Lighting::new(present),
             packing: Targets::new(present),
@@ -165,6 +167,7 @@ impl PictureTargets {
             + self.text.heap_bytes()
             + self.transforms.heap_bytes()
             + self.processing.heap_bytes()
+            + self.neural.heap_bytes()
             + self.omni.as_ref().map_or(0, |signals| signals.heap_bytes())
             + self.packing.retained_heap_bytes()
             + self.source_timing.retained_heap_bytes()

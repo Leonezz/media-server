@@ -26,8 +26,8 @@ pub(crate) use repetition::{
     PackedList, TextGroup, TextRecord, TransformGroup,
 };
 pub use repetition::{
-    VvcColourTransformState, VvcColourTransformUpdate, VvcProcessingUpdate,
-    VvcProcessingUpdateKind, VvcTextDescriptionUpdate,
+    VvcColourTransformState, VvcColourTransformUpdate, VvcNeuralUpdate, VvcNeuralUpdateKind,
+    VvcProcessingUpdate, VvcProcessingUpdateKind, VvcTextDescriptionUpdate,
 };
 pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};
 
@@ -511,6 +511,12 @@ impl<T> VvcAccessUnit<T> {
     ) -> impl Iterator<Item = crate::access::VvcProcessingUpdate> + '_ {
         self.targets
             .processing_updates(self.picture.header.nuh_layer_id, false)
+    }
+    /// H.274 §8.28 announcements in decoding order, with source NAL
+    /// indices relative to the entire AU. They do not imply execution.
+    pub fn neural_updates(&self) -> impl Iterator<Item = crate::access::VvcNeuralUpdate> + '_ {
+        self.targets
+            .neural_updates(self.picture.header.nuh_layer_id, false)
     }
     /// Local CTI declarations by ID in this entire AU. A partial source
     /// is returned for tracing even when its whole-picture effect is unknown.
@@ -1140,6 +1146,10 @@ impl<T> VvcAccessUnitAssembler<T> {
             return Ok(None);
         }
         let mut picture = self.take_picture()?;
+        if let Err((index, error)) = self.sei.check_neural_output(&picture) {
+            at(&self.units[index].1);
+            return Err(error);
+        }
         let kind = picture.header.nal_unit_type;
         let start = matches!(self.sequence, Sequence::Start | Sequence::AfterEos)
             || (!picture.mixed() && kind.is_idr());

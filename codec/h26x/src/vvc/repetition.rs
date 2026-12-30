@@ -896,6 +896,15 @@ impl VvcSeiMessages {
                 pon.entries.len() + pon.pon_target_po_id.len()
             }
             SeiData::Codec(VvcSeiPayload::ProcessingOrder(spo)) => spo.entries.len(),
+            SeiData::Codec(VvcSeiPayload::NeuralFilterCharacteristics(c)) => {
+                c.properties.as_ref().map_or(0, |p| {
+                    p.format.input_pictures() + p.format.nnpfc_interpolated_pics.len()
+                })
+            }
+            SeiData::Codec(VvcSeiPayload::NeuralFilterActivation(a)) => a
+                .activation
+                .as_ref()
+                .map_or(0, |p| p.nnpfa_output_flag.len()),
             SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
                 sn.ols_indices().map_or(0, <[u16]>::len)
                     + sn.subpicture_ids().map_or(0, <[u16]>::len)
@@ -921,6 +930,7 @@ impl VvcSeiMessages {
                 .push(sn, duis);
         }
         self.index_processing(header, offset, data, omitted);
+        self.index_neural(header, offset, data, omitted);
         self.keep_regions(offset, data, omitted);
         self.keep_omni(offset, data, omitted);
         if omitted {

@@ -177,6 +177,14 @@ impl<T> VvcPhysicalAccessUnit<T> {
     ) -> impl Iterator<Item = crate::access::VvcProcessingUpdate> + '_ {
         self.targets.processing_updates(layer, true)
     }
+    /// H.274 §8.28 announcements in decoding order, with source NAL
+    /// indices relative to the entire AU. They do not imply execution.
+    pub fn neural_updates(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl Iterator<Item = crate::access::VvcNeuralUpdate> + '_ {
+        self.targets.neural_updates(layer, true)
+    }
     /// Local CTI declarations by ID for this target in the physical AU,
     /// including partial coverage. Resolve the original payload before OLS
     /// extraction or any rewriting of its scalable nesting carrier.

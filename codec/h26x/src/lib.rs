@@ -45,7 +45,7 @@ pub use vvc::neural::{
     VvcNeuralActivation, VvcNeuralActivationExtension, VvcNeuralBitstream, VvcNeuralColour,
     VvcNeuralColourFormat, VvcNeuralComplexity, VvcNeuralFilterActivation,
     VvcNeuralFilterCharacteristics, VvcNeuralFormat, VvcNeuralMetadata, VvcNeuralMode,
-    VvcNeuralPadding, VvcNeuralProperties, VvcNeuralResampling, VvcNeuralScanType,
+    VvcNeuralPadding, VvcNeuralProperties, VvcNeuralResampling, VvcNeuralScanType, VvcNeuralSignal,
     VvcNeuralSpatialOffsets, VvcNeuralTensor, VvcNeuralTensorFormat, VvcNeuralTensorOrder,
     VvcNeuralText,
 };
