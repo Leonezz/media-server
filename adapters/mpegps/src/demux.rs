@@ -360,6 +360,11 @@ impl MpegPsRecordDemuxer {
             PsRecord::ProgramStreamMap(psm) if psm.current_next_indicator => {
                 let mut next = HashMap::new();
                 for entry in &psm.elementary_streams {
+                    // This index only routes unqualified PES IDs. Distinct extended
+                    // streams must never collide or be routed as a single 0xFD stream.
+                    if entry.elementary_stream_id_extension.is_some() {
+                        continue;
+                    }
                     let sid = entry.elementary_stream_id;
                     if let Some(previous) = next.insert(sid, entry.stream_type)
                         && previous != entry.stream_type
@@ -1022,6 +1027,29 @@ mod tests {
         }
         let units = demux.finish_access_unit().unwrap().video;
         assert_eq!(units.len(), 1);
+        assert_eq!(units[0].frames.len(), 2);
+    }
+
+    #[test]
+    fn distinct_extended_ids_do_not_conflict_with_each_other_or_hide_ordinary_tracks() {
+        // Two private 0xFD streams (extensions 0x40 and 0x41), then ordinary AVC.
+        let map = [
+            0, 0, 1, 0xbc, 0, 28, 0xa1, 0xff, 0, 0, 0, 18, 0xa0, 0xfd, 0, 3, 1, 1, 0xc0, 0xa1,
+            0xfd, 0, 3, 1, 1, 0xc1, 0x1b, 0xe0, 0, 0, 0x6a, 0xee, 2, 5,
+        ];
+        let mut demux = MpegPsRecordDemuxer::default();
+        let record = PsRecord::decode_exact(&map[..]).unwrap();
+        let changes = demux.push_record(&record).unwrap();
+        assert_eq!(changes.invalidated, BTreeSet::from([VIDEO]));
+        assert_eq!(
+            demux.stream_types,
+            HashMap::from([(VIDEO, stream_type::H264)])
+        );
+        let video = PsRecord::decode_exact(&pes(VIDEO, AVC)[..]).unwrap();
+        demux.push_record(&video).unwrap();
+        let units = demux.finish_access_unit().unwrap().video;
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].stream_id, VIDEO);
         assert_eq!(units[0].frames.len(), 2);
     }
 

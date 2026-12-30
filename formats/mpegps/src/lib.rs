@@ -7,8 +7,9 @@ pub mod errors;
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectValues, RefRole, StructSchema, ValueInfo,
-    ValueKey, ValueStatus, ValueTable, WireDecode, WireEncode, WireFrame, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectValues, LengthPrefix, RefRole,
+    StructSchema, ValueInfo, ValueKey, ValueStatus, ValueTable, WireDecode, WireEncode, WireFrame,
+    WireInspect, WireSchema,
 };
 
 pub use errors::{MpegPsFormatError, MpegPsFormatResult};
@@ -22,13 +23,22 @@ const SCR_TICKS_PER_BASE: u16 = 300;
 const MAX_PROGRAM_MUX_RATE: u32 = (1 << 22) - 1;
 const MAX_PACK_STUFFING: u8 = 7;
 const PSM_VERSION_MASK: u8 = (1 << 5) - 1;
-const PSM_RESERVED_1: u8 = 0b0110_0000;
+const PSM_RESERVED_1: u8 = 0b0010_0000;
 const PSM_RESERVED_2_AND_MARKER: u8 = 0xff;
+const PSM_ENTRY_HEADER_LEN: usize = 4;
+const PSEUDO_DESCRIPTOR_TAG: u8 = 0x01;
+const PSEUDO_DESCRIPTOR_PAYLOAD_LEN: u8 = 1;
+const PSEUDO_DESCRIPTOR_TOTAL_LEN: usize = 2 + PSEUDO_DESCRIPTOR_PAYLOAD_LEN as usize;
+const STREAM_ID_EXTENSION_BITS: u32 = 7;
+const STREAM_BOUND_MARKER: u8 = 0b11;
+const STREAM_BOUND_EXTENSION_SUFFIX: u8 = 0xB6;
+const MAX_BUFFER_SIZE_BOUND: u16 = (1 << 13) - 1;
 
 // ISO/IEC 13818-1 §§2.5.3–2.5.4. The PSM includes the flags, two
 // descriptor loop lengths and CRC. System headers contain whole P-STD bounds.
 const MIN_PSM_LENGTH: usize = 2 + 2 + 2 + 4;
 const SYSTEM_HEADER_FIXED_LEN: usize = 6;
+// A bound consumes one three-byte unit, or two for a 0xB7 selector.
 const STREAM_BOUND_LEN: usize = 3;
 const PES_HEADER_LEN: usize = 3;
 
@@ -37,6 +47,39 @@ fn check_map_length(len: usize) -> MpegPsFormatResult<()> {
         return Err(MpegPsFormatError::InvalidPsmLength { len });
     }
     Ok(())
+}
+
+fn check_stream_extension(
+    field: &'static str,
+    stream_id: u8,
+    required: bool,
+    extension: Option<u8>,
+) -> MpegPsFormatResult<()> {
+    if required != extension.is_some() {
+        return Err(MpegPsFormatError::StreamIdExtensionPresence {
+            field,
+            stream_id,
+            required,
+        });
+    }
+    if let Some(value) = extension
+        && value >= 1 << STREAM_ID_EXTENSION_BITS
+    {
+        return Err(MpegPsFormatError::InvalidValue {
+            field,
+            value: value.into(),
+        });
+    }
+    Ok(())
+}
+
+fn expect_literal(field: &'static str, actual: u8, expected: u8) -> MpegPsFormatResult<()> {
+    (actual == expected)
+        .then_some(())
+        .ok_or(MpegPsFormatError::InvalidValue {
+            field,
+            value: actual.into(),
+        })
 }
 
 // Use the same checks before buffering a record and when tracing its length
@@ -409,19 +452,107 @@ wire_codec::value_table! {
 
 /// One P-STD stream buffer bound entry inside [`PsSystemHeader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "ps_stream_bound", spec = media_standards::ISO_13818_1_2019, syntax = "2.5.3.5")]
+#[wire(name = "ps_stream_bound", version = 2, spec = media_standards::ISO_13818_1_2019, syntax = "2.5.3.5")]
+#[wire_scope(extension, doc = "Extended selector word preceding the buffer bound.")]
+#[wire_transient(extension_marker, domain = Fixed, doc = "Fixed 11 prefix of the extended selector.")]
+#[wire_transient(extension_zeros, domain = Fixed, doc = "Seven zero bits preceding the extension ID.")]
+#[wire_transient(extension_suffix, domain = Fixed, doc = "Fixed 0xB6 byte following the extended selector.")]
 #[wire_scope(flags, doc = "Packed P-STD buffer bound scale and size word.")]
 #[wire_transient(marker, domain = Fixed, doc = "Fixed two-bit 11 marker prefix.")]
 pub struct PsStreamBound {
     /// PES stream ID or system-header selector for a group of streams or an extended ID.
     #[wire(values = mpeg2_formats::SystemStreamId)]
     pub stream_id: u8,
+    /// Seven-bit identity of the extended stream selected by 0xB7.
+    #[wire(values = mpeg2_formats::StreamIdExtension, semantics = "2.5.3.6")]
+    pub stream_id_extension: Option<u8>,
     /// Scale multiplier selector (0 for 128 bytes, 1 for 1024 bytes).
     #[wire(values = BufferBoundScale)]
     pub buffer_bound_scale: bool,
     /// Thirteen-bit P-STD buffer size bound in scaled units.
     #[wire(domain = Numeric)]
     pub buffer_size_bound: u16,
+}
+
+impl PsStreamBound {
+    fn check_id(id: u8) -> MpegPsFormatResult<u8> {
+        match id {
+            stream_id::SYSTEM_EXTENSION
+            | stream_id::SYSTEM_ALL_AUDIO
+            | stream_id::SYSTEM_ALL_VIDEO
+            | stream_id::PROGRAM_STREAM_MAP.. => Ok(id),
+            stream_id => Err(MpegPsFormatError::UnexpectedStreamId { stream_id }),
+        }
+    }
+
+    fn decode_bound<C: ByteCursor>(c: &mut C) -> MpegPsFormatResult<Self> {
+        let f = &Self::F;
+        let stream_id = c.try_map_u8(f.stream_id, Self::check_id)?;
+        let stream_id_extension = if stream_id == stream_id::SYSTEM_EXTENSION {
+            let id = c.msb_fields::<2, _, _, MpegPsFormatError, _>(f.extension, |b| {
+                b.try_map_bits(f.extension_marker, 2, |v| {
+                    expect_literal("sys.extension_marker", v as u8, STREAM_BOUND_MARKER)
+                })?;
+                b.try_map_bits(f.extension_zeros, 7, |v| {
+                    expect_literal("sys.extension_zeros", v as u8, 0)
+                })?;
+                Ok(b.u8_bits(f.stream_id_extension, STREAM_ID_EXTENSION_BITS)?)
+            })?;
+            c.try_map_u8(f.extension_suffix, |v| {
+                expect_literal("sys.extension_suffix", v, STREAM_BOUND_EXTENSION_SUFFIX)
+            })?;
+            Some(id)
+        } else {
+            None
+        };
+        let (buffer_bound_scale, buffer_size_bound) = c
+            .msb_fields::<2, _, _, MpegPsFormatError, _>(f.flags, |b| {
+                b.try_map_bits(f.marker, 2, |v| {
+                    (v == u64::from(STREAM_BOUND_MARKER)).then_some(()).ok_or(
+                        MpegPsFormatError::InvalidMarker {
+                            field: "sys.bound_marker",
+                            value: v as u8,
+                        },
+                    )
+                })?;
+                Ok((
+                    b.bit(f.buffer_bound_scale)?,
+                    b.u16_bits(f.buffer_size_bound, 13)?,
+                ))
+            })?;
+        Ok(Self {
+            stream_id,
+            stream_id_extension,
+            buffer_bound_scale,
+            buffer_size_bound,
+        })
+    }
+
+    fn write_bound(&self, w: &mut ByteWriter<'_>) -> MpegPsFormatResult<()> {
+        Self::check_id(self.stream_id)?;
+        check_stream_extension(
+            "sys.stream_id_extension",
+            self.stream_id,
+            self.stream_id == stream_id::SYSTEM_EXTENSION,
+            self.stream_id_extension,
+        )?;
+        if self.buffer_size_bound > MAX_BUFFER_SIZE_BOUND {
+            return Err(MpegPsFormatError::InvalidValue {
+                field: "sys.buffer_size_bound",
+                value: self.buffer_size_bound.into(),
+            });
+        }
+        w.write_u8(self.stream_id);
+        let marker = u16::from(STREAM_BOUND_MARKER) << 14;
+        if let Some(id) = self.stream_id_extension {
+            w.write_u16_be(marker | u16::from(id));
+            w.write_u8(STREAM_BOUND_EXTENSION_SUFFIX);
+        }
+        w.write_u16_be(
+            marker | (u16::from(self.buffer_bound_scale) << 13) | self.buffer_size_bound,
+        );
+        Ok(())
+    }
 }
 
 /// ISO/IEC 13818-1 System Header (`0x000001BB`).
@@ -492,7 +623,6 @@ impl WireInspect for PsSystemHeader {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> MpegPsFormatResult<Self> {
         let f = &Self::F;
-        let bf = &PsStreamBound::F;
         let sc = c.bytes(f.start_code, 4)?;
         if sc.as_ref() != [0x00, 0x00, 0x01, stream_id::SYSTEM_HEADER] {
             return Err(MpegPsFormatError::UnexpectedStreamId {
@@ -554,29 +684,7 @@ impl WireInspect for PsSystemHeader {
             let mut stream_bounds = Vec::new();
             let mut idx = 0u32;
             while sub.remaining() != 0 {
-                let entry = sub.scope_indexed(f.stream_bounds, idx, |ec| {
-                    let stream_id = ec.u8(bf.stream_id)?;
-                    let (buffer_bound_scale, buffer_size_bound) = ec
-                        .msb_fields::<2, _, _, MpegPsFormatError, _>(bf.flags, |b| {
-                            b.try_map_bits(bf.marker, 2, |v| {
-                                (v == 0b11)
-                                    .then_some(())
-                                    .ok_or(MpegPsFormatError::InvalidMarker {
-                                        field: "sys.bound_marker",
-                                        value: v as u8,
-                                    })
-                            })?;
-                            Ok((
-                                b.bit(bf.buffer_bound_scale)?,
-                                b.u16_bits(bf.buffer_size_bound, 13)?,
-                            ))
-                        })?;
-                    Ok::<_, MpegPsFormatError>(PsStreamBound {
-                        stream_id,
-                        buffer_bound_scale,
-                        buffer_size_bound,
-                    })
-                })?;
+                let entry = sub.scope_indexed(f.stream_bounds, idx, PsStreamBound::decode_bound)?;
                 stream_bounds.push(entry);
                 idx = idx.saturating_add(1);
             }
@@ -608,7 +716,12 @@ impl WireEncode for PsSystemHeader {
     type Error = MpegPsFormatError;
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> MpegPsFormatResult<()> {
-        let len = SYSTEM_HEADER_FIXED_LEN + self.stream_bounds.len() * STREAM_BOUND_LEN;
+        let len = SYSTEM_HEADER_FIXED_LEN
+            + self
+                .stream_bounds
+                .iter()
+                .map(|b| STREAM_BOUND_LEN * (1 + usize::from(b.stream_id_extension.is_some())))
+                .sum::<usize>();
         let header_length = u16::try_from(len).map_err(|_| MpegPsFormatError::InvalidLength {
             field: "system_header.header_length",
             len,
@@ -635,11 +748,7 @@ impl WireEncode for PsSystemHeader {
                 0x7F
             });
             for bound in &self.stream_bounds {
-                w.write_u8(bound.stream_id);
-                let val = 0xC000u16
-                    | (u16::from(bound.buffer_bound_scale) << 13)
-                    | (bound.buffer_size_bound & 0x1FFF);
-                w.write_u16_be(val);
+                bound.write_bound(w)?;
             }
             Ok(())
         })
@@ -713,7 +822,18 @@ impl InspectValues for PsmStreamType {
 
 /// Elementary stream descriptor entry inside [`ProgramStreamMap`].
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "psm_stream_entry", spec = media_standards::ISO_13818_1_2019, syntax = "2.5.4.1")]
+#[wire(name = "psm_stream_entry", version = 2, spec = media_standards::ISO_13818_1_2019, syntax = "2.5.4.1")]
+#[wire_scope(
+    info,
+    doc = "Bounded elementary stream information, including any extension selector."
+)]
+#[wire_transient(pseudo_descriptor_tag, domain = Fixed, doc = "Fixed tag 0x01 introducing the extended stream identity.")]
+#[wire_transient(pseudo_descriptor_length, domain = Fixed, doc = "Fixed one-byte pseudo-descriptor payload length.")]
+#[wire_scope(
+    extension,
+    doc = "Marker and seven-bit elementary stream ID extension."
+)]
+#[wire_transient(marker, domain = Fixed, doc = "Fixed one bit preceding the extended stream ID.")]
 pub struct PsmStreamEntry {
     /// Stream type of a PES-carried element. Private values depend on the enclosing system.
     #[wire(values = PsmStreamType, constraint = "2.5.4.2",
@@ -722,17 +842,141 @@ pub struct PsmStreamEntry {
     /// Eight-bit elementary stream identifier within the program stream.
     #[wire(values = mpeg2_formats::PesStreamId)]
     pub elementary_stream_id: u8,
-    /// Byte length of the following elementary stream descriptor loop.
+    /// Byte length of the descriptor loop including any three-byte pseudo-descriptor.
     #[wire(domain = Numeric)]
     pub es_info_length: u16,
-    /// Raw elementary stream descriptor bytes.
+    /// Seven-bit identifier for 0xFD when single_extension_stream_flag is clear.
+    #[wire(values = mpeg2_formats::StreamIdExtension, semantics = "2.5.4.2")]
+    pub elementary_stream_id_extension: Option<u8>,
+    /// Raw elementary stream descriptors after any extended stream identity.
     #[wire(domain = Opaque)]
     pub es_info: Bytes,
 }
 
+impl PsmStreamEntry {
+    fn check_id(id: u8, single: bool, previous: &[Self]) -> MpegPsFormatResult<u8> {
+        if single
+            && id == stream_id::EXTENDED_STREAM_ID
+            && previous.iter().any(|e| e.elementary_stream_id == id)
+        {
+            return Err(MpegPsFormatError::UnexpectedStreamId { stream_id: id });
+        }
+        Ok(id)
+    }
+
+    fn needs_extension(id: u8, single: bool) -> bool {
+        id == stream_id::EXTENDED_STREAM_ID && !single
+    }
+
+    fn decode_entry<C: ByteCursor>(
+        c: &mut C,
+        single: bool,
+        previous: &[Self],
+    ) -> MpegPsFormatResult<Self> {
+        let f = &Self::F;
+        let stream_type = c.u8(f.stream_type)?;
+        let elementary_stream_id = c.try_map_u8(f.elementary_stream_id, |id| {
+            Self::check_id(id, single, previous)
+        })?;
+        let extended = Self::needs_extension(elementary_stream_id, single);
+        let (es_info_length, elementary_stream_id_extension, es_info) = c.try_length_prefixed(
+            f.es_info_length,
+            LengthPrefix::U16Be,
+            f.info,
+            |len| {
+                if extended && len < PSEUDO_DESCRIPTOR_TOTAL_LEN {
+                    return Err(MpegPsFormatError::InvalidLength {
+                        field: "psm.es_info_length",
+                        len,
+                    });
+                }
+                Ok(())
+            },
+            |info| {
+                let len = info.remaining() as u16;
+                let extension = if extended {
+                    info.try_map_u8(f.pseudo_descriptor_tag, |v| {
+                        expect_literal("psm.pseudo_descriptor_tag", v, PSEUDO_DESCRIPTOR_TAG)
+                    })?;
+                    info.try_map_u8(f.pseudo_descriptor_length, |v| {
+                        expect_literal(
+                            "psm.pseudo_descriptor_length",
+                            v,
+                            PSEUDO_DESCRIPTOR_PAYLOAD_LEN,
+                        )
+                    })?;
+                    Some(
+                        info.msb_fields::<1, _, _, MpegPsFormatError, _>(f.extension, |b| {
+                            b.try_map_bits(f.marker, 1, |v| {
+                                (v == 1)
+                                    .then_some(())
+                                    .ok_or(MpegPsFormatError::InvalidMarker {
+                                        field: "psm.extension_marker",
+                                        value: v as u8,
+                                    })
+                            })?;
+                            Ok(b.u8_bits(
+                                f.elementary_stream_id_extension,
+                                STREAM_ID_EXTENSION_BITS,
+                            )?)
+                        })?,
+                    )
+                } else {
+                    None
+                };
+                let descriptors = if info.has_remaining() {
+                    info.remaining_bytes(f.es_info)
+                } else {
+                    Bytes::new()
+                };
+                Ok((len, extension, descriptors))
+            },
+        )?;
+        Ok(Self {
+            stream_type,
+            elementary_stream_id,
+            es_info_length,
+            elementary_stream_id_extension,
+            es_info,
+        })
+    }
+
+    fn info_len(&self) -> usize {
+        self.es_info.len()
+            + usize::from(self.elementary_stream_id_extension.is_some())
+                * PSEUDO_DESCRIPTOR_TOTAL_LEN
+    }
+
+    fn write_entry(
+        &self,
+        w: &mut ByteWriter<'_>,
+        single: bool,
+        previous: &[Self],
+    ) -> MpegPsFormatResult<()> {
+        let id = Self::check_id(self.elementary_stream_id, single, previous)?;
+        check_stream_extension(
+            "psm.elementary_stream_id_extension",
+            id,
+            Self::needs_extension(id, single),
+            self.elementary_stream_id_extension,
+        )?;
+        w.write_u8(self.stream_type);
+        w.write_u8(id);
+        // The enclosing map has already been checked against MAX_PSM_LENGTH.
+        w.write_u16_be(self.info_len() as u16);
+        if let Some(extension) = self.elementary_stream_id_extension {
+            w.write_u8(PSEUDO_DESCRIPTOR_TAG);
+            w.write_u8(PSEUDO_DESCRIPTOR_PAYLOAD_LEN);
+            w.write_u8((1 << STREAM_ID_EXTENSION_BITS) | extension);
+        }
+        w.write_slice(&self.es_info);
+        Ok(())
+    }
+}
+
 /// ISO/IEC 13818-1 Program Stream Map (`0x000001BC`) with MPEG-2 CRC-32.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "program_stream_map", spec = media_standards::ISO_13818_1_2019, syntax = "2.5.4.1")]
+#[wire(name = "program_stream_map", version = 2, spec = media_standards::ISO_13818_1_2019, syntax = "2.5.4.1")]
 #[wire_scope(body, doc = "Bounded Program Stream Map payload after map_length.")]
 #[wire_scope(
     elementary_stream_map,
@@ -743,13 +987,11 @@ pub struct PsmStreamEntry {
     domain = Fixed,
     doc = "Four-byte Program Stream Map start code 0x000001BC."
 )]
-#[wire_transient(flags, domain = Structure, doc = "Current/next indicator, extension flag, version, reserved bits and marker.")]
-#[wire_transient(
-    reserved_1,
-    domain = Bitmask,
-    doc = "High bit indicates at most one extended-ID stream when set. Low bit is reserved.",
-    semantics = "2.5.4.2"
+#[wire_scope(
+    flags,
+    doc = "Current/next indicator, extension flag, version, reserved bits and marker."
 )]
+#[wire_transient(reserved_1, domain = Reserved, doc = "One reserved bit set to 1.")]
 #[wire_transient(reserved_2, domain = Reserved, doc = "Seven reserved bits set to 1.")]
 #[wire_transient(marker, domain = Fixed, doc = "Fixed marker bit equal to 1.")]
 pub struct ProgramStreamMap {
@@ -759,6 +1001,9 @@ pub struct ProgramStreamMap {
     /// Set for the current map, clear for the next applicable map.
     #[wire(domain = Flag)]
     pub current_next_indicator: bool,
+    /// When set, at most one 0xFD stream is present and its identity is carried in PES headers.
+    #[wire(domain = Flag, semantics = "2.5.4.2")]
+    pub single_extension_stream_flag: bool,
     /// Five-bit version number incremented on map updates.
     #[wire(domain = Numeric)]
     pub psm_version: u8,
@@ -787,15 +1032,17 @@ impl ProgramStreamMap {
                 stream_type,
                 elementary_stream_id,
                 es_info_length: 0,
+                elementary_stream_id_extension: None,
                 es_info: Bytes::new(),
             })
             .collect();
-        let es_map_len = elementary_streams.len() * 4;
+        let es_map_len = elementary_streams.len() * PSM_ENTRY_HEADER_LEN;
         let map_len = MIN_PSM_LENGTH + es_map_len;
         check_map_length(map_len)?;
         let mut psm = Self {
             map_length: map_len as u16,
             current_next_indicator: true,
+            single_extension_stream_flag: true,
             psm_version,
             program_stream_info_length: 0,
             program_stream_info: Bytes::new(),
@@ -808,10 +1055,22 @@ impl ProgramStreamMap {
         Ok(psm)
     }
 
+    /// Look up an unqualified ID. A 0xFD entry with an explicit extension requires that identity.
     pub fn lookup_stream_type(&self, elem_id: u8) -> Option<u8> {
+        self.lookup_entry(elem_id, None)
+    }
+
+    /// Look up only a stream explicitly identified by the map's pseudo-descriptor.
+    pub fn lookup_extended_stream_type(&self, extension: u8) -> Option<u8> {
+        self.lookup_entry(stream_id::EXTENDED_STREAM_ID, Some(extension))
+    }
+
+    fn lookup_entry(&self, elem_id: u8, extension: Option<u8>) -> Option<u8> {
         self.elementary_streams
             .iter()
-            .find(|s| s.elementary_stream_id == elem_id)
+            .find(|s| {
+                s.elementary_stream_id == elem_id && s.elementary_stream_id_extension == extension
+            })
             .map(|s| s.stream_type)
     }
 }
@@ -822,7 +1081,6 @@ impl WireInspect for ProgramStreamMap {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> MpegPsFormatResult<Self> {
         let f = &Self::F;
-        let ef = &PsmStreamEntry::F;
         let sc = c.bytes(f.start_code, 4)?;
         if sc.as_ref() != [0x00, 0x00, 0x01, stream_id::PROGRAM_STREAM_MAP] {
             return Err(MpegPsFormatError::UnexpectedStreamId {
@@ -853,10 +1111,11 @@ impl WireInspect for ProgramStreamMap {
         ]);
 
         c.sub_bytes(f.body, len, |sub| {
-            let (current_next_indicator, psm_version) = sub
-                .msb_fields::<2, _, _, MpegPsFormatError, _>(f.flags, |b| {
+            let (current_next_indicator, single_extension_stream_flag, psm_version) =
+                sub.msb_fields::<2, _, _, MpegPsFormatError, _>(f.flags, |b| {
                     let cni = b.bit(f.current_next_indicator)?;
-                    b.u8_bits(f.reserved_1, 2)?;
+                    let single = b.bit(f.single_extension_stream_flag)?;
+                    b.bit(f.reserved_1)?;
                     let ver = b.u8_bits(f.psm_version, 5)?;
                     b.u8_bits(f.reserved_2, 7)?;
                     b.try_map_bits(f.marker, 1, |v| {
@@ -867,7 +1126,7 @@ impl WireInspect for ProgramStreamMap {
                                 value: v as u8,
                             })
                     })?;
-                    Ok((cni, ver))
+                    Ok((cni, single, ver))
                 })?;
             let program_stream_info_length = sub.u16_be(f.program_stream_info_length)?;
             let program_stream_info = if program_stream_info_length > 0 {
@@ -887,20 +1146,11 @@ impl WireInspect for ProgramStreamMap {
                     let mut idx = 0u32;
                     while map_sub.remaining() > 0 {
                         let entry = map_sub.scope_indexed(f.elementary_streams, idx, |ec| {
-                            let stream_type = ec.u8(ef.stream_type)?;
-                            let elementary_stream_id = ec.u8(ef.elementary_stream_id)?;
-                            let es_info_length = ec.u16_be(ef.es_info_length)?;
-                            let es_info = if es_info_length > 0 {
-                                ec.bytes(ef.es_info, usize::from(es_info_length))?
-                            } else {
-                                Bytes::new()
-                            };
-                            Ok::<_, MpegPsFormatError>(PsmStreamEntry {
-                                stream_type,
-                                elementary_stream_id,
-                                es_info_length,
-                                es_info,
-                            })
+                            PsmStreamEntry::decode_entry(
+                                ec,
+                                single_extension_stream_flag,
+                                &elementary_streams,
+                            )
                         })?;
                         elementary_streams.push(entry);
                         idx = idx.saturating_add(1);
@@ -926,6 +1176,7 @@ impl WireInspect for ProgramStreamMap {
             Ok(Self {
                 map_length,
                 current_next_indicator,
+                single_extension_stream_flag,
                 psm_version,
                 program_stream_info_length,
                 program_stream_info,
@@ -955,31 +1206,36 @@ impl WireEncode for ProgramStreamMap {
                 value: u64::from(self.psm_version),
             });
         }
-        let es_map_len: usize = self
-            .elementary_streams
-            .iter()
-            .map(|e| 4 + e.es_info.len())
-            .sum();
-        let map_len = MIN_PSM_LENGTH + self.program_stream_info.len() + es_map_len;
+        let es_map_len = self.elementary_streams.iter().fold(0usize, |total, e| {
+            total.saturating_add(PSM_ENTRY_HEADER_LEN + e.info_len())
+        });
+        let map_len = (MIN_PSM_LENGTH + self.program_stream_info.len()).saturating_add(es_map_len);
         check_map_length(map_len)?;
-        let mut buf = Vec::with_capacity(6 + map_len);
-        buf.extend_from_slice(&[0x00, 0x00, 0x01, stream_id::PROGRAM_STREAM_MAP]);
-        buf.extend_from_slice(&(map_len as u16).to_be_bytes());
-        buf.push((u8::from(self.current_next_indicator) << 7) | PSM_RESERVED_1 | self.psm_version);
-        buf.push(PSM_RESERVED_2_AND_MARKER);
-        buf.extend_from_slice(&(self.program_stream_info.len() as u16).to_be_bytes());
-        buf.extend_from_slice(&self.program_stream_info);
-        buf.extend_from_slice(&(es_map_len as u16).to_be_bytes());
-        for entry in &self.elementary_streams {
-            buf.push(entry.stream_type);
-            buf.push(entry.elementary_stream_id);
-            buf.extend_from_slice(&(entry.es_info.len() as u16).to_be_bytes());
-            buf.extend_from_slice(&entry.es_info);
-        }
-        let crc = crc32_mpeg2(&buf);
-        buf.extend_from_slice(&crc.to_be_bytes());
-        writer.write_slice(&buf);
-        Ok(())
+        writer.transaction(|w| {
+            let start = w.len();
+            w.write_slice(&[0x00, 0x00, 0x01, stream_id::PROGRAM_STREAM_MAP]);
+            w.write_u16_be(map_len as u16);
+            w.write_u8(
+                (u8::from(self.current_next_indicator) << 7)
+                    | (u8::from(self.single_extension_stream_flag) << 6)
+                    | PSM_RESERVED_1
+                    | self.psm_version,
+            );
+            w.write_u8(PSM_RESERVED_2_AND_MARKER);
+            w.write_u16_be(self.program_stream_info.len() as u16);
+            w.write_slice(&self.program_stream_info);
+            w.write_u16_be(es_map_len as u16);
+            for (i, entry) in self.elementary_streams.iter().enumerate() {
+                entry.write_entry(
+                    w,
+                    self.single_extension_stream_flag,
+                    &self.elementary_streams[..i],
+                )?;
+            }
+            let crc = crc32_mpeg2(&w.as_slice()[start..]);
+            w.write_u32_be(crc);
+            Ok(())
+        })
     }
 }
 
@@ -1406,7 +1662,318 @@ impl WireDecode for PsRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_codec::{BitHit, BitPos, NodeStatus};
+    use bytes::BytesMut;
+    use wire_codec::{BitHit, BitPos, FieldRole, NodeStatus, SyntaxTree, SyntaxValue};
+
+    // ISO/IEC 13818-1:2019 Tables 2-40 and 2-41, independent of the writers.
+    const EXTENDED_BOUND: &[u8] = &[
+        0, 0, 1, 0xbb, 0, 12, 0x80, 0, 3, 0, 0x21, 0x7f, 0xb7, 0xc0, 0x10, 0xb6, 0xe0, 1,
+    ];
+    const EXTENDED_MAP: &[u8] = &[
+        0, 0, 1, 0xbc, 0, 24, 0xa1, 0xff, 0, 0, 0, 14, 0xa0, 0xfd, 0, 3, 1, 1, 0xc0, 0xa1, 0xfd, 0,
+        3, 1, 1, 0xc1, 5, 0x40, 0x29, 0x72,
+    ];
+
+    fn check_coverage(tree: &SyntaxTree, len: usize) {
+        assert_eq!(tree.root().unwrap().span.byte_range(), 0..len);
+        assert!(tree.diagnostics.is_empty());
+        for node in &tree.nodes {
+            assert_eq!(node.status, NodeStatus::Ok);
+            let mut end = node.span.start;
+            let mut children = tree
+                .nodes
+                .iter()
+                .filter(|child| child.parent == Some(node.id))
+                .peekable();
+            if children.peek().is_none() {
+                if node.span.effective_bits != 0 {
+                    assert_eq!(tree.node_at_bit(end), BitHit::Node(node.id));
+                }
+                continue;
+            }
+            for child in children {
+                assert_eq!(child.span.start, end, "{child:?}");
+                end = child.span.end;
+            }
+            assert_eq!(end, node.span.end, "{node:?}");
+        }
+    }
+
+    #[test]
+    fn extended_ps_records_keep_their_boundaries_at_every_split_and_truncation() {
+        for input in [EXTENDED_BOUND, EXTENDED_MAP] {
+            let expected = PsRecord::decode_exact(input).unwrap();
+            let tail = [0, 0, 1, 0xb9];
+            let full = [input, &tail].concat();
+            let (report, rest) = PsRecord::inspect_prefix(Bytes::copy_from_slice(&full));
+            assert_eq!(report.parsed.unwrap(), expected);
+            assert_eq!(rest.as_ref(), tail);
+            check_coverage(&report.tree, input.len());
+            assert_eq!(PsRecord::peek_frame_len(&full).unwrap(), Some(input.len()));
+            assert!(PsRecord::decode_exact(&full[..]).is_err());
+            assert!(PsRecord::inspect_slice(&full).parsed.is_err());
+            for split in 0..=input.len() {
+                let mut segmented = std::collections::VecDeque::with_capacity(full.len());
+                for &byte in full[..split].iter().rev() {
+                    segmented.push_front(byte);
+                }
+                segmented.extend(&full[split..]);
+                let (record, suffix) = PsRecord::decode_prefix(segmented).unwrap();
+                assert_eq!(record, expected);
+                assert_eq!(suffix, tail);
+                if split < input.len() {
+                    let mut plain = ByteReader::from_slice(&input[..split]);
+                    let error = PsRecord::decode(&mut plain).unwrap_err();
+                    let (traced, rest) =
+                        PsRecord::inspect_prefix(Bytes::copy_from_slice(&input[..split]));
+                    assert_eq!(traced.parsed.unwrap_err().to_string(), error.to_string());
+                    assert_eq!(rest.len(), plain.remaining());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn extended_system_bound_uses_the_second_word_for_scale_and_size() {
+        let report = PsSystemHeader::inspect_slice(EXTENDED_BOUND);
+        let header = report.parsed.unwrap();
+        assert_eq!(
+            header,
+            PsSystemHeader::decode_exact(EXTENDED_BOUND).unwrap()
+        );
+        assert_eq!(header.encode_to_vec().unwrap(), EXTENDED_BOUND);
+        assert_eq!(
+            header.stream_bounds,
+            [PsStreamBound {
+                stream_id: 0xb7,
+                stream_id_extension: Some(0x10),
+                buffer_bound_scale: true,
+                buffer_size_bound: 1,
+            }]
+        );
+        let field = |name| {
+            report
+                .tree
+                .find_by_path(&format!("body.stream_bounds[0].{name}"))
+                .unwrap()
+        };
+        let extension = field("extension.stream_id_extension");
+        assert_eq!(extension.role(), FieldRole::Stored);
+        assert_eq!(extension.value_info().unwrap().label, "Auxiliary video");
+        assert_eq!(extension.span.start, BitPos::new(14, 1));
+        assert_eq!(extension.span.wire_bits(), 7);
+        assert_eq!(field("extension_suffix").span.byte_range(), 15..16);
+        assert_eq!(
+            field("flags.buffer_bound_scale")
+                .value_info()
+                .unwrap()
+                .label,
+            "1024 bytes"
+        );
+        assert_eq!(
+            field("flags.buffer_size_bound").span.start,
+            BitPos::new(16, 3)
+        );
+        assert_eq!(field("flags.buffer_size_bound").value, SyntaxValue::UInt(1));
+
+        // A following ordinary bound stays a separate entry. The 0xFD selector
+        // applies to all extended streams and takes no extension word.
+        let mut mixed = EXTENDED_BOUND.to_vec();
+        mixed[5] = 15;
+        mixed.extend_from_slice(&[0xc0, 0xc0, 9]);
+        let mixed_header = PsSystemHeader::decode_exact(&mixed[..]).unwrap();
+        assert_eq!(mixed_header.stream_bounds.len(), 2);
+        assert_eq!(mixed_header.stream_bounds[1].stream_id_extension, None);
+        assert_eq!(mixed_header.encode_to_vec().unwrap(), mixed);
+        let mut all = EXTENDED_BOUND[..12].to_vec();
+        all[5] = 9;
+        all.extend_from_slice(&[0xfd, 0xe0, 1]);
+        let all_header = PsSystemHeader::decode_exact(&all[..]).unwrap();
+        assert_eq!(all_header.stream_bounds[0].stream_id_extension, None);
+        assert_eq!(all_header.encode_to_vec().unwrap(), all);
+    }
+
+    #[test]
+    fn extended_bound_rejects_bad_literals_and_cannot_borrow_the_next_record() {
+        for (index, mask, path) in [
+            (12, 1, "stream_id"),
+            (13, 0x40, "extension.extension_marker"),
+            (14, 0x80, "extension.extension_zeros"),
+            (15, 1, "extension_suffix"),
+            (16, 0x40, "flags.marker"),
+        ] {
+            let mut bytes = EXTENDED_BOUND.to_vec();
+            bytes[index] ^= mask;
+            let report = PsSystemHeader::inspect_slice(&bytes);
+            let error = PsSystemHeader::decode_exact(&bytes[..]).unwrap_err();
+            assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+            let node = report
+                .tree
+                .find_by_path(&format!("body.stream_bounds[0].{path}"))
+                .unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+        }
+        let mut short = EXTENDED_BOUND.to_vec();
+        short[5] = 9;
+        let (report, suffix) = PsSystemHeader::inspect_prefix(Bytes::copy_from_slice(&short));
+        assert!(report.parsed.is_err());
+        assert_eq!(suffix.as_ref(), &short[15..]);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("body.stream_bounds[0].extension_suffix")
+                .unwrap()
+                .status,
+            NodeStatus::Truncated
+        );
+        let mut reader = ByteReader::from_slice(&short);
+        assert!(PsSystemHeader::decode(&mut reader).is_err());
+        assert_eq!(reader.remaining(), suffix.len());
+    }
+
+    #[test]
+    fn map_distinguishes_two_extended_streams_and_binds_each_pseudo_descriptor() {
+        let report = ProgramStreamMap::inspect_slice(EXTENDED_MAP);
+        let map = report.parsed.unwrap();
+        assert_eq!(map, ProgramStreamMap::decode_exact(EXTENDED_MAP).unwrap());
+        assert_eq!(map.encode_to_vec().unwrap(), EXTENDED_MAP);
+        assert!(!map.single_extension_stream_flag);
+        assert_eq!(map.elementary_streams.len(), 2);
+        assert_eq!(map.lookup_stream_type(0xfd), None);
+        assert_eq!(map.lookup_extended_stream_type(0x42), None);
+        let flag = report
+            .tree
+            .find_by_path("body.flags.single_extension_stream_flag")
+            .unwrap();
+        assert_eq!(flag.role(), FieldRole::Stored);
+        assert_eq!(flag.span.start, BitPos::new(6, 1));
+        assert_eq!(flag.value, SyntaxValue::Bool(false));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("body.flags.reserved_1")
+                .unwrap()
+                .span
+                .wire_bits(),
+            1
+        );
+        for (index, ext, ty, offset) in [(0, 0x40, 0xa0, 18), (1, 0x41, 0xa1, 25)] {
+            let entry = &map.elementary_streams[index];
+            assert_eq!(entry.elementary_stream_id_extension, Some(ext));
+            assert_eq!(entry.es_info_length, 3);
+            assert!(entry.es_info.is_empty());
+            assert_eq!(map.lookup_extended_stream_type(ext), Some(ty));
+            let field = |name| {
+                report
+                    .tree
+                    .find_by_path(&format!(
+                        "body.elementary_stream_map.elementary_streams[{index}].{name}"
+                    ))
+                    .unwrap()
+            };
+            let id = field("info.extension.elementary_stream_id_extension");
+            assert_eq!(id.role(), FieldRole::Stored);
+            assert_eq!(id.value, SyntaxValue::UInt(ext.into()));
+            assert_eq!(id.value_info().unwrap().status, ValueStatus::Private);
+            assert_eq!(id.span.start, BitPos::new(offset, 1));
+            assert_eq!(id.span.wire_bits(), 7);
+            let length = field("es_info_length");
+            assert_eq!(
+                report.tree.length_bound(length.id).unwrap().payload,
+                field("info").id
+            );
+        }
+    }
+
+    #[test]
+    fn map_only_consumes_the_extension_when_both_conditions_hold() {
+        for (flags, ty, id, crc) in [
+            (0xa1, 0x1b, 0xe0, [0x2a, 0x4e, 0xd8, 0x8f]),
+            (0xe1, 0xa0, 0xfd, [0xf7, 5, 0xec, 0xc9]),
+        ] {
+            let mut bytes = vec![
+                0, 0, 1, 0xbc, 0, 16, flags, 0xff, 0, 0, 0, 6, ty, id, 0, 2, 0x52, 0,
+            ];
+            bytes.extend_from_slice(&crc);
+            let map = ProgramStreamMap::decode_exact(&bytes[..]).unwrap();
+            assert_eq!(map.single_extension_stream_flag, flags == 0xe1);
+            assert_eq!(map.lookup_stream_type(id), Some(ty));
+            assert_eq!(
+                map.elementary_streams[0].elementary_stream_id_extension,
+                None
+            );
+            assert_eq!(map.elementary_streams[0].es_info.as_ref(), [0x52, 0]);
+            assert_eq!(map.encode_to_vec().unwrap(), bytes);
+        }
+        let bytes = Bytes::from_static(&[
+            0, 0, 1, 0xbc, 0, 26, 0xa1, 0xff, 0, 0, 0, 16, 0xa0, 0xfd, 0, 5, 1, 1, 0xc0, 0x52, 0,
+            0xa1, 0xfd, 0, 3, 1, 1, 0xc1, 0x64, 0xfd, 7, 0x67,
+        ]);
+        let map = ProgramStreamMap::decode_exact(bytes.clone()).unwrap();
+        assert_eq!(
+            map.elementary_streams[0].es_info.as_ptr(),
+            bytes[19..].as_ptr()
+        );
+        assert_eq!(map.elementary_streams[0].es_info.as_ref(), [0x52, 0]);
+        assert_eq!(map.lookup_extended_stream_type(0x41), Some(0xa1));
+        let mut prefixed = BytesMut::from(&b"prefix"[..]);
+        map.encode(&mut ByteWriter::new(&mut prefixed)).unwrap();
+        assert_eq!(&prefixed[6..], bytes.as_ref());
+    }
+
+    #[test]
+    fn invalid_extension_headers_fail_at_the_deciding_field() {
+        for (index, bad, path) in [
+            (15, 2, "es_info_length"),
+            (16, 2, "info.pseudo_descriptor_tag"),
+            (17, 2, "info.pseudo_descriptor_length"),
+            (18, 0x40, "info.extension.marker"),
+        ] {
+            let mut bytes = EXTENDED_MAP.to_vec();
+            bytes[index] = bad;
+            let report = ProgramStreamMap::inspect_slice(&bytes);
+            let err = ProgramStreamMap::decode_exact(&bytes[..]).unwrap_err();
+            assert_eq!(report.parsed.unwrap_err().to_string(), err.to_string());
+            let node = report
+                .tree
+                .find_by_path(&format!(
+                    "body.elementary_stream_map.elementary_streams[0].{path}"
+                ))
+                .unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert!(report.tree.find_by_path("body.crc32").is_none());
+        }
+        let duplicate = [
+            0, 0, 1, 0xbc, 0, 18, 0xe1, 0xff, 0, 0, 0, 8, 0xa0, 0xfd, 0, 0, 0xa1, 0xfd, 0, 0, 6,
+            0x1e, 0xed, 0xb1,
+        ];
+        let report = ProgramStreamMap::inspect_slice(&duplicate);
+        assert!(matches!(
+            report.parsed,
+            Err(MpegPsFormatError::UnexpectedStreamId { stream_id: 0xfd })
+        ));
+        assert!(ProgramStreamMap::with_streams(1, vec![(0xa0, 0xfd), (0xa1, 0xfd)]).is_err());
+    }
+
+    #[test]
+    fn invalid_extension_combinations_cannot_commit_partial_records() {
+        let mut output = BytesMut::from(&b"keep"[..]);
+        let mut writer = ByteWriter::new(&mut output);
+        for (id, extension) in [(0xb7, None), (0xb7, Some(0x80)), (0xfd, Some(1))] {
+            let mut header = PsSystemHeader::decode_exact(EXTENDED_BOUND).unwrap();
+            header.stream_bounds[0].stream_id = id;
+            header.stream_bounds[0].stream_id_extension = extension;
+            assert!(header.encode(&mut writer).is_err());
+            assert_eq!(writer.as_slice(), b"keep");
+        }
+        for (id, extension) in [(0xfd, None), (0xfd, Some(0x80)), (0xe0, Some(1))] {
+            let mut map = ProgramStreamMap::decode_exact(EXTENDED_MAP).unwrap();
+            map.elementary_streams[1].elementary_stream_id = id;
+            map.elementary_streams[1].elementary_stream_id_extension = extension;
+            assert!(map.encode(&mut writer).is_err());
+            assert_eq!(writer.as_slice(), b"keep");
+        }
+    }
 
     #[test]
     fn reject_known_invalid_lengths_without_waiting_for_the_body() {
@@ -1586,6 +2153,7 @@ mod tests {
             packet_rate_restriction_flag: false,
             stream_bounds: vec![PsStreamBound {
                 stream_id: 0xE0,
+                stream_id_extension: None,
                 buffer_bound_scale: true,
                 buffer_size_bound: 232,
             }],

@@ -33,6 +33,10 @@ pub fn nonnegative_ticks_to_ns(ticks: i128) -> Option<u64> {
 }
 
 pub mod stream_id {
+    /// System-header selector for an individual extended stream (Table 2-40).
+    pub const SYSTEM_EXTENSION: u8 = 0xB7;
+    pub const SYSTEM_ALL_AUDIO: u8 = 0xB8;
+    pub const SYSTEM_ALL_VIDEO: u8 = 0xB9;
     pub const PROGRAM_END: u8 = 0xB9;
     pub const PACK_HEADER: u8 = 0xBA;
     pub const SYSTEM_HEADER: u8 = 0xBB;
@@ -48,6 +52,8 @@ pub mod stream_id {
     pub const EMM_STREAM: u8 = 0xF1;
     pub const DSMCC_STREAM: u8 = 0xF2;
     pub const H222_TYPE_E: u8 = 0xF8;
+    /// PES stream whose identity is completed by the stream ID extension.
+    pub const EXTENDED_STREAM_ID: u8 = 0xFD;
     pub const PROGRAM_STREAM_DIRECTORY: u8 = 0xFF;
 
     pub const fn is_video(id: u8) -> bool {
@@ -199,7 +205,7 @@ pub const fn with_private_assignments<const N: usize>(
     rows
 }
 
-// System headers add three group selectors to the PES stream IDs. Keep the
+// System headers add three selectors to the PES stream IDs. Keep the
 // extra selectors out of PES fields, where the same bytes can be start codes.
 macro_rules! stream_ids {
     ($($entry:tt),+ $(,)?) => {
@@ -213,9 +219,9 @@ macro_rules! stream_ids {
             /// Stream selectors for system header buffer bounds.
             pub SystemStreamId, "mpeg2.system_stream_id", media_standards::H222_0_V9, "2.5.3.6",
             [
-                (Exact(0xB7), Assigned, "Stream ID extension", "A following extension identifies a single extended stream."),
-                (Exact(0xB8), Assigned, "All audio", "The buffer bound applies to every audio stream."),
-                (Exact(0xB9), Assigned, "All video", "The buffer bound applies to every video stream."),
+                (Exact(stream_id::SYSTEM_EXTENSION as u64), Assigned, "Stream ID extension", "A following extension identifies a single extended stream."),
+                (Exact(stream_id::SYSTEM_ALL_AUDIO as u64), Assigned, "All audio", "The buffer bound applies to every audio stream."),
+                (Exact(stream_id::SYSTEM_ALL_VIDEO as u64), Assigned, "All video", "The buffer bound applies to every video stream."),
                 $($entry),+
             ]
         }
@@ -242,9 +248,22 @@ stream_ids! {
     (Exact(0xFA), Assigned, "SL-packetized stream", "MPEG-4 Systems synchronization layer packets."),
     (Exact(0xFB), Assigned, "M4Mux stream", "MPEG-4 Systems multiplex."),
     (Exact(0xFC), Assigned, "Metadata stream", "PES packets containing metadata."),
-    (Exact(0xFD), Assigned, "Extended stream ID", "The PES extension identifies the stream. A system header bound covers all extended streams."),
+    (Exact(stream_id::EXTENDED_STREAM_ID as u64), Assigned, "Extended stream ID", "The PES extension identifies the stream. A system header bound covers all extended streams."),
     (Exact(0xFE), Reserved, "Reserved data stream", "Reserved for a data stream."),
     (Exact(stream_id::PROGRAM_STREAM_DIRECTORY as u64), Assigned, "Program stream directory", "Directory of access points in a program stream."),
+}
+
+wire_codec::value_table! {
+    /// Seven-bit extension assignments shared by PES, system headers and program stream maps.
+    pub StreamIdExtension, "mpeg2.stream_id_extension", media_standards::ISO_13818_1_2019, "Table 2-27",
+    [
+        (Exact(0x00), Assigned, "IPMP control information", "MPEG-2 IPMP control information stream."),
+        (Exact(0x01), Assigned, "IPMP stream", "MPEG-2 intellectual property management and protection stream."),
+        (Range(0x02, 0x0F), Assigned, "MPEG-4 text", "Text stream defined by ISO/IEC 14496-17."),
+        (Range(0x10, 0x1F), Assigned, "Auxiliary video", "Auxiliary video stream defined by ISO/IEC 23002-3."),
+        (Range(0x20, 0x3F), Reserved, "Reserved data stream", "Reserved for a data stream."),
+        (Range(0x40, 0x7F), Private, "Private stream", "Private stream identified by its seven-bit extension."),
+    ]
 }
 
 wire_codec::value_table! {
@@ -495,6 +514,19 @@ mod tests {
             "Video stream"
         );
         assert_eq!(PesStreamId::TABLE.lookup(0xfe).unwrap().status, Reserved);
+        let extensions = StreamIdExtension::TABLE;
+        for code in 0..=0x7f {
+            let status = match code {
+                0..=0x1f => Assigned,
+                0x20..=0x3f => Reserved,
+                _ => Private,
+            };
+            assert_eq!(extensions.lookup(code).unwrap().status, status);
+        }
+        assert!(extensions.lookup(0x80).is_none());
+        assert_eq!(extensions.lookup(0x0f).unwrap().label, "MPEG-4 text");
+        assert_eq!(extensions.lookup(0x10).unwrap().label, "Auxiliary video");
+        assert_eq!(extensions.refs[0].clause, Some("Table 2-27"));
         assert_eq!(
             PesScramblingControl::TABLE.lookup(3).unwrap().status,
             Private

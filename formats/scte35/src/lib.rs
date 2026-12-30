@@ -1208,7 +1208,7 @@ pub struct SpliceInfoSection {
     #[wire(domain = Flag)]
     pub encrypted_packet: bool,
     /// Encryption algorithm code. Undefined when encrypted_packet is clear.
-    #[wire(values = EncryptionAlgorithm)]
+    #[wire(contextual_values = EncryptionAlgorithm)]
     pub encryption_algorithm: u8,
     /// 33-bit 90 kHz PTS offset added to splice times in this section.
     #[wire(domain = Numeric, unit = "90kHz")]
@@ -1351,7 +1351,7 @@ impl WireInspect for SpliceInfoSection {
         let (encrypted_packet, encryption_algorithm, pts_adjustment) = c
             .msb_fields::<5, _, _, Scte35Error, _>(f.pts_header, |b| {
                 let enc = b.bit(f.encrypted_packet)?;
-                let alg = b.u8_bits(f.encryption_algorithm, 6)?;
+                let alg = b.u8_bits(f.encryption_algorithm.when(enc), 6)?;
                 let adj = b.bits(f.pts_adjustment, 33)?;
                 Ok((enc, alg, adj))
             })?;
@@ -1612,6 +1612,40 @@ mod tests {
     }
 
     #[test]
+    fn a_clear_section_preserves_the_algorithm_bits_without_assigning_an_algorithm() {
+        use wire_codec::SyntaxValue;
+
+        // splice_null, encrypted_packet = 0, algorithm bits = 2, valid MPEG-2 CRC.
+        let raw = decode_hex_0x("0xfc301100040000000000fff000000000659433e7").unwrap();
+        let section = SpliceInfoSection::decode_exact(raw.clone()).unwrap();
+        let report = SpliceInfoSection::inspect_bytes(raw.clone());
+        assert_eq!(report.parsed.unwrap(), section);
+        assert!(!section.encrypted_packet);
+        assert_eq!(section.encryption_algorithm, 2);
+        assert_eq!(section.encode_to_bytes().unwrap(), raw);
+        let algorithm = report
+            .tree
+            .find_by_path("pts_header.encryption_algorithm")
+            .unwrap();
+        assert_eq!(algorithm.value, SyntaxValue::UInt(2));
+        assert_eq!(
+            algorithm.desc.key,
+            "scte35-formats/scte35_splice_info_section@1.encryption_algorithm"
+        );
+        assert_eq!(algorithm.span.start.to_wire_bits(), 33);
+        assert_eq!(algorithm.span.wire_bits(), 6);
+        assert_eq!(
+            report.tree.node_at_bit(algorithm.span.start),
+            BitHit::Node(algorithm.id)
+        );
+        assert!(algorithm.value_info().is_none());
+        assert_eq!(
+            algorithm.desc.semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
+    }
+
+    #[test]
     fn command_codes_survive_unimplemented_payloads_and_rejected_sections() {
         // A splice_schedule with zero events remains opaque in this parser.
         let section = SpliceInfoSection::new(
@@ -1685,6 +1719,10 @@ mod tests {
 
         let mut encrypted = raw.to_vec();
         encrypted[4] = 0x84; // encrypted_packet = 1, encryption_algorithm = 2.
+        assert!(matches!(
+            SpliceInfoSection::decode_exact(&encrypted[..]),
+            Err(Scte35Error::EncryptedPacket)
+        ));
         let report = SpliceInfoSection::inspect_slice(&encrypted);
         assert!(matches!(report.parsed, Err(Scte35Error::EncryptedPacket)));
         let algorithm = report
@@ -1692,6 +1730,10 @@ mod tests {
             .find_by_path("pts_header.encryption_algorithm")
             .unwrap();
         assert_eq!(algorithm.value_info().unwrap().label, "DES CBC");
+        assert_eq!(
+            algorithm.desc.key,
+            SpliceInfoSection::F.encryption_algorithm.descriptor().key
+        );
         assert!(report.tree.find_by_path("splice_command_type").is_none());
     }
 
