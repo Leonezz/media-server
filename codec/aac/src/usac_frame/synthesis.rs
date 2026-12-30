@@ -27,8 +27,6 @@ pub enum UnsupportedTool {
     Pvc,
     #[error("harmonic SBR transposition")]
     HarmonicSbr,
-    #[error("SBR pre-processing")]
-    SbrPreprocessing,
 }
 
 /// A recognized coding choice. Damaged data and missing references are
@@ -69,7 +67,6 @@ impl Diagnostic for SynthesisLimit {
                     UnsupportedTool::Crossfade => "crossfade",
                     UnsupportedTool::Pvc => "pvc",
                     UnsupportedTool::HarmonicSbr => "harmonic_sbr",
-                    UnsupportedTool::SbrPreprocessing => "sbr_preprocessing",
                 };
                 reason!("aac.usac.unsupported_tool", bit, tool = label)
             }
@@ -132,7 +129,7 @@ pub enum FdEntry {
 
 impl SbrPrefix {
     // Configuration enables optional tools. Only the AU selects
-    // harmonic transposition, preprocessing and PVC mode.
+    // harmonic transposition and PVC mode.
     fn unsupported_tool(&self) -> Option<UnsupportedTool> {
         let info = self.update.parameters().map(|p| p.info);
         if info.is_some_and(|i| matches!(i.bs_pvc_mode, Some(PvcMode::Mode1 | PvcMode::Mode2))) {
@@ -145,9 +142,6 @@ impl SbrPrefix {
                 | SbrChannels::Separate([Patching::Harmonic(_), _] | [_, Patching::Harmonic(_)])
         ) {
             return Some(UnsupportedTool::HarmonicSbr);
-        }
-        if info.is_some_and(|i| i.bs_sbr_preprocessing) {
-            return Some(UnsupportedTool::SbrPreprocessing);
         }
         None
     }

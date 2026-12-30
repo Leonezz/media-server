@@ -38,6 +38,66 @@ fn predictor(low: &[Row], band: usize) -> (C, C) {
     }
 }
 
+// ISO/IEC 23003-3:2020, 7.5.2.2 and Table 117. Fit the low-band
+// log-power envelope up to the first master border, before the crossover.
+fn pre_gains(rows: &[Row], k0: usize) -> [f64; 32] {
+    let mut db = [0.; 32];
+    for (band, level) in db[..k0].iter_mut().enumerate() {
+        let power = rows.iter().map(|row| row[band].norm_sqr()).sum::<f64>() / rows.len() as f64;
+        // A completely silent source band contributes zero dB to the fit.
+        if power > 0. {
+            *level = 10. * power.log10();
+        }
+    }
+    flatten(&mut db[..k0]);
+    db
+}
+
+// Replace each log-power sample by its compensating amplitude factor.
+fn flatten(levels: &mut [f64]) {
+    // The constant term is the mean in an orthogonal basis. Centering
+    // the frequency indices leaves only three zero-mean terms to fit.
+    let n = levels.len() as f64;
+    let mean = levels.iter().sum::<f64>() / n;
+    // The cubic interpolates every level on grids of up to four points.
+    if levels.len() <= 4 {
+        for power in levels {
+            *power = 10_f64.powf((mean - *power) / 20.);
+        }
+        return;
+    }
+    let center = (n - 1.) / 2.;
+    let moment = |order| {
+        (0..levels.len())
+            .map(|k| (k as f64 - center).powi(order))
+            .sum::<f64>()
+    };
+    let second = moment(2);
+    let variance = second / n;
+    let ratio = moment(4) / second;
+    let basis = |k: usize| {
+        let x = k as f64 - center;
+        [x, x * x - variance, x * (x * x - ratio)]
+    };
+    let mut dot = [0.; 3];
+    let mut norm = [0.; 3];
+    for (k, &y) in levels.iter().enumerate() {
+        for (i, v) in basis(k).into_iter().enumerate() {
+            dot[i] += v * (y - mean);
+            norm[i] += v * v;
+        }
+    }
+    let coefficients: [f64; 3] = std::array::from_fn(|i| dot[i] / norm[i]);
+    for (k, gain) in levels.iter_mut().enumerate() {
+        let deviation = basis(k)
+            .into_iter()
+            .zip(coefficients)
+            .map(|(x, c)| x * c)
+            .sum::<f64>();
+        *gain = 10_f64.powf(-deviation / 20.);
+    }
+}
+
 fn chirp(old: InverseFilterMode, mode: InverseFilterMode, previous: f64) -> f64 {
     use InverseFilterMode::*;
     let value = match (old, mode) {
@@ -172,6 +232,10 @@ impl Adjustment {
         }
         let mut predictors = [None; 32];
         let time = p.grid.borders[0]..p.grid.borders[p.grid.high.len()];
+        let gains = p.settings.preprocessing.then(|| {
+            let k0 = usize::from(p.bands.frequencies().master()[0]);
+            pre_gains(&rows[time.clone()], k0)
+        });
         for (m, source) in p.bands.patches().iter().cloned().flatten().enumerate() {
             let k = start + m;
             let (a, b) = *predictors[source].get_or_insert_with(|| predictor(low, source));
@@ -185,6 +249,11 @@ impl Adjustment {
             let (a, b) = (a * bw, b * bw * bw);
             for t in time.clone() {
                 rows[t][k] = low[t + 2][source] + a * low[t + 1][source] + b * low[t][source];
+            }
+            if let Some(gains) = &gains {
+                for row in &mut rows[time.clone()] {
+                    row[k] *= gains[source];
+                }
             }
         }
         rows
@@ -384,6 +453,41 @@ fn levels(rows: &[Row], p: &Packet, i: usize, tones: u64, attack: bool) -> Curve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_band_fit_ignores_the_residual_orthogonal_to_a_cubic() {
+        // The fourth difference of a cubic is zero. This residual changes
+        // the measurements but cannot change the fitted curve.
+        let mut levels = [0.; 5];
+        let residual = [1., -4., 6., -4., 1.];
+        let polynomial = |x: f64| 30. + x - 2. * x * x + x * x * x;
+        for (i, level) in levels.iter_mut().enumerate() {
+            *level = polynomial(i as f64 - 2.) + residual[i];
+        }
+        flatten(&mut levels);
+        for (i, gain) in levels.into_iter().enumerate() {
+            let db = 26. - polynomial(i as f64 - 2.);
+            assert!((gain - 10_f64.powf(db / 20.)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn preprocessing_uses_complex_power_and_stays_finite_on_silence() {
+        let mut rows = [[C::default(); 64]; 2];
+        assert_eq!(pre_gains(&rows, 32), [1.; 32]);
+        // Four points interpolate exactly. The large fifth band is outside k0.
+        for row in &mut rows {
+            row[0] = C::new(3., 4.);
+            row[1] = C::new(0., 5.);
+            row[2] = C::new(0., 20.);
+            row[3] = C::new(20., 0.);
+            row[4] = C::new(1000., 0.);
+        }
+        let gains = pre_gains(&rows, 4);
+        for (gain, expected) in gains.into_iter().zip([2., 2., 0.5, 0.5]) {
+            assert!((gain - expected).abs() < 1e-12);
+        }
+    }
 
     #[test]
     fn shaping_clamps_the_quiet_slot_and_preserves_envelope_energy() {

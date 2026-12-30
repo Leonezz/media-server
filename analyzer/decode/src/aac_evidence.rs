@@ -153,6 +153,9 @@ impl QmfFrame<'_> {
                 ),
                 ("Envelopes", ext.envelopes.len().to_string()),
             ];
+            if ext.preprocessing {
+                fields.push(("SBR preprocessing", "Enabled".into()));
+            }
             if let Some(grid) = ext.low_delay_grid {
                 fields.push((
                     "Low-delay grid",

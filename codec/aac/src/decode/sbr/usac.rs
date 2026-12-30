@@ -70,6 +70,7 @@ fn append_element(
     let settings = Settings {
         bands: header.band_parameters(info),
         coarse: info.bs_amp_res,
+        preprocessing: info.bs_sbr_preprocessing,
         extra2: header.extra2,
     };
     let data = prefix.spectrum().ok_or_else(missing)?;

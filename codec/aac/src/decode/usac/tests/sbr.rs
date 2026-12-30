@@ -510,7 +510,69 @@ fn shaping_modes_belong_to_each_channel_across_a_coupling_change() {
 }
 
 #[test]
-fn inactive_pvc_and_shaping_do_not_enable_preprocessing() {
+fn preprocessing_follows_info_updates_independently_of_the_header() {
+    // Identical FD cores with an arithmetic reset, constant envelope and
+    // three tones. The info-only updates do not replace the default header.
+    let mut update = [
+        0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0xa1, 0, 0, 0x32, 0x3a, 0, 0xbb, 0x29, 0, 0x20,
+    ];
+    let reuse = &[
+        0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0, 0, 0x19, 0x1d, 0, 0x5d, 0x94, 0x80, 0x10,
+    ];
+    let mut d = decoder(CONFIG);
+    let first = d.decode(Bytes::from_static(START)).unwrap();
+    assert!(!first.sbr[0].preprocessing);
+    for enabled in [true, false] {
+        if !enabled {
+            update[6] = 0xa0;
+        }
+        for (i, frame) in [update.as_slice(), reuse.as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            let output = d.decode(Bytes::copy_from_slice(frame)).unwrap();
+            let evidence = &output.sbr[0];
+            assert_eq!(evidence.header, SbrHeaderSource::PreviousFrame);
+            assert_eq!(evidence.preprocessing, enabled);
+            if enabled {
+                let (sample, expected) = [(949, 1665), (203, 1519)][i];
+                check(output.pcm[sample], expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn preprocessing_combines_with_a_crossover_change_and_with_inter_tes() {
+    let mut d = decoder(CONFIG);
+    let on = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x03, 0x23, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
+    ];
+    check(decode(&mut d, on)[959], 58);
+    let raised = d
+        .decode(Bytes::from_static(&[
+            0x14, 0x80, 0x17, 0xd1, 0x72, 0x94, 0, 0x03, 0, 0x01, 0x60,
+        ]))
+        .unwrap();
+    assert_eq!(raised.sbr[0].kx, 15);
+    assert!(raised.sbr[0].preprocessing);
+    check(raised.pcm[949], 1645);
+    let both = decoder(SHAPING)
+        .decode(Bytes::from_static(&[
+            0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x03, 0x23, 0xa0, 0x1d, 0x76, 0x52, 0,
+            0x40,
+        ]))
+        .unwrap();
+    assert!(both.sbr[0].preprocessing);
+    assert_eq!(
+        both.sbr[0].envelopes[0].inter_tes,
+        Some(crate::usac_frame::InterTesMode::Gamma4)
+    );
+    check(both.pcm[959], 5);
+}
+
+#[test]
+fn inactive_pvc_and_shaping_leave_conventional_replication_unchanged() {
     let mut d = decoder(&[0x1b, 0x08, 0x03, 0x59, 0]);
     let mut reference = decoder(CONFIG);
     assert_eq!(
@@ -524,16 +586,6 @@ fn inactive_pvc_and_shaping_do_not_enable_preprocessing() {
         decode(&mut reference, START)
     );
     assert_eq!(decode(&mut d, REUSE), decode(&mut reference, REUSE));
-    let preprocessing = Bytes::from_static(&[
-        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x0b, 0x63, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
-    ]);
-    assert!(matches!(
-        decoder(CONFIG).decode_pcm(preprocessing),
-        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
-            bit: 47,
-            tool: UnsupportedTool::SbrPreprocessing
-        }))
-    ));
 }
 
 const HBE: &[u8] = &[0x1b, 0x08, 0x04, 0x59, 0];

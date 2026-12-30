@@ -301,6 +301,40 @@ fn continuous_fd_history_replaces_a_bad_cold_tcx_transition() {
 }
 
 #[test]
+fn sbr_preprocessing_tracks_the_effective_selection_through_replay() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
+    let first = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
+    ];
+    let on = &[
+        0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0xa1, 0, 0, 0x32, 0x3a, 0, 0xbb, 0x29, 0, 0x20,
+    ];
+    let reuse = &[
+        0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0, 0, 0x19, 0x1d, 0, 0x5d, 0x94, 0x80, 0x10,
+    ];
+    let off = &[
+        0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0xa0, 0, 0, 0x32, 0x3a, 0, 0xbb, 0x29, 0, 0x20,
+    ];
+    let s = file(&[(asc, &[first, on, reuse, off, reuse])]);
+    let mut cursor = crate::playback().audio();
+    for id in [1, 2, 3, 4, 5, 3] {
+        let chunk = cursor.decode_audio(&s, FrameId(id)).unwrap();
+        let probe = chunk.probe.unwrap();
+        let grid = probe
+            .regions
+            .iter()
+            .find(|r| r.label.starts_with("SBR · "))
+            .unwrap();
+        let selected = grid
+            .fields
+            .iter()
+            .any(|(k, v)| *k == "SBR preprocessing" && v == "Enabled");
+        assert_eq!(selected, matches!(id, 2 | 3));
+        assert_eq!(grid.sources[0].frame_id, FrameId(id));
+    }
+}
+
+#[test]
 fn inter_tes_reports_the_selected_factor_including_explicit_zero() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x4b, 0x20];
     let selected = &[

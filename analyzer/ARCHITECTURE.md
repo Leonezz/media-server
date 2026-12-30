@@ -1423,14 +1423,17 @@ channels share timing and inverse filtering while retaining separate
 predictors. Embedded pre-roll primes the entire signal path. Publish the
 new history only after all elements have rendered successfully.
 Reject other ratios, LFE with SBR and MPEG Surround at binding. Check
-harmonic transposition, PVC mode and pre-processing on the actual frame,
-including any required pre-roll children. Apply inter-TES independently
-to each channel and envelope after gain and noise adjustment and before
-adding tones. The probe retains explicit zero separately from an absent
-mode. Enabling
-HBE in the configuration delays the analysis input by one core frame
-even when the frame selects conventional patching. Each affected channel
-retains its overlapped block until the next successful decode. Startup
+harmonic transposition and PVC mode on the actual frame, including any
+required pre-roll children. For conventional patches, the effective SBR
+info controls pre-processing even when the frequency header is inherited.
+Fit each channel's low-band power over the active grid up to the first
+master border. Apply the resulting gain to the transposed signal only.
+Apply inter-TES independently to each channel and envelope after gain
+and noise adjustment and before adding tones. The probe distinguishes
+explicit zero from an absent mode. Enabling HBE in the configuration
+delays the analysis input by one core frame even when the frame selects
+conventional patching. Each affected channel retains its overlapped
+block until the next successful decode. Startup
 without pre-roll feeds silence to the low bands. Current SBR envelopes,
 tones and noise still drive the high bands.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
