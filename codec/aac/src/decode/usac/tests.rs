@@ -200,6 +200,36 @@ fn a_late_lpd_channel_cannot_commit_the_first_channels_overlap() {
 }
 
 #[test]
+fn deferred_fd_tail_reproduces_every_symmetric_window() {
+    use crate::decode::WindowShape::{KaiserBessel, Sine};
+    use WindowSequence::{EightShort, LongStart, LongStop, OnlyLong};
+    use Windowing::{Standard, StopStart};
+
+    for n in [768, 1024] {
+        let spectrum: Vec<_> = (0..n).map(|i| ((i * 137) % 101) as f32 - 50.).collect();
+        for window in [
+            Standard(OnlyLong),
+            Standard(LongStart),
+            Standard(EightShort),
+            Standard(LongStop),
+            StopStart,
+        ] {
+            for shape in [Sine, KaiserBessel] {
+                let (raw, block) = filterbank::symmetric(&spectrum, window, Sine, shape);
+                let half = window.outgoing_half(&raw, &block);
+                assert_eq!(half.len(), n / 2);
+                assert!(
+                    window
+                        .outgoing_samples(&half, shape)
+                        .eq(block[n..].iter().copied()),
+                    "{n} {window:?} {shape:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn both_transform_lengths_resolve_stop_start_and_previous_shape() {
     // LONG_START, STOP_START, eight short windows with no active bands,
     // STOP_START again, LONG_STOP and ONLY_LONG. Every AU is independent.

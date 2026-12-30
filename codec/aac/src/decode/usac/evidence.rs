@@ -31,9 +31,29 @@ pub enum CoreEvidence {
     Acelp(AcelpEvidence),
 }
 
+/// Input actually used at the first LP boundary, including any FAC.
+pub enum AcelpInput {
+    /// Half a frame in 16-bit units before the bass post-filter.
+    /// At stream start the transform contribution is silent.
+    Overlap {
+        prior: Option<WindowInput>,
+        samples: Vec<f32>,
+    },
+    /// The previous predictor supplies excitation, synthesis and delay memory.
+    Prediction(WindowInput),
+}
+
+impl AcelpInput {
+    pub fn previous(&self) -> Option<&WindowInput> {
+        match self {
+            Self::Overlap { prior, .. } => prior.as_ref(),
+            Self::Prediction(input) => Some(input),
+        }
+    }
+}
+
 pub struct AcelpEvidence {
-    /// Immediate predecessor supplying filter state and delayed samples.
-    pub previous: Option<WindowInput>,
+    pub input: AcelpInput,
     pub bpf_control_info: bool,
     /// Raw adaptive and fixed codebook sum retained for future prediction.
     pub excitation: Vec<f32>,
@@ -98,7 +118,6 @@ impl Capture {
     pub(super) fn record_acelp(
         &mut self,
         bits: &Range<usize>,
-        previous: Option<&acelp::State>,
         bpf_control_info: bool,
         measurements: acelp::Measurements,
         core_pcm: Vec<f32>,
@@ -106,10 +125,7 @@ impl Capture {
         self.channels.push(ChannelEvidence {
             bits: bits.clone(),
             core: CoreEvidence::Acelp(AcelpEvidence {
-                previous: previous.map(|prior| WindowInput {
-                    inputs_back: self.inputs_back,
-                    bits: prior.bits.clone(),
-                }),
+                input: measurements.input,
                 bpf_control_info,
                 excitation: measurements.excitation,
                 enhanced: measurements.enhanced,
@@ -173,7 +189,7 @@ impl Capture {
                 spectrum: channel.values.clone(),
                 imdct,
                 windowed: block.to_vec(),
-                overlap: previous.map_or_else(Vec::new, |p| p.tail.clone()),
+                overlap: previous.map_or_else(Vec::new, |p| p.fd_samples().collect()),
                 windows,
             }),
         });

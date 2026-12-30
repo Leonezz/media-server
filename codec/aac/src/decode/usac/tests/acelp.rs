@@ -113,7 +113,9 @@ fn fac_residual_seeds_excitation_and_synthesis_at_both_frame_lengths() {
         let CoreEvidence::Acelp(ac) = &next.channels[0].core else {
             panic!()
         };
-        let prior = ac.previous.as_ref().unwrap();
+        let AcelpInput::Prediction(prior) = &ac.input else {
+            panic!()
+        };
         assert_eq!(prior.inputs_back, 1);
         assert_eq!(prior.bits, first.channels[0].bits);
         assert!(ac.bpf_control_info);
@@ -301,6 +303,200 @@ fn esbr_consumes_the_delayed_core_at_each_output_ratio() {
     }
 }
 
+// FDK AAC, cross-checked with libxaac. The short spectrum has energy
+// in the last transform as well as the internal overlaps.
+#[test]
+fn switching_from_fd_uses_the_unwindowed_tail_and_the_actual_fac_length() {
+    let short = &[
+        0x12, 0x90, 0x7b, 0xc0, 0xcc, 0xe4, 0x0f, 0x21, 0x49, 0x50, 0x95, 0xb9, 0xd9, 0xcf, 0x06,
+        0x33, 0x54,
+    ][..];
+    let long_start = &[0x94, 0x88, 0x10, 0x49, 0xe3, 0x6c][..];
+    let kbd = &[0x94, 0x84, 0x10, 0x49, 0xe3, 0x6c][..];
+    for (n, prefix, start, expected) in [
+        (
+            768,
+            &[FIRST][..],
+            Start::LongFac,
+            [2210, 1725, 2485, 1143, 1025, 469],
+        ),
+        (
+            1024,
+            &[FIRST][..],
+            Start::LongFac,
+            [1657, 1217, 1976, 843, 769, 302],
+        ),
+        (
+            768,
+            &[kbd][..],
+            Start::Initial,
+            [2210, 1904, 1899, 1140, 1014, 448],
+        ),
+        (
+            1024,
+            &[kbd][..],
+            Start::Initial,
+            [1657, 1431, 1428, 845, 762, 317],
+        ),
+        (
+            768,
+            &[long_start, short][..],
+            Start::ShortFac,
+            [60, -409, 371, -385, -247, 102],
+        ),
+        (
+            1024,
+            &[long_start, short][..],
+            Start::ShortFac,
+            [46, -423, 362, -277, -57, -76],
+        ),
+        (
+            768,
+            &[long_start, short][..],
+            Start::Initial,
+            [60, -409, -410, -374, -250, -128],
+        ),
+        (
+            1024,
+            &[long_start, short][..],
+            Start::Initial,
+            [46, -311, -312, -283, -176, -104],
+        ),
+    ] {
+        let clock = if n == 768 { 0x30 } else { 0x31 };
+        let config = &[clock, 8, 0];
+        let mut d = decoder(config);
+        let mut plain = decoder(config);
+        for packet in prefix {
+            assert_eq!(decode(&mut d, packet), decode(&mut plain, packet));
+        }
+        let short = prefix.len() == 2;
+        let wrong = if short {
+            Start::LongFac
+        } else {
+            Start::ShortFac
+        };
+        assert!(matches!(
+            d.decode(mono(n, wrong)),
+            Err(DecodeError::Syntax(_))
+        ));
+        let current = d.decode(mono(n, start)).unwrap();
+        assert_eq!(current.pcm, plain.decode_pcm(mono(n, start)).unwrap());
+        let half = n / 2;
+        let edge = half - n / if short { 16 } else { 8 };
+        for (i, sample) in [0, edge - 1, edge, half - 1, half, half + 19]
+            .into_iter()
+            .zip(expected)
+        {
+            check(current.pcm[i], sample);
+        }
+        let CoreEvidence::Acelp(ac) = &current.channels[0].core else {
+            panic!()
+        };
+        let AcelpInput::Overlap {
+            prior: Some(prior),
+            samples,
+        } = &ac.input
+        else {
+            panic!()
+        };
+        assert_eq!(prior.inputs_back, 1);
+        assert_eq!(prior.bits.start, 1);
+        assert_eq!(samples.len(), half);
+        assert!((samples[0] - current.pcm[0] * 32768.).abs() < 1e-3);
+        let next = mono(n, Start::Continued);
+        assert_eq!(
+            d.decode_pcm(next.clone()).unwrap(),
+            plain.decode_pcm(next).unwrap()
+        );
+    }
+}
+
+#[test]
+fn stereo_transition_uses_each_reconstructed_channel_after_upmix() {
+    let stereo = &[0x88, 0x07, 0xcb, 0xa4, 0x04, 0x9e, 0x36, 0xd4, 0x95, 0x80];
+    for (n, clock, expected) in [
+        (
+            768,
+            0x30,
+            [[1828, 2591], [899, 1532], [1118, 1798], [496, 758]],
+        ),
+        (
+            1024,
+            0x31,
+            [[1371, 1943], [651, 1119], [856, 1367], [301, 423]],
+        ),
+    ] {
+        let mut d = decoder(&[clock, 0x10, 0x20]);
+        let mut plain = decoder(&[clock, 0x10, 0x20]);
+        assert_eq!(decode(&mut d, stereo), decode(&mut plain, stereo));
+        let switch = pair(n, Start::Initial, true);
+        let output = d.decode(switch.clone()).unwrap();
+        assert_eq!(output.pcm, plain.decode_pcm(switch).unwrap());
+        for (side, ch) in output.channels.iter().enumerate() {
+            let CoreEvidence::Acelp(ac) = &ch.core else {
+                panic!()
+            };
+            let AcelpInput::Overlap {
+                prior: Some(prior),
+                samples,
+            } = &ac.input
+            else {
+                panic!()
+            };
+            assert_eq!(prior.inputs_back, 1);
+            assert_eq!(samples.len(), n / 2);
+            assert_eq!(samples[0], output.pcm[side] * 32768.);
+        }
+        let next = pair(n, Start::Continued, true);
+        assert_eq!(
+            d.decode_pcm(next.clone()).unwrap(),
+            plain.decode(next).unwrap().pcm
+        );
+        for (i, pair) in [0, n / 2 - 3, n / 2, n - 1].into_iter().zip(expected) {
+            check(output.pcm[2 * i], pair[0]);
+            check(output.pcm[2 * i + 1], pair[1]);
+        }
+    }
+}
+
+#[test]
+fn separate_windows_select_the_fac_length_per_channel_and_retry_atomically() {
+    // Independent CPE, no common window. Empty EightShort on the left,
+    // the OnlyLong spectrum of FIRST on the right.
+    let fd = &[0x85, 0x25, 0x0f, 0xea, 0x40, 0x08, 0x24, 0xf1, 0xb6];
+    let switch = |right| {
+        let mut w = MsbBitWriter::new();
+        w.write_bits(3, 7).unwrap();
+        channel(&mut w, 1024, Start::ShortFac, Some(0), true);
+        channel(&mut w, 1024, right, Some(0x7e49), true);
+        w.into_bytes()
+    };
+    let mut d = decoder(&[0x31, 0x10, 0x20]);
+    let mut plain = decoder(&[0x31, 0x10, 0x20]);
+    assert_eq!(decode(&mut d, fd), decode(&mut plain, fd));
+    assert!(matches!(
+        d.decode_pcm(switch(Start::ShortFac)),
+        Err(DecodeError::Syntax(_))
+    ));
+    let frame = d.decode(switch(Start::LongFac)).unwrap();
+    assert_eq!(frame.pcm, plain.decode_pcm(switch(Start::LongFac)).unwrap());
+    for (side, ch) in frame.channels.iter().enumerate() {
+        let CoreEvidence::Acelp(ac) = &ch.core else {
+            panic!()
+        };
+        let AcelpInput::Overlap { samples, .. } = &ac.input else {
+            panic!()
+        };
+        if side == 0 {
+            assert!(samples[..448].iter().all(|&x| x == 0.));
+            assert!(samples[448].abs() > 1.);
+        } else {
+            assert!(samples[0].abs() > 1.);
+        }
+    }
+}
+
 #[test]
 fn entropy_reset_does_not_replace_excitation_or_short_window_history() {
     let mut d = decoder(SCE);
@@ -323,15 +519,6 @@ fn entropy_reset_does_not_replace_excitation_or_short_window_history() {
         Err(DecodeError::Limit(SynthesisLimit::Unsupported {
             bit: 1,
             tool: UnsupportedTool::AcelpRate
-        }))
-    ));
-    let mut fd = decoder(SCE);
-    decode(&mut fd, FIRST);
-    assert!(matches!(
-        fd.decode_pcm(start.clone()),
-        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
-            tool: UnsupportedTool::CoreTransition,
-            ..
         }))
     ));
     d.decode_pcm(start).unwrap();
@@ -391,7 +578,9 @@ fn embedded_acelp_primes_once_and_retains_physical_child_offsets() {
         let CoreEvidence::Acelp(ac) = &measured.channels[0].core else {
             panic!()
         };
-        let prior = ac.previous.as_ref().unwrap();
+        let AcelpInput::Prediction(prior) = &ac.input else {
+            panic!()
+        };
         assert_eq!(prior.inputs_back, back);
         if back == 0 {
             assert_eq!(prior.bits.start, 3 + 8 + 8 + 16 + 2);

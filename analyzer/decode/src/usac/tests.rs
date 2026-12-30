@@ -304,9 +304,7 @@ fn continuous_synthesis_history_replaces_a_bad_cold_tcx_transition() {
 #[test]
 fn sbr_preprocessing_tracks_the_effective_selection_through_replay() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
-    let first = &[
-        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
-    ];
+    let first = CONVENTIONAL_FD;
     let on = &[
         0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0xa1, 0, 0, 0x32, 0x3a, 0, 0xbb, 0x29, 0, 0x20,
     ];
@@ -693,31 +691,59 @@ fn leading_lfe_does_not_delay_or_exchange_the_held_stereo_pair() {
 
 // 24 kHz mono, four ACELP divisions, zero codebook addresses. Keeping
 // the channel unaligned lets us add pre-roll or harmonic eSBR syntax.
-fn zero_acelp(w: &mut MsbBitWriter, continued: bool) {
-    w.write_bits(12, 0x800 | (u64::from(continued) << 1))
-        .unwrap();
+enum AcelpStart {
+    Initial,
+    Continued,
+    ShortFac,
+}
+
+fn zero_acelp(w: &mut MsbBitWriter, start: AcelpStart) {
+    w.write_bits(10, 0x200).unwrap();
+    w.write_bit(matches!(start, AcelpStart::Continued));
+    w.write_bit(matches!(start, AcelpStart::ShortFac));
     w.write_bytes(&[0; 72]).unwrap();
     const ZERO_PAIR: u64 = 0b1111_110_110;
     w.write_bits(18, ZERO_PAIR).unwrap();
-    if !continued {
+    if !matches!(start, AcelpStart::Continued) {
         w.write_bits(11, 1024 | ZERO_PAIR).unwrap();
     }
     w.write_bits(11, 1024 | ZERO_PAIR).unwrap();
     w.write_bits(5, 0b11000).unwrap();
+    if matches!(start, AcelpStart::ShortFac) {
+        w.write_bit(true);
+        w.write_bits(15, 0).unwrap(); // gain and eight zero codebooks
+    }
+}
+
+fn roll_header(children: &[&[u8]]) -> MsbBitWriter {
+    // These fixtures use the single-octet length and unescaped count.
+    assert!(children.len() <= 2);
+    let mut w = MsbBitWriter::new();
+    w.write_bit(true);
+    w.write_bit(!children.is_empty());
+    if !children.is_empty() {
+        w.write_bit(false);
+        let size = 1 + children.iter().map(|c| 2 + c.len()).sum::<usize>();
+        w.write_bits(8, size as u64).unwrap();
+        w.write_bits(8, children.len() as u64).unwrap();
+        for child in children {
+            w.write_bits(16, child.len() as u64).unwrap();
+            w.write_bytes(child).unwrap();
+        }
+    }
+    w
 }
 
 fn acelp_with_roll(child: Option<&[u8]>, continued: bool) -> Vec<u8> {
-    let mut w = MsbBitWriter::new();
-    w.write_bit(true);
-    w.write_bit(child.is_some());
-    if let Some(child) = child {
-        w.write_bit(false);
-        w.write_bits(8, (child.len() + 3) as u64).unwrap();
-        w.write_bits(8, 1).unwrap();
-        w.write_bits(16, child.len() as u64).unwrap();
-        w.write_bytes(child).unwrap();
-    }
-    zero_acelp(&mut w, continued);
+    let mut w = roll_header(child.as_slice());
+    zero_acelp(
+        &mut w,
+        if continued {
+            AcelpStart::Continued
+        } else {
+            AcelpStart::Initial
+        },
+    );
     w.into_vec()
 }
 
@@ -835,12 +861,174 @@ fn an_unsupported_cold_pre_roll_retains_syntax_after_an_unusable_fd_run() {
 }
 
 #[test]
+fn acelp_uses_the_physical_fd_overlap_from_a_prior_packet_or_embedded_child() {
+    let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
+    let change = acelp_with_roll(None, false);
+    let entry = acelp_with_roll(Some(ROLL_FIRST), false);
+    let next = acelp_with_roll(None, true);
+    let plain = file(&[(asc, &[ROLL_FIRST, &change, &next])]);
+    let embedded = file(&[(asc, &[&entry, &next])]);
+    assert_eq!(
+        embedded.mp4_usac_pre_roll(FrameId(1)),
+        Some(Mp4UsacPreRoll::Restart)
+    );
+    let mut samples = Vec::new();
+    for (s, id, offset) in [(&plain, FrameId(2), 0), (&embedded, FrameId(1), 35)] {
+        let mut d = UsacDecoder::default();
+        let current = d.decode_audio(s, id).unwrap();
+        let probe = current.probe.unwrap();
+        assert!(probe.windows.is_empty());
+        let region = &probe.regions[0];
+        let [own, prior] = region.sources.as_slice() else {
+            panic!()
+        };
+        assert_eq!(own.frame_id, id);
+        assert_eq!(prior.frame_id, FrameId(1));
+        let base = (s.frame(prior.frame_id).unwrap().payload_range.start * 8) as u64 + offset;
+        assert_eq!(prior.bits, base + 2..base + 48);
+        assert!(
+            region
+                .fields
+                .iter()
+                .any(|(key, value)| *key == "Previous core" && value == "Frequency domain")
+        );
+        let overlap = region.series.last().unwrap();
+        assert_eq!(overlap.label, "Overlap entering ACELP");
+        assert_eq!(overlap.values.len(), 512);
+        assert!((overlap.values[0] - 1657.).abs() < 1.);
+        assert_eq!(overlap.values[0], current.samples[0] * 32768.);
+        let tail = d.decode_audio(s, FrameId(id.0 + 1)).unwrap();
+        samples.push((current.samples, tail.samples));
+    }
+    assert_eq!(samples[0], samples[1]);
+}
+
+#[test]
+fn a_short_fd_child_primes_the_short_acelp_correction() {
+    let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
+    let short = &[0x8a, 0x4a, 0x1f, 0xc0][..];
+    let packet = |children: &[&[u8]]| {
+        let mut w = roll_header(children);
+        zero_acelp(&mut w, AcelpStart::ShortFac);
+        w.into_vec()
+    };
+    let restart = file(&[(asc, &[&packet(&[short])])]);
+    let plain = file(&[(asc, &[short, &packet(&[])])]);
+    let decoded = UsacDecoder::default()
+        .decode_audio(&restart, FrameId(1))
+        .unwrap();
+    assert_eq!(
+        decoded.samples,
+        UsacDecoder::default()
+            .decode_audio(&plain, FrameId(2))
+            .unwrap()
+            .samples
+    );
+    let start = restart.frame(FrameId(1)).unwrap().payload_range.start as u64 * 8;
+    assert_eq!(
+        decoded.probe.unwrap().regions[0].sources[1].bits,
+        start + 37..start + 62
+    );
+}
+
+#[test]
+fn acelp_switch_uses_live_fd_until_it_must_restart_inside_pre_roll() {
+    let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
+    let first = acelp_with_roll(None, false);
+    let next = acelp_with_roll(None, true);
+    let entry = acelp_with_roll(Some(EMPTY), false);
+    let back = file(&[(asc, &[ROLL_FIRST, &first, ROLL_FIRST])]);
+    assert!(record_preview_compatible(
+        &back,
+        back.frame(FrameId(2)).unwrap()
+    ));
+    let stop = back.frame(FrameId(3)).unwrap();
+    assert!(!stop.is_corrupted && !record_preview_compatible(&back, stop));
+    let live = file(&[(asc, &[ROLL_FIRST, &entry, &next])]);
+    let restart = file(&[(asc, &[&[0xc0], &entry, &next])]);
+    let mut cursor = UsacDecoder::default();
+    cursor.decode_audio(&live, FrameId(1)).unwrap();
+    let hot = cursor.decode_audio(&live, FrameId(2)).unwrap();
+    assert_eq!(
+        live.mp4_usac_pre_roll(FrameId(2)),
+        Some(Mp4UsacPreRoll::Fallback)
+    );
+    assert_eq!(
+        restart.mp4_usac_pre_roll(FrameId(2)),
+        Some(Mp4UsacPreRoll::Restart)
+    );
+    let cold = UsacDecoder::default()
+        .decode_audio(&restart, FrameId(2))
+        .unwrap();
+    assert_ne!(hot.samples, cold.samples);
+    assert_eq!(
+        hot.probe.unwrap().regions[0].sources[1].frame_id,
+        FrameId(1)
+    );
+    assert_eq!(
+        cold.probe.unwrap().regions[0].sources[1].frame_id,
+        FrameId(2)
+    );
+    assert_eq!(
+        UsacDecoder::default()
+            .decode_audio(&live, FrameId(2))
+            .unwrap()
+            .samples,
+        hot.samples
+    );
+
+    let mut w = roll_header(&[ROLL_FIRST, &first]);
+    zero_acelp(&mut w, AcelpStart::Continued);
+    let embedded = file(&[(asc, &[&w.into_vec()])]);
+    let primed = UsacDecoder::default()
+        .decode_audio(&embedded, FrameId(1))
+        .unwrap();
+    assert_eq!(
+        primed.samples,
+        cursor.decode_audio(&live, FrameId(3)).unwrap().samples
+    );
+    let start = embedded.frame(FrameId(1)).unwrap().payload_range.start as u64 * 8;
+    // Second child starts after 35 bits, six FD octets and the next length.
+    assert_eq!(
+        primed.probe.unwrap().regions[0].sources[1].bits,
+        start + 101..start + 734
+    );
+}
+
+const CONVENTIONAL_FD: &[u8] = &[
+    0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
+];
+
+#[test]
+fn conventional_sbr_keeps_the_fd_predecessor_of_the_current_acelp_input() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
+    let mut w = MsbBitWriter::new();
+    w.write_bit(true);
+    zero_acelp(&mut w, AcelpStart::Initial);
+    w.write_bytes(&[0x82, 0, 1, 0x91, 0xd0, 5, 0xd9, 0x48, 1])
+        .unwrap();
+    let s = file(&[(asc, &[CONVENTIONAL_FD, &w.into_vec()])]);
+    let data = UsacDecoder::default().decode_audio(&s, FrameId(2)).unwrap();
+    let probe = data.probe.unwrap();
+    let sources = &probe.regions.last().unwrap().sources;
+    assert_eq!(sources.len(), 3);
+    assert_eq!(sources[0].frame_id, FrameId(2));
+    assert_eq!(sources[1].frame_id, FrameId(1));
+    assert_eq!(sources[1].bits, probe.regions[0].sources[1].bits);
+    assert_eq!(sources[2].bits, probe.regions[1].sources[0].bits);
+}
+
+const HARMONIC_FD: &[u8] = &[
+    0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+];
+
+#[test]
 fn harmonic_acelp_maps_a_delayed_predictor_once() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20];
-    let [first, next] = [false, true].map(|continued| {
+    let [first, next] = [AcelpStart::Initial, AcelpStart::Continued].map(|start| {
         let mut w = MsbBitWriter::new();
         w.write_bit(true);
-        zero_acelp(&mut w, continued);
+        zero_acelp(&mut w, start);
         // Same harmonic eSBR payload as the FD fixture below.
         w.write_bit(true);
         w.write_bytes(&[0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0])
@@ -848,20 +1036,22 @@ fn harmonic_acelp_maps_a_delayed_predictor_once() {
         w.write_bits(2, 1).unwrap();
         w.into_vec()
     });
-    let s = file(&[(asc, &[&first, &next])]);
-    let mut cursor = UsacDecoder::default();
-    for (id, count) in [(FrameId(1), 2), (FrameId(2), 3)] {
-        let data = cursor.decode_audio(&s, id).unwrap();
-        let probe = data.probe.unwrap();
-        let output = probe.regions.last().unwrap();
-        let sources = &output.sources;
-        assert_eq!(sources.len(), count);
-        if count == 3 {
-            assert_eq!(sources[0].frame_id, FrameId(1));
-            assert_eq!(sources[0].bits, probe.regions[0].sources[1].bits);
+    for (initial, current) in [(&first[..], &next), (HARMONIC_FD, &first)] {
+        let s = file(&[(asc, &[initial, current])]);
+        let mut cursor = UsacDecoder::default();
+        for (id, count) in [(FrameId(1), 2), (FrameId(2), 3)] {
+            let data = cursor.decode_audio(&s, id).unwrap();
+            let probe = data.probe.unwrap();
+            let output = probe.regions.last().unwrap();
+            let sources = &output.sources;
+            assert_eq!(sources.len(), count);
+            if count == 3 {
+                assert_eq!(sources[0].frame_id, FrameId(1));
+                assert_eq!(sources[0].bits, probe.regions[0].sources[1].bits);
+            }
+            assert_eq!(sources[count - 2].bits, probe.regions[0].sources[0].bits);
+            assert_eq!(sources[count - 1].bits, probe.regions[1].sources[0].bits);
         }
-        assert_eq!(sources[count - 2].bits, probe.regions[0].sources[0].bits);
-        assert_eq!(sources[count - 1].bits, probe.regions[1].sources[0].bits);
     }
 }
 
@@ -915,6 +1105,21 @@ fn acelp_replay_keeps_predictor_sources_without_inventing_transform_windows() {
         .unwrap();
     assert!(cold.probe.is_none());
     assert!(cold.samples[..512].iter().all(|&v| v == 0.));
+    let selected_first = cursor.decode_audio(&s, FrameId(1)).unwrap();
+    assert_eq!(selected_first.samples, cold.samples);
+    let probe = selected_first.probe.unwrap();
+    let initial = &probe.regions[0];
+    assert_eq!(initial.sources.len(), 1);
+    assert!(
+        !initial
+            .fields
+            .iter()
+            .any(|(field, _)| *field == "Previous core")
+    );
+    assert_eq!(
+        initial.series.last().unwrap().label,
+        "Overlap entering ACELP"
+    );
     assert_eq!(
         cursor.decode_audio(&s, FrameId(2)).unwrap().samples,
         selected.samples
@@ -1459,9 +1664,7 @@ fn harmonic_admission_distinguishes_a_known_limit_from_missing_history() {
 #[test]
 fn active_harmonic_sbr_maps_the_current_analysis_and_the_delayed_low_bands() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20];
-    let sample = &[
-        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
-    ];
+    let sample = HARMONIC_FD;
     let s = file(&[(asc, &[sample, sample])]);
     let caps = s.track_capabilities(TrackId(0)).unwrap();
     assert!(
