@@ -159,7 +159,7 @@ pub(super) fn scan(
             anchor: path.anchor,
             fork: None,
         },
-        cursor.select(&path.branches),
+        cursor.select(&path),
         cancelled,
         &mut None,
         |decoder, frame, stop| {
@@ -180,6 +180,7 @@ pub(super) fn scan(
                     session,
                     index,
                     assembly,
+                    ignore_points: path.ignore_points,
                 };
                 if matches!(
                     assembly.syntax,

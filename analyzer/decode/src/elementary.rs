@@ -22,6 +22,7 @@ use codec_av2::{
     decode as av2,
     metadata::{Av2DecodedFrameHash, Av2HashType},
     obu::Av2Obu,
+    ops::Av2BufferRemovalTiming,
 };
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcChromaFormat, VvcNalUnit, decode as vvc,
@@ -51,25 +52,25 @@ pub(super) struct Av2Decoder {
 // A completed record for one branch is not a checkpoint for its sibling.
 #[derive(Default)]
 struct Av2Cursor {
-    branches: Vec<SubUnitId>,
+    path: Av2Path,
     checkpoint: Option<Box<Replay<Av2>>>,
 }
 
 impl Av2Cursor {
-    fn select(&mut self, branches: &[SubUnitId]) -> &mut Option<Box<Replay<Av2>>> {
-        if self.branches != branches {
-            self.branches.clear();
-            self.branches.extend_from_slice(branches);
+    fn select(&mut self, path: &Av2Path) -> &mut Option<Box<Replay<Av2>>> {
+        if self.path != *path {
+            self.path.clone_from(path);
             self.checkpoint = None;
         }
         &mut self.checkpoint
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Av2Path {
     anchor: Option<FrameId>,
     branches: Vec<SubUnitId>,
+    ignore_points: bool,
 }
 
 impl Av2Path {
@@ -80,13 +81,15 @@ impl Av2Path {
         selected: Option<SubUnitId>,
     ) -> Self {
         let mut branches = Vec::new();
+        let mut ignore_points = false;
         for assembly in index.for_record(id) {
             if selected.is_some_and(|u| !assembly.coded.contains(&(u.0 as usize))) {
                 continue;
             }
-            let Some(link) = assembly.av2_branch() else {
+            let Some(link) = assembly.av2_pixel_branch() else {
                 return Self::default();
             };
+            ignore_points |= assembly.av2_branch().is_none();
             branches.push(link.restart);
         }
         // A scan consuming several branches needs the earlier physical
@@ -103,13 +106,14 @@ impl Av2Path {
         Self {
             anchor: Some(anchor),
             branches,
+            ignore_points,
         }
     }
 
     fn includes(&self, assembly: &FrameAssembly) -> bool {
         self.branches.is_empty()
             || assembly
-                .av2_branch()
+                .av2_pixel_branch()
                 .is_some_and(|link| self.branches.binary_search(&link.restart).is_ok())
     }
 }
@@ -118,6 +122,7 @@ struct Record<'a> {
     session: &'a AnalysisSession,
     index: &'a AssemblyIndex,
     assembly: &'a FrameAssembly,
+    ignore_points: bool,
 }
 
 impl Record<'_> {
@@ -222,7 +227,7 @@ fn replay<'a, D: Default + 'a>(
         purpose,
         target: selection,
     }: Selection<'_>,
-    cursor: impl FnOnce(&[SubUnitId]) -> &'a mut Option<Box<Replay<D>>>,
+    cursor: impl FnOnce(&Av2Path) -> &'a mut Option<Box<Replay<D>>>,
     cancelled: impl FnMut() -> bool,
     blocked: &mut Option<FrameId>,
     mut push: impl FnMut(
@@ -280,7 +285,7 @@ fn replay<'a, D: Default + 'a>(
             anchor: path.anchor,
             fork: None,
         },
-        cursor(&path.branches),
+        cursor(&path),
         cancelled,
         blocked,
         |decoder, frame, stop| {
@@ -303,6 +308,7 @@ fn replay<'a, D: Default + 'a>(
                     session,
                     index,
                     assembly,
+                    ignore_points: path.ignore_points,
                 };
                 let image = push(decoder, input, chosen.then_some(selection), stop)?;
                 if chosen {
@@ -735,33 +741,29 @@ struct Av2PointReplay {
     next_input: usize,
 }
 
-struct SelectedOrigins {
-    ranges: Vec<std::ops::Range<usize>>,
-    obus: Vec<usize>,
-}
-
 struct PendingAv2 {
     physical: std::ops::Range<usize>,
-    selected: Option<SelectedOrigins>,
+    // Indices in the original TU, including any skipped prefix OBUs.
+    selected: Option<Vec<usize>>,
     unit: Av2TemporalUnit,
     next: usize,
 }
 
 impl PendingAv2 {
     fn coded(&self, i: usize) -> Result<std::ops::Range<usize>, VideoIssue> {
-        let range = match &self.selected {
-            Some(source) => source
-                .ranges
-                .get(i)
-                .ok_or("Missing selected AV2 frame")?
-                .clone(),
-            None => self
-                .unit
-                .frames()
-                .get(i)
-                .ok_or("Missing AV2 frame")?
-                .obu_range(),
-        };
+        let mut range = self
+            .unit
+            .frames()
+            .get(i)
+            .ok_or("Missing AV2 frame")?
+            .obu_range();
+        if let Some(source) = &self.selected {
+            let kept = source
+                .get(range)
+                .filter(|v| !v.is_empty())
+                .ok_or("Missing selected AV2 frame")?;
+            range = kept[0]..kept[kept.len() - 1] + 1;
+        }
         Ok(self.physical.start + range.start..self.physical.start + range.end)
     }
 }
@@ -813,13 +815,68 @@ impl<'a> Av2Render<'a> {
     }
 }
 
+// §6.10.1: an unfiltered decoder may ignore all OPS. When an independent
+// X skipped another stream's global update, a partial OPS bank would be
+// wrong. Leave point-dependent BRT (§6.11), colours and level checks to
+// the original, complete assembly. Preserve physical offsets for errors
+// from the contiguous external-unit API.
+#[derive(Default)]
+struct OmittedPoints {
+    holes: Vec<std::ops::Range<usize>>,
+    projected_end: usize,
+}
+
+impl OmittedPoints {
+    fn omit(&mut self, record: &Record<'_>, span: &std::ops::Range<usize>, obu: &Av2Obu) -> bool {
+        if !record.ignore_points {
+            return false;
+        }
+        if obu.operating_point_set().is_some()
+            || matches!(
+                obu.buffer_removal_timing(),
+                Some(Av2BufferRemovalTiming::OperatingPoints(_))
+            )
+        {
+            if self.holes.is_empty() {
+                self.projected_end = span.start;
+            }
+            self.holes.push(span.clone());
+            return true;
+        }
+        if !self.holes.is_empty() {
+            self.projected_end += obu.encoded_len();
+        }
+        false
+    }
+
+    fn error(&self, mut error: codec_av2::errors::Av2CodecError) -> av2::DecodeError {
+        use codec_av2::errors::Av2CodecError;
+        // Errors about a previous declaration (e.g. av2C after mdat)
+        // already have a position outside this compacted sample.
+        if let Av2CodecError::Assembly { offset, .. } | Av2CodecError::FrameHeader { offset, .. } =
+            &mut error
+            && *offset < self.projected_end
+        {
+            for range in &self.holes {
+                if *offset < range.start {
+                    break;
+                }
+                *offset += range.len();
+            }
+        }
+        error.into()
+    }
+}
+
 impl Av2 {
     fn read_group(
         assembler: &mut Av2TemporalAssembler,
         record: &Record<'_>,
         group: std::ops::Range<usize>,
         stop: &mut dyn FnMut() -> bool,
-    ) -> Result<Av2TemporalUnit, VideoIssue> {
+    ) -> Result<(Av2TemporalUnit, Option<Vec<usize>>), VideoIssue> {
+        let mut selected = None;
+        let mut omitted = OmittedPoints::default();
         let external = record
             .session
             .mp4_av2_declaration(record.assembly.record)
@@ -834,17 +891,24 @@ impl Av2 {
             let id = SubUnitId(i as u32);
             let bytes = record.bytes(id, &mut remaining)?;
             let obu = Av2Obu::decode_exact(bytes).map_err(av2::DecodeError::from)?;
-            let offset = record
+            let span = &record
                 .session
                 .sub_unit(id)
                 .ok_or("Missing AV2 OBU")?
-                .byte_range
-                .start;
+                .byte_range;
+            let offset = span.start;
             if i == group.start
                 && (external
                     || obu.header().obu_type != codec_av2::obu::Av2ObuType::TemporalDelimiter)
             {
                 sample = Some(offset);
+            }
+            if omitted.omit(record, span, &obu) {
+                selected.get_or_insert_with(|| (0..i - group.start).collect::<Vec<_>>());
+                continue;
+            }
+            if let Some(indices) = &mut selected {
+                indices.push(i - group.start);
             }
             if sample.is_some() {
                 obus.push(obu);
@@ -859,17 +923,17 @@ impl Av2 {
         let unit = if let Some(offset) = sample {
             assembler
                 .assemble_external_unit(offset, obus)
-                .map_err(av2::DecodeError::from)?
+                .map_err(|error| omitted.error(error))?
         } else {
             assembler
                 .finish()
                 .map_err(av2::DecodeError::from)?
                 .ok_or("Missing complete AV2 temporal unit")?
         };
-        if group.len() != unit.obus().len() {
+        if group.len() != unit.obus().len() + omitted.holes.len() {
             return Err(av2::DecodeError::MissingReference.into());
         }
-        Ok(unit)
+        Ok((unit, selected))
     }
 
     fn preceding_units(
@@ -921,7 +985,7 @@ impl Av2 {
                 {
                     return Err("Disjoint AV2 sample input".into());
                 }
-                let tu = Self::read_group(assembler, record, next..limit, stop)?;
+                let (tu, _) = Self::read_group(assembler, record, next..limit, stop)?;
                 check(assembler, tu)?;
                 next = limit;
             }
@@ -973,7 +1037,7 @@ impl Av2 {
         };
         // Only the original index can distinguish intentionally skipped
         // siblings from a gap in the selected stream.
-        let branch = frame.av2_branch();
+        let branch = frame.av2_pixel_branch();
         if step == codec_av2::assembly::Av2DecodeStep::Restart {
             if previous.is_none() || branch.is_none() {
                 *self = Self::default();
@@ -1019,6 +1083,7 @@ impl Av2 {
                 // the assembler (including the larger limit for QM OBUs).
                 let mut remaining = Av2TemporalAssembler::MAX_UNIT_BYTES;
                 let mut external = Vec::new();
+                let mut omitted = OmittedPoints::default();
                 let mut start = None;
                 let mut end = None;
                 for &id in &declaration.sub_units {
@@ -1032,15 +1097,16 @@ impl Av2 {
                     }
                     start.get_or_insert(begin);
                     end = Some(unit.byte_range.end);
-                    external.push(
-                        Av2Obu::decode_exact(record.bytes(id, &mut remaining)?)
-                            .map_err(av2::DecodeError::from)?,
-                    );
+                    let obu = Av2Obu::decode_exact(record.bytes(id, &mut remaining)?)
+                        .map_err(av2::DecodeError::from)?;
+                    if !omitted.omit(record, &unit.byte_range, &obu) {
+                        external.push(obu);
+                    }
                 }
                 if let Some(offset) = start {
                     assembler
                         .install_external_parameters(offset, &external)
-                        .map_err(av2::DecodeError::from)?;
+                        .map_err(|error| omitted.error(error))?;
                     if let Some(point) = &mut self.operating_point {
                         point
                             .selection
@@ -1082,28 +1148,17 @@ impl Av2 {
                 stop,
             )?;
         }
-        let unit = Self::read_group(assembler, record, frame.group.clone(), stop)?;
+        let (unit, selected) = Self::read_group(assembler, record, frame.group.clone(), stop)?;
         let (unit, selected) = if let Some(point) = &mut self.operating_point {
             let selection = point
                 .selection
                 .select(assembler, &unit)
                 .map_err(av2::DecodeError::from)?;
-            let ranges = selection
-                .frame_indices
-                .iter()
-                .map(|&i| unit.frames()[i].obu_range())
-                .collect();
             let extracted = selection.unit.ok_or("Missing AV2 operating point frame")?;
             point.next_input = frame.group.end;
-            (
-                extracted,
-                Some(SelectedOrigins {
-                    ranges,
-                    obus: selection.obu_indices,
-                }),
-            )
+            (extracted, Some(selection.obu_indices))
         } else {
-            (unit, None)
+            (unit, selected)
         };
         // The first instruction can be leading even when a peer in the
         // same temporal unit is active. Check its own reconstruction step.
@@ -1156,7 +1211,7 @@ impl Av2 {
                     blocks: Some(av2_blocks::capture(
                         input,
                         frame,
-                        pending.selected.as_ref().map(|s| s.obus.as_slice()),
+                        pending.selected.as_deref(),
                         &observed.picture,
                         observed.blocks,
                     )),
@@ -1175,7 +1230,7 @@ impl Av2 {
         if index + 1 == tu.frames().len() {
             let first = SubUnitId(pending.coded(0)?.start as u32);
             self.last = Some(first);
-            if input.assembly.av2_branch().is_some() {
+            if input.assembly.av2_pixel_branch().is_some() {
                 self.last_by_x.insert(frame.header().xlayer_id(), first);
             } else {
                 self.last_by_x.clear();
@@ -1387,7 +1442,7 @@ fn av2_replay(
     replay(
         s,
         selection,
-        |branch| cursor.select(branch),
+        |path| cursor.select(path),
         cancelled,
         blocked,
         |decoder, input, chosen, stop| {

@@ -125,6 +125,134 @@ fn point_movie(bytes: Vec<u8>, point: &str) -> AnalysisSession {
 }
 
 #[test]
+fn av2_mp4_global_point_replay_does_not_cross_sample_descriptions() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+    use mp4_formats::boxes::{Av2PixelInformationBox, TrackHeaderBox, VisualSampleEntryHeader};
+
+    let [a, b, p, _] = super::independent_av2_units();
+    // X1 repeats the same global OPS reset. Pixel replay may ignore it,
+    // but never carries X0's reference across a sample-description switch.
+    let reset = &[4, 0xc8, 31, 0x80, 0x40][..];
+    for external in [false, true] {
+        let (input, mut movie) = template();
+        let track = &mut movie.tracks[0];
+        track.tkhd = TrackHeaderBox::default_video(1, 128, 96, 120);
+        let table = &mut track.mdia.minf.stbl;
+        let (kind, config, key, peer) = if external {
+            (
+                Av2SampleEntryKind::Av02,
+                Bytes::from([&[0, 2][..], reset, &a[2..26], &b[2..27]].concat()),
+                &a[26..],
+                &b[27..],
+            )
+        } else {
+            (
+                Av2SampleEntryKind::Au02,
+                Bytes::from_static(&[7, 255]),
+                &a[2..],
+                &b[2..],
+            )
+        };
+        table.stsd.entries = vec![SampleEntry::Av2 {
+            visual: VisualSampleEntryHeader::new(128, 96),
+            config: Av2CodecConfiguration::decode_with_exact(config, kind).unwrap(),
+            pixi: external.then(|| {
+                Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, 8, 0x20][..]).unwrap()
+            }),
+            visual_ext: Default::default(),
+            additional_colr: Vec::new(),
+            pasp: None,
+            btrt: None,
+        }];
+        table.stsc.entries[0].samples_per_chunk = 1;
+        table.stss = Some(SyncSampleBox {
+            full_header: FullBoxHeader::new(0, 0),
+            sample_numbers: [1, 2].map(|n| NonZeroU32::new(n).unwrap()).to_vec(),
+        });
+        let peer = [reset, peer].concat();
+        for switched in [false, true] {
+            let mut movie = movie.clone();
+            if switched {
+                let table = &mut movie.tracks[0].mdia.minf.stbl;
+                table.stsd.entries.push(table.stsd.entries[0].clone());
+                table.stsc.entries.push(StscEntry {
+                    first_chunk: NonZeroU32::new(3).unwrap(),
+                    samples_per_chunk: 1,
+                    sample_description_index: NonZeroU32::new(2).unwrap(),
+                });
+            }
+            let bytes = sample_bytes(input.clone(), movie, &[&[key, &peer, &p[2..]]]);
+            let source = ByteSource::from_bytes("point.mp4", bytes.into());
+            let session = InputOptions::default()
+                .with_av2_complete_stream()
+                .open_source(source.clone(), formats::MP4);
+            if switched {
+                assert!(
+                    session.is_err(),
+                    "stale X0 reference survived a slot change"
+                );
+                let inspection = InputOptions::default()
+                    .open_source(source, formats::MP4)
+                    .unwrap();
+                let pictures = inspection.presentation().pictures();
+                // av02 retains a usable SH in the new slot, but no X0 references.
+                // au02 cannot even activate an SH for the third sample.
+                assert_eq!(pictures.len(), if external { 3 } else { 2 });
+                if external {
+                    let record = inspection
+                        .presentation()
+                        .action(pictures[2].producer)
+                        .unwrap()
+                        .record;
+                    // The earlier X1 key is the nearest physical restart.
+                    // It belongs to another description and cannot seed X0.
+                    assert_eq!(
+                        inspection.nearest_restart_before(record),
+                        Some(
+                            inspection
+                                .presentation()
+                                .action(pictures[1].producer)
+                                .unwrap()
+                                .record
+                        )
+                    );
+                    assert!(
+                        playback()
+                            .video()
+                            .decode_selection(
+                                &inspection,
+                                record,
+                                VideoSelection::Picture(pictures[2].id),
+                                || false
+                            )
+                            .frame()
+                            .is_none()
+                    );
+                }
+                continue;
+            }
+            let session = session.unwrap();
+            let graph = session.presentation();
+            let picture = &graph.pictures()[2];
+            let id = graph.action(picture.producer).unwrap().record;
+            let mut cursor = playback().video();
+            let image = ready(cursor.decode_selection(
+                &session,
+                id,
+                VideoSelection::Picture(picture.id),
+                || false,
+            ));
+            assert_eq!(image.planes.as_u8().unwrap()[0][0], 16);
+            let uses = cursor
+                .scan_pictures(&session, id, || false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(uses[0].references, [graph.pictures()[0].id]);
+        }
+    }
+}
+
+#[test]
 fn av2_mp4_point_replays_across_an_excluded_sample_and_rebinds_on_slot_changes() {
     use mp4_formats::boxes::{Av2PixelInformationBox, TrackHeaderBox, VisualSampleEntryHeader};
     const SCALED: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-scaled.obu");

@@ -1131,6 +1131,120 @@ fn av2_global_point_updates_keep_complete_replay_history() {
 }
 
 #[test]
+fn av2_global_points_update_the_index_across_independent_replay_branches() {
+    use analyzer_inputs::{VideoColor, indexed_video_color};
+
+    // §6.10.1. X1 replaces the same global OPS 1, then cancels it.
+    let [mut a, mut b, p, mut q] = independent_av2_units();
+    a.splice(2..2, [12, 0xc8, 31, 9, 0, 4, 5, 0x30, 0, 0, 0, 0x18, 0x40]);
+    b.splice(2..2, [12, 0xc8, 31, 9, 0, 4, 5, 0x20, 0, 0, 0, 0x18, 0x40]);
+    q.splice(2..2, [4, 0xc8, 31, 8, 0x40]);
+    let s = open("global.obu", [&a[..], &b, &p, &q].concat());
+    check_independent_av2(&s, [16, 191, 16, 191]);
+    let graph = s.presentation();
+    for (pic, full) in graph
+        .pictures()
+        .iter()
+        .zip([Some(true), Some(false), Some(false), None])
+    {
+        let record = graph.action(pic.producer).unwrap().record;
+        let expected = full.map(|v| VideoColor::new(1, 1, 1, v));
+        assert_eq!(indexed_video_color(&s, record), expected);
+        let selection = VideoSelection::Picture(pic.id);
+        let image = ready(
+            playback()
+                .video()
+                .decode_selection(&s, record, selection, || false),
+        );
+        assert_eq!(image.color.coded(), expected.unwrap_or_default());
+    }
+    check_independent_av2(
+        &open("mixed.ivf", ivf_records(&[&a, &[&b[..], &p].concat(), &q])),
+        [16, 191, 16, 191],
+    );
+}
+
+#[test]
+fn av2_global_point_inheritance_needs_the_declaration_but_not_the_peers_tile() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+
+    let [a, mut b, mut p, mut q] = independent_av2_units();
+    // Global OPS 3 inherits X0/M0/T0 from global OPS 2 in X1's earlier TU.
+    let global = [13, 0xc8, 31, 0x11, 0, 1, 6, 0, 0, 0, 0, 0x80, 0x88, 0x40];
+    p.splice(
+        2..2,
+        [13, 0xc8, 31, 0x19, 0, 2, 6, 0, 0, 0, 0, 0x88, 0, 0x40],
+    );
+    let complete = |data: Vec<u8>| {
+        InputOptions::default()
+            .with_av2_complete_stream()
+            .open_source(ByteSource::from_bytes("ops", data.into()), formats::AV2_OBU)
+    };
+    assert!(complete([&a[..], &p].concat()).is_err());
+    q.splice(2..2, global);
+    // X1's delta holds the declaration but its key predates X0's own restart.
+    check_independent_av2(
+        &complete([&b[..], &a, &q, &p].concat()).unwrap(),
+        [191, 16, 191, 16],
+    );
+
+    b[27] -= 1;
+    b.pop();
+    b.splice(2..2, global);
+    let s = complete([&a[..], &b, &p].concat()).unwrap();
+    let graph = s.presentation();
+    let pictures = graph.pictures();
+    let action = |i: usize| graph.action(pictures[i].producer).unwrap();
+    let mut cursor = playback().video();
+    let DecodeState::Undecodable { missing_prereq, .. } = cursor.decode_selection(
+        &s,
+        action(1).record,
+        VideoSelection::Picture(pictures[1].id),
+        || false,
+    ) else {
+        panic!("truncated X1 tile unexpectedly decoded")
+    };
+    assert_eq!(missing_prereq.frame_id(), action(1).record);
+    let image = ready(cursor.decode_selection(
+        &s,
+        action(2).record,
+        VideoSelection::Picture(pictures[2].id),
+        || false,
+    ));
+    assert_eq!(image.planes.as_u8().unwrap()[0][0], 16);
+    let blocks = image.blocks.as_ref().unwrap().av2_blocks().unwrap();
+    assert_eq!(blocks.at(0, 0).unwrap().unit_id, action(2).units[0]);
+    let uses = cursor
+        .scan_pictures(&s, action(2).record, || false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(uses[0].references, [pictures[0].id]);
+}
+
+#[test]
+fn av2_global_point_resets_require_fresh_timing_bindings_before_pixel_replay() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+    let [mut a, mut b, mut p, q] = independent_av2_units();
+    // §6.11. The X31 reset cancels X0's OPS 1, so an M0 BRT using
+    // that same number needs an actual intervening declaration.
+    let set = [8, 0x48, 9, 0, 0, 2, 0, 0x44, 0x40];
+    a.splice(2..2, set);
+    b.splice(2..2, [4, 0xc8, 31, 0x80, 0x40]);
+    p.splice(2..2, [3, 0x3c, 0x89, 0x82]);
+    let complete = |p: &[u8]| {
+        InputOptions::default()
+            .with_av2_complete_stream()
+            .open_source(
+                ByteSource::from_bytes("brt", [&a[..], &b, p, &q].concat().into()),
+                formats::AV2_OBU,
+            )
+    };
+    assert!(complete(&p).is_err());
+    p.splice(2..2, set);
+    check_independent_av2(&complete(&p).unwrap(), [16, 191, 16, 191]);
+}
+
+#[test]
 fn av2_local_lcr_replay_follows_its_own_x_and_sequence() {
     use analyzer_inputs::{VideoColor, indexed_video_color};
 

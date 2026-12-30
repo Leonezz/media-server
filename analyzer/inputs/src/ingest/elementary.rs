@@ -11,7 +11,7 @@ use codec_av2::{
     errors::Av2CodecError,
     frame::{Av2FrameSources, Av2ReferenceSnapshot, Av2ReferenceSources},
     lcr::{Av2LcrAuxiliaryType, Av2LcrXLayerInfo},
-    obu::{Av2Obu, Av2ObuHeader, Av2ObuType},
+    obu::{Av2Obu, Av2ObuHeader, Av2ObuType, GLOBAL_XLAYER_ID},
     seq::Av2ChromaFormat,
 };
 use codec_vvc::{
@@ -118,7 +118,7 @@ pub enum FrameSyntax {
         step: Av2DecodeStep,
         /// First coded OBU of the preceding TU on this uninterrupted assembly branch.
         previous: Option<SubUnitId>,
-        /// Present only for independently replayable single-X groups.
+        /// A single-X replay chain, possibly sharing OPS with other layers.
         branch: Option<Av2ReplayBranch>,
         header: Av2ObuHeader,
         /// Sampling layout from this instruction's active sequence.
@@ -164,10 +164,18 @@ pub struct FrameAssembly {
 pub struct Av2ReplayBranch {
     pub restart: SubUnitId,
     pub previous: Option<SubUnitId>,
+    shared_points: bool,
 }
 
 impl FrameAssembly {
+    /// Replay including the full operating point syntax.
     pub fn av2_branch(&self) -> Option<Av2ReplayBranch> {
+        self.av2_pixel_branch().filter(|b| !b.shared_points)
+    }
+
+    /// §6.10.1 allows unfiltered pixel reconstruction to omit OPS.
+    /// The original assembly still owns validation, colour and timing.
+    pub fn av2_pixel_branch(&self) -> Option<Av2ReplayBranch> {
         match self.syntax {
             FrameSyntax::Av2 { branch, .. } => branch,
             _ => None,
@@ -286,10 +294,14 @@ pub(super) struct Av2History {
 impl Av2History {
     // AV2 §§7.3.1–7.3.2, 7.3.6 and 7.4.6. A stream joining later
     // needs its own CLK. Follow logical streams across X-ID reassignment.
-    // §7.6 mode 0. Only skip another X's TU when every OBU belongs
-    // to its own stream. Waiting prefixes, extraction and shared layer
-    // configuration require the complete physical assembly order.
-    fn branch(&self, tu: &Av2TemporalUnit, coded: SubUnitId) -> Option<(u8, Av2ReplayBranch)> {
+    // §7.6 mode 0. Waiting prefixes, extraction and shared layer
+    // configuration require the complete physical assembly order. An X31
+    // OPS is shared syntax but cannot contribute picture references.
+    fn branch(
+        &self,
+        tu: &Av2TemporalUnit,
+        coded: SubUnitId,
+    ) -> Option<(u8, Av2ReplayBranch, bool)> {
         let x = tu.frames().first()?.header().xlayer_id();
         if tu.waiting_xlayers() != 0
             || tu.ends_previous_multistream()
@@ -301,27 +313,35 @@ impl Av2History {
                             || s.local().is_none_or(|l| l.obu().header().xlayer_id() != x)
                     })
             })
-            || tu.obus().iter().any(|r| {
-                let h = r.obu.header();
-                match h.obu_type {
-                    Av2ObuType::TemporalDelimiter | Av2ObuType::Padding => false,
-                    // §§6.8.3, 6.10.1. Local OPS and parentless LCRs are
-                    // scoped to this X. A dormant LCR can also name a parent.
-                    _ => {
-                        h.xlayer_id() != x
-                            || r.obu
-                                .layer_configuration_record()
-                                .is_some_and(|lcr| lcr.global_id().is_some())
-                    }
-                }
-            })
         {
             return None;
         }
-        let branch = if tu.decode_step() == Av2DecodeStep::Restart {
+        let mut shared_points = false;
+        for record in tu.obus() {
+            let h = record.obu.header();
+            match h.obu_type {
+                Av2ObuType::TemporalDelimiter | Av2ObuType::Padding => {}
+                Av2ObuType::OperatingPointSet if h.xlayer_id() == GLOBAL_XLAYER_ID => {
+                    shared_points = true;
+                }
+                // §§6.8.3, 6.10.1. Local OPS and parentless LCRs are
+                // scoped to this X. A dormant LCR can also name a parent.
+                _ if h.xlayer_id() != x
+                    || record
+                        .obu
+                        .layer_configuration_record()
+                        .is_some_and(|lcr| lcr.global_id().is_some()) =>
+                {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        let mut branch = if tu.decode_step() == Av2DecodeStep::Restart {
             Av2ReplayBranch {
                 restart: coded,
                 previous: None,
+                shared_points: false,
             }
         } else {
             let (last, _) = self.last.as_ref()?;
@@ -330,7 +350,8 @@ impl Av2History {
             }
             *self.branches.get(&x)?
         };
-        Some((x, branch))
+        branch.shared_points |= shared_points;
+        Some((x, branch, shared_points))
     }
 
     fn accepts_complete(&self, tu: &Av2TemporalUnit) -> bool {
@@ -1388,7 +1409,7 @@ impl AssemblyIndex {
                         Av2DecodeStep::Continue
                     },
                     previous,
-                    branch: branch.map(|(_, link)| link),
+                    branch: branch.map(|(_, link, _)| link),
                     header: frame.header(),
                     chroma_format: config.syntax().prefix.chroma_format_idc,
                     auxiliary_plane: av2_auxiliary_plane(frame),
@@ -1418,8 +1439,13 @@ impl AssemblyIndex {
                 }
             }
         }
-        if let Some((x, mut link)) = branch {
+        if let Some((x, mut link, shared_points)) = branch {
             link.previous = Some(units[self.frames[begin].coded.start].id);
+            if shared_points {
+                for peer in history.branches.values_mut() {
+                    peer.shared_points = true;
+                }
+            }
             history.branches.insert(x, link);
         } else {
             history.branches.clear();
