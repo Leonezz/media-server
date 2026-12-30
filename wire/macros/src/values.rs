@@ -77,6 +77,7 @@ fn status(expr: &Expr) -> syn::Result<Ident> {
         let id = p.path.require_ident()?;
         let kind = match id.to_string().as_str() {
             "assigned" => "Assigned",
+            "forbidden" => "Forbidden",
             "reserved" => "Reserved",
             "unspecified" => "Unspecified",
             "unassigned" => "Unassigned",

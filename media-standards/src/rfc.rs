@@ -188,6 +188,7 @@ rfcs! {
     (RFC8851, 8851, "2021-01", "RTP Payload Format Restrictions"),
     (RFC8852, 8852, "2021-01", "RTP Stream Identifier Source Description (SDES)"),
     (RFC8853, 8853, "2021-01", "Using Simulcast in Session Description Protocol (SDP) and RTP Sessions"),
+    (RFC8858, 8858, "2021-01", "Indicating Exclusive Support of RTP and RTP Control Protocol (RTCP) Multiplexing Using the Session Description Protocol (SDP)"),
     (RFC8861, 8861, "2021-01", "Sending Multiple RTP Streams in a Single RTP Session: Grouping RTP Control Protocol (RTCP) Reception Statistics and Other Feedback"),
     (RFC8866, 8866, "2021-01", "SDP: Session Description Protocol"),
     (RFC8986, 8986, "2021-02", "Segment Routing over IPv6 (SRv6) Network Programming"),

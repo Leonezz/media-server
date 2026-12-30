@@ -24,10 +24,32 @@ use mp4_formats::{
     fourcc::FourCC,
 };
 use wire_codec::{
-    BitHit, BitPos, NodeStatus, SyntaxTree, SyntaxValue, WireDecode, WireEncode, WireInspect,
+    BitHit, BitPos, FieldRole, NodeStatus, SyntaxTree, SyntaxValue, WireDecode, WireEncode,
+    WireInspect,
 };
 #[cfg(feature = "av2")]
 use wire_codec::{ByteReader, ByteWriter, WireCodecError, WireDecodeWith, WireInspectWith};
+
+#[test]
+fn sample_entry_schema_matches_the_compiled_feature_set() {
+    let schema = SampleEntry::SCHEMA;
+    assert_eq!(schema.root.descriptor().key, "mp4-formats/sample_entry@1");
+    let extra = usize::from(cfg!(feature = "av2"));
+    assert_eq!(schema.items.len(), 29 + extra);
+    let pixi: Vec<_> = schema
+        .items
+        .iter()
+        .copied()
+        .filter(|d| d.name == "pixi")
+        .collect();
+    assert_eq!(pixi.len(), extra);
+    for descriptor in pixi {
+        assert_eq!(descriptor.key, "mp4-formats/sample_entry@1.pixi");
+        assert_eq!(descriptor.role, FieldRole::Scope);
+        #[cfg(feature = "av2")]
+        assert_eq!(descriptor, SampleEntry::F.pixi.descriptor());
+    }
+}
 
 #[cfg(feature = "av2")]
 const GRAY: &[u8] = include_bytes!("../../../codec/av2/tests/data/gray.obu");
