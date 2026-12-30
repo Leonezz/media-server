@@ -22,8 +22,8 @@ pub(super) use repetition::{
     TimingOls,
 };
 pub(crate) use repetition::{
-    MaskGeometry, MaskInput, OmniGrid, OmniInput, OptimizationInput, OutputSignals, TextGroup,
-    TextRecord, TransformGroup,
+    MaskGeometry, MaskInput, OmniGrid, OmniInput, OptimizationInput, OutputSignals, PackedGrid,
+    PackedList, TextGroup, TextRecord, TransformGroup,
 };
 pub use repetition::{VvcColourTransformState, VvcColourTransformUpdate, VvcTextDescriptionUpdate};
 pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};
@@ -621,6 +621,13 @@ impl<T> VvcAccessUnit<T> {
         self.targets
             .packed_regions
             .source(self.picture.header.nuh_layer_id, false)
+    }
+    /// First PRI carried by this PU, independently of the scalable nesting targets.
+    /// Index in the complete AU and logical RBSP payload byte offset.
+    pub fn packed_regions_carrier(&self) -> Option<(usize, u32)> {
+        self.targets
+            .packed_list(self.layer_id())
+            .map(|list| list.location(false))
     }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.

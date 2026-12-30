@@ -275,6 +275,13 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn packed_regions_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.packed_regions.source(layer, true)
     }
+    /// First PRI carried by this PU, independently of the scalable nesting targets.
+    /// Index in the physical AU before extraction and logical RBSP payload byte offset.
+    pub fn packed_regions_carrier(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets
+            .packed_list(layer)
+            .map(|list| list.location(true))
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {

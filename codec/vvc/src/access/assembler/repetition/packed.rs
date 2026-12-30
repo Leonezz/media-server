@@ -9,6 +9,41 @@ use crate::{
 use codec_h26x::{SeiPayload, VvcDisplayUpdate, VvcPackedRegionsInfo, VvcPriRegion};
 use std::sync::Arc;
 
+#[derive(Clone, Copy)]
+pub(crate) struct Input<'a> {
+    pub nal: usize,
+    pub offset: u32,
+    pub carrier: VvcLayerId,
+    pub whole: bool,
+    pub update: VvcDisplayUpdate<&'a Arc<VvcPackedRegionsInfo>>,
+}
+
+/// One independent declaration per carrier PU, including sparse AUs.
+/// Identical nested and direct updates can share a display target even
+/// though only a cancellation in a particular PU ends its list constraint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct List {
+    source: Source,
+    pub carrier: VvcLayerId,
+    pub layers: u64,
+    pub persistent: bool,
+}
+
+impl List {
+    pub(crate) fn location(self, physical: bool) -> (usize, u32) {
+        self.source.location(physical)
+    }
+
+    fn new(source: Source, carrier: VvcLayerId, info: Option<&VvcPackedRegionsInfo>) -> Self {
+        Self {
+            source,
+            carrier,
+            layers: info.map_or(0, |v| v.associated_layers(carrier.get())),
+            persistent: info.is_some_and(|v| v.pri_persistence_flag),
+        }
+    }
+}
+
 const LAYERS: usize = VvcLayerId::MAX_ASSIGNED as usize + 1;
 type Sample = (VvcChromaFormat, u8);
 type Checked<T> = Result<T, (usize, VvcCodecError)>;
@@ -167,11 +202,19 @@ impl AuSei<'_> {
                 item.source,
                 (item.header, owner),
             );
-            let VvcDisplayUpdate::Signalled(info) = item.update else {
-                continue;
+            let info = match item.update {
+                VvcDisplayUpdate::Signalled(info) => Some(info),
+                VvcDisplayUpdate::Cancelled => None,
             };
             if !repeated {
-                let layers = info.associated_layers(owner.get());
+                // The PU carrying a nested PRI still participates in §8.39.2
+                // when the only target layer is absent from this AU.
+                let list = List::new(item.source, owner, info.map(Arc::as_ref));
+                self.targets.packed_lists.push(list);
+                let layers = list.layers;
+                if layers == 0 {
+                    continue;
+                }
                 if layers.trailing_zeros() != u32::from(owner.get()) {
                     return Err(error("PRI is not in its lowest associated layer"));
                 }
@@ -184,6 +227,9 @@ impl AuSei<'_> {
                 associated |= layers;
                 formats.associate(layers).map_err(|e| (raw, e))?;
             }
+            let Some(info) = info else {
+                continue;
+            };
             // A box expressed in the coordinates of a subpicture cannot
             // be checked against an unrelated complete picture.
             if item.whole != 0 && checked & bit(owner) == 0 {
@@ -238,7 +284,7 @@ pub(super) fn maximum(sps: &VvcSpsPrefix) -> (u32, u32) {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Grid {
+pub(crate) struct Grid {
     pub size: (u32, u32),
     pub maximum: (u32, u32),
     pub chroma: VvcChromaFormat,
@@ -256,7 +302,12 @@ impl From<&VvcConfig> for Grid {
 }
 
 impl Grid {
-    fn check(self, info: &VvcPackedRegionsInfo, owner: u8, id: u8) -> Result<(), &'static str> {
+    pub(crate) fn check(
+        self,
+        info: &VvcPackedRegionsInfo,
+        owner: u8,
+        id: u8,
+    ) -> Result<(), &'static str> {
         let (x, y) = self.chroma.units();
         if let Some(t) = info.target
             && (!(u32::from(t.pri_target_pic_width_minus1) + 1).is_multiple_of(x)

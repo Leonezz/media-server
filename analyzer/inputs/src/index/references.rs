@@ -307,6 +307,26 @@ impl VvcReferenceIndex {
                     nal_index = nal
                 ),
             )
+        } else if let Some((id, pri)) = signal
+            && let Some((nal, message)) = match pri {
+                VvcOrderSignal::PackedRegionsList(nal) => {
+                    id.local.packed_regions_carrier.map(|m| (nal, m))
+                }
+                VvcOrderSignal::PackedRegions(nal) => id.local.packed_regions.map(|m| (nal, m)),
+                _ => None,
+            }
+        {
+            source = Some(message.unit);
+            (
+                "Inconsistent VVC packed regions in output order",
+                yams_diagnostics::frame!(
+                    "references.vvc_packed_regions",
+                    frame_id = id.frame.0,
+                    unit_id = message.unit.0,
+                    rbsp_byte = message.rbsp_byte,
+                    nal_index = nal
+                ),
+            )
         } else if let Some((id, VvcOrderSignal::AlphaChannel(nal))) = signal
             && let Some(message) = id.local.alpha_channel
         {

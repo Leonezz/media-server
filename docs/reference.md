@@ -702,6 +702,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 - `vvc_modality` 区分可见光、红外和紫外等画面。波长端点以十进制字符串记录飞米数，未指定的端点为 `null`。红外和紫外画面的预览忽略 VUI 的色度原色、传递特性、矩阵和全范围标志。仍可查阅 SPS 原值，查询也会保留选层后可用的独立传递特性声明。
 - `vvc_image_format` 给出显示时生效的图像元数据条目数、其中的保留类型数和详情省略标记。用 `vvc_image_format_update` 定位原始声明，在语法树中查看内联内容或 URI。分析器不会访问 URI。
 - `vvc_ai_usage` 概括画面携带的 AI 使用限制请求，包括条目数和是否存在保留值。用 `vvc_ai_usage_update` 追溯原始类别、上下文位掩码和 SEI 排除标志。请求缺失或某位未设置均不代表授权。
+- `vvc_packed_regions_carrier` 定位当前画面单元携带的首条打包区域消息，`vvc_packed_regions_update` 定位以当前层为目标的消息。可伸缩嵌套时两者可能不同。按显示顺序生效的 `vvc_packed_regions` 区分声明、取消和范围不完整，列出承载层、区域数、关联层及其中实际出现在当前访问单元的层。预览保留原始画面，不拼接区域。
 - `vvc_colour_transform_updates` 列出本访问单元的颜色变换声明，`vvc_colour_transforms` 给出显示时的状态、持续标志和来源。按编号列出各个变换，不推断应用顺序。预览不套用变换表。`vvc_phase_indication` 分别给出水平和垂直相位的分子和分母，画面尺寸改变后按裁剪后的采样网格查找适用声明。
 - `vvc_encoder_optimization` 给出编码优化的目的、方法和重采样前的图像尺寸等信息。`pic_quant` 取当前显示画面的量化值，`source_picture_indicated` 只在当前画面本身有明确声明时为真，不能据此把其余画面都判作插值帧。
 - `vvc_source_picture_timing` 描述源画面之间的时间关系。`matches_output` 为真时沿用输出间隔。否则 `interval.direction` 指示相对上一幅或下一幅符合条件的输出画面，`signed_ticks` 则按时间反转标志确定符号，以十进制字符串保留完整乘积。除以 `time_scale` 可得秒数。查询不改写播放 PTS。

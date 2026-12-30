@@ -18,6 +18,7 @@ mod layered;
 mod masks;
 mod modality;
 mod omni;
+mod packed;
 mod packing;
 mod phase;
 mod regions;

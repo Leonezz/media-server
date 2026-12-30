@@ -60,6 +60,10 @@ pub struct VvcAnnotationSources {
     pub modality: Option<VvcSeiSource>,
     pub image_format: Option<VvcSeiSource>,
     pub ai_usage: Option<VvcSeiSource>,
+    /// Update targeting this layer after interpreting scalable nesting.
+    pub packed_regions: Option<VvcSeiSource>,
+    /// First PRI carried by this PU, possibly targeting a different layer.
+    pub packed_regions_carrier: Option<VvcSeiSource>,
     pub encoder_optimization: Option<VvcSeiSource>,
 }
 
@@ -276,6 +280,8 @@ pub struct VvcPictureMetadata {
     pub modality: Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcModalityInfo>>>,
     pub image_format: Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcImageFormatSummary>>>,
     pub ai_usage: Option<VvcPresentation<VvcDisplayState<codec_h26x::VvcAiUsageSummary>>>,
+    pub packed_regions:
+        Option<VvcPresentation<VvcDisplayState<codec_vvc::output::VvcPackedRegionsSummary>>>,
     pub(super) pending_ignore_vui_colour: bool,
     pub encoder_optimization: Option<Box<VvcOptimization>>,
     pub(super) transforms: Option<Box<TransformGroups>>,
@@ -685,6 +691,8 @@ impl History {
                         modality: au.modality_update(layer).map(origin),
                         image_format: au.image_format_update(layer).map(origin),
                         ai_usage: au.ai_usage_update(layer).map(origin),
+                        packed_regions: au.packed_regions_update(layer).map(origin),
+                        packed_regions_carrier: au.packed_regions_carrier(layer).map(origin),
                         encoder_optimization: au.encoder_optimization_update(layer).map(origin),
                     },
                     VvcSequenceMetadata::physical(
@@ -727,6 +735,8 @@ impl VvcAnnotationSources {
             modality: au.modality_update().and_then(&origin),
             image_format: au.image_format_update().and_then(&origin),
             ai_usage: au.ai_usage_update().and_then(&origin),
+            packed_regions: au.packed_regions_update().and_then(&origin),
+            packed_regions_carrier: au.packed_regions_carrier().and_then(&origin),
             encoder_optimization: au.encoder_optimization_update().and_then(origin),
         }
     }

@@ -25,6 +25,7 @@ pub(in crate::access) use masks::MaskPicture;
 pub(crate) use masks::{MaskGeometry, MaskInput};
 pub(crate) use omni::Grid as OmniGrid;
 pub(crate) use optimization::OptimizationInput;
+pub(crate) use packed::{Grid as PackedGrid, Input as PackedInput, List as PackedList};
 pub(in crate::access) use targets::PictureTargets;
 pub(crate) use targets::{OmniInput, OutputSignals};
 pub use text::VvcTextDescriptionUpdate;
@@ -54,6 +55,12 @@ struct Source {
     raw: usize,
     kept: usize,
     offset: u32,
+}
+
+impl Source {
+    fn location(self, physical: bool) -> (usize, u32) {
+        (if physical { self.raw } else { self.kept }, self.offset)
+    }
 }
 
 /// A PU with at most four constrained payloads needs neither an RBSP

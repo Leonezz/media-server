@@ -10,6 +10,7 @@ mod film_grain;
 mod layered;
 mod masks;
 mod omni;
+mod packed;
 mod phase;
 mod references;
 mod refresh;
@@ -32,6 +33,7 @@ pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
 pub use masks::{VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState};
 pub use omni::VvcOmnidirectionalOutput;
+pub use packed::VvcPackedRegionsSummary;
 pub use references::{
     VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences,
 };
@@ -72,6 +74,10 @@ pub enum VvcOrderSignal {
     Omnidirectional(usize, codec_h26x::VvcOmnidirectionalKind),
     /// An inherited EOI conflicts with the target's cropped grid or PicQuant.
     EncoderOptimization(usize),
+    /// A conflicting PRI layer list. The ID belongs to the carrier PU.
+    PackedRegionsList(usize),
+    /// An inherited PRI outside its source picture. The ID belongs to the target.
+    PackedRegions(usize),
 }
 
 /// A bump can diagnose an earlier AU. Carry its exact identity only as
@@ -169,6 +175,9 @@ pub struct VvcOutputBatch<T> {
     /// H.274 §8.15. Includes inherited declarations, partial coverage
     /// and cancellations. Empty when no released picture carries any.
     pub omnidirectional: Vec<VvcOmnidirectionalOutput<T>>,
+    /// H.274 §8.39.2. Effective declarations in release order. Follow the
+    /// source in the declaring picture's AU for the individual regions.
+    pub packed_regions: Vec<VvcDisplayOutput<T, VvcPackedRegionsSummary>>,
     /// H.274 §8.34.2. Per-layer modality in output order. A signalled
     /// infrared or ultraviolet picture suppresses four VUI colour fields.
     pub modality: Vec<VvcDisplayOutput<T, codec_h26x::VvcModalityInfo>>,
@@ -241,6 +250,7 @@ impl<T> VvcOutputBatch<T> {
             text_descriptions: Vec::new(),
             frame_packing: Vec::new(),
             omnidirectional: Vec::new(),
+            packed_regions: Vec::new(),
             modality: Vec::new(),
             image_format_metadata: Vec::new(),
             ai_usage_restrictions: Vec::new(),

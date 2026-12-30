@@ -143,6 +143,7 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
 
         let limits = Limits::from(au.dpb_parameters());
         let geometry = au.mask_geometry();
+        self.dpb.packed_group = super::packed::group(au, ids);
         let mut batches = Vec::with_capacity(ids.len());
         let mut seen = 0u64;
         let mut poc = None;
@@ -228,6 +229,7 @@ impl<T: Copy + Eq> VvcLayeredOutputOrder<T> {
                 retained_references: self.dpb.retained_references().collect(),
             });
         }
+        self.dpb.packed_group = None;
         if ends != 0 {
             // EOS closes this CLVS without draining the DPB (§7.4.3.11).
             self.open_layers &= !ends;

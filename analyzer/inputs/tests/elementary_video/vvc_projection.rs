@@ -1115,3 +1115,144 @@ fn vvc_text_history_resolves_the_selected_source_after_promotion_and_repetition(
         }
     }
 }
+
+#[test]
+fn packed_region_targets_and_carriers_have_separate_layer_scopes() {
+    use analyzer_inputs::ingest::elementary::{VvcDisplayState, VvcSeiSource};
+    // The first message on layer 0 associates both layers. Only layer 0
+    // cancels it. The final message on layer 1 associates just itself.
+    let first = prefix_sei(&[&[226, 3, 84, 0, 117]]);
+    let cancel = prefix_sei(&[&[226, 1, 0xc0]]);
+    let mut last = prefix_sei(&[&[226, 3, 112, 1, 88]]);
+    last[4] = 1;
+    let raw = [
+        &GROUPED[..196],
+        &first,
+        &GROUPED[196..649],
+        &cancel,
+        &GROUPED[649..946],
+        &last,
+        &GROUPED[946..],
+        &[0, 0, 0, 1, 0, 0xb1],
+    ]
+    .concat();
+    let s = InputOptions::default()
+        .open_source(
+            ByteSource::from_bytes("packed.vvc", raw.into()),
+            formats::VVC_ANNEX_B,
+        )
+        .unwrap();
+    assert_eq!(
+        assemblies(&s).unwrap().frames().len(),
+        6,
+        "{:?}",
+        s.diagnostics
+    );
+    for (i, unit) in [(0, 6), (2, 15), (5, 23)] {
+        let m = metadata(&s, i);
+        let source = Some(VvcSeiSource {
+            unit: SubUnitId(unit),
+            rbsp_byte: 2,
+        });
+        assert_eq!(m.local.packed_regions, source);
+        let view = m.packed_regions.unwrap();
+        assert_eq!(view.source, source);
+        if i == 2 {
+            assert_eq!(view.state, VvcDisplayState::Cancelled);
+        } else {
+            let VvcDisplayState::Signalled(v) = view.state else {
+                panic!("expected regions")
+            };
+            let mask = if i == 0 { 3 } else { 2 };
+            assert_eq!(v.carrier.get(), (i % 2) as u8);
+            assert_eq!((v.associated_layers, v.present_layers), (mask, mask));
+            assert_eq!(v.region_count, mask.count_ones() as u16);
+        }
+    }
+    for i in [1, 3, 4] {
+        assert!(matches!(
+            assemblies(&s).unwrap().frames()[i].syntax,
+            FrameSyntax::Vvc { metadata: None, .. }
+        ));
+    }
+}
+
+#[test]
+fn packed_regions_list_failures_identify_the_nested_carrier_even_without_its_target() {
+    let first = prefix_sei(&[&[226, 3, 84, 0, 117]]);
+    // Layer 1 carries this list, but only layer 0 is a nesting target.
+    let nested = prefix_sei(&[&[133, 6, 0x18, 226, 3, 112, 1, 88]]);
+    for (end, record) in [(946, 22), (845, 20)] {
+        let raw = [
+            &GROUPED[..196],
+            &first,
+            &GROUPED[196..end],
+            &nested,
+            &GROUPED[946..],
+            &[0, 0, 0, 1, 0, 0xb1],
+        ]
+        .concat();
+        let s = InputOptions::default()
+            .open_source(
+                ByteSource::from_bytes("carrier.vvc", raw.into()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let carrier = metadata(&s, if end == 946 { 5 } else { 4 });
+        assert!(carrier.local.packed_regions.is_none());
+        let origin = carrier.local.packed_regions_carrier.unwrap();
+        assert_eq!((origin.unit, origin.rbsp_byte), (SubUnitId(record), 5));
+        let issue = s
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "VVC_ASSEMBLY_INVALID")
+            .expect("intersecting persistent layer lists");
+        assert_eq!(
+            (issue.frame_id, issue.packet_id),
+            (Some(FrameId(record)), Some(PacketId(record)))
+        );
+    }
+}
+
+#[test]
+fn a_persistent_packed_region_that_outgrows_its_picture_points_to_the_old_message() {
+    let rpr = include_bytes!("../../../../codec/vvc/tests/vtm-rpr-p.vvc");
+    // The 128x32 source rectangle fits the initial 192-wide picture, but
+    // not the next 96-wide picture. A cancellation on that picture is valid.
+    let rect = prefix_sei(&[&[226, 12, 96, 58, 0, 254, 0, 63, 0, 0, 127, 31, 0, 0]]);
+    let cancel = prefix_sei(&[&[226, 1, 0xc0]]);
+    for replacement in [&[][..], &cancel] {
+        let raw = [
+            &rpr[..154],
+            &rect,
+            &rpr[154..2832],
+            replacement,
+            &rpr[2832..],
+            &[0, 0, 0, 1, 0, 0xb1],
+        ]
+        .concat();
+        let s = InputOptions::default()
+            .open_source(
+                ByteSource::from_bytes("packed-rpr.vvc", raw.into()),
+                formats::VVC_ANNEX_B,
+            )
+            .unwrap();
+        let err = s
+            .diagnostics
+            .iter()
+            .find(|d| d.code == "VVC_ASSEMBLY_INVALID");
+        if replacement.is_empty() {
+            let issue = err.expect("region no longer fits the cropped picture");
+            assert_eq!(
+                (issue.frame_id, issue.packet_id),
+                (Some(FrameId(3)), Some(PacketId(3)))
+            );
+        } else {
+            assert!(err.is_none(), "{:?}", s.diagnostics);
+            assert!(matches!(
+                metadata(&s, 1).packed_regions.unwrap().state,
+                analyzer_inputs::ingest::elementary::VvcDisplayState::Cancelled
+            ));
+        }
+    }
+}

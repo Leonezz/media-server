@@ -858,6 +858,8 @@ impl AssemblyIndex {
                     modality: pu.modality_update().and_then(origin),
                     image_format: pu.image_format_update().and_then(origin),
                     ai_usage: pu.ai_usage_update().and_then(origin),
+                    packed_regions: pu.packed_regions_update().and_then(origin),
+                    packed_regions_carrier: pu.packed_regions_carrier().and_then(origin),
                     encoder_optimization: pu.encoder_optimization_update().and_then(origin),
                 },
             })
@@ -998,6 +1000,12 @@ impl AssemblyIndex {
         for event in batch.ai_usage_restrictions {
             self.vvc_output_metadata(event.id).ai_usage = Some(VvcPresentation {
                 source: event.source.id.local.ai_usage,
+                state: event.state,
+            });
+        }
+        for event in batch.packed_regions {
+            self.vvc_output_metadata(event.id).packed_regions = Some(VvcPresentation {
+                source: event.source.id.local.packed_regions,
                 state: event.state,
             });
         }

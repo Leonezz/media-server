@@ -1472,3 +1472,54 @@ fn vvc_text_descriptions_keep_physical_keys_separate_from_the_released_view() {
     assert_eq!(tail["data"]["rows"][0]["picture"], 2);
     assert_eq!(tail["data"]["rows"][0]["state"], "cancelled");
 }
+
+#[test]
+fn vvc_packed_regions_follow_the_output_picture_and_the_signalling_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("packed.vvc");
+    let path = file.to_str().unwrap();
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    // VTM 24.0, two rectangular regions with distinct resampling ratios.
+    let start = [
+        0, 0, 0, 1, 0, 0xb9, 226, 20, 0x50, 0x0d, 0x80, 0x3f, 0x80, 0x2f, 0xa5, 0x8a, 0, 1, 0xfd,
+        0xf0, 0, 0x0f, 0, 3, 0xeb, 0xf0, 0, 0x40, 0x80,
+    ];
+    let cancel = [0, 0, 0, 1, 0, 0xbd, 226, 1, 0xc0, 0x80];
+    let mut bytes = [
+        &stream[..386],
+        &start,
+        &stream[386..515],
+        &cancel,
+        &stream[515..],
+    ]
+    .concat();
+    std::fs::write(&file, &bytes).unwrap();
+    let pending = report(&["query", "pictures", path]);
+    let first = &pending["data"]["rows"][0];
+    let source = json!({"unit_id":6,"record":6,"rbsp_byte":2});
+    assert_eq!(first["vvc_packed_regions_update"], source);
+    assert_eq!(first["vvc_packed_regions_carrier"], source);
+    assert!(first.get("vvc_packed_regions").is_none());
+    bytes.extend([0, 0, 0, 1, 0, 0xb1]);
+    std::fs::write(&file, bytes).unwrap();
+    let pictures = report(&["query", "pictures", path]);
+    let displays = report(&["query", "displays", path]);
+    for (i, p) in [0, 2, 1].into_iter().enumerate() {
+        let display = &displays["data"]["rows"][i];
+        assert_eq!(display["picture"], p);
+        let view = &display["vvc_packed_regions"];
+        assert_eq!(*view, pictures["data"]["rows"][p]["vvc_packed_regions"]);
+        if p == 1 {
+            assert_eq!(
+                *view,
+                json!({"state":"cancelled","source":{"unit_id":9,"record":9,"rbsp_byte":2}})
+            );
+        } else {
+            assert_eq!(
+                *view,
+                json!({"state":"signalled","carrier_layer":0,"region_count":2,
+                "persistent":true,"associated_layers":[0],"present_layers":[0],"source":source})
+            );
+        }
+    }
+}

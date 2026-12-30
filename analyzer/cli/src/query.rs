@@ -964,6 +964,11 @@ fn vvc_imaging_fields(
         ("vvc_modality_update", metadata.local.modality),
         ("vvc_image_format_update", metadata.local.image_format),
         ("vvc_ai_usage_update", metadata.local.ai_usage),
+        ("vvc_packed_regions_update", metadata.local.packed_regions),
+        (
+            "vvc_packed_regions_carrier",
+            metadata.local.packed_regions_carrier,
+        ),
         (
             "vvc_encoder_optimization_update",
             metadata.local.encoder_optimization,
@@ -994,6 +999,21 @@ fn vvc_imaging_fields(
         row["vvc_image_format"] = vvc_output_state(s, event, |v| {
             json!({
                 "persistent":v.persistent, "count":v.count, "reserved":v.reserved, "omitted":v.omitted,
+            })
+        });
+    }
+    if let Some(event) = &metadata.packed_regions {
+        row["vvc_packed_regions"] = vvc_output_state(s, event, |v| {
+            // An association can include layers with no picture in this AU.
+            let ids = |mask: u64| {
+                (0..u64::BITS)
+                    .filter(|i| mask & (1u64 << i) != 0)
+                    .collect::<Vec<_>>()
+            };
+            json!({
+                "carrier_layer":v.carrier.get(), "region_count":v.region_count,
+                "associated_layers":ids(v.associated_layers), "present_layers":ids(v.present_layers),
+                "persistent":v.persistent,
             })
         });
     }

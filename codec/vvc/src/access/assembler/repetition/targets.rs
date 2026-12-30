@@ -28,6 +28,9 @@ pub(crate) struct OutputSignals<'a> {
     pub transforms: Option<&'a super::TransformGroup>,
     pub text: Option<&'a super::TextGroup>,
     pub omni: OmniInput<'a>,
+    pub packed_regions: Option<super::PackedInput<'a>>,
+    pub packed_list: Option<super::PackedList>,
+    pub packed_grid: Option<super::PackedGrid>,
     pub packing: Local<codec_h26x::VvcFramePacking>,
     pub source_timing: Local<VvcDisplayUpdate<VvcSourcePictureTiming>>,
     pub source_timing_excluded: bool,
@@ -80,6 +83,7 @@ pub(in crate::access) struct PictureTargets {
     pub(in crate::access) modality: Targets<VvcDisplayUpdate<VvcModalityInfo>>,
     pub(in crate::access) image_format: Targets<VvcDisplayUpdate<VvcImageFormatSummary>>,
     pub(in crate::access) packed_regions: Targets<(SeiPayload, VvcLayerId)>,
+    pub(in crate::access::assembler) packed_lists: Vec<super::PackedList>,
     pub(in crate::access) ai_usage: Targets<VvcDisplayUpdate<VvcAiUsageSummary>>,
     partial_modality_persistent: u64,
     partial_image_format_persistent: u64,
@@ -101,6 +105,13 @@ impl Default for PictureTargets {
 }
 
 impl PictureTargets {
+    pub(in crate::access) fn packed_list(&self, layer: VvcLayerId) -> Option<super::PackedList> {
+        self.packed_lists
+            .iter()
+            .find(|list| list.carrier == layer)
+            .copied()
+    }
+
     pub(super) fn new(present: u64) -> Self {
         Self {
             text: super::text::Groups::default(),
@@ -122,6 +133,7 @@ impl PictureTargets {
             image_format: Targets::new(present),
             ai_usage: Targets::new(present),
             packed_regions: Targets::new(present),
+            packed_lists: Vec::new(),
             partial_modality_persistent: 0,
             partial_image_format_persistent: 0,
             partial_ai_usage_persistent: 0,
@@ -164,6 +176,7 @@ impl PictureTargets {
             + self.image_format.retained_heap_bytes()
             + self.ai_usage.retained_heap_bytes()
             + self.packed_regions.retained_heap_bytes()
+            + self.packed_lists.capacity() * size_of::<super::PackedList>()
             + self.orientation.retained_heap_bytes()
             + self.phase.retained_heap_bytes()
             + self.optimization.retained_heap_bytes()
@@ -271,6 +284,24 @@ impl PictureTargets {
             .insert_preferred(layers, whole, source, update, prefer);
     }
 
+    fn packed_input<'a, T>(
+        &self,
+        layer: VvcLayerId,
+        units: &'a [(VvcNalUnit, T)],
+    ) -> Option<super::PackedInput<'a>> {
+        let (source, (header, carrier)) = self.packed_regions.record(layer)?;
+        let VvcSyntax::Sei(messages) = units[source.kept].0.syntax() else {
+            return None;
+        };
+        Some(super::PackedInput {
+            nal: source.kept,
+            offset: source.offset,
+            carrier,
+            whole: self.packed_regions.whole & bit(layer) != 0,
+            update: messages.packed_regions_at(header, source.offset)?,
+        })
+    }
+
     pub(in crate::access::assembler) fn signals<'a, T>(
         &'a self,
         picture: &super::super::Picture,
@@ -293,6 +324,9 @@ impl PictureTargets {
         }
         OutputSignals {
             transforms: self.transforms.get(layer),
+            packed_regions: self.packed_input(layer, units),
+            packed_list: self.packed_list(layer),
+            packed_grid: Some(super::PackedGrid::from(config)),
             text: self.text.get(layer),
             omni,
             packing: self.packing.local(layer),
@@ -411,10 +445,7 @@ impl<S: Copy> Targets<S> {
         physical: bool,
     ) -> Option<(usize, u32)> {
         let (source, _) = self.record(layer)?;
-        Some((
-            if physical { source.raw } else { source.kept },
-            source.offset,
-        ))
+        Some(source.location(physical))
     }
 
     pub(super) fn local(&self, layer: VvcLayerId) -> Local<S> {

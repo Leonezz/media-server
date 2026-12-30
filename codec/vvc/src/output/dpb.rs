@@ -3,6 +3,7 @@ use super::{
     OutputResult, VvcAlphaSampleEvent, VvcOutputBatch, VvcPendingOutput, VvcPictureOutput, alpha,
     drap,
     fields::{Histories, Queued},
+    packed,
     references::{Mark, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
     refresh::{Kind, Region, Role},
     regions,
@@ -93,6 +94,7 @@ struct Entry<T> {
     // Some(PicLatencyCount) iff marked "needed for output".
     latency: Option<u64>,
     signals: Option<Queued>,
+    group: Option<packed::Group<T>>,
     alpha: alpha::Queued,
     regions: regions::Queued,
     // No state for generated pictures or output left from an older CLVS.
@@ -119,6 +121,7 @@ impl<T: Copy> Entry<T> {
             marking,
             latency: (id.is_some() && picture.output).then_some(0),
             signals: None,
+            group: None,
             alpha: alpha::Queued::default(),
             regions: regions::Queued::default(),
             rap: None,
@@ -222,6 +225,7 @@ pub(super) struct Dpb<T> {
     entries: Vec<Entry<T>>,
     last_output: Option<(i32, u8)>,
     histories: Histories<T>,
+    pub(super) packed_group: Option<packed::Group<T>>,
     alpha: alpha::Samples<T>,
     regions: regions::Histories<T>,
 }
@@ -232,6 +236,7 @@ impl<T> Default for Dpb<T> {
             entries: Vec::new(),
             last_output: None,
             histories: Histories::default(),
+            packed_group: None,
             alpha: alpha::Samples::default(),
             regions: regions::Histories::default(),
         }
@@ -534,6 +539,7 @@ impl<T: Copy> Dpb<T> {
         let mut entry = Entry::new(picture, Some(id), picture.poc, Marking::Short);
         entry.rap = Some(current);
         if entry.latency.is_some() {
+            entry.group = self.packed_group.clone();
             entry.signals = Some(
                 self.histories
                     .queue(picture.layer, picture.field, signals)?,
@@ -626,7 +632,8 @@ impl<T: Copy> Dpb<T> {
                 .id
                 .ok_or_else(|| VvcCodecError::picture("unavailable output picture"))?;
             let signals = entry.signals.take().expect("queued output picture");
-            self.histories.release(id, signals, batch)?;
+            self.histories
+                .release(id, signals, entry.group.take().as_ref(), batch)?;
             self.regions.release(
                 entry.layer,
                 id,

@@ -3,7 +3,7 @@
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
     VvcFilmGrainOutput, VvcFilmGrainState, VvcFramePackingOutput, VvcOrderSignal, VvcOutputBatch,
-    VvcSeiSource, masks, omni, phase, text,
+    VvcSeiSource, masks, omni, packed, phase, text,
 };
 use crate::{
     VvcLayerId,
@@ -293,6 +293,7 @@ struct Clvs<T> {
     previous: Previous<T>,
     packing: Packing<T>,
     omni: Option<Box<omni::History<T>>>,
+    packed: Persistent<T, packed::Update>,
     transforms: Option<(T, TransformGroup)>,
     text: Option<text::History<T>>,
     grain: Persistent<T, VvcFilmGrainState>,
@@ -315,6 +316,7 @@ pub(super) struct Queued {
     signal: Signal,
     packing: Option<(usize, u32, Option<VvcFramePacking>)>,
     omni: omni::Queued,
+    packed: packed::Queued,
     transforms: Option<TransformGroup>,
     text: Option<crate::access::TextGroup>,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
@@ -343,6 +345,7 @@ pub(super) struct Queued {
 pub(super) struct Histories<T> {
     slots: Vec<Option<Clvs<T>>>,
     omni_ordinal: u64,
+    packed: packed::Order<T>,
     phase_entries: usize,
     text: text::Budget,
     budget: masks::Budget,
@@ -353,6 +356,7 @@ impl<T> Default for Histories<T> {
         Self {
             slots: Vec::new(),
             omni_ordinal: 0,
+            packed: packed::Order::default(),
             phase_entries: 0,
             text: text::Budget::default(),
             budget: masks::Budget::default(),
@@ -435,6 +439,7 @@ impl<T: Copy> Histories<T> {
                     queued: 0,
                     previous: Previous::Closed,
                     omni: None,
+                    packed: Persistent(None),
                     transforms: None,
                     text: None,
                     packing: Packing {
@@ -464,6 +469,7 @@ impl<T: Copy> Histories<T> {
             packing: input.packing,
             text: input.text.cloned(),
             omni: omni::Queued::capture(input.omni, &mut self.omni_ordinal),
+            packed: packed::Queued::capture(layer, input),
             transforms: input.transforms.cloned(),
             grain: VvcFilmGrainState::capture(input),
             volume_status: input.volume_status,
@@ -494,6 +500,7 @@ impl<T: Copy> Histories<T> {
             signal,
             packing,
             omni,
+            packed,
             transforms,
             text,
             grain,
@@ -515,10 +522,18 @@ impl<T: Copy> Histories<T> {
             alpha_conflicts,
             masks,
         }: Queued,
+        group: Option<&packed::Group<T>>,
         batch: &mut VvcOutputBatch<T>,
     ) -> OutputResult<T, ()> {
         let clvs = self.slots[slot].as_mut().expect("queued CLVS");
         clvs.previous = clvs.previous.release(id, signal)?;
+        packed.release(
+            id,
+            group,
+            &mut self.packed,
+            &mut clvs.packed,
+            &mut batch.packed_regions,
+        )?;
         masks.release(
             id,
             &mut clvs.masks,
@@ -688,6 +703,7 @@ impl<T: Copy> Histories<T> {
             }
         }
         self.slots.clear();
+        self.packed = packed::Order::default();
         self.phase_entries = 0;
         self.text = text::Budget::default();
         self.budget = masks::Budget::default();

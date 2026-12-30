@@ -205,6 +205,13 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn packed_regions_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.packed_regions.source(layer, false)
     }
+    /// First PRI carried by this PU, independently of the scalable nesting targets.
+    /// Index in the complete AU and logical RBSP payload byte offset.
+    pub fn packed_regions_carrier(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets
+            .packed_list(layer)
+            .map(|list| list.location(false))
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -215,6 +222,10 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn sample_aspect_ratio_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.aspect_ratio.source(layer, false)
     }
+    pub(crate) fn packed_list(&self, layer: VvcLayerId) -> Option<super::PackedList> {
+        self.targets.packed_list(layer)
+    }
+
     pub(crate) fn mask_geometry(&self) -> super::MaskGeometry {
         super::MaskGeometry::new(&self.sdi, self.pictures().map(|pu| pu.config()))
     }
@@ -494,6 +505,13 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn packed_regions_update(&self) -> Option<(usize, u32)> {
         self.targets.packed_regions.source(self.layer_id(), false)
+    }
+    /// First PRI carried by this PU, independently of the scalable nesting targets.
+    /// Index in the complete AU and logical RBSP payload byte offset.
+    pub fn packed_regions_carrier(&self) -> Option<(usize, u32)> {
+        self.targets
+            .packed_list(self.layer_id())
+            .map(|list| list.location(false))
     }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
