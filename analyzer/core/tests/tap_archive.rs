@@ -4,7 +4,7 @@ use std::{io::Cursor, num::NonZeroU64};
 use analyzer_core::tap_archive::*;
 use stream_types::{
     delivery::{LiveQueueDecision, QueueEffect, QueueFrameAction, QueueFrameRole, QueueTrigger},
-    rtp::{MediaKind, RtpAdmission, RtpMapSource, RtpPayload, RtpRtx, RtpTrackConfig},
+    rtp::{MediaKind, RtpAdmission, RtpMapSource, RtpPayload, RtpRtx, RtpTrackConfig, RtxSkip},
     tap_archive::{
         Direction, MAX_LINE_BYTES, MoqDelivery, MoqDirection, MoqObject, PacketSummary, RtpSource,
     },
@@ -398,8 +398,7 @@ fn an_opus_red_unit_can_admit_multiple_sequences_without_binding_an_unknown_nego
     assert!(unit.all(|view| !view.unknown_configuration() && !view.missing_event()));
 }
 
-#[test]
-fn late_rtx_and_fec_inputs_do_not_require_outer_header_equality_or_invent_contributions() {
+fn rtx_config() -> TapSummary {
     let mut video = track(1, 0, 0);
     video.rtx = Some(RtpRtx {
         payload: RtpPayload {
@@ -411,46 +410,246 @@ fn late_rtx_and_fec_inputs_do_not_require_outer_header_equality_or_invent_contri
         apt: video.primary.payload_type,
         rtx_time_ms: None,
     });
+    TapSummary::RtpTrackConfigured(video)
+}
+
+fn repair(negotiation: Option<u64>, skipped: bool) -> TapSummary {
     let source = RtpSource {
         unit: 1,
-        negotiation: Some(RtpNegotiationId(1)),
+        negotiation: negotiation.map(RtpNegotiationId),
         track_key: 0,
-        media_ssrc: Some(11),
-        generation: Some(0),
+        media_ssrc: (!skipped).then_some(11),
+        generation: (!skipped).then_some(0),
     };
-    let accepted = |unit, seq| admission(Some(1), 0, unit, Some(0), seq);
-    let rtx = TapSummary::TransportUnit {
+    if skipped {
+        TapSummary::RtxSkipped {
+            source,
+            rtx_ssrc: 77,
+            rtx_seq: 44,
+            reason: RtxSkip::Malformed,
+        }
+    } else {
+        TapSummary::RtxRecovered {
+            source,
+            rtx_ssrc: 77,
+            rtx_seq: 44,
+            recovered_seq: 18,
+            repaired_gap: true,
+        }
+    }
+}
+
+fn repair_packet(ssrc: u32, seq: u16, payload_type: u8, is_rtx: bool) -> TapSummary {
+    TapSummary::TransportUnit {
         id: 1,
         direction: Direction::Rx,
         bytes: 16,
         packet: PacketSummary::Rtp {
-            ssrc: 77,
-            payload_type: 97,
-            seq: 44,
+            ssrc,
+            payload_type,
+            seq,
             timestamp: 0,
             marker: false,
-            is_rtx: true,
+            is_rtx,
         },
+    }
+}
+
+#[test]
+fn explicit_rtx_headers_must_agree_with_the_input_in_either_order_even_without_a_config() {
+    for skipped in [true, false] {
+        for packet in [
+            unit(1),
+            repair_packet(77, 44, 97, false),
+            repair_packet(11, 44, 97, true),
+            repair_packet(77, 18, 97, true),
+        ] {
+            let mut rows = [(1, repair(None, skipped)), (1, packet)];
+            for _ in 0..2 {
+                assert!(matches!(
+                    parse(&encode(rows.clone())),
+                    Err(TapArchiveError::RtpTransport { line: 2 })
+                ));
+                rows.reverse();
+            }
+        }
+        let mut rows = [
+            (1, repair(None, skipped)),
+            (1, repair_packet(77, 44, 97, true)),
+        ];
+        for _ in 0..2 {
+            let archive = parse(&encode(rows.clone())).unwrap();
+            let view = archive
+                .select(TapSelection::Session(id(1), TapFocus::Unit(1)))
+                .find(|view| view.unit_role == Some(UnitRole::Input))
+                .unwrap();
+            assert!(view.unknown_configuration());
+            assert_eq!(
+                view.missing_unit_ids,
+                if skipped { vec![] } else { vec![0] }
+            );
+            rows.reverse();
+        }
+    }
+}
+
+#[test]
+fn pending_rtx_claims_cannot_disagree_about_the_same_missing_packet() {
+    let mut other = repair(None, false);
+    let TapSummary::RtxRecovered { rtx_seq, .. } = &mut other else {
+        unreachable!()
     };
+    *rtx_seq += 1;
+    assert!(matches!(
+        parse(&encode([(1, repair(None, false)), (1, other)])),
+        Err(TapArchiveError::RtpTransport { line: 2 })
+    ));
+}
+
+#[test]
+fn rtx_input_has_one_disposition_and_one_original_sequence_in_any_order() {
+    let mut recovered = repair(Some(1), false);
+    let TapSummary::RtxRecovered { source, .. } = &mut recovered else {
+        unreachable!()
+    };
+    source.generation = Some(source.unit);
+    let gap = TapSummary::SequenceGap {
+        source: *source,
+        expected_seq: 18,
+        actual_seq: 20,
+    };
+    let skipped = repair(Some(1), true);
+    let mut different_osn = recovered.clone();
+    let TapSummary::RtxRecovered { recovered_seq, .. } = &mut different_osn else {
+        unreachable!()
+    };
+    *recovered_seq = 19;
+    let accepted = |seq| admission(Some(1), 0, 1, Some(1), seq);
+    let packet = repair_packet(77, 44, 97, true);
+    for (first, second) in [
+        (recovered.clone(), skipped.clone()),
+        (recovered.clone(), different_osn),
+        (recovered.clone(), accepted(44)),
+        (recovered.clone(), gap),
+        (skipped, accepted(18)),
+        (accepted(18), accepted(19)),
+    ] {
+        let mut rows = [(1, first), (1, second), (1, packet.clone())];
+        for _ in 0..2 {
+            for _ in 0..3 {
+                assert!(matches!(
+                    parse(&encode(rows.clone())),
+                    Err(TapArchiveError::RtpTransport { .. })
+                ));
+                rows.rotate_left(1);
+            }
+            rows.reverse();
+        }
+    }
+    // A recovery can begin a new generation. Later references to that
+    // generation describe the other packet's sequence, not this RTX input.
+    let mut rows = [(1, recovered), (1, accepted(18)), (1, packet)];
+    for _ in 0..2 {
+        for _ in 0..3 {
+            let events = rows
+                .clone()
+                .into_iter()
+                .chain([(1, admission(Some(1), 0, 2, Some(1), 19))]);
+            parse(&encode(events)).unwrap();
+            rows.rotate_left(1);
+        }
+        rows.reverse();
+    }
+}
+
+#[test]
+fn an_rtx_datagram_cannot_bypass_the_mapping_when_only_its_admission_was_captured() {
+    let packet = repair_packet(77, 44, 97, true);
+    let admitted = admission(Some(1), 0, 1, Some(1), 18);
+    for [first, second] in [
+        [packet.clone(), admitted.clone()],
+        [admitted.clone(), packet.clone()],
+    ] {
+        assert!(matches!(
+            parse(&encode([(1, config(1, 0, 0)), (1, first), (1, second)])),
+            Err(TapArchiveError::RtpReceiver { line: 3 })
+        ));
+    }
+    let archive = parse(&encode([
+        (1, admitted),
+        (1, packet),
+        (1, config(2, 0, 0)),
+        (2, config(1, 0, 0)),
+        (1, rtx_config()),
+    ]))
+    .unwrap();
+    let input = archive.select(TapSelection::Archive).next().unwrap();
+    assert_eq!(
+        input.rtp_binding,
+        Some(RtpBinding::Bound {
+            remote_sdp_event_seq: None,
+            config_event_seq: id(5)
+        })
+    );
+    assert!(input.missing_unit_ids.is_empty());
+}
+
+#[test]
+fn rtx_claims_and_payload_types_must_agree_with_the_selected_track_in_any_order() {
+    for skipped in [true, false] {
+        let claim = repair(Some(1), skipped);
+        for [first, second] in [
+            [config(1, 0, 0), claim.clone()],
+            [claim.clone(), config(1, 0, 0)],
+        ] {
+            assert!(matches!(
+                parse(&encode([(1, first), (1, second)])),
+                Err(TapArchiveError::RtpReceiver { line: 2 })
+            ));
+        }
+        for pt in [96, 97, 98] {
+            let mut rows = [
+                (1, rtx_config()),
+                (1, claim.clone()),
+                (1, repair_packet(77, 44, pt, true)),
+            ];
+            for _ in 0..2 {
+                for _ in 0..3 {
+                    let result = parse(&encode(rows.clone()));
+                    if pt == 97 {
+                        let archive = result.unwrap();
+                        let mut events = archive.select(TapSelection::Archive);
+                        assert!(events.any(|event| matches!(
+                            event.rtp_binding,
+                            Some(RtpBinding::Bound { .. })
+                        )));
+                    } else {
+                        assert!(matches!(
+                            result,
+                            Err(TapArchiveError::RtpReceiver { line: 3 })
+                        ));
+                    }
+                    rows.rotate_left(1);
+                }
+                rows.reverse();
+            }
+        }
+    }
+}
+
+#[test]
+fn late_rtx_and_fec_inputs_do_not_require_outer_header_equality_or_invent_contributions() {
+    let accepted = |unit, seq| admission(Some(1), 0, unit, Some(0), seq);
     let rows = [
         (1, sdp(1)),
-        (1, TapSummary::RtpTrackConfigured(video)),
+        (1, rtx_config()),
         (1, accepted(0, 17)),
         (1, accepted(2, 19)),
-        (
-            1,
-            TapSummary::RtxRecovered {
-                source,
-                rtx_ssrc: 77,
-                rtx_seq: 44,
-                recovered_seq: 18,
-                repaired_gap: true,
-            },
-        ),
+        (1, repair(Some(1), false)),
         (1, accepted(1, 18)),
         (2, decision(Some(2), 1, 0)),
         (1, unit(0)),
-        (1, rtx),
+        (1, repair_packet(77, 44, 97, true)),
         (1, rtp(2, Direction::Rx, 96, 19)),
         // A parity input can trigger a reconstruction with no single
         // physical contributor. Only the producer can assert membership.

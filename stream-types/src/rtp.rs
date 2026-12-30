@@ -76,6 +76,42 @@ pub enum MediaKind {
     Video,
 }
 
+impl RtpTrackConfig<MediaKind> {
+    /// Check the recorded selection without reinterpreting SDP. The two
+    /// payloads share the media section's attribute list, but m= formats
+    /// have an independent index space.
+    pub fn is_consistent(&self) -> bool {
+        // RFC 3550 §5.1
+        const MAX_PAYLOAD_TYPE: u8 = (1 << 7) - 1;
+        let attribute = |payload: RtpPayload| match payload.rtpmap {
+            RtpMapSource::Attribute(index) => Some(index),
+            RtpMapSource::Static => None,
+        };
+        let positions = [
+            attribute(self.primary),
+            self.primary.fmtp_index,
+            self.rtx.and_then(|rtx| attribute(rtx.payload)),
+            self.rtx.and_then(|rtx| rtx.payload.fmtp_index),
+        ];
+        self.primary.payload_type <= MAX_PAYLOAD_TYPE
+            && self.clock_rate != 0
+            && match self.codec {
+                MediaKind::Audio => self.channels != Some(0),
+                MediaKind::Video => self.channels.is_none(),
+            }
+            && self.rtx.is_none_or(|rtx| {
+                rtx.apt == self.primary.payload_type
+                    && rtx.payload.payload_type <= MAX_PAYLOAD_TYPE
+                    && rtx.payload.payload_type != self.primary.payload_type
+                    && rtx.payload.format_index != self.primary.format_index
+            })
+            && positions
+                .iter()
+                .enumerate()
+                .all(|(i, position)| position.is_none() || !positions[..i].contains(position))
+    }
+}
+
 /// A decision at the shared receive window, before payload processing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

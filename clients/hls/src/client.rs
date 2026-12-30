@@ -252,6 +252,7 @@ impl<B: HttpClientBackend, T: WireTap> HlsClient<B, T> {
         )
         .with_require_complete(require_complete)
         .with_pull_subtitles(self.config.pull_subtitles);
+        engine.sequencer_mut().bind(&self.tap);
 
         let config = SegmentedConfig {
             session,

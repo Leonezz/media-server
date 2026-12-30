@@ -22,7 +22,10 @@ pub use stream_types::tap_archive::{
 };
 use stream_types::tap_archive::{Direction, MAX_LINE_BYTES, PacketSummary, RtpSource};
 
-use crate::{CaptureLimits, RtpUnitLinks, TapUnitBinding, TapUnitConflict, TapUnitKind};
+use crate::{
+    CaptureLimits, RtpDecision, RtpUnitLinks, RtxBinding, TapUnitBinding, TapUnitConflict,
+    TapUnitKind,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct TapLimits {
@@ -82,7 +85,7 @@ pub enum TapArchiveError {
     DuplicateUnit { line: usize },
     #[error("RTP receive evidence conflicts with the transport unit at line {line}")]
     RtpTransport { line: usize },
-    #[error("conflicting receivers for the same RTP unit at line {line}")]
+    #[error("RTP evidence conflicts with the receiver identity or mapping at line {line}")]
     RtpReceiver { line: usize },
     #[error("conflicting tap submission in the same session at line {line}")]
     Submission { line: usize },
@@ -282,7 +285,18 @@ struct NegotiationIndex {
 #[derive(Default)]
 struct TrackIndex {
     configuration: Option<NonZeroU64>,
+    rtx: RtxBinding,
     events: Vec<usize>,
+}
+
+impl TrackIndex {
+    fn constrain_rtx(&mut self, binding: RtxBinding, line: usize) -> Result<(), TapArchiveError> {
+        self.rtx = self
+            .rtx
+            .merge(binding)
+            .map_err(|_| TapArchiveError::RtpReceiver { line })?;
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -314,16 +328,27 @@ impl UnitIndex {
             let kind = match summary {
                 TapSummary::TransportUnit {
                     direction: Direction::Rx,
-                    packet: PacketSummary::Rtp { .. },
+                    packet:
+                        PacketSummary::Rtp {
+                            ssrc,
+                            seq,
+                            payload_type,
+                            is_rtx,
+                            ..
+                        },
                     ..
-                } => TapUnitKind::ReceivedRtp,
+                } => TapUnitKind::received_rtp(*ssrc, *seq, *payload_type, *is_rtx),
                 _ => TapUnitKind::Other,
             };
             self.binding = self.binding.observe(kind, ()).map_err(at_line)?;
-        } else if let Some(source) = rtp_source(summary) {
+        } else if let Some((source, decision)) = rtp_observation(summary) {
             self.binding = self
                 .binding
-                .claim(source.track_key, source.negotiation)
+                .claim(
+                    source.track_key,
+                    source.negotiation,
+                    (role != UnitRole::Generation).then_some(decision),
+                )
                 .map_err(at_line)?;
         }
         // Each append sees the current row last, even for [1, 2, 1].
@@ -485,10 +510,19 @@ impl SessionIndex {
         self.timeline.push(pos);
         for (id, role) in unit_links(&row.summary) {
             charge()?;
-            self.units
-                .entry(id)
-                .or_default()
-                .insert(&row.summary, role, pos)?;
+            let unit = self.units.entry(id).or_default();
+            unit.insert(&row.summary, role, pos)?;
+            if role != UnitRole::Contribution
+                && let Some((negotiation, key, rtx)) = unit.binding.rtx_binding()
+            {
+                self.negotiations
+                    .entry(negotiation)
+                    .or_default()
+                    .tracks
+                    .entry(key)
+                    .or_default()
+                    .constrain_rtx(rtx, line)?;
+            }
         }
         for seq in frame_links(&row.summary) {
             charge()?;
@@ -502,10 +536,11 @@ impl SessionIndex {
                 charge()?;
                 let track = negotiation.tracks.entry(key).or_default();
                 track.events.push(pos);
-                if matches!(row.summary, TapSummary::RtpTrackConfigured(_)) {
+                if let TapSummary::RtpTrackConfigured(config) = &row.summary {
                     if track.configuration.replace(row.event_seq).is_some() {
                         return Err(TapArchiveError::DuplicateTrack { line });
                     }
+                    track.constrain_rtx(RtxBinding::configured(config), line)?;
                     negotiation.recorded_configs += 1;
                 }
             } else if !matches!(
@@ -694,13 +729,63 @@ impl SessionIndex {
 }
 
 fn rtp_source(summary: &TapSummary) -> Option<&RtpSource> {
-    match summary {
-        TapSummary::SequenceGap { source, .. }
-        | TapSummary::RtpAdmission { source, .. }
-        | TapSummary::RtxRecovered { source, .. }
-        | TapSummary::RtxSkipped { source, .. } => Some(source),
-        _ => None,
-    }
+    rtp_observation(summary).map(|(source, _)| source)
+}
+
+fn rtp_observation(summary: &TapSummary) -> Option<(&RtpSource, RtpDecision)> {
+    Some(match *summary {
+        TapSummary::SequenceGap {
+            ref source,
+            expected_seq,
+            actual_seq,
+        } => (
+            source,
+            RtpDecision::SequenceGap {
+                expected_seq,
+                actual_seq,
+            },
+        ),
+        TapSummary::RtpAdmission {
+            ref source,
+            seq,
+            decision,
+        } => (
+            source,
+            RtpDecision::Admission {
+                seq,
+                outcome: decision,
+            },
+        ),
+        TapSummary::RtxRecovered {
+            ref source,
+            rtx_ssrc,
+            rtx_seq,
+            recovered_seq,
+            repaired_gap,
+        } => (
+            source,
+            RtpDecision::RtxRecovered {
+                rtx_ssrc,
+                rtx_seq,
+                recovered_seq,
+                repaired_gap,
+            },
+        ),
+        TapSummary::RtxSkipped {
+            ref source,
+            rtx_ssrc,
+            rtx_seq,
+            reason,
+        } => (
+            source,
+            RtpDecision::RtxSkipped {
+                rtx_ssrc,
+                rtx_seq,
+                reason,
+            },
+        ),
+        _ => return None,
+    })
 }
 
 fn negotiation_key(summary: &TapSummary) -> Option<(RtpNegotiationId, Option<u64>)> {

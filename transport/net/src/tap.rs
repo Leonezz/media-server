@@ -7,7 +7,10 @@
 use std::{
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -67,23 +70,55 @@ pub enum HttpBodyKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TapUnitId(pub u64);
 
-/// Per-session monotonic counter issuing [`TapUnitId`]s and `frame_seq` numbers.
-#[derive(Debug, Default, Clone)]
+/// Shared only by writers of the same capture, including overlapping pulls.
+/// Relaxed ordering suffices because the counters issue identities only.
+/// The tap itself publishes the observations.
+#[derive(Debug, Default)]
+pub struct TapCaptureIds {
+    next_unit: AtomicU64,
+    next_frame: AtomicU64,
+}
+
+/// Per-session cursor issuing [`TapUnitId`]s and `frame_seq` numbers.
+/// Move it across retries and lend it to nested transports. Cloning a local
+/// cursor would issue the same identities twice.
+#[derive(Debug, Default)]
 pub struct TapSequencer {
     next_unit: u64,
     next_frame: u64,
+    capture: Option<Arc<TapCaptureIds>>,
 }
 
 impl TapSequencer {
+    /// Start an independent session. Use [`Self::for_tap`] where the recorder
+    /// is already known, or [`Self::bind`] when a driver supplies it later.
     pub const fn new() -> Self {
         Self {
             next_unit: 0,
             next_frame: 0,
+            capture: None,
+        }
+    }
+
+    pub fn for_tap<T: WireTap>(tap: &T) -> Self {
+        let mut sequencer = Self::new();
+        sequencer.bind(tap);
+        sequencer
+    }
+
+    /// Bind when the session first meets its tap. A transport retry transfers
+    /// this sequencer intact and cannot reset either cursor.
+    pub fn bind<T: WireTap>(&mut self, tap: &T) {
+        if T::ENABLED && self.capture.is_none() && self.next_unit == 0 && self.next_frame == 0 {
+            self.capture = tap.capture_ids();
         }
     }
 
     #[inline]
     pub fn next_unit_id(&mut self) -> TapUnitId {
+        if let Some(ids) = &self.capture {
+            return TapUnitId(ids.next_unit.fetch_add(1, Ordering::Relaxed));
+        }
         let id = TapUnitId(self.next_unit);
         self.next_unit += 1;
         id
@@ -91,14 +126,19 @@ impl TapSequencer {
 
     #[inline]
     pub fn next_frame_seq(&mut self) -> u64 {
+        if let Some(ids) = &self.capture {
+            return ids.next_frame.fetch_add(1, Ordering::Relaxed);
+        }
         let seq = self.next_frame;
         self.next_frame += 1;
         seq
     }
 
     /// Lower bound on the sequence of any frame assembled after this snapshot.
-    pub const fn frame_cursor(&self) -> u64 {
-        self.next_frame
+    pub fn frame_cursor(&self) -> u64 {
+        self.capture.as_ref().map_or(self.next_frame, |ids| {
+            ids.next_frame.load(Ordering::Relaxed)
+        })
     }
 }
 
@@ -726,6 +766,14 @@ pub trait WireTap: Send + 'static {
     /// Opt into raw response body framing on the native HTTP/1 backend.
     const HTTP_BODY: bool = false;
 
+    /// Multi-session recorders return the same [`Arc`] on each attachment.
+    /// Clones and forwarding taps share that source. Recorders with a separate
+    /// session key per client can keep the default local counters.
+    /// Called at setup, never for individual packets or frames.
+    fn capture_ids(&self) -> Option<Arc<TapCaptureIds>> {
+        None
+    }
+
     /// Whether sensitive cryptographic keying material (e.g. DTLS-SRTP keys) should be exported.
     #[inline(always)]
     fn wants_keylog(&self) -> bool {
@@ -769,6 +817,10 @@ impl WireTap for NoopTap {}
 impl<T: WireTap> WireTap for Arc<Mutex<T>> {
     const ENABLED: bool = T::ENABLED;
     const HTTP_BODY: bool = T::HTTP_BODY;
+
+    fn capture_ids(&self) -> Option<Arc<TapCaptureIds>> {
+        self.lock().ok()?.capture_ids()
+    }
 
     #[inline]
     fn on_http_lane(&mut self, lane: HttpResponseLane) {
@@ -844,6 +896,7 @@ impl<T: WireTap> WireTap for Arc<Mutex<T>> {
 #[derive(Debug, Default, Clone)]
 pub struct MemoryTap {
     events: Arc<Mutex<Vec<(Instant, TapEvent)>>>,
+    ids: Arc<TapCaptureIds>,
     export_keylog: bool,
 }
 
@@ -878,6 +931,10 @@ impl MemoryTap {
 impl WireTap for MemoryTap {
     const ENABLED: bool = true;
 
+    fn capture_ids(&self) -> Option<Arc<TapCaptureIds>> {
+        Some(self.ids.clone())
+    }
+
     #[inline]
     fn wants_keylog(&self) -> bool {
         self.export_keylog
@@ -901,6 +958,7 @@ impl WireTap for MemoryTap {
 /// slot in futures mpsc, breaking the advertised count bound.
 pub struct BoundedTap {
     tx: futures_mpsc::Sender<(Instant, TapEvent)>,
+    ids: Arc<TapCaptureIds>,
     remaining: usize,
     truncated: Arc<std::sync::atomic::AtomicBool>,
     keylog: bool,
@@ -929,6 +987,7 @@ impl BoundedTap {
         (
             Self {
                 tx,
+                ids: Arc::default(),
                 remaining: byte_budget,
                 truncated: truncated.clone(),
                 keylog: false,
@@ -1057,6 +1116,9 @@ impl TapEvent {
 
 impl WireTap for BoundedTap {
     const ENABLED: bool = true;
+    fn capture_ids(&self) -> Option<Arc<TapCaptureIds>> {
+        Some(self.ids.clone())
+    }
     fn wants_keylog(&self) -> bool {
         self.keylog
     }
@@ -1085,6 +1147,41 @@ impl WireTap for BoundedTap {
             self.remaining -= cost;
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn capture_scopes_share_only_their_own_unit_and_frame_cursors() {
+    fn interleave(tap: impl WireTap) {
+        let shared = Arc::new(Mutex::new(tap));
+        let mut first = TapSequencer::for_tap(&shared);
+        let mut second = TapSequencer::new();
+        second.bind(&shared.clone());
+        assert_eq!(first.next_unit_id(), TapUnitId(0));
+        assert_eq!(second.next_unit_id(), TapUnitId(1));
+        assert_eq!(first.next_unit_id(), TapUnitId(2));
+        assert_eq!(second.next_frame_seq(), 0);
+        assert_eq!(first.frame_cursor(), 1);
+        assert_eq!(first.next_frame_seq(), 1);
+        assert_eq!(second.frame_cursor(), 2);
+    }
+    interleave(MemoryTap::new());
+    interleave(BoundedTap::capture(std::num::NonZeroUsize::MIN, usize::MAX).0);
+
+    struct Disabled;
+    impl WireTap for Disabled {
+        fn capture_ids(&self) -> Option<Arc<TapCaptureIds>> {
+            panic!("a disabled tap must not be queried");
+        }
+    }
+    let mut local = TapSequencer::new();
+    local.bind(&Disabled);
+    assert!(local.capture.is_none());
+    assert_eq!(local.next_unit_id(), TapUnitId(0));
+    assert_eq!(local.next_frame_seq(), 0);
+    local.bind(&NoopTap);
+    assert_eq!(local.next_unit_id(), TapUnitId(1));
+    assert_eq!(local.next_frame_seq(), 1);
 }
 
 #[cfg(test)]

@@ -171,7 +171,7 @@ impl<T: WireTap> UdpTsClient<T> {
         let mut rtp_packets_seen = 0u64;
         let mut rtp_raw_inband: Vec<bool> = Vec::with_capacity(16);
         let mut rtp_raw_after_disc: Vec<bool> = Vec::with_capacity(16);
-        let mut sequencer = TapSequencer::new();
+        let mut sequencer = TapSequencer::for_tap(&self.tap);
         let mut active_mode = mode;
         let mut delivery = DeliveryDriver::new(sink, self.config.session.delivery, true)?;
         let mut buf = vec![0u8; 65_536];

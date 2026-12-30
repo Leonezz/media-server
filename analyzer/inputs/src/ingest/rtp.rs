@@ -6,8 +6,8 @@ use imbl::{HashMap, hashmap::Entry};
 
 use super::ContainerConfigs;
 use crate::{
-    PacketId, RtpCodec, RtpEvidence, RtpLookup, RtpNegotiationId, RtpTrackConfig, SignalingId,
-    SnapshotVec, TransportId,
+    PacketId, RtpCodec, RtpEvidence, RtpLookup, RtpNegotiationId, RtpTrackConfig, RtpUnitLinks,
+    RtxBinding, SignalingId, SnapshotVec, TapUnitBinding, TapUnitConflict, TransportId,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,10 @@ pub enum RtpConflict {
     Transport(TransportId),
     #[error("signaling event {0:?} already identifies another negotiation")]
     Signaling(SignalingId),
+    #[error("transport event {0:?} has an inconsistent RTP selection")]
+    Configuration(TransportId),
+    #[error("RTX evidence conflicts with the selected receiver")]
+    Receiver(#[from] TapUnitConflict),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,7 +44,24 @@ pub(crate) struct RtpIndex {
     pub(crate) observations: HashMap<TransportId, RtpObservation>,
     pub(crate) descriptions: HashMap<SignalingId, RtpNegotiationId>,
     negotiations: HashMap<RtpNegotiationId, Scope<SignalingId>>,
-    tracks: HashMap<(RtpNegotiationId, u64), Scope<TransportId>>,
+    tracks: HashMap<(RtpNegotiationId, u64), Track>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Track {
+    scope: Scope<TransportId>,
+    rtx: RtxBinding,
+}
+
+impl Track {
+    fn constrain(&mut self, requirement: RtxBinding) -> Result<(), RtpConflict> {
+        // A second definition is visible as a conflict. Do not choose one
+        // of the competing mappings to validate subsequent payloads.
+        if self.scope.definition != RtpLookup::Conflict {
+            self.rtx = self.rtx.merge(requirement)?;
+        }
+        Ok(())
+    }
 }
 
 /// Keep one reverse list per negotiation and one per selected track.
@@ -91,7 +112,7 @@ impl RtpIndex {
     pub(crate) fn configuration(&self, id: RtpNegotiationId, key: u64) -> RtpLookup<TransportId> {
         self.tracks
             .get(&(id, key))
-            .map_or(RtpLookup::Missing, |s| s.definition)
+            .map_or(RtpLookup::Missing, |track| track.scope.definition)
     }
 
     pub(crate) fn events(
@@ -101,7 +122,7 @@ impl RtpIndex {
     ) -> Option<&SnapshotVec<TransportId>> {
         match key {
             None => Some(&self.negotiations.get(&id)?.events),
-            Some(key) => Some(&self.tracks.get(&(id, key))?.events),
+            Some(key) => Some(&self.tracks.get(&(id, key))?.scope.events),
         }
     }
 }
@@ -127,34 +148,80 @@ impl ContainerConfigs {
         }
     }
 
+    /// The bounded link set belongs to a receive decision. A configuration
+    /// has no physical input.
     pub fn record_rtp_transport(
         &mut self,
         event: TransportId,
         observation: RtpObservation,
+        units: Option<RtpUnitLinks<TapUnitBinding<PacketId>>>,
     ) -> Result<RtpUpdate, RtpConflict> {
         if self.local_delivery.contains_key(&event) {
             return Err(RtpConflict::Transport(event));
         }
-        let observation = match self.rtp.observations.entry(event) {
+        let entry = match self.rtp.observations.entry(event) {
             Entry::Occupied(entry) if *entry.get() == observation => {
                 return Ok(RtpUpdate::Stable);
             }
             Entry::Occupied(_) => return Err(RtpConflict::Transport(event)),
-            Entry::Vacant(entry) => entry.insert(observation),
+            Entry::Vacant(entry) => entry,
         };
-        let (negotiation, key) = match observation {
-            RtpObservation::Configured(config) => (config.negotiation, config.track_key),
-            RtpObservation::Decision(decision) => match decision.negotiation {
-                Some(id) => (id, decision.track_key),
-                None => return Ok(RtpUpdate::Stable),
+        let (negotiation, key, mut rtx) = match &observation {
+            RtpObservation::Configured(config) => {
+                if !config.map_codec(|codec| codec.media).is_consistent() {
+                    return Err(RtpConflict::Configuration(event));
+                }
+                (
+                    config.negotiation,
+                    config.track_key,
+                    RtxBinding::configured(config),
+                )
+            }
+            RtpObservation::Decision(evidence) => match evidence.negotiation {
+                Some(id) => {
+                    let rtx = if evidence.decision.rtx_header().is_some() {
+                        RtxBinding::Required
+                    } else {
+                        RtxBinding::Unknown
+                    };
+                    (id, evidence.track_key, rtx)
+                }
+                None => {
+                    // An earlier event may have identified this very unit's
+                    // receiver. Check the new header without binding this
+                    // event or creating a reverse link for it.
+                    if let Some(links) = units
+                        && let Some((id, key, requirement)) = links.input().rtx_binding()
+                        && let Some(track) = self.rtp.tracks.get_mut(&(id, key))
+                    {
+                        track.constrain(requirement)?;
+                    }
+                    entry.insert(observation);
+                    return Ok(RtpUpdate::Stable);
+                }
             },
         };
+        // Stage both the input and generation before registering the event.
+        // A conflicting second unit must leave the earlier lookup unchanged.
+        for unit in units.into_iter().flat_map(RtpUnitLinks::links) {
+            if let Some((id, unit_key, requirement)) = unit.rtx_binding() {
+                if (id, unit_key) != (negotiation, key) {
+                    return Err(TapUnitConflict::Receiver.into());
+                }
+                rtx = rtx.merge(requirement)?;
+            }
+        }
         let track = self.rtp.tracks.entry((negotiation, key)).or_default();
-        let update = match observation {
-            RtpObservation::Configured(_) => track.define(event),
+        if matches!(observation, RtpObservation::Decision(_))
+            || track.scope.definition == RtpLookup::Missing
+        {
+            track.constrain(rtx)?;
+        }
+        let update = match entry.insert(observation) {
+            RtpObservation::Configured(_) => track.scope.define(event),
             RtpObservation::Decision(_) => RtpUpdate::Stable,
         };
-        track.events.push(event);
+        track.scope.events.push(event);
         self.rtp
             .negotiations
             .entry(negotiation)
@@ -162,6 +229,20 @@ impl ContainerConfigs {
             .events
             .push(event);
         Ok(update)
+    }
+
+    /// A late outer packet may be the first evidence of the actual RTX PT.
+    /// Check it before storing any bytes or satisfying any waiters.
+    pub fn record_rtp_packet(
+        &mut self,
+        unit: &TapUnitBinding<PacketId>,
+    ) -> Result<(), RtpConflict> {
+        if let Some((id, key, requirement)) = unit.rtx_binding()
+            && let Some(track) = self.rtp.tracks.get_mut(&(id, key))
+        {
+            track.constrain(requirement)?;
+        }
+        Ok(())
     }
 
     /// Resolve a late datagram only through the original capture unit.

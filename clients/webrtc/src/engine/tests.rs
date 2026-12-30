@@ -417,8 +417,12 @@ fn whep_reports_only_installed_receivers_and_never_reuses_a_rebuilt_binding() {
 
 #[test]
 fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
+    let capture = MemoryTap::new();
+    let mut next_unit = 0;
+    let mut next_frame = 0;
     for export_keylog in [false, true] {
-        let tap = MemoryTap::new().with_keylog(export_keylog);
+        let tap = capture.clone().with_keylog(export_keylog);
+        let start = tap.len();
         let WhepPair {
             mut cli_engine,
             mut srv_engine,
@@ -499,7 +503,22 @@ fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
         assert_eq!(cli_engine.rtp_sequence_gaps(), 0);
 
         // Verify WireTap telemetry: keylog gating, RtxRecovered, SequenceGap, and 3-unit FrameLineage!
-        let events = tap.snapshot();
+        // Rebuilding the engine changes the negotiation but this capture
+        // must retain unambiguous packet and frame identities across both.
+        let events = &tap.snapshot()[start..];
+        for (_, event) in events {
+            match event {
+                TapEvent::TransportUnit { id, .. } => {
+                    assert_eq!(id.0, next_unit);
+                    next_unit += 1;
+                }
+                TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq, .. }) => {
+                    assert_eq!(*frame_seq, next_frame);
+                    next_frame += 1;
+                }
+                _ => {}
+            }
+        }
         let dtls_ev = events
             .iter()
             .find_map(|(_, ev)| match ev {

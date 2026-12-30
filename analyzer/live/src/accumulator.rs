@@ -813,6 +813,11 @@ impl LiveSessionAccumulator {
             .observe(kind, packet)
             .inspect_err(|error| self.reject_observation(error, "tap.unit_conflict"))
             .ok()?;
+        self.draft
+            .container_configs
+            .record_rtp_packet(&binding)
+            .inspect_err(|error| self.reject_observation(error, "rtp.unit_conflict"))
+            .ok()?;
         Some(PreparedPacket { unit, binding })
     }
 
@@ -1430,7 +1435,16 @@ impl LiveSessionAccumulator {
                     return;
                 }
                 let class = match (direction, &kind) {
-                    (TapDir::Rx, TapTransportKind::Rtp { .. }) => TapUnitKind::ReceivedRtp,
+                    (
+                        TapDir::Rx,
+                        TapTransportKind::Rtp {
+                            ssrc,
+                            seq,
+                            payload_type,
+                            is_rtx,
+                            ..
+                        },
+                    ) => TapUnitKind::received_rtp(*ssrc, *seq, *payload_type, *is_rtx),
                     _ => TapUnitKind::Other,
                 };
                 let Some(prepared) = self.prepare_packet(id, class) else {
@@ -1706,6 +1720,7 @@ impl LiveSessionAccumulator {
                 self.rtp_transport(
                     ts_us,
                     RtpObservation::Configured(config.into()),
+                    None,
                     "RTP",
                     summary,
                 );
@@ -1880,11 +1895,13 @@ impl LiveSessionAccumulator {
     fn record_rtp(&mut self, timestamp_us: i64, source: TapRtpSource, decision: RtpDecision) {
         // Check the input and window origin together. A bad second link or
         // rejected event ID must not claim the first unit or leave a waiter.
-        let links = RtpUnitLinks::new(source.unit, source.generation).try_map(|unit| {
-            self.lineage
-                .binding(unit)
-                .claim(source.track_key, source.negotiation)
-                .map(|binding| (unit, binding))
+        let units = RtpUnitLinks::new(source.unit, source.generation);
+        let links = units.try_map(|unit| {
+            self.lineage.binding(unit).claim(
+                source.track_key,
+                source.negotiation,
+                (unit == source.unit).then_some(decision),
+            )
         });
         let links = match links {
             Ok(links) => links,
@@ -1893,8 +1910,7 @@ impl LiveSessionAccumulator {
                 return;
             }
         };
-        let (_, input) = links.input();
-        let packet_id = input.observed();
+        let packet_id = links.input().observed();
         let (protocol, summary) = match decision {
             RtpDecision::SequenceGap {
                 expected_seq,
@@ -1932,12 +1948,13 @@ impl LiveSessionAccumulator {
                 generation: source.generation.map(|unit| unit.0),
                 decision,
             }),
+            Some(links),
             protocol,
             summary,
         ) else {
             return;
         };
-        self.lineage.units.extend(links.links());
+        self.lineage.units.extend(units.links().zip(links.links()));
         if packet_id.is_none() {
             self.lineage
                 .waiting_rtp
@@ -1951,6 +1968,7 @@ impl LiveSessionAccumulator {
         &mut self,
         timestamp_us: i64,
         observation: RtpObservation,
+        units: Option<RtpUnitLinks<TapUnitBinding<PacketId>>>,
         protocol: &'static str,
         summary: String,
     ) -> Option<TransportId> {
@@ -1963,7 +1981,7 @@ impl LiveSessionAccumulator {
         let update = self
             .draft
             .container_configs
-            .record_rtp_transport(id, observation);
+            .record_rtp_transport(id, observation, units);
         if !self.accept_rtp_update(update) {
             return None;
         }
@@ -3514,11 +3532,11 @@ mod tests {
         for (event, observed, conflict) in [(commit, &config, &input), (decision, &input, &config)]
         {
             assert_eq!(
-                c.record_rtp_transport(event, observed.clone()),
+                c.record_rtp_transport(event, observed.clone(), None),
                 Ok(RtpUpdate::Stable)
             );
             assert_eq!(
-                c.record_rtp_transport(event, conflict.clone()),
+                c.record_rtp_transport(event, conflict.clone(), None),
                 Err(RtpConflict::Transport(event))
             );
             assert_eq!(
@@ -3530,7 +3548,7 @@ mod tests {
         c.record_local_delivery(next, LocalDelivery::Queue(trim(9, 7)))
             .unwrap();
         assert_eq!(
-            c.record_rtp_transport(next, input),
+            c.record_rtp_transport(next, input, None),
             Err(RtpConflict::Transport(next))
         );
         live.push_tap_event(now, admission(22, 21, 0, other.0, 42));
@@ -3600,6 +3618,308 @@ mod tests {
                 is_rtx: false,
             },
             payload: Bytes::from_static(&[0x80, 0xe0, 0, 42, 0, 0, 0, 0, 0, 0, 0, 77]),
+        }
+    }
+
+    fn rtx_config() -> client_utils::tap::TapRtpTrackConfig {
+        use client_utils::tap::{TapRtpMapSource, TapRtpPayload, TapRtpRtx, TapRtpTrackConfig};
+        TapRtpTrackConfig {
+            negotiation: analyzer_core::RtpNegotiationId(1),
+            track_key: 0,
+            media_index: 0,
+            primary: TapRtpPayload {
+                payload_type: 96,
+                format_index: 0,
+                rtpmap: TapRtpMapSource::Attribute(1),
+                fmtp_index: Some(2),
+            },
+            codec: TapRtpCodec::Video("H264"),
+            clock_rate: 90_000,
+            channels: None,
+            initial_config: true,
+            rtx: Some(TapRtpRtx {
+                payload: TapRtpPayload {
+                    payload_type: 97,
+                    format_index: 1,
+                    rtpmap: TapRtpMapSource::Attribute(3),
+                    fmtp_index: Some(4),
+                },
+                apt: 96,
+                rtx_time_ms: None,
+            }),
+        }
+    }
+
+    fn rtx_decision(skipped: bool) -> TapEvent {
+        let source = TapRtpSource {
+            unit: TapUnitId(89),
+            negotiation: Some(analyzer_core::RtpNegotiationId(1)),
+            track_key: 0,
+            media_ssrc: (!skipped).then_some(77),
+            generation: (!skipped).then_some(TapUnitId(88)),
+        };
+        TapEvent::Qos(if skipped {
+            TapQosEvent::RtxSkipped {
+                source,
+                rtx_ssrc: 999,
+                rtx_seq: 88,
+                reason: analyzer_core::RtxSkip::PaddingProbe,
+            }
+        } else {
+            TapQosEvent::RtxRecovered {
+                source,
+                rtx_ssrc: 999,
+                rtx_seq: 88,
+                recovered_seq: 43,
+                repaired_gap: true,
+            }
+        })
+    }
+
+    fn rtx_packet(ssrc: u32, seq: u16, payload_type: u8, probe: bool) -> TapEvent {
+        use rtp_formats::{
+            codec::rtx::wrap_rtx_packet, header::RtpHeaderBuilder, packet::RtpTrivialPacket,
+        };
+        // The original SSRC and OSN are deliberately different from the
+        // wire identity. An OSN without media is a padding probe.
+        let primary = RtpTrivialPacket::new(
+            RtpHeaderBuilder::new(96.try_into().unwrap())
+                .ssrc(77)
+                .sequence_number(43)
+                .build(),
+            if probe {
+                Bytes::new()
+            } else {
+                Bytes::from_static(&[0x65, 0x88])
+            },
+        );
+        let packet = wrap_rtx_packet(&primary, payload_type.try_into().unwrap(), ssrc, seq);
+        TapEvent::TransportUnit {
+            id: TapUnitId(89),
+            direction: TapDir::Rx,
+            kind: TapTransportKind::Rtp {
+                transport: client_utils::tap::RtpWireTransport::TcpInterleaved { channel: 0 },
+                ssrc,
+                payload_type,
+                seq,
+                timestamp: 0,
+                marker: false,
+                is_rtx: true,
+            },
+            payload: packet.encode_to_bytes().unwrap(),
+        }
+    }
+
+    #[test]
+    fn rtx_header_conflicts_do_not_commit_packets_claims_or_waiters() {
+        let now = Instant::now();
+        for skipped in [true, false] {
+            for invalid in [
+                observed_rtp(89, TapDir::Rx),
+                rtx_packet(77, 88, 97, skipped),
+                rtx_packet(999, 43, 97, skipped),
+            ] {
+                let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+                live.push_tap_event(now, invalid.clone());
+                live.push_tap_event(now, rtx_decision(skipped));
+                assert_eq!(live.observation_failures.total(), 1);
+                assert!(live.draft.transport.is_empty());
+                assert!(live.lineage.waiting_rtp.is_empty());
+                assert!(!live.lineage.units.contains_key(&TapUnitId(88)));
+
+                let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+                live.push_tap_event(now, rtx_decision(skipped));
+                live.push_tap_event(now, invalid);
+                let pending = live.snapshot().unwrap();
+                assert_eq!(live.observation_failures.total(), 1);
+                assert!(pending.packets.is_empty());
+                assert_eq!(pending.source.len(), 0);
+                live.push_tap_event(now, rtx_packet(999, 88, 97, skipped));
+                let linked = live.snapshot().unwrap();
+                assert_eq!(linked.append_base_revision(), None);
+                assert_eq!(pending.queries().related_packet(TransportId(0)), None);
+                assert_eq!(
+                    linked.queries().related_packet(TransportId(0)),
+                    Some(PacketId(0))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rtx_conflicting_decisions_do_not_replace_the_original_or_register_waiters() {
+        let now = Instant::now();
+        for invalid in [rtx_decision(true), admission(89, 88, 0, 1, 88)] {
+            for packet_first in [false, true] {
+                let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+                let packet = rtx_packet(999, 88, 97, false);
+                if packet_first {
+                    live.push_tap_event(now, packet.clone());
+                }
+                live.push_tap_event(now, rtx_decision(false));
+                live.push_tap_event(now, invalid.clone());
+                assert_eq!(live.observation_failures.total(), 1);
+                assert_eq!(live.draft.transport.len(), 1);
+                if !packet_first {
+                    assert_eq!(live.lineage.waiting_rtp[&TapUnitId(89)], [TransportId(0)]);
+                    live.push_tap_event(now, packet);
+                }
+                live.push_tap_event(now, admission(89, 88, 0, 1, 43));
+                let snapshot = live.snapshot().unwrap();
+                assert_eq!(snapshot.transport.len(), 2);
+                for event in [TransportId(0), TransportId(1)] {
+                    assert_eq!(snapshot.queries().related_packet(event), Some(PacketId(0)));
+                }
+                assert!(matches!(
+                    snapshot
+                        .queries()
+                        .rtp_evidence(TransportId(1))
+                        .unwrap()
+                        .decision,
+                    RtpDecision::Admission { seq: 43, .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn rtx_configuration_is_checked_before_linking_in_any_arrival_order() {
+        use analyzer_core::{RtpLookup, RtpNegotiationId};
+
+        let now = Instant::now();
+        let id = RtpNegotiationId(1);
+        let mut disabled = rtx_config();
+        disabled.rtx = None;
+        for skipped in [true, false] {
+            let mut events = [
+                TapEvent::Qos(TapQosEvent::RtpTrackConfigured(disabled)),
+                rtx_decision(skipped),
+            ];
+            for _ in 0..2 {
+                let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+                for event in events.clone() {
+                    live.push_tap_event(now, event);
+                }
+                let snapshot = live.snapshot().unwrap();
+                assert_eq!(live.observation_failures.total(), 1);
+                assert_eq!(snapshot.transport.len(), 1);
+                assert_eq!(
+                    snapshot
+                        .queries()
+                        .rtp_track_events(id, Some(0))
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                events.reverse();
+            }
+            let mut events = [
+                TapEvent::Qos(TapQosEvent::RtpTrackConfigured(rtx_config())),
+                rtx_decision(skipped),
+                rtx_packet(999, 88, 98, skipped),
+            ];
+            for _ in 0..2 {
+                for _ in 0..3 {
+                    let mut live =
+                        LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+                    for event in events.clone() {
+                        live.push_tap_event(now, event);
+                    }
+                    let snapshot = live.snapshot().unwrap();
+                    assert_eq!(live.observation_failures.total(), 1);
+                    assert_eq!(snapshot.transport.len() + snapshot.packets.len(), 2);
+                    let q = snapshot.queries();
+                    assert!(
+                        q.rtp_configuration(id, 0) == RtpLookup::Missing
+                            || snapshot
+                                .transport
+                                .iter()
+                                .all(|event| q.related_packet(event.id).is_none())
+                    );
+                    events.rotate_left(1);
+                }
+                events.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_rtx_positions_cannot_claim_an_event_id_or_rebind_an_earlier_snapshot() {
+        use analyzer_core::{RtpLookup, RtpNegotiationId};
+        let now = Instant::now();
+        let id = RtpNegotiationId(1);
+        let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+        for event in [
+            observed_rtp(88, TapDir::Rx),
+            rtx_decision(false),
+            admission(89, 88, 0, 1, 43),
+            rtx_packet(999, 88, 97, false),
+        ] {
+            live.push_tap_event(now, event);
+        }
+        let mut invalid = rtx_config();
+        invalid.rtx.as_mut().unwrap().payload.rtpmap = invalid.primary.rtpmap;
+        live.push_tap_event(now, TapEvent::Qos(TapQosEvent::RtpTrackConfigured(invalid)));
+        let before = live.snapshot().unwrap();
+        assert_eq!(live.observation_failures.total(), 1);
+        assert_eq!(before.transport.len(), 2);
+        live.push_tap_event(
+            now,
+            TapEvent::Qos(TapQosEvent::RtpTrackConfigured(rtx_config())),
+        );
+        let after = live.snapshot().unwrap();
+        assert_eq!(after.append_base_revision(), None);
+        assert_eq!(
+            before.queries().rtp_configuration(id, 0),
+            RtpLookup::Missing
+        );
+        let q = after.queries();
+        assert_eq!(
+            q.rtp_configuration(id, 0),
+            RtpLookup::Unique(TransportId(2))
+        );
+        assert!(q.rtp_track_events(id, Some(0)).unwrap().iter().eq(&[
+            TransportId(0),
+            TransportId(1),
+            TransportId(2)
+        ]));
+        for event in [TransportId(0), TransportId(1)] {
+            assert_eq!(q.related_packet(event), Some(PacketId(1)));
+        }
+        assert_eq!(live.observation_failures.total(), 1);
+    }
+
+    #[test]
+    fn an_unscoped_rtx_claim_checks_the_same_unit_without_acquiring_a_negotiation() {
+        let now = Instant::now();
+        let mut unscoped = rtx_decision(false);
+        let TapEvent::Qos(TapQosEvent::RtxRecovered { source, .. }) = &mut unscoped else {
+            unreachable!()
+        };
+        source.negotiation = None;
+        for enabled in [true, false] {
+            let mut live = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+            let mut config = rtx_config();
+            if !enabled {
+                config.rtx = None;
+            }
+            for event in [
+                TapEvent::Qos(TapQosEvent::RtpTrackConfigured(config)),
+                admission(89, 88, 0, 1, 43),
+                unscoped.clone(),
+            ] {
+                live.push_tap_event(now, event);
+            }
+            let snapshot = live.snapshot().unwrap();
+            let q = snapshot.queries();
+            let unbound = q.rtp_evidence(TransportId(2));
+            assert_eq!(unbound.is_some(), enabled);
+            assert_eq!(unbound.and_then(|input| input.negotiation), None);
+            assert_eq!(
+                q.rtp_track_events(config.negotiation, None).unwrap().len(),
+                2
+            );
+            assert_eq!(live.observation_failures.total(), u64::from(!enabled));
         }
     }
 

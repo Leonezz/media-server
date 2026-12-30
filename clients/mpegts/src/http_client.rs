@@ -182,7 +182,7 @@ impl<B: HttpClientBackend, T: WireTap> HttpTsClient<B, T> {
         let mut demux = MpegTsTapDemuxEngine::new(demux_cfg);
         let mut delivery = DeliveryDriver::new(sink, session.delivery, true)?;
         let mut batch = Vec::with_capacity(32);
-        let mut sequencer = client_utils::tap::TapSequencer::new();
+        let mut sequencer = client_utils::tap::TapSequencer::for_tap(&shared_tap);
         let idle = self.config.read_idle_timeout;
         let mut idle_deadline = tokio::time::Instant::now() + idle;
         let mut last_video_track: Option<bool> = None;

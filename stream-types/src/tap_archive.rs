@@ -335,23 +335,7 @@ fn read_version<'de, D: Deserializer<'de>>(decoder: D) -> Result<u16, D::Error> 
 fn read_summary<'de, D: Deserializer<'de>>(decoder: D) -> Result<TapSummary, D::Error> {
     let summary = TapSummary::deserialize(decoder)?;
     let valid = match &summary {
-        TapSummary::RtpTrackConfigured(config) => {
-            // RFC 3550 §5.1. Validate numeric evidence without consulting the
-            // original SDP, inferring a codec or choosing another mapping.
-            const MAX_PAYLOAD_TYPE: u8 = (1 << 7) - 1;
-            config.primary.payload_type <= MAX_PAYLOAD_TYPE
-                && config.clock_rate != 0
-                && match config.codec {
-                    MediaKind::Audio => config.channels != Some(0),
-                    MediaKind::Video => config.channels.is_none(),
-                }
-                && config.rtx.is_none_or(|rtx| {
-                    rtx.apt == config.primary.payload_type
-                        && rtx.payload.payload_type <= MAX_PAYLOAD_TYPE
-                        && rtx.payload.payload_type != config.primary.payload_type
-                        && rtx.payload.format_index != config.primary.format_index
-                })
-        }
+        TapSummary::RtpTrackConfigured(config) => config.is_consistent(),
         TapSummary::FrameLineage {
             units,
             unit_ids,
@@ -484,9 +468,15 @@ mod tests {
             ("/primary/payload_type", json!(128)),
             ("/primary/rtpmap/index", json!(-1)),
             ("/primary/rtpmap/kind", json!("PRIVATE_ATTRIBUTE")),
+            ("/primary/fmtp_index", json!(6)),
             ("/rtx/payload/format_index", json!(1)),
             ("/rtx/payload/payload_type", json!(128)),
             ("/rtx/payload/payload_type", json!(96)),
+            ("/rtx/payload/rtpmap/index", json!(6)),
+            ("/rtx/payload/rtpmap/index", json!(5)),
+            ("/rtx/payload/fmtp_index", json!(6)),
+            ("/rtx/payload/fmtp_index", json!(5)),
+            ("/rtx/payload/fmtp_index", json!(0)),
             ("/rtx/apt", json!(98)),
         ] {
             let mut invalid = original.clone();
@@ -496,6 +486,17 @@ mod tests {
                 "{pointer}"
             );
         }
+
+        // The m= format list has its own index space. An implicit primary
+        // has no attribute index, and its optional fmtp may still be explicit.
+        let mut implicit = original;
+        implicit["codec"] = json!("audio");
+        implicit["clock_rate"] = json!(8000);
+        implicit["rtx"] = json!(null);
+        implicit["primary"]["payload_type"] = json!(0);
+        implicit["primary"]["rtpmap"] = json!({"kind":"static"});
+        implicit["primary"]["fmtp_index"] = json!(1);
+        assert!(serde_json::from_value::<TapRecord>(implicit).is_ok());
     }
 
     #[test]

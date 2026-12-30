@@ -152,6 +152,9 @@ impl FlvStreamDemuxEngine {
         if chunk.is_empty() {
             return Ok(());
         }
+        if self.bytes_received == 0 {
+            self.sequencer.bind(tap);
+        }
         self.bytes_received += chunk.len() as u64;
         self.buf.extend_from_slice(chunk);
 
@@ -467,6 +470,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn independent_demuxers_share_the_recorders_ids() {
+        let input =
+            b"FLV\x01\x04\0\0\0\x09\0\0\0\0\x08\0\0\x04\0\0\0\0\0\0\0\xaf\0\x12\x08\0\0\0\x0f";
+        let mut tap = MemoryTap::new();
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let mut engine = FlvStreamDemuxEngine::default();
+            engine
+                .push_bytes(input, Instant::now(), &mut tap, &mut out)
+                .unwrap();
+            engine.finish_eof().unwrap();
+        }
+        assert_eq!(out.iter().map(|f| f.frame_seq).collect::<Vec<_>>(), [0, 1]);
+        let units = tap
+            .snapshot()
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                TapEvent::TransportUnit { id, .. } => Some(id.0),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(units, [0, 1]);
     }
 
     #[test]

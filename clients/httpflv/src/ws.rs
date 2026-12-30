@@ -48,6 +48,7 @@ pub(crate) async fn pull_ws<S: FrameSink, T: WireTap>(
     };
     let response_head = ws.response_head().clone();
     let mut demux = FlvStreamDemuxEngine::new(config.demux);
+    demux.sequencer_mut().bind(&tap);
     let mut batch = Vec::with_capacity(8);
     let mut delivery = DeliveryDriver::new(sink, config.session.delivery, true)?;
 

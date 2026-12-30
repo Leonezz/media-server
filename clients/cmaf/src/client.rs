@@ -150,7 +150,7 @@ impl<B: HttpClientBackend, T: WireTap> CmafClient<B, T> {
             return Err(early_server_response_error(early.status, 0));
         }
 
-        let mut engine = CmafIngestMuxEngine::new(self.config.mux)?;
+        let mut engine = CmafIngestMuxEngine::for_tap(self.config.mux, &shared_tap)?;
         let write_timeout = self.config.write_stall_timeout;
         let mut bytes_sent = 0u64;
         let mut stop_at = None;

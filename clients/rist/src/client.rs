@@ -479,7 +479,7 @@ impl<T: WireTap> RistClient<T> {
     ) -> RistClientResult<RistPullReport> {
         let session = self.config.session.clone();
         self.config.validate_timeouts()?;
-        let mut tap_seq = TapSequencer::new();
+        let mut tap_seq = TapSequencer::for_tap(&self.tap);
         let (sockets, mut engine) = session
             .setup(&mut control_rx, async {
                 tokio::time::timeout(self.config.connect_timeout, async {
@@ -830,7 +830,7 @@ impl<T: WireTap> RistPushSession<T> {
         config: RistClientConfig,
         mut tap: T,
     ) -> RistClientResult<Self> {
-        let mut tap_seq = TapSequencer::new();
+        let mut tap_seq = TapSequencer::for_tap(&tap);
         let mut sockets = RistSockets::bind(&target, Transfer::Push).await?;
         let peer_rtp = sockets.push_peer(&mut tap, &mut tap_seq).await?;
         let RistSockets {

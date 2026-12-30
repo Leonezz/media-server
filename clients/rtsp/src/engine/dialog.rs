@@ -84,6 +84,7 @@ impl RtspClientEngine {
         now: Instant,
         tap: &mut T,
     ) -> RtspClientResult<()> {
+        self.tap_seq.bind(tap);
         if self.config.send_options {
             self.phase = RtspClientPhase::WaitingOptions;
             let uri = self.target.request_uri.clone();
