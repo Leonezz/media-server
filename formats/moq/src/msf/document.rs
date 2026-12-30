@@ -428,6 +428,21 @@ impl MsfTrack {
 
 impl MsfOperation {
     fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
+        const REMOVE: &[(FieldSpec, FieldSpec)] = &[
+            (MsfTrack::F.name, MsfTrackRemoveRef::F.name),
+            (MsfTrack::F.namespace, MsfTrackRemoveRef::F.namespace),
+        ];
+        c.select_fields(
+            |c| Self::read_members(c, raw),
+            |op| match op {
+                Self::Add(_) => &[],
+                Self::Remove(_) => REMOVE,
+                Self::Clone(_) | Self::Update(_) => MsfTrackPatch::TRACK_FIELDS,
+            },
+        )
+    }
+
+    fn read_members<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
         let f = Self::F;
         let (mut op, mut entries) = (None, None);
         // The op discriminator may follow the tracks array. Parse all fields
@@ -478,6 +493,18 @@ impl MsfOperation {
 
 impl MsfCatalogDocument {
     fn read<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
+        const DELTA: &[(FieldSpec, FieldSpec)] =
+            &[(MsfCatalog::F.generated_at, MsfCatalogDelta::F.generated_at)];
+        c.select_fields(
+            |c| Self::read_members(c, raw),
+            |document| match document {
+                Self::Snapshot(_) => &[],
+                Self::Delta(_) => DELTA,
+            },
+        )
+    }
+
+    fn read_members<'a, C: TextCursor<'a>>(c: &mut C, raw: &'a str) -> MoqFormatResult<Self> {
         let s = MsfCatalog::F;
         let d = MsfCatalogDelta::F;
         let (mut version, mut generated_at, mut is_complete, mut tracks) = (None, None, None, None);

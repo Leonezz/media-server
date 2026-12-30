@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, fmt};
 use bytes::Bytes;
 use iana_formats::media_types::MediaTypeInfo;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use wire_codec::{TextCursor, WireSchema};
+use wire_codec::{FieldSpec, TextCursor, WireSchema};
 
 use super::{
     document::{self, number, private, uint},
@@ -452,6 +452,17 @@ macro_rules! track_fields {
         }
 
         impl MsfTrackPatch {
+            // The wire vocabulary is shared. After dispatch, patch members
+            // belong to the declaration that expresses inheritance.
+            pub(super) const TRACK_FIELDS: &'static [(FieldSpec, FieldSpec)] = &[
+                (MsfTrack::F.namespace, Self::F.namespace),
+                (MsfTrack::F.name, Self::F.name),
+                (MsfTrack::F.packaging, Self::F.packaging),
+                (MsfTrack::F.is_live, Self::F.is_live),
+                (MsfTrack::F.depends, Self::F.depends),
+                $((MsfTrack::F.$field, Self::F.$field),)+
+            ];
+
             pub(super) fn read<'a, C: TextCursor<'a>>(
                 c: &mut C,
                 raw: &'a str,
