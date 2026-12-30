@@ -394,6 +394,71 @@ fn inter_tes_scales_the_adjusted_high_bands_but_keeps_the_added_tones() {
 }
 
 #[test]
+fn changing_only_the_shaping_modes_swaps_the_coupled_outputs() {
+    // Same nonzero FD spectrum, unpanned envelope and noise, identical tones.
+    let mut au = [
+        0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x52, 0, 0x41, 0x27, 0x8d, 0xb0, 0x18, 0, 0x06, 0,
+        0x01, 0x54, 0x0c, 0x01, 0xcc, 0x30, 0, 0x18, 0, 0,
+    ];
+    let config = &[0x1b, 0x10, 0x22, 0x59, 0];
+    let left = decode(&mut decoder(config), &au);
+    // Swap Gamma1 and Gamma4 without changing the shared frequency grid.
+    au[17] = 0xd4;
+    au[20] = 0x4c;
+    let right = decode(&mut decoder(config), &au);
+    check(left[2 * 959], 19);
+    check(left[2 * 959 + 1], 8);
+    assert_eq!(left.len(), 2 * 2048);
+    assert_eq!(right.len(), left.len());
+    let (left, _) = left.as_chunks::<2>();
+    let (right, _) = right.as_chunks::<2>();
+    for (&[l, r], &swapped) in left.iter().zip(right) {
+        assert_eq!(swapped, [r, l]);
+    }
+}
+
+#[test]
+fn all_eight_fixed_envelopes_keep_their_own_shaping_through_the_qmf_tail() {
+    use crate::usac_frame::InterTesMode::*;
+    // FIXFIX 11, low resolution, eight absolute envelopes, two noise floors.
+    let au = [
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x04, 0xc0, 0, 0x03, 0x23, 0xa0, 0x01, 0x91, 0xd0,
+        0x08, 0x32, 0x3a, 0x01, 0x46, 0x47, 0x40, 0x30, 0xc8, 0xe8, 0x07, 0x19, 0x1d, 0, 0xc3,
+        0x23, 0xa0, 0x14, 0x64, 0x74, 0x03, 0xae, 0xc5, 0xd9, 0x48, 0x01,
+    ];
+    let mut d = decoder(SHAPING);
+    let out = d.decode(Bytes::copy_from_slice(&au)).unwrap();
+    let envelopes = &out.sbr[0].envelopes;
+    let modes = [
+        None,
+        Some(Gamma0),
+        Some(Gamma1),
+        Some(Gamma2),
+        Some(Gamma4),
+        Some(Gamma2),
+        Some(Gamma1),
+        Some(Gamma4),
+    ];
+    assert_eq!(envelopes.len(), modes.len());
+    for (i, (e, mode)) in envelopes.iter().zip(modes).enumerate() {
+        assert_eq!(e.slots, i * 4..(i + 1) * 4);
+        assert_eq!(e.inter_tes, mode);
+    }
+    check(out.pcm[957], -20);
+    check(out.pcm[1088], -156);
+    let next = decode(&mut d, &au);
+    // Only the last mode changes, from Gamma4 to Gamma0. Compare the
+    // signed difference in the synthesis tail against the two FDK outputs.
+    let mut control = decoder(SHAPING);
+    let mut last_zero = au;
+    last_zero[35] = 0x02;
+    last_zero[36] = 0x2e;
+    decode(&mut control, &last_zero);
+    let other = decode(&mut control, &au);
+    check(other[192] - next[192], 701 - 689);
+}
+
+#[test]
 fn shaping_modes_belong_to_each_channel_across_a_coupling_change() {
     use crate::usac_frame::InterTesMode::*;
     let mut pair = decoder(&[0x1b, 0x10, 0x22, 0x59, 0]);

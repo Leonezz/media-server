@@ -333,6 +333,36 @@ fn inter_tes_reports_the_selected_factor_including_explicit_zero() {
 }
 
 #[test]
+fn coupled_inter_tes_fields_follow_the_output_that_was_shaped() {
+    use analyzer_playback::AudioChannels;
+    let asc = &[0xf9, 0x46, 0x43, 0x62, 0x04, 0x4b, 0x20];
+    let au = &[
+        0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x52, 0, 0x41, 0x27, 0x8d, 0xb0, 0x18, 0, 0x06, 0,
+        0x01, 0x54, 0x0c, 0x01, 0xcc, 0x30, 0, 0x18, 0, 0,
+    ];
+    let s = file(&[(asc, &[au])]);
+    let chunk = crate::playback()
+        .audio()
+        .decode_audio(&s, FrameId(1))
+        .unwrap();
+    let probe = chunk.probe.unwrap();
+    let mut factors = [None; 2];
+    for region in &probe.regions {
+        for (key, value) in &region.fields {
+            if *key == "inter-TES γ" {
+                let AudioChannels::Output(ch) = region.channels else {
+                    panic!("the shared grid does not own per-channel shaping");
+                };
+                assert!(factors[ch].replace(value.as_str()).is_none());
+                assert_eq!(region.samples, 0..2048);
+                assert_eq!(region.sources[0].frame_id, FrameId(1));
+            }
+        }
+    }
+    assert_eq!(factors, [Some("1"), Some("4")]);
+}
+
+#[test]
 fn sbr_replay_maps_full_rate_samples_without_half_rate_window_ownership() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
     // Zero-band FD, conventional 2:1 SBR with three added tones.
