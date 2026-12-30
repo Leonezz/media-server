@@ -1,7 +1,7 @@
 //! Core coder data for one configured slot. AU ordering, extensions and
 //! enhancement payloads belong to the enclosing frame reader.
 use super::{
-    AACCodecResult, ChannelSlot, FdChannel, FdPrefix, LpdPrefix,
+    AACCodecResult, ChannelSlot, FdChannel, FdPrefix, FdTools, LpdPrefix,
     history::{CoreContext, Side},
     position,
 };
@@ -17,6 +17,12 @@ pub enum CoreMode {
     FrequencyDomain = 0,
     #[inspect(label = "LPD")]
     LinearPrediction = 1,
+}
+
+impl CoreMode {
+    fn shares_stereo_with(self, second: Option<Self>) -> bool {
+        self == Self::FrequencyDomain && second == Some(Self::FrequencyDomain)
+    }
 }
 
 impl From<bool> for CoreMode {
@@ -38,6 +44,10 @@ pub enum ChannelPrefix {
 }
 
 impl ChannelPrefix {
+    fn has_stereo_tools(&self) -> bool {
+        matches!(self, Self::FrequencyDomain(fd) if matches!(fd.tools, FdTools::Stereo(_)))
+    }
+
     fn is_complete(&self) -> bool {
         match self {
             Self::FrequencyDomain(fd) => fd.fd_channel_stream.is_complete(),
@@ -75,6 +85,35 @@ impl SecondChannel {
 }
 
 impl CoreElement {
+    // Public prefixes can be edited after parsing. Check the same tool
+    // selection before admitting them as syntax or synthesis history.
+    pub(super) fn tools_match_modes(&self) -> bool {
+        match self {
+            Self::Lfe(_) => true,
+            Self::Single(ch)
+            | Self::Pair {
+                first: ch,
+                second: None,
+            } => !ch.has_stereo_tools(),
+            Self::Pair {
+                first,
+                second: Some(second),
+            } => {
+                let shared = first.mode().shares_stereo_with(Some(second.mode()));
+                if shared != first.has_stereo_tools() {
+                    return false;
+                }
+                match second {
+                    SecondChannel::Pending(_) => !first.is_complete(),
+                    SecondChannel::Stereo(_) => first.is_complete() && shared,
+                    SecondChannel::Separate(right) => {
+                        first.is_complete() && !shared && !right.has_stereo_tools()
+                    }
+                }
+            }
+        }
+    }
+
     pub fn is_complete(&self) -> bool {
         match self {
             Self::Single(ch)
@@ -179,9 +218,7 @@ impl CorePrefix {
                 let second = (layout.core_channels() == 2)
                     .then(|| Self::mode(b, 1))
                     .transpose()?;
-                let stereo = (mode == CoreMode::FrequencyDomain
-                    && second == Some(CoreMode::FrequencyDomain))
-                .then_some(layout);
+                let stereo = mode.shares_stereo_with(second).then_some(layout);
                 let core = pair.channel.usac_core_config;
                 let first =
                     Self::channel(b, mode, Side::First, context, core, stereo, independent)?;

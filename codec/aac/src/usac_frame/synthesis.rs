@@ -181,6 +181,9 @@ impl UsacFrame {
             FrameContext::new(context.config)
         };
         for child in children {
+            if !child.matches_context(previous) {
+                return Err(SynthesisLimit::Layout);
+            }
             child.check_tools(previous)?;
             previous = context.with_previous(child);
         }

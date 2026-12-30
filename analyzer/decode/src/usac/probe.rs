@@ -263,15 +263,21 @@ struct CoreUsage {
 }
 
 impl CoreUsage {
-    fn extended(&self, has_packets: bool) -> AudioSynthesis {
+    fn extended(&self, channels: usize, has_packets: bool) -> AudioSynthesis {
         if self.from_tcx + self.from_acelp > 0 {
             AudioSynthesis {
-                transform: match (self.from_acelp, self.from_tcx, self.acelp + self.tcx) {
-                    (0, _, 0) => {
+                transform: match (self.from_acelp, self.from_tcx) {
+                    (0, n) if n == channels => {
                         "TCX to inverse MDCT transition, spectral band replication and QMF synthesis"
                     }
-                    (_, 0, 0) => {
+                    (n, 0) if n == channels => {
                         "ACELP to inverse MDCT transition, spectral band replication and QMF synthesis"
+                    }
+                    (0, _) => {
+                        "Mixed core synthesis including TCX to inverse MDCT transitions, spectral band replication and QMF synthesis"
+                    }
+                    (_, 0) => {
+                        "Mixed core synthesis including ACELP to inverse MDCT transitions, spectral band replication and QMF synthesis"
                     }
                     _ => {
                         "Mixed LPD and inverse MDCT transitions, spectral band replication and QMF synthesis"
@@ -310,21 +316,14 @@ impl CoreUsage {
     fn native(&self, channels: usize) -> AudioSynthesis {
         if self.from_tcx > 0 {
             AudioSynthesis {
-                transform: if self.from_tcx == channels {
+                transform: if self.from_acelp > 0 {
+                    "ACELP and TCX to inverse MDCT transitions"
+                } else if self.from_tcx == channels {
                     "TCX to inverse MDCT transition"
                 } else {
                     "Mixed core synthesis including TCX to inverse MDCT transitions"
                 },
-                history: "Switching channels join the previous TCX half-frame to the current inverse transform. Each channel identifies its own input.",
-            }
-        } else if self.tcx > 0 {
-            AudioSynthesis {
-                transform: if self.acelp + self.from_acelp > 0 {
-                    "Core synthesis including ACELP and TCX"
-                } else {
-                    "Core synthesis including TCX and transform overlap"
-                },
-                history: "TCX uses weighted LPC responses and delayed transform overlap. Each channel identifies its own input. Noise and prediction can depend on earlier frames.",
+                history: "Switching channels join the previous LPD half-frame to the current inverse transform. Each channel identifies its own input.",
             }
         } else if self.from_acelp > 0 && self.from_acelp < channels {
             AudioSynthesis {
@@ -335,6 +334,15 @@ impl CoreUsage {
             AudioSynthesis {
                 transform: "ACELP to inverse MDCT transition and bass post-filter",
                 history: "The previous ACELP signal supplies the delayed half-frame and prediction memory. The transition uses the current spectrum and any aliasing correction. The joined signal is measured after filtering.",
+            }
+        } else if self.tcx > 0 {
+            AudioSynthesis {
+                transform: if self.acelp > 0 {
+                    "Core synthesis including ACELP and TCX"
+                } else {
+                    "Core synthesis including TCX and transform overlap"
+                },
+                history: "TCX uses weighted LPC responses and delayed transform overlap. Each channel identifies its own input. Noise and prediction can depend on earlier frames.",
             }
         } else if self.acelp > 0 {
             AudioSynthesis {
@@ -484,7 +492,7 @@ pub(super) fn build(
         fields.push(("Core samples", core_samples.to_string()));
         fields.push(("Output samples", n.to_string()));
         fields.push(("Sampling rate", format!("{rate} Hz")));
-        usage.extended(has_packets)
+        usage.extended(layout.len(), has_packets)
     } else {
         usage.native(layout.len())
     };

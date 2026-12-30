@@ -406,6 +406,55 @@ fn stalled_right_tcx_preserves_only_the_completed_left_model() {
 }
 
 #[test]
+fn edited_pairs_cannot_seed_history_with_inconsistent_stereo_tools() {
+    let pair: &[u8] = &[0x31, 0x10, 0x20];
+    let config = UsacConfig::decode_exact(pair).unwrap();
+    let (mixed, _) = checked(pair, MIXED_AFTER_FD);
+    let (joint, _) = checked(
+        pair,
+        &[0x88, 0x06, 0x32, 0x02, 0x4f, 0x1b, 0x65, 0x7a, 0xc0],
+    );
+    let CoreElement::Pair {
+        first: individual,
+        second: Some(SecondChannel::Separate(lpd)),
+    } = leading_core(&mixed)
+    else {
+        panic!()
+    };
+    let CoreElement::Pair {
+        first: shared,
+        second: Some(right),
+    } = leading_core(&joint)
+    else {
+        panic!()
+    };
+
+    for (first, second) in [
+        (individual, SecondChannel::Separate(individual.clone())),
+        (individual, right.clone()),
+        (shared, SecondChannel::Separate(lpd.clone())),
+        (lpd, right.clone()),
+        (lpd, SecondChannel::Separate(shared.clone())),
+        (
+            individual,
+            SecondChannel::Pending(CoreMode::LinearPrediction),
+        ),
+    ] {
+        let mut edited = mixed.clone();
+        let FrameElement::Channel { core, .. } = &mut edited.elements[0] else {
+            panic!()
+        };
+        core.element = CoreElement::Pair {
+            first: first.clone(),
+            second: Some(second),
+        };
+        assert_eq!(edited.synthesis_entry(&config), Err(SynthesisLimit::Layout));
+        assert!(edited.syntax_history(&config).is_none());
+        assert!(edited.synthesis_history(&config).is_none());
+    }
+}
+
+#[test]
 fn a_mixed_pair_needs_both_channels_before_it_can_seed_synthesis() {
     let pair: &[u8] = &[0x31, 0x10, 0x20]; // 24 kHz
     let config = UsacConfig::decode_exact(pair).unwrap();

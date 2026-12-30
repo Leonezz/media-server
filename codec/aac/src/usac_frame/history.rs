@@ -384,6 +384,9 @@ impl FrameElement {
             }
             Self::Channel { core, sbr, .. } => (core, sbr),
         };
+        if !core.element.tools_match_modes() {
+            return false;
+        }
         let channel = match (slot, &core.element) {
             (Element::Single(ch), CoreElement::Single(_)) => ChannelSlot::Single(ch),
             (Element::Lfe, CoreElement::Lfe(_)) => ChannelSlot::Lfe,
