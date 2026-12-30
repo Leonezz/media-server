@@ -1,5 +1,6 @@
 //! ISO/IEC 23003-3 Tables 35, 40, 41 and 94. A superframe has four
 //! divisions. Medium and long TCX blocks span multiple divisions.
+mod innovation;
 mod lpc;
 use super::{
     AACCodecError, AACCodecResult, AvqIndex, CoreMode, FacData, SpectralWindow,
@@ -7,6 +8,8 @@ use super::{
     spectral::{CarriedModel, Geometry, Model},
 };
 use crate::mpeg4_configuration::usac_specific_config::FrameLength;
+use innovation::Layout;
+pub use innovation::{AcelpIndex, AcelpPulse};
 pub use lpc::{LpcFilter, LpcMode, LpcSet};
 use std::borrow::Cow;
 use wire_codec::{BitCursor, InspectLabel, MsbBitCursor, SyntaxValue, WireSchema};
@@ -267,16 +270,11 @@ impl LpdPrefix {
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let acelp_core_mode = b.try_map_bits(f.acelp_core_mode, 3, |raw| {
-            let mode = AcelpCoreMode::try_from(raw as u8)?;
-            // Table 40 assigns widths to all eight codes. Part 7
-            // restricts a conforming stream to the first six.
-            if matches!(mode, AcelpCoreMode::Bits12 | AcelpCoreMode::Bits16) {
-                return Err(AACCodecError::InvalidSyntax(
-                    "nonconforming USAC ACELP mode",
-                ));
-            }
-            Ok(mode)
+            AcelpCoreMode::try_from(raw as u8)
         })?;
+        let codebook = acelp_core_mode
+            .layout()
+            .map_err(|err| b.field_error(f.acelp_core_mode, err))?;
         let lpd_mode = b.try_map_bits(f.lpd_mode, 5, |raw| LpdMode::try_from(raw as u8))?;
         let bpf_control_info = b.bit(f.bpf_control_info)?;
         let core_mode_last = b.try_map_bit(f.core_mode_last, |bit| {
@@ -305,7 +303,7 @@ impl LpdPrefix {
             first_lpd,
             fac_data_present,
             independent,
-            acelp_core_mode,
+            codebook,
         };
         let mut blocks = Vec::with_capacity(divisions.len());
         let tail = plan.read_blocks(b, previous, &mut blocks)?;
@@ -336,7 +334,7 @@ struct Plan {
     first_lpd: bool,
     fac_data_present: bool,
     independent: bool,
-    acelp_core_mode: AcelpCoreMode,
+    codebook: Layout<()>,
 }
 
 impl Plan {
@@ -368,7 +366,7 @@ impl Plan {
             let count = match self.divisions[k] {
                 Division::Acelp => {
                     let acelp = b.scope_indexed(f.acelp_coding, k as u32, |b| {
-                        AcelpFrame::read(b, self.frame, self.acelp_core_mode)
+                        AcelpFrame::read(b, self.frame, self.codebook)
                     })?;
                     blocks.push(LpdBlock {
                         fac_data,
@@ -480,17 +478,17 @@ impl AcelpFrame {
     fn read(
         b: &mut impl BitCursor,
         frame: FrameLength,
-        mode: AcelpCoreMode,
+        codebook: Layout<()>,
     ) -> AACCodecResult<Self> {
         const DIVISIONS: u32 = 4;
-        const SUBFRAME_SAMPLES: u32 = 64;
+        const SUBFRAME_SAMPLES: u32 = innovation::SAMPLES as u32;
         let count = frame.core_samples() / DIVISIONS / SUBFRAME_SAMPLES;
         let mean_energy = b.u8_bits(Self::F.mean_energy, 2)?;
         let mut subframes = Vec::with_capacity(count as usize);
         for index in 0..count {
             let absolute = index == 0 || (count == 4 && index == 2);
             subframes.push(b.scope_indexed(Self::F.subframes, index, |b| {
-                AcelpSubframe::read(b, mode, absolute)
+                AcelpSubframe::read(b, codebook, absolute)
             })?);
         }
         Ok(Self {
@@ -513,14 +511,14 @@ pub struct AcelpSubframe {
     pub acb_index: PitchIndex,
     /// Long-term prediction filtering flag.
     pub ltp_filtering_flag: bool,
-    /// Unsigned fixed codebook index, including the full 64-bit allocation.
-    pub icb_index: u64,
+    /// Fixed codebook ranks and any four-pulse section assignments.
+    pub icb_index: AcelpIndex,
     /// Joint gains index.
     pub gains: u8,
 }
 
 impl AcelpSubframe {
-    fn read(b: &mut impl BitCursor, mode: AcelpCoreMode, absolute: bool) -> AACCodecResult<Self> {
+    fn read(b: &mut impl BitCursor, codebook: Layout<()>, absolute: bool) -> AACCodecResult<Self> {
         let f = &Self::F;
         Ok(Self {
             acb_index: if absolute {
@@ -529,7 +527,7 @@ impl AcelpSubframe {
                 PitchIndex::Relative(b.u8_bits(f.acb_index, 6)?)
             },
             ltp_filtering_flag: b.bit(f.ltp_filtering_flag)?,
-            icb_index: b.bits(f.icb_index, mode.fixed_codebook_bits())?,
+            icb_index: b.scope(f.icb_index, |b| AcelpIndex::read(b, codebook))?,
             gains: b.u8_bits(f.gains, 7)?,
         })
     }
