@@ -478,6 +478,9 @@ pub(super) type NativeStrps = [Box<[i32]>; 2];
 
 // §§8.3.2 and 8.5.2.12. Record the producing slice's binding.
 // An absent long-term mark alone cannot identify an STRP.
+// The native decoder resolves §8.3.5 symmetric indices in the field.
+// Preserve the actual slots here, including repeated STRPs. Mixed
+// prediction still checks SMVD before decoding its own slice.
 pub(super) fn native_strps<T, R: Copy + Eq>(
     au: &crate::access::CodedPicture<'_, T>,
     batch: &super::VvcOutputBatch<R>,
@@ -496,10 +499,7 @@ pub(super) fn native_strps<T, R: Copy + Eq>(
         None => None,
         Some((list, index)) => Some(active[list].get(index)?.source),
     };
-    if refs.collocated != collocated
-        || !consistent_sources(refs)
-        || !sym_mvd_absent(au, active, batch.poc)
-    {
+    if refs.collocated != collocated || !consistent_sources(refs) {
         return None;
     }
     for r in active.into_iter().flatten() {

@@ -1756,8 +1756,7 @@ fn a_nonleading_scaled_base_replays_without_a_colpic_at_delayed_display() {
 }
 
 #[test]
-fn mixed_sbcol_replay_requires_a_supported_native_colpic() {
-    let bad = without_hashes(&gpm::symmetric_colpic());
+fn inactive_strps_do_not_create_symmetric_pairs_during_replay() {
     for (future, _, digest) in gpm::SAME_SIDE_SMVD_VTM {
         let good = without_hashes(&gpm::same_side_smvd(future));
         let control = open("same-side.vvc", ended(&good));
@@ -1776,32 +1775,39 @@ fn mixed_sbcol_replay_requires_a_supported_native_colpic() {
                 );
             }
         });
-        let s = open(
-            "symmetric.vvc",
-            ended(&[bad.as_slice(), good.as_slice()].concat()),
-        );
+    }
+}
+
+#[test]
+fn replay_keeps_the_native_smvd_slot_and_the_reordered_affine_source() {
+    for (future_l0, symmetric, _, digest) in gpm::SYMMETRIC_COLPIC_VTM {
+        let data = without_hashes(&gpm::symmetric_colpic(future_l0, symmetric));
+        let s = open("symmetric.vvc", ended(&data));
         let frames = assemblies(&s).unwrap().frames();
-        let mut cursor = playback().video();
-        let _ = ready(&mut cursor, &s, 8);
-        for i in [11, 10] {
-            let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
-                panic!("published a partial AU at PU {i}")
-            };
-            assert_eq!(missing_prereq.frame_id(), frames[11].record);
-            assert_eq!(missing_prereq.stage(), "picture.decode");
-            assert!(matches!(
-                yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq),
-                Some(codec_vvc::decode::DecodeError::Unsupported(
-                    "mixed inter-layer subblock merge"
-                ))
-            ));
-        }
-        for i in [11, 8] {
-            assert_eq!(
-                ready(&mut cursor, &s, 12 + i),
-                ready(&mut playback().video(), &control, i)
-            );
-        }
+        check_layered_displays(&s, digest, &REORDERED_DISPLAYS, |i, units| {
+            if i == 8 {
+                let (a, b, p, q, d) = if future_l0 {
+                    (5, 2, 2, 0, 0)
+                } else {
+                    (2, 5, 0, 2, 12)
+                };
+                assert_eq!(
+                    units.at(32, 32).unwrap().motion,
+                    SpatialMotion::Translational([
+                        spatial_vector(frames[a].record, p, u8::from(!symmetric), d, -d),
+                        spatial_vector(frames[b].record, q, 0, -d, d),
+                    ])
+                );
+            } else if i == 11 {
+                for (xy, dx, dy) in [(16, -4, 11), (28, 20, -19)] {
+                    let (x, y) = if future_l0 { (0, 0) } else { (dx, dy) };
+                    assert_eq!(
+                        units.subblock_at(xy, xy).unwrap().vectors,
+                        [None, spatial_vector(frames[8].record, 1, 0, x, y)]
+                    );
+                }
+            }
+        });
     }
 }
 

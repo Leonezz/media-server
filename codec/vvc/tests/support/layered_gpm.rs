@@ -2183,17 +2183,56 @@ pub fn same_side_smvd(future: bool) -> Vec<u8> {
     data
 }
 
-pub fn symmetric_colpic() -> Vec<u8> {
+// VTM 24.0. L0 points forward in output order, the final
+// sym_mvd_flag, and layer 3 hashes in decoding and output order.
+pub const SYMMETRIC_COLPIC_VTM: [(bool, bool, &str, &str); 4] = [
+    (
+        false,
+        false,
+        "2c4a9f52b929c0ea49c043fb2cd23fc10fb6688873f8b3a11028f3a02927fa80",
+        "da530784f12f1a3dca455a914b9b650abb705ac2143e39b51492e71199fa6f13",
+    ),
+    (
+        false,
+        true,
+        "3f47054b0336e3204de47c8f8b05f9643584566b6539fa72e59fa774f00740cb",
+        "a153cd3a45e1e56763273b2184fefb053fabcf88667b9ffb34623f4eddadc334",
+    ),
+    (
+        true,
+        false,
+        "5c5b60555cb89788d471e16e824afbbb59bc03f4371f892487c4d3e7c14f404a",
+        "1250a56ac27bf4df61cfc399bf1b665813b0fed42793676e512a1dbbb8e7f344",
+    ),
+    (
+        true,
+        true,
+        "40efa1567c1d57f91f6285e43d1d33358294774ec35e0ff8b8954902696e3cbd",
+        "5ebe65c1b0be03a77265f73b62501a9be8cfc1f67ada0bc4a1c0e7ae7f535aa1",
+    ),
+];
+
+pub fn symmetric_colpic(future_l0: bool, symmetric: bool) -> Vec<u8> {
     let mut data = reordered_smvd();
-    // POC 1 is now a native producer. Repeat POC 0 on L0 and
-    // keep POC 2 on L1. Its sixth sym_mvd_flag is still one.
+    // POC 1 uses two identical STRPs on L0 and one on L1.
+    // Swap POCs 0 and 2 without changing the list sizes.
+    let [a, b] = if future_l0 {
+        [0x94, 0xe8]
+    } else {
+        [0xd4, 0xa8]
+    };
     data.splice(
         1194..1212,
         [
-            0x26, 0xd4, 0xa8, 0x6e, 0x98, 0x49, 0x01, 0x99, 0x81, 0x77, 0x20, 0x7d, 0x81, 0x95,
-            0x01, 0xc8, 0xde,
+            0x26, a, b, 0x6e, 0x98, 0x49, 0x01, 0x99, 0x81, 0x77, 0x20, 0x7d, 0x81, 0x95, 0x01,
+            0xc8, 0xde,
         ],
     );
+    if !symmetric {
+        // The sixth CU now codes ref_idx_l0 = 1 instead of
+        // inferring RefIdxSymL0 = 0 for the same picture.
+        data.splice(1221..1223, [0x31, 0x3f, 0xe0]);
+    }
     data
 }
 

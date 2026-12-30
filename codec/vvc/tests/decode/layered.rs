@@ -6248,43 +6248,60 @@ fn inactive_opposite_strps_cannot_supply_a_symmetric_pair() {
 }
 
 #[test]
-fn actual_symmetric_strps_cannot_supply_a_native_colpic_to_mixed_sbcol() {
-    let bad = without_suffix_sei(&gpm::symmetric_colpic());
-    let steps = preflight_three_layers(&bad);
-    let refs = &steps[2][2].batch.references[0];
-    assert_eq!(
-        refs.lists[0][0].source,
-        VvcReferenceSource::Picture { id: 2, poc: 0 }
-    );
-    assert_eq!(
-        refs.lists[1][0].source,
-        VvcReferenceSource::Picture { id: 5, poc: 2 }
-    );
-    assert_eq!(
-        steps[3][2].batch.references[0].collocated,
-        Some(VvcReferenceSource::Picture { id: 8, poc: 1 })
-    );
-    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    for au in &bad[..2] {
-        decoder.decode_without_block_maps(au).unwrap();
-    }
-    let producer = decoder.decode(&bad[2]).unwrap();
-    let map = producer[2].as_ref().unwrap().block_map().unwrap();
-    assert_eq!(
-        map.at(32, 32).unwrap().motion,
-        InterMotion::Translational([direct_vector(0)(12, -12), direct_vector(2)(-12, 12)])
-    );
-    assert!(matches!(
-        failure(decoder.decode(&bad[3]), Some(2)),
-        DecodeError::Unsupported("mixed inter-layer subblock merge")
-    ));
-    for au in &without_suffix_sei(&gpm::same_side_smvd(true)) {
-        decoder.decode(au).unwrap();
+fn mixed_affine_reads_the_native_colpic_after_symmetric_prediction() {
+    for (future_l0, symmetric, hash, _) in gpm::SYMMETRIC_COLPIC_VTM {
+        let aus = without_suffix_sei(&gpm::symmetric_colpic(future_l0, symmetric));
+        let steps = preflight_three_layers(&aus);
+        let producer = aus[2].pictures().nth(2).unwrap();
+        assert!(producer.config().sequence().sps_smvd_enabled_flag);
+        assert_eq!(producer.picture_header().ph_mvd_l1_zero_flag, Some(false));
+        let refs = &steps[2][2].batch.references[0];
+        let [past, future] = [
+            VvcReferenceSource::Picture { id: 2, poc: 0 },
+            VvcReferenceSource::Picture { id: 5, poc: 2 },
+        ];
+        let (l0, l1) = if future_l0 {
+            (future, past)
+        } else {
+            (past, future)
+        };
+        assert_eq!(refs.lists[0][0], refs.lists[0][1]);
+        assert_eq!(refs.lists[0][0].source, l0);
+        assert_eq!(refs.lists[1][0].source, l1);
+        assert_eq!(refs.collocated, Some(l1));
+        assert_eq!(
+            steps[3][2].batch.references[0].collocated,
+            Some(VvcReferenceSource::Picture { id: 8, poc: 1 })
+        );
+        check_resampled_outputs(&aus, [gpm::SHARED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 2 {
+                let (p, q, d) = if future_l0 { (2, 0, 0) } else { (0, 2, 12) };
+                let first = Translation {
+                    ref_idx: u8::from(!symmetric),
+                    ..direct_vector(p)(d, -d).unwrap()
+                };
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([Some(first), direct_vector(q)(-d, d)])
+                );
+            } else if i == 3 {
+                // SbCol occupies slot 0. Const4 at slot 4 uses the
+                // temporal corner at (32,32) and predicts from L1.
+                assert_eq!(top.at(16, 16).unwrap().motion, InterMotion::Subblock);
+                for (xy, dx, dy) in [(16, -4, 11), (28, 20, -19)] {
+                    let (x, y) = if future_l0 { (0, 0) } else { (dx, dy) };
+                    assert_eq!(
+                        top.subblock_at(xy, xy),
+                        Some([None, direct_vector(1)(x, y)])
+                    );
+                }
+            }
+        });
     }
 }
 
 #[test]
-fn actual_symmetric_strps_still_fail_before_commit_and_recover_at_a_fresh_cvss() {
+fn mixed_symmetric_strps_still_fail_before_commit_and_recover_at_a_fresh_cvss() {
     let bad = without_suffix_sei(&gpm::reordered_smvd());
     let pu = bad[2].pictures().nth(2).unwrap();
     assert!(pu.config().sequence().sps_smvd_enabled_flag);
