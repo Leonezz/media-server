@@ -616,6 +616,48 @@ pub(super) fn paired_movie() -> MovieBox {
 }
 
 #[test]
+fn an_operating_point_does_not_detach_a_linked_alpha_track() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+    use codec_av2::obu::Av2Obu;
+    use mp4_formats::boxes::OutOfBandAv2CodecConfigurationBox;
+
+    let mut movie = paired_movie();
+    // Both tracks advertise the requested point. Opening the presentation
+    // must succeed before testing the limits of a single Annex B stream.
+    let ops = Av2Obu::decode_exact(&[8, 0x48, 1, 0, 0, 2, 0, 0x44, 0x40][..]).unwrap();
+    for track in &mut movie.tracks {
+        let SampleEntry::Av2 { config, .. } = &mut track.mdia.minf.stbl.stsd.entries[0] else {
+            unreachable!()
+        };
+        let mut obus = config.obus().to_vec();
+        obus.insert(0, ops.clone());
+        *config = OutOfBandAv2CodecConfigurationBox::try_new(obus)
+            .unwrap()
+            .try_into()
+            .unwrap();
+    }
+    let bytes = file_with_samples(&movie, &[&PAIRED[28..63], &PAIRED[63..89]]);
+    let s = InputOptions::default()
+        .with_av2_complete_stream()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap())
+        .open_source(ByteSource::from_bytes("alpha.mp4", bytes), formats::MP4)
+        .unwrap();
+    assert!(s.is_paired_auxiliary(TrackId(1)));
+    assert_eq!(s.presentation().displays().len(), 2);
+    let range = ExportRange {
+        start_frame: 0,
+        end_frame: s.frames.len() - 1,
+        snap_to_gop_idr: false,
+    };
+    s.export_plan(range).unwrap();
+    assert!(matches!(
+        s.export_plan(range.av2_annex_b(TrackId(0))),
+        Err(analyzer_inputs::AnalyzerError::InvalidRange(reason)) if reason.contains("lose the linked alpha track")
+    ));
+    assert!(s.export_plan(range.av2_annex_b(TrackId(1))).is_err());
+}
+
+#[test]
 fn paired_file_only_colour_preserves_both_entries_and_samples() {
     use analyzer_inputs::{AnalysisSession, export_sample_bytes};
     use mp4_formats::boxes::ColourInformationBox;
