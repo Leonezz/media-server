@@ -1355,6 +1355,10 @@ state remains explicit when the bounded replay cannot restore it. This
 path is independent of PCM eligibility and never runs synthesis.
 The LPD reader follows all four divisions, including
 transitions, ACELP subframes, TCX spectra and LPC filter parameters.
+FAC and LPC share the inverse algebraic vector quantizer. Inspection
+keeps the transmitted codebook and Voronoi indices and exposes the
+eight signed RE8 coefficients at the end of each complete index. These
+derived values consume no bits and precede FAC gain and LPC weighting.
 TCX shares the arithmetic decoder with FD. Within a superframe the next
 transform uses the preceding transform's model. An ACELP-only
 superframe carries forward the last available model of that channel,

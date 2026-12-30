@@ -1,5 +1,5 @@
 use super::*;
-use wire_codec::{BitWrite, MsbBitWriter};
+use wire_codec::{BitWrite, MsbBitWriter, SyntaxValue};
 
 fn stereo_channels(frame: &UsacFrame) -> (&FdChannel, &FdChannel) {
     let CoreElement::Pair {
@@ -143,11 +143,10 @@ fn fac_uses_actual_window_duration_and_checks_the_previous_domain() {
             let fac = transition(&frame);
             assert_eq!(fac.fac_gain, gain);
             assert_eq!(fac.code_book_indices.len(), count);
-            assert!(
-                fac.code_book_indices
-                    .iter()
-                    .all(|v| u8::from(v.qn) == 0 && v.code_book_index.is_none() && v.kv.is_none())
-            );
+            assert!(fac.code_book_indices.iter().all(|v| u8::from(v.qn()) == 0
+                && v.code_book_index().is_none()
+                && v.kv().is_none()
+                && v.coefficients() == [0; 8]));
             span(&tree, "fac_data.fac_gain", pos - 7, pos);
             span(
                 &tree,
@@ -188,15 +187,32 @@ fn avq_indices_use_their_full_width_through_q36() {
         let end = w.bits_written();
         let (frame, tree) = checked(MONO, &w.into_vec());
         let value = &transition(&frame).code_book_indices[0];
-        assert_eq!(u8::from(value.qn), q);
+        assert_eq!(u8::from(value.qn()), q);
         let bits = match q {
             2 => 8,
             n if n % 2 == 0 => 16,
             _ => 12,
         };
-        assert_eq!(value.code_book_index, Some((u16::MAX) >> (16 - bits)));
+        assert_eq!(value.code_book_index(), Some((u16::MAX) >> (16 - bits)));
         let k = (4 * usize::from(q) - bits) / 8;
-        assert_eq!(value.kv, (k != 0).then(|| [u16::MAX >> (16 - k); 8]));
+        assert_eq!(value.kv(), (k != 0).then(|| [u16::MAX >> (16 - k); 8]));
+        let decoded = value.coefficients();
+        match q {
+            2 => assert_eq!(decoded, [0, 0, 0, 0, 0, 0, 0, -4]),
+            3 => assert_eq!(decoded, [0, 0, 0, 0, 0, 0, 0, -8]),
+            4 => assert_eq!(decoded, [0, 0, 0, 0, 0, 0, 0, -20]),
+            5 => assert_eq!(decoded, [1, -1, -1, -1, -1, -1, -1, -15]),
+            36 => assert_eq!(decoded, [-17, -3, -3, -3, -3, -3, -3, -1_310_721]),
+            _ => {}
+        }
+        for (i, v) in decoded.into_iter().enumerate() {
+            let path = format!("code_book_indices[0].coefficient[{i}].avq_value");
+            span(&tree, &path, end - 15, end - 15);
+            assert_eq!(
+                tree.find_by_path(&path).unwrap().value,
+                SyntaxValue::Int(i64::from(v))
+            );
+        }
         let base = 28 + usize::from(q);
         span(&tree, "code_book_indices[0].qn", 28, base);
         span(
@@ -223,6 +239,35 @@ fn avq_indices_use_their_full_width_through_q36() {
     assert_eq!(field.status, NodeStatus::Invalid);
     assert_eq!(field.span.end.to_wire_bits(), 64);
     assert_eq!(tree.diagnostics[0].node_id, field.id);
+}
+
+#[test]
+fn extension_distances_are_wide_and_partial_indices_have_no_coefficients() {
+    let mut w = MsbBitWriter::new();
+    w.write_bits(28, 0x8c800c5).unwrap();
+    // Q33, Q3 permutation 2719. The two candidate squared errors
+    // exceed i32::MAX, and the smaller one has even coordinates.
+    w.write_bits(32, u64::from(u32::MAX)).unwrap();
+    w.write_bit(false);
+    w.write_bits(12, 2719).unwrap();
+    w.write_bits(15, 0x4000).unwrap();
+    for _ in 1..8 {
+        w.write_bits(15, 0).unwrap();
+    }
+    w.write_bits(15, 0).unwrap();
+    let bytes = w.into_vec();
+    let (frame, tree) = checked(MONO, &bytes);
+    assert_eq!(
+        transition(&frame).code_book_indices[0].coefficients(),
+        [65_536, 131_072, 0, 0, 0, 65_536, 0, -65_536]
+    );
+    let path = "code_book_indices[0].component[7].kv";
+    span(&tree, path, 178, 193);
+    let (_, bad) = rejected(MONO, &bytes[..24]);
+    let field = bad.find_by_path(path).unwrap();
+    assert_eq!(field.status, NodeStatus::Truncated);
+    assert_eq!(bad.diagnostics[0].node_id, field.id);
+    assert!(bad.find_by_path("avq_value").is_none());
 }
 
 #[test]

@@ -1,5 +1,7 @@
 //! USAC algebraic vector quantization, ISO/IEC 23003-3:2020
 //! Tables 37, 39, 43 and §7.12. Each index describes eight components.
+mod re8;
+
 use super::{AACCodecError, AACCodecResult};
 use wire_codec::{BitCursor, SyntaxValue, WireSchema};
 
@@ -98,6 +100,8 @@ impl NumberCoding {
 )]
 #[wire_scope(subvector, doc = "LPC index after both codebook numbers.")]
 #[wire_scope(component, doc = "Component of the Voronoi extension index.")]
+#[wire_scope(coefficient, doc = "Decoded RE8 coefficient, in vector order.")]
+#[wire_computed(avq_value, doc = "Signed value before FAC gain or LPC weighting.")]
 #[wire_computed(
     codebook_number,
     doc = "Effective codebook after decoding the variable-length number."
@@ -105,14 +109,29 @@ impl NumberCoding {
 pub struct AvqIndex {
     /// Codebook number, signalled in unary or with a base and optional extension (Table 37).
     #[wire(reference(spec = media_standards::ISO_23003_3_2020, clause = "Table 37", role = syntax))]
-    pub qn: CodebookNumber,
+    qn: CodebookNumber,
     /// Index within the base codebook, absent for the zero vector.
-    pub code_book_index: Option<u16>,
+    code_book_index: Option<u16>,
     /// Voronoi extension, present only above Q4.
-    pub kv: Option<[u16; DIMENSION]>,
+    kv: Option<[u16; DIMENSION]>,
 }
 
 impl AvqIndex {
+    /// Effective codebook number after any escape.
+    pub const fn qn(&self) -> CodebookNumber {
+        self.qn
+    }
+
+    /// Base permutation rank. Only Q0 omits the rank.
+    pub const fn code_book_index(&self) -> Option<u16> {
+        self.code_book_index
+    }
+
+    /// Eight raw Voronoi indices for Q5 and above.
+    pub const fn kv(&self) -> Option<[u16; DIMENSION]> {
+        self.kv
+    }
+
     pub(super) fn read_pair(
         b: &mut impl BitCursor,
         coding: NumberCoding,
@@ -122,7 +141,7 @@ impl AvqIndex {
         Ok([read(0, a)?, read(1, bk)?])
     }
 
-    fn read(b: &mut impl BitCursor, qn: CodebookNumber) -> AACCodecResult<Self> {
+    fn read<C: BitCursor>(b: &mut C, qn: CodebookNumber) -> AACCodecResult<Self> {
         let f = &Self::F;
         b.computed(f.codebook_number, || (SyntaxValue::UInt(qn.0.into()), None));
         let (base, extension) = qn.widths();
@@ -139,11 +158,20 @@ impl AvqIndex {
             }
             Some(values)
         };
-        Ok(Self {
+        let index = Self {
             qn,
             code_book_index,
             kv,
-        })
+        };
+        if C::TRACING {
+            for (i, value) in index.coefficients().into_iter().enumerate() {
+                b.scope_indexed(f.coefficient, i as u32, |b| {
+                    b.computed(f.avq_value, || (SyntaxValue::Int(i64::from(value)), None));
+                    Ok::<_, AACCodecError>(())
+                })?;
+            }
+        }
+        Ok(index)
     }
 }
 

@@ -1182,6 +1182,61 @@ fn deep_usac_inspection_can_replace_a_failed_cold_pre_roll() {
 }
 
 #[test]
+fn usac_lpc_indices_and_derived_vectors_keep_separate_bit_ranges() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lpc.m4a");
+    let asc = &[0xf9, 0x46, 0x23, 0x21, 0, 0];
+    // Independent TCX, LPC4, Q3 rank 467 and Q2 rank 90.
+    let tcx = &[0xc6, 0x50, 0, 0x37, 0xd4, 0x1d, 0x35, 0xa0][..];
+    let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[tcx, &tcx[..7]])], None);
+    let at = source.windows(tcx.len()).position(|w| w == tcx).unwrap() * 8;
+    std::fs::write(&file, source).unwrap();
+    let inspect = |record, code| {
+        json_status(
+            &[
+                "inspect",
+                file.to_str().unwrap(),
+                "--record",
+                record,
+                "--layer",
+                "unit",
+                "--require-complete",
+            ],
+            code,
+        )
+    };
+    let full = inspect("1", 0);
+    assert_eq!(full["coverage"]["complete"], true);
+    let rows = full["data"]["rows"].as_array().unwrap();
+    let ranks: Vec<_> = rows
+        .iter()
+        .filter(|r| r["name"] == "code_book_index")
+        .collect();
+    assert_eq!(ranks.len(), 2);
+    for (row, (rank, start, end)) in ranks.into_iter().zip([(467, 40, 52), (90, 52, 60)]) {
+        assert_eq!(row["value"], rank);
+        assert_eq!(row["span"]["bits"], json!([start, end]));
+        assert_eq!(row["span"]["media_bits"], json!([at + start, at + end]));
+    }
+    let values: Vec<_> = rows.iter().filter(|r| r["name"] == "avq_value").collect();
+    assert_eq!(values.len(), 16);
+    let expected = [0, 2, 2, 2, 0, -2, 0, 0, -1, -1, 1, -1, 1, 1, 1, -1];
+    for (i, (row, v)) in values.into_iter().zip(expected).enumerate() {
+        let bit = if i < 8 { 52 } else { 60 };
+        assert_eq!(row["value"], v);
+        assert_eq!(row["span"]["bits"], json!([bit, bit]));
+        assert_eq!(row["span"]["media_bits"], json!([at + bit, at + bit]));
+    }
+    let partial = inspect("2", 5);
+    let rows = partial["data"]["rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["name"] == "code_book_index" && r["status"] == "Truncated")
+    );
+    assert_eq!(rows.iter().filter(|r| r["name"] == "avq_value").count(), 8);
+}
+
+#[test]
 fn usac_alignment_is_complete_but_unresolved_spectra_stay_partial_without_a_decoder() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("usac.m4a");
