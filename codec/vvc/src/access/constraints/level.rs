@@ -21,8 +21,8 @@ struct Limits {
 }
 
 impl Limits {
-    // Table A.2. Neither a reserved code nor level 15.5 implies a
-    // finite maximum. At 15.5 the decoder also ignores a Main tier bit.
+    // Table A.2. At level 15.5 there is no finite maximum, and the
+    // decoder ignores a Main tier bit.
     fn for_level(level: VvcLevelIdc) -> Option<Self> {
         use VvcLevelIdc::*;
         let (samples, slices, tiles, columns) = match level {
@@ -200,9 +200,10 @@ pub(super) enum Capability {
 
 impl Capability {
     pub(super) fn bound(ptl: &VvcProfileTierLevel) -> Self {
-        let (Some((_, mode)), Ok(level)) =
-            (ptl.profile(), VvcLevelIdc::try_from(ptl.general_level_idc))
-        else {
+        let (Some((_, mode)), Some(level)) = (
+            ptl.profile(),
+            ceiling(ptl.general_level_idc, ptl.general_tier_flag),
+        ) else {
             return Self::Unknown;
         };
         if invalid_tier(level, ptl.general_tier_flag) {
@@ -226,6 +227,23 @@ impl Capability {
     }
 }
 
+// §A.2 gives intermediate capabilities only between two levels
+// defined for the same tier. The next finite level is an upper bound
+// for the monotone A.4 limits checked here, never a replacement for
+// the received code. No interpolation, and no bound from level 15.5.
+fn ceiling(code: u8, high: bool) -> Option<VvcLevelIdc> {
+    use VvcLevelIdc::{L1, L4, L6_3};
+    if let Ok(known) = VvcLevelIdc::try_from(code) {
+        // Preserve explicit tier violations for invalid_tier().
+        return Some(known);
+    }
+    let first = if high { L4 } else { L1 };
+    if code < u8::from(first) || code >= u8::from(L6_3) {
+        return None;
+    }
+    (code + 1..=u8::from(L6_3)).find_map(|id| VvcLevelIdc::try_from(id).ok())
+}
+
 fn invalid_tier(level: VvcLevelIdc, high: bool) -> bool {
     high && level < VvcLevelIdc::L4
 }
@@ -235,6 +253,7 @@ struct Geometry {
     area: u64,
     axis: u64,
 }
+
 impl Geometry {
     fn new(width: u32, height: u32) -> Self {
         let (w, h) = (u64::from(width), u64::from(height));
@@ -323,7 +342,7 @@ impl SingleLayer {
                 continue;
             };
             let check = |code: u8| {
-                let level = VvcLevelIdc::try_from(code).ok()?;
+                let level = ceiling(code, ptl.general_tier_flag)?;
                 size.check(level, ptl.general_tier_flag, mode, dpb, partition)
             };
             let id = ptl.level_for_sublayer(tid);
@@ -484,7 +503,7 @@ impl VpsLevels {
             let dpb =
                 table.and_then(|v| v.sublayers.get(if v.sublayers.len() == 1 { 0 } else { i }));
             let signalled = profile.and_then(|(_, mode)| {
-                let level = VvcLevelIdc::try_from(p.level_for_sublayer(i as u8)).ok()?;
+                let level = ceiling(p.level_for_sublayer(i as u8), p.general_tier_flag)?;
                 Some(
                     match size.check(level, p.general_tier_flag, mode, dpb, &Partition::default()) {
                         None => Ok(level),

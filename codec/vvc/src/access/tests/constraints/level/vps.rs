@@ -17,7 +17,18 @@ fn vps_levels_need_real_layers_but_no_external_sps_or_selected_upper_picture() {
         (16, 384, 12, Some("DPB capacity exceeds MaxDpbSize")),
         (16, 392, 8, Some("PicSizeMaxInSamplesY exceeds MaxLumaPs")),
         (32, 392, 12, None),
-        (17, 392, 12, None), // reserved
+        // Reserved level 17: no interpolation or use of L1's limits.
+        // Both the axis and DPB capacity must still fit L2.
+        (17, 392, 12, None),
+        (17, 848, 12, None),
+        (17, 856, 12, Some("DPB capacity exceeds MaxDpbSize")),
+        (17, 984, 8, None),
+        (
+            17,
+            992,
+            8,
+            Some("maximum picture dimension exceeds level limit"),
+        ),
         (255, 392, 12, None),
     ] {
         units[2] = declaration(&original, level, width, capacity);
@@ -97,6 +108,25 @@ fn vps_levels_distinguish_unobserved_and_excluded_tids() {
         assert_eq!(
             observed,
             expected.map(|i| (i, "PicSizeMaxInSamplesY exceeds MaxLumaPs"))
+        );
+    }
+}
+
+#[test]
+fn reserved_vps_sublayer_needs_both_an_upper_bound_and_a_retained_tid() {
+    let mut units = first_au(include_bytes!("../../../../../tests/vtm-spatial.vvc"), 19);
+    let source = units[2].clone();
+    // The IDR pair has explicit L3.1 at TID 0. The bound at TID 2
+    // only becomes testable at the first retained TRAIL of that TID.
+    for (tid, width, fail) in [(1, 992, false), (2, 984, false), (2, 992, true)] {
+        let signal = one_level(&declaration(&source, 51, width, 8), tid);
+        units[2] = edited(&signal, |p| {
+            assert_eq!(p[17], 16);
+            p[17] = 17;
+        });
+        assert_eq!(
+            second_au_error(&units),
+            fail.then_some((15, "maximum picture dimension exceeds level limit"))
         );
     }
 }

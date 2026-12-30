@@ -23,6 +23,10 @@ fn dci_level_checks_actual_single_layer_shape_as_one_candidate() {
         (capability(&[one]), true),
         (capability(&[one, no_idr]), true),
         (capability(&[one, no_trail]), false),
+        // Even the upper bound of reserved code 17 fails. Another
+        // complete alternative can still cover this OLS.
+        (capability(&[|s| s[3] = 17]), true),
+        (capability(&[|s| s[3] = 17, no_trail]), false),
         // Reserved 33 is between 2 and 2.1. This picture fits 2.1.
         (capability(&[|s| s[3] = 33]), false),
         (capability(&[|s| s[3] = 255]), false),

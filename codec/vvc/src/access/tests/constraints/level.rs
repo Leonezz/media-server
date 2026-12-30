@@ -45,9 +45,25 @@ fn level_uses_the_referenced_sps_shape_and_preserves_wire_and_invalid_spares() {
     VvcAccessUnit::try_new(None, with_spare).unwrap();
     nals[0] = bad;
     reject(&nals, 3, "PicSizeMaxInSamplesY exceeds MaxLumaPs");
-    // Reserved code and level 15.5 do not imply a finite level. In
-    // particular, the decoder ignores tier 0 for 15.5 (§A.4.1).
-    for level in [0, 17, 255] {
+    // §A.2. The upper neighbour of 17 is level 2, which still
+    // cannot fit 512 × 384. The received code remains unmodified.
+    nals[0] = edited(&nals[0], |s| s[3] = 17);
+    let report = VvcSequenceHeader::inspect_bytes(nals[0].payload().clone());
+    assert_eq!(
+        report
+            .parsed
+            .unwrap()
+            .prefix
+            .profile_tier_level
+            .unwrap()
+            .general_level_idc,
+        17
+    );
+    reject(&nals, 3, "PicSizeMaxInSamplesY exceeds MaxLumaPs");
+    // 33 lies between levels 2 and 2.1 and has no exact threshold.
+    // 0 has no lower neighbour. Above 6.3 there is no finite upper
+    // bound, and the decoder ignores tier 0 for 15.5 (§A.4.1).
+    for level in [0, 33, 106, 254, 255] {
         nals[0] = edited(&nals[0], |s| s[3] = level);
         physical(nals.clone()).unwrap();
         VvcAccessUnit::try_new(None, nals.clone()).unwrap();
@@ -322,4 +338,52 @@ fn level_column_width_includes_the_partial_last_ctu() {
             reason: "tile column width exceeds level limit"
         })
     ));
+}
+
+#[test]
+fn reserved_levels_need_neighbours_of_the_same_tier_and_preserve_still_picture_rules() {
+    use crate::access::{constraints::BoundConstraints, layers::LayerRules};
+    let units = first_au(
+        include_bytes!("../../../../tests/vtm-wpp-tb32-bdpcm-b.vvc"),
+        5,
+    );
+    let mut seq = VvcSequenceHeader::inspect_bytes(units[0].payload().clone())
+        .parsed
+        .unwrap();
+    let rules = LayerRules::single(units[0].header().nuh_layer_id);
+    let mut check = |level, high, still, w, h, capacity: u8| {
+        let ptl = seq.prefix.profile_tier_level.as_mut().unwrap();
+        ptl.general_level_idc = level;
+        ptl.general_tier_flag = high;
+        ptl.general_profile_idc = if still { 65 } else { 1 };
+        seq.prefix.sps_pic_width_max_in_luma_samples = w;
+        seq.prefix.sps_pic_height_max_in_luma_samples = h;
+        seq.dpb_parameters[0].dpb_max_dec_pic_buffering_minus1 = capacity - 1;
+        BoundConstraints::new(&seq, None)
+            .for_picture(&rules, 0, true, false)
+            .check_slice(VvcNaluType::IdrNLp, false, true)
+    };
+    // Main tier's 3.1 and 4 bound 63. High tier starts only at 4.
+    assert!(check(63, false, false, 2056, 1088, 8).is_err());
+    check(63, true, false, 2056, 1088, 8).unwrap();
+    for high in [false, true] {
+        // Levels 4 and 4.1 have identical geometry. Searching only
+        // rows at which MaxLumaPs changes would skip this upper bound.
+        check(65, high, false, 2048, 1088, 8).unwrap();
+        assert!(matches!(
+            check(65, high, false, 2056, 1088, 8),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "PicSizeMaxInSamplesY exceeds MaxLumaPs"
+            })
+        ));
+        assert!(matches!(
+            check(65, high, false, 2048, 1088, 9),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "DPB capacity exceeds MaxDpbSize"
+            })
+        ));
+        check(65, high, true, 2048, 1088, 9).unwrap();
+        // The next defined code after 6.3 is unbounded 15.5.
+        check(106, high, false, 8192, 8192, 16).unwrap();
+    }
 }
