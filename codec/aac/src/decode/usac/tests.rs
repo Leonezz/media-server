@@ -5,6 +5,7 @@ mod acelp;
 mod pvc;
 mod sbr;
 mod stereo;
+mod tcx;
 
 fn fd_evidence(ch: &ChannelEvidence) -> &FdEvidence {
     let CoreEvidence::Fd(fd) = &ch.core else {
@@ -189,7 +190,7 @@ fn a_late_lpd_channel_cannot_commit_the_first_channels_overlap() {
             err,
             DecodeError::Limit(SynthesisLimit::Unsupported {
                 bit: 21,
-                tool: UnsupportedTool::Tcx
+                tool: UnsupportedTool::LpdRate
             })
         ),
         "{err:?}"
@@ -481,7 +482,7 @@ fn rejected_outer_frame_does_not_commit_a_partially_primed_decoder() {
             err,
             DecodeError::Limit(SynthesisLimit::Unsupported {
                 bit: 123,
-                tool: UnsupportedTool::Tcx
+                tool: UnsupportedTool::LpdRate
             })
         ),
         "{err:?}"
@@ -528,7 +529,7 @@ fn unsupported_transitions_and_configurations_do_not_return_partial_pcm() {
         (
             MONO,
             &[0xc6, 0x50, 0, 0x30, 0x0f, 0xd8][..],
-            UnsupportedTool::Tcx,
+            UnsupportedTool::LpdRate,
         ),
         (MONO, &[0x8c, 0x80, 0x0c, 0x50, 0, 0], UnsupportedTool::Fac),
         (

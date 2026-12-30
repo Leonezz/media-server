@@ -968,6 +968,104 @@ fn a_single_returning_channel_does_not_describe_the_whole_frame() {
 }
 
 #[test]
+fn sbr_summary_accounts_for_speech_and_transform_channels_together() {
+    // Two single-channel elements with independent 2:1 SBR headers.
+    let asc = &[
+        0xf9, 0x46, 0x43, 0x60, 0x10, 0x02, 0x20, 0x16, 0x40, 0x0b, 0x20,
+    ];
+    let sbr = &[0x82, 0, 1, 0x91, 0xd0, 5, 0xd9, 0x48, 1];
+    let mut w = MsbBitWriter::new();
+    w.write_bit(true);
+    zero_acelp(&mut w, AcelpStart::Initial);
+    w.write_bytes(sbr).unwrap();
+    w.write_bits(56, 0x008c_8b08_601f_b7f6).unwrap();
+    w.write_bytes(sbr).unwrap();
+    let s = file(&[(asc, &[&w.into_vec()])]);
+    let audio = UsacDecoder::default().decode_audio(&s, FrameId(1)).unwrap();
+    assert_eq!(audio.samples.len(), 2 * 2048);
+    let probe = audio.probe.unwrap();
+    assert!(probe.regions[0].label.starts_with("USAC ACELP"));
+    assert!(probe.regions[1].label.starts_with("USAC TCX"));
+    let description = probe.synthesis.unwrap().transform;
+    assert!(
+        description.contains("ACELP") && description.contains("TCX") && description.contains("QMF")
+    );
+}
+
+#[test]
+fn tcx_seek_restores_transform_history_from_a_packet_or_embedded_pre_roll() {
+    let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
+    // TCX 1024, then two TCX 512 blocks. The independent outer AU
+    // resets arithmetic coding, but it still needs the previous overlap.
+    let mut w = roll_header(&[]);
+    w.write_bits(56, 0x008c_8b08_601f_b7f6).unwrap();
+    let first = w.into_vec();
+    let packet = |children: &[&[u8]]| {
+        let mut w = roll_header(children);
+        w.write_bits(40, 0x008c_2b08_7610).unwrap();
+        w.write_bits(33, 0x227f_b7f6).unwrap();
+        w.into_vec()
+    };
+    let mut w = roll_header(&[]);
+    w.write_bits(46, 0xa4c0824f1b6).unwrap(); // LONG_STOP without FAC
+    let stop = w.into_vec();
+    let change = packet(&[]);
+    let entry = packet(&[&first]);
+    let plain = file(&[(asc, &[&first, &change, &stop])]);
+    let embedded = file(&[(asc, &[&entry, &stop])]);
+    assert_eq!(
+        embedded.mp4_usac_pre_roll(FrameId(1)),
+        Some(Mp4UsacPreRoll::Restart)
+    );
+    let mut continuous = UsacDecoder::default();
+    let mut expected = Vec::new();
+    for id in 1..=3 {
+        let pcm = continuous
+            .decode_request(&plain, FrameId(id), AudioPurpose::Pcm, &mut || false)
+            .unwrap();
+        assert!(pcm.probe.is_none());
+        expected.push(pcm.samples);
+    }
+    for (s, id, offset) in [(&plain, FrameId(2), 0), (&embedded, FrameId(1), 35)] {
+        assert!(record_preview_compatible(s, s.frame(id).unwrap()));
+        let mut d = UsacDecoder::default();
+        let current = d.decode_audio(s, id).unwrap();
+        assert_eq!(current.samples, expected[1]);
+        let probe = current.probe.unwrap();
+        assert!(probe.windows.is_empty());
+        let [core] = probe.regions.as_slice() else {
+            panic!()
+        };
+        assert!(core.label.starts_with("USAC TCX"));
+        let [own, prior] = core.sources.as_slice() else {
+            panic!()
+        };
+        assert_eq!(own.frame_id, id);
+        assert_eq!(prior.frame_id, FrameId(1));
+        let start = s.frame(prior.frame_id).unwrap().payload_range.start as u64 * 8 + offset;
+        assert_eq!(prior.bits, start + 2..start + 58);
+        let [a, b, synthesis, pcm] = core.series.as_slice() else {
+            panic!()
+        };
+        assert_eq!(a.label, "TCX 1 shaped spectrum");
+        assert_eq!(b.label, "TCX 2 shaped spectrum");
+        assert_eq!(
+            (a.values.len(), b.values.len(), synthesis.values.len()),
+            (512, 512, 1024)
+        );
+        assert_eq!(pcm.values, current.samples);
+        let next = d.decode_audio(s, FrameId(id.0 + 1)).unwrap();
+        assert_eq!(next.samples, expected[2]);
+        let stop_probe = next.probe.unwrap();
+        assert_eq!(stop_probe.regions[0].sources.len(), 2);
+        assert_eq!(
+            stop_probe.synthesis.unwrap().transform,
+            "TCX to inverse MDCT transition"
+        );
+    }
+}
+
+#[test]
 fn switching_back_to_fd_recovers_speech_from_a_packet_or_a_physical_child() {
     let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
     let packet = |children: &[&[u8]]| {
@@ -1251,7 +1349,7 @@ fn acelp_replay_keeps_predictor_sources_without_inventing_transform_windows() {
         .decode_audio(&unsupported, FrameId(1))
         .unwrap_err();
     assert!(
-        matches!(err,DecodeError::UnsupportedTrack(ref failure) if matches!(find_source::<SynthesisLimit>(failure),Some(SynthesisLimit::Unsupported {bit:1,tool:UnsupportedTool::AcelpRate})))
+        matches!(err,DecodeError::UnsupportedTrack(ref failure) if matches!(find_source::<SynthesisLimit>(failure),Some(SynthesisLimit::Unsupported {bit:1,tool:UnsupportedTool::LpdRate})))
     );
 }
 
@@ -2137,7 +2235,7 @@ fn an_unused_lpd_pre_roll_does_not_block_continuous_fd_playback() {
         find_source::<SynthesisLimit>(&failure),
         Some(&SynthesisLimit::Unsupported {
             bit: 37,
-            tool: UnsupportedTool::Tcx
+            tool: UnsupportedTool::LpdRate
         })
     );
 }
@@ -2166,7 +2264,7 @@ fn unsupported_tool_preserves_the_sample_and_the_preroll_cause() {
             find_source::<SynthesisLimit>(&failure),
             Some(&SynthesisLimit::Unsupported {
                 bit: 1,
-                tool: UnsupportedTool::Tcx
+                tool: UnsupportedTool::LpdRate
             })
         );
         assert!(decoder.active.is_none());

@@ -1,10 +1,10 @@
-//! Native USAC frequency-domain and ACELP synthesis (ISO/IEC 23003-3:2020).
+//! Native USAC frequency-domain and linear prediction synthesis (ISO/IEC 23003-3:2020).
 //!
 //! A decoder owns one continuous stream. Output is unclipped, interleaved
 //! in configured element order, before loudness normalization, edit lists
 //! or container trimming. One outer access unit yields one output frame.
-mod acelp;
 mod evidence;
+mod lpd;
 mod spectrum;
 mod stereo;
 
@@ -23,7 +23,8 @@ use crate::{
 use bytes::Bytes;
 use evidence::Capture;
 pub use evidence::{
-    AcelpEvidence, AcelpInput, ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence, FdInput,
+    ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence, FdInput, LpdBlockEvidence,
+    LpdEvidence, LpdInput, LpdKind,
 };
 use spectrum::{Channel, Noise};
 use thiserror::Error;
@@ -121,20 +122,20 @@ struct Signal {
 enum ElementHistory {
     Single(Overlap),
     Pair(PairHistory),
-    Acelp(Box<acelp::State>),
-    AcelpPair([Box<acelp::State>; 2]),
+    Lpd(Box<lpd::State>),
+    LpdPair([Box<lpd::State>; 2]),
 }
 
 #[derive(Clone, Copy)]
 enum Previous<'a> {
     Fd(Option<&'a Overlap>),
-    Acelp(&'a acelp::State),
+    Lpd(&'a lpd::State),
 }
 
 impl<'a> Previous<'a> {
     fn single(history: Option<&'a ElementHistory>) -> Result<Self, DecodeError> {
         match history {
-            Some(ElementHistory::Acelp(state)) => Ok(Self::Acelp(state)),
+            Some(ElementHistory::Lpd(state)) => Ok(Self::Lpd(state)),
             Some(ElementHistory::Single(fd)) => Ok(Self::Fd(Some(fd))),
             None => Ok(Self::Fd(None)),
             _ => Err(DecodeError::Layout),
@@ -143,8 +144,8 @@ impl<'a> Previous<'a> {
 
     fn pair(history: Option<&'a ElementHistory>) -> Result<[Self; 2], DecodeError> {
         match history {
-            Some(ElementHistory::AcelpPair(pair)) => {
-                Ok(pair.each_ref().map(|state| Self::Acelp(state)))
+            Some(ElementHistory::LpdPair(pair)) => {
+                Ok(pair.each_ref().map(|state| Self::Lpd(state)))
             }
             Some(ElementHistory::Pair(pair)) => {
                 Ok([Self::Fd(Some(&pair.left)), Self::Fd(Some(&pair.right))])
@@ -157,7 +158,7 @@ impl<'a> Previous<'a> {
     fn noise(self) -> Option<Noise> {
         match self {
             Self::Fd(fd) => fd.map(|p| p.noise),
-            Self::Acelp(state) => state.fd_noise,
+            Self::Lpd(state) => Some(state.noise),
         }
     }
 }
@@ -273,14 +274,15 @@ impl Decoder {
             let single = match &core.element {
                 CoreElement::Single(ChannelPrefix::LinearPrediction(lpd)) => {
                     let previous = Previous::single(prior)?;
-                    let state = output.push_acelp(
+                    let state = output.push_lpd(
                         &self.config,
                         lpd,
                         previous,
+                        Side::First,
                         &core.bits,
                         capture.as_deref_mut(),
                     )?;
-                    output.signal.elements.push(ElementHistory::Acelp(state));
+                    output.signal.elements.push(ElementHistory::Lpd(state));
                     continue;
                 }
                 CoreElement::Pair {
@@ -288,17 +290,21 @@ impl Decoder {
                     second: Some(SecondChannel::Separate(ChannelPrefix::LinearPrediction(right))),
                 } => {
                     let previous = Previous::pair(prior)?;
-                    let mut push = |lpd, side: usize| {
-                        output.push_acelp(
+                    let mut push = |lpd, previous, side| {
+                        output.push_lpd(
                             &self.config,
                             lpd,
-                            previous[side],
+                            previous,
+                            side,
                             &core.bits,
                             capture.as_deref_mut(),
                         )
                     };
-                    let pair = [push(left, 0)?, push(right, 1)?];
-                    output.signal.elements.push(ElementHistory::AcelpPair(pair));
+                    let pair = [
+                        push(left, previous[0], Side::First)?,
+                        push(right, previous[1], Side::Second)?,
+                    ];
+                    output.signal.elements.push(ElementHistory::LpdPair(pair));
                     continue;
                 }
                 CoreElement::Lfe(channel) => channel.as_ref(),
@@ -381,25 +387,27 @@ impl Output {
         Ok(())
     }
 
-    fn push_acelp(
+    fn push_lpd(
         &mut self,
         config: &UsacConfig,
         prefix: &LpdPrefix,
         previous: Previous<'_>,
+        side: Side,
         bits: &std::ops::Range<usize>,
         capture: Option<&mut Capture>,
-    ) -> Result<Box<acelp::State>, DecodeError> {
-        let out = acelp::decode(
+    ) -> Result<Box<lpd::State>, DecodeError> {
+        let out = lpd::decode(
             config,
             prefix,
             previous,
             bits,
             self.next,
+            side,
             capture.as_ref().map(|c| c.inputs_back),
         )?;
         self.interleave(config.core_channels(), &out.pcm)?;
         if let Some(capture) = capture {
-            capture.record_acelp(
+            capture.record_lpd(
                 bits,
                 prefix.bpf_control_info,
                 out.measurements.ok_or(DecodeError::Layout)?,
@@ -422,7 +430,7 @@ impl Output {
         let shape = match previous {
             // §7.9.3.2 uses the same shape on both halves at startup.
             Previous::Fd(fd) => fd.map_or(info.window_shape, |p| p.info.window_shape),
-            Previous::Acelp(_) => TransformShape::Sine,
+            Previous::Lpd(_) => TransformShape::Sine,
         };
         let (imdct, mut block) = filterbank::symmetric(
             &channel.values,
@@ -432,8 +440,8 @@ impl Output {
         );
         let half = windowing.outgoing_half(&imdct, &block);
         let n = channel.values.len();
-        if matches!(previous, Previous::Acelp(_)) {
-            acelp::window(&imdct, &mut block[..n], info.is_short());
+        if let Previous::Lpd(state) = previous {
+            state.window(&imdct, &mut block[..n], info.is_short());
         }
         let measured = capture.map(|capture| (capture, block.clone()));
         block.truncate(n);
@@ -444,7 +452,7 @@ impl Output {
                 }
             }
             Previous::Fd(None) => {}
-            Previous::Acelp(state) => state.finish(&mut block, info.is_short(), channel.fac),
+            Previous::Lpd(state) => state.finish(&mut block, info.is_short(), channel.fac),
         }
         if let Some((capture, windowed)) = measured {
             let input = capture.fd_input(previous, bits, &block);

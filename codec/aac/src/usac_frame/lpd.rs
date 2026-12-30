@@ -92,6 +92,17 @@ pub enum Division {
     TcxLong,
 }
 
+impl Division {
+    /// Number of consecutive quarter-frame slots occupied by one block.
+    pub(crate) const fn span(self) -> usize {
+        match self {
+            Self::Acelp | Self::TcxShort => 1,
+            Self::TcxMedium => 2,
+            Self::TcxLong => 4,
+        }
+    }
+}
+
 /// One Table 94 code. Its low bits have different meanings depending
 /// on the durations of the transform-coded blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,22 +390,19 @@ impl Plan {
                     })
                 })
                 .transpose()?;
-            let count = match self.divisions[k] {
-                Division::Acelp => {
-                    let acelp = b.scope_indexed(f.acelp_coding, k as u32, |b| {
-                        AcelpFrame::read(b, self.frame, self.codebook, self.pitch)
-                    })?;
-                    blocks.push(LpdBlock {
-                        fac_data,
-                        coding: LpdCoding::Acelp(acelp),
-                    });
-                    k += 1;
-                    continue;
-                }
-                Division::TcxShort => 1,
-                Division::TcxMedium => 2,
-                Division::TcxLong => 4,
-            };
+            let division = self.divisions[k];
+            if division == Division::Acelp {
+                let acelp = b.scope_indexed(f.acelp_coding, k as u32, |b| {
+                    AcelpFrame::read(b, self.frame, self.codebook, self.pitch)
+                })?;
+                blocks.push(LpdBlock {
+                    fac_data,
+                    coding: LpdCoding::Acelp(acelp),
+                });
+                k += division.span();
+                continue;
+            }
+            let count = division.span();
             let lg = count * samples / self.divisions.len();
             let (header, window) = b.scope_indexed(f.tcx_coding, k as u32, |b| {
                 TcxHeader::read(b, lg, self.independent, last_tcx(blocks), previous)

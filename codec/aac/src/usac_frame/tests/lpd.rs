@@ -88,7 +88,7 @@ fn a_terminal_acelp_filter_does_not_admit_earlier_tcx_divisions() {
         assert!(matches!(
             frame.check_tools(FrameContext::new(&config)),
             Err(SynthesisLimit::Unsupported {
-                tool: UnsupportedTool::Tcx,
+                tool: UnsupportedTool::MixedLpd,
                 ..
             })
         ));
@@ -913,6 +913,27 @@ fn nonconforming_modes_and_invalid_transitions_fail_at_their_field() {
         assert_eq!(tree.diagnostics[0].node_id, field.id);
         assert!(tree.find_by_path("coded_data").is_none());
     }
+}
+
+#[test]
+fn a_leading_fac_is_visible_before_a_dependent_tcx_spectrum() {
+    let mono = &[0x31, 8, 0][..];
+    let config = UsacConfig::decode_exact(mono).unwrap();
+    // Keep the coded tail. Ending at the reset flag itself is truncation.
+    let (frame, tree) = checked(mono, &[0x46, 0x58, 0, 0, 0, 0x18, 0x07, 0xec]);
+    let prefix = lpd(&frame);
+    assert!(prefix.blocks.is_empty());
+    assert!(
+        matches!(&prefix.tail, LpdTail::NeedsPreviousWindow { fac_data: Some(v), .. } if v.len() == 16)
+    );
+    span(&tree, "fac_data[0].code_book_indices[0].qn", 13, 14);
+    assert!(matches!(
+        frame.synthesis_entry(&config),
+        Err(SynthesisLimit::Unsupported {
+            bit: 1,
+            tool: UnsupportedTool::Fac
+        })
+    ));
 }
 
 #[test]

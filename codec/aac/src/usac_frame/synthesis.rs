@@ -13,13 +13,13 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum UnsupportedTool {
-    #[error("transform-coded excitation")]
-    Tcx,
-    #[error("ACELP outside the supported core clock range")]
-    AcelpRate,
+    #[error("a switch between ACELP and transform-coded excitation")]
+    MixedLpd,
+    #[error("linear prediction outside the supported core clock range")]
+    LpdRate,
     #[error("a pair with different core domains")]
     MixedCorePair,
-    #[error("a frequency-domain transition without a complete ACELP tail")]
+    #[error("a transition without a complete linear prediction tail")]
     CoreTransition,
     #[error("forward aliasing cancellation")]
     Fac,
@@ -60,8 +60,8 @@ impl Diagnostic for SynthesisLimit {
             Self::Layout => reason!("aac.usac.layout"),
             Self::Unsupported { bit, tool } => {
                 let label = match tool {
-                    UnsupportedTool::Tcx => "tcx",
-                    UnsupportedTool::AcelpRate => "acelp_rate",
+                    UnsupportedTool::MixedLpd => "mixed_lpd",
+                    UnsupportedTool::LpdRate => "lpd_rate",
                     UnsupportedTool::MixedCorePair => "mixed_core_pair",
                     UnsupportedTool::CoreTransition => "core_transition",
                     UnsupportedTool::Fac => "fac",
@@ -263,20 +263,13 @@ impl UsacFrame {
                 }
                 let previous = prior.history(side);
                 if previous.mode() == Some(CoreMode::LinearPrediction) {
-                    if !matches!(
-                        previous,
-                        ChannelState::Lpd {
-                            last: Division::Acelp,
-                            lpc4: Some(_),
-                            ..
-                        }
-                    ) {
+                    if !previous.complete_core() {
                         return Err(unsupported(UnsupportedTool::CoreTransition));
                     }
                     // A syntax-only predecessor may have been parsed at an
                     // unsupported clock, even when this FD frame omits FAC.
                     if PitchLag::postfilter_limit(context.config).is_none() {
-                        return Err(unsupported(UnsupportedTool::AcelpRate));
+                        return Err(unsupported(UnsupportedTool::LpdRate));
                     }
                 }
                 Ok(())
@@ -311,14 +304,26 @@ impl UsacFrame {
                     }
                 }
                 _ => {
-                    for lpd in core.element.lpd_channels() {
-                        if lpd.lpd_mode.divisions() != [Division::Acelp; 4] {
-                            return Err(unsupported(UnsupportedTool::Tcx));
+                    for (side, lpd) in core.element.lpd_channels() {
+                        let divisions = lpd.lpd_mode.divisions();
+                        let speech = divisions[0] == Division::Acelp;
+                        if divisions.iter().any(|&d| (d == Division::Acelp) != speech) {
+                            return Err(unsupported(UnsupportedTool::MixedLpd));
+                        }
+                        let previous = prior.history(side);
+                        if let ChannelState::Lpd { last, .. } = previous
+                            && (last == Division::Acelp) != speech
+                        {
+                            return Err(unsupported(UnsupportedTool::MixedLpd));
                         }
                         if PitchLag::postfilter_limit(context.config).is_none() {
-                            return Err(unsupported(UnsupportedTool::AcelpRate));
+                            return Err(unsupported(UnsupportedTool::LpdRate));
                         }
-                        if lpd.blocks.iter().any(|block| block.fac_data.is_some()) {
+                        // A mixed schedule was rejected above. A leading
+                        // LPD correction is visible even when TCX stops
+                        // before the first spectrum for lack of a model.
+                        if lpd.core_mode_last == CoreMode::LinearPrediction && lpd.fac_data_present
+                        {
                             return Err(unsupported(UnsupportedTool::Fac));
                         }
                     }
@@ -351,7 +356,7 @@ impl CoreElement {
         }
     }
 
-    fn lpd_channels(&self) -> impl Iterator<Item = &LpdPrefix> {
+    fn lpd_channels(&self) -> impl Iterator<Item = (Side, &LpdPrefix)> {
         let (left, right) = match self {
             Self::Single(ch) => (Some(ch), None),
             Self::Pair {
@@ -361,10 +366,12 @@ impl CoreElement {
             Self::Pair { first, .. } => (Some(first), None),
             Self::Lfe(_) => (None, None),
         };
-        [left, right].into_iter().filter_map(|ch| match ch? {
-            ChannelPrefix::LinearPrediction(lpd) => Some(lpd.as_ref()),
-            ChannelPrefix::FrequencyDomain(_) => None,
-        })
+        [(Side::First, left), (Side::Second, right)]
+            .into_iter()
+            .filter_map(|(side, ch)| match ch? {
+                ChannelPrefix::LinearPrediction(lpd) => Some((side, lpd.as_ref())),
+                ChannelPrefix::FrequencyDomain(_) => None,
+            })
     }
 }
 
