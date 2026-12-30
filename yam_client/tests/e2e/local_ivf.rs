@@ -1005,6 +1005,85 @@ async fn svt_multi_unit_and_repacked_implicit_output_are_both_rejected() {
 }
 
 #[tokio::test]
+async fn elementary_input_options_are_checked_before_accessing_files_or_endpoints() {
+    use yam_client::errors::ClientError;
+    let dir = tempfile::tempdir().unwrap();
+    let stats = Path::new("stats");
+    for (format, clock, extensions, incompatible) in [
+        ("ivf", CLOCK, &["ivf"][..], "ts"),
+        (
+            "vvc",
+            &["--in-format", "vvc", "--input-rate", "25"],
+            &["vvc", "h266", "266"],
+            "mp4",
+        ),
+        (
+            "av2",
+            &["--in-format", "av2", "--input-rate", "25"],
+            &["av2", "obu"],
+            "ts",
+        ),
+    ] {
+        for ext in extensions {
+            let name = dir.path().join(format!("unknown.{ext}"));
+            let err = pipe(&name, stats, &[]).await.unwrap_err();
+            assert!(
+                err.public_message()
+                    .contains(&format!("--in-format {format} {}", clock[2]))
+            );
+        }
+        for name in ["synthetic", "-", "rtsp://127.0.0.1/live/av2"] {
+            assert!(matches!(
+                pipe(Path::new(name), stats, clock).await,
+                Err(ClientError::InvalidArgument(_))
+            ));
+        }
+        let input = dir.path().join("absent");
+        for options in [
+            &["--in-protocol", "rtsp"],
+            &["--video-track", "1"],
+            &["--audio-track", "1"],
+            &[
+                "--cenc-key",
+                "00000000000000000000000000000000:00000000000000000000000000000000",
+            ],
+            if format == "ivf" {
+                &["--input-rate", "25"]
+            } else {
+                &["--ivf-pts-as-dts", "1"]
+            },
+        ] {
+            let result = pipe(&input, stats, &[clock, options].concat()).await;
+            assert!(
+                matches!(result, Err(ClientError::InvalidArgument(_))),
+                "{format} {options:?}: {result:?}"
+            );
+        }
+        for ext in [incompatible, "flv"] {
+            let path = dir.path().join(format!("bad.{ext}"));
+            assert!(matches!(
+                pipe(&input, &path, clock).await,
+                Err(ClientError::InvalidArgument(_))
+            ));
+            assert!(!path.exists());
+        }
+        let push = ["yam_client", "push", "rtsp://127.0.0.1/live/test"];
+        let named = format!("sample.{}", extensions[0]);
+        for opts in [
+            vec!["--source", format, clock[2], clock[3]],
+            vec!["--input", named.as_str()],
+        ] {
+            let cli = ClientCli::try_parse_from(push.into_iter().chain(opts)).unwrap();
+            let Command::Push(args) = cli.command else {
+                unreachable!()
+            };
+            let err = commands::push::execute(cli.global, args).await.unwrap_err();
+            assert!(matches!(err, ClientError::InvalidArgument(_)), "{err:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn clock_opt_in_is_required_and_cannot_leak_to_other_sources_or_outputs() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("input.ivf");
@@ -1041,30 +1120,24 @@ async fn clock_opt_in_is_required_and_cannot_leak_to_other_sources_or_outputs() 
             .unwrap_err();
         assert!(err.public_message().contains("--in-format ivf"));
     }
-    for name in ["synthetic", "-", "rtsp://127.0.0.1/live/av2"] {
-        assert!(pipe(Path::new(name), stats, CLOCK).await.is_err());
-    }
-    for options in [
-        &["--in-protocol", "rtsp"],
-        &["--video-track", "1"],
-        &["--audio-track", "1"],
-        &[
-            "--cenc-key",
-            "00000000000000000000000000000000:00000000000000000000000000000000",
-        ],
-    ] {
-        assert!(
-            pipe(&input, stats, &[CLOCK, options].concat())
-                .await
-                .is_err()
-        );
-    }
-    for output in ["bad.ts", "bad.flv"] {
-        let path = dir.path().join(output);
-        assert!(pipe(&input, &path, CLOCK).await.is_err());
-        assert!(!path.exists());
-    }
     let url = "http://127.0.0.1/cmaf/v1/live/clock";
+    for name in ["sample.bit", "picture.data", "video"] {
+        let cli = ClientCli::try_parse_from([
+            "yam_client",
+            "push",
+            url,
+            "--protocol",
+            "cmaf",
+            "--input",
+            name,
+        ])
+        .unwrap();
+        let Command::Push(args) = cli.command else {
+            unreachable!()
+        };
+        let err = commands::push::execute(cli.global, args).await.unwrap_err();
+        assert!(err.public_message().contains("--source"), "{err:?}");
+    }
     let push = [
         "yam_client",
         "push",

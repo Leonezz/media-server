@@ -61,6 +61,11 @@ async fn execute_inner(
         args.input_rate,
         args.ivf_pts_as_dts,
     )?;
+    if format.is_none() && args.input.is_some() {
+        return Err(ClientError::InvalidArgument(
+            "specify a file --source when using --input".into(),
+        ));
+    }
     let plan = format
         .map(|format| {
             FileInput::plan(
@@ -71,7 +76,7 @@ async fn execute_inner(
             )
         })
         .transpose()?;
-    let input = format.and(args.input.as_deref()).map(Path::new);
+    let input = args.input.as_deref().map(Path::new);
     let tap = prepare_outputs(input, [], global.tap_out.as_deref())?;
     let setup_guard = cancel.clone().drop_guard();
 

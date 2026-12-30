@@ -74,6 +74,15 @@ impl FileInput {
                 "--input-rate requires {flag} vvc or {flag} av2"
             )));
         }
+        if matches!(
+            format,
+            Some(FileInputFormat::Ivf | FileInputFormat::Vvc | FileInputFormat::Av2)
+        ) && path.is_none_or(|p| p.is_empty() || p == "-" || p.contains("://"))
+        {
+            return Err(invalid(
+                "IVF, VVC and AV2 inputs require --input with a local regular file",
+            ));
+        }
         Ok(())
     }
 

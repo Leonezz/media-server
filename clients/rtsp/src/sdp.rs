@@ -26,6 +26,8 @@ use crate::{
     url::resolve_rtsp_control_url,
 };
 
+pub(crate) const ANNOUNCE_PROFILE: SrtpProfile = SrtpProfile::AeadAes128Gcm;
+
 #[derive(Clone)]
 pub struct RtspTrackDescriptor {
     pub media_type: SDPMediaType,
@@ -260,11 +262,11 @@ pub fn build_announce_presentation_with_vvc_mode(
             .into_rtp_avp_media()
             .attribute_extension(RtspSDPControl::Relative(format!("streamid={idx}")));
         if use_savpf {
-            let mut key = vec![0u8; SrtpProfile::AeadAes128Gcm.master_key_salt_len()];
+            let mut key = vec![0u8; ANNOUNCE_PROFILE.master_key_salt_len()];
             rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
             media = media.attribute(SDPAttribute::Crypto(SdpCryptoAttribute::new(
                 1,
-                SrtpProfile::AeadAes128Gcm.sdes_suite_name(),
+                ANNOUNCE_PROFILE.sdes_suite_name(),
                 key,
             )));
         }

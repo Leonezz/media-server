@@ -7,6 +7,8 @@ use codec_vvc::{
 };
 use media_core::MediaFrame;
 use mpegts_adapter::{MpegTsMuxConfig, MpegTsMuxer};
+use rtp_adapter::RtpEgressTrackEngine;
+use rtsp_client::{engine::RtspClientEngineConfig, errors::RtspClientError};
 use wire_codec::nalu::AnnexBScanner;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
@@ -19,8 +21,10 @@ use crate::{
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Outputs {
-    ts: bool,
+    recording: bool,
+    transport_stream: bool,
     rtsp: bool,
+    rtsps: bool,
 }
 impl Outputs {
     pub(super) fn plan<'a>(
@@ -29,8 +33,11 @@ impl Outputs {
         let mut out = Self::default();
         for dest in destinations {
             match dest {
-                Destination::File(FileOutputFormat::Ts)
-                | Destination::Push(Endpoint::Srt(_) | Endpoint::Rist(_)) => out.ts = true,
+                Destination::File(FileOutputFormat::Ts) => out.recording = true,
+                Destination::Push(Endpoint::Srt(_) | Endpoint::Rist(_)) => {
+                    out.transport_stream = true
+                }
+                Destination::Push(Endpoint::Rtsp(target)) if target.is_tls() => out.rtsps = true,
                 Destination::Push(Endpoint::Rtsp(_)) => out.rtsp = true,
                 _ => {
                     return Err(invalid(
@@ -42,50 +49,71 @@ impl Outputs {
         Ok(out)
     }
     pub(super) fn needs_mux(self) -> bool {
-        self.ts || self.rtsp
+        self.recording || self.transport_stream || self.rtsp || self.rtsps
     }
     pub(super) fn preflight(self) -> ClientResult<Preflight> {
         Ok(Preflight {
-            ts: self
-                .ts
+            recording: self.recording,
+            ts: (self.recording || self.transport_stream)
                 .then(|| MpegTsMuxer::new(MpegTsMuxConfig::default()))
                 .transpose()?,
             buf: BytesMut::new(),
-            rtsp: self.rtsp,
-            announced: None,
+            rtsp: [(false, self.rtsp), (true, self.rtsps)]
+                .into_iter()
+                .filter_map(|(tls, selected)| selected.then_some(RtspCheck { tls, sender: None }))
+                .collect(),
         })
     }
 }
 
+struct RtspCheck {
+    tls: bool,
+    sender: Option<RtpEgressTrackEngine>,
+}
+
+impl RtspCheck {
+    fn check(&mut self, frame: &MediaFrame) -> ClientResult<()> {
+        let sender = match &mut self.sender {
+            Some(sender) => sender,
+            slot @ None => {
+                let MediaFrame::VideoConfig { config, .. } = frame else {
+                    return Err(invalid(
+                        "expected a VVC configuration before the first access unit",
+                    ));
+                };
+                slot.insert(
+                    RtspClientEngineConfig::default().video_publish_egress(config, self.tls)?,
+                )
+            }
+        };
+        // Follow the announced binding across in-band parameter changes.
+        // Draining every batch advances the packetizer's actual sent sets.
+        sender
+            .begin_frame(frame.clone())
+            .map_err(RtspClientError::from)?;
+        while sender.has_pending() {
+            sender
+                .take_transport_batch()
+                .map_err(RtspClientError::from)?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) struct Preflight {
+    recording: bool,
     ts: Option<MpegTsMuxer>,
     buf: BytesMut,
-    rtsp: bool,
-    announced: Option<VvcConfig>,
+    rtsp: Vec<RtspCheck>,
 }
 
 impl Preflight {
     pub(super) fn check(&mut self, frame: &MediaFrame) -> ClientResult<()> {
-        if self.rtsp
-            && let MediaFrame::VideoConfig { config, .. } = frame
-        {
-            let VideoConfig::Vvc(vvc) = config.as_ref() else {
-                return Err(invalid("expected VVC configuration"));
-            };
-            if self
-                .announced
-                .as_ref()
-                .is_some_and(|old| old != vvc.as_ref())
-            {
-                return Err(invalid(
-                    "RTSP cannot change the announced VVC configuration",
-                ));
-            }
-            rtp_adapter::sdp::RtpMediaParameters::from_video_config(config)
-                .ctx(ClientError::RawInput, |e| {
-                    frame!("raw.vvc_sdp").with_reason(e.diagnostic())
-                })?;
-            self.announced = Some(vvc.as_ref().clone());
+        if self.recording {
+            crate::pipeline::output::check_recording_frame(frame)?;
+        }
+        for track in &mut self.rtsp {
+            track.check(frame)?;
         }
         if let Some(mux) = &mut self.ts {
             self.buf.clear();

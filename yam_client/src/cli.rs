@@ -226,9 +226,9 @@ pub enum OutputFormat {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    /// Push a synthetic, FLV, MP4/fMP4, MPEG-TS, or AV02 IVF source to a compatible ingest protocol
+    /// Push synthetic media, FLV, MP4/fMP4, MPEG-TS, AV02 IVF, VVC Annex B or AV2 OBUs to a compatible ingest protocol
     ///
-    /// Targets include RTMP, RTSP, SRT, RIST, CMAF, WHIP, MoQ, or GB/T 28181. AV02 IVF requires CMAF.
+    /// Targets include RTMP, RTSP, SRT, RIST, CMAF, WHIP, MoQ, or GB/T 28181. Use RTSP, SRT or RIST for raw VVC and CMAF for AV02 IVF or raw AV2.
     ///
     /// WHIP auto-detection negotiates tracks from media samples and configuration.
     /// A new track after negotiation ends the command with webrtc.whip_tracks_changed.
@@ -236,7 +236,7 @@ pub enum Command {
     Push(PushArgs),
     /// Pull media from HTTP-FLV, HTTP-fMP4, MPEG-TS, HLS, DASH, RTMP, RTSP, WHEP, or MoQ with assertions and optional file capture
     Pull(Box<PullArgs>),
-    /// Connect an input source (synthetic, FLV/MP4/MPEG-TS/AV02 IVF, stdin, or live pull URL) to one or more output sinks
+    /// Connect an input source (synthetic, FLV/MP4/MPEG-TS/AV02 IVF, VVC Annex B, AV2 OBUs, stdin, or live pull URL) to one or more output sinks
     ///
     /// If an auto-detected WHIP output receives a new track after negotiation,
     /// webrtc.whip_tracks_changed stops all outputs. Existing recording files
@@ -723,7 +723,7 @@ debug_options!(
 
 #[derive(Clone, Args)]
 pub struct PipeArgs {
-    /// Input source (`synthetic`, `file.flv`, `file.mp4`, `file.ts`, `file.ivf`, `-` for stdin, or live pull URL)
+    /// Input source (`synthetic`, `file.flv`, `file.mp4`, `file.ts`, `file.ivf`, `file.vvc`, `file.obu`, `-` for stdin, or live pull URL)
     #[arg(short, long, value_name = "INPUT")]
     pub input: String,
 

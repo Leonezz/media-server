@@ -55,7 +55,7 @@ async fn execute_inner(
     if matches!(
         args.in_format,
         Some(FileInputFormat::Ivf | FileInputFormat::Vvc | FileInputFormat::Av2)
-    ) && (args.in_protocol.is_some() || local_path.is_none() || args.input == "-")
+    ) && args.in_protocol.is_some()
     {
         return Err(ClientError::InvalidArgument(
             "IVF, VVC and AV2 inputs require a local regular file".into(),

@@ -10,11 +10,16 @@ use wire_codec::{
     ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp},
 };
 
+use rtsp_client::errors::RtspClientError;
+use yam_client::errors::ClientError;
+
 use super::local_ivf::pipe;
 
 const VTM: &[u8] = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
 const B: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
-const B_ORDER: [u64; 12] = [7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10];
+// Decoded picture 3 is the first one displayed. A 3-frame delay is the
+// smallest constant offset that keeps all presentation times at or after DTS.
+const B_PRESENTATION: [u64; 12] = [10, 6, 4, 3, 5, 8, 7, 9, 14, 12, 11, 13];
 
 fn check(bytes: &[u8], raw: &[u8], at: impl Fn(u64) -> u64, positions: &[u64]) {
     let mut reader = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
@@ -71,7 +76,7 @@ fn check(bytes: &[u8], raw: &[u8], at: impl Fn(u64) -> u64, positions: &[u64]) {
 async fn raw_vvc_preserves_each_coded_picture_and_uses_display_order_at_complete_eof() {
     for (raw, rate, ticks, positions) in [
         (VTM, "30000/1001", 3003, &[0, 1, 2][..]),
-        (B, "30", 3000, &B_ORDER[..]),
+        (B, "30", 3000, &B_PRESENTATION[..]),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.vvc");
@@ -92,8 +97,6 @@ async fn raw_vvc_preserves_each_coded_picture_and_uses_display_order_at_complete
     }
 }
 
-// VTM SPS, timing-present at NAL bit 895. The NAL HRD has one valid
-// 1,048,576-bit/s schedule with one 1/30-second elemental period per frame.
 #[tokio::test]
 async fn vvc_loops_round_each_boundary_from_the_original_clock() {
     let dir = tempfile::tempdir().unwrap();
@@ -124,6 +127,8 @@ async fn vvc_loops_round_each_boundary_from_the_original_clock() {
     );
 }
 
+// VTM SPS, timing-present at NAL bit 895. The NAL HRD has one valid
+// 1,048,576-bit/s schedule with one 1/30-second elemental period per frame.
 fn fixed_30hz() -> Vec<u8> {
     let annex = VvcAnnexB::decode_exact(VTM).unwrap();
     let sps = annex
@@ -172,6 +177,103 @@ async fn incompatible_fixed_interval_and_incomplete_last_nal_fail_before_opening
         assert!(pipe(&input, &output, &opts).await.is_err(), "{options:?}");
         assert_eq!(fs::read(&output).unwrap(), written);
     }
+}
+
+#[tokio::test]
+async fn a_late_rtp_incompatible_nal_is_rejected_before_opening_any_sink() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("application.vvc");
+    // An application-specific suffix is legal in Annex B. Its NAL type
+    // cannot be sent as an RFC 9328 video payload.
+    let mut clip = VTM.to_vec();
+    clip.extend_from_slice(&[0, 0, 1, 0, (VvcNaluType::Unspec30 as u8) << 3 | 1, 0x80]);
+    fs::write(&input, clip).unwrap();
+    let args = ["--in-format", "vvc", "--input-rate", "25"];
+    pipe(&input, std::path::Path::new("discard"), &args)
+        .await
+        .unwrap();
+    let out = dir.path().join("existing.ts");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    for scheme in ["rtsp", "rtsps"] {
+        let url = format!("{scheme}://{}/live/bad", listener.local_addr().unwrap());
+        fs::write(&out, b"existing").unwrap();
+        let opts = [&args[..], &["--max-frames", "1", "-o", &url]].concat();
+        let result = pipe(&input, &out, &opts).await;
+        assert!(
+            matches!(
+                result,
+                Err(ClientError::Rtsp(RtspClientError::RtpAdapter(_)))
+            ),
+            "{scheme}: {result:?}"
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::read(&out).unwrap(), b"existing");
+    }
+}
+
+#[tokio::test]
+async fn a_late_filler_counts_against_each_destinations_own_frame_limit() {
+    use client_utils::errors::ClientUtilsError;
+    use media_core::delivery::{DeliveryError, DeliveryPolicy};
+    use rtp_adapter::errors::RtpAdapterError;
+
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("filler.vvc");
+    let out = dir.path().join("out.ts");
+    let mut clip = VTM.to_vec();
+    clip.extend_from_slice(&[0, 0, 1, 0, (VvcNaluType::FdNut as u8) << 3 | 1]);
+    let start = clip.len();
+    clip.resize(
+        start + DeliveryPolicy::ordered().limits().max_bytes() - 1,
+        0xff,
+    );
+    clip.push(0x80);
+    fs::write(&input, &clip).unwrap();
+    let args = [
+        "--in-format",
+        "vvc",
+        "--input-rate",
+        "25",
+        "--max-frames",
+        "1",
+    ];
+    fs::write(&out, b"existing").unwrap();
+    let result = pipe(&input, &out, &args).await;
+    assert!(
+        matches!(
+            result,
+            Err(ClientError::ClientUtils(ClientUtilsError::Delivery(
+                DeliveryError::FrameTooLarge
+            )))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(fs::read(&out).unwrap(), b"existing");
+
+    clip.truncate(start + rtp_adapter::engine::MAX_SAMPLE_BYTES);
+    clip.push(0x80);
+    fs::write(&input, clip).unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("rtsp://{}/live/filler", listener.local_addr().unwrap());
+    let result = pipe(&input, std::path::Path::new(&url), &args).await;
+    assert!(
+        matches!(
+            result,
+            Err(ClientError::Rtsp(RtspClientError::RtpAdapter(
+                RtpAdapterError::SampleTooLarge
+            )))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[tokio::test]

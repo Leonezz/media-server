@@ -97,10 +97,13 @@ impl Plan {
         let mut handle = spawn_reader(input, pace, cancel, 1, move |tx, stop| {
             let mut base = 0;
             while !stop.is_cancelled() {
-                if !file.replay(base, &stop, |frame| Ok(tx.blocking_send(frame).is_ok()))?
-                    || !loop_input
-                {
-                    break;
+                match file.replay(base, &stop, |frame| Ok(tx.blocking_send(frame).is_ok())) {
+                    Err(ClientError::ClientUtils(
+                        client_utils::errors::ClientUtilsError::Cancelled,
+                    )) if stop.is_cancelled() => break,
+                    Ok(true) if loop_input => {}
+                    Ok(_) => break,
+                    Err(e) => return Err(e),
                 }
                 base = base
                     .checked_add(file.display.len() as u128)
@@ -142,6 +145,7 @@ struct Playback {
     modified: Option<SystemTime>,
     plan: Plan,
     display: Vec<u32>,
+    presentation_delay: usize,
     clock: VideoSourceClock,
 }
 
@@ -173,19 +177,34 @@ impl Playback {
         if !pass.read(&mut file, len, plan.target, stop)? {
             return Err(cancelled());
         }
+        // H.222.0 §2.4.3.7 and H.266 §C.3.3. For an untimed VVC stream,
+        // choose the smallest constant delay that places every DPB output
+        // at or after CPB removal. Compute it in frames before rounding.
+        // AV2 in ISOBMFF uses its own signed composition offsets.
+        let presentation_delay = match plan.target {
+            Target::Vvc(_) => display
+                .iter()
+                .enumerate()
+                .map(|(i, rank)| i.saturating_sub(*rank as usize))
+                .max()
+                .unwrap_or(0),
+            Target::Av2(_) => 0,
+        };
         let repeat = loop_input
             .then(|| NonZeroU128::new(display.len() as u128))
             .flatten();
         let clock = VideoSourceClock::new(plan.rate.denominator, plan.rate.numerator, 0, repeat)?;
         // Even a stats-only sink must not receive a partial zero-step clock.
         clock.nanosecond_interval(0, 1)?;
-        clock.nanosecond_interval(display.len() as u128 - 1, display.len() as u128)?;
+        let end = (display.len() + presentation_delay) as u128;
+        clock.nanosecond_interval(end - 1, end)?;
         let file = Self {
             file,
             len,
             modified,
             plan,
             display,
+            presentation_delay,
             clock,
         };
         file.check()?;
@@ -231,6 +250,7 @@ impl Playback {
             self.plan.rate,
             Mode::Replay {
                 display: &self.display,
+                presentation_delay: self.presentation_delay,
                 base,
                 clock: &self.clock,
                 ticks: matches!(self.plan.target,Target::Av2(o) if o.needs_mux())
@@ -252,6 +272,7 @@ enum Mode<'a> {
     Index(&'a mut Vec<u32>),
     Replay {
         display: &'a [u32],
+        presentation_delay: usize,
         base: u128,
         clock: &'a VideoSourceClock,
         ticks: bool,
@@ -331,6 +352,7 @@ impl<'a> Pass<'a> {
             }
             Mode::Replay {
                 display,
+                presentation_delay,
                 base,
                 clock,
                 ticks,
@@ -347,7 +369,7 @@ impl<'a> Pass<'a> {
                     })
                 };
                 let (dts, duration) = at(index)?;
-                let (pts, _) = at(pts as usize)?;
+                let (pts, _) = at(pts as usize + *presentation_delay)?;
                 if let Some(config) = config
                     && !emit(MediaFrame::VideoConfig {
                         timestamp_nano: dts,

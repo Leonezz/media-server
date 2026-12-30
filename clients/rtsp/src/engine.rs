@@ -111,6 +111,38 @@ pub struct RtspClientEngineConfig {
 }
 
 impl RtspClientEngineConfig {
+    fn publish_profile(&self, tls: bool) -> RtspClientResult<Option<SrtpProfile>> {
+        match (self.srtp, tls) {
+            (RtspSrtpPolicy::Required, false) => Err(RtspClientError::UnsupportedTransport {
+                method: "ANNOUNCE",
+                detail: "SRTP SDES requires rtsps:// TLS control".to_owned(),
+            }),
+            (RtspSrtpPolicy::Disabled, _) | (_, false) => Ok(None),
+            (_, true) => Ok(Some(crate::sdp::ANNOUNCE_PROFILE)),
+        }
+    }
+
+    /// Exercise a video-only ANNOUNCE binding without opening a connection.
+    /// Use the same send mode and media MTU as the live publication, including
+    /// space for the protection tag on a TLS control connection.
+    pub fn video_publish_egress(
+        &self,
+        video: &codec_common::video::VideoConfig,
+        tls: bool,
+    ) -> RtspClientResult<rtp_adapter::RtpEgressTrackEngine> {
+        let mtu = self.media_mtu(self.publish_profile(tls)?);
+        let params = rtp_adapter::sdp::RtpMediaParameters::from_video_config_with_vvc_mode(
+            video,
+            self.vvc_send_mode,
+        )?;
+        Ok(rtp_adapter::RtpEgressTrackEngine::from_sdp(
+            self.base_local_ssrc,
+            &params.rtpmap,
+            params.fmtp.as_ref(),
+            mtu,
+        )?)
+    }
+
     pub(crate) fn media_mtu(&self, profile: Option<SrtpProfile>) -> usize {
         self.rtp_mtu
             .saturating_sub(profile.map_or(0, |p| p.rtp_tag_len()))
@@ -404,16 +436,7 @@ impl RtspClientEngine {
                 detail: "RTSP multicast publishing is not supported".to_owned(),
             });
         }
-        if config.srtp == RtspSrtpPolicy::Required && !target.is_tls {
-            return Err(RtspClientError::UnsupportedTransport {
-                method: "ANNOUNCE",
-                detail: "SRTP SDES requires rtsps:// TLS control".to_owned(),
-            });
-        }
-        let use_savpf = matches!(
-            config.srtp,
-            RtspSrtpPolicy::Required | RtspSrtpPolicy::PreferOnTls
-        ) && target.is_tls;
+        let use_savpf = config.publish_profile(target.is_tls)?.is_some();
         build_announce_presentation_with_vvc_mode(
             &target.request_uri,
             publish_tracks,
