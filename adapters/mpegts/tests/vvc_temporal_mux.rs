@@ -30,8 +30,8 @@ const ORIGIN: u64 = (1 << 33) - 2_000;
 const TIDS: [u8; 12] = [0, 3, 4, 5, 5, 4, 5, 5, 3, 4, 5, 5];
 const POC: [u64; 12] = [7, 3, 1, 0, 2, 5, 4, 6, 11, 9, 8, 10];
 
-fn access_units(bytes: &'static [u8]) -> Vec<VvcAccessUnit> {
-    let annex_b = VvcAnnexB::decode_exact(Bytes::from_static(bytes)).unwrap();
+fn access_units(bytes: impl Into<Bytes>) -> Vec<VvcAccessUnit> {
+    let annex_b = VvcAnnexB::decode_exact(bytes.into()).unwrap();
     let mut assembler = VvcAccessUnitAssembler::default();
     let mut units = Vec::new();
     for record in annex_b.units() {
@@ -1068,6 +1068,58 @@ fn au_timing_checks_the_emitted_pes_before_committing_any_pid() {
 }
 
 #[test]
+fn a_second_bp_cannot_reset_away_a_contradictory_increment() {
+    // D.3.2: the PT advances six ticks from the previous T0 reference.
+    // The original BP signals only one. Both series have identical PES clocks.
+    let mut repeat = VTM_HRD.to_vec();
+    assert_eq!(&repeat[255..258], &[1, 7, 2]);
+    repeat[257] |= 5 << 2;
+    for consistent in [false, true] {
+        if consistent {
+            assert_eq!(&repeat[229..231], &[0x80, 0x24]);
+            repeat[229..231].copy_from_slice(&[0x81, 0x64]);
+        }
+        let units = access_units([VTM_HRD, &repeat].concat());
+        assert_eq!(units.len(), 12);
+        let mut mux =
+            MpegTsMuxer::new_with_vvc_temporal_plan(config(), plan(&[(BASE, 0, 2), (TOP, 3, 4)]))
+                .unwrap();
+        let mut out = BytesMut::new();
+        for (i, unit) in units.iter().enumerate() {
+            let poc = [0, 4, 2, 1, 3, 5][i % 6] + (i / 6) as u64 * 6;
+            let frame = video(unit, (poc + 4) * 3000, i as u64 * 3000);
+            if i == 6 && !consistent {
+                let before = out.clone();
+                let err = mux.push_frame(&frame, &mut out).unwrap_err();
+                assert!(
+                    matches!(err, MpegTsAdapterError::UnsupportedVvc { reason, .. }
+                    if reason.contains("BP increment")),
+                    "{err:?}"
+                );
+                assert_eq!(out, before);
+                break;
+            }
+            mux.push_frame(&frame, &mut out).unwrap();
+        }
+        assert_eq!(
+            demux(&out)
+                .iter()
+                .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+                .count(),
+            if consistent { 12 } else { 6 }
+        );
+        if consistent {
+            // Keep the received PES timestamps and PTs intact. Revert just
+            // the second BP's increment and verify the committed prefix.
+            let bp = &repeat[223..231];
+            let start = out.windows(bp.len()).position(|w| w == bp).unwrap();
+            out[start..start + bp.len()].copy_from_slice(&VTM_HRD[223..231]);
+            check_received_timing_error(&out, BASE, "BP increment", 6);
+        }
+    }
+}
+
+#[test]
 fn pes_clock_allows_rounding_each_stamp_but_not_incremental_drift() {
     let units = access_units(VTM_HRD);
     let mut mux = MpegTsMuxer::new(config()).unwrap();
@@ -1126,28 +1178,32 @@ fn au_timing_checks_the_received_pes_in_merged_decode_order() {
             pkt.payload = bytes.into();
             damaged[i * TS_PACKET_LEN..(i + 1) * TS_PACKET_LEN]
                 .copy_from_slice(&pkt.encode_to_bytes().unwrap());
-            let mut engine = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
-                strict_eof: true,
-                ..Default::default()
-            });
-            let mut frames = vec![];
-            let err = engine
-                .push_bytes(&damaged, &mut frames)
-                .and_then(|_| engine.finish_eof(&mut frames))
-                .unwrap_err();
-            assert!(
-                matches!(err,MpegTsAdapterError::UnsupportedVvc{pid,reason:why} if pid==pkt.pid.get() && why.contains(reason)),
-                "{err:?}"
-            );
-            assert_eq!(
-                frames
-                    .iter()
-                    .filter(|f| matches!(f, MediaFrame::Video { .. }))
-                    .count(),
-                2
-            );
+            check_received_timing_error(&damaged, pkt.pid.get(), reason, 2);
         }
     }
+}
+
+fn check_received_timing_error(damaged: &[u8], expected_pid: u16, reason: &str, prefix: usize) {
+    let mut engine = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+        strict_eof: true,
+        ..Default::default()
+    });
+    let mut frames = vec![];
+    let err = engine
+        .push_bytes(damaged, &mut frames)
+        .and_then(|_| engine.finish_eof(&mut frames))
+        .unwrap_err();
+    assert!(
+        matches!(err,MpegTsAdapterError::UnsupportedVvc{pid,reason:why} if pid == expected_pid && why.contains(reason)),
+        "{err:?}"
+    );
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| matches!(f, MediaFrame::Video { .. }))
+            .count(),
+        prefix
+    );
 }
 
 #[test]

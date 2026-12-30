@@ -173,8 +173,6 @@ async fn vvc_picture_timing_must_match_both_clocks_before_opening_the_sink() {
     }
 }
 
-/// H.266 C.1 and C.2.3. A later BP uses the previous BP as origin.
-/// The unmodified first delay of one tick would go backwards on lap two.
 #[tokio::test]
 async fn vvc_picture_timing_uses_the_selected_removal_and_output_sublayer_across_periods() {
     let dir = tempfile::tempdir().unwrap();
@@ -182,15 +180,18 @@ async fn vvc_picture_timing_uses_the_selected_removal_and_output_sublayer_across
     let output = dir.path().join("out.ts");
     let args = ["--in-format", "vvc", "--input-rate", "30/4"];
 
+    // §D.3.2: POC 32 is 16 ticks after the preceding T0 reference.
+    let mut aligned = HRD_T2.to_vec();
+    assert_eq!(&aligned[1705..1707], &[0x80, 0x24]);
+    aligned[1705..1707].copy_from_slice(&[0x83, 0xe4]);
     // On the second BP the Htid 2 removal base is tick 20, three ticks
     // later than the full stream's. The encoder's following four PTs still
     // give the old output delays. A declared constant rate cannot fit both.
-    fs::write(&input, HRD_T2).unwrap();
+    fs::write(&input, &aligned).unwrap();
     fs::write(&output, b"keep").unwrap();
     assert!(pipe(&input, &output, &args).await.is_err());
     assert_eq!(fs::read(&output).unwrap(), b"keep");
 
-    let mut aligned = HRD_T2.to_vec();
     for (offset, old, new) in [
         (2096, 0xa0, 0x70),
         (2500, 0x14, 0x08),
@@ -212,6 +213,8 @@ async fn vvc_picture_timing_uses_the_selected_removal_and_output_sublayer_across
     );
 }
 
+/// H.266 C.1 and C.2.3. A later BP uses the previous BP as origin.
+/// The unmodified first delay of one tick would go backwards on lap two.
 #[tokio::test]
 async fn vvc_picture_timing_checks_the_loop_seam_on_the_original_clock() {
     let dir = tempfile::tempdir().unwrap();
@@ -235,6 +238,13 @@ async fn vvc_picture_timing_checks_the_loop_seam_on_the_original_clock() {
     let mut repeat = HRD.to_vec();
     assert_eq!(&repeat[255..258], &[1, 7, 2]);
     repeat[257] |= 5 << 2;
+    // The new PT is consistent with the file grid, but D.3.2 also
+    // requires its BP to signal a six-tick increment at the seam.
+    fs::write(&input, &repeat).unwrap();
+    assert!(pipe(&input, &output, &args).await.is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"keep");
+    assert_eq!(&repeat[229..231], &[0x80, 0x24]);
+    repeat[229..231].copy_from_slice(&[0x81, 0x64]);
     fs::write(&input, &repeat).unwrap();
     pipe(&input, &output, &args).await.unwrap();
     check(

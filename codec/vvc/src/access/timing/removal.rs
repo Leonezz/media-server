@@ -10,6 +10,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Period {
     width: u8,
+    increment_minus1: u32,
     highest: u8,
     selected: u8,
     concatenation: bool,
@@ -56,6 +57,7 @@ impl Signal {
                 let table = &bp.bp_cpb_removal_delay_delta_val;
                 Binding::Bound(Period {
                     width: bp.bp_cpb_removal_delay_length_minus1 + 1,
+                    increment_minus1: bp.bp_cpb_removal_delay_delta_minus1,
                     highest: bp.bp_max_sublayers_minus1,
                     selected,
                     concatenation: bp.bp_concatenation_flag,
@@ -166,11 +168,29 @@ impl Predictors {
         if pt.lower.len() != top - first {
             return Err(VvcCodecError::picture("inconsistent PT sublayer count"));
         }
+        // D.3.2 constrains the low delay at the start of a later
+        // non-concatenated BP, before (1632) extends it. Use the last
+        // eligible AU, not the preceding coded picture. A delta-coded
+        // sublayer below has the same effective low value as in (1632).
+        let advance = |prev: Counter, minus1: u32| {
+            if reset {
+                let prior = if prev.reset {
+                    0
+                } else {
+                    u64::from(prev.minus1) + 1
+                };
+                if prior + u64::from(period.increment_minus1) != u64::from(minus1) {
+                    return Err(VvcCodecError::picture(
+                        "BP increment disagrees with PT removal delay",
+                    ));
+                }
+            }
+            prev.next(minus1, period.width, reset)
+        };
         let mut next = Self([None; SUBLAYERS]);
-        let (counter, highest) = self.0[top].ok_or_else(missing_predictor)?.next(
+        let (counter, highest) = advance(
+            self.0[top].ok_or_else(missing_predictor)?,
             pt.removal_minus1,
-            period.width,
-            reset,
         )?;
         next.0[top] = Some(counter);
         let mut value = Some(highest);
@@ -199,7 +219,7 @@ impl Predictors {
             };
             value = self.0[index]
                 .map(|prev| {
-                    let (counter, delay) = prev.next(minus1, period.width, reset)?;
+                    let (counter, delay) = advance(prev, minus1)?;
                     next.0[index] = Some(counter);
                     Ok::<_, VvcCodecError>(delay)
                 })
@@ -405,8 +425,25 @@ mod tests {
         // A 30 Hz clock, four ticks per T2 picture, dpb_output_tid_offset[2]=4.
         // The source PTs after the second IDR at tick 20 give three extra
         // output ticks. Expose them exactly so callers can check cadence.
-        let data = include_bytes!("../../../tests/vtm-hrd-t2.vvc");
-        let pictures = assemble(data, None);
+        let mut data = include_bytes!("../../../tests/vtm-hrd-t2.vvc").to_vec();
+        // The second BP starts at AU 5 of this projection. VTM signals
+        // delta_minus1 = 0 even though the prior eligible AU (POC 16)
+        // used 0/3/7 at T4/T2/T1 and this one uses 16/19/23.
+        let original = assemble(&data, None);
+        let mut before = VvcHrdClock::default();
+        for unit in &original[..5] {
+            before.observe(unit).unwrap().unwrap();
+        }
+        assert!(matches!(
+            before.observe(&original[5]),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "BP increment disagrees with PT removal delay"
+            })
+        ));
+        assert_eq!(before.0.as_ref().unwrap().time.removal, 16);
+        assert_eq!(&data[1705..1707], &[0x80, 0x24]);
+        data[1705..1707].copy_from_slice(&[0x83, 0xe4]); // delta_minus1 = 15
+        let pictures = assemble(&data, None);
         let expected = [8, 24, 16, 12, 20, 40, 35, 31, 39, 47];
         assert_eq!(pictures.len(), expected.len());
         let mut clock = VvcHrdClock::default();
@@ -421,6 +458,7 @@ mod tests {
     fn a_missing_row_inherits_the_next_value_and_a_delta_may_have_an_implicit_index() {
         let mut period = Period {
             width: 6,
+            increment_minus1: 0,
             highest: 2,
             selected: 0,
             concatenation: false,
@@ -458,7 +496,12 @@ mod tests {
         });
         // Inheritance alone cannot supply a previous minus-one predictor.
         assert!(old.advance(&period, &pt, false).is_err());
-        let (new, _, _) = Predictors::RESET.advance(&period, &pt, true).unwrap();
+        // T2 agrees with the BP but the explicit T0 delay does not.
+        let mut reset = pt.clone();
+        reset.lower[1] = None;
+        assert!(Predictors::RESET.advance(&period, &reset, true).is_err());
+        reset.lower[0] = None;
+        let (new, _, _) = Predictors::RESET.advance(&period, &reset, true).unwrap();
         let (_, selected, top) = new.advance(&period, &pt, false).unwrap();
         assert_eq!((selected, top), (10, 1));
         pt.removal_minus1 = u32::MAX;
@@ -475,6 +518,8 @@ mod tests {
         // A legal six-tick interval across the second IDR.
         assert_eq!(&data[255..258], &[1, 7, 2]);
         data[257] |= 5 << 2;
+        assert_eq!(&data[229..231], &[0x80, 0x24]);
+        data[229..231].copy_from_slice(&[0x81, 0x64]); // delta_minus1 = 5
         let units = assemble(&data.repeat(2), None);
         let mut clock = VvcHrdClock::default();
         for unit in &units[..6] {
