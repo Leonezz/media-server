@@ -1368,8 +1368,8 @@ fn mixed_translation_keeps_the_base_and_colpic_distinct_at_the_same_poc() {
 #[test]
 fn mixed_translation_replays_the_actual_slots_with_local_or_disabled_tmvp() {
     use gpm::SpatialProf;
-    for (case, slot, col, [_, hash]) in SpatialProf::LOCAL_TRANSLATION_VTM {
-        let data = case.local_translation(slot, col);
+    for (case, slot, col, smvd, [_, hash]) in SpatialProf::LOCAL_TRANSLATION_VTM {
+        let data = case.local_translation(slot, col, smvd);
         let s = open("translated.vvc", ended(&without_hashes(&data)));
         let frames = assemblies(&s).unwrap().frames();
         check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
@@ -1394,37 +1394,6 @@ fn mixed_translation_replays_the_actual_slots_with_local_or_disabled_tmvp() {
                 assert_eq!(vectors[direct], spatial_vector(source(0), 3, 0, x, y));
             }
         });
-    }
-}
-
-#[test]
-fn mixed_translation_recovers_at_a_clean_restart_after_consumer_smvd() {
-    use gpm::SpatialProf;
-    let bad = without_hashes(&SpatialProf::local_translation_smvd());
-    let good = without_hashes(&SpatialProf::L1.local_translation(0, Some(0)));
-    let control = open("clean.vvc", ended(&good));
-    let s = open("mixed.vvc", ended(&[bad, good].concat()));
-    let frames = assemblies(&s).unwrap().frames();
-    let mut cursor = playback().video();
-    let _ = ready(&mut cursor, &s, 8);
-    for i in [11, 10, 14, 13] {
-        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
-            panic!("published a partial AU at PU {i}")
-        };
-        assert_eq!(missing_prereq.frame_id(), frames[11].record);
-        assert_eq!(missing_prereq.stage(), "picture.preflight");
-        assert!(matches!(
-            yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq),
-            Some(codec_vvc::decode::DecodeError::Unsupported(
-                "multiple inter-layer prediction tools"
-            ))
-        ));
-    }
-    for i in [14, 11] {
-        assert_eq!(
-            ready(&mut cursor, &s, 15 + i),
-            ready(&mut playback().video(), &control, i)
-        );
     }
 }
 
@@ -1783,6 +1752,56 @@ fn a_nonleading_scaled_base_replays_without_a_colpic_at_delayed_display() {
                 );
             }
         });
+    }
+}
+
+#[test]
+fn mixed_sbcol_replay_requires_a_supported_native_colpic() {
+    let bad = without_hashes(&gpm::symmetric_colpic());
+    for (future, _, digest) in gpm::SAME_SIDE_SMVD_VTM {
+        let good = without_hashes(&gpm::same_side_smvd(future));
+        let control = open("same-side.vvc", ended(&good));
+        let frames = assemblies(&control).unwrap().frames();
+        check_layered_displays(&control, digest, &REORDERED_DISPLAYS, |i, units| {
+            if i == 8 {
+                let (id, poc, x, y) = if future {
+                    (5, 2, -12, 12)
+                } else {
+                    (2, 0, 0, 0)
+                };
+                let mv = |slot| spatial_vector(frames[id].record, poc, slot, x, y);
+                assert_eq!(
+                    units.at(32, 32).unwrap().motion,
+                    SpatialMotion::Translational([mv(1), mv(0)])
+                );
+            }
+        });
+        let s = open(
+            "symmetric.vvc",
+            ended(&[bad.as_slice(), good.as_slice()].concat()),
+        );
+        let frames = assemblies(&s).unwrap().frames();
+        let mut cursor = playback().video();
+        let _ = ready(&mut cursor, &s, 8);
+        for i in [11, 10] {
+            let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
+                panic!("published a partial AU at PU {i}")
+            };
+            assert_eq!(missing_prereq.frame_id(), frames[11].record);
+            assert_eq!(missing_prereq.stage(), "picture.decode");
+            assert!(matches!(
+                yams_diagnostics::find_source::<codec_vvc::decode::DecodeError>(&missing_prereq),
+                Some(codec_vvc::decode::DecodeError::Unsupported(
+                    "mixed inter-layer subblock merge"
+                ))
+            ));
+        }
+        for i in [11, 8] {
+            assert_eq!(
+                ready(&mut cursor, &s, 12 + i),
+                ready(&mut playback().video(), &control, i)
+            );
+        }
     }
 }
 

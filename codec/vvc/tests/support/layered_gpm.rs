@@ -375,6 +375,8 @@ pub enum SpatialProf {
     L1,
 }
 
+type LocalTranslationCase = (SpatialProf, usize, Option<usize>, bool, [&'static str; 2]);
+
 impl SpatialProf {
     // DecoderApp -p 2. All three Y/Cb/Cr pictures with PROF off/on,
     // then the number of changed luma samples per picture.
@@ -961,12 +963,14 @@ impl SpatialProf {
     }
 
     // VTM 24.0. Direct list, translated ILRP slot, local STRP
-    // ColPic slot (None disables TMVP), middle and upper YUV hashes.
-    pub const LOCAL_TRANSLATION_VTM: [(Self, usize, Option<usize>, [&str; 2]); 4] = [
+    // ColPic slot (None disables TMVP), SPS SMVD, and YUV hashes.
+    // With SMVD enabled, one list contains only same-POC ILRPs.
+    pub const LOCAL_TRANSLATION_VTM: [LocalTranslationCase; 6] = [
         (
             Self::L0,
             0,
             Some(1),
+            false,
             [
                 Self::TRANSLATED_MIDDLE_X,
                 "8293f9fc51508f1fa6ee337c9f21fc6086eeb3c03d2ba8da8b04ca83f04bff72",
@@ -976,6 +980,7 @@ impl SpatialProf {
             Self::L1,
             14,
             Some(0),
+            false,
             [
                 Self::SHIFTED_MIDDLE_X,
                 "74be0539e7718a09cb65f787624d5c715e67744cab59f8b53f514f008ec92b87",
@@ -985,6 +990,7 @@ impl SpatialProf {
             Self::L0,
             14,
             None,
+            false,
             [
                 Self::TRANSLATED_MIDDLE_X,
                 "dbe19cca365ea49cef84d6a763b21d94a6cefa7970be56cf971a4a6973931904",
@@ -994,14 +1000,35 @@ impl SpatialProf {
             Self::L1,
             0,
             None,
+            false,
             [
                 Self::SHIFTED_MIDDLE_X,
                 "8a978caed571f7cd7de8e1c3bf76c17f08bc0a1052c7d274e53a0dddcbadef05",
             ],
         ),
+        (
+            Self::L1,
+            0,
+            Some(0),
+            true,
+            [
+                Self::SHIFTED_MIDDLE_X,
+                "b71a4bc06d3cbec19d055d878276b7ee64567861d04afabb1d964917096e63cf",
+            ],
+        ),
+        (
+            Self::L0,
+            0,
+            None,
+            true,
+            [
+                Self::TRANSLATED_MIDDLE_X,
+                "24a013582fa71cc6a4b5f0d49ad1ae40f0e0e0a8e12fc40ac9edefd83ed61f35",
+            ],
+        ),
     ];
 
-    pub fn local_translation(self, slot: usize, col: Option<usize>) -> Vec<u8> {
+    pub fn local_translation(self, slot: usize, col: Option<usize>, smvd: bool) -> Vec<u8> {
         let mut data = self.shared_translated_base(self.pair(2, -2)[0], slot);
         let header = &mut data[1480..1530];
         header[3] |= 0x80; // ph_prof_disabled_flag
@@ -1032,12 +1059,9 @@ impl SpatialProf {
             header[i] = header[i] << shift | header[i + 1] >> (8 - shift);
         }
         data.remove(1529);
-        data
-    }
-
-    pub fn local_translation_smvd() -> Vec<u8> {
-        let mut data = Self::L1.local_translation(0, Some(0));
-        data[534] |= 0x40; // sps_smvd_enabled_flag on layer 3
+        if smvd {
+            data[534] |= 0x40; // sps_smvd_enabled_flag on layer 3
+        }
         data
     }
 
@@ -2119,10 +2143,62 @@ pub fn bi_colpic(smvd: bool) -> Vec<u8> {
     data
 }
 
-pub fn reordered_smvd() -> Vec<u8> {
+fn smvd_chain() -> Vec<u8> {
     let mut data = mixed_reordered_chain(true);
     data[537] |= 0x40; // sps_smvd_enabled_flag on layer 3
     data[588..617].copy_from_slice(&MIDDLE_ONLY_AT_POC_ZERO);
+    data
+}
+
+pub const SAME_SIDE_SMVD_VTM: [(bool, &str, &str); 2] = [
+    (
+        false,
+        "74df009a5f8cfa9be3c8f30ea049417bcc837419f97031be07e5a19b0bf127b1",
+        "c7f22b27cd9233cdb9f473096727077ccae0fc736eb4149686be1f7f0ad9c82d",
+    ),
+    (
+        true,
+        "fadf160dd754ea0d71f6409b23fc2f1cf643690392f3125bee224da786317fc3",
+        "b07e0bd7f30a75b696be81a29c2d55485690f93966484b8bec23c4d69b8682b2",
+    ),
+];
+
+pub fn same_side_smvd(future: bool) -> Vec<u8> {
+    let mut data = smvd_chain();
+    // VTM 24.0, POC 1. L0[1] and L1[0] both name POC 0 or both
+    // name POC 2. Only inactive L0[2] points the other way. The
+    // six non-affine PRED_BI CUs have no sym_mvd_flag bins.
+    let [a, b, c] = if future {
+        [0x64, 0x3a, 0x54]
+    } else {
+        [0x65, 0x32, 0x74]
+    };
+    data.splice(
+        1194..1222,
+        [
+            0x22, a, b, c, 0x37, 0x4c, 0x24, 0x80, 0xcc, 0xc0, 0xbb, 0x90, 0x3e, 0xc0, 0xca, 0x80,
+            0xe4, 0x6f, 0xfa, 0xe9, 0x3e, 0xf3, 0xac, 0x74, 0x9b, 0xe9, 0xce, 0x72, 0x2f, 0x6c,
+        ],
+    );
+    data
+}
+
+pub fn symmetric_colpic() -> Vec<u8> {
+    let mut data = reordered_smvd();
+    // POC 1 is now a native producer. Repeat POC 0 on L0 and
+    // keep POC 2 on L1. Its sixth sym_mvd_flag is still one.
+    data.splice(
+        1194..1212,
+        [
+            0x26, 0xd4, 0xa8, 0x6e, 0x98, 0x49, 0x01, 0x99, 0x81, 0x77, 0x20, 0x7d, 0x81, 0x95,
+            0x01, 0xc8, 0xde,
+        ],
+    );
+    data
+}
+
+pub fn reordered_smvd() -> Vec<u8> {
+    let mut data = smvd_chain();
     // At POC 1 the two STRPs bracket the current picture. VTM 24.0
     // selects L0[1] and L1[0] and reads six sym_mvd_flag bins.
     // Only the last CU at (32,32) sets the flag.

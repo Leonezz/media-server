@@ -5409,11 +5409,13 @@ fn a_translated_base_can_be_active_on_both_colpic_and_consumer() {
 #[test]
 fn a_translated_ilrp_keeps_both_direct_layers_with_local_or_disabled_tmvp() {
     use gpm::SpatialProf;
-    for (case, slot, col, hashes) in SpatialProf::LOCAL_TRANSLATION_VTM {
-        let aus = without_suffix_sei(&case.local_translation(slot, col));
+    for (case, slot, col, smvd, hashes) in SpatialProf::LOCAL_TRANSLATION_VTM {
+        let aus = without_suffix_sei(&case.local_translation(slot, col, smvd));
         let steps = preflight_three_layers(&aus);
         let [direct, local] = case.pair(0, 1);
         let upper = aus[3].pictures().nth(2).unwrap();
+        assert_eq!(upper.config().sequence().sps_smvd_enabled_flag, smvd);
+        assert_eq!(upper.picture_header().ph_mvd_l1_zero_flag, Some(false));
         assert_eq!(
             upper.slices()[0].collocated_reference(upper.picture_header()),
             col.map(|j| (local, j))
@@ -5466,27 +5468,6 @@ fn a_translated_ilrp_keeps_both_direct_layers_with_local_or_disabled_tmvp() {
                 );
             }
         });
-    }
-}
-
-#[test]
-fn a_translated_pair_still_rejects_smvd_on_the_mixed_consumer() {
-    use gpm::SpatialProf;
-    let mut decoder = LayeredDecoder::default();
-    let bad = without_suffix_sei(&SpatialProf::local_translation_smvd());
-    for au in &bad[..3] {
-        decoder.decode_without_block_maps(au).unwrap();
-    }
-    assert!(matches!(
-        failure(decoder.decode(&bad[3]), Some(2)),
-        DecodeError::Unsupported("multiple inter-layer prediction tools")
-    ));
-    assert!(matches!(
-        failure(decoder.decode(&bad[4]), None),
-        DecodeError::MissingReference
-    ));
-    for au in &without_suffix_sei(&SpatialProf::L1.local_translation(0, Some(0))) {
-        decoder.decode(au).unwrap();
     }
 }
 
@@ -6226,6 +6207,79 @@ fn dependent_amvp_refines_both_native_lists_with_either_base_window() {
             pics[2].block_map().unwrap().subblock_at(0, 0),
             Some(case.pair(first, None))
         );
+    }
+}
+
+#[test]
+fn inactive_opposite_strps_cannot_supply_a_symmetric_pair() {
+    for (future, hash, _) in gpm::SAME_SIDE_SMVD_VTM {
+        let aus = without_suffix_sei(&gpm::same_side_smvd(future));
+        let steps = preflight_three_layers(&aus);
+        let refs = &steps[2][2].batch.references[0];
+        let [past, later] = [
+            VvcReferenceSource::Picture { id: 2, poc: 0 },
+            VvcReferenceSource::Picture { id: 5, poc: 2 },
+        ];
+        let (used, inactive) = if future { (later, past) } else { (past, later) };
+        assert_eq!(
+            refs.lists[0][0].source,
+            VvcReferenceSource::Picture { id: 6, poc: 1 }
+        );
+        assert_eq!(refs.lists[0][1].source, used);
+        assert_eq!(refs.lists[1][0].source, used);
+        assert_eq!(refs.collocated, Some(used));
+        assert!(!refs.lists[0][2].active);
+        assert_eq!(refs.lists[0][2].source, inactive);
+        check_resampled_outputs(&aus, [gpm::SHARED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 2 {
+                let InterMotion::Translational(pair) = top.at(32, 32).unwrap().motion else {
+                    panic!("expected weighted bi-prediction")
+                };
+                assert_eq!(pair.map(|m| m.unwrap().ref_idx), [1, 0]);
+                let mv = if future {
+                    direct_vector(2)(-12, 12)
+                } else {
+                    direct_vector(0)(0, 0)
+                };
+                assert_eq!(pair[1], mv);
+            }
+        });
+    }
+}
+
+#[test]
+fn actual_symmetric_strps_cannot_supply_a_native_colpic_to_mixed_sbcol() {
+    let bad = without_suffix_sei(&gpm::symmetric_colpic());
+    let steps = preflight_three_layers(&bad);
+    let refs = &steps[2][2].batch.references[0];
+    assert_eq!(
+        refs.lists[0][0].source,
+        VvcReferenceSource::Picture { id: 2, poc: 0 }
+    );
+    assert_eq!(
+        refs.lists[1][0].source,
+        VvcReferenceSource::Picture { id: 5, poc: 2 }
+    );
+    assert_eq!(
+        steps[3][2].batch.references[0].collocated,
+        Some(VvcReferenceSource::Picture { id: 8, poc: 1 })
+    );
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for au in &bad[..2] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    let producer = decoder.decode(&bad[2]).unwrap();
+    let map = producer[2].as_ref().unwrap().block_map().unwrap();
+    assert_eq!(
+        map.at(32, 32).unwrap().motion,
+        InterMotion::Translational([direct_vector(0)(12, -12), direct_vector(2)(-12, 12)])
+    );
+    assert!(matches!(
+        failure(decoder.decode(&bad[3]), Some(2)),
+        DecodeError::Unsupported("mixed inter-layer subblock merge")
+    ));
+    for au in &without_suffix_sei(&gpm::same_side_smvd(true)) {
+        decoder.decode(au).unwrap();
     }
 }
 
