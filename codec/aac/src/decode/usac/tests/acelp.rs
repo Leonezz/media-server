@@ -428,11 +428,71 @@ fn stereo_transition_uses_each_reconstructed_channel_after_upmix() {
         ),
     ] {
         let mut d = decoder(&[clock, 0x10, 0x20]);
-        decode(&mut d, stereo);
-        let output = d.decode(pair(n, Start::Initial, true)).unwrap();
+        let mut plain = decoder(&[clock, 0x10, 0x20]);
+        assert_eq!(decode(&mut d, stereo), decode(&mut plain, stereo));
+        let switch = pair(n, Start::Initial, true);
+        let output = d.decode(switch.clone()).unwrap();
+        assert_eq!(output.pcm, plain.decode_pcm(switch).unwrap());
+        for (side, ch) in output.channels.iter().enumerate() {
+            let CoreEvidence::Acelp(ac) = &ch.core else {
+                panic!()
+            };
+            let AcelpInput::Overlap {
+                prior: Some(prior),
+                samples,
+            } = &ac.input
+            else {
+                panic!()
+            };
+            assert_eq!(prior.inputs_back, 1);
+            assert_eq!(samples.len(), n / 2);
+            assert_eq!(samples[0], output.pcm[side] * 32768.);
+        }
+        let next = pair(n, Start::Continued, true);
+        assert_eq!(
+            d.decode_pcm(next.clone()).unwrap(),
+            plain.decode(next).unwrap().pcm
+        );
         for (i, pair) in [0, n / 2 - 3, n / 2, n - 1].into_iter().zip(expected) {
             check(output.pcm[2 * i], pair[0]);
             check(output.pcm[2 * i + 1], pair[1]);
+        }
+    }
+}
+
+#[test]
+fn separate_windows_select_the_fac_length_per_channel_and_retry_atomically() {
+    // Independent CPE, no common window. Empty EightShort on the left,
+    // the OnlyLong spectrum of FIRST on the right.
+    let fd = &[0x85, 0x25, 0x0f, 0xea, 0x40, 0x08, 0x24, 0xf1, 0xb6];
+    let switch = |right| {
+        let mut w = MsbBitWriter::new();
+        w.write_bits(3, 7).unwrap();
+        channel(&mut w, 1024, Start::ShortFac, Some(0), true);
+        channel(&mut w, 1024, right, Some(0x7e49), true);
+        w.into_bytes()
+    };
+    let mut d = decoder(&[0x31, 0x10, 0x20]);
+    let mut plain = decoder(&[0x31, 0x10, 0x20]);
+    assert_eq!(decode(&mut d, fd), decode(&mut plain, fd));
+    assert!(matches!(
+        d.decode_pcm(switch(Start::ShortFac)),
+        Err(DecodeError::Syntax(_))
+    ));
+    let frame = d.decode(switch(Start::LongFac)).unwrap();
+    assert_eq!(frame.pcm, plain.decode_pcm(switch(Start::LongFac)).unwrap());
+    for (side, ch) in frame.channels.iter().enumerate() {
+        let CoreEvidence::Acelp(ac) = &ch.core else {
+            panic!()
+        };
+        let AcelpInput::Overlap { samples, .. } = &ac.input else {
+            panic!()
+        };
+        if side == 0 {
+            assert!(samples[..448].iter().all(|&x| x == 0.));
+            assert!(samples[448].abs() > 1.);
+        } else {
+            assert!(samples[0].abs() > 1.);
         }
     }
 }

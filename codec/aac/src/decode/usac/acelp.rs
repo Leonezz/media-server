@@ -125,6 +125,11 @@ pub(super) fn decode(
                 |fd| synthesis::fd_overlap(&fd.half, length),
             );
             if let Some(fac) = transition {
+                // The signal state must agree with the validated syntax
+                // history before mixing either length of correction.
+                if fac.short_fac_flag != short {
+                    return Err(DecodeError::Layout);
+                }
                 synthesis::add_fac(&mut overlap, &fac.fac_data, &first.lp_filter());
             }
             (
