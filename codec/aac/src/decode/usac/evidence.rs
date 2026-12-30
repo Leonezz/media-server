@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use super::{Channel, DecodeError, Decoder, IcsInfo, Overlap, acelp};
+use super::{Channel, DecodeError, Decoder, IcsInfo, Previous, acelp};
 use crate::decode::{SbrEvidence, WindowInput, WindowSpan, filterbank::Windowing};
 
 /// One outer access unit. Embedded pre-roll never emits a second frame.
@@ -79,13 +79,23 @@ pub struct FdEvidence {
     pub imdct: Vec<f32>,
     /// Full 2N windowed block, including the internal short-window overlaps.
     pub windowed: Vec<f32>,
-    /// Incoming N-sample tail. Empty at startup without pre-roll.
-    pub overlap: Vec<f32>,
-    /// Coded transform owners in the core overlap-add, before any QMF
-    /// filtering. These are not output sample ranges when SBR is present.
-    /// Earlier predictors, noise and window selectors can also affect a
-    /// term. The ranges are not a transitive bit dependency graph.
-    pub windows: Vec<WindowSpan>,
+    pub input: FdInput,
+}
+
+/// Only a pair of transform frames admits an ordinary overlap-add plot.
+pub enum FdInput {
+    Overlap {
+        /// Incoming N-sample tail. Empty at startup without pre-roll.
+        samples: Vec<f32>,
+        /// Direct owners before any QMF filtering. Noise and prediction
+        /// can also depend on earlier inputs.
+        windows: Vec<WindowSpan>,
+    },
+    Acelp {
+        prior: WindowInput,
+        /// The joined signal after draining the bass post-filter.
+        core_pcm: Vec<f32>,
+    },
 }
 
 impl Decoder {
@@ -135,19 +145,25 @@ impl Capture {
         });
     }
 
-    pub(super) fn record_fd(
-        &mut self,
-        channel: &Channel<'_>,
-        previous: Option<&Overlap>,
+    pub(super) fn fd_input(
+        &self,
+        previous: Previous<'_>,
         bits: &Range<usize>,
-        windowing: Windowing,
-        imdct: Vec<f32>,
         block: &[f32],
-    ) {
-        let n = channel.values.len();
+    ) -> FdInput {
+        let n = block.len();
         let prior_input = |bits: &Range<usize>| WindowInput {
             inputs_back: self.inputs_back,
             bits: bits.clone(),
+        };
+        let previous = match previous {
+            Previous::Acelp(s) => {
+                return FdInput::Acelp {
+                    prior: prior_input(&s.bits),
+                    core_pcm: block.to_vec(),
+                };
+            }
+            Previous::Fd(fd) => fd,
         };
         let current = WindowInput {
             inputs_back: 0,
@@ -175,6 +191,21 @@ impl Capture {
                 previous: Vec::new(),
             });
         }
+        FdInput::Overlap {
+            samples: previous.map_or_else(Vec::new, |p| p.fd_samples().collect()),
+            windows,
+        }
+    }
+
+    pub(super) fn record_fd(
+        &mut self,
+        channel: &Channel<'_>,
+        input: FdInput,
+        bits: &Range<usize>,
+        windowing: Windowing,
+        imdct: Vec<f32>,
+        windowed: Vec<f32>,
+    ) {
         self.channels.push(ChannelEvidence {
             bits: bits.clone(),
             core: CoreEvidence::Fd(FdEvidence {
@@ -188,9 +219,8 @@ impl Capture {
                     .collect(),
                 spectrum: channel.values.clone(),
                 imdct,
-                windowed: block.to_vec(),
-                overlap: previous.map_or_else(Vec::new, |p| p.fd_samples().collect()),
-                windows,
+                windowed,
+                input,
             }),
         });
     }

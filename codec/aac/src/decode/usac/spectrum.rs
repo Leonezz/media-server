@@ -1,14 +1,14 @@
 //! Frequency-domain reconstruction (ISO/IEC 23003-3:2020 §§7.1–4,
 //! 7.7–8). The parser has already deinterleaved and zero-extended each
 //! transform. Only scalefactors and noise are walked in group/band order.
-use super::DecodeError;
+use super::{DecodeError, Previous, WindowSequence, Windowing};
 use crate::{
     decode::{spectral::inverse_power, tns},
     mpeg4_configuration::audio_specific_config::sampling_frequency_index::KnownFrequencyIndex,
     transform::window_groups,
     usac_frame::{
-        BandTable, FdChannel, IcsInfo, NoiseFilling, Side, SpectralWindow, Spectrum, StereoTools,
-        TnsData, TnsPlacement,
+        BandTable, FacData, FdChannel, IcsInfo, NoiseFilling, Side, SpectralWindow, Spectrum,
+        StereoTools, TnsData, TnsPlacement,
     },
 };
 use std::ops::Range;
@@ -96,9 +96,11 @@ impl Bands {
 }
 
 pub(super) struct Channel<'a> {
+    pub previous: Previous<'a>,
     pub info: IcsInfo,
     pub global_gain: u8,
     pub quantized: &'a [SpectralWindow],
+    pub fac: Option<&'a FacData>,
     pub values: Vec<f32>,
     pub noise: Noise,
     bands: Bands,
@@ -106,12 +108,30 @@ pub(super) struct Channel<'a> {
 }
 
 impl<'a> Channel<'a> {
+    /// The same effective sequence selects the MDST kernel and IMDCT ramps.
+    pub(super) fn windowing(&self) -> Windowing {
+        let switched = match self.previous {
+            Previous::Acelp(_) => true,
+            Previous::Fd(previous) => previous.is_some_and(|p| {
+                matches!(
+                    p.info.window_sequence,
+                    WindowSequence::LongStart | WindowSequence::EightShort
+                )
+            }),
+        };
+        if switched && self.info.window_sequence == WindowSequence::LongStart {
+            Windowing::StopStart
+        } else {
+            Windowing::Standard(self.info.window_sequence)
+        }
+    }
+
     pub(super) fn new(
         table: BandTable,
         channel: &'a FdChannel,
         stereo: Option<&'a StereoTools>,
         side: Side,
-        previous: Option<Noise>,
+        previous: Previous<'a>,
         bit: usize,
     ) -> Result<Self, DecodeError> {
         let info = channel
@@ -133,9 +153,11 @@ impl<'a> Channel<'a> {
             info,
             global_gain: channel.global_gain,
             quantized: windows,
+            fac: channel.fac_data.as_ref(),
             values,
             bands: Bands::new(table, info.is_short()),
-            noise: previous.unwrap_or_else(|| Noise::initial(side)),
+            previous,
+            noise: previous.noise().unwrap_or_else(|| Noise::initial(side)),
             tns,
         };
         result.scale(channel);

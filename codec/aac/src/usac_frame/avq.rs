@@ -186,6 +186,12 @@ pub struct FacData {
 }
 
 impl FacData {
+    /// Tables 29 and 35. The FD window determines the transition
+    /// length in both directions, even when no correction is coded.
+    pub(crate) const fn length(core_samples: usize, short: bool) -> usize {
+        core_samples / if short { 16 } else { 8 }
+    }
+
     pub(super) fn read(
         b: &mut impl BitCursor,
         core_samples: usize,
@@ -207,8 +213,7 @@ impl FacData {
         short: bool,
     ) -> AACCodecResult<Vec<AvqIndex>> {
         let f = &Self::F;
-        // Tables 29 and 35. Both 768 and 1024 divide exactly.
-        let length = core_samples / if short { 16 } else { 8 };
+        let length = Self::length(core_samples, short);
         let mut code_book_indices = Vec::with_capacity(length / DIMENSION);
         for i in 0..length / DIMENSION {
             code_book_indices.push(b.scope_indexed(f.code_book_indices, i as u32, |b| {

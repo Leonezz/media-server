@@ -118,7 +118,10 @@ fn selected_measurements_match_pcm_across_window_switches_and_failures() {
             else {
                 panic!("expected one channel")
             };
-            assert_eq!(ch.overlap, prior);
+            let FdInput::Overlap { samples, windows } = &ch.input else {
+                panic!("expected transform overlap");
+            };
+            assert_eq!(*samples, prior);
             assert_eq!(ch.windowing == Windowing::StopStart, i == 3);
             if i == 3 {
                 assert_eq!(ch.info.window_sequence, WindowSequence::LongStart);
@@ -133,7 +136,7 @@ fn selected_measurements_match_pcm_across_window_switches_and_failures() {
                 _ => n,
             };
             let mut offset = 0;
-            for span in &ch.windows {
+            for span in windows {
                 assert_eq!(span.samples.start, offset);
                 assert_eq!(span.current[0].bits, *bits);
                 assert_eq!(span.current[0].inputs_back, 0);
@@ -153,12 +156,12 @@ fn selected_measurements_match_pcm_across_window_switches_and_failures() {
             if i == 1 {
                 assert_eq!(ch.quantized[..4], [0, 1, -3, 0]);
                 assert_eq!(*bits, 1..38);
-                assert_eq!(ch.windows[0].previous[0].bits, 1..47);
+                assert_eq!(windows[0].previous[0].bits, 1..47);
                 for j in 0..n {
                     let a = long(n, j, power([0, 1, -3, 0]));
                     let b = long(n, n + j, power([-13, 5, 0, 2]));
                     assert!((f64::from(ch.windowed[j]) - a).abs() < 1e-7);
-                    assert!((f64::from(ch.overlap[j]) - b).abs() < 1e-7);
+                    assert!((f64::from(samples[j]) - b).abs() < 1e-7);
                 }
             }
             prior = ch.windowed[n..].to_vec();

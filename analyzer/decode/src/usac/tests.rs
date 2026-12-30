@@ -931,6 +931,102 @@ fn a_short_fd_child_primes_the_short_acelp_correction() {
     );
 }
 
+fn returning_fd(w: &mut MsbBitWriter) {
+    // LONG_STOP with a nonzero FAC vector and gain 56.
+    w.write_bits(46, 0xa4c0824f1b7).unwrap();
+    w.write_bits(7, 56).unwrap();
+    w.write_bits(10, 0b10_00000000).unwrap();
+    w.write_bits(15, 0).unwrap();
+}
+
+#[test]
+fn a_single_returning_channel_does_not_describe_the_whole_frame() {
+    // Explicit front left and right positions, with two single-channel elements.
+    let asc = &[0xf9, 0x4c, 0x46, 0x20, 0x10, 0x02, 0x20, 0];
+    let mut first = MsbBitWriter::new();
+    first.write_bit(true);
+    zero_acelp(&mut first, AcelpStart::Initial);
+    zero_acelp(&mut first, AcelpStart::Initial);
+    let mut second = MsbBitWriter::new();
+    second.write_bit(true);
+    returning_fd(&mut second);
+    zero_acelp(&mut second, AcelpStart::Continued);
+    let session = file(&[(asc, &[&first.into_vec(), &second.into_vec()])]);
+    let audio = UsacDecoder::default()
+        .decode_audio(&session, FrameId(2))
+        .unwrap();
+    let probe = audio.probe.unwrap();
+    assert_eq!(
+        probe.synthesis.unwrap().transform,
+        "Mixed core synthesis including ACELP to inverse MDCT transitions"
+    );
+    assert!(probe.windows.is_empty());
+    assert_eq!(
+        probe.regions[0].series.last().unwrap().label,
+        "Transition core PCM"
+    );
+}
+
+#[test]
+fn switching_back_to_fd_recovers_speech_from_a_packet_or_a_physical_child() {
+    let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
+    let packet = |children: &[&[u8]]| {
+        let mut w = roll_header(children);
+        returning_fd(&mut w);
+        w.into_vec()
+    };
+    let speech = acelp_with_roll(None, false);
+    let change = packet(&[]);
+    let entry = packet(&[&speech]);
+    let cold = file(&[(asc, &[&change])]);
+    let first = cold.frame(FrameId(1)).unwrap();
+    // The decoder supports this tool, but a standalone FAC still needs
+    // speech history. Do not turn that into an unsupported codec.
+    assert!(!first.is_corrupted && record_preview_compatible(&cold, first));
+    let DecodeError::DecoderFailed(failure) = UsacDecoder::default()
+        .decode_audio(&cold, FrameId(1))
+        .unwrap_err()
+    else {
+        panic!("expected missing speech history")
+    };
+    assert!(matches!(
+        find_source::<codec_aac::decode::usac::DecodeError>(&failure),
+        Some(codec_aac::decode::usac::DecodeError::MissingHistory { bit: 2 })
+    ));
+    let view = crate::audio::expanded_unit(&cold, FrameId(1));
+    assert!(view.error_message.is_none());
+    assert!(view.tree.find_by_path("fac_data.fac_gain").is_some());
+    let plain = file(&[(asc, &[&speech, &change, ROLL_FIRST])]);
+    let embedded = file(&[(asc, &[&entry, ROLL_FIRST])]);
+    assert_eq!(
+        embedded.mp4_usac_pre_roll(FrameId(1)),
+        Some(Mp4UsacPreRoll::Restart)
+    );
+    let mut results = Vec::new();
+    for (s, id, offset) in [(&plain, FrameId(2), 0), (&embedded, FrameId(1), 35)] {
+        assert!(record_preview_compatible(s, s.frame(id).unwrap()));
+        let mut d = UsacDecoder::default();
+        let current = d.decode_audio(s, id).unwrap();
+        let probe = current.probe.unwrap();
+        assert!(probe.windows.is_empty());
+        let core = &probe.regions[0];
+        let [own, prior] = core.sources.as_slice() else {
+            panic!()
+        };
+        assert_eq!(own.frame_id, id);
+        assert_eq!(prior.frame_id, FrameId(1));
+        let start = s.frame(prior.frame_id).unwrap().payload_range.start as u64 * 8 + offset;
+        assert_eq!(prior.bits, start + 2..start + 635);
+        let series = core.series.last().unwrap();
+        assert_eq!(series.label, "Transition core PCM");
+        assert_eq!(series.values, current.samples);
+        let next = d.decode_audio(s, FrameId(id.0 + 1)).unwrap();
+        assert!(!next.probe.unwrap().windows.is_empty());
+        results.push((current.samples, next.samples));
+    }
+    assert_eq!(results[0], results[1]);
+}
+
 #[test]
 fn acelp_switch_uses_live_fd_until_it_must_restart_inside_pre_roll() {
     let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
@@ -938,12 +1034,13 @@ fn acelp_switch_uses_live_fd_until_it_must_restart_inside_pre_roll() {
     let next = acelp_with_roll(None, true);
     let entry = acelp_with_roll(Some(EMPTY), false);
     let back = file(&[(asc, &[ROLL_FIRST, &first, ROLL_FIRST])]);
-    assert!(record_preview_compatible(
-        &back,
-        back.frame(FrameId(2)).unwrap()
-    ));
-    let stop = back.frame(FrameId(3)).unwrap();
-    assert!(!stop.is_corrupted && !record_preview_compatible(&back, stop));
+    for id in [FrameId(2), FrameId(3)] {
+        assert!(record_preview_compatible(&back, back.frame(id).unwrap()));
+    }
+    let resumed = UsacDecoder::default()
+        .decode_audio(&back, FrameId(3))
+        .unwrap();
+    assert!(resumed.probe.unwrap().windows.is_empty());
     let live = file(&[(asc, &[ROLL_FIRST, &entry, &next])]);
     let restart = file(&[(asc, &[&[0xc0], &entry, &next])]);
     let mut cursor = UsacDecoder::default();
@@ -1000,22 +1097,29 @@ const CONVENTIONAL_FD: &[u8] = &[
 ];
 
 #[test]
-fn conventional_sbr_keeps_the_fd_predecessor_of_the_current_acelp_input() {
+fn conventional_sbr_keeps_the_predecessor_across_both_switches() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
-    let mut w = MsbBitWriter::new();
-    w.write_bit(true);
-    zero_acelp(&mut w, AcelpStart::Initial);
-    w.write_bytes(&[0x82, 0, 1, 0x91, 0xd0, 5, 0xd9, 0x48, 1])
-        .unwrap();
-    let s = file(&[(asc, &[CONVENTIONAL_FD, &w.into_vec()])]);
-    let data = UsacDecoder::default().decode_audio(&s, FrameId(2)).unwrap();
-    let probe = data.probe.unwrap();
-    let sources = &probe.regions.last().unwrap().sources;
-    assert_eq!(sources.len(), 3);
-    assert_eq!(sources[0].frame_id, FrameId(2));
-    assert_eq!(sources[1].frame_id, FrameId(1));
-    assert_eq!(sources[1].bits, probe.regions[0].sources[1].bits);
-    assert_eq!(sources[2].bits, probe.regions[1].sources[0].bits);
+    let packet = |core: fn(&mut MsbBitWriter)| {
+        let mut w = MsbBitWriter::new();
+        w.write_bit(true);
+        core(&mut w);
+        w.write_bytes(&[0x82, 0, 1, 0x91, 0xd0, 5, 0xd9, 0x48, 1])
+            .unwrap();
+        w.into_vec()
+    };
+    let speech = packet(|w| zero_acelp(w, AcelpStart::Initial));
+    let back = packet(returning_fd);
+    let s = file(&[(asc, &[CONVENTIONAL_FD, &speech, &back])]);
+    for id in [FrameId(2), FrameId(3)] {
+        let data = UsacDecoder::default().decode_audio(&s, id).unwrap();
+        let probe = data.probe.unwrap();
+        let sources = &probe.regions.last().unwrap().sources;
+        assert_eq!(sources.len(), 3);
+        assert_eq!(sources[0].frame_id, id);
+        assert_eq!(sources[1].frame_id, FrameId(id.0 - 1));
+        assert_eq!(sources[1].bits, probe.regions[0].sources[1].bits);
+        assert_eq!(sources[2].bits, probe.regions[1].sources[0].bits);
+    }
 }
 
 const HARMONIC_FD: &[u8] = &[
@@ -1025,18 +1129,27 @@ const HARMONIC_FD: &[u8] = &[
 #[test]
 fn harmonic_acelp_maps_a_delayed_predictor_once() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20];
-    let [first, next] = [AcelpStart::Initial, AcelpStart::Continued].map(|start| {
-        let mut w = MsbBitWriter::new();
-        w.write_bit(true);
-        zero_acelp(&mut w, start);
-        // Same harmonic eSBR payload as the FD fixture below.
-        w.write_bit(true);
-        w.write_bytes(&[0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0])
-            .unwrap();
-        w.write_bits(2, 1).unwrap();
-        w.into_vec()
-    });
-    for (initial, current) in [(&first[..], &next), (HARMONIC_FD, &first)] {
+    let [first, next, back] =
+        [Some(AcelpStart::Initial), Some(AcelpStart::Continued), None].map(|start| {
+            let mut w = MsbBitWriter::new();
+            w.write_bit(true);
+            if let Some(start) = start {
+                zero_acelp(&mut w, start);
+            } else {
+                returning_fd(&mut w);
+            }
+            // Same harmonic extension as HARMONIC_FD.
+            w.write_bit(true);
+            w.write_bytes(&[0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0])
+                .unwrap();
+            w.write_bits(2, 1).unwrap();
+            w.into_vec()
+        });
+    for (initial, current) in [
+        (&first[..], &next),
+        (HARMONIC_FD, &first),
+        (&first[..], &back),
+    ] {
         let s = file(&[(asc, &[initial, current])]);
         let mut cursor = UsacDecoder::default();
         for (id, count) in [(FrameId(1), 2), (FrameId(2), 3)] {

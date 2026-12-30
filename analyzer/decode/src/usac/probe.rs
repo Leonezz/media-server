@@ -8,7 +8,7 @@ use codec_aac::{
         LowBandInput, SbrEvidence, WindowInput,
         usac::{
             AcelpEvidence, AcelpInput, ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence,
-            Windowing,
+            FdInput, Windowing,
         },
     },
     mpeg4_configuration::{sbr_header::SbrPatches, usac_specific_config::UsacConfig},
@@ -56,9 +56,16 @@ fn qmf_sources(
         };
         (input, core)
     });
+    let predecessor = match &ch.core {
+        CoreEvidence::Acelp(ac) => ac.input.previous(),
+        CoreEvidence::Fd(FdEvidence {
+            input: FdInput::Acelp { prior, .. },
+            ..
+        }) => Some(prior),
+        CoreEvidence::Fd(_) => None,
+    };
     if (timing.is_none() || matches!(packet.patches, SbrPatches::Harmonic { .. }))
-        && let CoreEvidence::Acelp(ac) = &ch.core
-        && let Some(previous) = ac.input.previous()
+        && let Some(previous) = predecessor
         && !sources.contains(previous)
     {
         sources.push(previous.clone());
@@ -87,11 +94,6 @@ fn fd_measurements(region: &mut AudioRegion, ch: FdEvidence) {
         plot("Inverse MDCT", "Transform output", "amplitude", ch.imdct),
         plot("Windowed block", "Window position", "FS", ch.windowed),
     ];
-    if !ch.overlap.is_empty() {
-        region
-            .series
-            .push(plot("Prior overlap", "Core sample", "FS", ch.overlap));
-    }
     region.fields = vec![
         ("Window sequence", format!("{:?}", ch.info.window_sequence)),
         ("Window shape", format!("{:?}", ch.info.window_shape)),
@@ -100,6 +102,29 @@ fn fd_measurements(region: &mut AudioRegion, ch: FdEvidence) {
         ("Global gain", ch.global_gain.to_string()),
     ];
 
+    match ch.input {
+        FdInput::Overlap { samples, .. } if !samples.is_empty() => {
+            region
+                .series
+                .push(plot("Prior overlap", "Core sample", "FS", samples));
+        }
+        FdInput::Acelp { prior, core_pcm } => {
+            region.fields.push(("Previous core", "ACELP".into()));
+            region.fields.push((
+                "Filter history",
+                if prior.inputs_back == 0 {
+                    "Embedded pre-roll"
+                } else {
+                    "Previous access unit"
+                }
+                .into(),
+            ));
+            region
+                .series
+                .push(plot("Transition core PCM", "Core sample", "FS", core_pcm));
+        }
+        FdInput::Overlap { .. } => {}
+    }
     if ch.windowing == Windowing::StopStart {
         region.fields.push(("Effective window", "StopStart".into()));
     }
@@ -172,6 +197,7 @@ pub(super) fn build(
         return Err(AudioIssue::InvalidUnit);
     }
     let mut acelp_channels = 0;
+    let mut transitions = 0;
     let mut packets = sbr.iter();
     let mut inputs = Vec::new();
     let mut regions = Vec::with_capacity(channels.len());
@@ -213,15 +239,28 @@ pub(super) fn build(
                 if fd.spectrum.len() != core_samples {
                     return Err(AudioIssue::InvalidUnit);
                 }
-                if !extended {
-                    append_windows(
-                        &mut windows,
-                        access,
-                        channel,
-                        &fd.windowed,
-                        &fd.overlap,
-                        std::mem::take(&mut fd.windows),
-                    )?;
+                match &mut fd.input {
+                    FdInput::Overlap {
+                        samples,
+                        windows: spans,
+                    } if !extended => {
+                        append_windows(
+                            &mut windows,
+                            access,
+                            channel,
+                            &fd.windowed,
+                            samples,
+                            std::mem::take(spans),
+                        )?;
+                    }
+                    FdInput::Acelp { prior, core_pcm } => {
+                        if lfe || core_pcm.len() != core_samples {
+                            return Err(AudioIssue::InvalidUnit);
+                        }
+                        transitions += 1;
+                        region.sources.extend(input_origins(access, prior.clone())?);
+                    }
+                    FdInput::Overlap { .. } => {}
                 }
                 fd_measurements(&mut region, fd);
             }
@@ -256,7 +295,7 @@ pub(super) fn build(
         fields.push(("Core samples", core_samples.to_string()));
         fields.push(("Output samples", n.to_string()));
         fields.push(("Sampling rate", format!("{rate} Hz")));
-        if acelp_channels > 0 {
+        if acelp_channels + transitions > 0 {
             AudioSynthesis {
                 transform: "Core synthesis including ACELP, spectral band replication and QMF synthesis",
                 history: "The delayed ACELP core uses prior excitation and filter memory. QMF sources identify the selected low bands and extension controls. Predictors and filter state can span earlier access units.",
@@ -271,6 +310,16 @@ pub(super) fn build(
                 transform: "Inverse MDCT, overlap-add and QMF upsampling",
                 history: "Core overlap and QMF filter state can span earlier inputs or embedded pre-roll. Each LFE output uses the current core without high-band replication.",
             }
+        }
+    } else if transitions > 0 && transitions < layout.len() {
+        AudioSynthesis {
+            transform: "Mixed core synthesis including ACELP to inverse MDCT transitions",
+            history: "Switching channels join delayed speech to the current transform. Other channels retain their own excitation or overlap history. Sources identify each channel's inputs.",
+        }
+    } else if transitions > 0 {
+        AudioSynthesis {
+            transform: "ACELP to inverse MDCT transition and bass post-filter",
+            history: "The previous ACELP signal supplies the delayed half-frame and prediction memory. The transition uses the current spectrum and any aliasing correction. The joined signal is measured after filtering.",
         }
     } else if acelp_channels > 0 {
         AudioSynthesis {

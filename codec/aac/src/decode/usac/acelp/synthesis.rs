@@ -1,4 +1,4 @@
-//! Prediction, de-emphasis and the transition into ACELP. Samples stay
+//! Prediction, de-emphasis and transitions between FD and ACELP. Samples stay
 //! in signed 16-bit units until the core frame leaves the post-filter.
 use super::{ORDER, SAMPLES};
 use crate::{
@@ -45,18 +45,50 @@ impl Synthesis {
             .collect()
     }
 
+    fn sample(&mut self, filter: &LpCoefficients, excitation: f32) -> f32 {
+        let sample = f64::from(excitation) - self.prediction(filter);
+        self.remember(sample);
+        self.last = sample + EMPHASIS * self.last;
+        self.last as f32
+    }
+
     pub(super) fn render(
         &mut self,
         filter: &LpCoefficients,
         excitation: &[f32; SAMPLES],
         output: &mut Vec<f32>,
     ) {
-        for &value in excitation {
-            let sample = f64::from(value) - self.prediction(filter);
-            self.remember(sample);
-            self.last = sample + EMPHASIS * self.last;
-            output.push(self.last as f32);
+        output.extend(excitation.iter().map(|&x| self.sample(filter, x)));
+    }
+
+    // §7.16.3. Fold the end of the previous speech signal and the
+    // zero-input response into the rising half of the transition.
+    pub(super) fn fade_out(&self, filter: &LpCoefficients, past: &[f32], next: &mut [f32]) {
+        let mut prediction = self.clone();
+        let length = next.len();
+        for (i, (x, &delayed)) in next.iter_mut().zip(past.iter().rev()).enumerate() {
+            let rising = filterbank::sine_slope(2 * length, length + i);
+            let falling = filterbank::sine_slope(2 * length, length - 1 - i);
+            *x +=
+                prediction.sample(filter, 0.) * (1. - rising * rising) + delayed * rising * falling;
         }
+    }
+}
+
+/// §7.16.3. The left slope for a speech predecessor is a sine of
+/// length 2L. The second short transform starts just after this ramp.
+pub(in super::super) fn window(imdct: &[f32], block: &mut [f32], short: bool) {
+    let n = block.len();
+    let length = FacData::length(n, short);
+    let (past, next) = block.split_at_mut(n / 2);
+    past.fill(0.);
+    if short {
+        next[..length].copy_from_slice(&imdct[length..2 * length]);
+    } else {
+        next.copy_from_slice(&imdct[n / 2..n]);
+    }
+    for (i, v) in next[..length].iter_mut().enumerate() {
+        *v *= filterbank::sine_slope(2 * length, length + i);
     }
 }
 
@@ -76,9 +108,9 @@ pub(super) fn fd_overlap(half: &[f32], length: usize) -> Vec<f32> {
     result
 }
 
-/// §7.16.3. Only the final FAC-length suffix precedes the first ACELP
-/// sample. FAC has its own weighted filter and starts with zero memory.
-pub(super) fn add_fac(overlap: &mut [f32], fac: &FacData, filter: &LpCoefficients) {
+/// §7.16.3. Both directions use zero initial memory. When going back
+/// to FD the filter continues for a second FAC length with no excitation.
+pub(super) fn add_fac(output: &mut [f32], fac: &FacData, filter: &LpCoefficients) {
     const WEIGHT: f64 = 0.92;
     const GAIN_DIVISOR: f64 = 28.;
     let spectrum: Vec<_> = fac
@@ -92,9 +124,12 @@ pub(super) fn add_fac(overlap: &mut [f32], fac: &FacData, filter: &LpCoefficient
     let taps = std::array::from_fn::<_, ORDER, _>(|i| {
         filter.coefficients()[i + 1] * WEIGHT.powi((i + 1) as i32)
     });
-    let start = overlap.len() - residual.len();
+    debug_assert!(output.len() == residual.len() || output.len() == 2 * residual.len());
     let mut past = [0.; ORDER];
-    for (dest, value) in overlap[start..].iter_mut().zip(residual) {
+    for (dest, value) in output
+        .iter_mut()
+        .zip(residual.into_iter().chain(std::iter::repeat(0.)))
+    {
         let predicted: f64 = taps.iter().zip(&past).map(|(a, y)| a * y).sum();
         let sample = gain * f64::from(value) - predicted;
         past.copy_within(..ORDER - 1, 1);

@@ -4,13 +4,15 @@ mod bass;
 mod excitation;
 mod synthesis;
 
+pub(super) use synthesis::window;
+
 use std::ops::Range;
 
-use super::{AcelpInput, DecodeError, Overlap, UsacConfig, filterbank};
+use super::{AcelpInput, DecodeError, Noise, Previous, UsacConfig, filterbank};
 use crate::decode::WindowInput;
 use crate::usac_frame::{
-    AcelpFrame, CoreMode, LineSpectrum, LpcBoundary, LpcSet, LpdCoding, LpdPrefix, LpdTail,
-    PitchLag,
+    AcelpFrame, CoreMode, FacData, LineSpectrum, LpCoefficients, LpcBoundary, LpcSet, LpdCoding,
+    LpdPrefix, LpdTail, PitchLag,
 };
 use bass::BassFilter;
 use excitation::Excitation;
@@ -23,16 +25,12 @@ const ORDER: usize = LineSpectrum::ORDER;
 pub(super) struct State {
     pub bits: Range<usize>,
     last: LineSpectrum,
+    // The most recent subframe and the LPC4 boundary use distinct filters.
+    fac_filter: LpCoefficients,
+    pub fd_noise: Option<Noise>,
     excitation: Excitation,
     synthesis: Synthesis,
     bass: BassFilter,
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum Previous<'a> {
-    /// No previous transform at stream start.
-    Fd(Option<&'a Overlap>),
-    Acelp(&'a State),
 }
 
 impl Previous<'_> {
@@ -58,12 +56,40 @@ pub(super) struct Measurements {
 }
 
 impl State {
-    fn initial(bits: Range<usize>, first: LineSpectrum, overlap: &[f32]) -> Self {
+    /// Join the delayed speech signal to the already windowed FD
+    /// contribution. Keep the complete correction before post-filtering.
+    pub(super) fn finish(&self, block: &mut [f32], short: bool, fac: Option<&FacData>) {
+        let length = FacData::length(block.len(), short);
+        let (past, next) = block.split_at_mut(block.len() / 2);
+        past.copy_from_slice(self.bass.pending());
+        for v in next.iter_mut() {
+            *v *= filterbank::PCM_SCALE as f32;
+        }
+        self.synthesis
+            .fade_out(&self.last.lp_filter(), past, &mut next[..length]);
+        if let Some(fac) = fac {
+            synthesis::add_fac(&mut next[..2 * length], fac, &self.fac_filter);
+        }
+        self.bass.finish(block, short);
+        for v in block {
+            *v /= filterbank::PCM_SCALE as f32;
+        }
+    }
+
+    fn initial(
+        bits: Range<usize>,
+        first: LineSpectrum,
+        overlap: &[f32],
+        fd_noise: Option<Noise>,
+    ) -> Self {
         let mut synthesis = Synthesis::default();
-        let residual = synthesis.prime(overlap, &first.lp_filter());
+        let fac_filter = first.lp_filter();
+        let residual = synthesis.prime(overlap, &fac_filter);
         Self {
             bits,
             last: first,
+            fac_filter,
+            fd_noise,
             excitation: Excitation::new(&residual),
             synthesis,
             bass: BassFilter::new(overlap),
@@ -119,7 +145,7 @@ pub(super) fn decode(
         ),
         (CoreMode::FrequencyDomain, Previous::Fd(fd)) => {
             let short = fd.is_some_and(|fd| fd.info.is_short());
-            let length = n / if short { 16 } else { 8 };
+            let length = FacData::length(n, short);
             let mut overlap = fd.map_or_else(
                 || vec![0.; n / 2],
                 |fd| synthesis::fd_overlap(&fd.half, length),
@@ -130,10 +156,16 @@ pub(super) fn decode(
                 if fac.short_fac_flag != short {
                     return Err(DecodeError::Layout);
                 }
-                synthesis::add_fac(&mut overlap, &fac.fac_data, &first.lp_filter());
+                let start = overlap.len() - length;
+                synthesis::add_fac(&mut overlap[start..], &fac.fac_data, &first.lp_filter());
             }
             (
-                Box::new(State::initial(bits.clone(), first, &overlap)),
+                Box::new(State::initial(
+                    bits.clone(),
+                    first,
+                    &overlap,
+                    fd.map(|fd| fd.noise),
+                )),
                 length.div_ceil(SAMPLES),
                 inputs_back.map(|back| AcelpInput::Overlap {
                     prior: fd.map(|fd| source(&fd.bits, back)),
@@ -172,6 +204,7 @@ pub(super) fn decode(
                 .ok_or(DecodeError::Layout)?;
             let contribution = state.excitation.generate(sf, lag, &innovation, stable);
             pitch.push(lag.rounded_samples().min(max_lag));
+            state.fac_filter = filter;
             state
                 .synthesis
                 .render(&filter, &contribution.enhanced, &mut samples);

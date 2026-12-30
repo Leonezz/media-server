@@ -497,6 +497,205 @@ fn separate_windows_select_the_fac_length_per_channel_and_retry_atomically() {
     }
 }
 
+// LONG_STOP shares the same bit pattern at both lengths after byte
+// alignment. The eight short spectra were coded with libxaac's arithmetic
+// encoder. Every transform has a nonzero first pair (w + 1, w - 8).
+const STOP: &[u8] = &[0x94, 0x98, 0x10, 0x49, 0xe3, 0x6c];
+const STOP_FAC: &[u8] = &[0x94, 0x98, 0x10, 0x49, 0xe3, 0x6e, 0xe2, 0, 0, 0];
+const SHORT: &[u8] = &[
+    0x92, 0x90, 0x7b, 0xc0, 0x46, 0xc6, 0x40, 0xf2, 0x14, 0x95, 9, 0x5b, 0x9d, 0x9c, 0xed, 0x6c,
+    0x67, 0x20,
+];
+const SHORT_FAC: &[u8] = &[
+    0x92, 0x90, 0x7b, 0xc0, 0x46, 0xc6, 0x40, 0xf2, 0x14, 0x95, 9, 0x5b, 0x9d, 0x9c, 0xed, 0x6c,
+    0x67, 0x2b, 0x88, 0, 0,
+];
+
+#[test]
+fn returning_to_fd_drains_the_delayed_half_frame_and_preserves_the_next_overlap() {
+    // FDK AAC 2.0.3 checkpoints before, inside and after the transition.
+    for (n, packet, expected) in [
+        (768, STOP, [66, 29, 35, 67, 1106, 1115, 1152, 2207]),
+        (768, STOP_FAC, [66, -55, 738, 1024, 1075, 1096, 1122, 2207]),
+        (768, SHORT, [66, 0, -12, -88, -525, -497, -356, 73]),
+        (768, SHORT_FAC, [66, -82, 703, 617, -330, -303, -274, 73]),
+        (1024, STOP, [66, 17, 19, 33, 837, 843, 866, 1655]),
+        (1024, STOP_FAC, [66, -113, 667, 965, 822, 838, 868, 1655]),
+        (1024, SHORT, [66, -6, -12, -52, -391, -376, -298, 53]),
+        (1024, SHORT_FAC, [66, -198, 570, 639, -236, -234, -256, 53]),
+    ] {
+        let config = &[if n == 768 { 0x30 } else { 0x31 }, 8, 0];
+        let mut d = decoder(config);
+        let mut plain = decoder(config);
+        for start in [Start::Initial, Start::Continued, Start::Continued] {
+            let au = mono(n, start);
+            assert_eq!(
+                d.decode_pcm(au.clone()).unwrap(),
+                plain.decode_pcm(au).unwrap()
+            );
+        }
+        assert!(
+            d.decode_pcm(Bytes::from_static(&packet[..packet.len() - 1]))
+                .is_err()
+        );
+        let out = d.decode(Bytes::from_static(packet)).unwrap();
+        assert_eq!(out.pcm, decode(&mut plain, packet));
+        let evidence = fd_evidence(&out.channels[0]);
+        let FdInput::Acelp { prior, core_pcm } = &evidence.input else {
+            panic!()
+        };
+        assert_eq!(prior.inputs_back, 1);
+        assert_eq!(*core_pcm, out.pcm);
+        let h = n / 2;
+        let l = n / if evidence.info.is_short() { 16 } else { 8 };
+        assert!(evidence.windowed[..h].iter().all(|&x| x == 0.));
+        for (i, v) in [0, h - 1, h, h + 3, h + l - 1, h + l, h + l + 4, n - 1]
+            .into_iter()
+            .zip(expected)
+        {
+            check(out.pcm[i], v);
+        }
+        let next = if evidence.info.is_short() {
+            STOP
+        } else {
+            FIRST
+        };
+        let out = d.decode(Bytes::from_static(next)).unwrap();
+        assert_eq!(out.pcm, decode(&mut plain, next));
+        assert!(matches!(
+            fd_evidence(&out.channels[0]).input,
+            FdInput::Overlap { .. }
+        ));
+        if evidence.info.is_short() {
+            let points = if n == 768 {
+                [60, -125, -351]
+            } else {
+                [46, -53, -12]
+            };
+            for (i, v) in [0, 11, 120].into_iter().zip(points) {
+                check(out.pcm[i], v);
+            }
+        }
+    }
+}
+
+#[test]
+fn returning_fac_uses_the_subframe_filter_not_the_terminal_prediction() {
+    let mut d = decoder(SCE);
+    d.decode_pcm(mono(1024, Start::Initial)).unwrap();
+    d.decode_pcm(mono(1024, Start::Continued)).unwrap();
+    let mut last = mono(1024, Start::Continued).to_vec();
+    // Absolute LPC4 address occupies bits 589..597. Vary only its
+    // low five bits, so the last interpolation differs from LPC4.
+    last[74] |= 20 << 3;
+    d.decode_pcm(last.into()).unwrap();
+    let out = decode(&mut d, STOP_FAC);
+    // libxaac 2fbadd5's encoder and decoder both weight the last
+    // interpolated subframe filter for the correction.
+    for (i, v) in (534..=539).zip([17, -340, -649, -909, -1114, -1255]) {
+        check(out[i], v);
+    }
+}
+
+#[test]
+fn each_side_of_the_pair_returns_with_its_own_duration() {
+    // Left short, right long. Gain 56, one nonzero vector on each side.
+    for (n, clock, packet, expected) in [
+        (
+            768,
+            0x30,
+            &[
+                0x85, 0x25, 0x0f, 0xf7, 0x10, 0, 0x29, 0x30, 0x20, 0x93, 0xc6, 0xdd, 0xc4, 0, 0, 0,
+            ][..],
+            [
+                [337, 204],
+                [3, 50],
+                [796, 823],
+                [722, 1154],
+                [0, 881],
+                [0, 2207],
+            ],
+        ),
+        (
+            1024,
+            0x31,
+            &[
+                0x85, 0x25, 0x0f, 0xf7, 0x10, 0, 0x0a, 0x4c, 0x08, 0x24, 0xf1, 0xb7, 0x71, 0, 0, 0,
+            ][..],
+            [
+                [339, 190],
+                [7, -6],
+                [803, 766],
+                [921, 1155],
+                [-1, 657],
+                [0, 1655],
+            ],
+        ),
+    ] {
+        let mut d = decoder(&[clock, 0x10, 0x20]);
+        d.decode_pcm(pair(n, Start::Initial, true)).unwrap();
+        let out = d.decode(Bytes::from_static(packet)).unwrap();
+        let h = n / 2;
+        for (i, [l, r]) in [0, h - 1, h, h + 3, h + 70, n - 1]
+            .into_iter()
+            .zip(expected)
+        {
+            check(out.pcm[2 * i], l);
+            check(out.pcm[2 * i + 1], r);
+        }
+        for (side, ch) in out.channels.iter().enumerate() {
+            let fd = fd_evidence(ch);
+            assert_eq!(fd.info.is_short(), side == 0);
+            let FdInput::Acelp { core_pcm, .. } = &fd.input else {
+                panic!()
+            };
+            assert!(core_pcm.iter().eq(out.pcm[side..].iter().step_by(2)));
+        }
+    }
+}
+
+#[test]
+fn fd_corrections_require_speech_history_even_on_the_right_side_only() {
+    // Both FD transforms are independent, but only the right one carries FAC.
+    let right_only = &[
+        0x85, 0x26, 0x04, 0x12, 0x78, 0xdb, 0x52, 0x60, 0x41, 0x27, 0x8d, 0xbb, 0x88, 0, 0, 0,
+    ][..];
+    for (config, bytes) in [
+        (SCE, STOP_FAC),
+        (SCE, SHORT_FAC),
+        (&[0x31, 0x10, 0x20][..], right_only),
+    ] {
+        let mut d = decoder(config);
+        let au = Bytes::from_static(bytes);
+        let frame =
+            UsacFrame::decode_with_exact(au.clone(), FrameContext::new(d.config())).unwrap();
+        assert_eq!(
+            frame.synthesis_entry(d.config()),
+            Ok(SynthesisEntry::Dependent)
+        );
+        assert!(matches!(
+            d.decode_pcm(au),
+            Err(DecodeError::MissingHistory { bit: 1 })
+        ));
+    }
+}
+
+#[test]
+fn syntax_only_speech_outside_the_supported_clock_cannot_prime_fd() {
+    let d = decoder(MONO);
+    let cold = FrameContext::new(d.config());
+    let speech = UsacFrame::decode_with_exact(mono(1024, Start::Initial), cold).unwrap();
+    let context = cold.with_previous(&speech);
+    let fd = UsacFrame::decode_with_exact(Bytes::from_static(STOP), context).unwrap();
+    assert!(matches!(
+        fd.synthesis_priming(context),
+        Err(SynthesisLimit::Unsupported {
+            bit: 1,
+            tool: UnsupportedTool::AcelpRate
+        })
+    ));
+}
+
 #[test]
 fn entropy_reset_does_not_replace_excitation_or_short_window_history() {
     let mut d = decoder(SCE);
@@ -522,13 +721,6 @@ fn entropy_reset_does_not_replace_excitation_or_short_window_history() {
         }))
     ));
     d.decode_pcm(start).unwrap();
-    assert!(matches!(
-        d.decode_pcm(Bytes::from_static(FIRST)),
-        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
-            tool: UnsupportedTool::CoreTransition,
-            ..
-        }))
-    ));
     d.decode_pcm(continued.clone()).unwrap();
     d.reset();
     assert!(matches!(

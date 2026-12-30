@@ -50,17 +50,51 @@ impl BassFilter {
         self.signal.extend_from_slice(input);
         self.lags
             .extend(pitch.iter().map(|&lag| enabled.then_some(lag)));
-        let mut pcm = Vec::with_capacity(input.len());
-        for (i, &lag) in self.lags[..pitch.len()].iter().enumerate() {
-            let at = PitchLag::MAX_WHOLE + i * SAMPLES;
-            let residual = lag.map_or([0.; SAMPLES], |lag| difference(&self.signal, at, lag));
-            let delayed = &self.signal[at - SAMPLES..at];
-            subtract_low_band(&mut self.noise, &residual, delayed, &mut pcm);
-        }
+        let pcm = filter(
+            &self.signal,
+            &mut self.noise,
+            self.lags[..pitch.len()].iter().copied(),
+        );
         self.signal.drain(..input.len());
         self.lags.drain(..pitch.len());
         pcm
     }
+
+    pub(super) fn pending(&self) -> &[f32] {
+        &self.signal[PitchLag::MAX_WHOLE - SAMPLES..]
+    }
+
+    /// §7.17. The FD frame consumes the remaining half-frame of speech.
+    /// Reuse the last lag over the switch, then drain the low-pass memory.
+    pub(super) fn finish(&self, block: &mut [f32], short: bool) {
+        let tail = self.lags.last().copied().flatten();
+        let continued = if short { 1 } else { 2 };
+        let lags = self
+            .lags
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n(tail, continued))
+            .chain([None; 2]);
+        let mut signal = self.signal.clone();
+        signal.extend_from_slice(&block[self.pending().len()..]);
+        let mut noise = self.noise;
+        let filtered = filter(&signal, &mut noise, lags);
+        block[..filtered.len()].copy_from_slice(&filtered);
+    }
+}
+
+fn filter(
+    signal: &[f32],
+    memory: &mut [f32; MEMORY],
+    lags: impl Iterator<Item = Option<usize>>,
+) -> Vec<f32> {
+    let mut pcm = Vec::with_capacity(lags.size_hint().0 * SAMPLES);
+    for (i, lag) in lags.enumerate() {
+        let at = PitchLag::MAX_WHOLE + i * SAMPLES;
+        let residual = lag.map_or([0.; SAMPLES], |lag| difference(signal, at, lag));
+        subtract_low_band(memory, &residual, &signal[at - SAMPLES..at], &mut pcm);
+    }
+    pcm
 }
 
 fn energy(x: &[f32]) -> f64 {
