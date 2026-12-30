@@ -1471,9 +1471,18 @@ last right wing remains unwindowed. A signalled FAC corrects the incoming
 overlap before LP and bass history are seeded. Analysis distinguishes
 that overlap from predictor continuation and records its physical input.
 A cold initial long overlap can include a FAC residual. A short FAC or a
-signalled preceding LPD needs a predecessor. TCX, within-pair mixed
-domains, internal FAC and switching back to FD remain unsupported.
-Those checks also apply between contributing pre-roll units.
+signalled preceding LPD needs a predecessor.
+
+On the return to FD the current transform selects the transition length.
+The decoder joins the pending half-frame of speech, the zero-input response
+of the terminal LP filter and the current sine-windowed transform. FAC,
+when present, uses the last interpolated subframe filter. The bass filter
+drains across this join. An FD correction needs an ACELP predecessor even
+on an entropy-independent frame. The analyzer records the speech source
+and the actual filtered core PCM for this frame. Ordinary overlap-add
+measurements resume on the next FD frame. TCX, mixed domains within a pair
+and internal FAC remain unsupported. The same checks apply between
+contributing pre-roll units.
 Conventional eSBR uses a 1024-sample core with 32 analysis bands at 2:1
 or a 768-sample core with 24 analysis bands at 8:3. Both produce 32 QMF
 slots and 2048 samples per output channel. At 4:1 a 1024-sample core feeds

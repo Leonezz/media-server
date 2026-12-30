@@ -3,7 +3,9 @@
 use super::{
     ChannelPrefix, CoreElement, CoreMode, Division, Extension, FdChannel, FrameContext,
     FrameElement, FrameEnd, LpdPrefix, LpdTail, Patching, PitchLag, SbrPrefix, SecondChannel,
-    UsacConfig, UsacFrame, extension::PreRoll, history::Side,
+    UsacConfig, UsacFrame,
+    extension::PreRoll,
+    history::{ChannelState, Side},
 };
 use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType, StereoConfig};
 use thiserror::Error;
@@ -17,7 +19,7 @@ pub enum UnsupportedTool {
     AcelpRate,
     #[error("a pair with different core domains")]
     MixedCorePair,
-    #[error("a transition from linear prediction to frequency-domain coding")]
+    #[error("a frequency-domain transition without a complete ACELP tail")]
     CoreTransition,
     #[error("forward aliasing cancellation")]
     Fac,
@@ -231,10 +233,7 @@ impl UsacFrame {
                 let FrameElement::Channel { core, .. } = element else {
                     return None;
                 };
-                core.element
-                    .lpd_channels()
-                    .find(|lpd| lpd.needs_previous())
-                    .map(|_| core.bits.start)
+                core.element.needs_previous().then_some(core.bits.start)
             })
         }
     }
@@ -256,11 +255,29 @@ impl UsacFrame {
             let unsupported = |tool| SynthesisLimit::Unsupported { bit, tool };
             let prior = context.core(index);
             let check_fd = |channel: Option<&FdChannel>, side| {
-                if channel.is_some_and(|fd| fd.fac_data.is_some()) {
+                if channel.is_some_and(|fd| fd.fac_data.is_some())
+                    && (matches!(&core.element, CoreElement::Lfe(_))
+                        || PitchLag::postfilter_limit(context.config).is_none())
+                {
                     return Err(unsupported(UnsupportedTool::Fac));
                 }
-                if prior.history(side).mode() == Some(CoreMode::LinearPrediction) {
-                    return Err(unsupported(UnsupportedTool::CoreTransition));
+                let previous = prior.history(side);
+                if previous.mode() == Some(CoreMode::LinearPrediction) {
+                    if !matches!(
+                        previous,
+                        ChannelState::Lpd {
+                            last: Division::Acelp,
+                            lpc4: Some(_),
+                            ..
+                        }
+                    ) {
+                        return Err(unsupported(UnsupportedTool::CoreTransition));
+                    }
+                    // A syntax-only predecessor may have been parsed at an
+                    // unsupported clock, even when this FD frame omits FAC.
+                    if PitchLag::postfilter_limit(context.config).is_none() {
+                        return Err(unsupported(UnsupportedTool::AcelpRate));
+                    }
                 }
                 Ok(())
             };
@@ -313,6 +330,27 @@ impl UsacFrame {
 }
 
 impl CoreElement {
+    fn needs_previous(&self) -> bool {
+        // An FD correction is only defined against the preceding ACELP
+        // excitation. Entropy independence cannot synthesize that tail.
+        let needs = |ch: &ChannelPrefix| match ch {
+            ChannelPrefix::FrequencyDomain(fd) => fd.fd_channel_stream.fac_data.is_some(),
+            ChannelPrefix::LinearPrediction(lpd) => lpd.needs_previous(),
+        };
+        match self {
+            Self::Single(ch) => needs(ch),
+            Self::Pair { first, second } => {
+                needs(first)
+                    || match second {
+                        Some(SecondChannel::Stereo(right)) => right.fac_data.is_some(),
+                        Some(SecondChannel::Separate(right)) => needs(right),
+                        Some(SecondChannel::Pending(_)) | None => false,
+                    }
+            }
+            Self::Lfe(_) => false,
+        }
+    }
+
     fn lpd_channels(&self) -> impl Iterator<Item = &LpdPrefix> {
         let (left, right) = match self {
             Self::Single(ch) => (Some(ch), None),

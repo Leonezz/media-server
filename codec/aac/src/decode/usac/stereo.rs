@@ -3,7 +3,7 @@
 //! window, including windows sharing a single set of coefficients.
 mod mdst;
 
-use super::{Channel, DecodeError, PairHistory, TransformShape, resolved_windowing};
+use super::{Channel, DecodeError, PairHistory, TransformShape};
 use crate::{
     transform::window_groups,
     usac_frame::{
@@ -171,7 +171,7 @@ fn predict(
     } else {
         None
     };
-    let sequence = resolved_windowing(left.info, previous.map(|p| p.left.info));
+    let sequence = left.windowing();
     // Before the first pair the stored shape flag for the MDST is zero
     // (sine). The IMDCT separately initializes its left synthesis ramp.
     let initial_shape = previous.map_or(TransformShape::Sine, |p| p.left.info.window_shape);

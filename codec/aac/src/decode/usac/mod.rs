@@ -23,7 +23,7 @@ use crate::{
 use bytes::Bytes;
 use evidence::Capture;
 pub use evidence::{
-    AcelpEvidence, AcelpInput, ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence,
+    AcelpEvidence, AcelpInput, ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence, FdInput,
 };
 use spectrum::{Channel, Noise};
 use thiserror::Error;
@@ -123,6 +123,43 @@ enum ElementHistory {
     Pair(PairHistory),
     Acelp(Box<acelp::State>),
     AcelpPair([Box<acelp::State>; 2]),
+}
+
+#[derive(Clone, Copy)]
+enum Previous<'a> {
+    Fd(Option<&'a Overlap>),
+    Acelp(&'a acelp::State),
+}
+
+impl<'a> Previous<'a> {
+    fn single(history: Option<&'a ElementHistory>) -> Result<Self, DecodeError> {
+        match history {
+            Some(ElementHistory::Acelp(state)) => Ok(Self::Acelp(state)),
+            Some(ElementHistory::Single(fd)) => Ok(Self::Fd(Some(fd))),
+            None => Ok(Self::Fd(None)),
+            _ => Err(DecodeError::Layout),
+        }
+    }
+
+    fn pair(history: Option<&'a ElementHistory>) -> Result<[Self; 2], DecodeError> {
+        match history {
+            Some(ElementHistory::AcelpPair(pair)) => {
+                Ok(pair.each_ref().map(|state| Self::Acelp(state)))
+            }
+            Some(ElementHistory::Pair(pair)) => {
+                Ok([Self::Fd(Some(&pair.left)), Self::Fd(Some(&pair.right))])
+            }
+            None => Ok([Self::Fd(None); 2]),
+            _ => Err(DecodeError::Layout),
+        }
+    }
+
+    fn noise(self) -> Option<Noise> {
+        match self {
+            Self::Fd(fd) => fd.map(|p| p.noise),
+            Self::Acelp(state) => state.fd_noise,
+        }
+    }
 }
 
 struct PairHistory {
@@ -230,17 +267,12 @@ impl Decoder {
             };
             let bit = core.bits.start;
             let prior = previous.elements.get(output.signal.elements.len());
-            let mut emit = |channel: &Channel<'_>, prior: Option<&Overlap>| {
-                output.push(channel, prior, count, &core.bits, capture.as_deref_mut())
+            let mut emit = |channel: &Channel<'_>| {
+                output.push(channel, count, &core.bits, capture.as_deref_mut())
             };
             let single = match &core.element {
                 CoreElement::Single(ChannelPrefix::LinearPrediction(lpd)) => {
-                    let previous = match prior {
-                        Some(ElementHistory::Acelp(state)) => acelp::Previous::Acelp(state),
-                        Some(ElementHistory::Single(fd)) => acelp::Previous::Fd(Some(fd)),
-                        None => acelp::Previous::Fd(None),
-                        _ => return Err(DecodeError::Layout),
-                    };
+                    let previous = Previous::single(prior)?;
                     let state = output.push_acelp(
                         &self.config,
                         lpd,
@@ -255,17 +287,7 @@ impl Decoder {
                     first: ChannelPrefix::LinearPrediction(left),
                     second: Some(SecondChannel::Separate(ChannelPrefix::LinearPrediction(right))),
                 } => {
-                    let previous = match prior {
-                        Some(ElementHistory::AcelpPair(pair)) => {
-                            pair.each_ref().map(|state| acelp::Previous::Acelp(state))
-                        }
-                        Some(ElementHistory::Pair(pair)) => [
-                            acelp::Previous::Fd(Some(&pair.left)),
-                            acelp::Previous::Fd(Some(&pair.right)),
-                        ],
-                        None => [acelp::Previous::Fd(None); 2],
-                        _ => return Err(DecodeError::Layout),
-                    };
+                    let previous = Previous::pair(prior)?;
                     let mut push = |lpd, side: usize| {
                         output.push_acelp(
                             &self.config,
@@ -288,33 +310,24 @@ impl Decoder {
                     let FdTools::Stereo(tools) = &fd.tools else {
                         return Err(DecodeError::Layout);
                     };
+                    let [left, right] = Previous::pair(prior)?;
                     let previous = match prior {
                         Some(ElementHistory::Pair(pair)) => Some(pair),
-                        None => None,
-                        _ => return Err(DecodeError::Layout),
+                        _ => None,
                     };
-                    let left = previous.map(|p| &p.left);
-                    let right = previous.map(|p| &p.right);
                     let mut a = Channel::new(
                         table,
                         &fd.fd_channel_stream,
                         Some(tools),
                         Side::First,
-                        left.map(|p| p.noise),
+                        left,
                         bit,
                     )?;
-                    let mut b = Channel::new(
-                        table,
-                        second,
-                        Some(tools),
-                        Side::Second,
-                        right.map(|p| p.noise),
-                        bit,
-                    )?;
+                    let mut b = Channel::new(table, second, Some(tools), Side::Second, right, bit)?;
                     let prediction = stereo::reconstruct(&mut a, &mut b, tools, previous, bit)?;
                     let pair = PairHistory {
-                        left: emit(&a, left)?,
-                        right: emit(&b, right)?,
+                        left: emit(&a)?,
+                        right: emit(&b)?,
                         prediction,
                         last_window: [a.into_last_window(), b.into_last_window()],
                     };
@@ -323,15 +336,10 @@ impl Decoder {
                 }
                 _ => return Err(DecodeError::Layout),
             };
-            let left = match prior {
-                Some(ElementHistory::Single(overlap)) => Some(overlap),
-                None => None,
-                _ => return Err(DecodeError::Layout),
-            };
-            let mut channel =
-                Channel::new(table, single, None, Side::First, left.map(|p| p.noise), bit)?;
+            let left = Previous::single(prior)?;
+            let mut channel = Channel::new(table, single, None, Side::First, left, bit)?;
             channel.filter();
-            let overlap = emit(&channel, left)?;
+            let overlap = emit(&channel)?;
             output.signal.elements.push(ElementHistory::Single(overlap));
         }
         if output.next != count {
@@ -377,7 +385,7 @@ impl Output {
         &mut self,
         config: &UsacConfig,
         prefix: &LpdPrefix,
-        previous: acelp::Previous<'_>,
+        previous: Previous<'_>,
         bits: &std::ops::Range<usize>,
         capture: Option<&mut Capture>,
     ) -> Result<Box<acelp::State>, DecodeError> {
@@ -404,15 +412,18 @@ impl Output {
     fn push(
         &mut self,
         channel: &Channel<'_>,
-        previous: Option<&Overlap>,
         count: usize,
         bits: &std::ops::Range<usize>,
         capture: Option<&mut Capture>,
     ) -> Result<Overlap, DecodeError> {
         let info = channel.info;
-        let windowing = resolved_windowing(info, previous.map(|p| p.info));
-        // §7.9.3.2 uses the same shape on both halves at startup.
-        let shape = previous.map_or(info.window_shape, |p| p.info.window_shape);
+        let previous = channel.previous;
+        let windowing = channel.windowing();
+        let shape = match previous {
+            // §7.9.3.2 uses the same shape on both halves at startup.
+            Previous::Fd(fd) => fd.map_or(info.window_shape, |p| p.info.window_shape),
+            Previous::Acelp(_) => TransformShape::Sine,
+        };
         let (imdct, mut block) = filterbank::symmetric(
             &channel.values,
             windowing,
@@ -420,14 +431,24 @@ impl Output {
             info.window_shape.into(),
         );
         let half = windowing.outgoing_half(&imdct, &block);
-        if let Some(capture) = capture {
-            capture.record_fd(channel, previous, bits, windowing, imdct, &block);
+        let n = channel.values.len();
+        if matches!(previous, Previous::Acelp(_)) {
+            acelp::window(&imdct, &mut block[..n], info.is_short());
         }
-        block.truncate(channel.values.len());
-        if let Some(p) = previous {
-            for (new, old) in block.iter_mut().zip(p.fd_samples()) {
-                *new += old;
+        let measured = capture.map(|capture| (capture, block.clone()));
+        block.truncate(n);
+        match previous {
+            Previous::Fd(Some(p)) => {
+                for (new, old) in block.iter_mut().zip(p.fd_samples()) {
+                    *new += old;
+                }
             }
+            Previous::Fd(None) => {}
+            Previous::Acelp(state) => state.finish(&mut block, info.is_short(), channel.fac),
+        }
+        if let Some((capture, windowed)) = measured {
+            let input = capture.fd_input(previous, bits, &block);
+            capture.record_fd(channel, input, bits, windowing, imdct, windowed);
         }
         let index = self.next;
         if !block.iter().chain(&half).all(|v| v.is_finite()) {
@@ -440,16 +461,6 @@ impl Output {
             noise: channel.noise,
             half,
         })
-    }
-}
-
-fn resolved_windowing(info: IcsInfo, previous: Option<IcsInfo>) -> Windowing {
-    match (previous.map(|p| p.window_sequence), info.window_sequence) {
-        (
-            Some(WindowSequence::LongStart | WindowSequence::EightShort),
-            WindowSequence::LongStart,
-        ) => Windowing::StopStart,
-        (_, sequence) => Windowing::Standard(sequence),
     }
 }
 
