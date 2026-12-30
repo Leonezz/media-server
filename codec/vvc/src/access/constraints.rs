@@ -10,6 +10,7 @@ use crate::{
     params::MAX_TEMPORAL_ID,
 };
 use std::sync::Arc;
+pub(super) mod dci;
 
 // One bit per enabled SPS/PPS tool, paired with its prohibiting GCI flag.
 // Keep the mapping in one place. An SPS can be borrowed by several layers
@@ -204,12 +205,18 @@ impl Constraints {
             return Err(VvcCodecError::picture(reason));
         }
         check_mixed_irap(self.no_partial_irap, kind.is_irap())?;
-        if self.excluded & (1 << kind as u8) != 0 {
-            return Err(VvcCodecError::picture(if kind == VvcNaluType::GdrNut {
-                "gci_no_gdr_constraint_flag"
-            } else {
-                "VCL NAL type excluded by general constraints"
-            }));
+        self.check_types(1 << kind as u8, embedded, first)
+    }
+
+    fn check_types(&self, kinds: u16, embedded: bool, first: bool) -> VvcCodecResult<()> {
+        if self.excluded & kinds != 0 {
+            return Err(VvcCodecError::picture(
+                if self.excluded & kinds & (1 << VvcNaluType::GdrNut as u8) != 0 {
+                    "gci_no_gdr_constraint_flag"
+                } else {
+                    "VCL NAL type excluded by general constraints"
+                },
+            ));
         }
         if self.embedded && !embedded {
             return Err(VvcCodecError::picture(
@@ -278,10 +285,7 @@ impl MultiLayerLimits {
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct BoundConstraints {
     pub single: Constraints,
-    enabled: u64,
-    depth_minus8: u8,
-    chroma: u8,
-    ctu: u8,
+    pub evidence: dci::Evidence,
 }
 
 impl BoundConstraints {
@@ -291,37 +295,16 @@ impl BoundConstraints {
             .profile_tier_level
             .as_ref()
             .and_then(|ptl| ptl.known_constraints());
-        if own.is_none() && p.sps_video_parameter_set_id == 0 {
-            return Self::default();
-        }
+        // A DCI may arrive after this SPS is first used, even in a
+        // single-layer stream without a VPS or explicit SPS constraints.
         let mut bound = Self {
             single: Constraints::default(),
-            enabled: enabled(s, pps),
-            depth_minus8: p.sample_format.expect("bound SPS").sps_bitdepth_minus8,
-            chroma: p.sps_chroma_format_idc as u8,
-            ctu: p.sps_log2_ctu_size_minus5,
+            evidence: dci::Evidence::bound(s, pps),
         };
         if let Some(g) = own {
-            bound.single = bound.check(&Limits::new(g));
+            bound.single = bound.evidence.check(&Limits::new(g));
         }
         bound
-    }
-
-    fn check(&self, limits: &Limits) -> Constraints {
-        let violation = if self.depth_minus8 + limits.depth > 8 {
-            Some("gci_sixteen_minus_max_bitdepth_constraint_idc")
-        } else if self.chroma + limits.chroma > 3 {
-            Some("gci_three_minus_max_chroma_format_constraint_idc")
-        } else if self.ctu + limits.ctu > 3 {
-            Some("gci_three_minus_max_log2_ctu_size_constraint_idc")
-        } else {
-            let conflicts = self.enabled & limits.prohibited;
-            NAMES.get(conflicts.trailing_zeros() as usize).copied()
-        };
-        Constraints {
-            violation,
-            ..limits.slice
-        }
     }
 
     pub fn for_picture(
@@ -339,7 +322,7 @@ impl BoundConstraints {
         if let Some(slots) = &rules.multilayer_limits.0 {
             let index = if immediate { 0 } else { usize::from(tid) + 1 };
             if let Some(limits) = slots.get(index) {
-                result.combine(self.check(limits));
+                result.combine(self.evidence.check(limits));
             }
         }
         result.no_partial_irap = mixed && rules.no_mixed_irap;
@@ -363,7 +346,7 @@ fn check_mixed_irap(forbidden: bool, has_irap: bool) -> VvcCodecResult<()> {
 pub(super) struct ExternalLimits {
     profiles: Option<Arc<[Constraints]>>,
     no_mixed_irap: u64,
-    all_independent: bool,
+    dependent: bool,
 }
 
 impl ExternalLimits {
@@ -374,6 +357,7 @@ impl ExternalLimits {
                 no_mixed_irap |= super::layers::bit(video.layer_id(j).expect("VPS layer index"));
             }
         }
+        let dependent = video.prefix.vps_all_independent_layers_flag == Some(false);
         if !video
             .profiles
             .iter()
@@ -381,6 +365,7 @@ impl ExternalLimits {
         {
             return Self {
                 no_mixed_irap,
+                dependent,
                 ..Self::default()
             };
         }
@@ -396,7 +381,7 @@ impl ExternalLimits {
         Self {
             profiles: Some(profiles),
             no_mixed_irap,
-            all_independent: video.prefix.vps_all_independent_layers_flag.unwrap_or(true),
+            dependent,
         }
     }
 
@@ -411,25 +396,27 @@ impl ExternalLimits {
 
     // Fold once per PU, even if many slices alternate between TRAIL and
     // IRAP. §C.6 step 4 keeps an IRAP NAL at a zero sublayer threshold.
-    pub fn picture(&self, ols: &TimingOls, h: VvcNaluHeader) -> Option<ExternalPicture> {
-        let profiles = self.profiles.as_deref()?;
+    pub fn picture(&self, ols: &TimingOls, h: VvcNaluHeader) -> ExternalPicture {
         let checks = |immediate| {
             let mut c = Constraints::default();
+            let Some(profiles) = self.profiles.as_deref() else {
+                return c;
+            };
             for (i, _) in ols.picture_profiles(h.nuh_layer_id, h.temporal_id(), immediate) {
                 c.combine(profiles[i]);
             }
             c
         };
         let ordinary = checks(false);
-        Some(ExternalPicture {
+        ExternalPicture {
             ordinary,
             irap: if h.temporal_id() == 0 {
                 checks(true)
             } else {
                 ordinary
             },
-            all_independent: self.all_independent,
-        })
+            all_independent: !self.dependent,
+        }
     }
 }
 
@@ -445,7 +432,7 @@ impl ExternalPicture {
         kind: VvcNaluType,
         embedded: bool,
         previous: Option<VvcNaluType>,
-    ) -> VvcCodecResult<()> {
+    ) -> VvcCodecResult<dci::Evidence> {
         let mixed = previous.is_some_and(|last| last != kind);
         // A GDR header alone cannot establish ph_recovery_poc_cnt. Check
         // only OLSs retaining it even for a nonzero recovery count.
@@ -456,6 +443,7 @@ impl ExternalPicture {
         };
         limits
             .for_picture(self.all_independent, immediate, mixed)
-            .check_slice(kind, embedded, previous.is_none())
+            .check_slice(kind, embedded, previous.is_none())?;
+        Ok(dci::Evidence::default().picture(self.all_independent, mixed, immediate))
     }
 }

@@ -9,9 +9,12 @@ use super::{
         check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
-    constraints::{BoundConstraints, Constraints},
+    constraints::{
+        BoundConstraints, Constraints,
+        dci::{DciProfiles, Evidence},
+    },
     inspection::{TimingIndex, VvcTimingContext},
-    layers::{LayerBinding, LayerRules, SourceProfiles, bit, immediate_refresh},
+    layers::{LayerBinding, LayerRules, bit, immediate_refresh},
     operating_point::{OperatingInfo, opi_unit},
     picture::OrderSyntax,
     vui::SourceScan,
@@ -39,6 +42,7 @@ struct LayerOrder {
 
 #[derive(Clone, Copy)]
 struct Picture {
+    evidence: Evidence,
     dependencies: u64,
     constraints: Constraints,
     references: InclusionReferences,
@@ -73,6 +77,7 @@ struct SpsSyntax {
 }
 
 pub(super) struct PhysicalPu {
+    evidence: Evidence,
     dependencies: u64,
     constraints: Constraints,
     pub references: InclusionReferences,
@@ -476,7 +481,7 @@ impl LayerFormats {
 struct SourceSequence {
     formats: LayerFormats,
     selected: Option<VvcOperatingPoint>,
-    profiles: SourceProfiles,
+    profiles: DciProfiles,
     info: OperatingInfo,
     sps_in_cvs: u16,
     buffering: CvsBuffering,
@@ -616,16 +621,11 @@ impl SourceSequence {
                         .inspect_err(|_| at(tag))?;
                     if first_vcl {
                         self.formats.observe(pu).inspect_err(|_| at(tag))?;
-                        self.profiles
-                            .check_picture(
-                                &video.timing_ols,
-                                n.header(),
-                                pu.immediate,
-                                pu.timing.field_seq,
-                            )
-                            .inspect_err(|_| at(tag))?;
-                        first_vcl = false;
                     }
+                    self.profiles
+                        .check_slice(&video.timing_ols, n, first_vcl, pu.immediate, pu.evidence)
+                        .inspect_err(|_| at(tag))?;
+                    first_vcl = false;
                     contents.observe_vcl(n.header(), !pu.mixed && !pu.immediate);
                     if !pu.mixed && kind != pu.kind {
                         at(tag);
@@ -650,7 +650,7 @@ impl SourceSequence {
                             pu.constraints.no_aps.then_some((pu.layer, pu.max_tid)),
                         )
                         .inspect_err(|_| at(tag))?;
-                    self.profiles.dci.observe(n).inspect_err(|_| at(tag))?;
+                    self.profiles.observe(n).inspect_err(|_| at(tag))?;
                     sei.observe(group, index).inspect_err(|_| at(tag))?;
                     timing.push(
                         pu.start + index,
@@ -1132,6 +1132,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     }
                     let layer = bit(picture.layer);
                     let pu = PhysicalPu {
+                        evidence: picture.evidence,
                         dependencies: picture.dependencies,
                         constraints: picture.constraints,
                         references: picture.references,
@@ -1414,6 +1415,11 @@ impl<T> VvcAccessUnitSplitter<T> {
         }
         Ok((
             Picture {
+                evidence: bound.constraints.evidence.picture(
+                    rules.all_independent,
+                    pps.pps_mixed_nalu_types_in_pic_flag,
+                    Some(immediate),
+                ),
                 dependencies: rules.dependencies,
                 constraints: bound.constraints.for_picture(
                     rules,

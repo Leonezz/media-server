@@ -9,8 +9,8 @@ use super::{
         check_non_vcl_header,
     },
     config::check_budget,
-    constraints::ExternalLimits,
-    layers::{SourceProfiles, bit},
+    constraints::{ExternalLimits, dci::DciProfiles},
+    layers::bit,
 };
 mod layered;
 use crate::{
@@ -384,13 +384,13 @@ impl VvcIndependentSubBitstream {
         &self,
         units: Vec<(VvcNalUnit, T)>,
     ) -> VvcCodecResult<Vec<(VvcNalUnit, VvcExtractionSource<T>)>> {
-        self.extract(units, Some(SourceProfiles::default()))
+        self.extract(units, Some(DciProfiles::default()))
     }
 
     fn extract<T>(
         &self,
         units: Vec<(VvcNalUnit, T)>,
-        profiles: Option<SourceProfiles>,
+        profiles: Option<DciProfiles>,
     ) -> VvcCodecResult<Vec<(VvcNalUnit, VvcExtractionSource<T>)>> {
         let picture = self.picture(&units, profiles)?;
         let mut output = Vec::new();
@@ -423,7 +423,7 @@ impl VvcIndependentSubBitstream {
     fn picture<T>(
         &self,
         units: &[(VvcNalUnit, T)],
-        mut profiles: Option<SourceProfiles>,
+        mut profiles: Option<DciProfiles>,
     ) -> VvcCodecResult<Option<bool>> {
         check_au_size(units.len(), 0)?;
         let mut size = 0;
@@ -487,7 +487,7 @@ impl VvcIndependentSubBitstream {
                     self.timing_ols.check_aps_presence(h, None)?;
                     if h.nal_unit_type == VvcNaluType::DciNut {
                         first_dci.get_or_insert(nal);
-                        profiles.dci.observe_with(nal, Bytes::clone)?;
+                        profiles.observe_with(nal, Bytes::clone)?;
                     }
                 }
                 // §§3.10, D.2.2 apply before §C.6 can remove either side.
@@ -542,29 +542,22 @@ impl VvcIndependentSubBitstream {
                         "invalid picture layer order in input AU",
                     ));
                 }
-                if let Some(profiles) = &mut profiles {
-                    // §C.6 step 4 always keeps an IRAP slice. Only the
-                    // physical splitter can establish GDR recovery and
-                    // whether the active SPS signals field pictures.
-                    header_limits = self.header_limits.picture(&self.timing_ols, h);
-                    profiles.check_picture(
-                        &self.timing_ols,
-                        h,
-                        h.nal_unit_type.is_irap(),
-                        false,
-                    )?;
+                if profiles.is_some() {
+                    header_limits = Some(self.header_limits.picture(&self.timing_ols, h));
                 }
                 sei = PuSei::default();
             } else if previous_layer != Some(layer.get()) {
                 return Err(VvcCodecError::picture("missing picture header in input AU"));
             }
-            if let Some(checks) = &header_limits {
+            if let (Some(checks), Some(profiles)) = (&header_limits, &mut profiles) {
                 let same_pu = prior.filter(|vcl| vcl.nuh_layer_id == layer);
-                checks.check(
+                let evidence = checks.check(
                     h.nal_unit_type,
                     nal.picture_header().is_some(),
                     same_pu.map(|vcl| vcl.nal_unit_type),
                 )?;
+                // A raw VCL header cannot prove GDR recovery or SPS usage.
+                profiles.check_slice(&self.timing_ols, nal, same_pu.is_none(), false, evidence)?;
             }
             // A prefix between slices belongs to this PU; one preceding
             // a new PH does not. Only the next VCL resolves the boundary.

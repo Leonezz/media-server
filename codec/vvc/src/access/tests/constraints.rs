@@ -3,7 +3,7 @@ use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
 
 // VTM 24 Main 12, 4:2:0, 128-sample CTUs. The SPS already signals all
 // six additional GCI flags. The original stream is IDR_N_LP, TRAIL, TRAIL.
-fn sample(change: impl FnOnce(&mut Vec<u8>)) -> Vec<VvcNalUnit> {
+pub(super) fn sample(change: impl FnOnce(&mut Vec<u8>)) -> Vec<VvcNalUnit> {
     let stream = include_bytes!("../../../tests/vtm-420-12bit-p.vvc");
     let mut nals: Vec<_> = VvcAnnexB::decode_exact(&stream[..])
         .unwrap()
@@ -808,7 +808,10 @@ fn gci_multilayer_applies_each_temporal_cutoff_and_the_refresh_exception() {
     }
 }
 
-fn external_au(vps: &VvcNalUnit, units: &[VvcNalUnit]) -> VvcCodecResult<Vec<VvcNalUnit>> {
+pub(super) fn external_au(
+    vps: &VvcNalUnit,
+    units: &[VvcNalUnit],
+) -> VvcCodecResult<Vec<VvcNalUnit>> {
     // Supply only the external AU boundary, active VPS and a base-sublayer
     // census. No SPS or PPS is supplied or implied for any picture.
     let headers = std::iter::once(VvcNaluHeader::new(VvcNaluType::IdrNLp))

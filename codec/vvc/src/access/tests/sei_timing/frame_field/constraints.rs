@@ -1,6 +1,10 @@
 //! H.266 §§7.4.3.1, 7.4.3.3 and 7.4.4.1. Fields in actual PTL scopes.
 use super::*;
-use wire_codec::WireEncode;
+use crate::access::tests::constraints::{external_au, sample};
+use wire_codec::{
+    WireEncode,
+    ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp},
+};
 
 fn field_au(frame_only: bool) -> Vec<VvcNalUnit> {
     let mut units = vtm()[..7].to_vec();
@@ -413,7 +417,7 @@ fn bitstream_profile_dci_cannot_be_carried_by_a_temporally_removed_au() {
 
 #[test]
 fn bitstream_profile_zero_sublayers_only_count_an_immediate_recovery() {
-    use crate::access::layers::{SourceProfiles, bit};
+    use crate::access::{constraints::dci::DciProfiles, layers::bit};
     let mut data = video::EXPLICIT.to_vec();
     data[5] &= !0x08; // OLS 2 has no ordinary sublayers from layer index 1.
     data[12] &= !0x40; // Only PTL 0 (OLSs 0 and 2) excludes multiple layers.
@@ -424,15 +428,170 @@ fn bitstream_profile_zero_sublayers_only_count_an_immediate_recovery() {
     let mut output = VvcNaluHeader::new(VvcNaluType::GdrNut);
     output.nuh_layer_id = video.layer_id(2).unwrap();
     let layers = bit(reference.nuh_layer_id) | bit(output.nuh_layer_id);
-    let mut history = SourceProfiles::default();
+    let check = |history: &mut DciProfiles, header, immediate| {
+        let n = VvcNalUnit::try_new(header, Bytes::from_static(&[0x40])).unwrap();
+        history.check_slice(&ols, &n, true, immediate, Default::default())
+    };
+    let mut history = DciProfiles::default();
     history.start_cvs(layers, &ols);
-    history
-        .check_picture(&ols, reference, false, false)
-        .unwrap();
-    history.check_picture(&ols, output, false, false).unwrap();
+    check(&mut history, reference, false).unwrap();
+    check(&mut history, output, false).unwrap();
     // The output PU need not occur again in this AU. A GDR with
     // recovery_poc_cnt = 0 now proves a second layer within this CVS.
-    assert!(history.check_picture(&ols, reference, true, false).is_err());
+    assert!(check(&mut history, reference, true).is_err());
     history.start_cvs(layers, &ols);
-    history.check_picture(&ols, reference, true, false).unwrap();
+    check(&mut history, reference, true).unwrap();
+}
+
+// Reuse the exact Main 12 single-sublayer PTL (incl. its sub-profile
+// count). Only the listed GCI bits differ between DCI alternatives.
+fn capability(profiles: &[fn(&mut [u8])]) -> VvcNalUnit {
+    let template = sample(|_| {});
+    let sps = unescape_ebsp_to_rbsp(template[0].payload());
+    let mut bytes = vec![u8::try_from(profiles.len() - 1).unwrap()];
+    for change in profiles {
+        let mut v = sps.to_vec();
+        change(&mut v);
+        bytes.extend_from_slice(&v[2..16]);
+    }
+    bytes.push(0x40);
+    VvcNalUnit::try_new(
+        VvcNaluHeader::new(VvcNaluType::DciNut),
+        rbsp_vec_to_ebsp_bytes(bytes),
+    )
+    .unwrap()
+}
+
+fn ten_bits(s: &mut [u8]) {
+    s[4] |= 1;
+    s[5] |= 0x40;
+}
+fn no_trail(s: &mut [u8]) {
+    s[5] |= 4;
+}
+fn no_idr(s: &mut [u8]) {
+    s[6] |= 0x40;
+}
+
+#[test]
+fn dci_general_limits_need_one_real_candidate_per_ols() {
+    for (dci, fail) in [
+        (capability(&[|s| s[4] |= 1]), false),
+        (capability(&[ten_bits]), true),
+        (capability(&[ten_bits, no_idr]), true),
+        (capability(&[ten_bits, no_trail]), false),
+        (
+            capability(&[ten_bits, |s| {
+                s[2] = 0xfe;
+                no_idr(s)
+            }]),
+            false,
+        ),
+    ] {
+        let mut first = sample(|_| {})[..5].to_vec();
+        first.insert(0, dci);
+        assert_eq!(physical(first.clone()).err(), fail.then_some(4));
+        assert_eq!(VvcAccessUnit::try_new(None, first).is_err(), fail);
+    }
+}
+
+#[test]
+fn dci_general_limits_do_not_switch_candidates_between_pictures() {
+    let mut units = sample(|_| {});
+    units.insert(0, capability(&[no_idr, no_trail]));
+    let mut readers = Readers::default();
+    readers.picture(&units[..6], None);
+    readers.picture(&units[6..8], Some(0));
+}
+
+#[test]
+fn dci_general_limits_late_declaration_checks_separate_cvs_requirements() {
+    // One 12-bit IDR, followed by a 10-bit CVS with TRAIL. A late
+    // max-10-bit PTL needs another PTL covering the earlier 12-bit CVS.
+    let idr = sample(|_| {});
+    let ten = vtm();
+    for (dci, fail) in [
+        (capability(&[ten_bits, no_trail]), false),
+        (capability(&[ten_bits, no_idr]), true),
+        (capability(&[no_trail]), true),
+    ] {
+        let mut readers = Readers::default();
+        readers.picture(&idr[..5], None);
+        readers.picture(&ten[..7], None);
+        readers.picture(&ten[7..10], None);
+        let mut next = ten[10..].to_vec();
+        next.insert(1, dci);
+        readers.picture(&next, fail.then_some(1));
+        if fail {
+            readers.picture(&idr[..5], None);
+        }
+    }
+}
+
+fn multilayer(s: &mut [u8]) {
+    s[2] = 0x22;
+    s[4] |= 0x40;
+}
+
+#[test]
+fn dci_general_limits_check_retained_layers_before_projection() {
+    // The first candidate permits only one layer. The second permits
+    // several but excludes a tool or a VCL type used in this group.
+    let grouped = first(GROUPED, 13);
+    for (dci, raw_error) in [
+        (
+            capability(&[ten_bits, |s| {
+                multilayer(s);
+                no_idr(s)
+            }]),
+            true,
+        ),
+        (
+            capability(&[ten_bits, |s| {
+                multilayer(s);
+                s[12] |= 4
+            }]),
+            false,
+        ), // ALF
+    ] {
+        let mut units = grouped.clone();
+        units.insert(2, dci.clone());
+        assert_eq!(physical(units.clone()).err(), Some(12));
+        // An externally delimited AU conveys NAL types but not which
+        // SPS is active. The OLS 0 selection would drop the second PU.
+        assert_eq!(external_au(&units[3], &units).is_err(), raw_error);
+        let mut singletons = first(SEPARATE, 15);
+        singletons.insert(2, dci);
+        physical(singletons).unwrap();
+    }
+}
+
+#[test]
+fn dci_general_limits_take_each_ols_at_its_own_temporal_cutoff() {
+    // OLS 0 can use the single-layer candidate. OLS 1 can use only
+    // the no-TRAIL alternative. The sole TRAIL in AU 1 is TID 2.
+    for limit in [2u8, 3] {
+        let mut units = first(include_bytes!("../../../../../tests/vtm-spatial.vvc"), 17);
+        units[2] = edited(&units[2], |v| {
+            v[3] = (v[3] & !3) | (limit >> 1);
+            v[4] = (v[4] & 0x7f) | (limit << 7);
+        });
+        units.insert(
+            2,
+            capability(&[ten_bits, |s| {
+                multilayer(s);
+                no_trail(s)
+            }]),
+        );
+        let mut reader = VvcAccessUnitSplitter::default();
+        for (i, n) in units.into_iter().enumerate() {
+            assert_eq!(reader.push(n, i).unwrap().is_some(), i == 15);
+        }
+        let mut at = None;
+        let result = reader.finish_tracked(|&i| at = Some(i), Err, |_| {});
+        assert_eq!(result.is_err(), limit == 3, "{:?}", result.err());
+        if limit == 3 {
+            assert_eq!(at, Some(16));
+        }
+    }
 }

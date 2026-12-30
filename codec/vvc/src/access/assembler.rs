@@ -3,8 +3,8 @@
 use super::{
     VvcConfig, VvcOperatingPoint, VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType,
     config::{ParameterSets, allocation, nal_bytes, same_vps_content},
+    constraints::dci::DciProfiles,
     inspection::{TimingIndex, VvcTimingContext},
-    layers::DciProfiles,
     operating_point::{ExternalSelection, OperatingState},
 };
 use crate::{
@@ -1227,6 +1227,17 @@ impl<T> VvcAccessUnitAssembler<T> {
         let mut targets = PictureTargets::default();
         if !self.layered {
             let layer = super::layers::bit(picture.header.nuh_layer_id);
+            let ols = picture.config.operating_points().timing_ols();
+            if start {
+                self.dci.start_cvs(layer, ols);
+            }
+            let immediate = super::layers::immediate_refresh(
+                kind,
+                picture.mixed(),
+                picture.picture_header().ph_recovery_poc_cnt,
+            );
+            let evidence = picture.config.dci_evidence(immediate);
+            let mut first_vcl = true;
             let count = picture
                 .config
                 .sequence()
@@ -1249,11 +1260,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                         // An isolated P/B with external parameter sets
                         // supplies no evidence of a CLVS boundary.
                         start && refresh,
-                        super::layers::immediate_refresh(
-                            kind,
-                            picture.mixed(),
-                            picture.picture_header().ph_recovery_poc_cnt,
-                        ),
+                        immediate,
                     )],
                     self.same_timing,
                     picture.config.operating_points().timing_ols(),
@@ -1283,8 +1290,11 @@ impl<T> VvcAccessUnitAssembler<T> {
                 }
                 let vcl = nal.header().nal_unit_type.is_vcl();
                 let profile = if vcl {
-                    self.dci
-                        .require(picture.config.sequence().sps_field_seq_flag, false)
+                    let check = self
+                        .dci
+                        .check_slice(ols, nal, first_vcl, immediate, evidence);
+                    first_vcl = false;
+                    check
                 } else {
                     picture
                         .config

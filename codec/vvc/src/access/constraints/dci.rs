@@ -1,0 +1,409 @@
+//! H.266 §§7.4.3.1, 7.4.4.1–2. Each actual OLS in each CVS must
+//! satisfy one whole DCI PTL. Neither intersect the alternatives nor
+//! choose a new alternative for each picture.
+use super::{Constraints, Limits, NAMES, TimingOls, enabled};
+use crate::{
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcProfileTierLevel, VvcSyntax,
+};
+use bytes::Bytes;
+use std::sync::Arc;
+
+// Facts form a partial order: a PTL covering the union covers each
+// constituent. The converse does not hold for separate OLSs or CVSs.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(in crate::access) struct Evidence {
+    enabled: u64,
+    kinds: u16,
+    depth_minus8: u8,
+    chroma: u8,
+    ctu: u8,
+    fields: bool,
+    multilayer: bool,
+    dependent: bool,
+    mixed: bool,
+    delayed: bool,
+    standalone: bool,
+    multiple: bool,
+}
+
+impl Evidence {
+    pub(super) fn bound(
+        s: &super::VvcSequenceHeader,
+        pps: Option<&super::VvcPictureParameters>,
+    ) -> Self {
+        let p = &s.prefix;
+        Self {
+            enabled: enabled(s, pps),
+            depth_minus8: p.sample_format.expect("bound SPS").sps_bitdepth_minus8,
+            chroma: p.sps_chroma_format_idc as u8,
+            ctu: p.sps_log2_ctu_size_minus5,
+            fields: s.sps_field_seq_flag,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn check(&self, limits: &Limits) -> Constraints {
+        let violation = if self.depth_minus8 + limits.depth > 8 {
+            Some("gci_sixteen_minus_max_bitdepth_constraint_idc")
+        } else if self.chroma + limits.chroma > 3 {
+            Some("gci_three_minus_max_chroma_format_constraint_idc")
+        } else if self.ctu + limits.ctu > 3 {
+            Some("gci_three_minus_max_log2_ctu_size_constraint_idc")
+        } else {
+            let conflicts = self.enabled & limits.prohibited;
+            NAMES.get(conflicts.trailing_zeros() as usize).copied()
+        };
+        Constraints {
+            violation,
+            ..limits.slice
+        }
+    }
+
+    pub(in crate::access) fn picture(
+        mut self,
+        independent: bool,
+        mixed: bool,
+        immediate: Option<bool>,
+    ) -> Self {
+        self.dependent = !independent;
+        self.mixed = mixed;
+        self.delayed = immediate == Some(false);
+        self
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            enabled: self.enabled | other.enabled,
+            kinds: self.kinds | other.kinds,
+            depth_minus8: self.depth_minus8.max(other.depth_minus8),
+            chroma: self.chroma.max(other.chroma),
+            ctu: self.ctu.max(other.ctu),
+            fields: self.fields || other.fields,
+            multilayer: self.multilayer || other.multilayer,
+            dependent: self.dependent || other.dependent,
+            mixed: self.mixed || other.mixed,
+            delayed: self.delayed || other.delayed,
+            standalone: self.standalone || other.standalone,
+            multiple: self.multiple || other.multiple,
+        }
+    }
+
+    fn covers(self, other: Self) -> bool {
+        self.union(other) == self
+    }
+
+    fn covered_by(self, alternatives: &[Candidate]) -> bool {
+        alternatives.iter().any(|c| {
+            let constraints =
+                self.check(&c.limits)
+                    .for_picture(!self.dependent, Some(!self.delayed), self.mixed);
+            (!self.fields || c.fields)
+                && (!self.multilayer || c.multilayer)
+                && constraints.violation.is_none()
+                && constraints
+                    .check_types(self.kinds, !self.standalone, !self.multiple)
+                    .is_ok()
+        })
+    }
+
+    fn check_candidates(self, alternatives: &[Candidate]) -> VvcCodecResult<()> {
+        if self.covered_by(alternatives) {
+            return Ok(());
+        }
+        let reason = if self.fields && !alternatives.iter().any(|p| p.fields) {
+            "field picture excluded by every DCI profile"
+        } else if self.multilayer && !alternatives.iter().any(|p| p.multilayer) {
+            "multiple layers in one OLS excluded by every DCI profile"
+        } else if self.multilayer
+            && self.fields
+            && !alternatives.iter().any(|p| p.fields && p.multilayer)
+        {
+            "no DCI profile permits both fields and multiple layers in one OLS"
+        } else {
+            "no DCI profile covers all constraints of this OLS"
+        };
+        Err(VvcCodecError::picture(reason))
+    }
+}
+
+struct Candidate {
+    fields: bool,
+    multilayer: bool,
+    limits: Limits,
+}
+
+impl From<&VvcProfileTierLevel> for Candidate {
+    fn from(ptl: &VvcProfileTierLevel) -> Self {
+        Self {
+            fields: !ptl.ptl_frame_only_constraint_flag,
+            multilayer: ptl.ptl_multilayer_enabled_flag,
+            limits: ptl.known_constraints().map(Limits::new).unwrap_or_default(),
+        }
+    }
+}
+
+// §7.4.3.1 describes first-AU or external delivery. In a fragment
+// the first observed copy may be later. Until then retain only
+// incomparable requirements from the OLSs actually seen.
+// Allow an entire maximum-size VPS worth of distinct OLSs (§7.3.2.3).
+const HISTORY: usize = u8::MAX as usize + 2;
+
+#[derive(Default, Clone)]
+struct Earlier {
+    exact: Option<Arc<Vec<Evidence>>>,
+    excess: Option<Evidence>,
+}
+
+impl Earlier {
+    fn remember(&mut self, facts: Evidence) {
+        if facts.kinds == 0
+            || self
+                .exact
+                .as_ref()
+                .is_some_and(|v| v.iter().any(|p| p.covers(facts)))
+        {
+            return;
+        }
+        let exact = Arc::make_mut(self.exact.get_or_insert_default());
+        exact.retain(|p| !facts.covers(*p));
+        if exact.len() < HISTORY {
+            if exact.len() == exact.capacity() {
+                let more = exact.len().max(1).min(HISTORY - exact.len());
+                exact.reserve_exact(more);
+            }
+            exact.push(facts);
+        } else {
+            // No limit on the number of CVSes in streams without DCI.
+            self.excess = Some(self.excess.unwrap_or_default().union(facts));
+        }
+    }
+
+    fn check(&self, alternatives: &[Candidate]) -> VvcCodecResult<()> {
+        if let Some(exact) = &self.exact {
+            for facts in exact.iter() {
+                facts.check_candidates(alternatives)?;
+            }
+        }
+        if let Some(excess) = self.excess
+            && !excess.covered_by(alternatives)
+        {
+            // With just one candidate the union is exact: every condition
+            // is a prohibition on a single fact. With alternatives the
+            // omitted OLSs might have used different PTLs.
+            if alternatives.len() == 1 {
+                return excess.check_candidates(alternatives);
+            }
+            return Err(VvcCodecError::unsupported(
+                "late DCI needs more distinct OLS histories",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+struct OlsPictures {
+    first: Option<VvcLayerId>,
+    facts: Evidence,
+}
+
+impl OlsPictures {
+    fn include(
+        &mut self,
+        layer: VvcLayerId,
+        allow_multilayer: bool,
+        mut facts: Evidence,
+        candidates: Option<&[Candidate]>,
+    ) -> VvcCodecResult<()> {
+        facts.multilayer = *self.first.get_or_insert(layer) != layer;
+        if facts.multilayer && !allow_multilayer {
+            return Err(VvcCodecError::picture(
+                "multiple layers excluded by VPS profile",
+            ));
+        }
+        if !self.facts.covers(facts) {
+            self.facts = self.facts.union(facts);
+            if let Some(candidates) = candidates {
+                self.facts.check_candidates(candidates)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Shared by the physical splitter, standalone assembler and external
+/// AU extractor. A declared DCI is fixed until the bitstream ends.
+#[derive(Clone, Default)]
+pub(in crate::access) struct DciProfiles {
+    declared: Option<(Bytes, Arc<[Candidate]>)>,
+    earlier: Earlier,
+    single: OlsPictures,
+    pictures: Vec<OlsPictures>,
+    seen: Evidence,
+}
+
+impl DciProfiles {
+    pub fn observe(&mut self, nal: &VvcNalUnit) -> VvcCodecResult<()> {
+        // A small NAL may be a slice of a much larger transport record.
+        self.observe_with(nal, |payload| Bytes::copy_from_slice(payload))
+    }
+
+    pub fn observe_with(
+        &mut self,
+        nal: &VvcNalUnit,
+        retain: impl FnOnce(&Bytes) -> Bytes,
+    ) -> VvcCodecResult<()> {
+        let VvcSyntax::Dci(dci) = nal.syntax() else {
+            return Ok(());
+        };
+        // §§7.4.2.1–2, 7.4.3.1. The DCI layer ID is unconstrained.
+        if let Some((payload, _)) = &self.declared {
+            if payload != nal.payload() {
+                return Err(VvcCodecError::picture("DCI changed within a bitstream"));
+            }
+            return Ok(());
+        }
+        crate::access::config::check_budget(nal.encoded_len())?;
+        let candidates: Arc<[_]> = dci
+            .profile_tier_levels
+            .iter()
+            .map(Candidate::from)
+            .collect();
+        self.single.facts.check_candidates(&candidates)?;
+        for p in &self.pictures {
+            p.facts.check_candidates(&candidates)?;
+        }
+        self.earlier.check(&candidates)?;
+        self.earlier = Earlier::default();
+        self.declared = Some((retain(nal.payload()), candidates));
+        Ok(())
+    }
+
+    pub fn start_cvs(&mut self, layers: u64, ols: &TimingOls) {
+        if self.declared.is_none() {
+            self.earlier.remember(self.single.facts);
+            for p in &self.pictures {
+                self.earlier.remember(p.facts);
+            }
+        }
+        self.single = OlsPictures::default();
+        self.pictures.clear();
+        if !layers.is_power_of_two() {
+            self.pictures.resize(ols.count(), OlsPictures::default());
+        }
+    }
+
+    pub fn check_slice(
+        &mut self,
+        ols: &TimingOls,
+        nal: &VvcNalUnit,
+        first: bool,
+        immediate: bool,
+        mut facts: Evidence,
+    ) -> VvcCodecResult<()> {
+        let h = nal.header();
+        facts.kinds = 1 << h.nal_unit_type as u8;
+        facts.standalone = nal.picture_header().is_none();
+        facts.multiple = !first;
+        // Revisit OLSs only for new facts, not once per slice.
+        if first {
+            self.seen = facts;
+        } else if self.seen.covers(facts) {
+            return Ok(());
+        } else {
+            self.seen = self.seen.union(facts);
+        }
+        let layer = h.nuh_layer_id;
+        let mut applicable = ols.picture_profiles(
+            layer,
+            h.temporal_id(),
+            immediate || h.nal_unit_type.is_irap(),
+        );
+        let candidates = self.declared.as_ref().map(|(_, c)| c.as_ref());
+        if self.pictures.is_empty() {
+            // The sole actual layer has nested temporal scopes. The
+            // largest one retains every PU of all smaller scopes.
+            if applicable.next().is_some() {
+                self.single.include(layer, false, facts, candidates)?;
+            }
+        } else {
+            for (i, multi) in applicable {
+                self.pictures[i].include(layer, multi, facts, candidates)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn required(enabled: u64) -> Evidence {
+        Evidence {
+            enabled,
+            kinds: 1 << crate::VvcNaluType::TrailNut as u8,
+            ..Default::default()
+        }
+    }
+
+    fn candidate(prohibited: u64) -> Candidate {
+        Candidate {
+            fields: true,
+            multilayer: true,
+            limits: Limits {
+                prohibited,
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn no_dci_retains_only_incomparable_requirements() {
+        assert!(size_of::<Evidence>() <= 24);
+        let mut earlier = Earlier::default();
+        for _ in 0..(HISTORY * 4) {
+            for tools in [1, 2, 3, 1, 2] {
+                earlier.remember(required(tools));
+            }
+        }
+        assert_eq!(earlier.exact.as_deref().unwrap().as_slice(), &[required(3)]);
+        assert!(earlier.excess.is_none());
+        assert!(earlier.check(&[candidate(1), candidate(2)]).is_err());
+    }
+
+    #[test]
+    fn late_dci_only_needs_an_upper_bound_proof_when_the_exact_history_overflows() {
+        // One of each pair of nine tools is present. Distinct records
+        // are incomparable and each can use one of two alternatives.
+        let mut earlier = Earlier::default();
+        let requirement = |i: u64| required(i | ((!i & 0x1ff) << 9));
+        let alternatives = [candidate(1), candidate(1 << 9)];
+        for i in 0..HISTORY as u64 {
+            earlier.remember(requirement(i));
+        }
+        assert_eq!(earlier.exact.as_ref().unwrap().len(), HISTORY);
+        assert!(earlier.excess.is_none());
+        earlier.check(&alternatives).unwrap();
+        earlier.remember(requirement(HISTORY as u64));
+        earlier.check(&alternatives).unwrap();
+        earlier.remember(requirement(HISTORY as u64 + 1));
+        assert_eq!(earlier.exact.as_ref().unwrap().len(), HISTORY);
+        assert!(matches!(
+            earlier.check(&alternatives),
+            Err(VvcCodecError::Unsupported { .. })
+        ));
+        earlier.check(&[candidate(0)]).unwrap();
+        // This prohibited tool occurs only in the omitted history.
+        earlier.remember(required(1 << 23));
+        assert!(matches!(
+            earlier.check(&[candidate(1 << 23)]),
+            Err(VvcCodecError::InvalidPicture { .. })
+        ));
+        // A proven violation takes precedence over missing evidence.
+        assert!(matches!(
+            earlier.check(&[candidate(1)]),
+            Err(VvcCodecError::InvalidPicture { .. })
+        ));
+    }
+}
