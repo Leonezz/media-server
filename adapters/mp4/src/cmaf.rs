@@ -318,18 +318,19 @@ impl CmafSegmenter {
             .as_ref()
             .map(CencProtectionConfig::init_metadata)
             .transpose()?;
-        // The mux plan is committed by the first accepted AV2 access point.
-        // Never publish an audio-only CODECS value for a muxed presentation.
-        let video_codec_rfc6381 = video
-            .map(|cfg| {
-                rfc6381_codec_string(&cfg.entry).ok_or_else(|| {
-                    Mp4AdapterError::UnsupportedCodec(format!(
-                        "no unambiguous manifest declaration for {}",
-                        cfg.entry.format()
-                    ))
-                })
-            })
-            .transpose()?;
+        // AV2 needs a resolved declaration at its first accepted access point.
+        // For other codecs, an unavailable value suppresses the entire CODECS
+        // attribute through codecs_attr(), without losing the media itself.
+        let video_codec_rfc6381 = video.and_then(|cfg| rfc6381_codec_string(&cfg.entry));
+        if video_codec_rfc6381.is_none()
+            && let Some(cfg) = video
+            && Av2SampleEntryKind::from_fourcc(cfg.entry.format()).is_some()
+        {
+            return Err(Mp4AdapterError::UnsupportedCodec(format!(
+                "no unambiguous manifest declaration for {}",
+                cfg.entry.format()
+            )));
+        }
         events.push(CmafEvent::Init(CmafInitSegment {
             bytes,
             video_codec_rfc6381,
