@@ -174,10 +174,10 @@
 | SRT / RIST | 推拉 | H.264 / HEVC / 单层 VVC | AAC / Opus / MP3 / AC-3 | 使用 MPEG-TS。RIST 支持 Simple 和 Main 两种配置 |
 | WebRTC | WHIP 推流、WHEP 拉流 | `V_ALL` | Opus | 按 SDP 协商，支持 Simulcast 选层 |
 | MoQ | 推拉 | `V_ALL` | AAC / Opus | 浏览器需通过 WebTransport 协商 `moqt-23` 并支持对应的 WebCodecs 编解码器 |
-| CMAF | 推流 | `V_ALL` / 单层 AV2（实验性） | AAC / Opus / AC-3 | 上传含初始化段的分片 MP4。AV2 还需首个有效视频样本 |
+| CMAF | 推流 | `V_ALL` / 单纹理流 AV2（实验性） | AAC / Opus / AC-3 | 上传含初始化段的分片 MP4。AV2 还需首个有效视频样本 |
 | HTTP-FLV | 拉流 | `V_ALL` | AAC / Opus / MP3 / AC-3 | `standard` 模式仅输出传统 FLV 支持的轨道 |
-| HTTP-fMP4 | 拉流 | `V_ALL` / 单层 AV2（实验性） | AAC / Opus / MP3 / AC-3 | 连续返回初始化段和媒体分片。AV2 直接从初始化段和样本取配置 |
-| HLS、DASH | 拉流 | `V_ALL` / 单层 AV2（实验性） | AAC / Opus / AC-3 | 两者共享 CMAF 分片窗口。AV2 还须核对所选清单项的编码声明 |
+| HTTP-fMP4 | 拉流 | `V_ALL` / 单纹理流 AV2（实验性） | AAC / Opus / MP3 / AC-3 | 连续返回初始化段和媒体分片。AV2 直接从初始化段和样本取配置 |
+| HLS、DASH | 拉流 | `V_ALL` / 单纹理流 AV2（实验性） | AAC / Opus / AC-3 | 两者共享 CMAF 分片窗口。AV2 还须核对所选清单项的编码声明 |
 
 表中列出服务端各入口的编码范围。组合两行时先取输入、输出轨道的交集，再检查配置、样本边界和接收端能力。例如 RTMP 输入 H.264 + AAC 时，可以用 HTTP-fMP4 保留两轨，WHEP 将只协商视频。
 
@@ -198,7 +198,9 @@
 
 #### AV2 的实验性 MP4 和直播路径
 
-文件读写和直播适配采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。两种样本项都要求 `ftyp` 声明 `av02` 品牌。每个样本恰好包含一个完整时间单元，可以有多幅画面。多帧头（MFH）随样本携带。样本内不放时间分隔符、填充或内容解释（CI）OBU。可表达的色彩、位深和像素宽高比写入容器。文件检查、MP4 剪辑和 Annex B 提取支持同轨多个扩展层（X）和嵌入层（M），按当前有效声明识别主层。复用同一样本项时保留各流的引用和显示历史。切换样本项时只交接待显示画面，按原逻辑流和生产画面的时间戳交付，不跨配置借用参考图。当前直播路径限单层、单视频轨。无法映射的元数据和 AV2 加密轨道不受支持。
+文件读写和直播适配采用 [AV2-ISOBMFF 草案 5e2d7a3](https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs)。两种样本项都要求 `ftyp` 声明 `av02` 品牌。每个样本恰好包含一个完整时间单元，可以有多幅画面。多帧头（MFH）随样本携带。样本内不放时间分隔符、填充或内容解释（CI）OBU。可表达的色彩、位深和像素宽高比写入容器。文件检查、MP4 剪辑和 Annex B 提取支持同轨多个扩展层（X）和嵌入层（M），按当前有效声明识别主层。复用同一样本项时保留各流的引用和显示历史。切换样本项时只交接待显示画面，按原逻辑流和生产画面的时间戳交付，不跨配置借用参考图。无法映射的元数据和 AV2 加密轨道不受支持。
+
+**直播和客户端录制**使用一条视频轨，接收一条位于 X0 的纹理流。可包含多个嵌入层和时间层。每个时间单元写成一个样本，各层共用该样本的 DTS、CTS 和时长。嵌入层可在不同样本中交替出现，样本项使用序列声明的最大宽高。直接写在样本项里的颜色和像素属性始终属于该条目中最先确定的最低层。不能在后续样本中改绑到更低层。切换条目时重新核验参数来源和层绑定。多嵌入层要求各层码流内的有效颜色一致，不能用容器颜色补齐其他层，也不接收需要为各层单独传递的色度位置或像素宽高比。多扩展层、透明度和深度图仍需走文件路径。
 
 | 样本项 | 解码配置 | 选择方式 |
 | --- | --- | --- |
@@ -256,7 +258,7 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 | 检测已知视频流 | `./yam_client --format json pull "$STREAM_URL" --protocol httpflv --duration 10s --min-video-frames 1 --max-ttff-ms 3000` | 先将 `STREAM_URL` 设为可访问的播放地址；`http://` 与 `https://` 地址必须显式传 `--protocol`（可选 `httpflv`、`httpfmp4`、`httpts`、`hls`、`dash`、`whep`、`onvif`，HTTPS 还可选 `moq-wt`）。首个媒体帧到达时间和视频帧总数是两个独立条件，纯音频源应改用 `--min-audio-frames` |
 | 从 MPEG-TS 推送 VVC | `./yam_client push rtsp://127.0.0.1:8554/live/demo --source ts --input source.ts` | 使用接收端实际监听的 RTSP 地址。输入可含分布在多个 PID 的时间层，输出仍为单层 VVC |
 | 检查并录制 VVC | `./yam_client pull "$RTSP_URL" --duration 10s --expect-video vvc --min-video-frames 1 -o capture.ts` | 使用可拉取的单层 VVC RTSP 地址。用 `yams-probe info capture.ts --format json` 检查接收的轨道和样本 |
-| 通过 CMAF 推送 AV2 | `./yam_client push http://127.0.0.1:8000/cmaf/v1/live/av2 --protocol cmaf --source mp4 --input sample-av2.mp4` | 先启动服务并准备符合[封装要求](#av2-isobmff)且时长足够的单层 AV2 文件。在推流期间用另一终端拉取 |
+| 通过 CMAF 推送 AV2 | `./yam_client push http://127.0.0.1:8000/cmaf/v1/live/av2 --protocol cmaf --source mp4 --input sample-av2.mp4` | 先启动服务并准备符合[封装要求](#av2-isobmff)且时长足够的单纹理流 AV2 文件。在推流期间用另一终端拉取 |
 | 检查并录制 AV2 | `./yam_client pull http://127.0.0.1:8000/fmp4/v1/live/av2.mp4 --protocol httpfmp4 --duration 10s --expect-video av2 --min-video-frames 1 -o capture-av2.mp4` | 同时检查编码和视频帧数。用 `yams-probe info capture-av2.mp4 --verbose --format json` 核对编码和轨道 |
 | 生成本地测试文件 | `./yam_client pipe -i synthetic -o sample.mp4 -o sample.m4s --duration 3s` | 一次写出 MP4 和分片 MP4。请在空目录运行，避免与已有文件冲突 |
 | 检查本机 YAMS Server 跨协议分发 | `./yam_client --format json matrix --ingest rtmp --egress httpflv,rtsp` | 先用示例配置启动 Server。自动发现端口、推流、拉流和清理，核对 `passed` 为 2 且 `failed` 为 0。任意用例失败，命令以非零状态退出 |
@@ -264,16 +266,16 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 
 `push --source ts` 和 `pipe --in-format ts` 可以从文件或标准输入读取 MPEG-TS。`pipe` 对本地文件识别 `.ts` 扩展名，显式格式优先。运行 `./yam_client pipe -i - --in-format ts -o copy.ts < source.ts` 可将输入解复用后重新封装。支持 188、192 和 204 字节包，按节目表选择首个匹配节目的音视频轨和相关的 VVC 时间层。向 RTSP 推送时，如果节目表已声明 VVC 和音频，客户端会在探测总期限内等待两条轨的实际配置。只更换音频 PID 时仍按原视频的解码时钟交织。连续计数中断、同步丢失和结尾截断会报错。当节目时钟（PCR）到达解码时间（DTS），且语法、参考配置和各层顺序能确认画面完整时，解复用器可交付已按声明长度收齐的 VVC 画面。未声明 PES 长度时，还要求已建立配置、PES 从带时间戳的访问单元分隔符（AUD）开始，并在接收到该 PES 后观察到适用的 PCR。低延迟 HRD 允许后续数据迟到时仍须等待。音频不会因读入超时而越过正在组装的视频。正常读到文件末尾时排空其余完整画面。标准输入不能循环播放，TS 输入不接受 MP4 轨道编号或解密选项。
 
-`push --source ivf` 和 `pipe --in-format ivf` 可读取单层 AV2 的 `AV02` IVF 文件。IVF 只提供 PTS。确认解码顺序与显示顺序相同后，用 `--ivf-pts-as-dts N` 指定 DTS 等于 PTS，并给出末幅画面持续的 IVF 时钟刻度数。其余画面的时长按相邻 PTS 之差计算。下例假定末幅持续一个刻度。
+`push --source ivf` 和 `pipe --in-format ivf` 可读取包含一条 AV2 纹理流的 `AV02` IVF 文件。IVF 只提供 PTS。确认解码顺序与显示顺序相同后，用 `--ivf-pts-as-dts N` 指定 DTS 等于 PTS，并给出最后一条记录持续的 IVF 时钟刻度数。其余记录的时长按相邻 PTS 之差计算。下例假定末条记录持续一个刻度。
 
 ```sh
 ./yam_client pipe -i clip.ivf --in-format ivf --ivf-pts-as-dts 1 -o out.mp4 -o out.m4s -o stats
 ./yam_client push http://127.0.0.1:8000/cmaf/v1/live/av2 --protocol cmaf --source ivf --input clip.ivf --ivf-pts-as-dts 1
 ```
 
-客户端在打开输出前检查整份文件，要求首幅为闭合随机访问点、PTS 严格递增、每条记录以一个时间分隔符开头且只含一幅立即显示的画面。隐藏帧、重排、重显、解码器模型或换算后时长为零的记录会报错。输入必须是可重读的普通文件。`stats` 和 `discard` 按纳秒检查时间戳。写 MP4、fMP4 或推送 CMAF 时，视频以第一幅为原点，按源时基直接换算为 90 kHz 刻度。`--loop` 会预检所有可达的舍入相位。普通 MP4 可在闭合随机访问点更换可表示的配置，分片和 CMAF 输出要求配置稳定。
+客户端在打开输出前检查整份文件，要求从闭合随机访问点开始，PTS 严格递增。每条记录以一个时间分隔符开头，每个出现的嵌入层各有一幅立即显示的画面。多嵌入层或多时间层输入须保持解码配置稳定，IVF 宽高要与序列最大宽高一致。隐藏帧、重排、重显、解码器模型或换算后时长为零的记录会报错。输入必须是可重读的普通文件。`stats` 和 `discard` 按纳秒检查时间戳。写 MP4、fMP4 或推送 CMAF 时，视频以第一幅为原点，按源时基直接换算为 90 kHz 刻度。`--loop` 会预检所有可达的舍入相位。单层输入写入普通 MP4 时可在闭合随机访问点更换可表示的配置，分片和 CMAF 输出要求配置稳定。
 
-AV2 内容解释元数据声明固定显示间隔（`equal_picture_interval`）时，客户端按原始有理数校验相邻画面的间隔。单次播放可以另设末幅时长。循环播放时，末幅到下一轮首幅也必须满足声明。例如源时基为 1/72000 秒、帧率为 24000/1001 时，循环应使用 `--ivf-pts-as-dts 3003`。
+AV2 内容解释元数据声明固定显示间隔（`equal_picture_interval`）时，客户端按原始有理数校验相邻时间单元的间隔，同一时间单元内的多幅画面只计一次。单次播放可以另设末条记录时长。循环播放时，本轮末条记录到下一轮首条记录也必须满足声明。例如源时基为 1/72000 秒、帧率为 24000/1001 时，循环应使用 `--ivf-pts-as-dts 3003`。
 
 每路录制队列最多等待 128 帧，16 MiB 的字节预算包括正在写入的帧。队列持续阻塞 5 秒会报错。Unix 上输出到管道、套接字或终端时可取消阻塞写入。普通文件写入在帧间检查取消。
 
