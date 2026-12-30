@@ -38,14 +38,12 @@ impl WireInspectWith<Version> for RtmpS2CCommands {
         reader: &mut C,
         version: Version,
     ) -> Result<Self, Self::Error> {
-        reader.delegated_text(
-            Value::SCHEMA.root,
+        delegated_string(
+            reader,
+            &mut DecodeContext::new(version),
             0,
             CallCommandResponse::F.command_name,
-            |reader| {
-                Value::read_string(reader, version)?
-                    .ok_or_else(|| unexpected("expect s2c command name string"))
-            },
+            "expect s2c command name string",
             |reader, cmd_name| decode_response_tail(reader, version, cmd_name),
             |response| matches!(response, Self::Call(_)),
         )
@@ -168,13 +166,12 @@ impl WireInspectWith<Version> for CallCommandResponse {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        reader.delegated_text(
-            Value::SCHEMA.root,
+        delegated_string(
+            reader,
+            &mut DecodeContext::new(header),
             0,
             Self::F.command_name,
-            |reader| {
-                Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))
-            },
+            "expect string type",
             |reader, command_name| {
                 Ok(Self {
                     command_name,

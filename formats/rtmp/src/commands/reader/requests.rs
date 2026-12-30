@@ -8,10 +8,12 @@ impl WireInspectWith<Version> for RtmpC2SCommands {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let command_name =
-            Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
+        let mut context = DecodeContext::new(header);
+        let command_name = context
+            .read_text(reader)?
+            .ok_or_else(|| unexpected("expect string type"))?;
 
-        match command_name.as_str() {
+        match command_name.as_ref() {
             c2s_command_names::CONNECT => Ok(RtmpC2SCommands::Connect(
                 ConnectCommandRequest::decode_wire_with(reader, header)?,
             )),
@@ -34,7 +36,7 @@ impl WireInspectWith<Version> for RtmpC2SCommands {
                 ReceiveVideoCommand::decode_wire_with(reader, header)?,
             )),
             c2s_command_names::PUBLISH => Ok(RtmpC2SCommands::Publish(
-                PublishCommand::decode_wire_with(reader, header)?,
+                PublishCommand::decode_arguments(reader, &mut context)?,
             )),
             c2s_command_names::SEEK => Ok(RtmpC2SCommands::Seek(SeekCommand::decode_wire_with(
                 reader, header,
@@ -45,7 +47,7 @@ impl WireInspectWith<Version> for RtmpC2SCommands {
             // `close`, `closeStream`, `releaseStream`, `FCPublish`, `FCUnpublish`, and custom RPCs
             _ => Ok(RtmpC2SCommands::Call(CallCommandRequest::decode_wire_with(
                 reader,
-                (header, command_name),
+                (header, command_name.into()),
             )?)),
         }
     }
@@ -221,16 +223,25 @@ impl WireInspectWith<Version> for PublishCommand {
         reader: &mut C,
         header: Version,
     ) -> Result<Self, Self::Error> {
-        let transaction_id = read_stream_header(reader, header)?;
-        let publishing_name =
-            Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))?;
-        reader.delegated_text(
-            Value::SCHEMA.root,
+        Self::decode_arguments(reader, &mut DecodeContext::new(header))
+    }
+}
+
+impl PublishCommand {
+    fn decode_arguments(
+        reader: &mut impl ByteCursor,
+        context: &mut DecodeContext,
+    ) -> ChunkMessageResult<Self> {
+        let transaction_id = read_stream_header(reader, context.version())?;
+        let publishing_name = context
+            .read_text(reader)?
+            .ok_or_else(|| unexpected("expect string type"))?;
+        delegated_string(
+            reader,
+            context,
             4,
             Self::F.publishing_type,
-            |reader| {
-                Value::read_string(reader, header)?.ok_or_else(|| unexpected("expect string type"))
-            },
+            "expect string type",
             |_, publishing_type| {
                 if !matches!(
                     publishing_type.as_str(),
@@ -241,7 +252,7 @@ impl WireInspectWith<Version> for PublishCommand {
                 Ok(Self {
                     _command_name: c2s_command_names::PUBLISH.to_string(),
                     _transaction_id: transaction_id,
-                    publishing_name,
+                    publishing_name: publishing_name.into(),
                     publishing_type,
                 })
             },
