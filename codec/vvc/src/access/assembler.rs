@@ -851,8 +851,8 @@ impl<T> VvcAccessUnit<T> {
     pub fn layer_id(&self) -> VvcLayerId {
         self.picture.header.nuh_layer_id
     }
-    pub(super) fn hrd_signal(&self) -> (super::timing::removal::Signal, bool) {
-        (self.targets.hrd, self.picture.not_discardable())
+    pub(super) fn hrd_signal(&self) -> (&super::timing::removal::Signal, bool) {
+        (&self.targets.hrd, self.picture.not_discardable())
     }
     pub fn temporal_id(&self) -> u8 {
         self.picture.header.temporal_id()

@@ -1,24 +1,34 @@
 //! H.266 §§C.2.3, C.3.3 and D.4.2. A clock for a continuous sequence of
 //! whole AUs, measured from the first removal. No transport or wall clock.
 use super::VvcHrdSublayer;
-use crate::{VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult};
-use codec_h26x::{VvcBufferingPeriod, VvcSeiTiming};
+use crate::{
+    VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, params::MAX_TEMPORAL_ID,
+};
+use codec_h26x::{VvcBufferingPeriod, VvcPtSublayer, VvcSeiTiming};
+use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Period {
     width: u8,
     highest: u8,
+    selected: u8,
     concatenation: bool,
     alternative: bool,
+    // (1634) infers zero at the highest sublayer and for an absent offset.
+    offset: u64,
+    deltas: Option<Arc<[u32]>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Delays {
     removal_minus1: u32,
     output: u32,
+    // PT syntax begins at the SEI NAL's TemporalId. Retain only the rows
+    // from Htid up to but excluding bp_max_sublayers_minus1, in that order.
+    lower: Box<[Option<VvcPtSublayer>]>,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 enum Binding<T> {
     #[default]
     Absent,
@@ -28,7 +38,7 @@ enum Binding<T> {
 
 // Retain only the chosen OLS's complete-picture evidence, never a subpicture
 // layout or an unparsed payload. A present PT without a BP is not an absent PT.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(in crate::access) struct Signal {
     bp: Binding<Period>,
     pt: Binding<Delays>,
@@ -39,14 +49,24 @@ impl Signal {
         &mut self,
         timing: VvcSeiTiming,
         bp: Option<&VvcBufferingPeriod>,
+        selected: u8,
     ) {
         if timing.has_buffering_period() {
             self.bp = bp.map_or(Binding::Unresolved, |bp| {
+                let table = &bp.bp_cpb_removal_delay_delta_val;
                 Binding::Bound(Period {
                     width: bp.bp_cpb_removal_delay_length_minus1 + 1,
                     highest: bp.bp_max_sublayers_minus1,
+                    selected,
                     concatenation: bp.bp_concatenation_flag,
                     alternative: bp.bp_use_alt_cpb_params_flag == Some(true),
+                    offset: bp
+                        .bp_dpb_output_tid_offset
+                        .get(usize::from(selected))
+                        .copied()
+                        .unwrap_or(0),
+                    deltas: (selected < bp.bp_max_sublayers_minus1 && !table.is_empty())
+                        .then(|| Arc::from(table.as_slice())),
                 })
             });
         }
@@ -55,11 +75,29 @@ impl Signal {
         }
     }
 
-    pub(in crate::access) fn bind(&mut self, removal_minus1: u32, output: u32) {
+    pub(in crate::access) fn bind(
+        &mut self,
+        removal_minus1: u32,
+        output: u32,
+        lower: &[Option<VvcPtSublayer>],
+    ) {
         self.pt = Binding::Bound(Delays {
             removal_minus1,
             output,
+            lower: lower.into(),
         });
+    }
+
+    pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
+        let table = match &self.bp {
+            Binding::Bound(period) => period.deltas.as_deref().map_or(0, std::mem::size_of_val),
+            _ => 0,
+        };
+        table
+            + match &self.pt {
+                Binding::Bound(pt) => std::mem::size_of_val(&*pt.lower),
+                _ => 0,
+            }
     }
 }
 
@@ -101,13 +139,91 @@ impl Counter {
     }
 }
 
+const SUBLAYERS: usize = MAX_TEMPORAL_ID as usize + 1;
+
+#[derive(Clone, Copy)]
+struct Predictors([Option<Counter>; SUBLAYERS]);
+
+impl Predictors {
+    // Immediately after a BP, (1632) resets the MSB without looking at the
+    // previous syntax. This also covers an absent lower row on the first AU.
+    const RESET: Self = Self(
+        [Some(Counter {
+            msb: 0,
+            minus1: 0,
+            reset: true,
+        }); SUBLAYERS],
+    );
+
+    fn advance(
+        self,
+        period: &Period,
+        pt: &Delays,
+        reset: bool,
+    ) -> VvcCodecResult<(Self, u64, u64)> {
+        let top = usize::from(period.highest);
+        let first = usize::from(period.selected);
+        if pt.lower.len() != top - first {
+            return Err(VvcCodecError::picture("inconsistent PT sublayer count"));
+        }
+        let mut next = Self([None; SUBLAYERS]);
+        let (counter, highest) = self.0[top].ok_or_else(missing_predictor)?.next(
+            pt.removal_minus1,
+            period.width,
+            reset,
+        )?;
+        next.0[top] = Some(counter);
+        let mut value = Some(highest);
+        for (i, entry) in pt.lower.iter().enumerate().rev() {
+            let Some(row) = entry else {
+                // (1633) inherits the next higher value for this AU only.
+                // It does not declare a new minus-one syntax element.
+                continue;
+            };
+            let index = first + i;
+            let minus1 = match row.pt_cpb_removal_delay_minus1 {
+                Some(direct) => direct,
+                None => {
+                    let slot = row.pt_cpb_removal_delay_delta_idx.unwrap_or(0);
+                    let delta = period
+                        .deltas
+                        .as_deref()
+                        .and_then(|t| t.get(usize::from(slot)))
+                        .ok_or_else(|| {
+                            VvcCodecError::picture("PT delta has no matching BP entry")
+                        })?;
+                    pt.removal_minus1
+                        .checked_add(*delta)
+                        .ok_or_else(|| VvcCodecError::picture("CPB removal delay exceeds 2^32"))?
+                }
+            };
+            value = self.0[index]
+                .map(|prev| {
+                    let (counter, delay) = prev.next(minus1, period.width, reset)?;
+                    next.0[index] = Some(counter);
+                    Ok::<_, VvcCodecError>(delay)
+                })
+                .transpose()?;
+        }
+        Ok((
+            if reset { Self::RESET } else { next },
+            value.ok_or_else(missing_predictor)?,
+            highest,
+        ))
+    }
+}
+
+fn missing_predictor() -> VvcCodecError {
+    VvcCodecError::unsupported("missing VVC CPB delay predictor for temporal sublayer")
+}
+
 #[derive(Clone)]
 struct Active {
     previous: VvcAssemblyPosition,
     time: VvcHrdTime,
     period: Period,
     base: u64,
-    predictor: Counter,
+    predictor: Predictors,
 }
 
 /// Derives the AU-level timestamps of an independent layer in assembly order.
@@ -123,8 +239,8 @@ impl VvcHrdClock {
     pub fn observe<T>(&mut self, unit: &VvcAccessUnit<T>) -> VvcCodecResult<Option<VvcHrdTime>> {
         let (signal, reference) = unit.hrd_signal();
         let active = self.0.as_ref();
-        let period = match signal.bp {
-            Binding::Absent => active.map(|a| a.period),
+        let period = match &signal.bp {
+            Binding::Absent => active.map(|a| &a.period),
             Binding::Bound(bp) => Some(bp),
             Binding::Unresolved => {
                 return Err(VvcCodecError::unsupported(
@@ -132,7 +248,7 @@ impl VvcHrdClock {
                 ));
             }
         };
-        let pt = match signal.pt {
+        let pt = match &signal.pt {
             Binding::Absent if period.is_none() => return Ok(None),
             Binding::Absent => {
                 return Err(VvcCodecError::picture(
@@ -156,11 +272,11 @@ impl VvcHrdClock {
         let row =
             VvcHrdSublayer::for_tid(&hrd.sublayers, sps.prefix.sps_max_sublayers_minus1, htid)
                 .ok_or_else(|| VvcCodecError::picture("missing VVC HRD sublayer"))?;
-        // (1605), (1608), (1610), (1634). At the highest BP sublayer
-        // AuDpbOutputDelta is zero. AU-level operation is also possible
+        // (1605), (1608), (1610). AU-level operation is possible even
         // when DU information is present. Never substitute DU sub-ticks.
         if !unit.config().is_independent_layer()
-            || period.highest != htid
+            || period.selected != htid
+            || htid > period.highest
             || period.alternative
             || (active.is_some() && start && period.concatenation)
             || row.low_delay_hrd_flag == Some(true)
@@ -171,19 +287,18 @@ impl VvcHrdClock {
         }
         let num_units_in_tick = hrd.general.num_units_in_tick;
         let time_scale = hrd.general.time_scale;
-        let (removal, base, predictor) = if let Some(active) = active {
+        let (removal, top_removal, base, predictor) = if let Some(active) = active {
             // (1632) predicts each sublayer independently. A new BP can
             // change the selected Htid without breaking assembly order.
             if !unit.follows(&active.previous)
                 || period.highest != active.period.highest
+                || htid != active.period.selected
                 || time_scale != active.time.time_scale
                 || num_units_in_tick != active.time.num_units_in_tick
             {
                 return Err(VvcCodecError::unsupported("discontinuous VVC HRD clock"));
             }
-            let (counter, delay) = active
-                .predictor
-                .next(pt.removal_minus1, period.width, start)?;
+            let (counter, delay, highest) = active.predictor.advance(period, pt, start)?;
             let removal = active.base.checked_add(delay).ok_or_else(clock_overflow)?;
             if removal <= active.time.removal {
                 return Err(VvcCodecError::picture(
@@ -192,6 +307,10 @@ impl VvcHrdClock {
             }
             (
                 removal,
+                active
+                    .base
+                    .checked_add(highest)
+                    .ok_or_else(clock_overflow)?,
                 if start { removal } else { active.base },
                 if reference { counter } else { active.predictor },
             )
@@ -201,28 +320,26 @@ impl VvcHrdClock {
                     "VVC HRD requires a non-discardable start",
                 ));
             }
-            (
-                0,
-                0,
-                Counter {
-                    msb: 0,
-                    minus1: pt.removal_minus1,
-                    reset: true,
-                },
-            )
+            (0, 0, 0, Predictors::RESET)
         };
         let time = VvcHrdTime {
             num_units_in_tick,
             time_scale,
             removal,
-            output: removal
+            // (1610), (1634) cancel CpbRemovalDelayVal[Htid]. Use
+            // the old BP base for both delays, even on the next BP's AU.
+            output: top_removal
                 .checked_add(u64::from(pt.output))
+                .and_then(|v| v.checked_add(period.offset))
                 .ok_or_else(clock_overflow)?,
         };
+        if time.output < time.removal {
+            return Err(VvcCodecError::picture("VVC output precedes CPB removal"));
+        }
         self.0 = Some(Active {
             previous: unit.position(),
             time,
-            period,
+            period: period.clone(),
             base,
             predictor,
         });
@@ -283,6 +400,76 @@ mod tests {
     }
 
     #[test]
+    fn selected_sublayer_changes_both_clocks_and_uses_its_own_period_base() {
+        // VTM 24.0 with OPI Htid=2, extracted from a stream with BP maximum 4.
+        // A 30 Hz clock, four ticks per T2 picture, dpb_output_tid_offset[2]=4.
+        // The source PTs after the second IDR at tick 20 give three extra
+        // output ticks. Expose them exactly so callers can check cadence.
+        let data = include_bytes!("../../../tests/vtm-hrd-t2.vvc");
+        let pictures = assemble(data, None);
+        let expected = [8, 24, 16, 12, 20, 40, 35, 31, 39, 47];
+        assert_eq!(pictures.len(), expected.len());
+        let mut clock = VvcHrdClock::default();
+        for (i, (picture, output)) in pictures.iter().zip(expected).enumerate() {
+            assert_eq!(picture.operating_point().highest_tid(), 2);
+            let time = clock.observe(picture).unwrap().unwrap();
+            assert_eq!((time.removal, time.output), (4 * i as u64, output));
+        }
+    }
+
+    #[test]
+    fn a_missing_row_inherits_the_next_value_and_a_delta_may_have_an_implicit_index() {
+        let mut period = Period {
+            width: 6,
+            highest: 2,
+            selected: 0,
+            concatenation: false,
+            alternative: false,
+            offset: 0,
+            deltas: Some(Arc::from([3])),
+        };
+        let mut pt = Delays {
+            removal_minus1: 1,
+            output: 0,
+            lower: Box::new([
+                None,
+                Some(VvcPtSublayer {
+                    pt_cpb_removal_delay_delta_enabled_flag: Some(false),
+                    pt_cpb_removal_delay_delta_idx: None,
+                    pt_cpb_removal_delay_minus1: Some(5),
+                }),
+            ]),
+        };
+        let (old, selected, top) = Predictors::RESET.advance(&period, &pt, false).unwrap();
+        assert_eq!((selected, top), (6, 2));
+        pt.removal_minus1 = 0;
+        pt.lower[1] = Some(VvcPtSublayer {
+            pt_cpb_removal_delay_delta_enabled_flag: Some(true),
+            pt_cpb_removal_delay_delta_idx: None,
+            pt_cpb_removal_delay_minus1: None,
+        });
+        // Only sublayer 1 wraps. Htid 0 inherits its full value, including the MSB.
+        let (_, selected, top) = old.advance(&period, &pt, false).unwrap();
+        assert_eq!((selected, top), (68, 1));
+        pt.lower[0] = Some(VvcPtSublayer {
+            pt_cpb_removal_delay_delta_enabled_flag: Some(false),
+            pt_cpb_removal_delay_delta_idx: None,
+            pt_cpb_removal_delay_minus1: Some(9),
+        });
+        // Inheritance alone cannot supply a previous minus-one predictor.
+        assert!(old.advance(&period, &pt, false).is_err());
+        let (new, _, _) = Predictors::RESET.advance(&period, &pt, true).unwrap();
+        let (_, selected, top) = new.advance(&period, &pt, false).unwrap();
+        assert_eq!((selected, top), (10, 1));
+        pt.removal_minus1 = u32::MAX;
+        period.width = 32;
+        assert!(new.advance(&period, &pt, false).is_err());
+        pt.removal_minus1 -= 3;
+        let (_, _, top) = new.advance(&period, &pt, false).unwrap();
+        assert_eq!(top, (1 << 32) - 3);
+    }
+
+    #[test]
     fn new_buffering_period_cannot_reuse_a_different_sublayer_counter() {
         let mut data = include_bytes!("../../../tests/vtm-hrd-6.vvc").to_vec();
         // A legal six-tick interval across the second IDR.
@@ -295,10 +482,10 @@ mod tests {
         }
         // Model an earlier selection at another Htid. A fresh BP can
         // supply this AU's syntax, but cannot recover the old predictor i.
-        let previous = clock.0.as_ref().unwrap().period.highest;
-        clock.0.as_mut().unwrap().period.highest = if previous == 0 { 1 } else { 0 };
+        let previous = clock.0.as_ref().unwrap().period.selected;
+        clock.0.as_mut().unwrap().period.selected = if previous == 0 { 1 } else { 0 };
         assert!(clock.observe(&units[6]).is_err());
-        clock.0.as_mut().unwrap().period.highest = previous;
+        clock.0.as_mut().unwrap().period.selected = previous;
         assert_eq!(clock.observe(&units[6]).unwrap().unwrap().removal, 6);
     }
 

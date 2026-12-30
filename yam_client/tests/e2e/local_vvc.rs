@@ -21,6 +21,11 @@ const B: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
 // The test encoder initialized displayElementalPeriods to 1. The stock
 // decoder reports POC 0,4,2,1,3,5 and PT output delays 4,7,4,2,3,4.
 const HRD: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-hrd-6.vvc");
+// TemporalId <= 2 of a 38-picture VTM 24.0 GOP16 sequence (same
+// setup as HRD), with an OPI selecting Htid 2. The first BP has an
+// indexed table. The second one changes the table and signals direct
+// delays on the IDR. The original post-IDR PTs are checked below.
+const HRD_T2: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-hrd-t2.vvc");
 // Decoded picture 3 is the first one displayed. A 3-frame delay is the
 // smallest constant offset that keeps all presentation times at or after DTS.
 const B_PRESENTATION: [u64; 12] = [10, 6, 4, 3, 5, 8, 7, 9, 14, 12, 11, 13];
@@ -170,6 +175,43 @@ async fn vvc_picture_timing_must_match_both_clocks_before_opening_the_sink() {
 
 /// H.266 C.1 and C.2.3. A later BP uses the previous BP as origin.
 /// The unmodified first delay of one tick would go backwards on lap two.
+#[tokio::test]
+async fn vvc_picture_timing_uses_the_selected_removal_and_output_sublayer_across_periods() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("sub.vvc");
+    let output = dir.path().join("out.ts");
+    let args = ["--in-format", "vvc", "--input-rate", "30/4"];
+
+    // On the second BP the Htid 2 removal base is tick 20, three ticks
+    // later than the full stream's. The encoder's following four PTs still
+    // give the old output delays. A declared constant rate cannot fit both.
+    fs::write(&input, HRD_T2).unwrap();
+    fs::write(&output, b"keep").unwrap();
+    assert!(pipe(&input, &output, &args).await.is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"keep");
+
+    let mut aligned = HRD_T2.to_vec();
+    for (offset, old, new) in [
+        (2096, 0xa0, 0x70),
+        (2500, 0x14, 0x08),
+        (2783, 0x60, 0x30),
+        (3107, 0x70, 0x40),
+    ] {
+        assert_eq!(aligned[offset], old);
+        aligned[offset] = new;
+    }
+    fs::write(&input, &aligned).unwrap();
+    pipe(&input, &output, &args).await.unwrap();
+    // POC 0,16,8,4,12,32,24,20,28,36 and lead 4 + bp_dpb_output_tid_offset[2].
+    check_clock(
+        &fs::read(&output).unwrap(),
+        &aligned,
+        |i| i * 12_000,
+        &[0, 4, 2, 1, 3, 8, 6, 5, 7, 9],
+        24_000,
+    );
+}
+
 #[tokio::test]
 async fn vvc_picture_timing_checks_the_loop_seam_on_the_original_clock() {
     let dir = tempfile::tempdir().unwrap();

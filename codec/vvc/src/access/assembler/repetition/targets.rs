@@ -177,7 +177,8 @@ impl PictureTargets {
     }
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
-        self.lighting.heap_bytes()
+        self.hrd.retained_heap_bytes()
+            + self.lighting.heap_bytes()
             + self.inclusion.retained_heap_bytes()
             + self.text.heap_bytes()
             + self.transforms.heap_bytes()

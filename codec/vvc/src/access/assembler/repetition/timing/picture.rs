@@ -5,7 +5,7 @@ use super::super::{Content, MAX_AU_TARGETS};
 use crate::{VvcCodecError, VvcCodecResult, VvcNalUnit, access::VvcAccessUnitAssembler};
 use codec_h26x::{
     VvcBufferingPeriod, VvcDecodingUnitLayout, VvcPictureTiming, VvcPictureTimingLayout,
-    VvcPictureTimingPayload,
+    VvcPictureTimingPayload, VvcPtSublayer,
 };
 use std::{
     collections::{BTreeMap, HashMap},
@@ -144,8 +144,8 @@ pub(super) struct Limits {
     pub(super) all_rasl: bool,
 }
 
-#[derive(Clone, Copy)]
 pub(super) struct Facts {
+    pub(super) lower: Vec<Option<VvcPtSublayer>>,
     required_ctbs: u64,
     pub(super) count: Option<u32>,
     pub(super) removal_minus1: u32,
@@ -154,8 +154,8 @@ pub(super) struct Facts {
     alternatives: bool,
 }
 
-impl From<&VvcPictureTiming> for Facts {
-    fn from(pt: &VvcPictureTiming) -> Self {
+impl From<VvcPictureTiming> for Facts {
+    fn from(pt: VvcPictureTiming) -> Self {
         let mut required_ctbs = 1;
         if let Some(du) = &pt.du_cpb {
             required_ctbs = required_ctbs.max(du.units.len() as u64);
@@ -165,6 +165,7 @@ impl From<&VvcPictureTiming> for Facts {
         }
         Self {
             required_ctbs,
+            lower: pt.sublayers,
             count: pt.du_cpb.as_ref().map(|du| du.units.len().max(1) as u32),
             removal_minus1: pt.pt_cpb_removal_delay_minus1,
             output_delay: pt.pt_dpb_output_delay,
@@ -175,7 +176,7 @@ impl From<&VvcPictureTiming> for Facts {
 }
 
 impl Facts {
-    fn check(self, limits: Limits) -> VvcCodecResult<()> {
+    fn check(&self, limits: Limits) -> VvcCodecResult<()> {
         if self.required_ctbs > limits.ctbs {
             return Err(VvcCodecError::picture(
                 "PT decoding unit or NAL count exceeds PicSizeInCtbsY",
@@ -222,11 +223,11 @@ impl Decoder {
         value: usize,
         layout: VvcPictureTimingLayout,
         limits: Limits,
-    ) -> VvcCodecResult<Facts> {
+    ) -> VvcCodecResult<&Facts> {
         use std::collections::hash_map::Entry;
         let tid = nal.header().temporal_id();
         let facts = match self.parsed.entry((value, tid, layout)) {
-            Entry::Occupied(o) => *o.get(),
+            Entry::Occupied(o) => o.into_mut(),
             Entry::Vacant(v) => {
                 // Even a common PT with different BP layouts must fit a
                 // single AU's worth of input across all distinct readings.
@@ -240,7 +241,7 @@ impl Decoder {
                     .into());
                 }
                 let pt = payload.decode(nal.payload(), layout, tid)?;
-                *v.insert(Facts::from(&pt))
+                v.insert(Facts::from(pt))
             }
         };
         facts.check(limits)?;
