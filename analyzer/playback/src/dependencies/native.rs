@@ -8,8 +8,9 @@ use serde::Serialize;
 
 mod av2;
 pub use av2::{
-    Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2DifferenceMask, Av2Filter, Av2ImplicitMask,
-    Av2SamplePrediction, Av2ScaledGrid, Av2WedgeMask,
+    Av2AffinePrediction, Av2AffineSource, Av2CompoundWeight, Av2Cwp, Av2CwpSource,
+    Av2DifferenceMask, Av2Filter, Av2ImplicitMask, Av2SamplePrediction, Av2ScaledGrid,
+    Av2WarpKernel, Av2WedgeMask,
 };
 
 /// Maximum logical samples in one separable prediction kernel.
@@ -159,6 +160,7 @@ pub enum Operation {
         #[serde(skip_serializing_if = "Option::is_none")]
         component_denominators: Option<[u8; 2]>,
     },
+    Av2AffinePrediction(Av2AffinePrediction),
     Av2FractionalTranslation(Av2SamplePrediction),
     Av2ScaledTranslation {
         scale: Av2ScaledGrid,
@@ -323,6 +325,15 @@ impl Node {
                             sample.value,
                             ReadRole::IntegerSample,
                         )])
+            {
+                return Err(Link::InputMismatch);
+            }
+            if let Operation::Av2AffinePrediction(p) = leg.operation
+                && (source.units.first() != Some(&p.source_unit)
+                    || mask_at.is_some()
+                    || av2_axes(component).is_err()
+                    || p.interpolated != sample.value
+                    || !p.matches(sample.coded, sample.bit_depth, &leg.reads))
             {
                 return Err(Link::InputMismatch);
             }

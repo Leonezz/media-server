@@ -11,16 +11,18 @@ use analyzer_playback::{
     dependencies::{
         Link, MAX_PROBES, Point, ReadRole, SampleRead,
         native::{
-            Av2CompoundWeight, Av2Cwp, Av2CwpSource, Av2DifferenceMask, Av2Filter, Av2ImplicitMask,
-            Av2SamplePrediction, Av2ScaledGrid, Av2WedgeMask, Contribution, MAX_INPUT_READS,
-            MaskSample, Operation, Positions, Request, Sample, Samples, Sources,
+            Av2AffinePrediction, Av2AffineSource, Av2CompoundWeight, Av2Cwp, Av2CwpSource,
+            Av2DifferenceMask, Av2Filter, Av2ImplicitMask, Av2SamplePrediction, Av2ScaledGrid,
+            Av2WarpKernel, Av2WedgeMask, Contribution, MAX_INPUT_READS, MaskSample, Operation,
+            Positions, Request, Sample, Samples, Sources,
         },
     },
     model::{Av2Translation, BlockRect},
     reconstruction::Component,
 };
 use codec_av2::decode::block_map::{
-    CompoundBlend, FilterMode, PreparedSample, SamplePlan, SampleTap,
+    AffinePlan, AffineSource, CompoundBlend, FilterMode, PreparedSample, SamplePlan, SampleTap,
+    WarpKernel,
 };
 
 use super::{
@@ -251,11 +253,17 @@ impl<T> Probe<T> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Av2Plan {
+    Translation(Av2Translation, SamplePlan),
+    Affine(AffinePlan),
+}
+
 struct Av2Read {
     source: SubUnitId,
     ref_idx: u8,
     slot: u8,
-    translation: Option<(Av2Translation, SamplePlan)>,
+    plan: Option<Av2Plan>,
 }
 
 impl Av2Read {
@@ -274,7 +282,7 @@ impl Av2Read {
         let ref_idx = self.ref_idx;
         let slot = self.slot;
         let source_unit = self.source;
-        let Some((mv, plan)) = self.translation else {
+        let Some(input_plan) = self.plan else {
             let value = source.at(component, coded).ok_or(Link::OutsideCrop)?;
             return Ok(Leg::Single(
                 input(
@@ -287,6 +295,63 @@ impl Av2Read {
                 ),
                 value,
             ));
+        };
+        let (count, integer) = match input_plan {
+            Av2Plan::Translation(_, plan) => (plan.tap_count(), plan.filter().is_none()),
+            Av2Plan::Affine(plan) => (plan.tap_count(), false),
+        };
+        if !(1..=MAX_INPUT_READS).contains(&count) {
+            return Err(Link::ProbeLimit);
+        }
+        let mut reads = Vec::with_capacity(count);
+        let mut failure = Link::PredictionFailed;
+        let read = |tap: SampleTap| {
+            let Some(value) = source.at(component, tap.at) else {
+                failure = Link::OutsideCrop;
+                return None;
+            };
+            let role = match tap.weights {
+                _ if integer => ReadRole::IntegerSample,
+                [0, _] | [_, 0] => ReadRole::LoadedOnly,
+                pair => ReadRole::Fir(pair),
+            };
+            let mut read = SampleRead::new(tap.at, value, role);
+            read.extended_from = tap.extended_from;
+            reads.push(read);
+            Some(value)
+        };
+        let (mv, plan) = match input_plan {
+            Av2Plan::Translation(mv, plan) => (mv, plan),
+            Av2Plan::Affine(plan) => {
+                let predicted = plan.predict(read).ok_or(failure)?;
+                let operation = Operation::Av2AffinePrediction(Av2AffinePrediction {
+                    ref_idx,
+                    slot,
+                    source_unit,
+                    source: match plan.source() {
+                        AffineSource::Local => Av2AffineSource::Local,
+                        AffineSource::Global => Av2AffineSource::Global,
+                    },
+                    matrix: plan.matrix(),
+                    unit_origin: plan.unit_origin(),
+                    kernel: match plan.kernel() {
+                        WarpKernel::Affine8x8 { shear } => Av2WarpKernel::Affine8x8 { shear },
+                        WarpKernel::Extended4x4 {
+                            phase_64,
+                            bounds,
+                            step_1024,
+                        } => Av2WarpKernel::Extended4x4 {
+                            phase_64,
+                            bounds,
+                            step_1024,
+                        },
+                    },
+                    reference_extent: plan.reference_extent(),
+                    coefficient_denominator: Av2AffinePrediction::COEFFICIENT_DENOMINATOR,
+                    interpolated: predicted,
+                });
+                return Ok(Leg::Single(input(operation, reads), predicted));
+            }
         };
         let scale = plan.scaled_grid().map(|grid| Av2ScaledGrid {
             current_size: grid.current_size,
@@ -310,27 +375,6 @@ impl Av2Read {
                 return Err(Link::InputMismatch);
             }
         }
-        let count = plan.tap_count();
-        if !(1..=MAX_INPUT_READS).contains(&count) {
-            return Err(Link::ProbeLimit);
-        }
-        let mut reads = Vec::with_capacity(count);
-        let mut failure = Link::PredictionFailed;
-        let read = |tap: SampleTap| {
-            let Some(value) = source.at(component, tap.at) else {
-                failure = Link::OutsideCrop;
-                return None;
-            };
-            let role = match tap.weights.map(i16::from) {
-                _ if plan.filter().is_none() => ReadRole::IntegerSample,
-                [0, _] | [_, 0] => ReadRole::LoadedOnly,
-                pair => ReadRole::Fir(pair),
-            };
-            let mut read = SampleRead::new(tap.at, value, role);
-            read.extended_from = tap.extended_from;
-            reads.push(read);
-            Some(value)
-        };
         let axes = Av2Translation::component_denominators(source.frame.layout(), component)
             .ok_or(Link::Unverified)?;
         let component_denominators = (component != Component::Y).then_some(axes);
@@ -494,11 +538,24 @@ fn av2_reads(
             source: copy.source,
             ref_idx: copy.ref_idx,
             slot: copy.slot,
-            translation: None,
+            plan: None,
         };
         return Some((unit, [Some(read), None]));
     }
-    let (block, first, second) = map?.sample_at(component, coded)?;
+    let map = map?;
+    if let Some((block, plan)) = map.affine_at(component, coded) {
+        let [Some(r), None] = block.references else {
+            return None;
+        };
+        let read = Av2Read {
+            source: r.source,
+            ref_idx: r.ref_idx,
+            slot: r.slot,
+            plan: Some(Av2Plan::Affine(plan)),
+        };
+        return Some((block.unit_id, [Some(read), None]));
+    }
+    let (block, first, second) = map.sample_at(component, coded)?;
     let mut reads = [None, None];
     for (i, plan) in [Some(first), second].into_iter().enumerate() {
         if let Some(plan) = plan {
@@ -510,7 +567,7 @@ fn av2_reads(
                 source: r.source,
                 ref_idx: r.ref_idx,
                 slot: r.slot,
-                translation: Some((r.translation?, plan)),
+                plan: Some(Av2Plan::Translation(r.translation?, plan)),
             });
         }
     }
@@ -578,7 +635,7 @@ fn av2_samples(
             let target = plan(component, coded)?;
             let mut mask = Vec::new();
             if let Some((_, read)) = &target.reads[0]
-                && let Some((_, input)) = read.translation
+                && let Some(Av2Plan::Translation(_, input)) = read.plan
             {
                 let positions = input.mask_luma_points();
                 if positions.len() > capacity.min(*remaining) {

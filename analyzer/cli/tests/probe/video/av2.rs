@@ -324,7 +324,7 @@ fn fractional_sampling_uses_plane_phases_and_rejects_residuals() {
 const SCALED_8: &str = "../../codec/av2/tests/data/avm-scaled-420-8.obu";
 const SCALED_10: &str = "../../codec/av2/tests/data/avm-scaled-420-10.obu";
 
-fn scaled_prediction(file: &str, picture: &str, xy: &str, component: &str) -> Value {
+fn single_prediction(file: &str, picture: &str, xy: &str, component: &str) -> Value {
     let mut r = report(&[
         "video",
         "trace",
@@ -341,8 +341,82 @@ fn scaled_prediction(file: &str, picture: &str, xy: &str, component: &str) -> Va
     assert!(node.get("blend").is_none());
     assert_eq!(node["operations"].as_array().unwrap().len(), 1);
     let op = node["operations"][0].take();
-    assert_eq!(op["operation"], "av2_scaled_translation");
     assert_eq!(op["interpolated"], node["value"]);
+    op
+}
+
+// AVM outputs, with the actual component kernel and the model before
+// subsampling. Chroma uses the same query in visible luma coordinates.
+#[test]
+fn affine_prediction_preserves_component_kernel_and_reference_reads() {
+    const LOCAL: &str = "../../codec/av2/tests/data/avm-local-warp.obu";
+    const GLOBAL: &str = "../../codec/av2/tests/data/avm-global-warp.obu";
+    const SCALED: &str = "../../codec/av2/tests/data/avm-global-warp-scaled.obu";
+    let affine = |file, picture, xy, component, value, loaded| {
+        let op = single_prediction(file, picture, xy, component);
+        assert_eq!(op["operation"], "av2_affine_prediction");
+        assert_eq!(op["coefficient_denominator"], 128);
+        assert_eq!(op["interpolated"], value);
+        assert_eq!(op["source_unit"], op["record"]);
+        assert!(op.get("delta").is_none() && op.get("filter").is_none());
+        let edges = op["edges"].as_array().unwrap();
+        assert_eq!(
+            edges.iter().filter(|e| e["link"] == "loaded_only").count(),
+            loaded
+        );
+        op
+    };
+    for (component, value) in [("y", 139), ("cb", 123)] {
+        let op = affine(LOCAL, "1", "0,0", component, value, 0);
+        assert_eq!(op["source"], "local");
+        assert_eq!(
+            op["matrix"],
+            json!([89088, -80896, 65536, -1024, 1024, 65536])
+        );
+        assert_eq!(op["shear"], json!([0, -1024, 1024, 0]));
+        assert_eq!(op["kernel"], "affine_8x8");
+        assert!(op["edges"][0].get("extended_from").is_some());
+    }
+    let y = affine(GLOBAL, "2", "24,80", "y", 162, 2);
+    assert_eq!(y["source"], "global");
+    assert_eq!(y["slot"], 1);
+    assert_eq!(y["picture"], 1);
+    assert_eq!(y["shear"], json!([0, -1856, 1856, 64]));
+    assert_eq!(y["unit_origin"], json!([24, 80]));
+    for (component, value) in [("cb", 152), ("cr", 114)] {
+        let op = affine(GLOBAL, "2", "24,80", component, value, 28);
+        assert_eq!(op["matrix"], y["matrix"]);
+        assert_eq!(op["kernel"], "extended_4x4");
+        assert_eq!(op["unit_origin"], json!([12, 40]));
+        assert_eq!(op["bounds"], json!([[8, 19], [36, 51]]));
+        assert_eq!(op["phase_64"], json!([56, 25]));
+        assert_eq!(op["step_1024"], json!([1024, 1024]));
+    }
+    for (component, value, vertical, loaded) in
+        [("y", 110, 57, 49), ("cb", 124, 62, 52), ("cr", 141, 62, 52)]
+    {
+        let op = affine(SCALED, "1", "64,16", component, value, loaded);
+        assert_eq!(op["step_1024"], json!([910, 910]));
+        assert_eq!(op["phase_64"], json!([63, vertical]));
+    }
+    let op = affine(SCALED, "1", "72,24", "y", 64, 2);
+    assert_eq!(op["phase_64"], json!([0, 14]));
+    assert_eq!(op["edges"].as_array().unwrap().len(), 8);
+    assert_eq!(op["edges"][0]["at"], json!([65, 18]));
+    assert_eq!(op["edges"][0]["role"], "loaded_only");
+
+    // A residual or a compound warp still precludes a single-input proof.
+    for (file, picture, xy) in [(LOCAL, "1", "112,0"), (GLOBAL, "2", "0,8")] {
+        probe(
+            &["video", "trace", file, "--picture", picture, "--xy", xy],
+            4,
+        );
+    }
+}
+
+fn scaled_prediction(file: &str, picture: &str, xy: &str, component: &str) -> Value {
+    let op = single_prediction(file, picture, xy, component);
+    assert_eq!(op["operation"], "av2_scaled_translation");
     assert_eq!(op["denominator"], 8);
     assert_eq!(op["coefficient_denominator"], 64);
     op

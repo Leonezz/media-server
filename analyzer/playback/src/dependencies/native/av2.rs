@@ -174,6 +174,163 @@ impl Av2ScaledGrid {
     }
 }
 
+/// Provenance of the affine model selected for this prediction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Av2AffineSource {
+    Local,
+    Global,
+}
+
+/// The same luma leaf may use a different filter on the chroma planes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kernel")]
+pub enum Av2WarpKernel {
+    #[serde(rename = "affine_8x8")]
+    Affine8x8 { shear: [i16; 4] },
+    #[serde(rename = "extended_4x4")]
+    Extended4x4 {
+        phase_64: [u8; 2],
+        bounds: [[u32; 2]; 2],
+        step_1024: [u16; 2],
+    },
+}
+
+/// Single-reference prediction from AV2 §§7.13.3.19–21. Coordinates and
+/// half-open reference bounds refer to the requested component.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Av2AffinePrediction {
+    pub ref_idx: u8,
+    pub slot: u8,
+    pub source_unit: SubUnitId,
+    pub source: Av2AffineSource,
+    pub matrix: [i32; 6],
+    pub unit_origin: [u32; 2],
+    #[serde(flatten)]
+    pub kernel: Av2WarpKernel,
+    pub reference_extent: [u32; 2],
+    pub coefficient_denominator: u8,
+    pub interpolated: u16,
+}
+
+impl Av2AffinePrediction {
+    pub const COEFFICIENT_DENOMINATOR: u8 = 128;
+
+    /// Check the reported footprint and the two rounding stages against
+    /// the actual reads. The decoder alone derives the model and filters.
+    pub(super) fn matches(&self, coded: Point, bit_depth: u8, reads: &[SampleRead]) -> bool {
+        if self.coefficient_denominator != Self::COEFFICIENT_DENOMINATOR
+            || !matches!(bit_depth, 8 | 10)
+        {
+            return false;
+        }
+        let (side, width, height, bounds) = match self.kernel {
+            Av2WarpKernel::Affine8x8 { .. } => (8, 8, 8, self.reference_extent.map(|n| [0, n])),
+            Av2WarpKernel::Extended4x4 {
+                phase_64,
+                bounds,
+                step_1024,
+            } => {
+                if phase_64.iter().any(|&p| p >= 64) || step_1024.contains(&0) {
+                    return false;
+                }
+                let width = if phase_64[0] == 0 { 1 } else { 8 };
+                // At vertical phase zero a scaled kernel still fetches
+                // eight rows. Both steps can round to unity.
+                let height = if phase_64[1] == 0 && step_1024 == [1024; 2] && reads.len() == width {
+                    1
+                } else {
+                    8
+                };
+                (4, width, height, bounds)
+            }
+        };
+        if reads.len() != width * height {
+            return false;
+        }
+        for (i, pos) in [coded.0, coded.1].into_iter().enumerate() {
+            let [lo, hi] = bounds[i];
+            if lo >= hi
+                || hi > self.reference_extent[i]
+                || (side == 8 && pos >= self.reference_extent[i])
+                || pos
+                    .checked_sub(self.unit_origin[i])
+                    .is_none_or(|v| v >= side)
+            {
+                return false;
+            }
+        }
+        let requested = |r: &SampleRead| {
+            r.extended_from
+                .map_or([i64::from(r.at.0), i64::from(r.at.1)], |(x, y)| {
+                    [i64::from(x), i64::from(y)]
+                })
+        };
+        let [left, top] = requested(&reads[0]);
+        let norm = i64::from(Self::COEFFICIENT_DENOMINATOR);
+        let mut total = 0_i64;
+        let mut vertical = 0_i64;
+        let mut first_filter = None;
+        for (j, row) in reads.chunks_exact(width).enumerate() {
+            let mut filter = [0_i16; 8];
+            let mut horizontal = 0_i64;
+            let mut weight = 0_i64;
+            let mut wy = None;
+            for (i, read) in row.iter().enumerate() {
+                let point = [left + i as i64, top + j as i64];
+                let actual = [i64::from(read.at.0), i64::from(read.at.1)];
+                if requested(read) != point
+                    || read.extended_from.is_some() != (point != actual)
+                    || read.value >= 1 << bit_depth
+                    || (0..2).any(|axis| {
+                        let [lo, hi] = bounds[axis].map(i64::from);
+                        point[axis].clamp(lo, hi - 1) != actual[axis]
+                    })
+                {
+                    return false;
+                }
+                match read.role {
+                    ReadRole::LoadedOnly => {}
+                    ReadRole::Fir([x, y]) => {
+                        filter[i] = x;
+                        let [x, y] = [x, y].map(i64::from);
+                        if x == 0
+                            || y == 0
+                            || x.abs() > norm
+                            || y.abs() > norm
+                            || wy.replace(y).is_some_and(|old| old != y)
+                        {
+                            return false;
+                        }
+                        horizontal += x * i64::from(read.value);
+                        weight += x;
+                    }
+                    _ => return false,
+                }
+            }
+            if let Av2WarpKernel::Extended4x4 { phase_64, .. } = self.kernel {
+                // Extended warp reuses one horizontal filter across the
+                // active rows. The 8x8 kernel can shear them independently.
+                if phase_64[1] == 0 && height == 8 && wy != (j == 3).then_some(norm) {
+                    return false;
+                }
+                if wy.is_some() && *first_filter.get_or_insert(filter) != filter {
+                    return false;
+                }
+            }
+            if let Some(y) = wy {
+                if weight != norm {
+                    return false;
+                }
+                total += ((horizontal + 4) >> 3) * y;
+                vertical += y;
+            }
+        }
+        vertical == norm
+            && ((total + 1024) >> 11).clamp(0, (1 << bit_depth) - 1) == i64::from(self.interpolated)
+    }
+}
+
 /// A single filtered prediction or one unrounded input of a compound prediction.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Av2SamplePrediction {
@@ -574,5 +731,84 @@ impl Av2SamplePrediction {
                 (read.role == ReadRole::LoadedOnly)
                     == (weights[0][i % w] == 0 || weights[1][i / w] == 0)
             })
+    }
+}
+
+#[cfg(test)]
+mod affine_tests {
+    use super::*;
+
+    // Constant reference samples keep the result unchanged even when the
+    // support is misplaced or the horizontal coefficients change by row.
+    fn footprint(kernel: Av2WarpKernel) -> (Av2AffinePrediction, Vec<SampleRead>) {
+        let plan = Av2AffinePrediction {
+            ref_idx: 0,
+            slot: 0,
+            source_unit: SubUnitId(1),
+            source: Av2AffineSource::Global,
+            matrix: [0, 0, 1 << 16, 0, 0, 1 << 16],
+            unit_origin: [8, 0],
+            kernel,
+            reference_extent: [8, 8],
+            coefficient_denominator: 128,
+            interpolated: 12,
+        };
+        let reads = (0..64)
+            .map(|i| SampleRead {
+                at: (i % 8, i / 8),
+                value: 12,
+                extended_from: None,
+                role: ReadRole::LoadedOnly,
+            })
+            .collect();
+        (plan, reads)
+    }
+
+    fn scaled(phase_y: u8) -> Av2WarpKernel {
+        Av2WarpKernel::Extended4x4 {
+            phase_64: [32, phase_y],
+            bounds: [[0, 8]; 2],
+            step_1024: [512; 2],
+        }
+    }
+
+    #[test]
+    fn scaled_zero_vertical_phase_uses_only_the_centre_row() {
+        let (plan, mut reads) = footprint(scaled(0));
+        reads[27].role = ReadRole::Fir([64, 128]);
+        reads[28].role = ReadRole::Fir([64, 128]);
+        assert!(plan.matches((8, 0), 8, &reads));
+        reads[27].role = ReadRole::LoadedOnly;
+        reads[28].role = ReadRole::LoadedOnly;
+        reads[35].role = ReadRole::Fir([64, 128]);
+        reads[36].role = ReadRole::Fir([64, 128]);
+        assert!(!plan.matches((8, 0), 8, &reads));
+    }
+
+    #[test]
+    fn extended_warp_uses_the_same_horizontal_filter_on_every_active_row() {
+        let (mut plan, mut reads) = footprint(scaled(32));
+        for i in [27, 28, 35, 36] {
+            reads[i].role = ReadRole::Fir([64, 64]);
+        }
+        assert!(plan.matches((8, 0), 8, &reads));
+        reads[35].role = ReadRole::Fir([63, 64]);
+        reads[36].role = ReadRole::Fir([65, 64]);
+        assert!(!plan.matches((8, 0), 8, &reads));
+        reads[35].role = ReadRole::LoadedOnly;
+        reads[36].role = ReadRole::Fir([128, 64]);
+        assert!(!plan.matches((8, 0), 8, &reads));
+        plan.kernel = Av2WarpKernel::Affine8x8 { shear: [32; 4] };
+        plan.reference_extent[0] = 16;
+        assert!(plan.matches((8, 0), 8, &reads));
+    }
+
+    #[test]
+    fn unscaled_affine_needs_the_current_point_inside_the_reference_grid() {
+        let (mut plan, mut reads) = footprint(Av2WarpKernel::Affine8x8 { shear: [0; 4] });
+        reads[27].role = ReadRole::Fir([128, 128]);
+        assert!(!plan.matches((8, 0), 8, &reads));
+        plan.reference_extent[0] = 16;
+        assert!(plan.matches((8, 0), 8, &reads));
     }
 }

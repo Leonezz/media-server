@@ -212,6 +212,15 @@ impl Observation {
         Ok(selected)
     }
 
+    pub(super) fn affine_at(
+        &self,
+        component: Component,
+        (x, y): (u32, u32),
+    ) -> Option<(Av2Block, native::AffinePlan)> {
+        let (block, plan) = self.map.affine_at(component as usize, x, y)?;
+        Some((self.project(block)?, plan))
+    }
+
     /// Use the decoder's actual translation and edge extension, then
     /// bind its leaf to the same tile and sources as the block display.
     pub(super) fn sample_at(
