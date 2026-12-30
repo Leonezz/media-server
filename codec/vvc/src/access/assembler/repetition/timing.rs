@@ -125,21 +125,29 @@ impl TimingOls {
     /// §7.4.4.2 restricts NAL presence, not just the referenced APSs.
     /// Use the APS header itself, never the refresh status, layer or TID
     /// of its carrier. §7.4.3.4 infers the single OLS only without a VPS.
+    /// Return true for an APS whose scope the caller can determine.
+    /// Without a VPS, use the inferred OLS layer, maximum TID and
+    /// no-APS constraint, if available.
     pub(in crate::access) fn check_aps_presence(
         &self,
         header: VvcNaluHeader,
-        inferred_exclusion: Option<(VvcLayerId, u8)>,
-    ) -> VvcCodecResult<()> {
+        inferred: Option<(VvcLayerId, u8, bool)>,
+    ) -> VvcCodecResult<bool> {
         if !matches!(
             header.nal_unit_type,
             VvcNaluType::PrefixApsNut | VvcNaluType::SuffixApsNut
         ) {
-            return Ok(());
+            return Ok(false);
         }
         let tid = header.temporal_id();
         let excluded = if self.entries.is_none() {
-            inferred_exclusion
-                .is_some_and(|(layer, max_tid)| header.nuh_layer_id == layer && tid <= max_tid)
+            let Some((layer, max_tid, excluded)) = inferred else {
+                return Ok(false);
+            };
+            if header.nuh_layer_id != layer || tid > max_tid {
+                return Ok(false);
+            }
+            excluded
         } else {
             self.no_aps.as_deref().is_some_and(|masks| {
                 masks[usize::from(tid)] & crate::access::layers::bit(header.nuh_layer_id) != 0
@@ -148,7 +156,7 @@ impl TimingOls {
         if excluded {
             return Err(VvcCodecError::picture("gci_no_aps_constraint_flag"));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// D.12.20 requires one OLS exposing the complete set, not merely

@@ -449,7 +449,9 @@ impl VvcIndependentSubBitstream {
         let mut first_dci = None;
         let mut header_limits = None;
         if let Some(profiles) = &mut profiles {
-            profiles.start_cvs(layers, &self.timing_ols);
+            // A global layer census can straddle CVSs. Do not assume
+            // all its layers have VCL in this CVS.
+            profiles.start_cvs(cvs.unwrap_or_default(), &self.timing_ols);
         }
         let mut contents = AuSei::for_source(
             cvs.unwrap_or(layers),
@@ -482,13 +484,21 @@ impl VvcIndependentSubBitstream {
             }
             if !h.nal_unit_type.is_vcl() {
                 if let Some(profiles) = &mut profiles {
-                    // The active VPS is known here, but a header-only
-                    // survey cannot establish which SPS this AU uses.
-                    self.timing_ols.check_aps_presence(h, None)?;
                     if h.nal_unit_type == VvcNaluType::DciNut {
                         first_dci.get_or_insert(nal);
-                        profiles.observe_with(nal, Bytes::clone)?;
                     }
+                    // Without a VPS, the plan proves APS retention through
+                    // the selected Htid but cannot identify the active SPS.
+                    profiles.observe_with(
+                        &self.timing_ols,
+                        nal,
+                        self.vps.is_none().then_some((
+                            self.layer,
+                            self.target.highest_tid(),
+                            false,
+                        )),
+                        Bytes::clone,
+                    )?;
                 }
                 // §§3.10, D.2.2 apply before §C.6 can remove either side.
                 if matches!(nal.syntax(), VvcSyntax::Sei(_)) {

@@ -24,6 +24,7 @@ pub(in crate::access) struct Evidence {
     delayed: bool,
     standalone: bool,
     multiple: bool,
+    aps: bool,
 }
 
 impl Evidence {
@@ -85,6 +86,7 @@ impl Evidence {
             delayed: self.delayed || other.delayed,
             standalone: self.standalone || other.standalone,
             multiple: self.multiple || other.multiple,
+            aps: self.aps || other.aps,
         }
     }
 
@@ -99,6 +101,7 @@ impl Evidence {
                     .for_picture(!self.dependent, Some(!self.delayed), self.mixed);
             (!self.fields || c.fields)
                 && (!self.multilayer || c.multilayer)
+                && (!self.aps || !constraints.no_aps)
                 && constraints.violation.is_none()
                 && constraints
                     .check_types(self.kinds, !self.standalone, !self.multiple)
@@ -205,9 +208,18 @@ impl Earlier {
 struct OlsPictures {
     first: Option<VvcLayerId>,
     facts: Evidence,
+    // A known active OLS can reject a prefix APS before its first VCL.
+    active: bool,
 }
 
 impl OlsPictures {
+    fn check(&self, candidates: &[Candidate]) -> VvcCodecResult<()> {
+        if self.active {
+            self.facts.check_candidates(candidates)?;
+        }
+        Ok(())
+    }
+
     fn include(
         &mut self,
         layer: VvcLayerId,
@@ -215,6 +227,7 @@ impl OlsPictures {
         mut facts: Evidence,
         candidates: Option<&[Candidate]>,
     ) -> VvcCodecResult<()> {
+        self.active = true;
         facts.multilayer = *self.first.get_or_insert(layer) != layer;
         if facts.multilayer && !allow_multilayer {
             return Err(VvcCodecError::picture(
@@ -240,21 +253,31 @@ pub(in crate::access) struct DciProfiles {
     single: OlsPictures,
     pictures: Vec<OlsPictures>,
     seen: Evidence,
+    aps_layers: [u64; super::MAX_TEMPORAL_ID as usize + 1],
 }
 
 impl DciProfiles {
-    pub fn observe(&mut self, nal: &VvcNalUnit) -> VvcCodecResult<()> {
+    pub fn observe(
+        &mut self,
+        ols: &TimingOls,
+        nal: &VvcNalUnit,
+        inferred: (VvcLayerId, u8, bool),
+    ) -> VvcCodecResult<()> {
         // A small NAL may be a slice of a much larger transport record.
-        self.observe_with(nal, |payload| Bytes::copy_from_slice(payload))
+        self.observe_with(ols, nal, Some(inferred), |payload| {
+            Bytes::copy_from_slice(payload)
+        })
     }
 
     pub fn observe_with(
         &mut self,
+        ols: &TimingOls,
         nal: &VvcNalUnit,
+        inferred: Option<(VvcLayerId, u8, bool)>,
         retain: impl FnOnce(&Bytes) -> Bytes,
     ) -> VvcCodecResult<()> {
         let VvcSyntax::Dci(dci) = nal.syntax() else {
-            return Ok(());
+            return self.check_aps_presence(ols, nal.header(), inferred);
         };
         // §§7.4.2.1–2, 7.4.3.1. The DCI layer ID is unconstrained.
         if let Some((payload, _)) = &self.declared {
@@ -269,9 +292,9 @@ impl DciProfiles {
             .iter()
             .map(Candidate::from)
             .collect();
-        self.single.facts.check_candidates(&candidates)?;
+        self.single.check(&candidates)?;
         for p in &self.pictures {
-            p.facts.check_candidates(&candidates)?;
+            p.check(&candidates)?;
         }
         self.earlier.check(&candidates)?;
         self.earlier = Earlier::default();
@@ -286,11 +309,52 @@ impl DciProfiles {
                 self.earlier.remember(p.facts);
             }
         }
+        self.aps_layers.fill(0);
         self.single = OlsPictures::default();
         self.pictures.clear();
-        if !layers.is_power_of_two() {
-            self.pictures.resize(ols.count(), OlsPictures::default());
+        if ols.count() == 1 {
+            self.single.active = layers != 0;
+        } else {
+            self.pictures.extend((0..ols.count()).map(|i| {
+                OlsPictures {
+                    active: ols
+                        .layers(i as u16)
+                        .is_some_and(|mask| mask & layers == mask),
+                    ..OlsPictures::default()
+                }
+            }));
         }
+    }
+
+    fn check_aps_presence(
+        &mut self,
+        ols: &TimingOls,
+        header: crate::VvcNaluHeader,
+        inferred: Option<(VvcLayerId, u8, bool)>,
+    ) -> VvcCodecResult<()> {
+        if !ols.check_aps_presence(header, inferred)? {
+            return Ok(());
+        }
+        // C.6 steps 3–4 use the APS's own layer and TID, even in a
+        // different PU. Each pair has fixed membership throughout a CVS.
+        let layer = header.nuh_layer_id;
+        let tid = header.temporal_id();
+        let bit = crate::access::layers::bit(layer);
+        let seen = &mut self.aps_layers[usize::from(tid)];
+        if *seen & bit != 0 {
+            return Ok(());
+        }
+        *seen |= bit;
+        for (index, _) in ols.picture_profiles(layer, tid, false) {
+            let picture = self.pictures.get_mut(index).unwrap_or(&mut self.single);
+            if !picture.facts.aps {
+                picture.facts.aps = true;
+                if let Some((_, candidates)) = &self.declared {
+                    picture.check(candidates)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn check_slice(
@@ -314,22 +378,17 @@ impl DciProfiles {
             self.seen = self.seen.union(facts);
         }
         let layer = h.nuh_layer_id;
-        let mut applicable = ols.picture_profiles(
+        let applicable = ols.picture_profiles(
             layer,
             h.temporal_id(),
             immediate || h.nal_unit_type.is_irap(),
         );
         let candidates = self.declared.as_ref().map(|(_, c)| c.as_ref());
-        if self.pictures.is_empty() {
-            // The sole actual layer has nested temporal scopes. The
-            // largest one retains every PU of all smaller scopes.
-            if applicable.next().is_some() {
-                self.single.include(layer, false, facts, candidates)?;
-            }
-        } else {
-            for (i, multi) in applicable {
-                self.pictures[i].include(layer, multi, facts, candidates)?;
-            }
+        for (index, allow_multilayer) in applicable {
+            self.pictures
+                .get_mut(index)
+                .unwrap_or(&mut self.single)
+                .include(layer, allow_multilayer, facts, candidates)?;
         }
         Ok(())
     }

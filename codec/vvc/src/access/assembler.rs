@@ -1296,10 +1296,8 @@ impl<T> VvcAccessUnitAssembler<T> {
                     first_vcl = false;
                     check
                 } else {
-                    picture
-                        .config
-                        .check_aps_presence(nal.header())
-                        .and_then(|()| self.dci.observe(nal))
+                    self.dci
+                        .observe(ols, nal, picture.config.inferred_aps_scope())
                 };
                 if let Err(error) = profile {
                     at(tag);

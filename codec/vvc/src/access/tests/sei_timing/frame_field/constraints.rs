@@ -1,6 +1,6 @@
 //! H.266 §§7.4.3.1, 7.4.3.3 and 7.4.4.1. Fields in actual PTL scopes.
 use super::*;
-use crate::access::tests::constraints::{external_au, sample};
+use crate::access::tests::constraints::{aps_free_idr, external_au, sample};
 use wire_codec::{
     WireEncode,
     ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp},
@@ -592,6 +592,114 @@ fn dci_general_limits_take_each_ols_at_its_own_temporal_cutoff() {
         assert_eq!(result.is_err(), limit == 3, "{:?}", result.err());
         if limit == 3 {
             assert_eq!(at, Some(16));
+        }
+    }
+}
+
+fn no_aps(s: &mut [u8]) {
+    s[6] |= 8;
+}
+
+#[test]
+fn dci_aps_checks_the_original_nal_even_without_any_reference() {
+    let mut base = aps_free_idr(false);
+    base.insert(0, capability(&[no_aps]));
+    Readers::default().picture(&base, None);
+    for (index, kind) in [
+        (3, VvcNaluType::PrefixApsNut),
+        (4, VvcNaluType::SuffixApsNut),
+    ] {
+        let aps =
+            VvcNalUnit::try_new(VvcNaluHeader::new(kind), vtm()[3].payload().clone()).unwrap();
+        let mut input = base.clone();
+        input.insert(index, aps);
+        let mut readers = Readers::default();
+        readers.picture(&input, Some(index));
+        // Recovery resets both the declaration and the APS observation.
+        input.remove(0);
+        readers.picture(&input, None);
+        let mut late = Readers::default();
+        late.picture(&input, None);
+        late.picture(&base, Some(0));
+    }
+    // The inferred OLS has one layer and only TID 0. This prefix
+    // belongs to the same PU, but its own TID excludes it from that OLS.
+    let higher = VvcNaluHeader {
+        nuh_temporal_id_plus1: VvcTemporalIdPlus1::TID1,
+        ..vtm()[3].header()
+    };
+    let mut outside = base.clone();
+    outside.insert(
+        3,
+        VvcNalUnit::try_new(higher, vtm()[3].payload().clone()).unwrap(),
+    );
+    physical(outside.clone()).unwrap();
+    // The selected assembler still requires an already projected AU.
+    assert!(matches!(
+        VvcAccessUnit::try_new(None, outside.clone()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "temporal ID exceeds operating point"
+        })
+    ));
+    let bound = VvcAccessUnit::try_new(None, base.clone()).unwrap();
+    let plan = VvcIndependentSubBitstream::for_config(
+        bound.config(),
+        VvcOperatingPoint::try_new(0, 0).unwrap(),
+        outside.iter().map(VvcNalUnit::header),
+    )
+    .unwrap();
+    let kept = plan
+        .extract_au(outside.into_iter().map(|n| (n, ())).collect())
+        .unwrap();
+    assert_eq!(kept.len(), base.len());
+    VvcAccessUnit::try_new(None, kept.into_iter().map(|(n, _)| n).collect()).unwrap();
+    // An APS that the decoder must discard contributes no evidence.
+    let mut ignored = base.clone();
+    ignored.insert(3, nal(VvcNaluType::PrefixApsNut, &[0xff, 0x20]));
+    Readers::default().picture(&ignored, None);
+    // Seeded, unreferenced slots are not in-band APS NAL units.
+    let mut seeded = VvcAccessUnitAssembler::try_with_parameter_sets([&vtm()[3]]).unwrap();
+    for (i, n) in base.into_iter().enumerate() {
+        seeded.push(n, i).unwrap();
+    }
+    seeded.finish().unwrap().unwrap();
+}
+
+#[test]
+fn dci_aps_uses_its_own_sublayer_and_stays_in_its_ols() {
+    // The raw extractor sees no SPS or PPS binding. Its VPS still
+    // proves which OLSs retain the APS. In the layered OLS only the
+    // no-APS alternative can cover both VCL layers at once.
+    for limit in [2u8, 3] {
+        let mut units = first(include_bytes!("../../../../../tests/vtm-spatial.vvc"), 14);
+        units[2] = edited(&units[2], |v| {
+            v[3] = (v[3] & !3) | (limit >> 1);
+            v[4] = (v[4] & 0x7f) | (limit << 7);
+        });
+        let aps = units[5].clone();
+        units.retain(|n| n.header().nal_unit_type != VvcNaluType::PrefixApsNut);
+        units.insert(
+            2,
+            capability(&[ten_bits, |s| {
+                multilayer(s);
+                no_aps(s)
+            }]),
+        );
+        let check = |test: &[VvcNalUnit]| external_au(&units[3], test).map(|_| ());
+        check(&units).unwrap();
+        for (layer, fail) in [(0, limit == 3), (1, true)] {
+            let header = VvcNaluHeader {
+                nuh_layer_id: VvcLayerId::try_from(layer).unwrap(),
+                nuh_temporal_id_plus1: VvcTemporalIdPlus1::try_from(3).unwrap(),
+                ..aps.header()
+            };
+            let mut input = units.clone();
+            input.insert(
+                6,
+                VvcNalUnit::try_new(header, aps.payload().clone()).unwrap(),
+            );
+            let result = check(&input);
+            assert_eq!(result.is_err(), fail, "{result:?}");
         }
     }
 }

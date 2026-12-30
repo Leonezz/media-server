@@ -570,13 +570,11 @@ impl VvcConfig {
         )
     }
 
-    pub(super) fn check_aps_presence(&self, header: VvcNaluHeader) -> VvcCodecResult<()> {
-        self.operating_points().timing_ols().check_aps_presence(
-            header,
-            self.0.constraints.single.no_aps.then_some((
-                self.layer_id(),
-                self.sequence().prefix.sps_max_sublayers_minus1,
-            )),
+    pub(super) fn inferred_aps_scope(&self) -> (VvcLayerId, u8, bool) {
+        (
+            self.layer_id(),
+            self.sequence().prefix.sps_max_sublayers_minus1,
+            self.0.constraints.single.no_aps,
         )
     }
 

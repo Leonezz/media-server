@@ -262,7 +262,7 @@ fn gci_no_aps_permits_fixed_luma_alf_and_no_unrelated_tool_is_inferred() {
 }
 
 // First picture of the VTM cropped 4:2:0 stream. No tool depends on an APS.
-fn aps_free_idr(restrict: bool) -> Vec<VvcNalUnit> {
+pub(super) fn aps_free_idr(restrict: bool) -> Vec<VvcNalUnit> {
     let bytes = include_bytes!("../../../tests/vtm-trace-dbf-420-crop.vvc");
     let mut units: Vec<_> = VvcAnnexB::decode_exact(&bytes[..]).unwrap().units()[..4]
         .iter()
