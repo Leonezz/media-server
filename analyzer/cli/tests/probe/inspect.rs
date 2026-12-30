@@ -1182,6 +1182,75 @@ fn deep_usac_inspection_can_replace_a_failed_cold_pre_roll() {
 }
 
 #[test]
+fn usac_acelp_fixed_codebook_requires_the_complete_last_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("acelp.m4a");
+    let asc = &[0xf9, 0x46, 0x23, 0x21, 0, 0];
+    // Four ACELP divisions. Only the first fixed codebook is nonzero.
+    // Its four sections precede all four ranks. Q0 LPC and long FAC follow.
+    let mut au = [0; 171];
+    au[..12].copy_from_slice(&[
+        0xe8, 0x28, 0, 0x0d, 0xd0, 0x3c, 0xc2, 0x27, 0x29, 0x3a, 0x87, 0x80,
+    ]);
+    au[162..169].copy_from_slice(&[7, 0xed, 0xfd, 0xbf, 0xb6, 0x11, 0x40]);
+    let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[&au, &au[..11]])], None);
+    let at = source.windows(au.len()).position(|w| w == au).unwrap() * 8;
+    std::fs::write(&file, source).unwrap();
+    let inspect = |record, code| {
+        json_status(
+            &[
+                "inspect",
+                file.to_str().unwrap(),
+                "--record",
+                record,
+                "--layer",
+                "unit",
+                "--require-complete",
+            ],
+            code,
+        )
+    };
+    let full = inspect("1", 0);
+    assert_eq!(full["coverage"]["complete"], true);
+    let rows = full["data"]["rows"].as_array().unwrap();
+    let mut fields = rows.iter().filter(|r| {
+        matches!(
+            r["name"].as_str(),
+            Some("section" | "rank" | "index_value" | "position" | "amplitude")
+        )
+    });
+    for (name, value, start, end) in [
+        ("section", 0, 25, 27),
+        ("section", 1, 27, 29),
+        ("section", 2, 29, 31),
+        ("section", 3, 31, 33),
+        ("rank", 10270, 33, 47),
+        ("rank", 6212, 47, 61),
+        ("rank", 14665, 61, 75),
+        ("rank", 13583, 75, 89),
+        ("index_value", 0x1ba0_7984_4e52_750f_i64, 89, 89),
+        ("position", 44, 89, 89),
+        ("amplitude", -1, 89, 89),
+    ] {
+        let row = fields.next().unwrap();
+        assert_eq!(row["name"], name);
+        assert_eq!(row["value"], value);
+        assert_eq!(row["span"]["bits"], json!([start, end]));
+        assert_eq!(row["span"]["media_bits"], json!([at + start, at + end]));
+    }
+    let partial = inspect("2", 5);
+    let rows = partial["data"]["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["name"] == "rank"
+        && r["status"] == "Truncated"
+        && r["span"]["bits"] == json!([75, 88])));
+    assert!(
+        !rows
+            .iter()
+            .any(|r| matches!(r["name"].as_str(), Some("index_value" | "pulse")))
+    );
+}
+
+#[test]
 fn usac_lpc_indices_and_derived_vectors_keep_separate_bit_ranges() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("lpc.m4a");

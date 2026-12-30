@@ -13,6 +13,10 @@ pub(super) fn lpd(frame: &UsacFrame) -> &LpdPrefix {
 const ZERO_PAIR: u64 = 0b1111_110_110; // two escaped Q0 indices, Table 37
 
 fn acelp(w: &mut MsbBitWriter, count: usize, width: u32) {
+    acelp_with_word(w, count, width, u64::MAX >> (64 - width));
+}
+
+fn acelp_with_word(w: &mut MsbBitWriter, count: usize, width: u32, raw: u64) {
     w.write_bits(2, 3).unwrap();
     for i in 0..count {
         let bits = if i == 0 || (i == 2 && count == 4) {
@@ -22,7 +26,7 @@ fn acelp(w: &mut MsbBitWriter, count: usize, width: u32) {
         };
         w.write_bits(bits, (1 << bits) - 1).unwrap();
         w.write_bit(true);
-        w.write_bits(width, u64::MAX >> (64 - width)).unwrap();
+        w.write_bits(width, raw).unwrap();
         w.write_bits(7, 127).unwrap();
     }
 }
@@ -175,16 +179,43 @@ fn acelp_uses_each_codebook_width_and_the_core_clock() {
                 };
                 assert_eq!(sf.acb_index, expected);
                 assert!(sf.ltp_filtering_flag);
-                assert_eq!(sf.icb_index, u64::MAX >> (64 - width));
+                assert_eq!(sf.icb_index.raw(), u64::MAX >> (64 - width));
                 assert_eq!(sf.gains, 127);
                 pos += if wide { 10 } else { 7 };
-                span(
-                    &tree,
-                    &format!("acelp_coding[0].subframe[{index}].icb_index"),
-                    pos,
-                    pos + width,
-                );
-                pos += width + 7;
+                let start = pos;
+                let field = format!("acelp_coding[0].subframe[{index}].icb_index");
+                if width == 64 {
+                    for track in 0..4 {
+                        span(
+                            &tree,
+                            &format!("{field}.prefix[{track}].section"),
+                            pos,
+                            pos + 2,
+                        );
+                        pos += 2;
+                    }
+                }
+                let ranks = [
+                    [5, 5, 5, 5],
+                    [9, 9, 5, 5],
+                    [9, 9, 9, 9],
+                    [13, 13, 9, 9],
+                    [13, 13, 13, 13],
+                    [14, 14, 14, 14],
+                ];
+                for (track, bits) in ranks[code].into_iter().enumerate() {
+                    span(
+                        &tree,
+                        &format!("{field}.track[{track}].rank"),
+                        pos,
+                        pos + bits,
+                    );
+                    pos += bits;
+                }
+                assert_eq!(pos - start, width);
+                assert_eq!(lp.acelp_core_mode.fixed_codebook_bits() as usize, width);
+                assert_eq!(sf.icb_index.pulses().count(), [4, 6, 8, 10, 12, 16][code]);
+                pos += 7;
             }
             assert_eq!(frame.tail().start, end);
             let LpdTail::Complete {
@@ -199,6 +230,100 @@ fn acelp_uses_each_codebook_width_and_the_core_clock() {
             let node = truncated.get(truncated.diagnostics[0].node_id).unwrap();
             assert_eq!(node.status, NodeStatus::Truncated);
             assert_eq!(node.span.end.to_wire_bits(), ((pos - 7) / 8 * 8) as u64);
+        }
+    }
+}
+
+#[test]
+fn acelp_signed_pulses_interleave_and_sum_on_each_track() {
+    // Independent Table 40 words, cross-checked with FDK AAC and libxaac.
+    // In the 44-bit word track zero carries +1,+1,-1 at position 0.
+    // The 64-bit word starts with the four distinct section codes 00 01 10 11.
+    // Repetitions in either list represent distinct unit contributions.
+    type Word = (u32, u64, &'static [u8], &'static [u8]);
+    let vectors: [Word; 6] = [
+        (20, 0x7e49, &[0, 39], &[10, 61]),
+        (28, 0x010c_7280, &[3, 8], &[4, 5, 18, 49]),
+        (36, 0x07fc_29a2, &[0, 0, 6, 11, 18], &[43, 61, 61]),
+        (44, 0x0800_2236_01b0, &[0, 0, 3, 33, 37, 53], &[0, 2, 2, 47]),
+        (
+            52,
+            0x0008_0882_01fc_90f6,
+            &[1, 8, 33, 33, 62],
+            &[0, 3, 4, 50, 50, 59, 59],
+        ),
+        (
+            64,
+            0x1ba0_7984_4e52_750f,
+            &[10, 25, 37, 37, 40, 48],
+            &[3, 3, 23, 26, 32, 33, 38, 38, 44, 63],
+        ),
+    ];
+    for (code, (width, raw, positive, negative)) in vectors.into_iter().enumerate() {
+        let mut w = MsbBitWriter::new();
+        w.write_bits(13, 0x1805 | ((code as u64) << 8)).unwrap();
+        for _ in 0..4 {
+            acelp_with_word(&mut w, 4, width, raw);
+        }
+        finish_acelp(&mut w, false, 4);
+        let bytes = w.into_vec();
+        let (frame, tree) = checked(MONO, &bytes);
+        let LpdCoding::Acelp(division) = &lpd(&frame).blocks[0].coding else {
+            panic!()
+        };
+        let index = division.subframes[0].icb_index;
+        assert_eq!(index.raw(), raw);
+        let mut samples = [0; 64];
+        for (sign, positions) in [(1, positive), (-1, negative)] {
+            let mut actual: Vec<_> = index
+                .pulses()
+                .filter(|p| p.amplitude() == sign)
+                .map(|p| p.position())
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(actual, positions);
+            for &pos in positions {
+                samples[usize::from(pos)] += sign;
+            }
+        }
+        assert_eq!(index.excitation(), samples);
+        let field = "acelp_coding[0].subframe[0].icb_index";
+        let value = |suffix: &str| {
+            let node = tree.find_by_path(&format!("{field}.{suffix}")).unwrap();
+            assert_eq!(node.span.start.to_wire_bits(), 25 + u64::from(width));
+            assert_eq!(node.span.start, node.span.end);
+            &node.value
+        };
+        use wire_codec::SyntaxValue::{Int, UInt};
+        assert_eq!(value("index_value"), &UInt(raw));
+        for (i, p) in index.pulses().enumerate() {
+            assert_eq!(
+                value(&format!("pulse[{i}].position")),
+                &UInt(p.position().into())
+            );
+            assert_eq!(
+                value(&format!("pulse[{i}].amplitude")),
+                &Int(p.amplitude().into())
+            );
+        }
+        if width == 64 {
+            for (bytes_used, last) in [(4, "prefix[3].section"), (11, "track[3].rank")] {
+                let (_, partial) = rejected(MONO, &bytes[..bytes_used]);
+                let failure = partial.get(partial.diagnostics[0].node_id).unwrap();
+                assert_eq!(failure.status, NodeStatus::Truncated);
+                assert!(
+                    partial
+                        .node_path(failure.id)
+                        .ends_with(&format!("{field}.{last}"))
+                );
+                assert_eq!(failure.span.end.to_wire_bits(), bytes_used as u64 * 8);
+                assert!(
+                    !partial
+                        .nodes
+                        .iter()
+                        .any(|n| matches!(n.name(), "index_value" | "pulse"))
+                );
+            }
         }
     }
 }

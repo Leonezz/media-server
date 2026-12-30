@@ -1355,6 +1355,11 @@ state remains explicit when the bounded replay cannot restore it. This
 path is independent of PCM eligibility and never runs synthesis.
 The LPD reader follows all four divisions, including
 transitions, ACELP subframes, TCX spectra and LPC filter parameters.
+ACELP modes 0–5 expose four fixed-codebook track ranks per subframe.
+The 64-bit mode transmits all four section assignments before the ranks.
+The reader derives the complete word and signed pulse positions only
+after the last rank. Coincident pulses add algebraically in the unscaled
+64-sample excitation. This stage does not apply pitch sharpening or gains.
 FAC and LPC share the inverse algebraic vector quantizer. Inspection
 keeps the transmitted codebook and Voronoi indices and exposes the
 eight signed RE8 coefficients at the end of each complete index. These
