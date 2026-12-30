@@ -9,6 +9,7 @@ use super::{
         check_non_vcl_header,
     },
     config::check_budget,
+    constraints::ExternalLimits,
     layers::{SourceProfiles, bit},
 };
 mod layered;
@@ -203,6 +204,7 @@ pub struct VvcIndependentSubBitstream {
     layer: VvcLayerId,
     observed: [u8; LAYERS],
     timing_ols: TimingOls,
+    header_limits: ExternalLimits,
     cvs_layers: Option<u64>,
     same_timing: bool,
     removes_layers: bool,
@@ -254,15 +256,7 @@ impl VvcIndependentSubBitstream {
             let id = video.layer_id(i).expect("VPS layer index");
             present[usize::from(id.get())] = true;
         }
-        Self::survey(
-            Some(vps),
-            target,
-            layer,
-            &present,
-            TimingOls::explicit(video),
-            video.common_picture_timing(),
-            survey,
-        )
+        Self::survey(Some((vps, video)), target, layer, &present, survey)
     }
 
     /// Also handles the inferred, single-layer VPS for an SPS referring to
@@ -308,24 +302,14 @@ impl VvcIndependentSubBitstream {
         let mut present = [false; LAYERS];
         present[usize::from(layer.get())] = true;
         let target = VvcOperatingPoint::try_new(0, target.highest_tid())?;
-        Self::survey(
-            None,
-            target,
-            layer,
-            &present,
-            TimingOls::INFERRED,
-            false,
-            survey,
-        )
+        Self::survey(None, target, layer, &present, survey)
     }
 
     fn survey(
-        vps: Option<&VvcNalUnit>,
+        active: Option<(&VvcNalUnit, &VvcVideoParameters)>,
         target: VvcOperatingPoint,
         layer: VvcLayerId,
         present: &[bool; LAYERS],
-        timing_ols: TimingOls,
-        same_timing: bool,
         survey: VvcLayerSurvey,
     ) -> VvcCodecResult<Self> {
         let observed = survey.observed;
@@ -338,14 +322,16 @@ impl VvcIndependentSubBitstream {
         if tids & 1 == 0 {
             return Err(VvcCodecError::picture("target OLS lacks a base sublayer"));
         }
+        let video = active.map(|(_, v)| v);
         Ok(Self {
-            vps: vps.map(VvcNalUnit::detached),
+            vps: active.map(|(nal, _)| nal.detached()),
             target,
             layer,
             observed,
-            timing_ols,
+            timing_ols: video.map_or(TimingOls::INFERRED, TimingOls::explicit),
+            header_limits: video.map(ExternalLimits::new).unwrap_or_default(),
             cvs_layers: None,
-            same_timing,
+            same_timing: video.is_some_and(VvcVideoParameters::common_picture_timing),
             removes_layers: survey.is_multilayer(),
         })
     }
@@ -461,6 +447,7 @@ impl VvcIndependentSubBitstream {
         // The typed physical-AU path already checked these declarations.
         // With only an external boundary, check what the headers prove.
         let mut first_dci = None;
+        let mut header_limits = None;
         if let Some(profiles) = &mut profiles {
             profiles.start_cvs(layers, &self.timing_ols);
         }
@@ -545,7 +532,8 @@ impl VvcIndependentSubBitstream {
                     "different VCL temporal IDs in input AU",
                 ));
             }
-            let previous_layer = previous.replace(h).map(|vcl| vcl.nuh_layer_id.get());
+            let prior = previous.replace(h);
+            let previous_layer = prior.map(|vcl| vcl.nuh_layer_id.get());
             if let Some(ph_layer) = pending_ph.take() {
                 if ph_layer != layer || previous_layer.is_some_and(|old| old >= layer.get()) {
                     return Err(VvcCodecError::picture(
@@ -556,6 +544,7 @@ impl VvcIndependentSubBitstream {
                     // §C.6 step 4 always keeps an IRAP slice. Only the
                     // physical splitter can establish GDR recovery and
                     // whether the active SPS signals field pictures.
+                    header_limits = self.header_limits.picture(&self.timing_ols, h);
                     profiles.check_picture(
                         &self.timing_ols,
                         h,
@@ -566,6 +555,14 @@ impl VvcIndependentSubBitstream {
                 sei = PuSei::default();
             } else if previous_layer != Some(layer.get()) {
                 return Err(VvcCodecError::picture("missing picture header in input AU"));
+            }
+            if let Some(checks) = &header_limits {
+                let same_pu = prior.filter(|vcl| vcl.nuh_layer_id == layer);
+                checks.check(
+                    h.nal_unit_type,
+                    nal.picture_header().is_some(),
+                    same_pu.map(|vcl| vcl.nal_unit_type),
+                )?;
             }
             // A prefix between slices belongs to this PU; one preceding
             // a new PH does not. Only the next VCL resolves the boundary.

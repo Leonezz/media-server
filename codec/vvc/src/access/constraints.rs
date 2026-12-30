@@ -1,10 +1,15 @@
 //! H.266 §§7.4.4.1–2. Check each actual picture against all OLSs
 //! retaining it. The source splitter needs no additional PPS or slice
 //! parsing. Full PPS and slice checks follow on the selected path.
-use super::{VvcPictureParameters, VvcSequenceHeader, layers::LayerRules};
-use crate::{
-    VvcCodecError, VvcCodecResult, VvcGeneralConstraints, VvcNaluType, params::MAX_TEMPORAL_ID,
+use super::{
+    VvcPictureParameters, VvcSequenceHeader, VvcVideoParameters, assembler::TimingOls,
+    layers::LayerRules,
 };
+use crate::{
+    VvcCodecError, VvcCodecResult, VvcGeneralConstraints, VvcNaluHeader, VvcNaluType,
+    params::MAX_TEMPORAL_ID,
+};
+use std::sync::Arc;
 
 // One bit per enabled SPS/PPS tool, paired with its prohibiting GCI flag.
 // Keep the mapping in one place. An SPS can be borrowed by several layers
@@ -139,6 +144,8 @@ impl Constraints {
             (IdrWRadl, g.gci_no_idr_constraint_flag),
             (IdrNLp, g.gci_no_idr_constraint_flag),
             (CraNut, g.gci_no_cra_constraint_flag),
+            // §7.4.3.8. A GDR picture requires sps_gdr_enabled_flag.
+            (GdrNut, g.gci_no_gdr_constraint_flag),
         ] {
             if forbidden {
                 excluded |= 1 << kind as u8;
@@ -173,12 +180,12 @@ impl Constraints {
         self.no_aps |= other.no_aps;
     }
 
-    fn for_picture(mut self, rules: &LayerRules, immediate: bool, mixed: bool) -> Self {
-        if self.independent && !rules.all_independent {
+    fn for_picture(mut self, all_independent: bool, immediate: Option<bool>, mixed: bool) -> Self {
+        if self.independent && !all_independent {
             self.violation = Some("gci_all_layers_independent_constraint_flag");
         } else if self.no_mixed && mixed {
             self.violation = Some("gci_no_mixed_nalu_types_in_pic_constraint_flag");
-        } else if self.all_rap && !immediate {
+        } else if self.all_rap && immediate == Some(false) {
             self.violation = Some("gci_all_rap_pictures_constraint_flag");
         }
         self
@@ -194,9 +201,11 @@ impl Constraints {
             return Err(VvcCodecError::picture(reason));
         }
         if self.excluded & (1 << kind as u8) != 0 {
-            return Err(VvcCodecError::picture(
-                "VCL NAL type excluded by general constraints",
-            ));
+            return Err(VvcCodecError::picture(if kind == VvcNaluType::GdrNut {
+                "gci_no_gdr_constraint_flag"
+            } else {
+                "VCL NAL type excluded by general constraints"
+            }));
         }
         if self.embedded && !embedded {
             return Err(VvcCodecError::picture(
@@ -329,6 +338,90 @@ impl BoundConstraints {
                 result.combine(self.check(limits));
             }
         }
-        result.for_picture(rules, immediate, mixed)
+        result.for_picture(rules.all_independent, Some(immediate), mixed)
+    }
+}
+
+// External §C.6 extraction knows the active VPS but not the referenced
+// SPS/PPS. Retain only slice restrictions, not parameter sets or GCI
+// extensions. Cloning a plan shares this one bounded entry per OLS.
+#[derive(Default, Debug, Clone)]
+pub(super) struct ExternalLimits {
+    profiles: Option<Arc<[Constraints]>>,
+    all_independent: bool,
+}
+
+impl ExternalLimits {
+    pub fn new(video: &VvcVideoParameters) -> Self {
+        if !video
+            .profiles
+            .iter()
+            .any(|p| p.profile_tier_level.known_constraints().is_some())
+        {
+            return Self::default();
+        }
+        let profiles = (0..video.output_layer_sets.len())
+            .map(|i| {
+                video
+                    .profile_for_ols(i)
+                    .and_then(|p| p.known_constraints())
+                    .map(Constraints::new)
+                    .unwrap_or_default()
+            })
+            .collect();
+        Self {
+            profiles: Some(profiles),
+            all_independent: video.prefix.vps_all_independent_layers_flag.unwrap_or(true),
+        }
+    }
+
+    // Fold once per PU, even if many slices alternate between TRAIL and
+    // IRAP. §C.6 step 4 keeps an IRAP NAL at a zero sublayer threshold.
+    pub fn picture(&self, ols: &TimingOls, h: VvcNaluHeader) -> Option<ExternalPicture> {
+        let profiles = self.profiles.as_deref()?;
+        let checks = |immediate| {
+            let mut c = Constraints::default();
+            for (i, _) in ols.picture_profiles(h.nuh_layer_id, h.temporal_id(), immediate) {
+                c.combine(profiles[i]);
+            }
+            c
+        };
+        let ordinary = checks(false);
+        Some(ExternalPicture {
+            ordinary,
+            irap: if h.temporal_id() == 0 {
+                checks(true)
+            } else {
+                ordinary
+            },
+            all_independent: self.all_independent,
+        })
+    }
+}
+
+pub(super) struct ExternalPicture {
+    ordinary: Constraints,
+    irap: Constraints,
+    all_independent: bool,
+}
+
+impl ExternalPicture {
+    pub fn check(
+        &self,
+        kind: VvcNaluType,
+        embedded: bool,
+        previous: Option<VvcNaluType>,
+    ) -> VvcCodecResult<()> {
+        let mixed = previous.is_some_and(|last| last != kind);
+        // A GDR header alone cannot establish ph_recovery_poc_cnt. Check
+        // only OLSs retaining it even for a nonzero recovery count.
+        let (limits, immediate) = match kind {
+            VvcNaluType::GdrNut => (self.ordinary, None),
+            _ if kind.is_irap() => (self.irap, Some(!mixed)),
+            _ => (self.ordinary, Some(false)),
+        };
+        limits
+            .for_picture(self.all_independent, immediate, mixed)
+            .check_slice(kind, embedded, previous.is_none())
     }
 }

@@ -807,3 +807,150 @@ fn gci_multilayer_applies_each_temporal_cutoff_and_the_refresh_exception() {
         assert!(check(&known, 0, CraNut).is_err());
     }
 }
+
+fn external_au(vps: &VvcNalUnit, units: &[VvcNalUnit]) -> VvcCodecResult<Vec<VvcNalUnit>> {
+    // Supply only the external AU boundary, active VPS and a base-sublayer
+    // census. No SPS or PPS is supplied or implied for any picture.
+    let headers = std::iter::once(VvcNaluHeader::new(VvcNaluType::IdrNLp))
+        .chain(units.iter().map(VvcNalUnit::header));
+    let plan =
+        VvcIndependentSubBitstream::try_new(vps, VvcOperatingPoint::try_new(0, 0)?, headers)?;
+    Ok(plan
+        .extract_au(units.iter().map(|n| (n.clone(), ())).collect())?
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect())
+}
+
+#[test]
+fn gci_external_checks_vcl_types_before_filtering_without_assuming_an_sps() {
+    let original = first_au(include_bytes!("../../../tests/vtm-spatial.vvc"), 19);
+    // The upper STSA_NUT at TID 2 is neither on the requested layer nor
+    // retained by Htid 0. OLS 1 does include it at its own maximum Htid.
+    assert_eq!(original[17].header().nal_unit_type, VvcNaluType::StsaNut);
+    for (byte, mask, prohibited) in [
+        (5, 2, true),
+        (5, 4, false),
+        (14, 0x20, true),
+        (4, 8, true),
+        (12, 8, false),
+        (4, 0x10, false),
+    ] {
+        let mut nals = original.clone();
+        multilayer_gci(&mut nals, 15, |s| s[byte] |= mask);
+        let result = external_au(&nals[2], &nals[17..18]);
+        if prohibited {
+            assert!(
+                matches!(result, Err(VvcCodecError::InvalidPicture { .. })),
+                "{byte} {mask:x}"
+            );
+        } else {
+            // In particular, SAO enablement and sh_slice_type are unknown.
+            assert!(result.unwrap().is_empty());
+        }
+    }
+    // No IDR is unconditional even when C.6 step 4 removes all ordinary
+    // sublayers. A reserved profile contributes no header restrictions.
+    let mut units = spatial();
+    multilayer_gci(&mut units, 15, |s| s[6] |= 0x40);
+    let restricted = edited(&units[2], |v| {
+        v[3] &= 0xfc;
+        v[4] &= 0x7f;
+    });
+    assert!(external_au(&restricted, &units[6..7]).is_err());
+    let future = edited(&restricted, |v| v[13] = 0xfe);
+    assert_eq!(external_au(&future, &units[6..7]).unwrap(), units[6..7]);
+}
+
+#[test]
+fn gci_external_checks_only_demonstrable_picture_constraints() {
+    use VvcNaluType::*;
+    let split = two_slices();
+    let mut mixed = split[2..].to_vec();
+    mixed[0] = nal(PhNut, &[0x18]);
+    mixed[2] = nal(TrailNut, &[0x40]);
+    let gdr = first_au(include_bytes!("../../../tests/vtm-gdr-p.vvc"), 6)
+        .pop()
+        .unwrap();
+    assert_eq!(gdr.header().nal_unit_type, GdrNut);
+    assert_eq!(gdr.picture_header().unwrap().ph_gdr_pic_flag, Some(true));
+    let mut uncertain = spatial();
+    multilayer_gci(&mut uncertain, 15, |s| s[6] |= 0x10);
+    let restricted = edited(&uncertain[2], |v| {
+        v[3] &= 0xfc;
+        v[4] &= 0x7f;
+    });
+    // At zero sublayers, we don't know whether OLS 1 retains this GDR.
+    assert!(external_au(&restricted, std::slice::from_ref(&gdr)).is_ok());
+    for (byte, mask, input, reason) in [
+        (
+            6,
+            1,
+            &split[2..],
+            Some("gci_pic_header_in_slice_header_constraint_flag"),
+        ),
+        (
+            7,
+            0x80,
+            &split[2..],
+            Some("gci_one_slice_per_pic_constraint_flag"),
+        ),
+        (
+            5,
+            8,
+            &mixed,
+            Some("gci_no_mixed_nalu_types_in_pic_constraint_flag"),
+        ),
+        (
+            14,
+            0x20,
+            &mixed,
+            Some("gci_all_rap_pictures_constraint_flag"),
+        ),
+        // The PH prefix identifies the GDR, not its recovery_poc_cnt.
+        (14, 0x20, std::slice::from_ref(&gdr), None),
+        (
+            6,
+            0x10,
+            std::slice::from_ref(&gdr),
+            Some("gci_no_gdr_constraint_flag"),
+        ),
+        (7, 0x40, &split[2..], None), // no evidence of a rectangular grid
+    ] {
+        let mut units = spatial();
+        multilayer_gci(&mut units, 15, |s| s[byte] |= mask);
+        let got = external_au(&units[2], input);
+        if let Some(expected) = reason {
+            assert!(
+                matches!(got, Err(VvcCodecError::InvalidPicture { reason }) if expected == reason),
+                "{expected} {got:?}"
+            );
+        } else {
+            assert_eq!(got.unwrap(), input);
+        }
+    }
+}
+
+#[test]
+fn gci_external_does_not_reuse_the_previous_pictures_inferred_sps() {
+    let previous = sample(|s| s[5] |= 4); // no TRAIL
+    let cfg = VvcConfig::try_from_active_parameter_sets(&previous[..3]).unwrap();
+    let current = sample(|_| {});
+    let plan = VvcIndependentSubBitstream::for_config(
+        &cfg,
+        VvcOperatingPoint::try_new(0, 0).unwrap(),
+        current.iter().map(VvcNalUnit::header),
+    )
+    .unwrap();
+    // A new CVS with a replacement SPS can start on this same layer.
+    // External extraction has no access to the newly bound SPS.
+    assert!(
+        plan.extract_au(current[..5].iter().map(|n| (n.clone(), ())).collect())
+            .is_ok()
+    );
+    assert_eq!(current[5].header().nal_unit_type, VvcNaluType::TrailNut);
+    assert_eq!(
+        plan.extract_au(vec![(current[5].clone(), 5)]).unwrap()[0].0,
+        current[5]
+    );
+}
