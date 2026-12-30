@@ -15,13 +15,10 @@ use mpegts_adapter::{MpegTsDemuxConfig, MpegTsStreamDemuxEngine, VideoRejection}
 use observability::ObservabilityHub;
 use rist_formats::GrePacket;
 use rist_proto::{
-    MP2T_PAYLOAD_TYPE, RistAction, RistProfile, RistSessionConfig, RistSessionEngine,
-    SimpleRtcpRoutes, SimpleSenderReport, rtp_timestamp_90khz, valid_initial_simple_media,
+    RistAction, RistProfile, RistSessionConfig, RistSessionEngine, SimpleRtcpRoutes,
+    SimpleSenderReport, rtp_timestamp_90khz, valid_initial_rtp_media,
 };
-use rtp_formats::{
-    packet::RtpTrivialPacket,
-    rtcp::compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
-};
+use rtp_formats::rtcp::compound_packet::{RtcpCompoundPacket, RtcpValidationMode};
 use server_utils::auth::{
     AdmissionService, AuthCredential, AuthProtocol, PlayIntent, PublishIntent, RequestMeta,
     authorize,
@@ -93,10 +90,8 @@ fn validate_first_packet(
     bytes: &Bytes,
 ) -> bool {
     let payload = match (profile, mode, is_rtcp) {
-        (RistProfile::Simple, RistServerMode::Ingest, false) => {
-            return valid_initial_simple_media(bytes);
-        }
-        (RistProfile::Simple, RistServerMode::Egress, true) => bytes.clone(),
+        (RistProfile::Simple, RistServerMode::Ingest, false)
+        | (RistProfile::Simple, RistServerMode::Egress, true) => bytes.clone(),
         (RistProfile::Main, _, false) => {
             let Ok(gre) = GrePacket::decode_exact(bytes.clone()) else {
                 return false;
@@ -114,8 +109,7 @@ fn validate_first_packet(
         _ => return false,
     };
     match mode {
-        RistServerMode::Ingest => RtpTrivialPacket::decode_exact(payload)
-            .is_ok_and(|pkt| pkt.header.payload_type() == MP2T_PAYLOAD_TYPE),
+        RistServerMode::Ingest => valid_initial_rtp_media(&payload),
         RistServerMode::Egress => {
             RtcpCompoundPacket::decode_exact_with_mode(payload, RtcpValidationMode::Compound)
                 .is_ok()
@@ -141,7 +135,7 @@ enum InboundDatagram {
 // even if their contents are unsupported (TR-06-2 §5.1).
 fn ingest_activity(profile: RistProfile, bytes: &Bytes) -> bool {
     match profile {
-        RistProfile::Simple => valid_initial_simple_media(bytes),
+        RistProfile::Simple => valid_initial_rtp_media(bytes),
         RistProfile::Main => GrePacket::decode_exact(bytes.clone()).is_ok(),
     }
 }
@@ -1120,6 +1114,9 @@ async fn run_egress_session(
     {
         if err.is_unmapped_av2() {
             route.defer_retry(Retry::AfterSilence);
+        } else {
+            // A fixed temporal plan may match again after the source switches codecs.
+            route.cooldown();
         }
         if tracing::enabled!(tracing::Level::WARN) {
             let report =
@@ -1156,9 +1153,10 @@ async fn run_egress_session(
                                 "outcome" => if rejection.is_some() { "closed" } else { "skipped" }
                             ).increment(1);
                             if let Some(rejection) = rejection {
-                                if rejection == VideoRejection::Transport {
-                                    route.defer_retry(Retry::AfterSilence);
-                                }
+                                route.defer_retry(match rejection {
+                                    VideoRejection::Transport => Retry::AfterSilence,
+                                    VideoRejection::TemporalPlan => Retry::AfterDelay,
+                                });
                                 if tracing::enabled!(tracing::Level::WARN) {
                                     let report = DiagnosticReport::capture(&err).with_fallback(err.diagnostic_or("rist.ts_mux"));
                                     tracing::warn!(operation = "rist.ts_mux", session_id, count = mux_failures.total(), code = report.code(), error = %report, "cannot deliver the selected MPEG-TS video track");
@@ -1343,6 +1341,45 @@ mod tests {
                 config.validate(),
                 Err(RistServerError::InvalidConfig(_))
             ));
+        }
+    }
+
+    #[test]
+    fn only_primary_media_can_open_a_publisher_from_rtp() {
+        use wire_codec::WireEncode;
+
+        let primary = Bytes::from_static(&[
+            0x80,
+            rist_proto::MP2T_PAYLOAD_TYPE,
+            0,
+            1,
+            0,
+            0,
+            0,
+            0,
+            1,
+            2,
+            3,
+            4,
+            0x47,
+        ]);
+        let mut repair = primary.to_vec();
+        repair[11] |= 1;
+        for (payload, accepted) in [
+            (primary.slice(..12), false),
+            (repair.into(), false),
+            (primary, true),
+        ] {
+            let gre = GrePacket::reduced_overhead(5000, 1968, &payload)
+                .encode_to_bytes()
+                .unwrap();
+            for (profile, bytes) in [(RistProfile::Simple, payload), (RistProfile::Main, gre)] {
+                assert_eq!(
+                    validate_first_packet(profile, RistServerMode::Ingest, false, &bytes),
+                    accepted,
+                    "{profile:?}"
+                );
+            }
         }
     }
 

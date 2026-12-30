@@ -18,9 +18,9 @@ use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxPlan, MpegTsMuxer, MpegTsStream
 use mpegts_client::DatagramTsDelivery;
 use rist_formats::GrePacket;
 use rist_proto::{
-    MP2T_PAYLOAD_TYPE, RistAction, RistProfile, RistProtoError, RistRole, RistSessionConfig,
-    RistSessionEngine, RistTargetUrl, SimpleRtcpRoutes, SimpleSenderReport, rtp_timestamp_90khz,
-    valid_initial_simple_media,
+    RistAction, RistProfile, RistProtoError, RistRole, RistSessionConfig, RistSessionEngine,
+    RistTargetUrl, SimpleRtcpRoutes, SimpleSenderReport, rtp_timestamp_90khz,
+    valid_initial_rtp_media,
 };
 use rtp_formats::{
     packet::RtpTrivialPacket,
@@ -286,8 +286,7 @@ fn is_valid_rist_handshake(profile: RistProfile, bytes: Bytes) -> bool {
                 RtcpCompoundPacket::decode_exact_with_mode(inner, RtcpValidationMode::Compound)
                     .is_ok()
             } else {
-                RtpTrivialPacket::decode_exact(inner)
-                    .is_ok_and(|pkt| pkt.header.payload_type() == MP2T_PAYLOAD_TYPE)
+                valid_initial_rtp_media(&inner)
             }
         }
         RistProfile::Simple => {
@@ -543,7 +542,7 @@ impl<T: WireTap> RistClient<T> {
                         if peer_rtp.is_none() {
                             let valid_start = match target.profile {
                                 RistProfile::Main => is_valid_rist_handshake(target.profile, raw.clone()),
-                                RistProfile::Simple => valid_initial_simple_media(&raw),
+                                RistProfile::Simple => valid_initial_rtp_media(&raw),
                             };
                             if !valid_start {
                                 continue;

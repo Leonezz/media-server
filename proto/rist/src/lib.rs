@@ -11,7 +11,7 @@ pub use engine::{
 };
 pub use errors::{RistProtoError, RistProtoResult};
 pub use simple::{
-    SimpleRtcpRoutes, SimpleSenderReport, simple_receiver_media, valid_initial_simple_media,
+    SimpleRtcpRoutes, SimpleSenderReport, simple_receiver_media, valid_initial_rtp_media,
 };
 pub use url::{
     DEFAULT_RIST_BUFFER_MS, DEFAULT_RIST_VIRT_DST_PORT, RistProfile, RistRole, RistTargetUrl,

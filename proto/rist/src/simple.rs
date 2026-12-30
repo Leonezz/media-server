@@ -34,7 +34,7 @@ pub fn simple_receiver_media(mut control: SocketAddr) -> Option<SocketAddr> {
 }
 
 /// A repair or a padding-only datagram cannot establish a new media source.
-pub fn valid_initial_simple_media(bytes: &Bytes) -> bool {
+pub fn valid_initial_rtp_media(bytes: &Bytes) -> bool {
     RtpTrivialPacket::decode_exact(bytes.clone()).is_ok_and(|packet| can_start_media(&packet))
 }
 
@@ -317,12 +317,12 @@ mod tests {
             panic!("expected a sender heartbeat before media");
         };
         assert_eq!(SimpleSenderReport::parse(control).unwrap().ssrc, 2);
-        assert!(valid_initial_simple_media(media));
-        assert!(!valid_initial_simple_media(&media.slice(..12)));
-        assert!(!valid_initial_simple_media(control));
+        assert!(valid_initial_rtp_media(media));
+        assert!(!valid_initial_rtp_media(&media.slice(..12)));
+        assert!(!valid_initial_rtp_media(control));
         let mut repair = media.to_vec();
         repair[11] |= 1;
-        assert!(!valid_initial_simple_media(&repair.into()));
+        assert!(!valid_initial_rtp_media(&repair.into()));
     }
 
     #[test]
