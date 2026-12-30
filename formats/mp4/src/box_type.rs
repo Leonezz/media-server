@@ -203,6 +203,23 @@ pub(crate) struct SampleEntryFormat;
 /// repeated in the payload decoded by TrackReferenceTypeBox.
 pub(crate) struct TrackReferenceType;
 
+// A child header can name a format or relation, but free space and an
+// extended UUID retain their header meanings in every such container.
+macro_rules! child_box_table {
+    ($raw:ident, $raw_name:literal => $ty:ident, $name:literal, $sources:tt, $entries:tt) => {
+        crate::fourcc::fourcc_table! { $raw, $raw_name, $sources, $entries }
+        child_box_table! { $ty, $name, $sources, $entries }
+    };
+    ($ty:ident, $name:literal, [$($source:tt,)+], [$($entry:expr,)+]) => {
+        pub(crate) struct $ty;
+        crate::fourcc::fourcc_table! {
+            $ty, $name,
+            [(media_standards::ISO_14496_12_2026, Some("4.2.3")), $($source,)+],
+            [codes::FREE, codes::SKIP, codes::UUID, $($entry,)+]
+        }
+    };
+}
+
 // Keep the runtime catalog and the wire indexes on the same FourCCs.
 // A registered type need not have a BoxType variant or a payload decoder.
 macro_rules! box_catalog {
@@ -210,6 +227,7 @@ macro_rules! box_catalog {
         boxes { $($kind:ident, $cc:ident, $spec:ident, $full:literal, $container:literal, $description:literal;)+ }
         sample_entries { $($entry:ident, $format:ident, $source:ident, $is_full:literal, $is_container:literal, $meaning:literal;)+ }
         registered_entries { $($registered:expr,)+ }
+        registered_data_entries { $($data_entry:expr,)+ }
         track_references { $($reference:expr,)+ }
     ) => {
         static CATALOG: &[BoxCatalogRow] = &[
@@ -217,25 +235,36 @@ macro_rules! box_catalog {
             $(row(BoxType::$entry, FourCC::$format, $source, $is_full, $is_container),)+
         ];
 
-        crate::fourcc::fourcc_table! {
-            SampleEntryFormat, "mp4.sample_entry_format",
-            [
-                (media_standards::MP4RA_CODECS_20261227, None),
-                (media_standards::AV2_ISOBMFF_20261221, Some("3.2")),
-            ],
-            [
-                $(FourCC::$format.value($meaning),)+
-                $($registered,)+
-            ]
+        mod codes {
+            use super::FourCC;
+            $(pub(super) const $cc: wire_codec::ValueInfo = FourCC::$cc.value($description);)+
+            pub(super) const UUID: wire_codec::ValueInfo =
+                FourCC::UUID.value("Extended box type identified by the following UUID.");
         }
 
-        crate::fourcc::fourcc_table! {
-            TrackReferenceType, "mp4.track_reference_type",
+        child_box_table! {
+            TrackReferenceType, "mp4.track_reference_type" => TrackReferenceBoxType, "mp4.tref.box_type",
             [
                 (media_standards::ISO_14496_12_2026, Some("8.3.3.3")),
                 (media_standards::MP4RA_TRACK_REFERENCES_20261120, None),
             ],
             [$($reference,)+]
+        }
+        child_box_table! {
+            SampleEntryFormat, "mp4.sample_entry_format" => SampleEntryBoxType, "mp4.stsd.box_type",
+            [
+                (media_standards::MP4RA_CODECS_20261227, None),
+                (media_standards::AV2_ISOBMFF_20261221, Some("3.2")),
+            ],
+            [$(FourCC::$format.value($meaning),)+ $($registered,)+]
+        }
+        child_box_table! {
+            DataEntryBoxType, "mp4.dref.box_type",
+            [
+                (media_standards::ISO_14496_12_2026, Some("8.7.2.2")),
+                (media_standards::QTFF, None),
+            ],
+            [codes::URL_, codes::URN_, codes::ALIS, $($data_entry,)+]
         }
 
         crate::fourcc::fourcc_table! {
@@ -249,10 +278,11 @@ macro_rules! box_catalog {
                 (media_standards::AV2_ISOBMFF_20261221, Some("3.2")),
             ],
             [
-                $(FourCC::$cc.value($description),)+
+                $(codes::$cc,)+
                 $(FourCC::$format.value($meaning),)+
+                $($data_entry,)+
                 $($reference,)+
-                FourCC::UUID.value("Extended box type identified by the following UUID."),
+                codes::UUID,
                 FourCC::registered(b"pitm", "Primary item reference."),
                 FourCC::registered(b"grpl", "List of entity groups."),
                 FourCC::registered(b"idat", "Data of items in a metadata box."),
@@ -435,6 +465,10 @@ box_catalog! {
         FourCC::registered(b"encm", "Protected metadata sample entry."),
         FourCC::registered(b"encs", "Protected Systems stream sample entry."),
         FourCC::registered(b"enct", "Protected text sample entry."),
+    }
+    registered_data_entries {
+        FourCC::registered(b"imdt", "Data reference to an imda box by its explicit identifier."),
+        FourCC::registered(b"snim", "Data reference to an imda box by the movie fragment sequence number."),
     }
     track_references {
         FourCC::registered(b"adda", "Track reference in tref. Additional audio track."),

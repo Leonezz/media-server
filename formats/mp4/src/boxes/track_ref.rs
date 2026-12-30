@@ -10,7 +10,7 @@ use crate::{
     boxes::FreeSpaceBox,
     errors::Mp4FormatError,
     fourcc::FourCC,
-    header::{decode_child_boxes_checked, encode_box},
+    header::{decode_list_at, encode_box},
 };
 
 /// Single reference child inside `TrackReferenceBox` (`tref`), e.g. `cdsc`, `sync`, `dpnd`, `subt`.
@@ -118,6 +118,13 @@ impl WireEncode for TrackReferenceTypeBox {
     box_header,
     doc = "Header naming the reference relation or a free space box."
 )]
+#[wire_transient(
+    box_type,
+    fourcc,
+    values = crate::box_type::TrackReferenceBoxType,
+    syntax = "4.2.2",
+    doc = "Child FourCC selecting a track reference relation, free space, or an extended UUID header."
+)]
 #[wire_scope(box_payload, doc = "Bounded payload bytes of the current child box.")]
 #[wire_scope(
     free_space,
@@ -159,12 +166,12 @@ impl WireInspect for TrackReferenceBox {
         let f = &Self::F;
         let mut references = Vec::new();
         let mut seen = HashSet::new();
-        decode_child_boxes_checked(
+        decode_list_at(
             c,
-            f.child_box,
-            f.box_header,
-            f.box_payload,
+            (f.child_box, f.box_header, f.box_payload),
             0,
+            None,
+            f.box_type,
             |t| {
                 if !Self::is_free_space(t) {
                     Self::record_type(&mut seen, t)?;

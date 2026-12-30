@@ -140,7 +140,7 @@ impl WireInspect for BoxHeader {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let size = c.u32_be(Self::F.size)?;
-        Self::decode_after_size(c, size)
+        Self::decode_after_size(c, size, Self::F.box_type)
     }
 }
 
@@ -148,11 +148,20 @@ impl BoxHeader {
     /// ISO/IEC 14496-12:2026 §4.2.2 reserves size zero for the last
     /// top-level box of a file, even if the parent has a known end.
     pub fn decode_child<C: ByteCursor>(c: &mut C) -> Mp4FormatResult<Self> {
+        Self::decode_child_with_type(c, Self::F.box_type)
+    }
+
+    /// The container owns the code space, while header framing and the
+    /// FourCC's single physical read are shared by every child.
+    pub(crate) fn decode_child_with_type<C: ByteCursor>(
+        c: &mut C,
+        type_field: FieldSpec,
+    ) -> Mp4FormatResult<Self> {
         let size = c.try_map_u32_be(Self::F.size, |size| match size {
             0 => Err(Mp4FormatError::OpenEndedChild),
             n => Ok(n),
         })?;
-        Self::decode_after_size(c, size)
+        Self::decode_after_size(c, size, type_field)
     }
 
     pub fn child_payload_len(&self) -> Mp4FormatResult<usize> {
@@ -160,9 +169,13 @@ impl BoxHeader {
             .map_err(|_| Mp4FormatError::SizeOverflow("child box payload"))
     }
 
-    fn decode_after_size<C: ByteCursor>(c: &mut C, compact_size: u32) -> Mp4FormatResult<Self> {
+    fn decode_after_size<C: ByteCursor>(
+        c: &mut C,
+        compact_size: u32,
+        type_field: FieldSpec,
+    ) -> Mp4FormatResult<Self> {
         let f = &Self::F;
-        let box_type = FourCC::from_be_u32(c.u32_be(f.box_type)?);
+        let box_type = FourCC::from_be_u32(c.u32_be(type_field)?);
 
         let (total_size, mut header_size) = match compact_size {
             0 => (None, 8u64),
@@ -439,34 +452,13 @@ where
     ScPayload: ScopeTarget,
     F: FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
 {
-    decode_child_boxes_checked(
-        c,
-        box_scope,
-        header_scope,
-        payload_scope,
-        base,
-        |_| Ok(()),
-        on_child,
-    )
-}
-
-/// Validate sibling types while the header scope still owns the type field.
-/// The header can include a large size or UUID after that field.
-pub(crate) fn decode_child_boxes_checked<C: ByteCursor>(
-    c: &mut C,
-    box_scope: impl ScopeTarget,
-    header_scope: impl ScopeTarget,
-    payload_scope: impl ScopeTarget,
-    base: usize,
-    check_type: impl FnMut(FourCC) -> Mp4FormatResult<()>,
-    on_child: impl FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
-) -> Mp4FormatResult<()> {
     decode_list_at(
         c,
         (box_scope, header_scope, payload_scope),
         base,
         None,
-        check_type,
+        BoxHeader::F.box_type,
+        |_| Ok(()),
         on_child,
     )?;
     Ok(())
@@ -487,12 +479,22 @@ pub(crate) fn decode_atom_list<C: ByteCursor>(
         c,
         (box_scope, header_scope, payload_scope),
         0,
-        terminator,
+        terminator.map(|(parent, field)| ListEnd::ZeroTerminator(parent, field)),
+        BoxHeader::F.box_type,
         |_| Ok(()),
         |hdr, sub, _| on_child(hdr, sub),
     )
 }
 
+/// An earlier stopping point inside a bounded payload. Ordinary lists
+/// continue until the parent runs out of bytes.
+pub(crate) enum ListEnd {
+    EntryCount(usize),
+    ZeroTerminator(FourCC, FieldSpec),
+}
+
+/// Validate sibling types in the header scope, using the same field for the
+/// read and any deferred diagnostic after a large size or UUID.
 pub(crate) fn decode_list_at<C: ByteCursor>(
     c: &mut C,
     (box_scope, header_scope, payload_scope): (
@@ -501,15 +503,19 @@ pub(crate) fn decode_list_at<C: ByteCursor>(
         impl ScopeTarget,
     ),
     base: usize,
-    terminator: Option<(FourCC, FieldSpec)>,
+    end: Option<ListEnd>,
+    type_field: FieldSpec,
     mut check_type: impl FnMut(FourCC) -> Mp4FormatResult<()>,
     mut on_child: impl FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
 ) -> Mp4FormatResult<bool> {
     let initial = c.remaining();
     let mut idx = 0u32;
     while c.has_remaining() {
+        if matches!(end, Some(ListEnd::EntryCount(count)) if idx as usize == count) {
+            break;
+        }
         if c.remaining() == 4
-            && let Some((parent, field)) = terminator
+            && let Some(ListEnd::ZeroTerminator(parent, field)) = end
         {
             return c.try_map_u32_be(field, |word| {
                 if word == 0 {
@@ -525,9 +531,8 @@ pub(crate) fn decode_list_at<C: ByteCursor>(
         }
         c.scope_indexed(box_scope, idx, |bc| {
             let header = bc.scope(header_scope, |hc| {
-                let header = BoxHeader::decode_child(hc)?;
-                check_type(header.box_type)
-                    .map_err(|e| hc.field_error(BoxHeader::F.box_type, e))?;
+                let header = BoxHeader::decode_child_with_type(hc, type_field)?;
+                check_type(header.box_type).map_err(|e| hc.field_error(type_field, e))?;
                 Ok::<_, Mp4FormatError>(header)
             })?;
             bc.label_scope(|| Cow::Owned(header.box_type.to_string()));
