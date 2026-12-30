@@ -16,26 +16,38 @@ const LEVEL_4_SAMPLES: u32 = 2_228_224;
 #[derive(Clone, Copy)]
 struct Limits {
     samples: u32,
+    samples_per_second: u64,
     slices: u32,
     tiles: u32,
     columns: u32,
 }
 
 impl Limits {
-    // Table A.2. At level 15.5 there is no finite maximum, and the
-    // decoder ignores a Main tier bit.
+    // Tables A.2 and A.3. Level 6.3 exceeds u32 samples per second.
+    // Level 15.5 has no finite maximum.
     fn for_level(level: VvcLevelIdc) -> Option<Self> {
         use VvcLevelIdc::*;
-        let (samples, slices, tiles, columns) = match level {
-            L1 => (36_864, 16, 1, 1),
-            L2 => (122_880, 16, 1, 1),
-            L2_1 => (245_760, 20, 1, 1),
-            L3 => (552_960, 30, 4, 2),
-            L3_1 => (983_040, 40, 9, 3),
-            L4 | L4_1 => (LEVEL_4_SAMPLES, 75, 25, 5),
-            L5 | L5_1 | L5_2 => (8_912_896, 200, 110, 10),
-            L6 | L6_1 | L6_2 => (35_651_584, 600, 440, 20),
-            L6_3 => (80_216_064, MAX_SLICES, MAX_TILES, MAX_TILE_COLS),
+        let (samples, slices, tiles, columns, samples_per_second) = match level {
+            L1 => (36_864, 16, 1, 1, 552_960),
+            L2 => (122_880, 16, 1, 1, 3_686_400),
+            L2_1 => (245_760, 20, 1, 1, 7_372_800),
+            L3 => (552_960, 30, 4, 2, 16_588_800),
+            L3_1 => (983_040, 40, 9, 3, 33_177_600),
+            L4 => (LEVEL_4_SAMPLES, 75, 25, 5, 66_846_720),
+            L4_1 => (LEVEL_4_SAMPLES, 75, 25, 5, 133_693_440),
+            L5 => (8_912_896, 200, 110, 10, 267_386_880),
+            L5_1 => (8_912_896, 200, 110, 10, 534_773_760),
+            L5_2 => (8_912_896, 200, 110, 10, 1_069_547_520),
+            L6 => (35_651_584, 600, 440, 20, 1_069_547_520),
+            L6_1 => (35_651_584, 600, 440, 20, 2_139_095_040),
+            L6_2 => (35_651_584, 600, 440, 20, 4_278_190_080),
+            L6_3 => (
+                80_216_064,
+                MAX_SLICES,
+                MAX_TILES,
+                MAX_TILE_COLS,
+                4_812_963_840,
+            ),
             L15_5 => return None,
         };
         Some(Self {
@@ -43,6 +55,7 @@ impl Limits {
             slices,
             tiles,
             columns,
+            samples_per_second,
         })
     }
 
@@ -374,16 +387,13 @@ impl Geometry {
     }
 }
 
-/// §§A.4.2 c/i, C.1 and C.2.3. With a non-low-delay schedule,
-/// AU 0 is removed at its nominal time, for both AU and DU operation.
-/// In a single-layer OLS its maximum sample count is the SPS canvas.
-/// Return the first excess slice, or the first VCL for a PPS grid issue.
-pub(in crate::access) fn initial_partition_issue(
+// The A.4.2 partition quotients are not monotone across levels. Unlike
+// a fixed upper limit they cannot be tested using a reserved level's ceiling.
+pub(in crate::access) fn timing_level(
     config: &VvcConfig,
     htid: u8,
     external_htid: bool,
-    slices: usize,
-) -> Option<(usize, &'static str)> {
+) -> Option<VvcLevelIdc> {
     let sps = config.sequence();
     let p = &sps.prefix;
     let ptl = p.profile_tier_level.as_deref()?;
@@ -397,26 +407,112 @@ pub(in crate::access) fn initial_partition_issue(
     {
         return None;
     }
-    // This quotient is not monotone across levels. Unlike a fixed upper
-    // limit it cannot be tested using a ceiling for a reserved level.
+    // §A.1. An OPI alone does not select a sublayer level without a VPS.
     let code = if config.vps().is_some() || external_htid {
         ptl.level_for_sublayer(htid)
     } else {
         ptl.general_level_idc
     };
-    let limits = Limits::for_level(VvcLevelIdc::try_from(code).ok()?)?;
-    let max = u64::from(limits.samples);
-    let area = Geometry::new(
-        p.sps_pic_width_max_in_luma_samples,
-        p.sps_pic_height_max_in_luma_samples,
-    )
-    .area;
-    let allowed = |count: u32| (u64::from(count) * area.min(max) / max).max(1) as usize;
-    if config.picture().tile_count() as usize > allowed(limits.tiles) {
-        return Some((0, "tile count exceeds the initial HRD AU limit"));
+    VvcLevelIdc::try_from(code).ok()
+}
+
+// Min(Max(1, count * n / d), count). Clamp before multiplying. All
+// denominators are at most MaxLumaPs * time_scale, so u128 suffices.
+fn partition_limit(count: u32, n: u128, d: u128) -> usize {
+    (u128::from(count) * n.min(d) / d).max(1) as usize
+}
+
+// Only the previous maximum picture size, tier and actual level persist.
+// Never keep a previous SPS, picture or AU alive for the removal clock.
+#[derive(Clone, Copy)]
+pub(in crate::access) struct RemovalRate {
+    level: VvcLevelIdc,
+    high: bool,
+    area: u32,
+}
+
+impl RemovalRate {
+    pub(in crate::access) fn picture(config: &VvcConfig, level: VvcLevelIdc) -> Option<Self> {
+        let p = &config.sequence().prefix;
+        Limits::for_level(level)?;
+        let area = Geometry::new(
+            p.sps_pic_width_max_in_luma_samples,
+            p.sps_pic_height_max_in_luma_samples,
+        )
+        .area;
+        Some(Self {
+            level,
+            high: p.profile_tier_level.as_ref()?.general_tier_flag,
+            area: area.try_into().ok()?,
+        })
     }
-    let limit = allowed(limits.slices);
-    (slices > limit).then_some((limit, "slice count exceeds the initial HRD AU limit"))
+
+    fn limits(self) -> Limits {
+        Limits::for_level(self.level).expect("finite level")
+    }
+
+    /// §§A.4.2 c/i, C.1 and C.2.3. With a non-low-delay schedule,
+    /// AU 0 is removed at its nominal time, for both AU and DU operation.
+    /// Return the first excess slice, or the first VCL for a PPS grid issue.
+    pub(in crate::access) fn initial_partition_issue(
+        self,
+        tiles: u32,
+        slices: usize,
+    ) -> Option<(usize, &'static str)> {
+        let limits = self.limits();
+        let allowed = |count| partition_limit(count, self.area.into(), limits.samples.into());
+        if tiles as usize > allowed(limits.tiles) {
+            return Some((0, "tile count exceeds the initial HRD AU limit"));
+        }
+        let limit = allowed(limits.slices);
+        (slices > limit).then_some((limit, "slice count exceeds the initial HRD AU limit"))
+    }
+
+    /// §A.4.2 a/d/j for consecutive, non-low-delay removal times. The
+    /// preceding SPS sets the sample bound, the new AU sets both counts.
+    pub(in crate::access) fn check_interval(
+        self,
+        previous: Self,
+        ticks: u64,
+        num_units_in_tick: u32,
+        time_scale: u32,
+        tiles: u32,
+        slices: usize,
+    ) -> VvcCodecResult<()> {
+        let d = u128::from(time_scale);
+        // At a second or more all rates saturate, even at level 1.
+        let n = (u128::from(ticks) * u128::from(num_units_in_tick)).min(d);
+        if n * u128::from(previous.limits().samples_per_second) < d * u128::from(previous.area) {
+            return Err(VvcCodecError::picture(
+                "VVC removal interval violates MaxLumaSr",
+            ));
+        }
+        // FrVal has no AU index. On a tier transition require proof of
+        // a violation under both possible tiers.
+        let max_hz = if previous.high || self.high { 960 } else { 300 };
+        if n * max_hz < d {
+            return Err(VvcCodecError::picture(
+                "VVC removal interval violates FrVal",
+            ));
+        }
+        let limits = self.limits();
+        let max_slices = partition_limit(
+            limits.slices,
+            n * u128::from(limits.samples_per_second),
+            d * u128::from(limits.samples),
+        );
+        if slices > max_slices {
+            return Err(VvcCodecError::picture(
+                "slice count exceeds the HRD removal interval limit",
+            ));
+        }
+        if tiles as usize > partition_limit(limits.tiles, n * 120, d) {
+            return Err(VvcCodecError::picture(
+                "tile count exceeds the HRD removal interval limit",
+            ));
+        }
+        Ok(())
+    }
 }
 
 // §C.1 steps 4 and 6 select the applicable OLS and test both AU
@@ -587,6 +683,45 @@ impl SingleLayer {
             .flatten()
             .map(Issue::reason)
     }
+}
+
+#[test]
+fn removal_bounds_keep_table_a3_precision_through_full_width_delays() {
+    let full = RemovalRate {
+        level: VvcLevelIdc::L6_3,
+        high: true,
+        area: 80_216_064,
+    };
+    assert_eq!(full.limits().samples_per_second, 4_812_963_840);
+    for ticks in [1_u64 << 8, 1 << 16, 1 << 32, u64::MAX] {
+        if let Ok(scale) = u32::try_from(u128::from(ticks) * 60) {
+            full.check_interval(full, ticks, 1, scale, 990, 1000)
+                .unwrap();
+            assert!(
+                full.check_interval(full, ticks, 1, scale + 1, 1, 1)
+                    .is_err()
+            );
+        }
+        full.check_interval(full, ticks, u32::MAX, u32::MAX, 990, 1000)
+            .unwrap();
+    }
+    // 960 Hz at High tier. Floor(1000×60/960) slices and
+    // floor(990×120/960) tiles, with no rounding up at either limit.
+    let small = RemovalRate { area: 4096, ..full };
+    small.check_interval(small, 1, 1, 960, 123, 62).unwrap();
+    for (scale, tiles, slices) in [(961, 1, 1), (960, 123, 63), (960, 124, 62)] {
+        assert!(
+            small
+                .check_interval(small, 1, 1, scale, tiles, slices)
+                .is_err()
+        );
+    }
+    let main = RemovalRate {
+        high: false,
+        ..small
+    };
+    small.check_interval(main, 1, 1, 960, 1, 1).unwrap();
+    assert!(main.check_interval(small, 1, 1, 961, 1, 1).is_err());
 }
 
 #[test]

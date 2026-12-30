@@ -2,9 +2,11 @@
 //! whole AUs, measured from the first removal. No transport or wall clock.
 use super::VvcHrdSublayer;
 use crate::{
-    VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, params::MAX_TEMPORAL_ID,
+    VvcAccessUnit, VvcAssemblyPosition, VvcCodecError, VvcCodecResult, VvcConfig, VvcLayerId,
+    access::constraints::level::{RemovalRate, timing_level},
+    params::MAX_TEMPORAL_ID,
 };
-use codec_h26x::{VvcBufferingPeriod, VvcPtSublayer, VvcSeiTiming};
+use codec_h26x::{VvcBufferingPeriod, VvcLevelIdc, VvcPtSublayer, VvcSeiTiming};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,11 +52,28 @@ enum Binding<T> {
 pub(in crate::access) struct Signal {
     bp: Binding<Period>,
     pt: Binding<Delays>,
+    level: Option<VvcLevelIdc>,
 }
 
 impl Signal {
-    pub(in crate::access) fn has_applicable_period(&self, htid: u8) -> bool {
-        matches!(&self.bp, Binding::Bound(period) if period.covers(htid))
+    // Keep the selected level, including the distinction between a
+    // signalled OPI and an external Htid. Return a rate for AU 0 only
+    // when this AU actually carries an applicable whole-picture BP.
+    pub(in crate::access) fn bind_level(
+        &mut self,
+        config: &VvcConfig,
+        htid: u8,
+        external_htid: bool,
+    ) -> Option<RemovalRate> {
+        let has_bp = matches!(&self.bp, Binding::Bound(period) if period.covers(htid));
+        if has_bp || matches!(self.pt, Binding::Bound(_)) {
+            self.level = timing_level(config, htid, external_htid);
+        }
+        if has_bp {
+            RemovalRate::picture(config, self.level?)
+        } else {
+            None
+        }
     }
 
     pub(in crate::access) fn note(
@@ -265,6 +284,10 @@ fn missing_predictor() -> VvcCodecError {
 #[derive(Clone)]
 struct Active {
     previous: VvcAssemblyPosition,
+    layer: VvcLayerId,
+    ols: u16,
+    witnessed: bool,
+    rate: Option<RemovalRate>,
     time: VvcHrdTime,
     period: Period,
     base: u64,
@@ -272,8 +295,12 @@ struct Active {
 }
 
 /// Derives the AU-level timestamps of an independent layer in delivery order.
-/// A new assembler may join with an applicable whole-AU BP. Use a fresh clock at a timeline discontinuity. Unbound messages
-/// and schedules requiring external arrival times fail without advancing.
+/// Checks §A.4.2 a/d/j on adjacent removals with known finite levels,
+/// starting at the first interval that witnesses the selected Htid.
+/// A new assembler may join with an applicable whole-AU BP, without
+/// certifying the interval across the join. Use a fresh clock at a timeline
+/// discontinuity. Unbound messages and schedules requiring external
+/// arrival times fail without advancing.
 /// This does not simulate buffer occupancy or validate transport arrival times.
 #[derive(Clone, Default)]
 pub struct VvcHrdClock(Option<Active>);
@@ -384,8 +411,37 @@ impl VvcHrdClock {
         if time.output < time.removal {
             return Err(VvcCodecError::picture("VVC output precedes CPB removal"));
         }
+        // Annex C requires an actual VCL at the selected opTid. An
+        // assembler can restart at a BP, but its predecessor is then
+        // unknown. Keep the clock's BP join semantics without inferring
+        // adjacency from the counter values or POC alone.
+        let ols = unit.operating_point().ols_index();
+        let layer = unit.layer_id();
+        let adjacent =
+            active.filter(|a| unit.follows(&a.previous) && a.ols == ols && a.layer == layer);
+        let witnessed = unit.temporal_id() == htid || adjacent.is_some_and(|a| a.witnessed);
+        let rate = signal
+            .level
+            .and_then(|level| RemovalRate::picture(unit.config(), level));
+        if witnessed
+            && let Some(a) = adjacent
+            && let (Some(current), Some(previous)) = (rate, a.rate)
+        {
+            current.check_interval(
+                previous,
+                removal - a.time.removal,
+                num_units_in_tick,
+                time_scale,
+                unit.config().picture().tile_count(),
+                unit.slices().len(),
+            )?;
+        }
         self.0 = Some(Active {
             previous: unit.position(),
+            layer,
+            ols,
+            witnessed,
+            rate,
             time,
             period: period.clone(),
             base,
@@ -398,6 +454,10 @@ impl VvcHrdClock {
 fn clock_overflow() -> VvcCodecError {
     VvcCodecError::unsupported("VVC HRD timeline exceeds u64 ticks")
 }
+
+#[cfg(test)]
+#[path = "../../../tests/support/hrd.rs"]
+mod hrd;
 
 #[cfg(test)]
 mod tests {
@@ -447,17 +507,101 @@ mod tests {
         units
     }
 
+    // Both VTM outputs put time_scale at SPS RBSP bit 1006, with no
+    // preceding EPBs. AU 3 first witnesses the selected Htid in each.
+    fn with_time_scale(source: &[u8], scale: u32) -> Vec<u8> {
+        use wire_codec::{BitWrite, MsbBitWriter};
+        let mut data = source.to_vec();
+        let mut w = MsbBitWriter::new();
+        w.write_bits(6, 32).unwrap();
+        w.write_bits(32, scale.into()).unwrap();
+        w.write_bits(2, 3).unwrap();
+        let slot = w.into_ebsp_bytes();
+        for item in VvcAnnexB::decode_exact(source).unwrap().units() {
+            if item.nal.header().nal_unit_type == crate::VvcNaluType::SpsNut {
+                let start = item.nal_range.start + 2 + 125;
+                assert_eq!(&data[start..start + 5], &[0x80, 6, 0x6f, 0xf3, 3]);
+                data[start..start + 5].copy_from_slice(&slot);
+            }
+        }
+        data
+    }
+
+    fn tier_boundary(source: &[u8], step: u32) {
+        for increment in [0, 1] {
+            let scale = 300 * 900_000 * step + increment;
+            let data = with_time_scale(source, scale);
+            let mut clock = VvcHrdClock::default();
+            for (index, unit) in assemble(&data, None).iter().enumerate() {
+                let result = clock.observe(unit);
+                if increment == 1 && index == 3 {
+                    assert_eq!(unit.temporal_id(), unit.operating_point().highest_tid());
+                    assert!(matches!(
+                        result,
+                        Err(VvcCodecError::InvalidPicture {
+                            reason: "VVC removal interval violates FrVal"
+                        })
+                    ));
+                    assert_eq!(clock.0.as_ref().unwrap().time.removal, 2 * u64::from(step));
+                    break;
+                }
+                let time = result.unwrap().unwrap();
+                assert_eq!(time.time_scale, scale);
+                assert_eq!(time.removal, index as u64 * u64::from(step));
+            }
+        }
+    }
+
+    #[test]
+    fn only_external_htid_selects_the_sps_sublayer_level_for_the_clock() {
+        use crate::{VvcNalUnit, access::VvcOperatingPoint};
+        use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
+        let data = with_time_scale(hrd::VTM_T2, 300 * 900_000 * 4 + 1);
+        let stream = VvcAnnexB::decode_exact(data.as_slice()).unwrap();
+        for external in [false, true] {
+            let mut reader = VvcAccessUnitAssembler::default();
+            if external {
+                reader = reader.with_operating_point(VvcOperatingPoint::try_new(0, 2).unwrap());
+            }
+            let mut clock = VvcHrdClock::default();
+            let mut count = 0;
+            for item in stream.units() {
+                let mut nal = item.nal.clone();
+                if nal.header().nal_unit_type == crate::VvcNaluType::SpsNut {
+                    // General L15.5 and an explicit L3 only at T2.
+                    let mut rbsp = unescape_ebsp_to_rbsp(nal.payload()).into_owned();
+                    assert_eq!(&rbsp[3..7], &[48, 0x80, 0, 0]);
+                    rbsp[3] = 255;
+                    rbsp[5] = 0x40;
+                    rbsp.insert(6, 48);
+                    nal = VvcNalUnit::try_new(nal.header(), rbsp_vec_to_ebsp_bytes(rbsp)).unwrap();
+                }
+                if let Some(au) = reader.push(nal, ()).unwrap() {
+                    assert_eq!(au.operating_point().highest_tid(), 2);
+                    let result = clock.observe(&au);
+                    if count == 3 {
+                        assert_eq!(result.is_err(), external);
+                        break;
+                    }
+                    result.unwrap().unwrap();
+                    count += 1;
+                }
+            }
+            assert_eq!(count, 3);
+        }
+    }
+
     #[test]
     fn selected_sublayer_changes_both_clocks_and_uses_its_own_period_base() {
         // VTM 24.0 with OPI Htid=2, extracted from a stream with BP maximum 4.
         // A 30 Hz clock, four ticks per T2 picture, dpb_output_tid_offset[2]=4.
         // The source PTs after the second IDR at tick 20 give three extra
         // output ticks. Expose them exactly so callers can check cadence.
-        let mut data = include_bytes!("../../../tests/vtm-hrd-t2.vvc").to_vec();
+        let data = hrd::VTM_T2;
         // The second BP starts at AU 5 of this projection. VTM signals
         // delta_minus1 = 0 even though the prior eligible AU (POC 16)
         // used 0/3/7 at T4/T2/T1 and this one uses 16/19/23.
-        let original = assemble(&data, None);
+        let original = assemble(data, None);
         let mut before = VvcHrdClock::default();
         for unit in &original[..5] {
             before.observe(unit).unwrap().unwrap();
@@ -469,8 +613,8 @@ mod tests {
             })
         ));
         assert_eq!(before.0.as_ref().unwrap().time.removal, 16);
-        assert_eq!(&data[1705..1707], &[0x80, 0x24]);
-        data[1705..1707].copy_from_slice(&[0x83, 0xe4]); // delta_minus1 = 15
+        let data = hrd::corrected_t2();
+        tier_boundary(&data, 4);
         let pictures = assemble(&data, None);
         let expected = [8, 24, 16, 12, 20, 40, 35, 31, 39, 47];
         assert_eq!(pictures.len(), expected.len());
@@ -581,6 +725,7 @@ mod tests {
 
     #[test]
     fn assembly_order_and_active_period_are_required_without_consuming_a_failed_au() {
+        tier_boundary(include_bytes!("../../../tests/vtm-hrd-6.vvc"), 1);
         let pictures = sample(None);
         let mut clock = VvcHrdClock::default();
         assert!(clock.observe(&pictures[1]).is_err());

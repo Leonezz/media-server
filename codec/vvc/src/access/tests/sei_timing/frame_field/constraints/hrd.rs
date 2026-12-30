@@ -432,6 +432,15 @@ fn au_zero_requires_an_applicable_buffering_period() {
     }
 }
 
+const VERTICAL_PPS: &[u8] = &[
+    0, 0, 0x41, 1, 2, 7, 0xa2, 0x5c, 0x84, 3, 0x3d, 0x90, 0xb2, 0xcb, 1,
+];
+
+fn transpose(s: &mut [u8]) {
+    assert_eq!(&s[7..10], &[0x20, 0x40, 0x82]);
+    s[7..10].copy_from_slice(&[0x41, 1, 2]);
+}
+
 #[test]
 fn one_tile_two_slices_report_the_second_vcl_after_a_dui() {
     // VTM 24.0, same flat input as DU, transposed to 64×128 with
@@ -439,16 +448,8 @@ fn one_tile_two_slices_report_the_second_vcl_after_a_dui() {
     // Keep DU's HRD parameters (omitted by the one-tile encoder), BP,
     // PT, DUIs and DPH. The following PPS, PH and VCL are VTM output.
     let mut units = first(ORIGINAL_DU, 10);
-    units[0] = edited(&units[0], |s| {
-        assert_eq!(&s[7..10], &[0x20, 0x40, 0x82]);
-        s[7..10].copy_from_slice(&[0x41, 1, 2]);
-    });
-    units[1] = nal(
-        VvcNaluType::PpsNut,
-        &[
-            0, 0, 0x41, 1, 2, 7, 0xa2, 0x5c, 0x84, 3, 0x3d, 0x90, 0xb2, 0xcb, 1,
-        ],
-    );
+    units[0] = edited(&units[0], transpose);
+    units[1] = nal(VvcNaluType::PpsNut, VERTICAL_PPS);
     units[5] = nal(VvcNaluType::PhNut, &[0x88, 0, 0x80]);
     units[6] = nal(VvcNaluType::IdrNLp, &[1, 0xbe, 0xe8, 0x73, 0xd8]);
     units[8] = nal(VvcNaluType::IdrNLp, &[0x41, 0xbe, 0xe8, 0x73, 0xd8]);
@@ -459,27 +460,31 @@ fn one_tile_two_slices_report_the_second_vcl_after_a_dui() {
     assert_eq!(au.slices().len(), 2);
 }
 
+fn canvas(sps: &VvcNalUnit, width: u64, height: u64) -> VvcNalUnit {
+    use wire_codec::{BitRead, RbspBitReader};
+    let mut b = MsbBitWriter::new();
+    let mut r = RbspBitReader::new(sps.payload());
+    b.write_bits(50, r.read_bits(50).unwrap()).unwrap();
+    assert!(!r.read_bit().unwrap());
+    b.write_bit(true); // sps_res_change_in_clvs_allowed_flag
+    assert_eq!((r.read_ue().unwrap(), r.read_ue().unwrap()), (128, 64));
+    b.write_ue(width).unwrap();
+    b.write_ue(height).unwrap();
+    while r.more_rbsp_data() {
+        b.write_bit(r.read_bit().unwrap());
+    }
+    b.write_rbsp_trailing_bits();
+    VvcNalUnit::try_new(sps.header(), b.into_ebsp_bytes()).unwrap()
+}
+
 #[test]
 fn initial_bounds_use_the_sps_canvas_and_the_real_hrd_row() {
-    use wire_codec::{BitRead, RbspBitReader};
     let mut units = first(ORIGINAL_DU, 10);
     let sps = units[0].clone();
     // Fix the actual PPS at 128×64, vary the SPS maximum around
     // floor(25 * 640 * height / 2228224) == 2.
     for height in [272, 280] {
-        let mut b = MsbBitWriter::new();
-        let mut r = RbspBitReader::new(sps.payload());
-        b.write_bits(50, r.read_bits(50).unwrap()).unwrap();
-        assert!(!r.read_bit().unwrap());
-        b.write_bit(true); // sps_res_change_in_clvs_allowed_flag
-        assert_eq!((r.read_ue().unwrap(), r.read_ue().unwrap()), (128, 64));
-        b.write_ue(640).unwrap();
-        b.write_ue(height).unwrap();
-        while r.more_rbsp_data() {
-            b.write_bit(r.read_bit().unwrap());
-        }
-        b.write_rbsp_trailing_bits();
-        units[0] = VvcNalUnit::try_new(sps.header(), b.into_ebsp_bytes()).unwrap();
+        units[0] = canvas(&sps, 640, height);
         if height == 272 {
             rejected_at_initial_au(&units, INITIAL_TILES, 6);
         } else {
@@ -514,4 +519,148 @@ fn initial_bounds_use_the_sps_canvas_and_the_real_hrd_row() {
     // Main 10 Still Picture is subject to A.4.1, but not A.4.2.
     units[0] = edited(&sps, |s| s[2] = 65 << 1);
     check(&units, None);
+}
+
+// VTM 24.0 with the DU input, --EnablePictureHeaderInSliceHeader=0,
+// a one-tile single-slice IDR and a new PPS before the P. Keep the
+// original SPS HRD tail, BP and PT. One DU has a zero last increment.
+fn single_idr(vertical: bool, level: u8, time_scale: u32) -> Vec<VvcNalUnit> {
+    let du = first(ORIGINAL_DU, 10);
+    let sps = edited(&du[0], |s| {
+        if vertical {
+            transpose(s);
+        }
+        s[3] = level;
+        // Match the AU and DU CPB sizes at 400 kbit. The original
+        // DU scale of six would exceed the level 2 CPB ceiling.
+        assert_eq!(s[120], 0x36);
+        s[120] = 0x33;
+        assert_eq!(&s[114..118], &27_000_000_u32.to_be_bytes());
+        s[114..118].copy_from_slice(&time_scale.to_be_bytes());
+    });
+    let pps = edited(&du[1], |p| {
+        if vertical {
+            p[2..5].copy_from_slice(&[0x41, 1, 2]);
+        }
+        p[6] = if vertical { 0xa6 } else { 0x56 };
+        p[7..].copy_from_slice(&[0x42, 1, 0x9e, 0xc8, 0x59, 0x65, 0x80, 0x80]);
+    });
+    vec![
+        sps,
+        pps,
+        du[2].clone(),
+        du[3].clone(),
+        prefix(0, vec![130, 4, 0x80, 0x80, 0, 0x40]),
+        nal(VvcNaluType::PhNut, &[0x88, 0, 0x80]),
+        nal(VvcNaluType::IdrNLp, &[3, 0x7c, 0xe8, 0x6b, 0x40, 0x6c]),
+        du[9].clone(),
+    ]
+}
+
+fn commit(reader: &mut VvcAccessUnitAssembler<()>, nals: &[VvcNalUnit]) -> VvcAccessUnit {
+    for nal in nals {
+        assert!(reader.push(nal.clone(), ()).unwrap().is_none());
+    }
+    reader.finish_access_unit().unwrap().unwrap()
+}
+
+#[test]
+fn removal_interval_bounds_follow_the_current_pps_and_roll_back() {
+    let du = first(ORIGINAL_DU, 17);
+    // A.4.2 d/j give exactly two slices at level 2 or two tiles at level 3
+    // at 240 Hz. One more unit in the time scale drops the bound to one.
+    for (vertical, level, message) in [
+        (
+            true,
+            32,
+            "slice count exceeds the HRD removal interval limit",
+        ),
+        (
+            false,
+            48,
+            "tile count exceeds the HRD removal interval limit",
+        ),
+    ] {
+        let pps = if vertical {
+            nal(VvcNaluType::PpsNut, VERTICAL_PPS)
+        } else {
+            edited(&du[1], |p| p[9] = 0x19)
+        };
+        let ph = nal(VvcNaluType::PhNut, &[0x28, 9, 8]);
+        let split = [
+            pps,
+            du[10].clone(),
+            du[11].clone(),
+            ph.clone(),
+            nal(VvcNaluType::TrailNut, &[0x12, 0x82, 0xf0, 0x46, 0x52]),
+            du[14].clone(),
+            nal(VvcNaluType::TrailNut, &[0x52, 0x82, 0xf0, 0x46, 0x52]),
+            du[16].clone(),
+        ];
+        for increment in [0, 1] {
+            let initial = single_idr(vertical, level, 240 * 900_000 + increment);
+            let mut reader = VvcAccessUnitAssembler::default();
+            let idr = commit(&mut reader, &initial);
+            let next = commit(&mut reader.clone(), &split);
+            assert_eq!(next.slices().len(), 2);
+            assert_eq!(
+                next.config().picture().tile_count(),
+                if vertical { 1 } else { 2 }
+            );
+            let mut clock = VvcHrdClock::default();
+            assert_eq!(clock.observe(&idr).unwrap().unwrap().removal, 0);
+            let observed = clock.observe(&next);
+            if increment == 0 {
+                assert_eq!(observed.unwrap().unwrap().removal, 1);
+            } else {
+                assert!(
+                    matches!(observed,Err(VvcCodecError::InvalidPicture {reason}) if reason == message)
+                );
+                // The failed projection must not consume its predecessor.
+                let single = [
+                    du[10].clone(),
+                    initial[4].clone(),
+                    ph.clone(),
+                    nal(VvcNaluType::TrailNut, &[0x25, 5, 0xe0, 0x44, 0x5d, 0xc0]),
+                    du[16].clone(),
+                ];
+                let retry = commit(&mut reader, &single);
+                assert_eq!(clock.observe(&retry).unwrap().unwrap().removal, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn removal_sample_limit_crosses_a_cvs_only_with_a_proven_predecessor() {
+    // A.4.2 a uses the previous SPS. At level 2 a 128×128 maximum
+    // permits 225 Hz, while 128×64 permits the full 300 Hz Main tier.
+    for increment in [0, 1] {
+        let small = single_idr(false, 32, 225 * 900_000 + increment);
+        let mut large = small.clone();
+        large[0] = canvas(&small[0], 128, 128);
+        for (old, new, fail) in [(&small, &large, false), (&large, &small, increment != 0)] {
+            let mut reader = VvcAccessUnitAssembler::default();
+            let mut clock = VvcHrdClock::default();
+            let previous = commit(&mut reader, old);
+            clock.observe(&previous).unwrap().unwrap();
+            let detached = VvcAccessUnit::try_new(None, new.clone()).unwrap();
+            assert_eq!(
+                clock.clone().observe(&detached).unwrap().unwrap().removal,
+                1
+            );
+            let current = commit(&mut reader, new);
+            let result = clock.observe(&current);
+            if fail {
+                assert!(matches!(
+                    result,
+                    Err(VvcCodecError::InvalidPicture {
+                        reason: "VVC removal interval violates MaxLumaSr"
+                    })
+                ));
+            } else {
+                assert_eq!(result.unwrap().unwrap().removal, 1);
+            }
+        }
+    }
 }

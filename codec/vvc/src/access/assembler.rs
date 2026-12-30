@@ -1395,7 +1395,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 return Err(error);
             }
             self.nesting = match contents.finish(&self.units) {
-                Ok(checked) => {
+                Ok(mut checked) => {
                     if let Err((i, error)) = checked
                         .targets
                         .check_omni_single(&picture.config, &self.units)
@@ -1413,17 +1413,19 @@ impl<T> VvcAccessUnitAssembler<T> {
                     // witness for the selected Htid. A later BP (including
                     // at a CVS change) does not restart the HRD.
                     let htid = operating_point.highest_tid();
+                    let initial =
+                        checked
+                            .targets
+                            .hrd
+                            .bind_level(&picture.config, htid, external_htid);
                     if matches!(self.sequence, Sequence::Start)
                         && refresh
                         && picture.header.temporal_id() == htid
-                        && checked.targets.hrd.has_applicable_period(htid)
-                        && let Some((slice, reason)) =
-                            super::constraints::level::initial_partition_issue(
-                                &picture.config,
-                                htid,
-                                external_htid,
-                                picture.slices.len(),
-                            )
+                        && let Some(rate) = initial
+                        && let Some((slice, reason)) = rate.initial_partition_issue(
+                            picture.config.picture().tile_count(),
+                            picture.slices.len(),
+                        )
                     {
                         let (_, tag) = self
                             .units

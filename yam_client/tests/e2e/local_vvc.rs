@@ -25,7 +25,8 @@ const HRD: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-hrd-6.vvc");
 // setup as HRD), with an OPI selecting Htid 2. The first BP has an
 // indexed table. The second one changes the table and signals direct
 // delays on the IDR. The original post-IDR PTs are checked below.
-const HRD_T2: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-hrd-t2.vvc");
+#[path = "../../../codec/vvc/tests/support/hrd.rs"]
+mod hrd;
 // Decoded picture 3 is the first one displayed. A 3-frame delay is the
 // smallest constant offset that keeps all presentation times at or after DTS.
 const B_PRESENTATION: [u64; 12] = [10, 6, 4, 3, 5, 8, 7, 9, 14, 12, 11, 13];
@@ -180,10 +181,7 @@ async fn vvc_picture_timing_uses_the_selected_removal_and_output_sublayer_across
     let output = dir.path().join("out.ts");
     let args = ["--in-format", "vvc", "--input-rate", "30/4"];
 
-    // §D.3.2: POC 32 is 16 ticks after the preceding T0 reference.
-    let mut aligned = HRD_T2.to_vec();
-    assert_eq!(&aligned[1705..1707], &[0x80, 0x24]);
-    aligned[1705..1707].copy_from_slice(&[0x83, 0xe4]);
+    let mut aligned = hrd::corrected_t2().to_vec();
     // On the second BP the Htid 2 removal base is tick 20, three ticks
     // later than the full stream's. The encoder's following four PTs still
     // give the old output delays. A declared constant rate cannot fit both.
