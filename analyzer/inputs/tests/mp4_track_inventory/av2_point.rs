@@ -636,16 +636,27 @@ fn selected_annex_b_restores_av2c_or_in_band_headers_before_applying_the_point()
         let mut media = whole;
         media.range.start_frame = ids[0].0 as usize;
         assert_eq!(export_sample_bytes(&s, media).unwrap().as_ref(), expected);
-        for cut_start in [true, false] {
-            let mut cut = media;
-            if cut_start {
-                cut.range.start_frame += 1;
+        let mut cut = media;
+        cut.range.start_frame += 1;
+        assert!(s.export_plan(cut).is_err());
+        assert!(export_sample_bytes(&s, cut).is_err());
+        // A complete prefix with no pending display may omit the final
+        // TIP. The physical entry can be after mdat and outside the range.
+        for mut prefix in [whole, media] {
+            prefix.range.end_frame = ids[1].0 as usize;
+            let two = if point == "0:0:0" {
+                &local[..88]
             } else {
-                cut.range.end_frame -= 1;
-            }
-            assert!(s.export_plan(cut).is_err());
-            assert!(export_sample_bytes(&s, cut).is_err());
+                &global[..208]
+            };
+            assert_eq!(s.export_plan(prefix).unwrap().total_bytes, two.len());
+            assert_eq!(export_sample_bytes(&s, prefix).unwrap().as_ref(), two);
+            assert!(s.export_plan(prefix.range).is_err());
         }
+        // Every original sample is still checked, even beyond the cut.
+        let mut damaged = bytes.to_vec();
+        damaged[s.frame(ids[2]).unwrap().payload_range.start] = 0;
+        assert!(open(&damaged.into(), Some(point), true).is_err());
         let incomplete = open(&bytes, Some(point), false).unwrap();
         assert!(incomplete.export_plan(whole).is_err());
         assert_eq!(
@@ -725,10 +736,11 @@ fn selected_annex_b_suffix_uses_only_its_current_declaration_and_in_band_origins
         ));
         cut.range.start_frame = ids[2].0 as usize;
         cut.range.end_frame = ids[3].0 as usize;
-        assert!(matches!(
-            s.export_plan(cut),
-            Err(AnalyzerError::InvalidRange(_))
-        ));
+        assert_eq!(s.export_plan(cut).unwrap().configurations(), &[declaration]);
+        assert_eq!(
+            export_sample_bytes(&s, cut).unwrap().as_ref(),
+            &expected[..88]
+        );
     }
 
     // Slot 1 returns after a different physical sample description.
@@ -746,6 +758,17 @@ fn selected_annex_b_suffix_uses_only_its_current_declaration_and_in_band_origins
     assert_ne!(Some(current), s.mp4_av2_declaration(ids[0]));
     assert_eq!(s.export_plan(cut).unwrap().configurations(), &[current]);
     assert_eq!(export_sample_bytes(&s, cut).unwrap().as_ref(), &TIP[..74]);
+    // A return to the first slot must not retroactively change the
+    // configuration of a complete interval in either earlier slot.
+    for &id in &ids[..2] {
+        cut.range.start_frame = id.0 as usize;
+        cut.range.end_frame = id.0 as usize;
+        assert_eq!(
+            s.export_plan(cut).unwrap().configurations(),
+            &[s.mp4_av2_declaration(id).unwrap()]
+        );
+        assert_eq!(export_sample_bytes(&s, cut).unwrap().as_ref(), &TIP[..74]);
+    }
 }
 
 #[test]
@@ -792,7 +815,12 @@ fn selected_annex_b_suffix_checks_pending_output_before_a_sync_sample() {
         unreachable!()
     };
     *visual = VisualSampleEntryHeader::new(96, 64);
-    let data = layered_bytes(entry, &[&key, &pending[172..200], &key], &[1, 3], |_| {});
+    let data = layered_bytes(
+        entry.clone(),
+        &[&key, &pending[172..200], &key],
+        &[1, 3],
+        |_| {},
+    );
     let s = open(&data, Some("0:0:0"), true).unwrap();
     let ids = sample_ids(&s);
     let mut req = selected_stream(&s, TrackId(0));
@@ -804,6 +832,27 @@ fn selected_annex_b_suffix_checks_pending_output_before_a_sync_sample() {
     req.range.start_frame = ids[2].0 as usize;
     assert!(
         matches!(s.export_plan(req), Err(AnalyzerError::InvalidRange(reason)) if reason.contains("display"))
+    );
+    req.range.start_frame = 0;
+    req.range.end_frame = ids[1].0 as usize;
+    assert!(
+        matches!(s.export_plan(req), Err(AnalyzerError::InvalidRange(reason)) if reason.contains("display"))
+    );
+    assert!(export_sample_bytes(&s, req).is_err());
+
+    // The identical two samples at the true end of a different source
+    // retain their terminal release, including after a cold start.
+    let data = layered_bytes(entry, &[&key, &key, &pending[172..200]], &[1, 2], |_| {});
+    let s = open(&data, Some("0:0:0"), true).unwrap();
+    let mut tail = selected_stream(&s, TrackId(0));
+    tail.range.start_frame = sample_ids(&s)[1].0 as usize;
+    assert_eq!(
+        s.presentation().displays().last().unwrap().release,
+        DisplayRelease::EndOfBitstream
+    );
+    assert_eq!(
+        export_sample_bytes(&s, tail).unwrap().as_ref(),
+        [&TIP[..2], &key, &pending[170..200]].concat()
     );
 }
 

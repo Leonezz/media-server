@@ -736,7 +736,7 @@ fn with_other_point(tip: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn selected_annex_b_restarts_at_a_complete_physical_tu_and_keeps_the_original_end() {
+fn selected_annex_b_restarts_at_a_complete_physical_tu() {
     use analyzer_inputs::{ExportRange, export_sample_bytes};
     const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
     // Two CLKs, then a delta and TIP. Only M0 is selected.
@@ -810,10 +810,18 @@ fn selected_annex_b_restarts_at_a_complete_physical_tu_and_keeps_the_original_en
         assert!(session.export_plan(range).is_err());
         let mut short = request;
         short.range.end_frame -= 1;
-        assert!(matches!(
-            session.export_plan(short),
-            Err(AnalyzerError::InvalidRange(_))
-        ));
+        // Only the four-record IVF has a complete second TU before the TIP.
+        if format == formats::IVF && session.frames.len() == 4 {
+            assert_eq!(
+                export_sample_bytes(&session, short).unwrap(),
+                &expected[..88]
+            );
+        } else {
+            assert!(matches!(
+                session.export_plan(short),
+                Err(AnalyzerError::InvalidRange(_))
+            ));
+        }
         range.start_frame = 0;
         assert_eq!(export_sample_bytes(&session, range).unwrap(), data);
     }
@@ -844,6 +852,114 @@ fn selected_annex_b_restarts_at_a_complete_physical_tu_and_keeps_the_original_en
             ));
         }
     }
+}
+
+#[test]
+fn selected_annex_b_intervals_end_at_physical_tus_even_before_an_ordinary_picture() {
+    use analyzer_inputs::{ExportRange, export_sample_bytes};
+    let tip = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    let key = &tip[..86];
+    let selected = [&tip[..74], &tip[86..100], &tip[113..122]].concat();
+    let options = complete()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap());
+    // M1 is excluded by the point, but its bytes still belong to the key TU.
+    // The IVF places just M1 in the next record, then two TUs in one record.
+    for (data, format, start, after_key, after_tip) in [
+        (
+            Bytes::from([key, tip, key].concat()),
+            formats::AV2_OBU,
+            6,
+            12,
+            18,
+        ),
+        (
+            ivf_records(&[
+                (0, key),
+                (1, &tip[..74]),
+                (2, &tip[74..86]),
+                (3, &tip[86..]),
+                (4, key),
+            ]),
+            formats::IVF,
+            1,
+            3,
+            4,
+        ),
+    ] {
+        // A valid prefix does not certify a recording with a damaged tail.
+        let truncated = data.slice(..data.len() - 1);
+        assert!(
+            options
+                .open_source(ByteSource::from_bytes("truncated", truncated), format)
+                .is_err()
+        );
+        let session = options
+            .open_source(ByteSource::from_bytes("intervals", data), format)
+            .unwrap();
+        let request = |start_frame, end| {
+            ExportRange {
+                start_frame,
+                end_frame: end - 1,
+                snap_to_gop_idr: true,
+            }
+            .av2_annex_b(TrackId(0))
+        };
+        for (begin, end, expected) in [
+            (0, start, &tip[..74]),
+            (start, after_key, &tip[..74]),
+            (start, after_tip, &selected[..]),
+        ] {
+            let cut = request(begin, end);
+            let plan = session.export_plan(cut).unwrap();
+            assert_eq!(plan.output.start_frame, begin);
+            assert_eq!(plan.output.end_frame, end - 1);
+            assert_eq!(plan.total_bytes, expected.len());
+            assert_eq!(export_sample_bytes(&session, cut).unwrap(), expected);
+            assert!(session.export_plan(cut.range).is_err());
+        }
+        let short = request(start, after_key - 1);
+        assert!(matches!(
+            session.export_plan(short),
+            Err(AnalyzerError::InvalidRange(_))
+        ));
+        assert!(export_sample_bytes(&session, short).is_err());
+    }
+}
+
+#[test]
+fn selected_annex_b_does_not_promote_a_later_redisplay_to_eof() {
+    use analyzer_inputs::{ExportRange, export_sample_bytes};
+    let options = complete()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap());
+    // An explicit SEF outside the interval is a new instruction, not an
+    // implicit obligation to display the retained hidden picture at EOF.
+    let order = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-ordering.obu");
+    let s = options
+        .open_source(
+            ByteSource::from_bytes("sef", Bytes::from_static(order)),
+            formats::AV2_OBU,
+        )
+        .unwrap();
+    let cut = ExportRange {
+        start_frame: 0,
+        end_frame: 12,
+        snap_to_gop_idr: false,
+    };
+    let graph = s.presentation();
+    let later = graph.displays_for_record(FrameId(14)).next().unwrap();
+    assert!(graph.is_explicit_redisplay(later.id));
+    let hidden = graph.picture(later.target.unwrap()).unwrap();
+    assert_eq!(graph.action(hidden.producer).unwrap().record, FrameId(8));
+    let out = export_sample_bytes(&s, cut.av2_annex_b(TrackId(0))).unwrap();
+    assert_eq!(out.as_ref(), [&order[..127], &order[140..187]].concat());
+    assert_eq!(
+        open(out, formats::AV2_OBU)
+            .unwrap()
+            .presentation()
+            .displays()
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -904,6 +1020,21 @@ fn selected_annex_b_suffix_restarts_each_present_stream_on_its_own_key() {
             assert!(session.export_plan(cut).is_err());
         }
     }
+    // X0K, X1K, X0P. X1's next ordinary picture is outside the interval.
+    // AVM 1.0.0 emits the same two pictures per stream in isolation.
+    let p0 = &both[180..207];
+    let p1 = [&both[..2], &both[207..233]].concat();
+    let data = ivf_records(&[(0, &both[..180]), (1, x0), (2, &x1), (3, p0), (4, &p1)]);
+    let s = options
+        .open_source(ByteSource::from_bytes("sparse end", data), formats::IVF)
+        .unwrap();
+    let mut cut = second_ivf_record();
+    cut.range.end_frame = 3;
+    assert_eq!(
+        export_sample_bytes(&s, cut).unwrap().as_ref(),
+        [&both[..90], &x1, &both[180..194]].concat()
+    );
+
     // Without a peer key the next shared TU still depends on the first
     // pair. A swap *between* the two keys resets the same stream twice.
     // Ending before the peer joins would leave a one-stream CMVS.
@@ -945,6 +1076,14 @@ fn selected_annex_b_suffix_restarts_each_present_stream_on_its_own_key() {
     assert!(
         matches!(s.export_plan(cut), Err(AnalyzerError::InvalidRange(reason)) if reason.contains("display"))
     );
+    // X0 remains pending across a whole X1 key. The last retained X
+    // alone cannot prove the end of a multistream selection.
+    cut.range.start_frame = 0;
+    cut.range.end_frame = 1;
+    assert!(
+        matches!(s.export_plan(cut), Err(AnalyzerError::InvalidRange(reason)) if reason.contains("display"))
+    );
+    assert!(export_sample_bytes(&s, cut).is_err());
 }
 
 #[test]
@@ -1173,6 +1312,15 @@ fn selected_annex_b_suffix_cannot_drop_an_earlier_picture_released_by_its_key() 
         .map(|d| d.target.unwrap().0)
         .collect();
     assert_eq!(first_targets, [7, 6]);
+    // EOF and the next CLK happen to release the same pixels here, but
+    // the original triggers are in the next record (§§7.1 and 7.4.3).
+    let mut prefix = second_ivf_record();
+    prefix.range.start_frame = 0;
+    prefix.range.end_frame = 0;
+    assert!(
+        matches!(selected.export_plan(prefix), Err(AnalyzerError::InvalidRange(reason)) if reason.contains("display"))
+    );
+    assert!(export_sample_bytes(&selected, prefix).is_err());
     let suffix = second_ivf_record();
     assert!(
         matches!(selected.export_plan(suffix), Err(AnalyzerError::InvalidRange(reason)) if reason.contains("display"))

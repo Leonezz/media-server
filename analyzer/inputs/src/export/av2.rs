@@ -21,7 +21,7 @@ use crate::{
     presentation::ActionKind,
 };
 
-use super::{ExportPlan, ExportRequest, ExportTarget, PreparedExport, plan::Layout};
+use super::{ExportPlan, ExportRange, ExportRequest, ExportTarget, PreparedExport, plan::Layout};
 
 pub(super) fn prepare(
     index: &AssemblyIndex,
@@ -45,11 +45,6 @@ pub(super) fn prepare(
                 .into(),
         ));
     };
-    if range.end_frame + 1 != session.frames.len() {
-        return Err(AnalyzerError::InvalidRange(
-            "AV2 layer extraction requires the end of the recording".into(),
-        ));
-    }
     let start = range.start_frame;
     let first = if start == 0 {
         index
@@ -58,9 +53,15 @@ pub(super) fn prepare(
             .ok_or(AnalyzerError::EmptyInput("AV2 operating point"))?
             .record
     } else {
-        check_suffix(session, &session.frames[start], None, checkpoint)?
+        check_start(
+            session,
+            &session.frames[start],
+            session.frames[range.end_frame].id,
+            None,
+            checkpoint,
+        )?
     };
-    let total_bytes = emit(session, point, start, &mut std::io::sink(), checkpoint)?;
+    let total_bytes = emit(session, point, range, &mut std::io::sink(), checkpoint)?;
     Ok(PreparedExport {
         plan: ExportPlan {
             requested_start: start,
@@ -83,10 +84,11 @@ pub(super) fn prepare(
 
 /// Cold reassembly alone cannot detect a lost inherited declaration or
 /// an old picture released by the new CLK (§7.4.3). Check the original
-/// selected instructions before projecting a suffix into a fresh history.
-pub(super) fn check_suffix(
+/// selected instructions before projecting an interval into a fresh history.
+pub(super) fn check_start(
     session: &AnalysisSession,
     first: &MediaFrame,
+    last: FrameId,
     declaration: Option<FrameId>,
     checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
 ) -> AnalyzerResult<FrameId> {
@@ -151,7 +153,8 @@ pub(super) fn check_suffix(
     let graph = session.presentation();
     let records = session.track_frames(first.track_id);
     let begin = records.partition_point(|&id| id < first.id);
-    for &record in records.range(begin..) {
+    let end = records.partition_point(|&id| id <= last);
+    for &record in records.range(begin..end) {
         checkpoint()?;
         for action in graph.actions_for_record(record).filter(|a| {
             matches!(
@@ -200,7 +203,7 @@ pub(super) fn check_suffix(
 pub(super) fn emit(
     session: &AnalysisSession,
     point: Av2OperatingPoint,
-    start: usize,
+    range: ExportRange,
     output: &mut dyn Write,
     checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
 ) -> AnalyzerResult<usize> {
@@ -217,11 +220,32 @@ pub(super) fn emit(
         }
         Ok(())
     };
-    let first = session.frames[start]
+    let first = session.frames[range.start_frame]
         .sub_units
         .first()
         .ok_or(AnalyzerError::EmptyInput("AV2 temporal unit"))?;
-    for unit in session.sub_units.range(first.0 as usize..) {
+    // The next physical record must start a new TU. An unselected OBU
+    // can still belong to the preceding TU, even across an IVF boundary.
+    let next = session.frames.get(range.end_frame + 1);
+    let end = if let Some(record) = next {
+        let boundary = record
+            .sub_units
+            .first()
+            .filter(|&&id| {
+                assemblies(session)
+                    .and_then(|index| index.av2_point_binding(id))
+                    .is_some()
+            })
+            .ok_or_else(|| {
+                AnalyzerError::InvalidRange(
+                    "AV2 layer extraction must end at a complete temporal unit".into(),
+                )
+            })?;
+        boundary.0 as usize
+    } else {
+        session.sub_units.len()
+    };
+    for unit in session.sub_units.range(first.0 as usize..end) {
         checkpoint()?;
         let obu = Av2Obu::decode_exact(session.source.slice_bytes(unit.byte_range.clone())?)
             .diagnose(AnalyzerError::InvalidRecord)?;
@@ -232,7 +256,7 @@ pub(super) fn emit(
     if let Some(last) = projection.finish_unit()? {
         visit(last)?;
     }
-    projection.finish()?;
+    projection.finish(next.is_none())?;
     Ok(written)
 }
 
@@ -321,14 +345,14 @@ impl Projection {
         self.finish_unit()?.ok_or_else(invalid)
     }
 
-    pub(super) fn finish(self) -> AnalyzerResult<()> {
+    pub(super) fn finish(self, source_end: bool) -> AnalyzerResult<()> {
         self.full
             .finish_bitstream()
             .diagnose(AnalyzerError::InvalidRecord)?;
         self.selector
             .finish_bitstream()
             .diagnose(AnalyzerError::InvalidRecord)?;
-        self.standalone.finish()
+        self.standalone.finish(source_end)
     }
 }
 
@@ -438,14 +462,23 @@ impl Standalone {
         Ok(())
     }
 
-    fn finish(self) -> AnalyzerResult<()> {
+    fn finish(self, source_end: bool) -> AnalyzerResult<()> {
         self.check_multistream()?;
         self.assembler
             .finish_bitstream()
             .diagnose(AnalyzerError::InvalidRecord)?;
-        if self.projected.finish() != self.delivered.finish() {
+        let pending = self.projected.finish();
+        if pending != self.delivered.finish() {
             return Err(AnalyzerError::InvalidRange(
                 "AV2 standalone output changes the final display order".into(),
+            ));
+        }
+        // §§7.1, 7.4.3 and 7.21.5. A later instruction (even a new CLK)
+        // can release the very same pictures as EOF. Do not move that
+        // release to the cut. Check all selected streams, including absent Xs.
+        if !source_end && !pending.is_empty() {
+            return Err(AnalyzerError::InvalidRange(
+                "AV2 interval ends with pictures still pending display".into(),
             ));
         }
         Ok(())

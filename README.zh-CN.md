@@ -220,7 +220,7 @@ HLS 和 DASH 默认共享 CMAF 分片窗口。明文流含 MP3 时，可单独�
 
 用 `yams-probe query annotations input.vvc` 追溯对象遮罩和边界框的来源。用 `yams-probe query text-descriptions input.vvc` 查看每幅画面生效的文字描述 ID。用 `yams-probe query processing-orders input.vvc` 对照选层前后的处理顺序声明。用 `yams-probe query signed-content input.vvc` 查看签名声明，查询不验证签名。用 `yams-probe query neural-filters input.vvc` 追溯已激活的滤镜及其声明，无需加载模型。用 `yams-probe query face-video input.vvc` 对照解码时的预测参数来源与显示时生效的人脸基图。用 `yams-probe query displays input.vvc` 按显示顺序检查旋转、镜像和样本宽高比。对于 MP4 中的 AV2，`query displays` 会在 `mp4_visual_groups` 中列出逐样本的像素宽高比和净孔径。要保留这些分组，请选 MP4 导出。如果片段只使用一个样本项、未加密、没有关联透明度轨且无需保留画幅分组，可用桌面导出对话框或 [`yams-probe extract --av2-annex-b`](docs/reference.md#av2-annex-b) 提取 AV2 裸流。
 
-提取所选 AV2 层时，同时指定 `--av2-annex-b`、`--av2-operating-point X:OPS:INDEX` 和 `--av2-complete-stream`。可从开头或可独立解码的时间单元起，提取到裸流、AV02 IVF 文件或所选 MP4 视频轨的末尾。写出前会核对结果能否独立起播，以及每幅保留画面的有效元数据是否与原图一致。
+提取所选 AV2 层时，同时指定 `--av2-annex-b`、`--av2-operating-point X:OPS:INDEX` 和 `--av2-complete-stream`。输入须是完整的 AV2 裸流、AV02 IVF 文件或 MP4 视频轨。选区按完整时间单元截取，首个单元须能独立解码。若选区末尾没有等待显示的保留画面，选区可以在源结束前截止。写出前会核对结果能否独立起播，以及每幅保留画面的有效元数据是否与原图一致。
 
 检查 MP4 中的 AV2 画面时，若声明的通道无法映射到 RGB，`video pixel` 仍会报告原始采样值，`preview.rgb` 为 `null`。
 

@@ -160,6 +160,7 @@ pub(super) struct Av2StreamPlan {
     track: TrackId,
     first: FrameId,
     point: Option<crate::Av2OperatingPoint>,
+    ends_track: bool,
 }
 
 impl Av2StreamPlan {
@@ -223,7 +224,7 @@ impl Av2StreamPlan {
             })?;
         }
         if let Some(projection) = projection {
-            projection.finish()?;
+            projection.finish(self.ends_track)?;
         }
         Ok(written)
     }
@@ -923,22 +924,18 @@ pub(super) fn plan(
         let (requested, last, _) = entries
             .within(range)
             .ok_or(AnalyzerError::InvalidTrackSelection)?;
-        // For an explicit point the requested suffix is either self-contained
+        // For an explicit point the requested interval is either self-contained
         // or rejected. The playback key and its preroll cover all streams,
         // including an absent peer that will restart later (§3.3.5).
         if point.is_some() {
-            if entries.samples.last().map(|s| s.0) != Some(last) {
-                return Err(AnalyzerError::InvalidRange(
-                    "AV2 layer extraction requires the end of the video track".into(),
-                ));
-            }
             if entries.samples.first().map(|s| s.0) == Some(requested) {
                 check_av2_start(session, requested)?;
             } else {
                 let (declaration, _) = av2_entry(session, requested)?;
-                super::av2::check_suffix(
+                super::av2::check_start(
                     session,
                     session.frame(requested).ok_or_else(missing)?,
+                    last,
                     Some(declaration),
                     checkpoint,
                 )?;
@@ -983,6 +980,7 @@ pub(super) fn plan(
             track,
             first,
             point,
+            ends_track: entries.samples.last().is_some_and(|s| s.0 == last),
         };
         // Reconstruct incrementally during preflight, before a destination
         // exists. This also gives dry runs an exact byte count.

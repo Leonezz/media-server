@@ -903,7 +903,7 @@ fn av2_selected_annex_b_preflight_matches_the_stream_and_leaves_source_copy_inta
 }
 
 #[test]
-fn av2_selected_annex_b_suffix_requires_a_clean_start_and_the_real_end() {
+fn av2_selected_annex_b_accepts_only_independent_intervals_of_complete_units() {
     let temp = tempfile::tempdir().unwrap();
     let input = temp.path().join("restart.obu");
     let output = temp.path().join("point.obu");
@@ -925,27 +925,29 @@ fn av2_selected_annex_b_suffix_requires_a_clean_start_and_the_real_end() {
     let selected = |records| [&args(records)[..], &["--av2-annex-b"]].concat();
     // Neither an incomplete final TU nor the middle of an opening TU
     // can be made independent by snapping to an earlier record.
-    for range in ["6..15", "7..18", "12..18"] {
+    for range in ["6..14", "7..18", "12..18"] {
         probe(&selected(range), 2);
         probe(&[&selected(range)[..], &["--dry-run"]].concat(), 2);
-    }
-    assert!(!output.exists());
-    let request = selected("6..18");
-    let plan = report(&[&request[..], &["--dry-run"]].concat());
-    assert!(!output.exists());
-    let actual = report(&request);
-    for result in [&plan, &actual] {
-        let data = &result["data"];
-        assert_eq!(data["output"]["start"], 6);
-        assert_eq!(data["output"]["end_inclusive"], 17);
-        assert_eq!(data["first_picture"], 10);
-        assert_eq!(data["snapped"], false);
-        assert_eq!(data["file_bytes"], 97);
+        assert!(!output.exists());
     }
     let expected = [&tip[..74], &tip[86..100], &tip[113..122]].concat();
-    assert_eq!(std::fs::read(&output).unwrap(), expected);
+    for (range, last, bytes) in [("6..15", 14, 88), ("6..18", 17, 97)] {
+        let request = selected(range);
+        let plan = report(&[&request[..], &["--dry-run"]].concat());
+        assert!(!output.exists());
+        let actual = report(&request);
+        for result in [&plan, &actual] {
+            let data = &result["data"];
+            assert_eq!(data["output"]["start"], 6);
+            assert_eq!(data["output"]["end_inclusive"], last);
+            assert_eq!(data["first_picture"], 10);
+            assert_eq!(data["snapped"], false);
+            assert_eq!(data["file_bytes"], bytes);
+        }
+        assert_eq!(std::fs::read(&output).unwrap(), expected[..bytes]);
+        std::fs::remove_file(&output).unwrap();
+    }
     // Byte-for-byte extraction still requires the complete source.
-    std::fs::remove_file(&output).unwrap();
     probe(&args("6..18"), 2);
     assert!(!output.exists());
 }

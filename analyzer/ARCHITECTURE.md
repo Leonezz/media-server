@@ -529,9 +529,11 @@ Neither lookup reconstructs a match from raw SDP, a nearby packet or an SSRC.
   The [planner](inputs/src/export/plan.rs) requires all records for source
   export and copies every layer. [Explicit Annex B export](inputs/src/export/av2.rs)
   accepts a complete OBU or AV02 IVF source or one clear MP4 video track.
-  A suffix must begin at a whole temporal unit, stand alone and run through
-  the final source record or final video sample. The planner does not move
-  the start back to a keyframe. Restore MP4 declarations from the active
+  With an explicit operating point, both cuts must follow physical temporal
+  unit boundaries, including the OBUs of discarded layers. Replay starts
+  from empty reference and display state. Only the real end of the source
+  or selected video track can release pending pictures. The planner never
+  moves the start back to a keyframe. Restore MP4 declarations from the active
   physical sample entry and check embedded opacity against the original
   display links. Compare each retained picture's metadata with the original
   since another layer can cancel a declaration. Reassemble the selected
