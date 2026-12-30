@@ -421,6 +421,7 @@ impl<'a> AuTiming<'a> {
 
     pub(super) fn observe(
         &mut self,
+        nal_index: usize,
         nal: &VvcNalUnit,
         messages: &VvcSeiMessages,
         same_timing: bool,
@@ -678,6 +679,7 @@ impl<'a> AuTiming<'a> {
                                                     .checked_sub(nal.header().temporal_id())
                                             {
                                                 self.signal.bind(
+                                                    (nal_index, source.rbsp_offset()),
                                                     layout.nal_hrd,
                                                     facts.removal_minus1,
                                                     facts.output_delay,

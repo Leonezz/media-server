@@ -29,6 +29,7 @@ impl Period {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Delays {
+    source: (usize, u32),
     nal_hrd: bool,
     removal_minus1: u32,
     output: u32,
@@ -104,12 +105,18 @@ impl Signal {
 
     pub(in crate::access) fn bind(
         &mut self,
+        source: (usize, u32),
         nal_hrd: bool,
         removal_minus1: u32,
         output: u32,
         lower: &[Option<VvcPtSublayer>],
     ) {
+        // Repeated copies are already checked for byte equality.
+        if matches!(self.pt, Binding::Bound(_)) {
+            return;
+        }
         self.pt = Binding::Bound(Delays {
+            source,
             nal_hrd,
             removal_minus1,
             output,
@@ -131,6 +138,15 @@ impl Signal {
 }
 
 impl<T> VvcAccessUnit<T> {
+    /// First applicable whole-OLS picture timing payload, as a retained
+    /// NAL index and byte offset in its unescaped RBSP.
+    pub fn picture_timing_source(&self) -> Option<(usize, u32)> {
+        match &self.hrd_signal().0.pt {
+            Binding::Bound(delays) => Some(delays.source),
+            _ => None,
+        }
+    }
+
     /// Whole-AU PT resolved against an in-band NAL BP for the selected
     /// operating point. Under H.266 §§D.3.2–3, IRAP and GDR must carry
     /// their own BP. This checks message presence, not buffer occupancy.
@@ -153,7 +169,7 @@ pub struct VvcHrdTime {
     pub output: u64,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Counter {
     msb: u64,
     minus1: u32,
@@ -182,7 +198,7 @@ impl Counter {
 
 const SUBLAYERS: usize = MAX_TEMPORAL_ID as usize + 1;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Predictors([Option<Counter>; SUBLAYERS]);
 
 impl Predictors {
@@ -276,8 +292,39 @@ fn missing_predictor() -> VvcCodecError {
     VvcCodecError::unsupported("missing VVC CPB delay predictor for temporal sublayer")
 }
 
-#[derive(Clone)]
+// Only adjacent AUs on one clock can certify an output interval. Keep
+// the actual first position, not a POC or a BP identifier that can recur.
+#[derive(Clone, Debug)]
+pub(crate) struct OutputTime {
+    pub(crate) origin: VvcAssemblyPosition,
+    pub(crate) witnessed: bool,
+    pub(crate) nal: usize,
+    time: VvcHrdTime,
+    rate: Option<RemovalRate>,
+}
+
+impl OutputTime {
+    pub(crate) fn issue_after(&self, previous: &Self) -> Option<&'static str> {
+        if !self.origin.same_as(&previous.origin) {
+            return None;
+        }
+        // §C.3.3 (1611), §C.4 item 11. Hidden and discarded pictures
+        // never enter the ordered output history.
+        let Some(ticks) = self.time.output.checked_sub(previous.time.output) else {
+            return Some("VVC DPB output time moves backwards");
+        };
+        previous.rate?.output_issue(
+            self.rate?,
+            ticks,
+            self.time.num_units_in_tick,
+            self.time.time_scale,
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
 struct Active {
+    origin: VvcAssemblyPosition,
     previous: VvcAssemblyPosition,
     layer: VvcLayerId,
     ols: u16,
@@ -297,10 +344,40 @@ struct Active {
 /// discontinuity. Unbound messages and schedules requiring external
 /// arrival times fail without advancing.
 /// This does not simulate buffer occupancy or validate transport arrival times.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Debug)]
 pub struct VvcHrdClock(Option<Active>);
 
 impl VvcHrdClock {
+    // Output ordering can continue without a usable HRD clock. Never
+    // bridge a gap using a prior counter or synthesize a time from POC.
+    pub(crate) fn output_time<T>(
+        &mut self,
+        unit: &VvcAccessUnit<T>,
+        nal: usize,
+    ) -> Result<Option<OutputTime>, (VvcCodecError, Option<usize>)> {
+        let mut crossing = None;
+        let mut read = |this: &mut Self| this.observe_indexed(unit, |i| crossing = Some(i));
+        let mut result = read(self);
+        if matches!(result, Err(VvcCodecError::Unsupported { .. })) && self.0.take().is_some() {
+            // A new BP may independently establish a supported schedule.
+            result = read(self);
+        }
+        match result {
+            Ok(Some(time)) => {
+                let active = self.0.as_ref().expect("observed HRD time");
+                Ok(Some(OutputTime {
+                    origin: active.origin.clone(),
+                    witnessed: active.witnessed,
+                    nal,
+                    time,
+                    rate: active.rate,
+                }))
+            }
+            Ok(None) | Err(VvcCodecError::Unsupported { .. }) => Ok(None),
+            Err(error) => Err((error, crossing)),
+        }
+    }
+
     /// Returns `None` when the input has no applicable BP or PT. The caller
     /// may then supply its own clock. Do not skip AUs between calls.
     pub fn observe<T>(&mut self, unit: &VvcAccessUnit<T>) -> VvcCodecResult<Option<VvcHrdTime>> {
@@ -313,6 +390,14 @@ impl VvcHrdClock {
         &mut self,
         unit: &VvcAccessUnit<T>,
         at: impl FnOnce(&T),
+    ) -> VvcCodecResult<Option<VvcHrdTime>> {
+        self.observe_indexed(unit, |index| at(&unit.units()[index].1))
+    }
+
+    fn observe_indexed<T>(
+        &mut self,
+        unit: &VvcAccessUnit<T>,
+        at: impl FnOnce(usize),
     ) -> VvcCodecResult<Option<VvcHrdTime>> {
         let (signal, reference) = unit.hrd_signal();
         let active = self.0.as_ref();
@@ -454,6 +539,7 @@ impl VvcHrdClock {
             }
         }
         self.0 = Some(Active {
+            origin: adjacent.map_or_else(|| unit.position(), |a| a.origin.clone()),
             previous: unit.position(),
             layer,
             ols,
@@ -502,6 +588,105 @@ mod tests {
         let (max, ticks) = init.next(u32::MAX, 32, false).unwrap();
         assert_eq!(ticks, 1_u64 << 32);
         assert!(max.next(0, 32, false).is_err());
+    }
+
+    // VTM 24.0 Main 10, one whole-picture PT per AU, with explicit
+    // two-tick removal intervals at 600 Hz. The byte edits below change
+    // a single PT output delay without touching any coded sample.
+    const P_SPACING: &[u8] = include_bytes!("../../../tests/vtm-pt-spacing-p.vvc");
+    const B_SPACING: &[u8] = include_bytes!("../../../tests/vtm-pt-spacing-b.vvc");
+    const HIDDEN_SPACING: &[u8] = include_bytes!("../../../tests/vtm-pt-spacing-hidden.vvc");
+
+    fn check_spacing(data: &[u8], failure: Option<(usize, &'static str)>) {
+        use crate::output::{VvcOrderSignal, VvcOutputOrder};
+        let units = assemble(data, None);
+        let mut order = VvcOutputOrder::default();
+        let mut at = None;
+        let mut error = None;
+        for (id, au) in units.iter().enumerate() {
+            if let Err(e) =
+                order.observe_tracked(au, id, |source, signal| at = Some((source, signal)))
+            {
+                error = Some(e);
+                break;
+            }
+        }
+        let Some((source, expected)) = failure else {
+            assert!(error.is_none(), "{error:?}");
+            assert!(at.is_none());
+            return;
+        };
+        // All second endpoints are in non-initial AUs. The first NAL
+        // in each of these is its prefix PT SEI.
+        assert_eq!(at, Some((source, VvcOrderSignal::PictureTiming(0))));
+        assert!(
+            matches!(error, Some(VvcCodecError::InvalidPicture { reason }) if reason == expected),
+            "{error:?}"
+        );
+        for (id, au) in assemble(P_SPACING, None).iter().enumerate() {
+            order.observe(au, id).unwrap();
+        }
+    }
+
+    const FR: &str = "VVC output interval violates FrVal";
+
+    #[test]
+    fn output_intervals_follow_actual_bumps_with_exact_area_and_frequency_limits() {
+        check_spacing(P_SPACING, None);
+        let mut tail = P_SPACING.to_vec();
+        tail[931] ^= 0x10; // last output one tick later, no following picture
+        check_spacing(&tail, None);
+        let mut short = P_SPACING.to_vec();
+        short[801] ^= 0x10;
+        check_spacing(&short, Some((6, FR)));
+        // Level 1, 4096 / 552960 = 2/270 seconds, stricter than 1/300.
+        let mut area = P_SPACING.to_vec();
+        area[9] = 16;
+        area[117..120].copy_from_slice(&[6, 0x1a, 0x80]);
+        check_spacing(&area, None);
+        area[183] ^= 0x10;
+        check_spacing(&area, Some((1, "VVC output interval violates MaxLumaSr")));
+    }
+
+    #[test]
+    fn hidden_picture_neither_limits_nor_interrupts_the_output_interval() {
+        // POC 1 has ph_pic_output_flag = 0. The first two displayed
+        // pictures are POC 0 and 2 at ticks 2 and 4.
+        check_spacing(HIDDEN_SPACING, None);
+        let mut data = HIDDEN_SPACING.to_vec();
+        data[183] ^= 0x30;
+        check_spacing(&data, None);
+        data[403] ^= 0x10;
+        check_spacing(&data, None);
+        data[403] ^= 0x10;
+        data[183] ^= 0x20;
+        check_spacing(&data, Some((2, FR)));
+    }
+
+    #[test]
+    fn reordered_pt_error_belongs_to_the_later_output_and_needs_a_proven_bump() {
+        use crate::output::VvcOutputOrder;
+        // POC order corresponds to AU indices 0,3,2,4,1,5. A decode-order
+        // comparison would reject even the original stream.
+        check_spacing(B_SPACING, None);
+        let mut b = B_SPACING.to_vec();
+        b[609] ^= 0x10;
+        check_spacing(&b, Some((5, FR)));
+        b[609] ^= 0x10;
+        b[928] ^= 0x10;
+        check_spacing(&b, Some((2, FR)));
+        assert_eq!(&b[b.len() - 5..], &[0, 0, 1, 0, 0xb1]);
+        b.truncate(b.len() - 5);
+        check_spacing(&b, None);
+        let units = assemble(&b, None);
+        let mut order = VvcOutputOrder::default();
+        for (id, au) in units[..5].iter().enumerate() {
+            order.observe(au, id).unwrap();
+        }
+        assert!(matches!(
+            order.observe_final(&units[5], 5),
+            Err(VvcCodecError::InvalidPicture { reason: FR })
+        ));
     }
 
     fn sample(skip: Option<usize>) -> Vec<VvcAccessUnit<()>> {
@@ -656,6 +841,7 @@ mod tests {
             deltas: Some(Arc::from([3])),
         };
         let mut pt = Delays {
+            source: (0, 0),
             nal_hrd: true,
             removal_minus1: 1,
             output: 0,

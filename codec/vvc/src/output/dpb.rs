@@ -1,7 +1,7 @@
 //! Reference marking (§§8.3.2–4), storage and bumping (Annex C.5.2).
 use super::{
-    OutputResult, VvcAlphaSampleEvent, VvcOutputBatch, VvcPendingOutput, VvcPictureOutput, alpha,
-    drap,
+    OutputError, OutputResult, VvcAlphaSampleEvent, VvcOrderSignal, VvcOutputBatch,
+    VvcPendingOutput, VvcPictureOutput, alpha, drap,
     fields::{Histories, Queued},
     packed,
     references::{Mark, VvcReferenceBinding, VvcReferenceSource, VvcReferenceTarget},
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNaluType,
-    access::{VvcDirectReference, VvcReferenceGeometry},
+    access::{OutputTime, VvcDirectReference, VvcReferenceGeometry},
 };
 
 // §8.3.2 limits the POC distance to a long-term reference.
@@ -94,6 +94,7 @@ struct Entry<T> {
     // Some(PicLatencyCount) iff marked "needed for output".
     latency: Option<u64>,
     signals: Option<Queued>,
+    time: Option<OutputTime>,
     group: Option<packed::Group<T>>,
     alpha: alpha::Queued,
     regions: regions::Queued,
@@ -121,6 +122,7 @@ impl<T: Copy> Entry<T> {
             marking,
             latency: (id.is_some() && picture.output).then_some(0),
             signals: None,
+            time: None,
             group: None,
             alpha: alpha::Queued::default(),
             regions: regions::Queued::default(),
@@ -224,6 +226,8 @@ impl<T: Copy> Entry<T> {
 pub(super) struct Dpb<T> {
     entries: Vec<Entry<T>>,
     last_output: Option<(i32, u8)>,
+    last_time: Option<OutputTime>,
+    pending_interval: Option<(crate::VvcAssemblyPosition, T, usize, &'static str)>,
     histories: Histories<T>,
     pub(super) packed_group: Option<packed::Group<T>>,
     alpha: alpha::Samples<T>,
@@ -235,6 +239,8 @@ impl<T> Default for Dpb<T> {
         Self {
             entries: Vec::new(),
             last_output: None,
+            last_time: None,
+            pending_interval: None,
             histories: Histories::default(),
             packed_group: None,
             alpha: alpha::Samples::default(),
@@ -258,6 +264,34 @@ impl<T> Dpb<T> {
 }
 
 impl<T: Copy> Dpb<T> {
+    // §C.1. The selected temporal ceiling must actually occur. A hidden
+    // picture can supply that evidence, even after the first releases.
+    pub(super) fn confirm_timing(&mut self, now: Option<&OutputTime>) -> OutputResult<T, ()> {
+        let Some(now) = now else {
+            self.pending_interval = None;
+            return Ok(());
+        };
+        if let Some((origin, id, nal, reason)) = &self.pending_interval {
+            if !origin.same_as(&now.origin) {
+                self.pending_interval = None;
+            } else if now.witnessed {
+                return Err(OutputError::Signal {
+                    id: *id,
+                    signal: VvcOrderSignal::PictureTiming(*nal),
+                    reason,
+                });
+            }
+        }
+        if now.witnessed {
+            for time in self.entries.iter_mut().filter_map(|e| e.time.as_mut()) {
+                if !time.witnessed && time.origin.same_as(&now.origin) {
+                    time.witnessed = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Pending output still names a PU even after it is unused for reference.
     pub fn contains_id(&self, id: T) -> bool
     where
@@ -539,6 +573,7 @@ impl<T: Copy> Dpb<T> {
         let mut entry = Entry::new(picture, Some(id), picture.poc, Marking::Short);
         entry.rap = Some(current);
         if entry.latency.is_some() {
+            entry.time = signals.hrd.cloned();
             entry.group = self.packed_group.clone();
             entry.signals = Some(self.histories.queue(
                 picture.layer,
@@ -637,6 +672,20 @@ impl<T: Copy> Dpb<T> {
             let id = entry
                 .id
                 .ok_or_else(|| VvcCodecError::picture("unavailable output picture"))?;
+            if let (Some(last), Some(now)) = (&self.last_time, &entry.time)
+                && let Some(reason) = now.issue_after(last)
+            {
+                if now.witnessed || last.witnessed {
+                    return Err(OutputError::Signal {
+                        id,
+                        signal: VvcOrderSignal::PictureTiming(now.nal),
+                        reason,
+                    });
+                }
+                self.pending_interval
+                    .get_or_insert_with(|| (now.origin.clone(), id, now.nal, reason));
+            }
+            self.last_time = entry.time.take();
             let signals = entry.signals.take().expect("queued output picture");
             self.histories
                 .release(id, poc, signals, entry.group.take().as_ref(), batch)?;

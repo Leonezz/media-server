@@ -805,6 +805,7 @@ impl<'a> AuSei<'a> {
         )?;
         let mut bytes = None;
         let timing = self.timing.observe(
+            index,
             nal,
             messages,
             self.same_timing,

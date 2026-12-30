@@ -442,6 +442,12 @@ impl<'a, T> CodedPicture<'a, T> {
 #[derive(Clone, Debug)]
 pub struct VvcAssemblyPosition(Arc<()>);
 
+impl VvcAssemblyPosition {
+    pub(crate) fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// A whole single-layer picture, ordered non-VCL NALs and caller-owned
 /// source tags. Only the assembler can construct an access unit.
 #[derive(Clone, Debug)]
@@ -797,9 +803,7 @@ impl<T> VvcAccessUnit<T> {
     /// transactional clones. Seeding a fresh assembler from an identical
     /// configuration cannot restore physical parameter-set origins.
     pub fn follows(&self, previous: &VvcAssemblyPosition) -> bool {
-        self.previous
-            .as_ref()
-            .is_some_and(|p| Arc::ptr_eq(&p.0, &previous.0))
+        self.previous.as_ref().is_some_and(|p| p.same_as(previous))
     }
     pub fn config(&self) -> &VvcConfig {
         &self.picture.config
@@ -1452,8 +1456,8 @@ impl<T> VvcAccessUnitAssembler<T> {
                             at(tag);
                             return Err(VvcCodecError::picture(reason));
                         }
-                        if let Some(tag) = rate.initial_bytes().excess(&self.units) {
-                            at(tag);
+                        if let Some(i) = rate.initial_bytes().excess(&self.units) {
+                            at(&self.units[i].1);
                             return Err(VvcCodecError::picture(
                                 "VVC AU exceeds the initial HRD byte limit",
                             ));

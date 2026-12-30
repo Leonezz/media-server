@@ -706,7 +706,9 @@ fn min_cr_interval_keeps_fractional_bytes_and_allows_a_corrected_retry() {
         let mut clock = VvcHrdClock::default();
         let initial = commit(&mut reader, &units[..first_end]);
         let p = commit(&mut reader, &units[first_end..second_end]);
+        let mut order = crate::output::VvcOutputOrder::default();
         for (i, au) in [initial, p].iter().enumerate() {
+            order.observe(au, i).unwrap();
             assert_eq!(clock.observe(au).unwrap().unwrap().removal, i as u64);
         }
         // §A.4.2 h. One tick gives 4320.9984 bytes, never 4321.
@@ -718,6 +720,22 @@ fn min_cr_interval_keeps_fractional_bytes_and_allows_a_corrected_retry() {
                 reason: "VVC AU exceeds the HRD removal interval byte limit"
             })
         ));
+        let mut signal = None;
+        assert!(
+            order
+                .observe_tracked(&oversized, 2, |id, at| signal = Some((id, at)))
+                .is_err()
+        );
+        // The Type II test includes the suffix DPH. Type I crosses at FD.
+        let crossing = if data == MINCR_NAL {
+            last.len()
+        } else {
+            last.len() - 1
+        };
+        assert_eq!(
+            signal,
+            Some((2, crate::output::VvcOrderSignal::HrdBytes(crossing)))
+        );
         let fits = commit(&mut reader, &with_filler(last, 4320 - size));
         assert_eq!(clock.observe(&fits).unwrap().unwrap().removal, 2);
     }

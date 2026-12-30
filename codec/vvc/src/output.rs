@@ -60,10 +60,14 @@ pub struct VvcSeiSource<T> {
     pub rbsp_offset: u32,
 }
 
-/// The SEI responsible for a picture-order failure. Each index is relative
+/// The NAL responsible for a picture-order failure. Each index is relative
 /// to the complete `units()` of the picture's original access unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcOrderSignal {
+    /// The later output picture's PT, even when another AU released it.
+    PictureTiming(usize),
+    /// The first NAL crossing the current AU's removal interval byte limit.
+    HrdBytes(usize),
     /// The first field can belong to an earlier access unit.
     FieldPair(usize),
     /// A DRAP or EDRAP in the current access unit, possibly in another PU.
@@ -295,6 +299,7 @@ impl<T> VvcOutputBatch<T> {
 pub struct VvcOutputOrder<T> {
     position: Option<VvcAssemblyPosition>,
     sequence: Option<Sequence>,
+    clock: Option<Box<crate::access::VvcHrdClock>>,
     dpb: Dpb<T>,
 }
 
@@ -303,6 +308,7 @@ impl<T> Default for VvcOutputOrder<T> {
         Self {
             position: None,
             sequence: None,
+            clock: None,
             dpb: Dpb::default(),
         }
     }
@@ -384,13 +390,31 @@ impl<T: Copy> VvcOutputOrder<T> {
         if self.position.as_ref().is_some_and(|p| !au.follows(p)) {
             self.reset();
         }
-        match advance(
-            &mut self.sequence,
-            &mut self.dpb,
-            &Input::single(au),
-            id,
-            |_| None,
-        ) {
+        let result = (|| {
+            let time = if let Some((nal, _)) = au.picture_timing_source() {
+                self.clock
+                    .get_or_insert_with(Default::default)
+                    .output_time(au, nal)
+                    .map_err(|error| match error {
+                        (VvcCodecError::InvalidPicture { reason }, Some(index)) => {
+                            OutputError::Signal {
+                                id,
+                                signal: VvcOrderSignal::HrdBytes(index),
+                                reason,
+                            }
+                        }
+                        (error, _) => OutputError::Codec(error),
+                    })?
+            } else {
+                self.clock = None;
+                None
+            };
+            let mut input = Input::single(au);
+            input.signals.hrd = time.as_ref();
+            self.dpb.confirm_timing(time.as_ref())?;
+            advance(&mut self.sequence, &mut self.dpb, &input, id, |_| None)
+        })();
+        match result {
             Ok(batch) => {
                 self.position = Some(au.position());
                 Ok(batch)

@@ -25,6 +25,7 @@ pub(crate) struct OmniInput<'a> {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct OutputSignals<'a> {
+    pub hrd: Option<&'a crate::access::OutputTime>,
     pub transforms: Option<&'a super::TransformGroup>,
     pub text: Option<&'a super::TextGroup>,
     pub neural: Option<super::neural::NeuralInput<'a>>,
@@ -348,6 +349,7 @@ impl PictureTargets {
             omni.viewport = at(&t.viewport);
         }
         OutputSignals {
+            hrd: None,
             transforms: self.transforms.get(layer),
             packed_regions: self.packed_input(layer, units),
             packed_list: self.packed_list(layer),

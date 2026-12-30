@@ -54,6 +54,7 @@ pub struct VvcDepth {
 /// extraction so delayed output and errors point at the selected carrier.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VvcAnnotationSources {
+    pub picture_timing: Option<VvcSeiSource>,
     pub mask: Option<VvcSeiSource>,
     pub regions: Option<VvcSeiSource>,
     pub film_grain: Option<VvcSeiSource>,
@@ -688,6 +689,7 @@ impl History {
                     layer,
                     au.layer_role(layer),
                     VvcAnnotationSources {
+                        picture_timing: None,
                         mask: au.object_mask_source(layer).map(origin),
                         regions: au.annotated_regions_source(layer).map(origin),
                         film_grain: au.film_grain_update(layer).map(origin),
@@ -745,6 +747,7 @@ impl VvcAnnotationSources {
         origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
     ) -> Self {
         Self {
+            picture_timing: au.picture_timing_source().and_then(&origin),
             mask: au.object_mask_source().and_then(&origin),
             regions: au.annotated_regions_source().and_then(&origin),
             film_grain: au.film_grain_update().and_then(&origin),

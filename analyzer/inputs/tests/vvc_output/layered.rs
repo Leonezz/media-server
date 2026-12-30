@@ -282,6 +282,45 @@ fn sole_assembly_error(s: &AnalysisSession, record: usize, range: &str) {
 }
 
 #[test]
+fn reordered_output_interval_points_to_the_original_pt_even_at_a_later_eob() {
+    const B: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-pt-spacing-b.vvc");
+    // Each edit delays one output. The violation belongs to the subsequent
+    // PT in presentation order, even if that picture was decoded earlier.
+    for (byte, nal, range) in [(928, 11, "784..793"), (609, 20, "1145..1153")] {
+        let mut bytes = B.to_vec();
+        bytes[byte] ^= 0x10;
+        let excerpt = raw(bytes[..bytes.len() - 5].to_vec());
+        assert!(
+            excerpt
+                .diagnostics
+                .iter()
+                .all(|d| d.code != "VVC_ASSEMBLY_INVALID")
+        );
+        let lower = at_tid(bytes.clone(), 3);
+        assert!(lower.diagnostics.is_empty(), "{:?}", lower.diagnostics);
+        assert_eq!(lower.presentation().displays().len(), 3);
+        for s in [raw(bytes.clone()), at_tid(bytes, 4)] {
+            sole_assembly_error(&s, nal, range);
+            let frames = assemblies(&s).unwrap().frames();
+            assert_eq!(frames.len(), 6);
+            let error = s.reference_error(frames[5].record).unwrap();
+            assert!(matches!(
+                yams_diagnostics::find_source::<VvcCodecError>(error),
+                Some(VvcCodecError::InvalidPicture {
+                    reason: "VVC output interval violates FrVal"
+                })
+            ));
+            let report = yams_diagnostics::DiagnosticReport::capture(error).to_string();
+            // Skip payloadType and payloadSize in the unescaped SEI.
+            assert!(
+                report.contains("references.vvc_picture_timing") && report.contains("rbsp_byte=2"),
+                "{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn deferred_sps_conflict_keeps_its_physical_source_and_the_next_group() {
     // The first SPS packet is 117 bytes. POC 0 ends at 1830. Both VTM
     // pictures still use SPS 0. Insert unreferenced SPS 1 before the PPS,

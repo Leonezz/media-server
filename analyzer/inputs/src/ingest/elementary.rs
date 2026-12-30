@@ -981,6 +981,7 @@ impl AssemblyIndex {
                 unit: SubUnitId(frame.coded.start as u32),
                 field: pu.field_info().map(|(nal, _)| au.units()[nal].1),
                 local: VvcAnnotationSources {
+                    picture_timing: None,
                     mask: pu.object_mask_source().and_then(origin),
                     regions: pu.annotated_regions_source().and_then(origin),
                     film_grain: pu.film_grain_update().and_then(origin),

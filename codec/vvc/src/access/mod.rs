@@ -43,6 +43,7 @@ pub use geometry::{VvcReferenceGeometry, VvcReferenceScale};
 mod pps;
 pub use pps::{VvcPictureParameters, VvcPpsWindow, VvcRectangularSlice, VvcTileGrid};
 mod timing;
+pub(crate) use timing::removal::OutputTime;
 pub use timing::{
     VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdClock, VvcHrdSublayer, VvcHrdTime, VvcNalHrdLimits,
     VvcTimingHrd,

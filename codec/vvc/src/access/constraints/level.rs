@@ -398,9 +398,9 @@ pub(in crate::access) struct AuByteLimit {
 impl AuByteLimit {
     /// First retained NAL crossing the limit, in physical AU order. Include
     /// the header and emulation prevention, never Annex B or transport framing.
-    pub(in crate::access) fn excess<T>(self, units: &[(VvcNalUnit, T)]) -> Option<&T> {
+    pub(in crate::access) fn excess<T>(self, units: &[(VvcNalUnit, T)]) -> Option<usize> {
         let mut remaining = self.bytes;
-        for (nal, tag) in units {
+        for (index, (nal, _)) in units.iter().enumerate() {
             let kind = nal.header().nal_unit_type;
             if nal.must_discard()
                 || !(self.nal_hrd
@@ -410,7 +410,7 @@ impl AuByteLimit {
                 continue;
             }
             let Some(left) = remaining.checked_sub(nal.encoded_len() as u128) else {
-                return Some(tag);
+                return Some(index);
             };
             remaining = left;
         }
@@ -434,7 +434,39 @@ pub(in crate::access) struct RemovalRate {
     nal_hrd: bool,
 }
 
+enum Spacing {
+    Samples,
+    Frequency,
+}
+
 impl RemovalRate {
+    // §A.4.2 a and b. The earlier AU sets the area and sample rate
+    // in removal and output order respectively. FrVal has no AU
+    // index. At a tier change require a violation under both tiers.
+    fn spacing(self, next: Self, n: u128, d: u128) -> Option<Spacing> {
+        if n * u128::from(self.limits().samples_per_second) < d * u128::from(self.area) {
+            Some(Spacing::Samples)
+        } else if n * self.max_hz().max(next.max_hz()) < d {
+            Some(Spacing::Frequency)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::access) fn output_issue(
+        self,
+        next: Self,
+        ticks: u64,
+        units: u32,
+        scale: u32,
+    ) -> Option<&'static str> {
+        let d = u128::from(scale);
+        let n = (u128::from(ticks) * u128::from(units)).min(d);
+        Some(match self.spacing(next, n, d)? {
+            Spacing::Samples => "VVC output interval violates MaxLumaSr",
+            Spacing::Frequency => "VVC output interval violates FrVal",
+        })
+    }
     // §A.4.2 quotients are not monotone across levels. Unlike a fixed
     // upper limit they cannot use a reserved level's ceiling.
     pub(in crate::access) fn bind(
@@ -565,18 +597,11 @@ impl RemovalRate {
         let d = u128::from(time_scale);
         // At a second or more all rates saturate, even at level 1.
         let n = (u128::from(ticks) * u128::from(num_units_in_tick)).min(d);
-        if n * u128::from(previous.limits().samples_per_second) < d * u128::from(previous.area) {
-            return Err(VvcCodecError::picture(
-                "VVC removal interval violates MaxLumaSr",
-            ));
-        }
-        // FrVal has no AU index. On a tier transition require proof of
-        // a violation under both possible tiers.
-        let max_hz = previous.max_hz().max(self.max_hz());
-        if n * max_hz < d {
-            return Err(VvcCodecError::picture(
-                "VVC removal interval violates FrVal",
-            ));
+        if let Some(issue) = previous.spacing(self, n, d) {
+            return Err(VvcCodecError::picture(match issue {
+                Spacing::Samples => "VVC removal interval violates MaxLumaSr",
+                Spacing::Frequency => "VVC removal interval violates FrVal",
+            }));
         }
         let limits = self.limits();
         let max_slices = partition_limit(

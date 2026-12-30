@@ -308,6 +308,32 @@ impl VvcReferenceIndex {
                     nal_index = nal
                 ),
             )
+        } else if let Some((id, VvcOrderSignal::HrdBytes(nal))) = signal {
+            let unit = origin(nal);
+            source = Some(unit);
+            (
+                "VVC access unit exceeds its HRD byte limit",
+                yams_diagnostics::frame!(
+                    "references.vvc_hrd_bytes",
+                    frame_id = id.frame.0,
+                    unit_id = unit.0,
+                    nal_index = nal
+                ),
+            )
+        } else if let Some((id, VvcOrderSignal::PictureTiming(nal))) = signal
+            && let Some(message) = id.local.picture_timing
+        {
+            source = Some(message.unit);
+            (
+                "Inconsistent VVC picture timing in output order",
+                yams_diagnostics::frame!(
+                    "references.vvc_picture_timing",
+                    frame_id = id.frame.0,
+                    unit_id = message.unit.0,
+                    rbsp_byte = message.rbsp_byte,
+                    nal_index = nal
+                ),
+            )
         } else if let Some((id, VvcOrderSignal::FieldPair(nal))) = signal
             && let Some(unit) = id.field
         {
