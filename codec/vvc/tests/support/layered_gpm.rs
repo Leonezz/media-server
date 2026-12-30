@@ -3,6 +3,8 @@ pub const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
 
 const LEFT_WINDOW: [u8; 9] = [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88];
 
+const SHIFTED_WINDOW_X: [u8; 9] = [0x0a, 0x9e, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62];
+
 // Both upper POC 0 lists refer only to layer 2.
 const MIDDLE_ONLY_AT_POC_ZERO: [u8; 29] = [
     0xd5, 0x3a, 0xaa, 0x46, 0xfd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x51, 0x98, 0x0a, 0x54, 0x07, 0xcf,
@@ -836,7 +838,7 @@ impl SpatialProf {
         // The 64×64 base window keeps its size. Recode the PPS last
         // because a translation on both axes adds one byte.
         let pps: &[u8] = match translation {
-            [2, 0] => &[0x0a, 0x9e, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62],
+            [2, 0] => &SHIFTED_WINDOW_X,
             [0, 2] => &[0x0b, 0xa6, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62],
             [2, 2] => &[0x0a, 0x9a, 0x6b, 0x80, 0x20, 0x7b, 0x21, 0x65, 0x96, 0x20],
             [-2, 0] => &[0x0a, 0xd6, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62],
@@ -2236,7 +2238,7 @@ pub fn symmetric_colpic(future_l0: bool, symmetric: bool) -> Vec<u8> {
     data
 }
 
-pub fn reordered_smvd() -> Vec<u8> {
+fn reordered_smvd() -> Vec<u8> {
     let mut data = smvd_chain();
     // At POC 1 the two STRPs bracket the current picture. VTM 24.0
     // selects L0[1] and L1[0] and reads six sym_mvd_flag bins.
@@ -2252,11 +2254,115 @@ pub fn reordered_smvd() -> Vec<u8> {
     data
 }
 
+#[derive(Clone, Copy)]
+pub enum MixedSmvd {
+    Explicit,
+    Zero,
+    Nonzero,
+    Reverse,
+    BothDirections,
+}
+
+impl MixedSmvd {
+    // VTM 24.0, layer 3 in decoding and display order. Explicit and
+    // inferred slot 1 with zero MVD produce identical samples.
+    const ZERO_MVD: [&str; 2] = [
+        "e951c08e601b6ef0fbd6abd9bac2936b534cf3d4e97bc348abb84bd6d5349cfc",
+        "4fcf056a9f95d4192e92ee773e7d1c9bf279cba7a622f9ac3b05c0eed122149f",
+    ];
+    pub const VTM: [(Self, [&str; 2]); 5] = [
+        (Self::Explicit, Self::ZERO_MVD),
+        (Self::Zero, Self::ZERO_MVD),
+        (
+            Self::Nonzero,
+            [
+                "b6923097abadd435c991ee618a74fb82d3cd4dccb758feaec957cfcbdc50e522",
+                "d55cf944b9ac91d89f06228c2434ef5280cbc5fe27ce8ded6fbad29bb012beb9",
+            ],
+        ),
+        (
+            Self::Reverse,
+            [
+                "a23fe6c2d97085f7c171097201ec49e01c61a6736a9b8b45e2b3058d688b172a",
+                "58c2151b14672122750033cec1fb4e62e9d41b4cc56f0594c96ae3368393f774",
+            ],
+        ),
+        (
+            Self::BothDirections,
+            [
+                "89e234c7d1112d8402efdb8d861c8daf6a33659157400ae3011bf1a212b095c0",
+                "39349818d84704aa2abfa306677d93c2252c59b230e00fa763abffd9c61bbfa4",
+            ],
+        ),
+    ];
+
+    pub fn chain(self) -> Vec<u8> {
+        let mut data = reordered_smvd();
+        // VTM 24.0, POC 1, (32,32), 32×32, IMVMode 0. The first
+        // five sym_mvd_flag bins are zero. L0[0] is the base ILRP.
+        match self {
+            Self::Explicit => {
+                data.splice(1222..1224, [0x31, 0x3f, 0xe0]);
+            }
+            Self::Zero => {}
+            Self::Nonzero => {
+                // MVDL0 = (1,-1), MVDL1 = (-1,1).
+                data.splice(1222..1224, [0x3a, 0x7e, 0x6f]);
+            }
+            Self::Reverse => {
+                // Exchange POCs 0 and 2. MVDL0 = (-1,1).
+                data[1195..1197].copy_from_slice(&[0x91, 0x3a]);
+                data.splice(1222..1224, [0x3a, 0x8c, 0x3f]);
+            }
+            Self::BothDirections => {
+                // L0 = [base, 2, 0], L1 = [0, 2]. The forward
+                // pair takes priority over the earlier reverse pair.
+                // The selected slots have no explicit weights. BCWIndex = 3.
+                data.splice(
+                    1194..1224,
+                    [
+                        0x22, 0x64, 0x3b, 0x66, 0xb4, 0x5b, 0x91, 0x84, 0x90, 0x19, 0x98, 0x17,
+                        0x68, 0x81, 0xf6, 0x06, 0x54, 0x07, 0x23, 0x78, 0xfa, 0xe9, 0x13, 0x5e,
+                        0x7c, 0xf4, 0x5c, 0x7d, 0x39, 0x18, 0xf6, 0x80, 0x79, 0x20,
+                    ],
+                );
+            }
+        }
+        data
+    }
+
+    // Original reference slots and the L0 MV (d, -d) in 1/16 units.
+    pub fn corner(self) -> ([u8; 2], i32) {
+        match self {
+            Self::Explicit | Self::Zero => ([1, 0], 12),
+            Self::Nonzero => ([1, 0], 16),
+            Self::Reverse => ([1, 0], -4),
+            Self::BothDirections => ([2, 1], 4),
+        }
+    }
+
+    // POC 3 Const4 uses (32,32) in the collocated POC 1.
+    pub fn const4(self) -> [(u32, i32, i32); 2] {
+        match self {
+            Self::Explicit | Self::Zero => [(16, -4, 11), (28, 20, -19)],
+            Self::Nonzero => [(16, -10, 17), (28, 26, -25)],
+            Self::Reverse | Self::BothDirections => [(16, -6, 6), (28, 6, -6)],
+        }
+    }
+}
+
+pub fn shifted_smvd() -> Vec<u8> {
+    let mut data = reordered_smvd();
+    // Unit ratio with a two-sample shift on the only active ILRP.
+    data[153..162].copy_from_slice(&SHIFTED_WINDOW_X);
+    data
+}
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();
     smvd[534] |= 0x40; // sps_smvd_enabled_flag
     // A unit ratio with scaling offsets (+1, −1) on layer 0.
-    shifted[152..161].copy_from_slice(&[0x0a, 0x9e, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62]);
+    shifted[152..161].copy_from_slice(&SHIFTED_WINDOW_X);
     [smvd, shifted]
 }

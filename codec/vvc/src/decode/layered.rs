@@ -361,34 +361,16 @@ pub(super) fn active_with_strp_tails<'a, S, T>(
     Some([prefix(0)?, prefix(1)?])
 }
 
-// §§8.3.5 and 7.3.11.5. A B slice can code sym_mvd_flag only
-// when active STRPs in opposite lists bracket its POC, in either
-// order. An ILRP at the current POC cannot supply either side.
-fn sym_mvd_absent<S, T>(
-    picture: &crate::access::CodedPicture<'_, S>,
-    active: [&[super::VvcReferenceBinding<T>]; 2],
-    poc: i32,
-) -> bool {
-    use std::cmp::Ordering::{Greater, Less};
-
-    let has_strp = |list: usize, side| {
-        active[list]
-            .iter()
-            .any(|r| matches!(r.target, VvcReferenceTarget::ShortTerm(p) if p.cmp(&poc) == side))
-    };
-    !picture.config().sequence().sps_smvd_enabled_flag
-        || ![Less, Greater]
-            .into_iter()
-            .any(|side| has_strp(0, side) && has_strp(1, side.reverse()))
-}
-
 // §§8.3.2, 8.5.2.11 and 8.5.5.3. Temporal merge and SbCol use
 // slot zero of each list, one native STRP and one ILRP. Later
 // slots can repeat either source or select another picture. At most
 // one of the two direct layers can require resampling here.
 // The plan checks ColPic's exact source and field before
 // choosing native motion or the single-source projection path.
-// AMVP and weighting use each CU's actual slot (§8.5.6.6.3).
+// The walker derives RefIdxSymL0/L1 (§8.3.5) from these active
+// slots in list order. An ILRP at the current POC cannot be either
+// symmetric STRP. AMVP and weighting use each CU's actual slot
+// (§8.5.6.6.3).
 pub(super) fn mixed_prediction_lists<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
     refs: &crate::output::VvcSliceReferences<T>,
@@ -445,7 +427,6 @@ pub(super) fn mixed_prediction_lists<S, T>(
                 && r.scale.is_some_and(|s| !s.constraints_active)
         }
     }) && direct_layout(picture)
-        && sym_mvd_absent(picture, active, poc)
         && (slot.is_none() || picture.config().sequence().sps_affine_enabled_flag)
         && super::check_collocated_reference(slot, refs).is_ok()
 }
@@ -479,8 +460,7 @@ pub(super) type NativeStrps = [Box<[i32]>; 2];
 // §§8.3.2 and 8.5.2.12. Record the producing slice's binding.
 // An absent long-term mark alone cannot identify an STRP.
 // The native decoder resolves §8.3.5 symmetric indices in the field.
-// Preserve the actual slots here, including repeated STRPs. Mixed
-// prediction still checks SMVD before decoding its own slice.
+// Preserve the actual slots here, including repeated STRPs.
 pub(super) fn native_strps<T, R: Copy + Eq>(
     au: &crate::access::CodedPicture<'_, T>,
     batch: &super::VvcOutputBatch<R>,

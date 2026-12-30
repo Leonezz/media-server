@@ -1812,10 +1812,43 @@ fn replay_keeps_the_native_smvd_slot_and_the_reordered_affine_source() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_with_the_independent_colpic_after_symmetric_strps() {
+fn mixed_smvd_replay_keeps_original_slots_and_collocated_frame_ids() {
+    for (case, [_, digest]) in gpm::MixedSmvd::VTM {
+        let data = without_hashes(&case.chain());
+        let s = open("mixed-smvd.vvc", ended(&data));
+        let frames = assemblies(&s).unwrap().frames();
+        check_layered_displays(&s, digest, &REORDERED_DISPLAYS, |i, units| {
+            if i == 8 {
+                let ([l0, l1], d) = case.corner();
+                let (a, b, p, q) = if matches!(case, gpm::MixedSmvd::Reverse) {
+                    (5, 2, 2, 0)
+                } else {
+                    (2, 5, 0, 2)
+                };
+                assert_eq!(
+                    units.at(32, 32).unwrap().motion,
+                    SpatialMotion::Translational([
+                        spatial_vector(frames[a].record, p, l0, d, -d),
+                        spatial_vector(frames[b].record, q, l1, -d, d),
+                    ])
+                );
+            } else if i == 11 {
+                for (xy, dx, dy) in case.const4() {
+                    assert_eq!(
+                        units.subblock_at(xy, xy).unwrap().vectors,
+                        [None, spatial_vector(frames[8].record, 1, 0, dx, dy)]
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn mixed_ilrp_replay_recovers_with_the_independent_colpic_after_a_single_shift() {
     use codec_vvc::decode::DecodeError;
     for (case, plain, temporal) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_hashes(&gpm::reordered_smvd());
+        let bad = without_hashes(&gpm::shifted_smvd());
         let good = without_hashes(&case.native_mixed_chain(true));
         let control = open("clean.vvc", ended(&good));
         let s = open("mixed.vvc", ended(&[bad, good].concat()));

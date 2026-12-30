@@ -6301,8 +6301,63 @@ fn mixed_affine_reads_the_native_colpic_after_symmetric_prediction() {
 }
 
 #[test]
-fn mixed_symmetric_strps_still_fail_before_commit_and_recover_at_a_fresh_cvss() {
-    let bad = without_suffix_sei(&gpm::reordered_smvd());
+fn mixed_smvd_preserves_the_selected_strps_and_the_following_affine_field() {
+    for (case, [hash, _]) in gpm::MixedSmvd::VTM {
+        let aus = without_suffix_sei(&case.chain());
+        let steps = preflight_three_layers(&aus);
+        let pu = aus[2].pictures().nth(2).unwrap();
+        assert!(pu.config().sequence().sps_smvd_enabled_flag);
+        assert_eq!(pu.picture_header().ph_mvd_l1_zero_flag, Some(false));
+        let refs = &steps[2][2].batch.references[0];
+        assert!(refs.lists.iter().flatten().all(|r| r.active));
+        let ([l0, l1], d) = case.corner();
+        let [past, future] = [
+            VvcReferenceSource::Picture { id: 2, poc: 0 },
+            VvcReferenceSource::Picture { id: 5, poc: 2 },
+        ];
+        let (a, b, p, q) = if matches!(case, gpm::MixedSmvd::Reverse) {
+            (future, past, 2, 0)
+        } else {
+            (past, future, 0, 2)
+        };
+        assert_eq!(
+            refs.lists[0][0].source,
+            VvcReferenceSource::Picture { id: 6, poc: 1 }
+        );
+        assert_eq!(refs.lists[0][usize::from(l0)].source, a);
+        assert_eq!(refs.lists[1][usize::from(l1)].source, b);
+        assert_eq!(refs.collocated, Some(refs.lists[1][0].source));
+        assert_eq!(
+            steps[3][2].batch.references[0].collocated,
+            Some(VvcReferenceSource::Picture { id: 8, poc: 1 })
+        );
+        check_resampled_outputs(&aus, [gpm::SHARED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 2 {
+                let vector = |poc, ref_idx, x| {
+                    Some(Translation {
+                        ref_idx,
+                        ..direct_vector(poc)(x, -x).unwrap()
+                    })
+                };
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([vector(p, l0, d), vector(q, l1, -d)])
+                );
+            } else if i == 3 {
+                for (xy, dx, dy) in case.const4() {
+                    assert_eq!(
+                        top.subblock_at(xy, xy),
+                        Some([None, direct_vector(1)(dx, dy)])
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn mixed_smvd_without_a_native_ilrp_still_rejects_a_shift_and_recovers() {
+    let bad = without_suffix_sei(&gpm::shifted_smvd());
     let pu = bad[2].pictures().nth(2).unwrap();
     assert!(pu.config().sequence().sps_smvd_enabled_flag);
     assert_eq!(pu.picture_header().ph_mvd_l1_zero_flag, Some(false));
