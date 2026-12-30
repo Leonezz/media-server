@@ -29,7 +29,7 @@ rtp-session = { workspace = true }
 rtsp-formats = { workspace = true, features = ["framed"] }
 sdp-formats = { workspace = true }
 media-core = { workspace = true }
-utils = { workspace = true }
+utils = { workspace = true, features = ["udp"] }
 wire-codec = { workspace = true }
 
 [dev-dependencies]

@@ -471,6 +471,29 @@ impl RtspServerEngine {
         Ok(())
     }
 
+    // A recording datagram may release multiple batches (for example an SR
+    // followed by BYE). No further step() is guaranteed after TCP shutdown.
+    pub(crate) fn record_udp(
+        &mut self,
+        now: Instant,
+        track_index: usize,
+        is_rtcp: bool,
+        data: &[u8],
+    ) -> RtspServerResult<Vec<MediaFrame>> {
+        debug_assert_eq!(self.mode, RtspEngineMode::Recording);
+        self.process_track_bytes(now, track_index, is_rtcp, data)?;
+        let mut frames = Vec::new();
+        while let Some(RtspEngineEvent::IngressMediaFrames(ready)) = self.events.front_mut() {
+            if frames.is_empty() {
+                frames = std::mem::take(ready);
+            } else {
+                frames.append(ready);
+            }
+            self.events.pop_front();
+        }
+        Ok(frames)
+    }
+
     /// Drain one batch at a time so publication can make progress between
     /// batches. The second result is true once all tracks have finished.
     pub(crate) fn finish_recording(&mut self, now: Instant) -> (Vec<MediaFrame>, bool) {

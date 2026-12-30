@@ -8,7 +8,8 @@ use std::{
 };
 
 use tokio::{io::ReadBuf, net::UdpSocket};
-use utils::net::bind_random_even_udp;
+use utils::net::{bind_random_even_udp, recv_queued_udp};
+use yams_diagnostics::FailureCount;
 
 use crate::{
     engine::{RtspUdpDatagram, RtspUdpSendOutcome},
@@ -66,6 +67,18 @@ impl UdpPair {
         )
     }
 
+    fn receiver(&self, control: bool) -> Option<&UdpSocket> {
+        if control {
+            self.rtcp_sock.as_ref()
+        } else {
+            Some(&self.rtp_sock)
+        }
+    }
+
+    fn is_control(&self, rtcp_socket: bool, data: &[u8]) -> bool {
+        rtcp_socket || (self.rtcp_sock.is_none() && rtp_session::mux::is_rtcp_packet(data))
+    }
+
     fn sender(&self, rtcp: bool) -> &UdpSocket {
         if rtcp {
             self.rtcp_sock.as_ref().unwrap_or(&self.rtp_sock)
@@ -75,8 +88,28 @@ impl UdpPair {
     }
 }
 
+// Snapshot before publishing (which may await). Bound both a flood of
+// tiny datagrams and a burst of full-sized ones, including the final read.
+const RECORD_BURST_PACKETS: usize = 128;
+// A full RTP burst must not starve a final SR or BYE on a separate port.
+const RECORD_CONTROL_PACKETS: usize = 16;
+const RECORD_BURST_BYTES: usize = 256 * 1024;
+
+pub(super) enum RecordingEdge {
+    Control(usize),
+    Finish,
+}
+
+pub(super) struct RecordingPacket {
+    pub(super) index: usize,
+    pub(super) rtcp: bool,
+    pub(super) data: Vec<u8>,
+}
+
 #[derive(Default)]
 pub(super) struct UdpTracks {
+    scratch: Vec<u8>,
+    tail_errors: FailureCount,
     pairs: Vec<(usize, UdpPair)>,
     next: AtomicUsize,
 }
@@ -88,6 +121,8 @@ impl UdpTracks {
 
     pub(super) fn clear(&mut self) {
         self.pairs.clear();
+        self.scratch = Vec::new();
+        self.next.store(0, Ordering::Relaxed);
     }
 
     pub(super) async fn send(&self, packet: Option<&RtspUdpDatagram>) -> RtspUdpSendOutcome {
@@ -118,6 +153,80 @@ impl UdpTracks {
         }
     }
 
+    /// Snapshot a bounded burst without waiting for another readiness notification.
+    /// Separate RTP and RTCP ports have no common FIFO. Visit each eligible RTP
+    /// socket once per pass before looking at control. A muxed port is one FIFO.
+    pub(super) fn recording_tail(&mut self, edge: RecordingEdge) -> Vec<RecordingPacket> {
+        let mut packets = Vec::new();
+        let pairs = match edge {
+            RecordingEdge::Control(track) => {
+                let Some(entry) = self.pairs.iter().find(|(index, _)| *index == track) else {
+                    return packets;
+                };
+                if entry.1.rtcp_sock.is_none() {
+                    return packets;
+                }
+                std::slice::from_ref(entry)
+            }
+            RecordingEdge::Finish => &self.pairs[..],
+        };
+        if pairs.is_empty() {
+            return packets;
+        }
+        self.scratch.resize(super::UDP_READ_SCRATCH_LEN, 0);
+        let first = self.next.load(Ordering::Relaxed) / 2;
+        for control in [false, true] {
+            if control && matches!(edge, RecordingEdge::Control(_)) {
+                break;
+            }
+            let mut bytes = 0;
+            let base = packets.len();
+            let limit = if control {
+                RECORD_CONTROL_PACKETS
+            } else {
+                RECORD_BURST_PACKETS
+            };
+            'phase: loop {
+                let start = packets.len();
+                for offset in 0..pairs.len() {
+                    let (index, pair) = &pairs[(first + offset) % pairs.len()];
+                    let Some(socket) = pair.receiver(control) else {
+                        continue;
+                    };
+                    // This opportunistic read must not discard earlier
+                    // datagrams or stop the engine flushing accepted media.
+                    let n = match recv_queued_udp(socket, &mut self.scratch) {
+                        Ok(n) => n,
+                        Err(error) => {
+                            if error.kind() != io::ErrorKind::WouldBlock
+                                && let Some(count) = self.tail_errors.record()
+                            {
+                                tracing::debug!(code = "rtsp.udp.record_tail", track_index = *index, rtcp = control, kind = ?error.kind(), count, "could not read queued recording datagram");
+                            }
+                            continue;
+                        }
+                    };
+                    let data = &self.scratch[..n];
+                    packets.push(RecordingPacket {
+                        index: *index,
+                        rtcp: pair.is_control(control, data),
+                        data: data.to_vec(),
+                    });
+                    bytes += n;
+                    if packets.len() - base >= limit
+                        || bytes > RECORD_BURST_BYTES - self.scratch.len()
+                    {
+                        break 'phase;
+                    }
+                }
+                if packets.len() == start {
+                    break;
+                }
+            }
+        }
+        packets
+    }
+
     pub(super) async fn receive(&self, buf: &mut [u8]) -> io::Result<(usize, bool, usize)> {
         std::future::poll_fn(|cx| {
             let count = 2 * self.pairs.len();
@@ -126,21 +235,14 @@ impl UdpTracks {
                 let slot = (first + offset) % count;
                 let (index, pair) = &self.pairs[slot / 2];
                 let rtcp = slot % 2 == 1;
-                let socket = if rtcp {
-                    let Some(socket) = pair.rtcp_sock.as_ref() else {
-                        continue;
-                    };
-                    socket
-                } else {
-                    &pair.rtp_sock
+                let Some(socket) = pair.receiver(rtcp) else {
+                    continue;
                 };
                 let mut rb = ReadBuf::new(buf);
                 if let Poll::Ready(result) = socket.poll_recv(cx, &mut rb) {
                     result?;
                     self.next.store(slot + 1, Ordering::Relaxed);
-                    let rtcp = rtcp
-                        || (pair.rtcp_sock.is_none()
-                            && rtp_session::mux::is_rtcp_packet(rb.filled()));
+                    let rtcp = pair.is_control(rtcp, rb.filled());
                     return Poll::Ready(Ok((*index, rtcp, rb.filled().len())));
                 }
             }
@@ -169,6 +271,43 @@ where
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn recording_control_drains_only_the_paired_rtp_fifo_and_never_reads_past_muxed_bye() {
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let peer = || std::net::UdpSocket::bind((ip, 0)).unwrap();
+        let (rtp, rtcp, mux) = (peer(), peer(), peer());
+        let port = |socket: &std::net::UdpSocket| socket.local_addr().unwrap().port();
+        let split = UdpPair::bind(ip, (port(&rtp), port(&rtcp))).await.unwrap();
+        let shared = UdpPair::bind(ip, (port(&mux), port(&mux))).await.unwrap();
+        let (media, control) = split.ports();
+        let dest = shared.ports().0;
+        let mut tracks = UdpTracks::default();
+        tracks.add(3, split);
+        tracks.add(5, shared);
+        let bye = [0x81, 203, 0, 1, 1, 2, 3, 4];
+        let packet = [0x80, 0xe0, 0, 4, 0, 0, 0, 0, 1, 2, 3, 4];
+        mux.send_to(&bye, (ip, dest)).unwrap();
+        mux.send_to(&packet, (ip, dest)).unwrap();
+        rtcp.send_to(&bye, (ip, control)).unwrap();
+        rtp.send_to(&packet, (ip, media)).unwrap();
+        assert!(tracks.recording_tail(RecordingEdge::Control(1)).is_empty());
+        assert!(tracks.recording_tail(RecordingEdge::Control(5)).is_empty());
+        let pending = tracks.recording_tail(RecordingEdge::Control(3));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].index, 3);
+        assert!(!pending[0].rtcp);
+        assert_eq!(pending[0].data, packet);
+        let rest = tracks.recording_tail(RecordingEdge::Finish);
+        assert_eq!(
+            rest.iter().map(|p| (p.index, p.rtcp)).collect::<Vec<_>>(),
+            [(5, true), (5, false), (3, true)]
+        );
+        assert_eq!(rest[0].data, bye);
+        assert_eq!(rest[1].data, packet);
+        assert_eq!(rest[2].data, bye);
+        assert!(tracks.recording_tail(RecordingEdge::Finish).is_empty());
+    }
 
     #[tokio::test]
     async fn mux_sends_and_classifies_both_protocols_on_one_connected_socket() {

@@ -513,6 +513,12 @@ fn test_id() -> StreamIdentifier {
     StreamIdentifier::new("live".into(), "source".into()).unwrap()
 }
 
+const RECORD_BYE: &[u8] = &[
+    0x80, 201, 0, 1, 0, 0, 0, 7, 0x81, 202, 0, 2, 0, 0, 0, 7, 1, 1, b'x', 0, 0x81, 203, 0, 1, 0, 0,
+    0, 7,
+];
+
+#[derive(Clone, Copy, Debug)]
 enum RecordingEnd {
     Teardown,
     TcpEof,
@@ -577,10 +583,7 @@ async fn record_to_close(sdp: &str, packets: &[Bytes], end: RecordingEnd) -> Vec
         RecordingEnd::Bye => {
             // RR, SDES with a CNAME, then BYE. Observe a decoded-order AU
             // while the sender still has its RTSP control connection open.
-            let bye = Bytes::from_static(&[
-                0x80, 201, 0, 1, 0, 0, 0, 7, 0x81, 202, 0, 2, 0, 0, 0, 7, 1, 1, b'x', 0, 0x81, 203,
-                0, 1, 0, 0, 0, 7,
-            ]);
+            let bye = Bytes::from_static(RECORD_BYE);
             let packet = RtspInterleavedPacket::try_new(1, bye).unwrap();
             client.send(RtspMessage::Interleaved(packet)).await.unwrap();
             while !matches!(frames.last(), Some(MediaFrame::Video { .. })) {
@@ -626,8 +629,116 @@ async fn recording_drains_interleaved_aac_before_teardown_or_clean_tcp_eof() {
     }
 }
 
+// Drive the session directly so closure can win the select even when data
+// is in the kernel's receive queue but Tokio has not seen a readiness edge.
+async fn record_queued_udp(sdp: &str, packets: &[Bytes], end: RecordingEnd) -> Vec<MediaFrame> {
+    use stream_center::{events::SubscribeRequest, stream_source::PlayProtocol};
+    let center = spawn_stream_center();
+    let (server, client) = tokio::io::duplex(64 * 1024);
+    let mut session = RtspSession::new(
+        center.clone(),
+        server,
+        "127.0.0.1:50000".parse().unwrap(),
+        AdmissionService::local_development(),
+    );
+    let mut client = Framed::new(client, RtspMessageFramed::default());
+    let rtp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rtcp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let transport = format!(
+        "RTP/AVP;unicast;mode=record;client_port={}-{}",
+        rtp.local_addr().unwrap().port(),
+        rtcp.local_addr().unwrap().port()
+    );
+    session
+        .respond(
+            control(RtspMethod::Announce, "source")
+                .body(rtsp_formats::header::ContentType::Sdp, sdp.to_owned())
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    session
+        .respond(
+            control(RtspMethod::Setup, "source/streamid=0")
+                .header(RtspHeader::Transport, transport)
+                .unwrap()
+                .build()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    session.flush_tcp().await.unwrap();
+    let Some(Ok(RtspMessage::Response(announce))) = client.next().await else {
+        panic!("ANNOUNCE")
+    };
+    assert_eq!(announce.status(), RtspStatus::OK);
+    let Some(Ok(RtspMessage::Response(setup))) = client.next().await else {
+        panic!("SETUP")
+    };
+    assert_eq!(setup.status(), RtspStatus::OK);
+    let transport = setup.headers().transport().unwrap();
+    let (port, _) = transport
+        .unicast_ports(transport.server_port.unwrap(), setup.version())
+        .unwrap();
+    let sid = session_id(&setup);
+    let request = |method| {
+        control(method, "source")
+            .header(RtspHeader::Session, &sid)
+            .unwrap()
+            .build()
+            .unwrap()
+    };
+    session.respond(request(RtspMethod::Record)).await.unwrap();
+    session.flush_tcp().await.unwrap();
+    let Some(Ok(RtspMessage::Response(record))) = client.next().await else {
+        panic!("RECORD")
+    };
+    assert_eq!(record.status(), RtspStatus::OK);
+    let mut sub = center
+        .subscribe(SubscribeRequest::current(
+            PlayProtocol::RTSP,
+            test_id(),
+            Default::default(),
+        ))
+        .await
+        .unwrap();
+    // Establish SSRC 7. The last packet has the smaller DON and must be
+    // processed before the source closes, even if RTCP won the select.
+    session.receive_udp(0, false, &packets[0]).await.unwrap();
+    for packet in &packets[1..] {
+        assert_eq!(
+            rtp.send_to(packet, ("127.0.0.1", port)).unwrap(),
+            packet.len()
+        );
+    }
+    match end {
+        RecordingEnd::Teardown => session
+            .respond(request(RtspMethod::TearDown))
+            .await
+            .unwrap(),
+        RecordingEnd::TcpEof => {
+            client.get_mut().shutdown().await.unwrap();
+            session.run().await.unwrap();
+        }
+        RecordingEnd::Bye => {
+            session.receive_udp(0, true, RECORD_BYE).await.unwrap();
+            session.cleanup_stream_role().await.unwrap();
+        }
+    }
+    let mut frames = Vec::new();
+    while let Some(frame) = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        frames.push(frame);
+    }
+    frames
+}
+
 #[tokio::test]
-async fn recording_drains_interleaved_vvc_on_teardown_clean_tcp_eof_or_bye() {
+async fn recording_drains_vvc_on_teardown_clean_tcp_eof_or_bye() {
     use codec_common::video::{VideoCodecCommon, VideoFrameUnit, reader::parse_to_nal_units};
     use rtp_formats::codec::vvc::{VvcRtpPacket, VvcRtpPayload};
 
@@ -665,23 +776,28 @@ async fn recording_drains_interleaved_vvc_on_teardown_clean_tcp_eof_or_bye() {
         RecordingEnd::TcpEof,
         RecordingEnd::Bye,
     ] {
-        let mut pts = Vec::new();
-        let mut configs = 0;
-        for frame in record_to_close(sdp, &packets, end).await {
-            match &frame {
-                MediaFrame::VideoConfig { .. } => configs += 1,
-                MediaFrame::Video {
-                    payload: VideoFrameUnit::Vvc { unit },
-                    ..
-                } => {
-                    assert_eq!(configs, 1);
-                    assert_eq!(unit, &idr);
-                    pts.push(frame.get_presentation_timestamp_ns());
+        for (transport, frames) in [
+            ("TCP", record_to_close(sdp, &packets, end).await),
+            ("UDP", record_queued_udp(sdp, &packets, end).await),
+        ] {
+            let mut pts = Vec::new();
+            let mut configs = 0;
+            for frame in frames {
+                match &frame {
+                    MediaFrame::VideoConfig { .. } => configs += 1,
+                    MediaFrame::Video {
+                        payload: VideoFrameUnit::Vvc { unit },
+                        ..
+                    } => {
+                        assert_eq!(configs, 1);
+                        assert_eq!(unit, &idr);
+                        pts.push(frame.get_presentation_timestamp_ns());
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
+            assert_eq!(pts, [0, 33_333_333], "{transport} {end:?}");
         }
-        assert_eq!(pts, [0, 33_333_333]);
     }
 }
 

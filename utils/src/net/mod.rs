@@ -1,5 +1,37 @@
 pub mod protocol;
 
+/// Read a queued datagram on a connected, nonblocking UDP socket. The
+/// caller must be its sole reader. This probes the socket directly because
+/// another port or a stream EOF can be ready before the reactor reports
+/// this socket. It does not change the socket's blocking mode.
+#[cfg(feature = "udp")]
+pub fn recv_queued_udp<'a, S>(socket: &'a S, buf: &mut [u8]) -> std::io::Result<usize>
+where
+    socket2::SockRef<'a>: From<&'a S>,
+{
+    use std::io::Read;
+    let raw = socket2::SockRef::from(socket);
+    retry_udp_read(|| (&*raw).read(buf))
+}
+
+// A connected socket may surface a pending ICMP error from a previous
+// send. Retry once without turning a transient error into a busy loop.
+#[cfg(feature = "udp")]
+fn retry_udp_read(mut recv: impl FnMut() -> std::io::Result<usize>) -> std::io::Result<usize> {
+    use std::io::ErrorKind::{ConnectionRefused, ConnectionReset, Interrupted};
+    match recv() {
+        Err(error)
+            if matches!(
+                error.kind(),
+                Interrupted | ConnectionRefused | ConnectionReset
+            ) =>
+        {
+            recv()
+        }
+        other => other,
+    }
+}
+
 /// Failure binding a locally chosen UDP port or a consecutive even/odd pair.
 #[derive(Debug)]
 pub struct RandomUdpBindError {
@@ -201,6 +233,33 @@ mod udp_pair_tests {
     };
 
     use super::{UdpPairAlignment, bind_udp_pair};
+
+    #[cfg(feature = "udp")]
+    #[test]
+    fn queued_read_retries_one_transient_error_but_never_waits_for_a_packet() {
+        use io::ErrorKind::{ConnectionRefused, ConnectionReset, Interrupted, WouldBlock};
+        for kind in [Interrupted, ConnectionRefused, ConnectionReset, WouldBlock] {
+            let mut next = [Err(io::Error::from(kind)), Ok(17)].into_iter();
+            let result = super::retry_udp_read(|| next.next().unwrap()).map_err(|e| e.kind());
+            assert_eq!(
+                result,
+                if kind == WouldBlock {
+                    Err(WouldBlock)
+                } else {
+                    Ok(17)
+                }
+            );
+            assert_eq!(next.len(), usize::from(kind == WouldBlock));
+        }
+        let mut attempts = 0;
+        let error = super::retry_udp_read(|| {
+            attempts += 1;
+            Err(io::Error::from(Interrupted))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), Interrupted);
+        assert_eq!(attempts, 2);
+    }
 
     // These injected binders are synchronous. An unexpected wait is a failure.
     fn immediate<T>(future: impl Future<Output = T>) -> T {
