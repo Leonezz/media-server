@@ -744,6 +744,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_requires_a_complete_original_observation() {
+        use rtp::RtpParameterDelivery::{Awaiting, Observed, Replay};
+        let replay = Replay {
+            original: FrameId(7),
+        };
+        for original in [
+            None,
+            Some(Awaiting),
+            Some(replay),
+            Some(Observed { incomplete: None }),
+            Some(Observed {
+                incomplete: Some(true),
+            }),
+            Some(Observed {
+                incomplete: Some(false),
+            }),
+        ] {
+            let expected = matches!(
+                original,
+                Some(Observed {
+                    incomplete: Some(false)
+                })
+            );
+            assert_eq!(
+                replay.has_complete_evidence(|id| {
+                    assert_eq!(id, FrameId(7));
+                    original
+                }),
+                expected
+            );
+            if let Some(delivery @ (Observed { .. } | Awaiting)) = original {
+                assert_eq!(delivery.has_complete_evidence(|_| unreachable!()), expected);
+            }
+        }
+    }
+
+    #[test]
     fn rtsp_updates_only_announced_ids_while_flv_replaces_all_sets() {
         use std::num::NonZeroU32;
 

@@ -523,6 +523,8 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 `query records` 的默认行和 `query configs` 中的 `rtp_parameter_record` 保留接收端的参数快照。检查 `delivery.state`。`awaiting` 表示仍在等待来源。`observed` 的 `delivery.incomplete` 标记该条记录的参数证据是否有缺口，`null` 表示无参数时间线可供判断。`replay` 通过 `delivery.original` 指向原记录，重放配置不会重复安装参数。
 
+默认的 `query records` 仅对本页实际返回的 RTP 参数记录检查完整性，统计见 `coverage.rtp_parameter_records`。等待来源、证据有缺口、缺少时间线或无法定位原始观测时，报告标记为 `partial`，加 `--require-complete` 时退出码为 5。重放记录沿用原观测的完整性。`--select` 只检查投影的字段，筛选掉的记录与其他页不会改变这一页的结果。
+
 `commits` 给出接收端的左闭右开提交区间，`clipped` 表示有提交未保留。`selected_after` 是选定解码配置之前已处理的决定数，0 表示采用上一批的尾部，`null` 表示延续原选择。`query parameter-changes` 中的 `change.rtp_commit` 是本条记录内从 0 开始的提交序号。对应的 `rtp_commit.sample_ordinal`、`rtp_commit.config_ordinal` 分别保留样本和配置里的位置，二者都可能为空。
 
 `coverage.parameters` 统计整份快照的缺口，独立于分页。

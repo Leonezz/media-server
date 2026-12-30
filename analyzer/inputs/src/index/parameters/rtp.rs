@@ -141,6 +141,24 @@ pub enum RtpParameterDelivery {
     },
 }
 
+impl RtpParameterDelivery {
+    /// Only a positive assessment of the original observation establishes
+    /// completeness. A replay points directly to its observation, never to
+    /// another replay. Missing timelines and dangling references stay unknown.
+    pub fn has_complete_evidence(self, lookup: impl FnOnce(FrameId) -> Option<Self>) -> bool {
+        let observation = match self {
+            Self::Replay { original } => lookup(original),
+            delivery => Some(delivery),
+        };
+        matches!(
+            observation,
+            Some(Self::Observed {
+                incomplete: Some(false)
+            })
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RtpRecords(imbl::HashMap<FrameId, Delivery>);
 

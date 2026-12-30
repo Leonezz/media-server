@@ -8,7 +8,7 @@ use analyzer_core::{
 };
 use analyzer_inputs::{
     DecoderParameters, Movie, MovieInventory, ParameterDeclaration, ParameterPhase,
-    ingest::mp4::Mp4Duration,
+    RtpParameterDelivery, ingest::mp4::Mp4Duration,
 };
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -231,6 +231,7 @@ impl Query {
 impl Plan<'_> {
     pub fn execute(&self, session: Option<&AnalysisSession>) -> Result<Report, ProbeError> {
         let q = self.query;
+        let mut records = RecordEvidence::default();
         let data = if q.entity == Entity::Fields {
             q.page
                 .collect(FieldRegistry::builtin().descriptors().into_iter().map(|d| {
@@ -258,7 +259,7 @@ impl Plan<'_> {
                     ));
                 }
             }
-            self.rows(s)?
+            self.rows(s, &mut records)?
         };
         let mut selection = json!(q.selection);
         selection["entity"] = json!(q.entity);
@@ -281,6 +282,14 @@ impl Plan<'_> {
             selection["same_source_as"] = record.into();
         }
         let mut report = Report::new("query", session, selection, data);
+        if records.rows != 0 {
+            report.coverage["rtp_parameter_records"] = json!({
+                "scope":"page", "rows":records.rows, "incomplete":records.incomplete,
+            });
+            if records.incomplete != 0 {
+                report.partial(json!({"code":"parameter_evidence_incomplete","scope":"page","rows":records.incomplete}));
+            }
+        }
         if matches!(
             q.entity,
             Entity::Transport
@@ -327,7 +336,11 @@ impl Plan<'_> {
         Ok(report)
     }
 
-    fn rows(&self, s: &AnalysisSession) -> Result<Value, ProbeError> {
+    fn rows(
+        &self,
+        s: &AnalysisSession,
+        evidence: &mut RecordEvidence,
+    ) -> Result<Value, ProbeError> {
         let q = self.query;
         let filter = &q.selection;
         let page = &q.page;
@@ -338,8 +351,10 @@ impl Plan<'_> {
             Entity::Fields => unreachable!("no session required"),
             Entity::Tracks => page.collect(s.tracks.iter()
                 .filter(|t| filter.track.is_none_or(|id| t.id.0 == id)).map(|t| track_row(s,t,true))),
-            Entity::Records => page.collect(records().filter(|f| self.predicate.as_ref().is_none_or(|p| p.matches(f,s)))
-                .map(|f| record_row(s,f,&q.select))),
+            Entity::Records => page.project(
+                records().filter(|f| self.predicate.as_ref().is_none_or(|p| p.matches(f,s))),
+                |f| record_row(s,f,&q.select,evidence),
+            ),
             Entity::Timing => page.collect(records().map(|f| timing(s,f))),
             Entity::Durations => duration_rows(s, q)?,
             Entity::Framing => {
@@ -552,10 +567,12 @@ fn add_declaration_source(
 // The producer's record includes retained parameters that did not install
 // new owners. Keep this list once per record, independent of the number of
 // slice consumers. Individual decisions are paged by parameter-changes.
-fn add_rtp_record(row: &mut Value, session: &AnalysisSession, frame: FrameId) {
-    let Some(delivery) = session.rtp_parameter_delivery(frame) else {
-        return;
-    };
+fn add_rtp_record(
+    row: &mut Value,
+    session: &AnalysisSession,
+    frame: FrameId,
+) -> Option<RtpParameterDelivery> {
+    let delivery = session.rtp_parameter_delivery(frame)?;
     let mut evidence = if let Some(record) = session.rtp_parameter_record(frame) {
         let mut fields = json!(record.kind);
         fields["table"] = record.table.into();
@@ -580,6 +597,7 @@ fn add_rtp_record(row: &mut Value, session: &AnalysisSession, frame: FrameId) {
     };
     evidence["delivery"] = json!(delivery);
     row["rtp_parameter_record"] = evidence;
+    Some(delivery)
 }
 
 fn parameter_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeError> {
@@ -693,7 +711,18 @@ pub fn timing(s: &AnalysisSession, f: &MediaFrame) -> Value {
             "elapsed_ticks":t.elapsed_ticks.to_string(),"numerator":t.numerator,"denominator":t.denominator}))})
 }
 
-fn record_row(s: &AnalysisSession, f: &MediaFrame, select: &[String]) -> Value {
+#[derive(Default)]
+struct RecordEvidence {
+    rows: usize,
+    incomplete: usize,
+}
+
+fn record_row(
+    s: &AnalysisSession,
+    f: &MediaFrame,
+    select: &[String],
+    evidence: &mut RecordEvidence,
+) -> Value {
     if select.is_empty() {
         let mut row = json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
             "pts_us":Clock::Pts.read(s,f),"dts_us":Clock::Dts.read(s,f),
@@ -702,7 +731,12 @@ fn record_row(s: &AnalysisSession, f: &MediaFrame, select: &[String]) -> Value {
         if let Some(events) = s.queries().delivery_events(f.id) {
             row["delivery_events"] = json!(events.iter().collect::<Vec<_>>());
         }
-        add_rtp_record(&mut row, s, f.id);
+        if let Some(delivery) = add_rtp_record(&mut row, s, f.id) {
+            evidence.rows += 1;
+            if !delivery.has_complete_evidence(|original| s.rtp_parameter_delivery(original)) {
+                evidence.incomplete += 1;
+            }
+        }
         return row;
     }
     let mut row = json!({"record":f.id});

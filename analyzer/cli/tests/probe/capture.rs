@@ -295,6 +295,70 @@ fn rtsp_capture_plans_distinguish_negotiated_sources_from_datagrams() {
 }
 
 #[test]
+fn strict_record_queries_only_require_evidence_projected_on_the_page() {
+    let (url, peer) = rtsp::interleaved_peer(rtsp::AVC, 1, rtsp::gap);
+    let body = plan::from_stdin(
+        &[
+            "capture",
+            &url,
+            "--delivery",
+            "live",
+            "--plan",
+            "-",
+            "--require-complete",
+        ],
+        json!({"version":1,"queries":[
+            {"id":"prefix","command":"query.records","limit":2},
+            {"id":"gap","command":"query.records","record":3},
+            {"id":"projected","command":"query.records","record":3,"select":["frame.type"]},
+            {"id":"after","command":"query.records","cursor":3,"limit":1}
+        ]})
+        .to_string(),
+        5,
+    );
+    peer.join().unwrap();
+    let report: Value = serde_json::from_str(&body).unwrap();
+    let steps = &report["data"]["rows"];
+    assert_eq!(steps[0]["result"]["data"]["next_cursor"], 2);
+    assert_eq!(
+        steps[0]["result"]["coverage"]["rtp_parameter_records"]["incomplete"],
+        0
+    );
+    assert!(
+        steps[2]["result"]["coverage"]
+            .get("rtp_parameter_records")
+            .is_none()
+    );
+    assert_eq!(steps[0]["exit_code"], 0);
+    assert_eq!(steps[2]["exit_code"], 0);
+    assert!(
+        steps[2]["result"]["data"]["rows"][0]
+            .get("rtp_parameter_record")
+            .is_none()
+    );
+    for index in [1, 3] {
+        let step = &steps[index];
+        assert_eq!(step["exit_code"], 5);
+        assert_eq!(step["status"], "partial");
+        let result = &step["result"];
+        assert_eq!(result["coverage"]["complete"], false);
+        assert_eq!(
+            result["coverage"]["rtp_parameter_records"],
+            json!({
+                "scope":"page", "rows":1, "incomplete":1
+            })
+        );
+        assert_eq!(
+            result["diagnostics"][0],
+            json!({
+                "code":"parameter_evidence_incomplete", "scope":"page", "rows":1
+            })
+        );
+        assert_eq!(result["data"]["rows"][0]["record"], 3);
+    }
+}
+
+#[test]
 fn rtsp_capture_plans_keep_exact_source_gaps_across_live_recovery() {
     let ordered = rtsp_plan(rtsp::AVC, rtsp::gap, None, 1);
     assert_eq!(
