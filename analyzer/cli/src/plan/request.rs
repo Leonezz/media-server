@@ -3,7 +3,7 @@
 //! first operation and never accepts another path or URL from a request.
 use std::{collections::BTreeMap, fmt};
 
-use clap::{ArgAction, CommandFactory, Parser};
+use clap::{ArgAction, CommandFactory, Parser, ValueEnum};
 use serde::{
     Deserialize, Deserializer,
     de::{self, MapAccess, Visitor},
@@ -98,7 +98,10 @@ impl Spec {
         match (root, operation) {
             ("info" | "capabilities" | "inspect" | "doctor", None) => {}
             ("extract", Some("plan")) => args.push("--dry-run".into()),
-            ("query" | "video" | "audio", Some(op))
+            ("query", Some(entity)) if crate::query::Entity::from_str(entity, false).is_ok() => {
+                args.push(entity.to_owned());
+            }
+            ("video" | "audio", Some(op))
                 if !op.is_empty() && op.bytes().all(|c| c.is_ascii_lowercase()) && op != "wav" =>
             {
                 args.push(op.to_owned());

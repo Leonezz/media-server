@@ -26,7 +26,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, ValueEnum, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Entity {
     Tracks,
     Records,
@@ -42,7 +42,6 @@ pub enum Entity {
     /// Effective VVC mask identities, region labels and objects by producer picture.
     Annotations,
     /// VVC text declarations and effective text IDs by producer picture.
-    #[serde(rename = "text-descriptions")]
     TextDescriptions,
     Gops,
     Timing,

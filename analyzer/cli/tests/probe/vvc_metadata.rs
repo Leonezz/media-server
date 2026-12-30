@@ -1454,6 +1454,17 @@ fn vvc_text_descriptions_keep_physical_keys_separate_from_the_released_view() {
     let record = inherited["record"].to_string();
     let by_record = report(&["query", "text-descriptions", path, "--record", &record]);
     assert_eq!(by_record["data"]["rows"], json!([inherited]));
+    let request =
+        json!({"id":"view","command":"query.text-descriptions","record":inherited["record"]});
+    let plan = json!({"version":1,"queries":[request,{"id":"head","command":"query","entity":"text-descriptions","limit":2}]});
+    let output = super::plan::from_stdin(&["run", path, "--plan", "-"], plan.to_string(), 0);
+    let plan: Value = serde_json::from_str(&output).unwrap();
+    let results = &plan["data"]["rows"];
+    assert_eq!(results[0]["result"], by_record);
+    assert_eq!(results[1]["result"], head);
+    let output = super::plan::from_stdin(&["run", path, "--stdio"], format!("{request}\n"), 0);
+    let response: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(response["result"], by_record);
     // Cancelling in POC 1 instead must remove the later effective entry.
     write(607, 0xbe, &eob);
     let tail = page("2");
