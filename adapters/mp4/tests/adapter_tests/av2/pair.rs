@@ -378,6 +378,116 @@ fn paired_avm_samples_preserve_both_bindings_and_share_the_colour_vfr_clock() {
 }
 
 #[test]
+fn linked_tracks_bind_independent_x_ids_across_retries_and_description_changes() {
+    use super::parameters::at_x;
+
+    let f = Fixture::new(Au02, Au02);
+    let next_colour = Av2RemuxEntry::decode_exact(entry(Au02, false), 7).unwrap();
+    let next_alpha = Av2AlphaEntry::decode_exact(entry(Au02, true), 5).unwrap();
+    let c5 = configuration(&parse_gray(&at_x(COLOUR, 5)));
+    let c6 = configuration(&parse_gray(&at_x(COLOUR, 6)));
+    let sample = |time, x, y| {
+        let mut pair = f.sample(time, 40);
+        pair.colour_config = Some(if x == 5 { &c5 } else { &c6 });
+        pair.colour.payload = at_x(f.colour, x).into();
+        pair.alpha.payload = at_x(f.alpha, y).into();
+        if time >= 40 {
+            pair.alpha_entry = &next_alpha;
+        }
+        if time >= 80 {
+            pair.colour_entry = &next_colour;
+        }
+        pair
+    };
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    let mut validator = Av2PairValidator::default();
+    // A failure on the second plane cannot bind the first one.
+    for (time, x, y, valid) in [
+        (0, 6, 5, false),
+        (0, 5, 6, true),
+        (40, 5, 5, false),
+        (40, 5, 6, true),
+        (80, 6, 6, false),
+        (80, 5, 6, true),
+    ] {
+        let attempt = || {
+            let mut pair = sample(time, x, y);
+            if time == 0 && !valid {
+                pair.alpha.is_sync = false;
+            }
+            pair
+        };
+        let result = validator.validate(attempt());
+        assert_eq!(result.is_ok(), valid, "{time} X{x}/X{y}: {result:?}");
+        assert_eq!(mux.write_av2_pair(attempt()).is_ok(), valid);
+    }
+    validator.finish_with_presentation(None).unwrap();
+    assert_eq!(mux.finish().unwrap().video_frames, 3);
+    let wire = out.into_inner();
+    let (_, movie) = init(&wire);
+    for (track, expected, second) in [
+        (&movie.tracks[0], at_x(f.colour, 5), 3),
+        (&movie.tracks[1], at_x(f.alpha, 6), 2),
+    ] {
+        // Equal presentation instants from distinct 1 kHz / 90 kHz clocks.
+        assert_eq!(track.mdia.mdhd.duration, 10_800);
+        let table = &track.mdia.minf.stbl;
+        assert_eq!(table.stsd.entries.len(), 2);
+        assert_eq!(table.stsc.entries[1].first_chunk.get(), second);
+        assert_eq!(table.stco.offsets.len(), 3);
+        for &offset in &table.stco.offsets {
+            assert_eq!(&wire[offset as usize..][..expected.len()], expected);
+        }
+    }
+}
+
+#[test]
+fn alpha_depth_is_checked_on_the_actual_nonzero_x() {
+    use mp4_adapter::track::validate_av2_paired_plane;
+
+    let alpha = parse_gray(&super::parameters::at_x(ALPHA, 6));
+    for depth in [8, 10] {
+        let pixi = Av2PixelInformationBox::decode_exact(&[0, 0, 0, 1, 1, depth, 0xa0][..]).unwrap();
+        let result = validate_av2_paired_plane(Some(&pixi), &alpha, Av2AlphaRole::Auxiliary);
+        assert_eq!(result.is_ok(), depth == 8);
+    }
+}
+
+#[test]
+fn a_typed_remux_binds_x_only_when_the_first_sample_commits() {
+    use super::parameters::at_x;
+
+    let f = Fixture::new(Au02, Au02);
+    let second = Av2RemuxEntry::decode_exact(entry(Au02, false), 7).unwrap();
+    let c5 = configuration(&parse_gray(&at_x(COLOUR, 5)));
+    let c6 = configuration(&parse_gray(&at_x(COLOUR, 6)));
+    let sample = |time, x| {
+        let mut colour = f.sample(time, 40).colour;
+        colour.payload = at_x(f.colour, x).into();
+        colour
+    };
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    mux.write_av2_remux_config(&f.colour_entry, &c6).unwrap();
+    assert!(mux.write_sample(&c6, sample(0, 5)).is_err());
+    mux.write_av2_remux_config(&f.colour_entry, &c5).unwrap();
+    mux.write_sample(&c5, sample(0, 5)).unwrap();
+    assert!(matches!(
+        mux.write_av2_remux_config(&second, &c6),
+        Err(Mp4AdapterError::VideoConfigurationChanged)
+    ));
+    mux.write_sample(&c5, sample(40, 5)).unwrap();
+    mux.write_av2_remux_config(&second, &c5).unwrap();
+    mux.write_sample(&c5, sample(80, 5)).unwrap();
+    assert_eq!(mux.finish().unwrap().video_frames, 3);
+    let (_, movie) = init(out.get_ref());
+    let table = &movie.tracks[0].mdia.minf.stbl;
+    assert_eq!(table.stsd.entries.len(), 2);
+    assert_eq!(table.stsc.entries[1].first_chunk.get(), 3);
+}
+
+#[test]
 fn explicit_full_resolution_alpha_pairs_under_both_sample_entries() {
     use mp4_adapter::track::validate_av2_paired_plane;
     use mp4_formats::boxes::Av2AlphaRole::Auxiliary;

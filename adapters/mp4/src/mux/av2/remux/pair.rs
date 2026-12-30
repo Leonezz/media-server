@@ -20,6 +20,7 @@ use mp4_formats::boxes::{Av2AlphaRole, Av2SampleEntryKind, PixelChannelId, Sampl
 use super::{Av2RemuxEntry, projection};
 use crate::{
     av2::{self, Av2PairTimeline, Av2PlaneTime},
+    demux::Av2DirectBinding,
     errors::{Mp4AdapterError, Mp4AdapterResult},
     mux::{
         MuxVideoConfig, RemuxSample, VideoPresentation,
@@ -81,6 +82,8 @@ struct Track {
 
 #[derive(Clone, Default)]
 struct Output {
+    // Each plane keeps its own X across decoder and description resets.
+    direct: Av2DirectBinding,
     order: Av2OutputOrder<u64>,
     references: Av2ReferenceSources<()>,
 }
@@ -97,6 +100,7 @@ impl Output {
                 "AV2 alpha pairing requires a known reference and output history".into(),
             )
         };
+        self.direct.observe(unit)?;
         let mut released = Vec::new();
         if changed || unit.ends_previous_multistream() {
             self.references.reset();
@@ -302,7 +306,7 @@ enum Plane<'a> {
 }
 
 impl Av2RemuxEntry {
-    // §3.5.1.1: either way the direct layer is the sole X0/M0 colour
+    // §3.5.1.1: either way the direct layer is the sole M0 colour
     // picture. Validate it separately from the auxiliary track's pixi.
     fn check_pair_colour(&self, unit: &Av2TemporalUnit, projected: bool) -> Mp4AdapterResult<()> {
         let Some(pixi) = self.pixels().filter(|pixels| {

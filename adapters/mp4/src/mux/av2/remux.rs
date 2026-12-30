@@ -247,7 +247,7 @@ impl Av2RemuxEntry {
     }
 
     fn check_selected(&self, selected: &Av2FrameConfig) -> Mp4AdapterResult<()> {
-        av2::single_layer(selected.sequence())?;
+        av2::single_layer_sequence(selected, Av2AlphaRole::Colour)?;
         av2::validate_pixels(self.pixels(), selected)?;
         if selected.multi_frame_is_external() || selected.content_obu().is_some() {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
@@ -392,6 +392,12 @@ impl Av2Track {
             let Target::Source(source) = &mut prior.target else {
                 return Err(Mp4AdapterError::Av2ConfigurationMismatch);
             };
+            if prior.active.is_some()
+                && prior.expected.sequence().header().xlayer_id()
+                    != config.sequence().header().xlayer_id()
+            {
+                return Err(Mp4AdapterError::VideoConfigurationChanged);
+            }
             source.select(entry)?;
             // A new stsd slot resets the decoder even for identical bytes.
             // In-band changes in a single slot keep the committed history.

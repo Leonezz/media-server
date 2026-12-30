@@ -63,7 +63,12 @@ pub(super) fn alpha_file(movie: &MovieBox) -> Bytes {
 }
 
 pub(super) fn file_with_samples(movie: &MovieBox, samples: &[&[u8]]) -> Bytes {
-    assert_eq!(samples.len(), movie.tracks.len());
+    let chunks = samples.iter().map(std::slice::from_ref).collect::<Vec<_>>();
+    file_with_chunks(movie, &chunks)
+}
+
+fn file_with_chunks(movie: &MovieBox, chunks: &[&[&[u8]]]) -> Bytes {
+    assert_eq!(chunks.len(), movie.tracks.len());
     let ftyp = encode_box(
         FourCC::FTYP,
         &FileTypeBox {
@@ -74,14 +79,20 @@ pub(super) fn file_with_samples(movie: &MovieBox, samples: &[&[u8]]) -> Bytes {
     )
     .unwrap();
     let mut movie = movie.clone();
-    let payload = samples.concat();
+    let payload = chunks.concat().concat();
     let mdat = encode_raw_box(FourCC::MDAT, &payload).unwrap();
     let mut offset = ftyp.len() + mdat.len() - payload.len();
-    for (track, sample) in movie.tracks.iter_mut().zip(samples) {
-        if !sample.is_empty() {
-            track.mdia.minf.stbl.stco.offsets = vec![offset as u64];
+    for (track, data) in movie.tracks.iter_mut().zip(chunks) {
+        if !data.iter().all(|chunk| chunk.is_empty()) {
+            track.mdia.minf.stbl.stco.offsets = data
+                .iter()
+                .map(|chunk| {
+                    let start = offset;
+                    offset += chunk.len();
+                    start as u64
+                })
+                .collect();
         }
-        offset += sample.len();
     }
     let moov = encode_box(FourCC::MOOV, &movie).unwrap();
     Bytes::from([ftyp, mdat, moov].concat())
@@ -520,8 +531,116 @@ pub(super) const PAIRED: &[u8] = include_bytes!("../av2-alpha.mp4");
 
 #[test]
 fn synchronous_alpha_follows_the_colour_track_even_outside_the_selected_records() {
+    assert_linked_copy(Bytes::from_static(PAIRED));
+}
+
+// AV2-ISOBMFF §§2.1 and 3.5.1.1. Each slot carries one closed key
+// on each track. Change only the physical X of the AVM header and key.
+fn linked_at_x(kind: mp4_formats::boxes::Av2SampleEntryKind, slots: &[[u8; 2]]) -> Bytes {
+    use codec_av2::obu::{Av2Obu, Av2ObuHeader};
+    use mp4_formats::boxes::{Av2CodecConfiguration, OutOfBandAv2CodecConfigurationBox};
+    use wire_codec::WireDecodeWith;
+
+    let mut movie = paired_movie();
+    let duration = 40 * slots.len() as u64;
+    movie.mvhd.duration = duration;
+    let mut samples = [Vec::new(), Vec::new()];
+    for (i, raw) in [&PAIRED[28..63], &PAIRED[63..89]].into_iter().enumerate() {
+        let track = &mut movie.tracks[i];
+        track.tkhd.duration = duration;
+        track.mdia.mdhd.duration = duration;
+        let table = &mut track.mdia.minf.stbl;
+        let mut entries = Vec::new();
+        for ids in slots {
+            let mut entry = table.stsd.entries[0].clone();
+            let SampleEntry::Av2 { config, .. } = &mut entry else {
+                unreachable!()
+            };
+            let at_x = |obu: &Av2Obu| {
+                let h = obu.header();
+                let ext = (ids[i] != 0).then_some((h.mlayer_id(), ids[i]));
+                let header = Av2ObuHeader::try_new(h.obu_type, h.tlayer_id(), ext).unwrap();
+                Av2Obu::try_new(header, obu.payload().clone()).unwrap()
+            };
+            let sequence = at_x(&config.obus()[0]);
+            let mut sample = Vec::new();
+            *config = if kind == Av02 {
+                OutOfBandAv2CodecConfigurationBox::try_new(vec![sequence])
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            } else {
+                sample = sequence.encode_to_vec().unwrap();
+                Av2CodecConfiguration::decode_with_exact(&[1, 15][..], Au02).unwrap()
+            };
+            sample.extend(
+                at_x(&Av2Obu::decode_exact(raw).unwrap())
+                    .encode_to_vec()
+                    .unwrap(),
+            );
+            samples[i].push(sample);
+            entries.push(entry);
+        }
+        let sizes = samples[i].iter().map(|s| s.len() as u32).collect();
+        *table = single_stbl(entries[0].clone(), sizes, 40, 0);
+        table.stsd.entries = entries;
+        table.stsc.entries = (1..=slots.len() as u32)
+            .map(|n| {
+                let slot = NonZeroU32::new(n).unwrap();
+                StscEntry {
+                    first_chunk: slot,
+                    samples_per_chunk: 1,
+                    sample_description_index: slot,
+                }
+            })
+            .collect();
+    }
+    let chunks = samples
+        .each_ref()
+        .map(|c| c.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    file_with_chunks(&movie, &[&chunks[0], &chunks[1]])
+}
+
+#[test]
+fn each_linked_track_can_use_its_own_nonzero_x_in_the_description_or_sample() {
+    for kind in [Av02, Au02] {
+        for ids in [[0, 0], [5, 0], [0, 6], [5, 6]] {
+            assert_linked_copy(linked_at_x(kind, &[ids]));
+        }
+    }
+}
+
+#[test]
+fn changing_a_description_cannot_reassign_either_linked_plane() {
+    for kind in [Av02, Au02] {
+        for ids in [[5, 6], [6, 6], [5, 5]] {
+            let data = linked_at_x(kind, &[[5, 6], ids]);
+            let s = Inputs::from_bytes("switch.mp4", data, None).unwrap();
+            let expected = ids == [5, 6];
+            let mut colours = 0;
+            for key in s
+                .frames
+                .iter()
+                .filter(|f| f.kind == FrameKind::VideoKey && f.track_id == TrackId(0))
+            {
+                colours += 1;
+                assert_eq!(s.mp4_av2_preview_alpha(key.id).is_some(), expected);
+                assert_eq!(record_preview_compatible(&s, key), expected);
+            }
+            assert_eq!(colours, 2);
+            let range = ExportRange {
+                start_frame: 0,
+                end_frame: s.frames.len() - 1,
+                snap_to_gop_idr: false,
+            };
+            assert_eq!(s.export_plan(range).is_ok(), expected);
+        }
+    }
+}
+
+fn assert_linked_copy(bytes: Bytes) {
     use analyzer_inputs::{ExportTracks, export_sample_bytes};
-    let original = Inputs::from_bytes("colour.mp4", Bytes::from_static(PAIRED), None).unwrap();
+    let original = Inputs::from_bytes("colour.mp4", bytes, None).unwrap();
     let sample = original
         .frames
         .iter()
@@ -602,6 +721,12 @@ fn synchronous_alpha_follows_the_colour_track_even_outside_the_selected_records(
                     .unwrap()
             };
             assert_eq!(raw(&original, before), raw(&replay, after));
+            let entry = |s: &analyzer_inputs::AnalysisSession, id| {
+                s.source
+                    .slice_bytes(s.mp4_description(id).unwrap().range.clone())
+                    .unwrap()
+            };
+            assert_eq!(entry(&original, before), entry(&replay, after));
             assert_eq!(
                 original.mp4_description(before).unwrap().av2_pixels(),
                 replay.mp4_description(after).unwrap().av2_pixels()

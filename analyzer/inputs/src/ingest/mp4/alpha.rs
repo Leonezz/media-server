@@ -9,6 +9,7 @@ use codec_av2::{
     assembly::{Av2DecodeStep, Av2Output, Av2TemporalUnit},
     frame::Av2FrameSources,
 };
+use mp4_adapter::demux::Av2DirectBinding;
 use mp4_adapter::inventory::Mp4TrackInventory;
 use mp4_adapter::track::{Av2EmbeddedAlphaPair, Av2PairLayout, Av2PairTimeline, Av2PlaneTime};
 use mp4_formats::{
@@ -110,8 +111,9 @@ pub struct Mp4Av2Alpha {
     pub role: Av2AlphaRole,
     pub related_tracks: Arc<[TrackId]>,
     pub valid: bool,
-    // A valid declaration alone is insufficient for pixel correspondence.
-    pub(super) compatible: bool,
+    // A slot or decoder reset cannot change the plane of this link.
+    // None means that exact pixel correspondence is no longer established.
+    pub(super) direct: Option<Av2DirectBinding>,
     pub(crate) layout: Option<Av2PairLayout>,
     // Export always visits both tracks in decode order.
     samples: Arc<[(FrameId, FrameId)]>,
@@ -337,7 +339,7 @@ pub(super) fn index(
                     && !binding.related_tracks.iter().any(|&slot| broken[slot])
                     && related_tracks.len() == binding.related_tracks.len(),
                 related_tracks,
-                compatible,
+                direct: compatible.then_some(Av2DirectBinding::Pending),
                 layout,
                 samples: Arc::default(),
                 presented: None,
@@ -510,10 +512,10 @@ pub(super) fn pair_samples(
         };
         if link.role != Av2AlphaRole::Colour
             || !link.valid
-            || !link.compatible
+            || link.direct.is_none()
             || !links
                 .get(&aux)
-                .is_some_and(|l| l.role == Av2AlphaRole::Auxiliary && l.valid && l.compatible)
+                .is_some_and(|l| l.role == Av2AlphaRole::Auxiliary && l.valid && l.direct.is_some())
         {
             continue;
         }

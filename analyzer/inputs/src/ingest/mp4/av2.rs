@@ -653,14 +653,18 @@ impl Track {
             }
             record.status = super::Mp4DescriptionStatus::Invalid;
         }
-        if let Some(link) = draft.container_configs.mp4.av2_alpha.get_mut(&self.id) {
-            link.compatible &= desc.aligned_raster
-                && mp4_adapter::track::validate_av2_paired_plane(
+        if let Some(link) = draft.container_configs.mp4.av2_alpha.get_mut(&self.id)
+            && let Some(plane) = &mut link.direct
+            && (!desc.aligned_raster
+                || mp4_adapter::track::validate_av2_paired_plane(
                     desc.pixi.as_ref(),
                     &tu,
                     link.role,
                 )
-                .is_ok();
+                .is_err()
+                || plane.observe(&tu).is_err())
+        {
+            link.direct = None;
         }
         let direct_pixels = record.av2_direct_layer.zip(desc.pixi.as_ref());
         let valid_pixels = pixel_error.is_none();

@@ -94,8 +94,10 @@ impl Av2FileRemuxEntry {
 }
 
 enum Evidence {
-    Transport(Option<String>),
-    FileOnly,
+    Transport { x: u8, layer: Option<String> },
+    // A file-only TU can have several X layers. It neither chooses nor
+    // clears the track's previous single-layer transport identity.
+    FileOnly { last_typed_x: Option<u8> },
 }
 
 struct Active {
@@ -167,8 +169,9 @@ pub(in crate::mux) struct PreparedFile {
 
 impl Av2FileValidator {
     /// Supply every physical sample in decode order. Pass its transport
-    /// configuration when one is available. After a file-only sample no
-    /// typed configuration can stand for that history until a slot change.
+    /// configuration when one is available. All supplied configurations
+    /// must describe the same X. After a file-only sample no typed
+    /// configuration can stand for that history until a slot change.
     pub fn validate(
         &mut self,
         entry: &Av2FileRemuxEntry,
@@ -246,12 +249,23 @@ impl Av2FileValidator {
             Some(p) => p.assembler.clone(),
             None => av2::bind(binding, 0)?,
         };
+        let prior = self.active.as_ref().map(|p| &p.evidence);
+        let last_typed_x = prior.and_then(|e| match e {
+            Evidence::Transport { x, .. } => Some(*x),
+            Evidence::FileOnly { last_typed_x } => *last_typed_x,
+        });
         let (unit, evidence) = if let Some(header) = expected {
             let (expected, layer) = entry.checked(header)?;
-            if matches!(previous.map(|p| &p.evidence), Some(Evidence::FileOnly))
-                || matches!(self.active.as_ref().map(|p| &p.evidence), Some(Evidence::Transport(old)) if old.as_deref() != layer)
+            if matches!(
+                previous.map(|p| &p.evidence),
+                Some(Evidence::FileOnly { .. })
+            ) || matches!(prior, Some(Evidence::Transport { layer: old, .. }) if old.as_deref() != layer)
             {
                 return Err(Mp4AdapterError::Av2ConfigurationMismatch);
+            }
+            let x = expected.sequence().header().xlayer_id();
+            if last_typed_x.is_some_and(|old| old != x) {
+                return Err(Mp4AdapterError::VideoConfigurationChanged);
             }
             let unit = av2::decode(
                 &mut assembler,
@@ -267,7 +281,13 @@ impl Av2FileValidator {
             if !expected.same_coding_parameters(av2::active(&unit)?) {
                 return Err(Mp4AdapterError::Av2ConfigurationMismatch);
             }
-            (unit, Evidence::Transport(layer.map(str::to_owned)))
+            (
+                unit,
+                Evidence::Transport {
+                    x,
+                    layer: layer.map(str::to_owned),
+                },
+            )
         } else {
             (
                 av2::decode_all_layers(
@@ -276,7 +296,7 @@ impl Av2FileValidator {
                     source_offset,
                     sample.payload.clone(),
                 )?,
-                Evidence::FileOnly,
+                Evidence::FileOnly { last_typed_x },
             )
         };
         if unit.is_closed_random_access() != sample.is_sync {

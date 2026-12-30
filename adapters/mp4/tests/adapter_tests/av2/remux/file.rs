@@ -202,6 +202,92 @@ fn changed_slots_start_cleanly_and_failed_switches_never_take_the_old_decoder() 
     );
 }
 
+fn key_at_x(x: u8) -> (MediaFrame, Vec<u8>) {
+    let bytes = super::super::parameters::at_x(&IVF[46..286], x);
+    let unit = Av2TemporalAssembler::default()
+        .assemble_external_unit(
+            46,
+            Av2ObuStream::decode_exact(bytes.as_slice()).unwrap().obus,
+        )
+        .unwrap();
+    (configuration(&unit), bytes)
+}
+
+#[test]
+fn a_transport_projection_keeps_one_x_across_file_description_changes() {
+    let bytes = declaration(Au02, AU2C, (128, 96), None);
+    let first = Av2FileRemuxEntry::decode_exact(bytes.clone(), 1).unwrap();
+    let second = Av2FileRemuxEntry::decode_exact(bytes.clone(), 2).unwrap();
+    let (c5, x5) = key_at_x(5);
+    let (c6, x6) = key_at_x(6);
+    let mut validator = Av2FileValidator::default();
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    let mut submit = |entry, config, i, payload: &[u8], sync| {
+        let sample = sample(payload, i, sync);
+        let offset = 46 + 300 * i;
+        let preflight = validator.validate(entry, config, offset, &sample);
+        let write = mux.write_av2_file_sample(entry, config, offset, sample);
+        assert_eq!(
+            preflight.is_ok(),
+            write.is_ok(),
+            "{preflight:?} / {write:?}"
+        );
+        preflight
+    };
+    // No direct properties bind X. A rejected candidate does not do so either.
+    assert!(matches!(
+        submit(&first, Some(&c6), 0, &x6, false),
+        Err(Mp4AdapterError::Av2SyncMismatch)
+    ));
+    submit(&first, Some(&c5), 0, &x5, true).unwrap();
+    let frames = av2_frames();
+    for entry in [&first, &second] {
+        for (header, key) in [(&c6, x6.as_slice()), (&frames[0], &IVF[46..286])] {
+            assert!(matches!(
+                submit(entry, Some(header), 1, key, true),
+                Err(Mp4AdapterError::VideoConfigurationChanged)
+            ));
+        }
+    }
+    submit(&first, Some(&c5), 1, &x5, true).unwrap();
+    // A file-only sample freezes the slot's projection. A fresh slot may
+    // restart the decoder, but it still belongs to this transport track.
+    submit(&first, None, 2, &x5, true).unwrap();
+    assert!(matches!(
+        submit(&first, Some(&c5), 3, &x5, true),
+        Err(Mp4AdapterError::Av2ConfigurationMismatch)
+    ));
+    assert!(matches!(
+        submit(&second, Some(&c6), 3, &x6, true),
+        Err(Mp4AdapterError::VideoConfigurationChanged)
+    ));
+    submit(&second, Some(&c5), 3, &x5, true).unwrap();
+    validator.finish().unwrap();
+    assert_eq!(mux.finish().unwrap().video_frames, 4);
+    assert_eq!(media(out.get_ref()), x5.repeat(4));
+    assert_eq!(extents(out.get_ref()), [bytes.clone(), bytes]);
+}
+
+#[test]
+fn a_verbatim_file_track_does_not_require_a_single_transport_x() {
+    let bytes = declaration(Au02, AU2C, (128, 96), None);
+    let first = Av2FileRemuxEntry::decode_exact(bytes.clone(), 1).unwrap();
+    let next = Av2FileRemuxEntry::decode_exact(bytes, 2).unwrap();
+    let (_, x5) = key_at_x(5);
+    let (c6, x6) = key_at_x(6);
+    for (entry, header) in [(&first, None), (&next, None), (&next, Some(&c6))] {
+        let mut out = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut out);
+        mux.write_av2_file_sample(&first, None, 46, sample(&x5, 0, true))
+            .unwrap();
+        mux.write_av2_file_sample(entry, header, 346, sample(&x6, 1, true))
+            .unwrap();
+        assert_eq!(mux.finish().unwrap().video_frames, 2);
+        assert_eq!(media(out.get_ref()), [&x5[..], &x6[..]].concat());
+    }
+}
+
 #[test]
 fn typed_evidence_is_checked_and_cannot_replace_a_file_only_history() {
     let bytes = source(Au02, false);

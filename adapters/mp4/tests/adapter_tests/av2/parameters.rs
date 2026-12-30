@@ -994,7 +994,7 @@ pub(super) fn texture_stream(raw: &[u8]) -> Vec<MediaFrame> {
 
 // Keep the original M/T and payload of every local OBU. A sole
 // extended layer need not be X0 (AV2 §6.2.2, AV2-ISOBMFF §2.1).
-fn at_x(raw: &[u8], x: u8) -> Vec<u8> {
+pub(super) fn at_x(raw: &[u8], x: u8) -> Vec<u8> {
     let mut source = Av2ObuStream::decode_exact(raw).unwrap();
     for obu in &mut source.obus {
         let h = obu.header();
@@ -1051,6 +1051,72 @@ fn fixed_x_rejects_a_different_declaration_and_retries_the_original_stream() {
         decode_sample_entry(entry),
         Err(Mp4AdapterError::UnsupportedCodec(_))
     ));
+}
+
+#[test]
+fn annex_b_binds_the_transport_layer_across_typed_and_file_samples() {
+    use mp4_adapter::demux::Av2AnnexBExtractor;
+
+    let packet = |x| Bytes::from(at_x(&IVF[46..286], x));
+    let config = |x| texture_stream(&at_x(&IVF[44..286], x)).remove(0);
+    // No direct property can independently constrain the extended layer.
+    let wire = custom_stream(
+        Au02,
+        |_, movie| {
+            let SampleEntry::Av2 {
+                pixi, visual_ext, ..
+            } = &mut movie.tracks[0].mdia.minf.stbl.stsd.entries[0]
+            else {
+                panic!()
+            };
+            *pixi = None;
+            visual_ext.colr = None;
+        },
+        &[(1, &packet(5))],
+    );
+    let [entry] = remux::extents(&wire).try_into().unwrap();
+    let mut extractor = Av2AnnexBExtractor::decode_exact(entry.clone()).unwrap();
+    let typed = |reader: &mut Av2AnnexBExtractor, x, i| {
+        reader.extract_sample(&config(x), 512 * i, sample_clock(i), packet(x))
+    };
+    let file = |reader: &mut Av2AnnexBExtractor, x, i| {
+        reader.extract_file_sample(512 * i, sample_clock(i), packet(x))
+    };
+    assert!(
+        extractor
+            .extract_sample(&config(6), 0, sample_clock(0), packet(5))
+            .is_err()
+    );
+    let initial = typed(&mut extractor, 5, 0).unwrap();
+    assert!(matches!(
+        typed(&mut extractor, 6, 1),
+        Err(Mp4AdapterError::VideoConfigurationChanged)
+    ));
+    assert_eq!(typed(&mut extractor, 5, 1).unwrap(), initial);
+    assert_eq!(file(&mut extractor, 5, 2).unwrap(), initial);
+    assert_eq!(typed(&mut extractor, 5, 3).unwrap(), initial);
+    // The file path preserves both streams. Once it has switched X, no
+    // single transport configuration describes the committed history.
+    let other = file(&mut extractor, 6, 4).unwrap();
+    assert_ne!(other, initial);
+    for x in [5, 6] {
+        assert!(matches!(
+            typed(&mut extractor, x, 5),
+            Err(Mp4AdapterError::UnsupportedCodec(_))
+        ));
+    }
+    assert_eq!(file(&mut extractor, 5, 5).unwrap(), initial);
+
+    let mut from_file = Av2AnnexBExtractor::decode_exact(entry).unwrap();
+    assert_eq!(file(&mut from_file, 5, 0).unwrap(), initial);
+    assert_eq!(file(&mut from_file, 6, 1).unwrap(), other);
+    for x in [5, 6] {
+        assert!(matches!(
+            typed(&mut from_file, x, 2),
+            Err(Mp4AdapterError::UnsupportedCodec(_))
+        ));
+    }
+    assert_eq!(file(&mut from_file, 6, 2).unwrap(), other);
 }
 
 #[test]

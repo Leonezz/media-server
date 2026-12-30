@@ -106,10 +106,57 @@ fn av2_entry(session: &AnalysisSession, id: FrameId) -> AnalyzerResult<(FrameId,
     Ok((declaration, desc))
 }
 
+// A local transport projection does not establish one fixed X for a
+// range. Two individually representable keys may name different streams.
+// Use original samples throughout such a cut, including its first key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Av2Evidence {
+    Transport,
+    Partial,
+    Multistream,
+}
+
+impl Av2Evidence {
+    fn select(
+        session: &AnalysisSession,
+        runs: impl Iterator<Item = FrameId>,
+        checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
+    ) -> AnalyzerResult<Self> {
+        let mut evidence = Self::Transport;
+        let mut layer = None;
+        for id in runs {
+            checkpoint()?;
+            let Some(frame) = session.mp4_config(id) else {
+                evidence = Self::Partial;
+                continue;
+            };
+            let Encoded::VideoConfig { config, .. } = frame else {
+                return Err(missing());
+            };
+            let codec_common::video::VideoConfig::Av2(av2) = config.as_ref() else {
+                return Err(missing());
+            };
+            let x = av2.sequence().header().xlayer_id();
+            if layer.replace(x).is_some_and(|prior| prior != x) {
+                return Ok(Self::Multistream);
+            }
+        }
+        Ok(evidence)
+    }
+
+    fn config(self, session: &AnalysisSession, id: FrameId) -> Option<&Encoded> {
+        match self {
+            Self::Transport | Self::Partial => session.mp4_config(id),
+            Self::Multistream => None,
+        }
+    }
+}
+
 /// One physical sample description per elementary stream (AV2-ISOBMFF §3.4.1).
 /// A sample may activate a new in-band header without changing this entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Av2StreamPlan {
+    evidence: Av2Evidence,
     track: TrackId,
     first: FrameId,
     point: Option<crate::Av2OperatingPoint>,
@@ -151,7 +198,7 @@ impl Av2StreamPlan {
             let payload = session.source.slice_bytes(frame.payload_range.clone())?;
             // A file may carry several coded layers in a single sample.
             // Only the transport representation has one active configuration.
-            let bytes = match session.mp4_config(frame.id) {
+            let bytes = match self.evidence.config(session, frame.id) {
                 Some(config) => extractor.extract_sample(config, offset, clock, payload),
                 None => extractor.extract_file_sample(offset, clock, payload),
             }
@@ -273,7 +320,10 @@ enum Av2Plan {
         colour: BTreeMap<u32, Av2RemuxEntry>,
         alpha: BTreeMap<u32, Av2AlphaEntry>,
     },
-    File(BTreeMap<u32, Av2FileRemuxEntry>),
+    File {
+        entries: BTreeMap<u32, Av2FileRemuxEntry>,
+        evidence: Av2Evidence,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -661,11 +711,23 @@ impl TrackIndex {
         Ok(range.start_frame.min(start.0 as usize))
     }
 
+    fn av2_runs(
+        &self,
+        first: FrameId,
+        last: FrameId,
+    ) -> (impl Iterator<Item = FrameId> + Clone + '_, usize) {
+        let begin = self.av2_runs.partition_point(|&(id, _)| id <= first);
+        let end = self.av2_runs.partition_point(|&(id, _)| id <= last);
+        let changes = self.av2_runs.range(begin..end).map(|&(sample, _)| sample);
+        (std::iter::once(first).chain(changes), 1 + end - begin)
+    }
+
     // A file-only activation can first appear on a delta, without a new
     // stsd entry. Replay the entire cut through one validator so it sees the
     // selected key's parameters and any references used by that delta.
     fn file_entries(
         &self,
+        evidence: Av2Evidence,
         session: &AnalysisSession,
         first: FrameId,
         last: FrameId,
@@ -697,11 +759,11 @@ impl TrackIndex {
             };
             let (_, offset, sample) = video_sample(session, id)?;
             state
-                .validate(entry, session.mp4_config(id), offset, &sample)
+                .validate(entry, evidence.config(session, id), offset, &sample)
                 .diagnose(AnalyzerError::Container)?;
         }
         state.finish().diagnose(AnalyzerError::Container)?;
-        Ok(Av2Plan::File(entries))
+        Ok(Av2Plan::File { entries, evidence })
     }
 
     fn plan_av2(
@@ -712,17 +774,14 @@ impl TrackIndex {
         layout: Av2Layout,
         checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
     ) -> AnalyzerResult<(Av2Plan, usize)> {
-        let begin = self.av2_runs.partition_point(|&(id, _)| id <= first);
-        let end = self.av2_runs.partition_point(|&(id, _)| id <= last);
-        let changes = self.av2_runs.range(begin..end).map(|&(sample, _)| sample);
-        let runs = std::iter::once(first).chain(changes);
-        let count = 1 + end - begin;
+        let (runs, count) = self.av2_runs(first, last);
         if !matches!(layout, Av2Layout::Pair) {
-            for id in runs.clone() {
-                checkpoint()?;
-                if matches!(layout, Av2Layout::Grouped) || session.mp4_config(id).is_none() {
-                    return Ok((self.file_entries(session, first, last, checkpoint)?, count));
-                }
+            let evidence = Av2Evidence::select(session, runs.clone(), checkpoint)?;
+            if matches!(layout, Av2Layout::Grouped) || evidence != Av2Evidence::Transport {
+                return Ok((
+                    self.file_entries(evidence, session, first, last, checkpoint)?,
+                    count,
+                ));
             }
         }
         let mut slots = BTreeMap::new();
@@ -903,7 +962,9 @@ pub(super) fn plan(
             return Err(group_error(id, group));
         }
         check_av2_start(session, first)?;
+        let (runs, _) = entries.av2_runs(first, last);
         let stream = Av2StreamPlan {
+            evidence: Av2Evidence::select(session, runs, checkpoint)?,
             track,
             first,
             point,
@@ -1181,11 +1242,16 @@ pub(super) fn emit(
                         .diagnose(AnalyzerError::Container)?;
                     continue;
                 }
-                Some(Av2Plan::File(entries)) => {
+                Some(Av2Plan::File { entries, evidence }) => {
                     let (slot, offset, sample) = video_sample(session, frame.id)?;
                     let entry = entries.get(&slot).ok_or_else(missing)?;
-                    mux.write_av2_file_sample(entry, session.mp4_config(frame.id), offset, sample)
-                        .diagnose(AnalyzerError::Container)?;
+                    mux.write_av2_file_sample(
+                        entry,
+                        evidence.config(session, frame.id),
+                        offset,
+                        sample,
+                    )
+                    .diagnose(AnalyzerError::Container)?;
                     continue;
                 }
                 _ => &mut video,

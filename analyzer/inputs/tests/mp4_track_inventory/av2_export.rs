@@ -1175,6 +1175,58 @@ fn sparse_monochrome_x1_does_not_receive_x0_pixel_properties() {
 }
 
 #[test]
+fn av2_clip_selects_a_file_history_for_distinct_single_x_keys() {
+    let (key, _) = x1_key_and_delta();
+    for (a, b) in [
+        (&IVF[46..286], key.as_slice()),
+        (key.as_slice(), &IVF[46..286]),
+    ] {
+        for switched in [false, true] {
+            let s = layered_file_with(
+                layered_entry(None, false, None),
+                &[a, a, b],
+                &[1, 2, 3],
+                |stbl| {
+                    if switched {
+                        stbl.stsd.entries.push(layered_entry(None, false, None));
+                        third_in_new_description(stbl);
+                    }
+                },
+            );
+            let ids = sample_ids(&s);
+            assert_eq!(ids.len(), 3);
+            assert!(ids.iter().all(|&id| s.mp4_config(id).is_some()));
+            let clip = remux_all_layers(&s);
+            let first = s.frame(ids[2]).unwrap().index;
+            // With the earlier key removed the new file binds its direct
+            // properties to the first remaining X, even for one stsd slot.
+            let range = ExportRange {
+                start_frame: first,
+                end_frame: first,
+                snap_to_gop_idr: true,
+            };
+            assert_eq!(s.export_plan(range).unwrap().first_picture, Some(ids[2]));
+            let bytes = export_sample_bytes(&s, range).unwrap();
+            let tail = Inputs::from_bytes("new-origin.mp4", bytes, None).unwrap();
+            let only = sample_ids(&tail);
+            assert_eq!(only.len(), 1);
+            let x = u8::from(b == key.as_slice());
+            assert_eq!(
+                tail.mp4_record(only[0]).unwrap().av2_direct_layer,
+                Some((x, 0))
+            );
+            let td = &IVF[44..46];
+            assert_eq!(annex_b(&tail), [td, b].concat());
+            if !switched {
+                let expected = [td, a, td, a, td, b].concat();
+                assert_eq!(annex_b(&s), expected);
+                assert_eq!(annex_b(&clip), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn file_activation_does_not_replace_the_physical_sample_entry() {
     for (a, b, typed_first) in [
         (&IVF[44..286], &TIP[..86], true),

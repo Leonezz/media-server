@@ -222,32 +222,35 @@ fn check_embedded_presentation(content: Option<&Av2ContentInterpretation>) -> Mp
 }
 
 pub(crate) fn transport_obu(obu: &Av2Obu, x: u8) -> Mp4AdapterResult<()> {
-    check_layers(obu, LayerScope::TextureStream(x))
+    check_layers(obu, x, LayerScope::TextureStream)
 }
 
 #[derive(Clone, Copy)]
 enum LayerScope {
     Single(Av2AlphaRole),
-    TextureStream(u8),
+    TextureStream,
 }
 
-pub(crate) fn single_layer(obu: &Av2Obu) -> Mp4AdapterResult<()> {
-    single_layer_for(obu, Av2AlphaRole::Colour)
+pub(crate) fn single_layer_sequence(
+    config: &Av2FrameConfig,
+    role: Av2AlphaRole,
+) -> Mp4AdapterResult<()> {
+    let sequence = config.sequence();
+    let x = sequence.header().xlayer_id();
+    let scope = LayerScope::Single(role);
+    check_layers(sequence, x, scope)?;
+    for (_, obu) in config.external_parameters() {
+        check_layers(obu, x, scope)?;
+    }
+    Ok(())
 }
 
-fn single_layer_for(obu: &Av2Obu, role: Av2AlphaRole) -> Mp4AdapterResult<()> {
-    check_layers(obu, LayerScope::Single(role))
-}
-
-fn check_layers(obu: &Av2Obu, scope: LayerScope) -> Mp4AdapterResult<()> {
+fn check_layers(obu: &Av2Obu, x: u8, scope: LayerScope) -> Mp4AdapterResult<()> {
     let single = matches!(scope, LayerScope::Single(_));
-    let x = match scope {
-        LayerScope::Single(_) => 0,
-        LayerScope::TextureStream(x) => x,
-    };
     let header = obu.header();
     let unsupported = || Mp4AdapterError::UnsupportedCodec("multilayer AV2 file track".into());
-    if (header.xlayer_id() != x && header.xlayer_id() != GLOBAL_XLAYER_ID)
+    if x == GLOBAL_XLAYER_ID
+        || (header.xlayer_id() != x && header.xlayer_id() != GLOBAL_XLAYER_ID)
         || single && header.mlayer_id() != 0
         || header.obu_type == Av2ObuType::Msdo
         || single && obu.sequence_header().is_some_and(|s| s.max_mlayer_id != 0)
@@ -267,7 +270,7 @@ fn check_layers(obu: &Av2Obu, scope: LayerScope) -> Mp4AdapterResult<()> {
             }
 
             let required = match scope {
-                LayerScope::TextureStream(_) | LayerScope::Single(Av2AlphaRole::Colour) => {
+                LayerScope::TextureStream | LayerScope::Single(Av2AlphaRole::Colour) => {
                     (Av2LcrLayerType::Texture, None)
                 }
                 LayerScope::Single(Av2AlphaRole::Auxiliary) => {
@@ -593,25 +596,26 @@ pub(crate) fn external_content(
 pub(crate) fn validate_transport_description(
     config: &Av2CodecConfiguration,
 ) -> Mp4AdapterResult<()> {
-    validate_sequence_bank(config)?;
-    // au2C has limits only. In av2C the SH comes after declarations
-    // such as global OPS, so resolve X before checking the whole bank.
-    if let Some(sequence) = config.obus().iter().find(|o| o.sequence_header().is_some()) {
-        for obu in config.obus() {
-            transport_obu(obu, sequence.header().xlayer_id())?;
-        }
-    }
-    Ok(())
+    validate_layer_bank(config, LayerScope::TextureStream)
 }
 
 pub(crate) fn validate_description(
     config: &Av2CodecConfiguration,
     role: Av2AlphaRole,
 ) -> Mp4AdapterResult<()> {
-    for obu in config.obus() {
-        single_layer_for(obu, role)?;
+    validate_layer_bank(config, LayerScope::Single(role))
+}
+
+fn validate_layer_bank(config: &Av2CodecConfiguration, scope: LayerScope) -> Mp4AdapterResult<()> {
+    validate_sequence_bank(config)?;
+    // au2C has limits only. In av2C the SH comes after declarations
+    // such as global OPS, so resolve X before checking the whole bank.
+    if let Some(sequence) = config.obus().iter().find(|o| o.sequence_header().is_some()) {
+        for obu in config.obus() {
+            check_layers(obu, sequence.header().xlayer_id(), scope)?;
+        }
     }
-    validate_sequence_bank(config)
+    Ok(())
 }
 
 pub(crate) fn validate_sequence_bank(config: &Av2CodecConfiguration) -> Mp4AdapterResult<()> {
@@ -901,16 +905,13 @@ fn assemble_for(
     offset: usize,
     role: Av2AlphaRole,
 ) -> Mp4AdapterResult<Av2TemporalUnit> {
-    for obu in sample.obus() {
-        single_layer_for(obu, role)?;
-    }
     let unit = assembler.assemble_external_unit(offset, sample.into_obus())?;
     single_layer_config(&unit, pixi, role)?;
     Ok(unit)
 }
 
-/// The paired-plane mapping admits only X0/M0. File inspection uses this
-/// same check when projecting an already assembled single-layer unit.
+/// Each paired plane has its own fixed extended layer and only M0.
+/// File inspection uses the same check for a single-layer projection.
 pub(crate) fn single_layer_config<'a>(
     unit: &'a Av2TemporalUnit,
     pixi: Option<&Av2PixelInformationBox>,
@@ -919,10 +920,19 @@ pub(crate) fn single_layer_config<'a>(
     let config = active(unit)?;
     // An av02 sample can have no sequence header of its own and
     // consist entirely of M0 even in a layered sequence.
-    single_layer_for(config.sequence(), role)?;
+    single_layer_sequence(config, role)?;
+    let x = config.sequence().header().xlayer_id();
+    if unit.waiting_xlayers() != 0 {
+        return Err(Mp4AdapterError::UnsupportedCodec(
+            "AV2 single-layer mapping cannot skip waiting layers".into(),
+        ));
+    }
+    for record in unit.obus() {
+        check_layers(&record.obu, x, LayerScope::Single(role))?;
+    }
     check_channels(pixi, role)?;
     if let Some(pixi) = pixi {
-        pixi.validate_direct(unit, (0, 0))?;
+        pixi.validate_direct(unit, (x, 0))?;
     }
     Ok(config)
 }
@@ -937,7 +947,7 @@ pub fn validate_av2_paired_plane(
     role: Av2AlphaRole,
 ) -> Mp4AdapterResult<Option<(u32, u32)>> {
     let config = single_layer_config(unit, pixi, role)?;
-    single_layer_for(config.sequence(), role)?;
+    let x = config.sequence().header().xlayer_id();
     if role == Av2AlphaRole::Auxiliary
         && config.syntax().prefix.chroma_format_idc != Av2ChromaFormat::Monochrome
     {
@@ -954,7 +964,8 @@ pub fn validate_av2_paired_plane(
     let discarded = unit.decode_step() == codec_av2::assembly::Av2DecodeStep::DiscardLeading;
     let mut output = None;
     for frame in unit.frames() {
-        if frame.header().xlayer_id() != 0
+        if frame.header().xlayer_id() != x
+            || frame.stream_id() != x
             || frame.header().mlayer_id() != 0
             || (!discarded && frame.info().missing_reference_history())
         {
@@ -971,7 +982,7 @@ pub fn validate_av2_paired_plane(
         }
         if let Some(layers) = frame.layer_selection() {
             for source in layers.local().into_iter().chain(layers.global()) {
-                single_layer_for(source.obu(), role)?;
+                check_layers(source.obu(), x, LayerScope::Single(role))?;
             }
         }
         if !discarded && frame.output() != Av2Output::NotOutput {

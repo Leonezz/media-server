@@ -53,11 +53,34 @@ pub struct Av2AnnexBExtractor {
 // active. Once a declaration or sample exceeds the transport contract,
 // keep the complete file path for the remainder of this extraction.
 enum Transport {
-    TextureStream,
+    Unbound,
+    Bound(u8),
     // Each reader shares its immutable bank. Compare a large external
     // declaration by value only across changes, by identity otherwise.
     Compared(Av2FrameConfig, Av2FrameConfig),
     FileOnly,
+}
+
+impl Transport {
+    // A file-only TU or a switch between two individually valid streams
+    // makes the entire prefix unsuitable for later single-stream calls.
+    fn advance(&self, unit: &Av2TemporalUnit) -> Mp4AdapterResult<Option<Self>> {
+        let prior = match self {
+            Self::FileOnly => return Ok(None),
+            Self::Unbound => None,
+            Self::Bound(x) => Some(*x),
+            Self::Compared(config, _) => Some(config.sequence().header().xlayer_id()),
+        };
+        let x = av2::av2_transport_config(unit)?
+            .sequence()
+            .header()
+            .xlayer_id();
+        match prior {
+            None => Ok(Some(Self::Bound(x))),
+            Some(previous) if previous == x => Ok(None),
+            Some(_) => Err(Mp4AdapterError::VideoConfigurationChanged),
+        }
+    }
 }
 
 impl fmt::Debug for Av2AnnexBExtractor {
@@ -121,7 +144,7 @@ impl Av2AnnexBExtractor {
         };
         layers::check_entry(&config, pixi.as_ref())?;
         let transport = if av2::validate_transport_description(&config).is_ok() {
-            Transport::TextureStream
+            Transport::Unbound
         } else {
             Transport::FileOnly
         };
@@ -223,9 +246,12 @@ impl Av2AnnexBExtractor {
 
         let mut binding = self.direct;
         let direct = binding.for_file(&input, self.has_direct_properties())?;
-        let mut transport = None;
+        let mut transport = match self.transport.advance(&input) {
+            Ok(next) => next,
+            Err(_) if expected.is_none() => Some(Transport::FileOnly),
+            Err(error) => return Err(error),
+        };
         let input = if let Some(expected) = expected {
-            av2::av2_transport_config(&input)?;
             let input = av2::apply_content(input, self.content, self.has_nclx)?;
             let selected = av2::active(&input)?;
             let unchanged = matches!(&self.transport, Transport::Compared(prior, declared)
@@ -270,11 +296,6 @@ impl Av2AnnexBExtractor {
         self.direct = binding;
         if let Some(transport) = transport {
             self.transport = transport;
-        } else if expected.is_none()
-            && !matches!(self.transport, Transport::FileOnly)
-            && av2::av2_transport_config(&input).is_err()
-        {
-            self.transport = Transport::FileOnly;
         }
         self.source = source;
         self.elementary = elementary;

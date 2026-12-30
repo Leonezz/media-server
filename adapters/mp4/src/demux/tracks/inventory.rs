@@ -264,9 +264,6 @@ impl SampleInterpreter {
             return Ok((unit, Av2SampleProjection::File));
         };
         let project = || {
-            for record in unit.obus() {
-                crate::av2::single_layer(&record.obu)?;
-            }
             crate::av2::single_layer_config(&unit, pixi.as_ref(), Av2AlphaRole::Colour)?;
             crate::av2::resolved_content(&unit, *content, *has_nclx)
         };
