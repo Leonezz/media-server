@@ -3,6 +3,7 @@ use super::*;
 use wire_codec::WireEncode;
 
 mod dci;
+mod profile;
 mod still;
 
 fn field_au(frame_only: bool) -> Vec<VvcNalUnit> {

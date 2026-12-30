@@ -17,7 +17,7 @@ pub(super) fn sample(change: impl FnOnce(&mut Vec<u8>)) -> Vec<VvcNalUnit> {
     nals
 }
 
-fn check_slice(nals: &[VvcNalUnit], index: usize) -> VvcCodecError {
+pub(super) fn check_slice(nals: &[VvcNalUnit], index: usize) -> VvcCodecError {
     let config = VvcConfig::try_from_active_parameter_sets(&nals[..3]).unwrap();
     let ctx = VvcSliceContext {
         config: &config,
@@ -206,8 +206,8 @@ fn gci_checks_the_bound_grid_and_distinguishes_a_standalone_ph() {
 
 #[test]
 fn sps_gci_does_not_follow_a_borrowed_sps_or_an_excluded_sublayer() {
-    let nals = sample(|s| s[6] |= 0x40);
-    let seq = VvcSequenceHeader::inspect_bytes(nals[0].payload().clone())
+    let sps = constrained(&two_slices()[0], |s| s[6] |= 0x40);
+    let seq = VvcSequenceHeader::inspect_bytes(sps.payload().clone())
         .parsed
         .unwrap();
     let g = super::super::constraints::BoundConstraints::new(&seq, None);
@@ -764,7 +764,7 @@ fn gci_multilayer_applies_each_temporal_cutoff_and_the_refresh_exception() {
             .parsed
             .unwrap()
     };
-    let bound = BoundConstraints::new(&seq(sample(|_| {})), None);
+    let bound = BoundConstraints::new(&seq(two_slices()), None);
     for limit in [2, 0] {
         let mut data = video::EXPLICIT.to_vec();
         if limit == 0 {

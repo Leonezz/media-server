@@ -2,7 +2,7 @@
 //! limit the number of pictures in the operation point, not slice count.
 use super::{dci::capability, *};
 
-fn signal(s: &mut [u8], profile: u8) {
+pub(super) fn signal(s: &mut [u8], profile: u8) {
     s[2] = (profile << 1) | (s[2] & 1);
 }
 

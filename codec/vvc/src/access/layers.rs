@@ -232,9 +232,7 @@ impl VvcVideoParameters {
             if let Some(n) = ols.sublayers[index] {
                 let ptl = &self.profiles[usize::from(ols.vps_ols_ptl_idx)].profile_tier_level;
                 if let Some(dpb) = ols.dpb {
-                    if let Some(g) = ptl.known_constraints() {
-                        multilayer_limits.include(n, g);
-                    }
+                    multilayer_limits.include(n, ptl);
                     width = width.min(dpb.vps_ols_dpb_pic_width);
                     height = height.min(dpb.vps_ols_dpb_pic_height);
                     chroma = chroma.min(dpb.vps_ols_dpb_chroma_format as u8);

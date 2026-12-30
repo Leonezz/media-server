@@ -1,4 +1,4 @@
-//! H.266 §§7.4.4.1–2. Check each actual picture against all OLSs
+//! H.266 §§7.4.4.1–2 and A.3. Check each actual picture against all OLSs
 //! retaining it. The source splitter needs no additional PPS or slice
 //! parsing. Full PPS and slice checks follow on the selected path.
 use super::{
@@ -7,7 +7,9 @@ use super::{
 };
 use crate::{
     VvcCodecError, VvcCodecResult, VvcGeneralConstraints, VvcNaluHeader, VvcNaluType,
-    VvcProfileTierLevel, params::MAX_TEMPORAL_ID,
+    VvcProfileTierLevel,
+    params::MAX_TEMPORAL_ID,
+    profile::{ProfileFormat, ProfileMode},
 };
 use std::sync::Arc;
 pub(super) mod dci;
@@ -23,30 +25,35 @@ macro_rules! tools {
     ) => {
         const NAMES: &[&str] = &[$(stringify!($flag),)* $(stringify!($extra),)* $(stringify!($grid),)*];
 
+        // Annex A.3 also constrains some of these tools, even in the
+        // absence of GCI. Both checks use exactly the same enabled bits.
+        #[allow(non_camel_case_types)]
+        #[repr(u8)]
+        enum Tool { $($flag,)* $($extra,)* $($grid,)* }
+
+        impl Tool {
+            const fn bit(self, enabled: bool) -> u64 {
+                (enabled as u64) << self as u8
+            }
+        }
+
+        const _: () = assert!(NAMES.len() <= u64::BITS as usize);
+        const PALETTE: u64 = Tool::gci_no_palette_constraint_flag.bit(true);
+        const RANGE_TOOLS: u64 = 0 $(| Tool::$extra.bit(true))*;
+
         fn enabled($s: &VvcSequenceHeader, picture: Option<&VvcPictureParameters>) -> u64 {
             let $p = &$s.prefix;
-            mask([
-                $($used,)*
-                $($s.range_extension.as_ref().is_some_and(|$x| $extended),)*
-                $(picture.is_some_and(|$pps| $partition),)*
-            ])
+            0 $(| Tool::$flag.bit($used))*
+                $(| Tool::$extra.bit($s.range_extension.as_ref().is_some_and(|$x| $extended)))*
+                $(| Tool::$grid.bit(picture.is_some_and(|$pps| $partition)))*
         }
 
         fn prohibited(g: &VvcGeneralConstraints) -> u64 {
-            mask([
-                $(g.$flag,)*
-                $(g.additional.as_ref().is_some_and(|a| a.$extra),)*
-                $(g.$grid,)*
-            ])
+            0 $(| Tool::$flag.bit(g.$flag))*
+                $(| Tool::$extra.bit(g.additional.as_ref().is_some_and(|a| a.$extra)))*
+                $(| Tool::$grid.bit(g.$grid))*
         }
     };
-}
-
-fn mask(bits: [bool; NAMES.len()]) -> u64 {
-    const { assert!(NAMES.len() <= u64::BITS as usize) }
-    bits.into_iter()
-        .rev()
-        .fold(0, |v, bit| (v << 1) | u64::from(bit))
 }
 
 tools! {
@@ -135,7 +142,7 @@ impl PictureLimit {
         let Some(ptl) = profile else {
             return Self::Unlimited;
         };
-        if ptl.is_still_picture() {
+        if matches!(ptl.profile(), Some((_, ProfileMode::Still))) {
             Self::Still
         } else if ptl
             .known_constraints()
@@ -157,6 +164,7 @@ pub(super) struct Constraints {
     no_mixed: bool,
     no_partial_irap: bool,
     all_rap: bool,
+    intra_profile: bool,
     embedded: bool,
     pub one_slice: bool,
     pub intra_only: bool,
@@ -188,6 +196,7 @@ impl Constraints {
             independent: g.gci_all_layers_independent_constraint_flag,
             no_mixed: g.gci_no_mixed_nalu_types_in_pic_constraint_flag,
             no_partial_irap: false,
+            intra_profile: false,
             all_rap: g
                 .additional
                 .as_ref()
@@ -207,6 +216,7 @@ impl Constraints {
         self.no_mixed |= other.no_mixed;
         self.no_partial_irap |= other.no_partial_irap;
         self.all_rap |= other.all_rap;
+        self.intra_profile |= other.intra_profile;
         self.embedded |= other.embedded;
         self.one_slice |= other.one_slice;
         self.intra_only |= other.intra_only;
@@ -218,8 +228,12 @@ impl Constraints {
             self.violation = Some("gci_all_layers_independent_constraint_flag");
         } else if self.no_mixed && mixed {
             self.violation = Some("gci_no_mixed_nalu_types_in_pic_constraint_flag");
-        } else if self.all_rap && immediate == Some(false) {
-            self.violation = Some("gci_all_rap_pictures_constraint_flag");
+        } else if immediate == Some(false) {
+            if self.all_rap {
+                self.violation = Some("gci_all_rap_pictures_constraint_flag");
+            } else if self.intra_profile {
+                self.violation = Some("Intra profile requires an IRAP or immediate GDR picture");
+            }
         }
         self
     }
@@ -270,17 +284,42 @@ struct Limits {
     chroma: u8,
     ctu: u8,
     slice: Constraints,
+    // Keep the Annex A constraints separate so failures do not name
+    // GCI fields that are absent or satisfy the signalled limits.
+    profile_depth: u8,
+    simple_chroma: bool,
+    no_range_tools: bool,
+    single_layer_sps: bool,
 }
 
 impl Limits {
-    fn new(g: &VvcGeneralConstraints) -> Self {
-        Self {
-            prohibited: prohibited(g),
-            depth: g.gci_sixteen_minus_max_bitdepth_constraint_idc,
-            chroma: g.gci_three_minus_max_chroma_format_constraint_idc,
-            ctu: g.gci_three_minus_max_log2_ctu_size_constraint_idc,
-            slice: Constraints::new(g),
+    fn for_profile(ptl: &VvcProfileTierLevel) -> Option<Self> {
+        let (format, mode) = ptl.profile()?;
+        Some(Self::new(format, mode, ptl.constraints.as_ref()))
+    }
+
+    fn new(format: ProfileFormat, mode: ProfileMode, gci: Option<&VvcGeneralConstraints>) -> Self {
+        use ProfileFormat::*;
+        let mut limits = Self::default();
+        if let Some(g) = gci {
+            limits.prohibited = prohibited(g);
+            limits.depth = g.gci_sixteen_minus_max_bitdepth_constraint_idc;
+            limits.chroma = g.gci_three_minus_max_chroma_format_constraint_idc;
+            limits.ctu = g.gci_three_minus_max_log2_ctu_size_constraint_idc;
+            limits.slice = Constraints::new(g);
         }
+        // §§A.3.1–5, Table A.1. The multilayer flag here belongs
+        // to each referenced SPS, not to the VPS or DCI candidate.
+        limits.single_layer_sps = mode != ProfileMode::Multilayer;
+        limits.profile_depth = match format {
+            Main10 | Main10_444 => 16 - 10,
+            Main12 | Main12_444 => 16 - 12,
+            Main16_444 => 0,
+        };
+        limits.simple_chroma = matches!(format, Main10 | Main12);
+        limits.no_range_tools = format == Main12;
+        limits.slice.intra_profile = mode == ProfileMode::Intra;
+        limits
     }
 
     fn combine(&mut self, other: Self) {
@@ -289,25 +328,69 @@ impl Limits {
         self.chroma = self.chroma.max(other.chroma);
         self.ctu = self.ctu.max(other.ctu);
         self.slice.combine(other.slice);
+        self.profile_depth = self.profile_depth.max(other.profile_depth);
+        self.simple_chroma |= other.simple_chroma;
+        self.no_range_tools |= other.no_range_tools;
+        self.single_layer_sps |= other.single_layer_sps;
     }
 }
 
 // §C.6 steps 2–4. Index zero covers immediate refresh even when the
 // layer has no ordinary sublayers. Index t+1 covers ordinary TID t.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
-pub(super) struct MultiLayerLimits(Option<Box<[Limits; MAX_TEMPORAL_ID as usize + 2]>>);
+pub(super) struct MultiLayerLimits(Scope);
+
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    None,
+    // A shared profile with no GCI needs only the union of its
+    // temporal cutoffs, even when it applies to several OLSs.
+    Profile(ProfileFormat, ProfileMode, u8),
+    Indexed(Box<[Limits; MAX_TEMPORAL_ID as usize + 2]>),
+}
 
 impl MultiLayerLimits {
-    pub fn include(&mut self, sublayers: u8, g: &VvcGeneralConstraints) {
-        let limits = Limits::new(g);
-        let slots = self.0.get_or_insert_with(Box::default);
-        for slot in slots.iter_mut().take(usize::from(sublayers) + 1) {
-            slot.combine(limits);
+    pub fn include(&mut self, sublayers: u8, ptl: &VvcProfileTierLevel) {
+        let Some((format, mode)) = ptl.profile() else {
+            return;
+        };
+        let gci = ptl.constraints.as_ref();
+        let include = |slots: &mut [Limits]| {
+            let limits = Limits::new(format, mode, gci);
+            for slot in slots.iter_mut().take(usize::from(sublayers) + 1) {
+                slot.combine(limits);
+            }
+        };
+        match &mut self.0 {
+            Scope::None if gci.is_none() => {
+                self.0 = Scope::Profile(format, mode, sublayers);
+            }
+            Scope::Profile(f, m, n) if gci.is_none() && (*f, *m) == (format, mode) => {
+                *n = (*n).max(sublayers);
+            }
+            Scope::Indexed(slots) => include(slots.as_mut()),
+            _ => {
+                let mut slots = Box::new(std::array::from_fn(|i| self.get(i).unwrap_or_default()));
+                include(slots.as_mut());
+                self.0 = Scope::Indexed(slots);
+            }
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<Limits> {
+        match &self.0 {
+            Scope::Profile(f, m, n) if index <= usize::from(*n) => Some(Limits::new(*f, *m, None)),
+            Scope::Indexed(slots) => slots.get(index).copied(),
+            _ => None,
         }
     }
 
     pub fn retained_bytes(&self) -> usize {
-        self.0.as_deref().map_or(0, size_of_val)
+        match &self.0 {
+            Scope::Indexed(slots) => size_of_val(slots.as_ref()),
+            _ => 0,
+        }
     }
 }
 
@@ -319,19 +402,19 @@ pub(super) struct BoundConstraints {
 
 impl BoundConstraints {
     pub fn new(s: &VvcSequenceHeader, pps: Option<&VvcPictureParameters>) -> Self {
-        let p = &s.prefix;
-        let own = p
+        let own = s
+            .prefix
             .profile_tier_level
-            .as_ref()
-            .and_then(|ptl| ptl.known_constraints());
+            .as_deref()
+            .and_then(Limits::for_profile);
         // A DCI may arrive after this SPS is first used, even in a
         // single-layer stream without a VPS or explicit SPS constraints.
         let mut bound = Self {
             single: Constraints::default(),
             evidence: dci::Evidence::bound(s, pps),
         };
-        if let Some(g) = own {
-            bound.single = bound.evidence.check(&Limits::new(g));
+        if let Some(limits) = own {
+            bound.single = bound.evidence.check(&limits);
         }
         bound
     }
@@ -348,11 +431,9 @@ impl BoundConstraints {
         } else {
             Constraints::default()
         };
-        if let Some(slots) = &rules.multilayer_limits.0 {
-            let index = if immediate { 0 } else { usize::from(tid) + 1 };
-            if let Some(limits) = slots.get(index) {
-                result.combine(self.evidence.check(limits));
-            }
+        let index = if immediate { 0 } else { usize::from(tid) + 1 };
+        if let Some(limits) = rules.multilayer_limits.get(index) {
+            result.combine(self.evidence.check(&limits));
         }
         result.no_partial_irap = mixed && rules.no_mixed_irap;
         result.for_picture(rules.all_independent, Some(immediate), mixed)
@@ -387,11 +468,13 @@ impl ExternalLimits {
             }
         }
         let dependent = video.prefix.vps_all_independent_layers_flag == Some(false);
-        if !video
-            .profiles
-            .iter()
-            .any(|p| p.profile_tier_level.known_constraints().is_some())
-        {
+        if !video.profiles.iter().any(|p| {
+            p.profile_tier_level.known_constraints().is_some()
+                || matches!(
+                    p.profile_tier_level.profile(),
+                    Some((_, ProfileMode::Intra))
+                )
+        }) {
             return Self {
                 no_mixed_irap,
                 dependent,
@@ -402,8 +485,8 @@ impl ExternalLimits {
             .map(|i| {
                 video
                     .profile_for_ols(i)
-                    .and_then(|p| p.known_constraints())
-                    .map(Constraints::new)
+                    .and_then(Limits::for_profile)
+                    .map(|limits| limits.slice)
                     .unwrap_or_default()
             })
             .collect();

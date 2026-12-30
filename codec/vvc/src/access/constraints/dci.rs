@@ -54,6 +54,7 @@ pub(in crate::access) struct Evidence {
     chroma: u8,
     ctu: u8,
     fields: bool,
+    sps_multilayer: bool,
     multilayer: bool,
     dependent: bool,
     mixed: bool,
@@ -77,6 +78,10 @@ impl Evidence {
             chroma: p.sps_chroma_format_idc as u8,
             ctu: p.sps_log2_ctu_size_minus5,
             fields: s.sps_field_seq_flag,
+            sps_multilayer: p
+                .profile_tier_level
+                .as_ref()
+                .is_some_and(|ptl| ptl.ptl_multilayer_enabled_flag),
             ..Self::default()
         }
     }
@@ -88,9 +93,21 @@ impl Evidence {
             Some("gci_three_minus_max_chroma_format_constraint_idc")
         } else if self.ctu + limits.ctu > 3 {
             Some("gci_three_minus_max_log2_ctu_size_constraint_idc")
-        } else {
+        } else if self.enabled & limits.prohibited != 0 {
             let conflicts = self.enabled & limits.prohibited;
-            NAMES.get(conflicts.trailing_zeros() as usize).copied()
+            Some(NAMES[conflicts.trailing_zeros() as usize])
+        } else if limits.single_layer_sps && self.sps_multilayer {
+            Some("profile excludes ptl_multilayer_enabled_flag in referenced SPS")
+        } else if self.depth_minus8 + limits.profile_depth > 8 {
+            Some("sps_bitdepth_minus8 exceeds profile limit")
+        } else if limits.simple_chroma && self.chroma > 1 {
+            Some("sps_chroma_format_idc exceeds profile limit")
+        } else if limits.simple_chroma && self.enabled & super::PALETTE != 0 {
+            Some("profile excludes sps_palette_enabled_flag")
+        } else if limits.no_range_tools && self.enabled & super::RANGE_TOOLS != 0 {
+            Some("profile excludes SPS range extension tools")
+        } else {
+            None
         };
         Constraints {
             violation,
@@ -128,6 +145,7 @@ impl Evidence {
             chroma: self.chroma.max(other.chroma),
             ctu: self.ctu.max(other.ctu),
             fields: self.fields || other.fields,
+            sps_multilayer: self.sps_multilayer || other.sps_multilayer,
             multilayer: self.multilayer || other.multilayer,
             dependent: self.dependent || other.dependent,
             mixed: self.mixed || other.mixed,
@@ -194,7 +212,7 @@ impl From<&VvcProfileTierLevel> for Candidate {
             picture_limit: PictureLimit::for_profile(Some(ptl)),
             fields: !ptl.ptl_frame_only_constraint_flag,
             multilayer: ptl.ptl_multilayer_enabled_flag,
-            limits: ptl.known_constraints().map(Limits::new).unwrap_or_default(),
+            limits: Limits::for_profile(ptl).unwrap_or_default(),
         }
     }
 }

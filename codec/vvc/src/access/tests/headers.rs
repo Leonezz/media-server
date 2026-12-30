@@ -454,19 +454,56 @@ fn rectangular_tile_deltas_preserve_the_signalled_order_and_reject_overlaps() {
     }
 }
 
+fn extended_sps(profile: u64, depth_minus8: u64, tools: u64) -> VvcNalUnit {
+    let source = &two_slices()[0];
+    header(SpsNut, |w| {
+        copy(w, source, 16..32);
+        w.write_bits(7, profile).unwrap();
+        copy(w, source, 39..97);
+        w.write_ue(depth_minus8).unwrap();
+        copy(w, source, 100..898);
+        w.write_bits(9, 0b1_1_0000000).unwrap();
+        w.write_bits(5, tools).unwrap();
+    })
+}
+
+#[test]
+fn profile_table_a1_distinguishes_extension_presence_from_enabled_tools() {
+    use crate::access::constraints::BoundConstraints;
+
+    let check = |profile, depth, tools| {
+        let payload = extended_sps(profile, depth, tools).payload().clone();
+        let recorded = VvcSequenceHeader::inspect_bytes(payload.clone());
+        let seq = VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(payload)).unwrap();
+        assert_eq!(recorded.parsed.unwrap(), seq);
+        BoundConstraints::new(&seq, None)
+            .single
+            .check_slice(IdrNLp, true, true)
+    };
+    for profile in [2, 10, 66] {
+        check(profile, 4, 0).unwrap();
+        for tool in [1, 2, 4, 8, 16] {
+            assert!(matches!(
+                check(profile, 4, tool),
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "profile excludes SPS range extension tools"
+                })
+            ));
+        }
+    }
+    for profile in [34, 42, 98] {
+        check(profile, 4, 31).unwrap();
+        assert!(check(profile, 5, 0).is_err());
+    }
+    for profile in [35, 43, 99] {
+        check(profile, 8, 31).unwrap();
+    }
+}
+
 #[test]
 fn range_extension_uses_the_bit_depth_and_controls_both_slice_fields() {
     let mut units = two_slices();
-    let extended = |depth| {
-        header(SpsNut, |w| {
-            copy(w, &units[0], 16..97);
-            w.write_ue(depth).unwrap();
-            copy(w, &units[0], 100..898);
-            w.write_bits(9, 0b1_1_0000000).unwrap();
-            w.write_bits(5, 0b11111).unwrap();
-        })
-    };
-    let bad = VvcSequenceHeader::inspect_bytes(extended(2).payload().clone());
+    let bad = VvcSequenceHeader::inspect_bytes(extended_sps(34, 2, 31).payload().clone());
     assert!(bad.parsed.is_err());
     assert_eq!(
         bad.tree
@@ -475,7 +512,7 @@ fn range_extension_uses_the_bit_depth_and_controls_both_slice_fields() {
             .status,
         NodeStatus::Invalid
     );
-    units[0] = extended(4);
+    units[0] = extended_sps(34, 4, 31);
     let sps = VvcSequenceHeader::inspect_bytes(units[0].payload().clone());
     assert!(
         sps.parsed
@@ -491,6 +528,15 @@ fn range_extension_uses_the_bit_depth_and_controls_both_slice_fields() {
             w.write_bits(4, 0b1111).unwrap();
             copy(w, unit, 24..26);
         });
+    }
+    for (profile, expected) in [
+        (1, "sps_bitdepth_minus8 exceeds profile limit"),
+        (2, "profile excludes SPS range extension tools"),
+    ] {
+        let mut invalid = units.clone();
+        invalid[0] = edited(&invalid[0], |s| s[2] = profile << 1);
+        assert!(matches!(VvcAccessUnit::try_new(None,invalid),
+            Err(VvcCodecError::InvalidPicture{ reason }) if reason==expected));
     }
     let au = VvcAccessUnit::try_new(None, units).unwrap();
     inspect(&au);

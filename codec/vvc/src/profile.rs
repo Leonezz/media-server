@@ -263,6 +263,25 @@ pub struct VvcProfileTierLevel {
     pub general_sub_profile_idc: Vec<u32>,
 }
 
+// Annex A.3. The declared profile, independent of profile sets which
+// a decoder at a particular tier and level must also be able to decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileFormat {
+    Main10,
+    Main10_444,
+    Main12,
+    Main12_444,
+    Main16_444,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProfileMode {
+    Video,
+    Multilayer,
+    Intra,
+    Still,
+}
+
 enum ProfileClass {
     Video(u64, u64),
     Still,
@@ -290,32 +309,54 @@ impl VvcProfileTierLevel {
     // §7.4.4.1. Retain the original GCI even on a reserved profile,
     // but do not enforce that OLS's constraints on another OLS.
     pub(crate) fn known_constraints(&self) -> Option<&VvcGeneralConstraints> {
-        self.constraints
-            .as_ref()
-            .filter(|_| !matches!(self.profile_class(), ProfileClass::Reserved))
+        self.profile().and(self.constraints.as_ref())
     }
 
-    pub(crate) fn is_still_picture(&self) -> bool {
-        matches!(self.profile_class(), ProfileClass::Still)
+    pub(crate) fn profile(&self) -> Option<(ProfileFormat, ProfileMode)> {
+        use ProfileFormat::*;
+        use ProfileMode::*;
+        Some(match self.general_profile_idc {
+            1 => (Main10, Video),
+            17 => (Main10, Multilayer),
+            65 => (Main10, Still),
+            33 => (Main10_444, Video),
+            49 => (Main10_444, Multilayer),
+            97 => (Main10_444, Still),
+            2 => (Main12, Video),
+            10 => (Main12, Intra),
+            66 => (Main12, Still),
+            34 => (Main12_444, Video),
+            42 => (Main12_444, Intra),
+            98 => (Main12_444, Still),
+            35 => (Main16_444, Video),
+            43 => (Main16_444, Intra),
+            99 => (Main16_444, Still),
+            _ => return None,
+        })
     }
 
     fn profile_class(&self) -> ProfileClass {
+        use ProfileFormat::*;
+        let Some((format, mode)) = self.profile() else {
+            return ProfileClass::Reserved;
+        };
+        if mode == ProfileMode::Still {
+            return ProfileClass::Still;
+        }
         // §§A.3, A.4.2. High tier doubles the bit rate factor only for
         // range extension profiles. Table A.2 and §A.4.1 g) still bound
         // the CPB by CpbNalFactor. Still-picture profiles have no
         // BrNalFactor in §A.4.2, so cannot supply a transport rate.
         let high_rate = if self.general_tier_flag { 2 } else { 1 };
-        match self.general_profile_idc {
-            1 | 17 => ProfileClass::Video(1_100, 1),
-            33 | 49 => ProfileClass::Video(2_750, 1),
-            2 => ProfileClass::Video(1_320, high_rate),
-            10 => ProfileClass::Video(2_640, high_rate),
-            34 => ProfileClass::Video(3_300, high_rate),
-            42 => ProfileClass::Video(6_600, high_rate),
-            35 => ProfileClass::Video(4_400, high_rate),
-            43 => ProfileClass::Video(8_800, high_rate),
-            65 | 66 | 97 | 98 | 99 => ProfileClass::Still,
-            _ => ProfileClass::Reserved,
+        match (format, mode == ProfileMode::Intra) {
+            (Main10, _) => ProfileClass::Video(1_100, 1),
+            (Main10_444, _) => ProfileClass::Video(2_750, 1),
+            (Main12, false) => ProfileClass::Video(1_320, high_rate),
+            (Main12, true) => ProfileClass::Video(2_640, high_rate),
+            (Main12_444, false) => ProfileClass::Video(3_300, high_rate),
+            (Main12_444, true) => ProfileClass::Video(6_600, high_rate),
+            (Main16_444, false) => ProfileClass::Video(4_400, high_rate),
+            (Main16_444, true) => ProfileClass::Video(8_800, high_rate),
         }
     }
 
