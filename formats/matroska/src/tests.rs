@@ -64,6 +64,10 @@ fn header_keeps_id_marker_size_sentinel_and_prefix_boundary() {
     // Element IDs include their marker. Reusing the shared VINT suffix as a
     // code would give the same element assignment to unrelated data sizes.
     let ids = ElementHeader::F.id.descriptor().semantics.values.unwrap();
+    let element = r.tree.find_by_path("element_id").unwrap();
+    assert_eq!(element.value, SyntaxValue::UInt(expected.id.into()));
+    assert_eq!(element.value_info().unwrap().label, "Segment");
+    assert_eq!(element.span.byte_range(), 0..4);
     assert_eq!(ids.lookup(u64::from(expected.id)).unwrap().label, "Segment");
     assert_eq!(ids.lookup(0x80).unwrap().label, "ChapterDisplay");
     assert_eq!(ids.lookup(0x4282).unwrap().label, "DocType");
@@ -102,6 +106,16 @@ fn header_keeps_id_marker_size_sentinel_and_prefix_boundary() {
         let inspected = report.parsed.unwrap_err();
         assert_eq!(plain.to_string(), inspected.to_string());
         assert_eq!(reader.into_inner(), left);
+        if end < 4 {
+            assert!(
+                report
+                    .tree
+                    .find_by_path("element_id")
+                    .unwrap()
+                    .value_info()
+                    .is_none()
+            );
+        }
         assert!(
             report
                 .tree
@@ -116,6 +130,18 @@ fn header_keeps_id_marker_size_sentinel_and_prefix_boundary() {
 
 #[test]
 fn canonical_ids_and_sizes_follow_their_own_rules() {
+    for (bytes, raw, label) in [
+        (&[0x80, 0x80][..], 0x80, Some("ChapterDisplay")),
+        (&[0x42, 0x82, 0x80], 0x4282, Some("DocType")),
+        (&[0x41, 0x42, 0x80], 0x4142, None),
+        (&[0xff], 0xff, Some("Reserved")),
+    ] {
+        let report = ElementHeader::inspect_slice(bytes);
+        let code = report.tree.find_by_path("element_id").unwrap();
+        assert_eq!(code.value, SyntaxValue::UInt(raw));
+        assert_eq!(code.value_info().map(|v| v.label), label);
+        assert_eq!(report.parsed.is_err(), raw == 0xff);
+    }
     for (data, id, len) in [
         (&[0x80, 0x80][..], 0x80, 0),
         (&[0x40, 0x7f, 0x40, 0x01], 0x407f, 1),

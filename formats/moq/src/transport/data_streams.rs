@@ -44,14 +44,16 @@ fn peek_type<C: ByteCursor>(cursor: &C) -> Option<(u64, usize)> {
 
 fn read_flags<C: ByteCursor, T>(
     cursor: &mut C,
-    width: usize,
+    (code, width): (u64, usize),
     field: FieldSpec,
     prefix: FieldSpec,
     read: impl for<'a> FnOnce(&mut C::MsbPrefix<'a>) -> MoqFormatResult<T>,
 ) -> MoqFormatResult<T> {
     cursor.msb_prefix::<MAX_VI64_BYTES, _, _, _, _>(field, |bits| {
         bits.bit_range(prefix, (width * 8 - 7) as u32)?;
-        read(bits)
+        let fields = read(bits)?;
+        bits.record_scope_uint(field, code);
+        Ok(fields)
     })
 }
 
@@ -351,7 +353,7 @@ impl WireInspect for UniStreamHeader {
 
         let s = &SubgroupHeader::F;
         let (first_object, default_priority, marker, end_of_group_on_fin, mode, has_properties) =
-            read_flags(cursor, width, f.stream_type, s.vi64_prefix, |bits| {
+            read_flags(cursor, (raw, width), f.stream_type, s.vi64_prefix, |bits| {
                 Ok((
                     bits.bit(s.first_object)?,
                     bits.bit(s.default_priority)?,
@@ -1183,14 +1185,14 @@ impl ObjectDatagram {
         let f = &Self::F;
         let start = cursor.remaining();
         checked_object_len(0, start as u64)?;
-        let Some((_, width)) =
+        let Some(flags) =
             peek_type(cursor).filter(|(value, _)| Self::validate_flags(*value).is_ok())
         else {
             let raw = read_vi64_cursor(cursor, f.flags, "datagram.flags")?;
             return Err(cursor.field_error(f.flags, MoqFormatError::InvalidStreamHeader(raw)));
         };
         let (status_mode, default_priority, zero_object_id, end_of_group, has_properties) =
-            read_flags(cursor, width, f.flags, f.vi64_prefix, |bits| {
+            read_flags(cursor, flags, f.flags, f.vi64_prefix, |bits| {
                 bits.bit(f.reserved_high)?;
                 let status_mode = bits.bit(f.status_mode)?;
                 bits.bit(f.reserved_low)?;

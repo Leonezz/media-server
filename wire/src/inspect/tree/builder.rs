@@ -155,6 +155,25 @@ impl SyntaxTreeBuilder {
         }
     }
 
+    pub(in crate::inspect) fn record_scope_uint(&mut self, field: FieldSpec, value: u64) {
+        if self.omitted {
+            return;
+        }
+        let Some(id) = self.current_parent() else {
+            return;
+        };
+        // A folded, empty or nested scope must never write into an ancestor
+        // or into a previous occurrence of the same field.
+        if self.tree.nodes.len() <= id.index() + 1 {
+            return;
+        }
+        let scope = &mut self.tree.nodes[id.index()];
+        if std::ptr::eq(scope.desc, field.descriptor()) && matches!(scope.value, SyntaxValue::Group)
+        {
+            scope.value = SyntaxValue::UInt(value);
+        }
+    }
+
     pub(in crate::inspect) fn select_fields_since(
         &mut self,
         first: NodeId,

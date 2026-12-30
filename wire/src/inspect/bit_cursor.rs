@@ -180,6 +180,12 @@ pub trait BitCursor: BitRead {
         f(self)
     }
 
+    /// Retain a complete unsigned code on the field whose bits were just
+    /// decoded as children. Call after the final read and before validating
+    /// the whole code. This consumes no bits and creates no extra node.
+    #[inline(always)]
+    fn record_scope_uint(&mut self, _field: FieldSpec, _value: u64) {}
+
     /// Emit a zero-bit computed metadata node when inspecting; completely elided on hot paths.
     #[inline(always)]
     fn computed<F>(&mut self, _spec: ComputedSpec, _f: F)
