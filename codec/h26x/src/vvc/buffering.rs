@@ -218,6 +218,15 @@ fn count(c: &mut impl BitCursor, field: FieldSpec, max: u64) -> WireCodecResult<
 }
 
 impl VvcBufferingPeriod {
+    /// H.266 §D.3.2 signals NAL delay and offset together for every
+    /// schedule. One coded entry recovers bp_nal_hrd_params_present_flag.
+    pub fn nal_hrd_params_present(&self) -> bool {
+        self.sublayers
+            .first()
+            .and_then(|row| row.first())
+            .is_some_and(|entry| entry.bp_nal_initial_cpb_removal_delay.is_some())
+    }
+
     /// TemporalId corresponding to `sublayers[0]`.
     pub fn first_sublayer(&self) -> u8 {
         if self.sublayers.len() == 1 {

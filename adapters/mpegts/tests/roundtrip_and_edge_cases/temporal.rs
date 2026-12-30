@@ -67,8 +67,8 @@ fn body(unit: &VvcAccessUnit) -> Vec<u8> {
     bytes
 }
 
-fn pictures() -> Vec<Vec<u8>> {
-    let input = VvcAnnexB::decode_exact(VVENC).unwrap();
+fn assemble_pictures(bytes: &[u8]) -> Vec<VvcAccessUnit> {
+    let input = VvcAnnexB::decode_exact(bytes).unwrap();
     let mut assembler = VvcAccessUnitAssembler::default();
     let mut units: Vec<_> = input
         .units()
@@ -76,6 +76,11 @@ fn pictures() -> Vec<Vec<u8>> {
         .filter_map(|n| assembler.push(n.nal.clone(), ()).unwrap())
         .collect();
     units.extend(assembler.finish().unwrap());
+    units
+}
+
+fn pictures() -> Vec<Vec<u8>> {
+    let units = assemble_pictures(VVENC);
     assert_eq!(
         units
             .iter()
@@ -94,6 +99,124 @@ fn send(p: u16, cc: &mut u8, base: u64, i: usize, bytes: &[u8]) -> Vec<u8> {
         Some(base + i as u64 * STEP),
         bytes,
     )
+}
+
+#[test]
+fn hrd_management_on_a_subset_covers_the_base_and_reuses_its_buffering_period() {
+    use mpegts_formats::{VvcClock, VvcTimingAndHrdDescriptor, VvcTimingInfo};
+    let streams = |split: bool, managed, clock| {
+        let mut streams = if split {
+            implicit_pair()
+        } else {
+            vec![stream(PID, stream_type::VVC)]
+        };
+        streams
+            .last_mut()
+            .unwrap()
+            .descriptors
+            .push(TsDescriptor::VvcTimingAndHrd(VvcTimingAndHrdDescriptor {
+                hrd_management_valid_flag: managed,
+                picture_and_timing_info: clock,
+            }));
+        start(streams)
+    };
+
+    let sample = include_bytes!("../../../../codec/vvc/tests/vtm-hrd-6.vvc");
+    let units = assemble_pictures(sample);
+    assert_eq!(units.len(), 6);
+    assert!(units.iter().all(VvcAccessUnit::has_nal_hrd_timing));
+
+    // First VTM IDR, independently decoded by VTM 24.0 with identical DPH.
+    // Keep the VCL HRD model and PT but remove the NAL schedule from
+    // all five SPS rows and its 32 initial-delay bits from the BP.
+    let mut vcl = sample[..612].to_vec();
+    vcl[226] = 18;
+    vcl[227] &= 0x7f;
+    vcl.drain(240..244);
+    vcl.splice(
+        135..201,
+        [
+            0x01, 0x81, 0xb8, 0x40, 0x00, 0x12, 0x4f, 0x80, 0x27, 0x14, 0x40, 0x00, 0x24, 0x9f,
+            0x00, 0x4e, 0x29, 0x00, 0x01, 0x24, 0xf8, 0x02, 0x71, 0x50, 0x00, 0x24, 0x9f, 0x00,
+            0x4e, 0x2c, 0x00, 0x12, 0x4f, 0x80, 0x27, 0x10, 0x80,
+        ],
+    );
+    let vcl = assemble_pictures(&vcl);
+    assert_eq!(vcl.len(), 1);
+    assert!(!vcl[0].has_nal_hrd_timing());
+    let mut no_pt = sample[..612].to_vec();
+    no_pt.drain(250..265);
+    let no_pt = assemble_pictures(&no_pt);
+    assert_eq!(no_pt.len(), 1);
+    assert!(!no_pt[0].has_nal_hrd_timing());
+
+    for split in [false, true] {
+        let mut raw = streams(split, true, None);
+        let mut cc = [0; 2];
+        for (i, (unit, poc)) in units.iter().zip([0, 4, 2, 1, 3, 5]).enumerate() {
+            let higher = split && unit.temporal_id() > 2;
+            raw.extend(pes(
+                if higher { HIGH } else { PID },
+                &mut cc[usize::from(higher)],
+                Some(BASE + (poc + 4) * STEP),
+                Some(BASE + i as u64 * STEP),
+                &body(unit),
+            ));
+        }
+        let frames = trace(&raw, 71, Default::default()).unwrap();
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+                .count(),
+            6
+        );
+
+        for (unit, has_pt) in [(&vcl[0], true), (&no_pt[0], false)] {
+            let packet = pes(PID, &mut 0, Some(BASE + 4 * STEP), Some(BASE), &body(unit));
+            let mut leak = streams(split, false, None);
+            leak.extend_from_slice(&packet);
+            let result = trace(&leak, 53, Default::default());
+            if has_pt {
+                result.unwrap();
+            } else {
+                // H.266 requires PT once a BP is active, even on the leak path.
+                assert!(
+                    matches!(result, Err(MpegTsAdapterError::UnsupportedVvc { pid: PID, reason }) if reason.contains("missing PT"))
+                );
+            }
+            let mut managed = streams(split, true, None);
+            managed.extend_from_slice(&packet);
+            let error = trace(&managed, 53, Default::default()).unwrap_err();
+            assert!(
+                matches!(error, MpegTsAdapterError::UnsupportedVvc { pid: PID, reason } if reason.contains("NAL HRD")),
+                "{error:?}"
+            );
+        }
+
+        // A higher representation includes every T0 AU, even before
+        // that subset's first PES and with no explicit temporal ranges.
+        for (managed, clock, bytes, reason) in [
+            (true, None, pictures().remove(0), "NAL HRD"),
+            (
+                false,
+                Some(VvcTimingInfo {
+                    clock: VvcClock::Khz90,
+                    num_units_in_tick: 1001.try_into().unwrap(),
+                }),
+                timed_vtm_picture(30_000, &[0x31]),
+                "time_scale",
+            ),
+        ] {
+            let mut raw = streams(split, managed, clock);
+            raw.extend(pes(PID, &mut 0, Some(BASE), Some(BASE), &bytes));
+            let error = trace(&raw, 53, Default::default()).unwrap_err();
+            assert!(
+                matches!(error, MpegTsAdapterError::UnsupportedVvc{pid:PID,reason:why} if why.contains(reason)),
+                "{error:?}"
+            );
+        }
+    }
 }
 
 fn collect(frames: &mut Vec<DemuxedFrame>) -> impl FnMut(DemuxTraceEvent<'_>) {

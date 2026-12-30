@@ -15,6 +15,7 @@ use wire_codec::WireCodecError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct Layout {
+    pub(super) nal_hrd: bool,
     pub(super) picture: VvcPictureTimingLayout,
     pub(super) decoding_unit: Option<VvcDecodingUnitLayout>,
 }
@@ -23,6 +24,7 @@ impl TryFrom<&VvcBufferingPeriod> for Layout {
     type Error = WireCodecError;
     fn try_from(bp: &VvcBufferingPeriod) -> Result<Self, Self::Error> {
         Ok(Self {
+            nal_hrd: bp.nal_hrd_params_present(),
             picture: VvcPictureTimingLayout::try_from(bp)?,
             decoding_unit: VvcDecodingUnitLayout::from_buffering_period(bp)?,
         })

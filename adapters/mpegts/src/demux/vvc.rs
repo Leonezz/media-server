@@ -1346,11 +1346,9 @@ impl VvcStream {
                 other => other.into(),
             })?;
         let declarations = &raw.pes[0].declarations;
-        let declaration = declarations
-            .iter()
-            .find(|stream| stream.elementary_pid == physical_pid)
-            .expect("unchanged temporal PID mapping");
-        e.check_declaration(&unit, declaration)?;
+        for declaration in declarations.iter() {
+            e.check_declaration(&unit, declaration, &mut self.observations)?;
+        }
         if let Some((payload, dci)) = dci {
             for member in declarations.iter() {
                 check_dci(member, dci)?;
@@ -1566,13 +1564,34 @@ fn check_dci(stream: &PmtStream, dci: &VvcDci) -> Result<()> {
 }
 
 impl Elementary {
-    fn check_declaration(&self, unit: &VvcAccessUnit, declaration: &PmtStream) -> Result<()> {
+    fn check_declaration(
+        &self,
+        unit: &VvcAccessUnit,
+        declaration: &PmtStream,
+        observations: &mut VvcTemporalObservations,
+    ) -> Result<()> {
         for descriptor in &declaration.descriptors {
             let video = match descriptor {
-                TsDescriptor::VvcVideo(video) => video,
+                TsDescriptor::VvcVideo(video) if declaration.elementary_pid == self.pid() => video,
                 TsDescriptor::VvcTimingAndHrd(hrd) => {
-                    if let Some(info) = hrd.picture_and_timing_info {
-                        self.check_timing(unit.config(), info)?;
+                    // H.222.0 §§2.1.162, 2.6.132 apply this descriptor to the
+                    // entire representation, including its lower sublayers.
+                    let check = if hrd.hrd_management_valid_flag && !unit.has_nal_hrd_timing() {
+                        Err(self.unsupported(
+                            "PMT requires in-band VVC NAL HRD buffering period and picture timing",
+                        ))
+                    } else if let Some(info) = hrd.picture_and_timing_info {
+                        self.check_timing(unit.config(), info)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(err) = check {
+                        observations
+                            .exclude_from_representation(
+                                declaration.elementary_pid,
+                                unit.temporal_id(),
+                            )
+                            .map_err(|_| err)?;
                     }
                     continue;
                 }

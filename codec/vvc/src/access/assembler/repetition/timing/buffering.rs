@@ -35,7 +35,7 @@ impl Layout {
     fn bp(bp: &VvcBufferingPeriod) -> Self {
         let first = &bp.sublayers[0][0];
         Self {
-            nal: first.bp_nal_initial_cpb_removal_delay.is_some(),
+            nal: bp.nal_hrd_params_present(),
             vcl: first.bp_vcl_initial_cpb_removal_delay.is_some(),
             du: bp.du_hrd.is_some(),
             schedules: bp.sublayers[0].len(),

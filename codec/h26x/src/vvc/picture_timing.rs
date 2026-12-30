@@ -43,7 +43,7 @@ impl TryFrom<&VvcBufferingPeriod> for VvcPictureTimingLayout {
             let first = bp.first_sublayer();
             let row = bp.sublayers.first().ok_or(INVALID)?;
             let entry = row.first().ok_or(INVALID)?;
-            let nal = entry.bp_nal_initial_cpb_removal_delay.is_some();
+            let nal = bp.nal_hrd_params_present();
             let vcl = entry.bp_vcl_initial_cpb_removal_delay.is_some();
             if bp.du_hrd.is_some()
                 || (!nal && !vcl)

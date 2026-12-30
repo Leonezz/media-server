@@ -404,6 +404,9 @@ struct Constraint {
     min: Option<u8>,
     max: Option<u8>,
     observed: u8,
+    // A representation contains every TemporalId through this ES's
+    // highest one. An incompatible AU bounds that highest ID strictly.
+    before: Option<u8>,
 }
 
 fn domains(constraints: &[Constraint]) -> Option<[u8; LAYER_COUNT]> {
@@ -428,6 +431,9 @@ fn domains(constraints: &[Constraint]) -> Option<[u8; LAYER_COUNT]> {
                 continue;
             }
             for last in first..=upper {
+                if rule.before.is_some_and(|bound| last >= bound) {
+                    break;
+                }
                 if rule.max.is_some_and(|max| max != last) {
                     continue;
                 }
@@ -523,10 +529,27 @@ pub struct VvcTemporalObservations {
     count: usize,
 }
 
+enum Observation {
+    OnPid,
+    AboveRepresentation,
+}
+
 impl VvcTemporalObservations {
     /// Validate one complete access unit and commit only on success. At most
     /// seven first sightings can narrow the domains between resets.
     pub fn observe(&mut self, pid: Pid, tid: u8) -> Result<()> {
+        self.refine(pid, tid, Observation::OnPid)
+    }
+
+    /// An AU incompatible with this ES's highest temporal sublayer
+    /// representation (§2.1.162) must lie strictly above it. With implicit
+    /// bounds, narrow the legal assignments without guessing sibling order.
+    /// A contradiction leaves all earlier observations unchanged.
+    pub fn exclude_from_representation(&mut self, pid: Pid, tid: u8) -> Result<()> {
+        self.refine(pid, tid, Observation::AboveRepresentation)
+    }
+
+    fn refine(&mut self, pid: Pid, tid: u8, observation: Observation) -> Result<()> {
         let Some(i) = self.pids[..self.count].iter().position(|&p| p == pid) else {
             return Err(invalid(
                 PmtStream::F.elementary_pid,
@@ -539,16 +562,30 @@ impl VvcTemporalObservations {
             value: u64::from(tid),
             reason: "access unit conflicts with the VVC program or earlier temporal assignments",
         };
-        if usize::from(tid) >= LAYER_COUNT || self.possible[i] & (1 << tid) == 0 {
+        if usize::from(tid) >= LAYER_COUNT {
             return Err(conflict());
         }
-        if self.rules[i].observed & (1 << tid) == 0 {
-            let mut candidate = self.rules;
-            candidate[i].observed |= 1 << tid;
-            let possible = domains(&candidate[..self.count]).ok_or_else(conflict)?;
-            self.rules = candidate;
-            self.possible = possible;
+        let mut candidate = self.rules;
+        match observation {
+            Observation::OnPid => {
+                if self.possible[i] & (1 << tid) == 0 {
+                    return Err(conflict());
+                }
+                if self.rules[i].observed & (1 << tid) != 0 {
+                    return Ok(());
+                }
+                candidate[i].observed |= 1 << tid;
+            }
+            Observation::AboveRepresentation => {
+                if self.possible[i] >> tid == 0 {
+                    return Ok(());
+                }
+                candidate[i].before = Some(tid);
+            }
         }
+        let possible = domains(&candidate[..self.count]).ok_or_else(conflict)?;
+        self.rules = candidate;
+        self.possible = possible;
         Ok(())
     }
 
@@ -556,6 +593,7 @@ impl VvcTemporalObservations {
     pub fn reset(&mut self) {
         for rule in &mut self.rules[..self.count] {
             rule.observed = 0;
+            rule.before = None;
         }
         self.possible = self.initial;
     }

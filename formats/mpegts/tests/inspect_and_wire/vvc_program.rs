@@ -488,6 +488,19 @@ fn joint_sibling_observations_match_independent_enumeration_of_boundary_pairs() 
         (0x34, &subset(8, 5)),
     ]));
     let initial = pmt.vvc_programs().unwrap()[0].temporal_observations();
+    let mut narrowed = initial.clone();
+    assert!(narrowed.exclude_from_representation(pid(0x103), 2).is_err());
+    assert!(narrowed.exclude_from_representation(pid(0x100), 7).is_err());
+    assert_eq!(narrowed, initial);
+    narrowed.exclude_from_representation(pid(0x100), 2).unwrap();
+    let fixed = narrowed.clone();
+    assert!(narrowed.observe(pid(0x102), 1).is_err());
+    assert_eq!(narrowed, fixed);
+    narrowed.observe(pid(0x100), 1).unwrap();
+    narrowed.observe(pid(0x102), 2).unwrap();
+    narrowed.reset();
+    assert_eq!(narrowed, initial);
+
     let mut assignments = Vec::new();
     for base_end in 0..=4 {
         for middle_end in base_end + 1..=5 {
@@ -515,6 +528,31 @@ fn joint_sibling_observations_match_independent_enumeration_of_boundary_pairs() 
                     accepted, allowed,
                     "PID order TIDs {first}, {second}, {third}"
                 );
+                if !accepted {
+                    continue;
+                }
+                for limit in 0..=6 {
+                    // A descriptor on one sibling can exclude a picture on
+                    // the other only if the latter sibling is above it.
+                    let mut narrowed = seen.clone();
+                    let can_exclude = assignments.iter().any(|a| {
+                        a[0].contains(&first)
+                            && a[1].contains(&second)
+                            && a[2].contains(&third)
+                            && *a[0].end() < limit
+                    });
+                    assert_eq!(
+                        narrowed
+                            .exclude_from_representation(pid(0x100), limit)
+                            .is_ok(),
+                        can_exclude
+                    );
+                    if !can_exclude {
+                        assert_eq!(narrowed, seen);
+                    }
+                    narrowed.reset();
+                    assert_eq!(narrowed, initial);
+                }
             }
         }
     }

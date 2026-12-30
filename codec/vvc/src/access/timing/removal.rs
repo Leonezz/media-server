@@ -22,6 +22,7 @@ struct Period {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Delays {
+    nal_hrd: bool,
     removal_minus1: u32,
     output: u32,
     // PT syntax begins at the SEI NAL's TemporalId. Retain only the rows
@@ -79,11 +80,13 @@ impl Signal {
 
     pub(in crate::access) fn bind(
         &mut self,
+        nal_hrd: bool,
         removal_minus1: u32,
         output: u32,
         lower: &[Option<VvcPtSublayer>],
     ) {
         self.pt = Binding::Bound(Delays {
+            nal_hrd,
             removal_minus1,
             output,
             lower: lower.into(),
@@ -100,6 +103,18 @@ impl Signal {
                 Binding::Bound(pt) => std::mem::size_of_val(&*pt.lower),
                 _ => 0,
             }
+    }
+}
+
+impl<T> VvcAccessUnit<T> {
+    /// Whole-AU PT resolved against an in-band NAL BP for the selected
+    /// operating point. Under H.266 §§D.3.2–3, IRAP and GDR must carry
+    /// their own BP. This checks message presence, not buffer occupancy.
+    pub fn has_nal_hrd_timing(&self) -> bool {
+        let (signal, _) = self.hrd_signal();
+        matches!(&signal.pt, Binding::Bound(delays) if delays.nal_hrd)
+            && (self.random_access() == crate::VvcRandomAccess::None
+                || matches!(signal.bp, Binding::Bound(_)))
     }
 }
 
@@ -471,6 +486,7 @@ mod tests {
             deltas: Some(Arc::from([3])),
         };
         let mut pt = Delays {
+            nal_hrd: true,
             removal_minus1: 1,
             output: 0,
             lower: Box::new([

@@ -678,6 +678,7 @@ impl<'a> AuTiming<'a> {
                                                     .checked_sub(nal.header().temporal_id())
                                             {
                                                 self.signal.bind(
+                                                    layout.nal_hrd,
                                                     facts.removal_minus1,
                                                     facts.output_delay,
                                                     facts
