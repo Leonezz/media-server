@@ -469,6 +469,37 @@ fn eight_to_three_maps_eight_envelopes_to_the_output_clock() {
 }
 
 #[test]
+fn eight_to_three_clips_the_variable_grid_at_the_actual_output_edge() {
+    let asc = &[0xf9, 0x46, 0x23, 0x41, 0, 0x0b, 0x20];
+    // FIXVAR ends at row 38. VARFIX resumes at row 6 in the next AU.
+    let first = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x0d, 0xc0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    let next = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x06, 0xc0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    let s = file(&[(asc, &[first, next])]);
+    let mut cursor = crate::playback().audio();
+    for (id, expected) in [(1, 0..2048), (2, 384..2048)] {
+        let frame = cursor.decode_audio(&s, FrameId(id)).unwrap();
+        let probe = frame.probe.unwrap();
+        let grid = probe
+            .regions
+            .iter()
+            .find(|r| r.label.starts_with("SBR · "))
+            .unwrap();
+        assert_eq!(grid.samples, 0..2048);
+        assert_eq!(grid.series[0].values[0], 4875.);
+        let envelope = probe
+            .regions
+            .iter()
+            .find(|r| r.series.iter().any(|s| s.label == "Envelope energy"))
+            .unwrap();
+        assert_eq!(envelope.samples, expected);
+    }
+}
+
+#[test]
 fn sbr_replay_maps_full_rate_samples_without_half_rate_window_ownership() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
     // Zero-band FD, conventional 2:1 SBR with three added tones.

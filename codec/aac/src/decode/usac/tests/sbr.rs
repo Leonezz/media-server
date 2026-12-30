@@ -38,6 +38,25 @@ fn eight_to_three_uses_768_core_samples_and_keeps_a_full_synthesis_block() {
 }
 
 #[test]
+fn eight_to_three_preprocessing_can_patch_from_above_the_analysis_bank() {
+    // k0 = kx = 27. The first patch reaches past the 24 measured bins.
+    let config = &[0x1a, 0x08, 0, 0xee, 0];
+    let au = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x58, 0x01, 0x60,
+    ];
+    let mut d = decoder(config);
+    let mut plain = decoder(config);
+    for _ in 0..2 {
+        let frame = d.decode(Bytes::from_static(au)).unwrap();
+        assert_eq!(frame.sbr[0].kx, 27);
+        assert!(frame.sbr[0].preprocessing);
+        assert_eq!(frame.pcm, decode(&mut plain, au));
+        assert!(frame.pcm.iter().all(|x| x.is_finite()));
+        assert!(frame.pcm.iter().any(|x| x.abs() > 0.01));
+    }
+}
+
+#[test]
 fn changing_resolution_preserves_predictors_across_both_decode_paths() {
     let mut d = decoder(CONFIG);
     let mut pcm = decoder(CONFIG);
@@ -701,6 +720,23 @@ fn conventional_patching_with_hbe_uses_the_previous_overlapped_core() {
     check(decode(&mut d, FOLLOW)[1477], -626);
     d.reset();
     assert_eq!(decode(&mut d, HELD), first.pcm);
+}
+
+#[test]
+fn eight_to_three_delays_the_768_sample_core_for_conventional_hbe_patches() {
+    let mut d = decoder(&[0x1a, 0x08, 0x04, 0x59, 0]);
+    let first = d.decode(Bytes::from_static(HELD)).unwrap();
+    assert_eq!(first.channels[0].core_input, CoreInput::StartupSilence);
+    assert_eq!(first.channels[0].spectrum.len(), 768);
+    check(first.pcm[1477], -6);
+    let second = d.decode(Bytes::from_static(FOLLOW)).unwrap();
+    let CoreInput::Delayed(ref owner) = second.channels[0].core_input else {
+        panic!()
+    };
+    assert_eq!(owner.inputs_back, 1);
+    assert_eq!(owner.bits, first.channels[0].bits);
+    check(second.pcm[1477], -676);
+    check(decode(&mut d, HELD)[1477], 1977);
 }
 
 #[test]

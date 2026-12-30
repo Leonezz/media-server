@@ -14,7 +14,7 @@ use codec_aac::{
 };
 
 use crate::{
-    aac_evidence::{QmfFrame, append_windows, plot},
+    aac_evidence::{RenderedPcm, append_windows, plot},
     audio::Access,
     errors::AudioIssue,
 };
@@ -332,8 +332,9 @@ pub(super) fn build(
         let base = bytes.start * 8;
         access.origins(base + bits.start..base + bits.end)
     };
-    let n = decoded.pcm.len() / layout.len();
     let core = self::layout(config, config.channels())?;
+    let rendered = RenderedPcm::try_new(&core, layout, rate, &decoded.pcm)?;
+    let n = rendered.samples_per_channel();
     let post_qmf = matches!(
         decoded.profile,
         OutputProfile::He | OutputProfile::HeV2 | OutputProfile::EldSbr | OutputProfile::EldMps(_)
@@ -684,13 +685,7 @@ pub(super) fn build(
             series: Vec::new(),
         });
     }
-    let qmf = QmfFrame {
-        core: &core,
-        layout,
-        rate,
-        pcm: &decoded.pcm,
-    };
-    qmf.append_sbr(&mut regions, decoded.sbr, origins, output)?;
+    rendered.append_sbr(&mut regions, decoded.sbr, origins, output)?;
     if let OutputProfile::EldMps(decision) = decoded.profile {
         let (bits, frame) = decoded
             .extensions
@@ -706,7 +701,7 @@ pub(super) fn build(
         spatial_regions(&mut regions, frame, decision, origins(bits)?, slots, n);
     }
     if let Some(inputs) = pcm {
-        qmf.append_pcm(&mut regions, &inputs, origins)?;
+        rendered.append_pcm(&mut regions, &inputs, origins)?;
     }
     let profile = match decoded.profile {
         OutputProfile::Main => "AAC Main",

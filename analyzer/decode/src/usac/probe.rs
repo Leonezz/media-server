@@ -7,7 +7,7 @@ use codec_aac::decode::{
 };
 
 use crate::{
-    aac_evidence::{QmfFrame, append_windows, input_origins, plot},
+    aac_evidence::{RenderedPcm, append_windows, input_origins, plot},
     audio::Access,
     errors::AudioIssue,
 };
@@ -23,7 +23,8 @@ pub(super) fn build(
     if channels.len() != layout.len() || (extended && sbr.len() != channels.len()) {
         return Err(AudioIssue::InvalidUnit);
     }
-    let n = pcm.len() / layout.len();
+    let rendered = RenderedPcm::try_new(layout, layout, rate, &pcm)?;
+    let n = rendered.samples_per_channel();
     let core_samples = channels
         .first()
         .ok_or(AudioIssue::InvalidUnit)?
@@ -118,15 +119,9 @@ pub(super) fn build(
     }
     let mut fields = vec![("Core channels", layout.len().to_string())];
     let synthesis = if extended {
-        let qmf = QmfFrame {
-            core: layout,
-            layout,
-            rate,
-            pcm: &pcm,
-        };
         let origins = |bits| access.origins(bits);
-        qmf.append_sbr(&mut regions, sbr, origins, AudioChannels::Output)?;
-        qmf.append_pcm(&mut regions, &inputs, |input| input_origins(access, input))?;
+        rendered.append_sbr(&mut regions, sbr, origins, AudioChannels::Output)?;
+        rendered.append_pcm(&mut regions, &inputs, |input| input_origins(access, input))?;
         fields.push(("Core samples", core_samples.to_string()));
         fields.push(("Output samples", n.to_string()));
         fields.push(("Sampling rate", format!("{rate} Hz")));
