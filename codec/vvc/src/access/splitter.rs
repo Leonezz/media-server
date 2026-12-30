@@ -169,6 +169,14 @@ impl<T> VvcPhysicalAccessUnit<T> {
     ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
         self.targets.text_description_updates(layer, true)
     }
+    /// H.274 §8.37 declarations in this entire AU, in decoding order.
+    /// Sources identify syntax only. No signature has been verified.
+    pub fn signed_content_updates(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl Iterator<Item = crate::access::VvcSignedContentUpdate> + '_ {
+        self.targets.signed_content_updates(layer, true)
+    }
     /// H.274 §8.30 local declarations and containers in this entire AU.
     /// These sources do not imply that a chain was selected or applied.
     pub fn processing_updates(
@@ -570,6 +578,17 @@ impl SourceSequence {
                     );
                 }
             }
+        }
+        if let Err((index, error)) = contents.check_signed_content(
+            &units,
+            starts_cvs,
+            refresh,
+            video.vps.as_ref(),
+            Some(video.max_tid),
+            self.selected.is_some(),
+        ) {
+            at(&units[index].1);
+            return Err(error);
         }
         let checked_sei = contents.finish(&units).map_err(|(tag, error)| {
             at(tag);

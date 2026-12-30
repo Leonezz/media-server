@@ -81,8 +81,9 @@ pub use vvc::processing_nesting::{
     VvcProcessingOrderNesting, VvcProcessingSignal,
 };
 pub use vvc::signed_content::{
-    VvcSignatureRange, VvcSignedContentHash, VvcSignedContentInitialization, VvcSignedContentMode,
-    VvcSignedContentSelection, VvcSignedContentVerification,
+    VvcSignatureRange, VvcSignedContentHash, VvcSignedContentIgnore,
+    VvcSignedContentInitialization, VvcSignedContentMode, VvcSignedContentSelection,
+    VvcSignedContentSignal, VvcSignedContentStart, VvcSignedContentVerification,
 };
 pub use vvc::text_description::{
     VvcDescriptionString, VvcTextContent, VvcTextDescriptionInfo, VvcTextDescriptionRef,

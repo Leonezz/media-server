@@ -580,6 +580,9 @@ impl VvcIndependentSubBitstream {
             check_non_vcl_header(dci, h.nuh_layer_id, h.temporal_id())?;
         }
         contents.drap.check_whole().map_err(|(_, error)| error)?;
+        contents
+            .check_signed_content(units, all_idr, all_idr, self.vps.as_ref(), None, false)
+            .map_err(|(_, error)| error)?;
         contents.check_packed(units).map_err(|(_, error)| error)?;
         contents
             .check_neural(actual_layers)

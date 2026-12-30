@@ -104,6 +104,14 @@ impl<T> VvcLayeredAccessUnit<T> {
     ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
         self.targets.text_description_updates(layer, false)
     }
+    /// H.274 §8.37 declarations in this entire AU, in decoding order.
+    /// Sources identify syntax only. No signature has been verified.
+    pub fn signed_content_updates(
+        &self,
+        layer: VvcLayerId,
+    ) -> impl Iterator<Item = crate::access::VvcSignedContentUpdate> + '_ {
+        self.targets.signed_content_updates(layer, false)
+    }
     /// H.274 §8.30 local declarations and containers in this entire AU.
     /// These sources do not imply that a chain was selected or applied.
     pub fn processing_updates(
@@ -430,6 +438,13 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     ) -> impl ExactSizeIterator<Item = crate::access::VvcTextDescriptionUpdate> + '_ {
         self.targets
             .text_description_updates(self.layer_id(), false)
+    }
+    /// H.274 §8.37 declarations in this entire AU, in decoding order.
+    /// Sources identify syntax only. No signature has been verified.
+    pub fn signed_content_updates(
+        &self,
+    ) -> impl Iterator<Item = crate::access::VvcSignedContentUpdate> + '_ {
+        self.targets.signed_content_updates(self.layer_id(), false)
     }
     /// H.274 §8.30 local declarations and containers in this entire AU.
     /// These sources do not imply that a chain was selected or applied.

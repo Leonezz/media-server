@@ -11,7 +11,8 @@ pub use assembler::{
     VvcColourTransformUpdate, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcLighting,
     VvcLightingSignal, VvcNeuralUpdate, VvcNeuralUpdateKind, VvcOmnidirectionalSources,
     VvcPictureUnit, VvcProcessingUpdate, VvcProcessingUpdateKind, VvcRandomAccess,
-    VvcSuffixHistory, VvcTextDescriptionUpdate,
+    VvcSignedContentAssociation, VvcSignedContentUpdate, VvcSuffixHistory,
+    VvcTextDescriptionUpdate,
 };
 mod picture;
 pub use picture::{VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType};

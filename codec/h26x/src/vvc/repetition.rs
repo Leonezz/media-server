@@ -931,6 +931,7 @@ impl VvcSeiMessages {
         }
         self.index_processing(header, offset, data, omitted);
         self.index_neural(header, offset, data, omitted);
+        self.index_signed_content(header, offset, data);
         self.keep_regions(offset, data, omitted);
         self.keep_omni(offset, data, omitted);
         if omitted {

@@ -27,7 +27,8 @@ pub(crate) use repetition::{
 };
 pub use repetition::{
     VvcColourTransformState, VvcColourTransformUpdate, VvcNeuralUpdate, VvcNeuralUpdateKind,
-    VvcProcessingUpdate, VvcProcessingUpdateKind, VvcTextDescriptionUpdate,
+    VvcProcessingUpdate, VvcProcessingUpdateKind, VvcSignedContentAssociation,
+    VvcSignedContentUpdate, VvcTextDescriptionUpdate,
 };
 pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};
 
@@ -503,6 +504,14 @@ impl<T> VvcAccessUnit<T> {
     ) -> impl ExactSizeIterator<Item = VvcTextDescriptionUpdate> + '_ {
         self.targets
             .text_description_updates(self.picture.header.nuh_layer_id, false)
+    }
+    /// H.274 §8.37 declarations in this entire AU, in decoding order.
+    /// Sources identify syntax only. No signature has been verified.
+    pub fn signed_content_updates(
+        &self,
+    ) -> impl Iterator<Item = crate::access::VvcSignedContentUpdate> + '_ {
+        self.targets
+            .signed_content_updates(self.picture.header.nuh_layer_id, false)
     }
     /// H.274 §8.30 local declarations and containers in this entire AU.
     /// These sources do not imply that a chain was selected or applied.
@@ -1244,6 +1253,17 @@ impl<T> VvcAccessUnitAssembler<T> {
                         }
                     }
                 }
+            }
+            if let Err((index, error)) = contents.check_signed_content(
+                &self.units,
+                start,
+                refresh,
+                picture.config.vps(),
+                Some(picture.config.sequence().prefix.sps_max_sublayers_minus1),
+                matches!(self.operating.external, ExternalSelection::Exact(_)),
+            ) {
+                at(&self.units[index].1);
+                return Err(error);
             }
             self.nesting = match contents.finish(&self.units) {
                 Ok(checked) => {

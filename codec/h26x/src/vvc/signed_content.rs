@@ -53,6 +53,10 @@ pub enum VvcSignedContentMode {
     Reserved(u64),
 }
 
+mod signals;
+pub(in crate::vvc) use signals::Index;
+pub use signals::{VvcSignedContentIgnore, VvcSignedContentSignal, VvcSignedContentStart};
+
 const MAX_SUBSTREAMS: usize = 256;
 type Dependencies = [u64; MAX_SUBSTREAMS / 64];
 
@@ -100,13 +104,25 @@ impl VvcSignedContentInitialization {
     pub const PAYLOAD_TYPE: u32 = 220;
 
     pub fn ignored(&self) -> bool {
-        matches!(
-            self.dsci_hash_method_type,
-            VvcSignedContentHash::Reserved(_)
-        ) || matches!(
+        self.ignore_reason().is_some()
+    }
+
+    pub fn ignore_reason(&self) -> Option<VvcSignedContentIgnore> {
+        // §8.37.2.2 explicitly extends the ignore rule to associated
+        // selections and verifications only for an unknown retrieval mode.
+        if matches!(
             self.dsci_key_retrieval_mode_idc,
             VvcSignedContentMode::Reserved(_)
-        )
+        ) {
+            Some(VvcSignedContentIgnore::RetrievalMode)
+        } else if matches!(
+            self.dsci_hash_method_type,
+            VvcSignedContentHash::Reserved(_)
+        ) {
+            Some(VvcSignedContentIgnore::HashMethod)
+        } else {
+            None
+        }
     }
 
     pub fn num_verification_substreams(&self) -> u16 {

@@ -11,9 +11,11 @@ mod omni;
 mod optimization;
 mod packed;
 mod processing;
+mod signed;
 pub use neural::{VvcNeuralUpdate, VvcNeuralUpdateKind};
 pub use omni::VvcOmnidirectionalSources;
 pub use processing::{VvcProcessingUpdate, VvcProcessingUpdateKind};
+pub use signed::{VvcSignedContentAssociation, VvcSignedContentUpdate};
 mod regions;
 mod targets;
 mod text;
@@ -293,6 +295,7 @@ pub(in crate::access) struct CvsNesting {
     pub(in crate::access) depth: DepthBindings,
     transfer: transfer::History,
     processing: processing::History,
+    signed: signed::History,
     neural: neural::History,
     region_format: Option<codec_h26x::VvcRegionFormat>,
     packed_formats: packed::Formats,
@@ -318,7 +321,16 @@ impl CvsNesting {
         same_timing: bool,
         map: &'a TimingOls,
     ) -> AuSei<'a> {
-        let mut current = if start { Self::default() } else { self.clone() };
+        // The next CVS can close a previous verification period. Preserve
+        // that small structural history until this AU has been checked.
+        let mut current = if start {
+            Self {
+                signed: self.signed.clone(),
+                ..Self::default()
+            }
+        } else {
+            self.clone()
+        };
         current.depth.advance();
         let mut present = 0;
         let mut starts = 0;
@@ -775,6 +787,7 @@ impl<'a> AuSei<'a> {
             &mut self.content,
             &mut bytes,
         )?;
+        self.observe_signed(nal, messages, raw, index)?;
         self.observe_processing(nal, messages, raw, index, &mut bytes)?;
         self.observe_neural(nal, messages, raw, index, &mut bytes)?;
         for (header, offset, mask, ids) in messages.layer_payloads(nal.header().nuh_layer_id.get())

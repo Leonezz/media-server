@@ -274,3 +274,64 @@ fn uri_omission_preserves_length_and_validates_through_the_nul() {
     }
     malformed_field(220, &raw, "dsci_key_source_uri", true);
 }
+
+#[test]
+fn signed_content_sources_include_omitted_direct_and_scalable_records_only() {
+    use crate::VvcSignedContentSignal::*;
+    let mut raw = [147, 1, 18].repeat(MAX_SEI_MESSAGES);
+    let start = raw.len() as u32;
+    raw.extend([221, 2, 7, 3, 133, 5, 0x30, 221, 2, 8, 4, 221, 1, 0, 0x80]);
+    let m = plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw)).unwrap();
+    let rows = m.signed_content_payloads(1).collect::<Vec<_>>();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        rows[0],
+        (
+            start + 2,
+            Some(MAX_SEI_MESSAGES as u32),
+            2,
+            false,
+            Selection(VvcSignedContentSelection {
+                dscs_id: 7,
+                dscs_verification_substream_id: 3
+            })
+        )
+    );
+    assert_eq!(
+        rows[1],
+        (
+            start + 9,
+            None,
+            u64::MAX - 1,
+            false,
+            Selection(VvcSignedContentSelection {
+                dscs_id: 8,
+                dscs_verification_substream_id: 4
+            })
+        )
+    );
+    assert_eq!(
+        rows[2],
+        (
+            start + 13,
+            Some(MAX_SEI_MESSAGES as u32 + 2),
+            2,
+            false,
+            InvalidSelection
+        )
+    );
+    assert!(
+        plain(Prefix, VERIFY)
+            .unwrap()
+            .signed_content_payloads(1)
+            .next()
+            .is_none()
+    );
+    assert!(
+        plain(Suffix, INIT)
+            .unwrap()
+            .signed_content_payloads(1)
+            .next()
+            .is_none()
+    );
+}

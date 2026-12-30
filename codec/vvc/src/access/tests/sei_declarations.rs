@@ -8,6 +8,7 @@ mod masks;
 mod neural;
 mod processing;
 mod regions;
+mod signed;
 mod text;
 
 fn manifest(entries: &[(u16, u8)]) -> Vec<u8> {
