@@ -22,6 +22,7 @@ use media_core::MediaFrame;
 use mp4_adapter::{
     live::{Fmp4StreamMuxConfig, Fmp4StreamMuxEngine},
     mux::{Av2VideoValidator, VideoSourceClock},
+    track::av2_transport_config,
 };
 use mp4_formats::boxes::Av2SampleEntryKind;
 use tokio_util::sync::CancellationToken;
@@ -310,7 +311,7 @@ impl IvfFile {
     }
 
     /// Return the repeat interval in the original clock and the number of
-    /// pictures. A cancelled read must never flush a partial unit as EOF.
+    /// temporal units. A cancelled read must never flush a partial unit as EOF.
     fn pass(
         &mut self,
         offset_ticks: u128,
@@ -411,8 +412,9 @@ impl IvfFile {
     }
 }
 
-// AV2 §6.4.12 constrains the distance to the next displayed picture.
-// A user-supplied tail defines that distance only when playback repeats.
+// AV2 §§6.4.12 and E.5.7. With equal_picture_interval, outputs in
+// one TU share a presentation time. Check the interval only across TUs,
+// including the user-supplied tail when playback repeats.
 enum Boundary {
     NextPicture(u128),
     EndOfFile(u128),
@@ -424,6 +426,11 @@ struct Pictures {
     config: Option<Av2FrameConfig>,
 }
 
+fn is_layered(config: &Av2FrameConfig) -> bool {
+    let seq = &config.syntax().prefix;
+    seq.max_mlayer_id != 0 || seq.max_tlayer_id != 0
+}
+
 impl Pictures {
     fn send(
         &mut self,
@@ -433,45 +440,55 @@ impl Pictures {
         boundary: Boundary,
         emit: &mut impl FnMut(MediaFrame) -> ClientResult<bool>,
     ) -> ClientResult<bool> {
-        let [picture] = unit.frames() else {
-            return Err(invalid(
-                "AV2 IVF requires exactly one picture per temporal unit",
-            ));
-        };
-        let header = picture.header();
-        let config = picture.config();
+        let config = av2_transport_config(&unit)?;
         let seq = &config.syntax().prefix;
-        if self.config.is_none() && !unit.is_closed_random_access() {
-            return Err(invalid(
-                "AV2 IVF must begin with a closed random access picture",
-            ));
-        }
-        if seq.max_mlayer_id != 0
-            || seq.max_tlayer_id != 0
-            || picture.stream_id() != 0
-            || header.xlayer_id() != 0
-            || header.mlayer_id() != 0
-            || header.tlayer_id() != 0
-            || unit.display_size()
-                != Some((
-                    u32::from(source.header.width),
-                    u32::from(source.header.height),
-                ))
-        {
-            return Err(invalid(
-                "expected single-layer AV2 with the declared IVF dimensions",
-            ));
+        let configure = match self.config.as_ref() {
+            None if !unit.is_closed_random_access() => {
+                return Err(invalid(
+                    "AV2 IVF must begin with a closed random access picture",
+                ));
+            }
+            Some(old) if old.same_decoder_config(config) => false,
+            Some(old) if is_layered(old) || is_layered(config) => {
+                return Err(invalid("layered AV2 IVF requires a stable configuration"));
+            }
+            _ => true,
+        };
+        // IVF carries just one width/height pair. For scalable input
+        // require the sequence maximum, even in a TU with only a lower M.
+        let width = u32::from(source.header.width);
+        let height = u32::from(source.header.height);
+        let dimensions_match = if is_layered(config) {
+            (seq.max_frame_width(), seq.max_frame_height()) == (width, height)
+                && unit.frames().iter().all(|f| {
+                    f.display_size()
+                        .is_some_and(|(w, h)| w <= width && h <= height)
+                })
+        } else {
+            unit.display_size() == Some((width, height))
+        };
+        if !dimensions_match {
+            return Err(invalid("AV2 dimensions disagree with the IVF header"));
         }
         let immediate = self.order.observe_unit(&unit, |_| ()).is_some_and(|out| {
-            matches!(out.as_slice(), [batch] if batch.before.is_empty() && batch.after.is_empty())
+            out.iter()
+                .all(|batch| batch.before.is_empty() && batch.after.is_empty())
         });
-        if picture.output() != Av2Output::Immediate || !immediate {
+        if !immediate
+            || unit
+                .frames()
+                .iter()
+                .any(|f| f.is_discarded() || f.output() != Av2Output::Immediate)
+        {
             return Err(invalid(
-                "AV2 IVF requires one immediate output and no reordered or hidden pictures",
+                "AV2 IVF requires one immediate output per present layer and no reordered or hidden pictures",
             ));
         }
         if seq.decoder_model.is_some()
-            || !picture.removal_timings().is_empty()
+            || unit
+                .frames()
+                .iter()
+                .any(|f| !f.removal_timings().is_empty())
             || unit
                 .obus()
                 .iter()
@@ -503,11 +520,7 @@ impl Pictures {
                 clock.interval(start, end)?
             }
         };
-        if self
-            .config
-            .as_ref()
-            .is_none_or(|old| !old.same_decoder_config(config))
-        {
+        if configure {
             self.config = Some(config.clone());
             if !emit(MediaFrame::VideoConfig {
                 timestamp_nano: dts,
@@ -557,6 +570,155 @@ mod tests {
     use super::*;
     use std::{num::NonZeroU32, time::Duration};
     use tokio::time::timeout;
+
+    const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    const SCALED: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-scaled.obu");
+    const TEMPORAL: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-qm-temporal.obu");
+
+    // One TD-led unit per record. Keep the nonzero PTS origin so a split
+    // video sample, a lost duration or a synthesized offset is observable.
+    fn read_records(size: u16, records: &[(u64, &[u8])], looping: bool) -> ClientResult<()> {
+        use ivf_formats::{IVF_HEADER_LEN, IvfFrame};
+        use wire_codec::WireEncode;
+
+        let header = IvfHeader {
+            version: 0,
+            fourcc: *AV2_FOURCC,
+            width: size,
+            height: size,
+            timebase_denominator: 30_000,
+            timebase_numerator: 1001,
+            frame_count: records.len() as u32,
+            reserved: 0,
+            extension: Bytes::new(),
+        };
+        let mut bytes = header.encode_to_vec().unwrap();
+        for &(timestamp, data) in records {
+            let record = IvfFrame {
+                timestamp,
+                payload: Bytes::copy_from_slice(data),
+            };
+            bytes.extend(record.encode_to_vec().unwrap());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("layers.ivf");
+        fs::write(&path, bytes).unwrap();
+        let mut file = IvfFile::open(path.to_str().unwrap())?;
+        let stop = CancellationToken::new();
+        let plan = IvfInput::Inspect(NonZeroU64::MIN);
+        let playback = file.prepare_clock(looping, plan, &stop)?;
+        let mut frames = Vec::new();
+        let result = file.pass(0, playback, &stop, |frame| {
+            frames.push(frame);
+            Ok(true)
+        })?;
+        let span = records.last().unwrap().0 - records[0].0 + 1;
+        assert_eq!(result, Some((span.into(), records.len() as u64)));
+        assert_eq!(frames.len(), records.len() + 1);
+        assert!(matches!(frames[0], MediaFrame::VideoConfig { .. }));
+        let mut offset = IVF_HEADER_LEN;
+        for (i, &(pts, data)) in records.iter().enumerate() {
+            offset += IVF_FRAME_HEADER_LEN;
+            let MediaFrame::Video {
+                frame_info,
+                payload,
+            } = &frames[i + 1]
+            else {
+                panic!()
+            };
+            let VideoFrameUnit::Av2 { unit } = payload else {
+                panic!()
+            };
+            assert_eq!(unit.obus()[0].offset, offset);
+            assert_eq!(payload.encode_to_vec().unwrap(), data);
+            let stamp = frame_info.timestamp;
+            let ns = |v: u64| v * 1_001_000_000_000 / 30_000;
+            let end = records.get(i + 1).map_or(pts + 1, |r| r.0);
+            assert_eq!((stamp.pts(), stamp.dts()), (ns(pts), ns(pts)));
+            assert_eq!(stamp.decode_duration_ns().unwrap().get(), ns(end) - ns(pts));
+            assert_eq!(payload.is_random_access(), i == 0);
+            offset += data.len();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ivf_keeps_one_clock_and_payload_per_layered_temporal_unit() {
+        for (size, body, a, b) in [
+            (64, TIP, 86, 113),
+            (64, SCALED, 168, 278),
+            (32, TEMPORAL, 384, 487),
+        ] {
+            let records = [(4, &body[..a]), (6, &body[a..b]), (9, &body[b..])];
+            read_records(size, &records, false).unwrap();
+        }
+        // AVM 1.0.0 scaled. Move M1 into a separate TU at hint 1, then
+        // return to M0/T1 at hint 2. Each still references the initial M0.
+        let mut upper = [&SCALED[..2], &SCALED[85..168]].concat();
+        upper[6] |= 8;
+        let sparse = [(4, &SCALED[..85]), (6, &upper[..]), (9, &SCALED[168..204])];
+        read_records(64, &sparse, false).unwrap();
+        for size in [32, 96] {
+            // Even a lower-only prefix still has a 64×64 sequence maximum.
+            let err = read_records(size, &sparse[..1], false).unwrap_err();
+            assert!(err.public_message().contains("dimensions"), "{err}");
+        }
+    }
+
+    #[test]
+    fn equal_interval_advances_between_temporal_units_only() {
+        // §§6.4.12 and E.5.7. Two ticks of 1001/30000 per TU. In the
+        // layered case both M0 and M1 inherit the same display instant.
+        let ci = [11, 0x60, 4, 0, 0, 3, 0xe9, 0, 0, 0x75, 0x30, 0xa4];
+        for (size, body, start, a, b) in [(64, TIP, 42, 86, 113), (32, TEMPORAL, 26, 384, 487)] {
+            let key = [&body[..start], &ci, &body[start..a]].concat();
+            let mut records = [(4, &key[..]), (6, &body[a..b]), (8, &body[b..])];
+            read_records(size, &records, false).unwrap();
+            let seam = read_records(size, &records, true).unwrap_err();
+            assert!(
+                seam.public_message().contains("equal_picture_interval"),
+                "{seam}"
+            );
+            records[2].0 += 1;
+            let gap = read_records(size, &records, false).unwrap_err();
+            assert!(
+                gap.public_message().contains("equal_picture_interval"),
+                "{gap}"
+            );
+        }
+    }
+
+    #[test]
+    fn layered_ivf_rejects_ambiguous_timing_and_non_texture_layers() {
+        use codec_av2::lcr::Av2LcrAuxiliaryType::{Alpha, Depth, Segmentation};
+        let key = &TIP[..86];
+        let next = &TIP[86..113];
+        assert!(read_records(64, &[(0, key), (0, next)], false).is_err());
+        assert!(read_records(64, &[(0, &TIP[..74]), (1, &TIP[74..86])], false).is_err());
+        // M0 displays immediately but M1 explicitly redisplays slot 1.
+        // AVM decodes four pictures. Checking only M0 would miss the SEF.
+        let sef = [&TIP[86..100], &[4, 0xb0, 0x20, 0xc8, 0x0c]].concat();
+        let err = read_records(64, &[(0, key), (1, &sef)], false).unwrap_err();
+        assert!(err.public_message().contains("immediate output"), "{err}");
+        // The second TU is also a closed key with the same dimensions
+        // but switches to a different sequence with two temporal layers.
+        let err = read_records(64, &[(0, key), (1, &SCALED[..168])], false).unwrap_err();
+        assert!(
+            err.public_message().contains("stable configuration"),
+            "{err}"
+        );
+        let msdo = include_bytes!("../../../../codec/av2/tests/data/avm-x-closed.obu");
+        assert!(read_records(64, &[(0, &msdo[..89])], false).is_err());
+        // Replace only the local LCR with M0 texture and M1 auxiliary.
+        let mut lcr = [
+            13, 0x40, 4, 0, 0x10, 3, 0x10, 0, 0x18, 0x10, 0x10, 0, 0x1c, 0x40,
+        ];
+        for role in [Alpha, Depth, Segmentation] {
+            lcr[11] = role.as_u8() << 4;
+            let body = [&key[..2], &lcr, &key[8..]].concat();
+            assert!(read_records(64, &[(0, &body)], false).is_err());
+        }
+    }
 
     #[test]
     fn equal_picture_interval_uses_unrounded_clocks_and_wide_products() {

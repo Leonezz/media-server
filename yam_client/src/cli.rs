@@ -419,9 +419,9 @@ impl Default for SyntheticArgs {
 }
 
 const IVF_CLOCK_HELP: &str = "Required only for experimental AV02 IVF files. IVF carries only PTS. \
-    Explicitly assign DTS = PTS and supply the last picture duration in IVF timebase ticks. \
-    Requires strictly increasing PTS, single-layer video starting at a closed keyframe, \
-    one leading temporal delimiter and one immediately displayed picture per record.";
+    Explicitly assign DTS = PTS and supply the last record duration in IVF timebase ticks. \
+    Requires strictly increasing PTS and one texture stream starting at a closed keyframe. \
+    Each record starts with one temporal delimiter and displays one picture per present embedded layer.";
 
 debug_options!(
     PushArgs, protocol, source, loop_input, pace, duration, ice_policy
@@ -443,7 +443,7 @@ pub struct PushArgs {
 
     /// File path (FLV, MP4, fMP4, MPEG-TS, or AV02 IVF), or `-` for stdin (FLV, streaming fMP4, or MPEG-TS).
     /// For VVC in MPEG-TS use `--source ts --input sample.ts` with RTSP, SRT, or RIST.
-    /// For experimental single-layer AV2 use `--protocol cmaf` with `--source mp4` or `--source ivf --ivf-pts-as-dts N`.
+    /// For experimental AV2 with one texture stream use `--protocol cmaf` with `--source mp4` or `--source ivf --ivf-pts-as-dts N`.
     /// IVF requires a regular file and is checked in full before publishing.
     #[arg(short, long, value_name = "PATH_OR_-")]
     pub input: Option<String>,

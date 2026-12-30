@@ -176,6 +176,160 @@ fn sample_table(path: &Path) -> Vec<(u32, u64, u32)> {
     records
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layered_ivf_published_as_cmaf_reaches_all_three_mp4_playback_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("layers.ivf");
+    let body = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-scaled.obu");
+    let units = [&body[..168], &body[168..278], &body[278..]];
+    let (mut header, _) = unpack(TILES);
+    header.width = 64;
+    header.height = 64;
+    header.frame_count = 72;
+    header.timebase_numerator = 1;
+    header.timebase_denominator = 10;
+    let records = units
+        .into_iter()
+        .cycle()
+        .take(header.frame_count as usize)
+        .enumerate()
+        .map(|(i, payload)| IvfFrame {
+            timestamp: i as u64,
+            payload: Bytes::from_static(payload),
+        })
+        .collect::<Vec<_>>();
+    fs::write(&input, pack(&header, &records)).unwrap();
+    let server = super::TestServer::start().await;
+    let base = server.http_base();
+    let ingest = format!("{base}/cmaf/v1/live/layers");
+    let cli = ClientCli::try_parse_from([
+        "yam_client",
+        "push",
+        &ingest,
+        "--protocol",
+        "cmaf",
+        "--source",
+        "ivf",
+        "--input",
+        input.to_str().unwrap(),
+        "--ivf-pts-as-dts",
+        "1",
+    ])
+    .unwrap();
+    let Command::Push(push) = cli.command else {
+        unreachable!()
+    };
+    let publish = commands::push::execute(cli.global, push);
+    let pull = async |protocol: &str, route: &str| {
+        let path = dir.path().join(format!("{protocol}.mp4"));
+        let source = format!("{base}/{route}");
+        let cli = ClientCli::try_parse_from([
+            "yam_client",
+            "pull",
+            &source,
+            "--protocol",
+            protocol,
+            "--max-frames",
+            "3",
+            "-o",
+            path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let Command::Pull(args) = cli.command else {
+            unreachable!()
+        };
+        commands::pull::execute(cli.global, *args)
+            .await
+            .unwrap_or_else(|e| panic!("{protocol}: {e:?}"));
+        let samples = extract(&path);
+        assert_eq!(samples.len(), 3, "{protocol}");
+        for (i, ((dts, duration), bytes)) in samples.into_iter().enumerate() {
+            assert_eq!(dts, i as u64 * 100_000_000, "{protocol}");
+            assert_eq!(duration, 100_000_000, "{protocol}");
+            assert_eq!(bytes.as_ref(), units[i], "{protocol}");
+        }
+    };
+    let play = async {
+        server.wait_stream_active("layers").await;
+        tokio::join!(
+            pull("httpfmp4", "fmp4/v1/live/layers.mp4"),
+            pull("hls", "hls/v1/live/layers/master.m3u8"),
+            pull("dash", "dash/v1/live/layers/manifest.mpd"),
+        );
+    };
+    timeout(Duration::from_secs(15), async {
+        tokio::pin!(publish);
+        tokio::select! {
+            result = &mut publish => panic!("upload ended before playback: {:?}", result.err()),
+            () = play => {}
+        }
+        publish.await.unwrap();
+    })
+    .await
+    .unwrap();
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn layered_ivf_preserves_tu_boundaries_when_layers_move_between_samples() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("layered.ivf");
+    let options = ["--in-format", "ivf", "--ivf-pts-as-dts", "1"];
+    let (mut header, _) = unpack(TILES);
+    header.width = 64;
+    header.height = 64;
+    header.frame_count = 3;
+    header.timebase_numerator = 1;
+    header.timebase_denominator = 25;
+    let body = include_bytes!("../../../codec/av2/tests/data/avm-mlayer-scaled.obu");
+    // In the sparse case move M1 to the next TU, update its presentation
+    // hint, then advance M0 independently. Both layers use the same SH.
+    let mut upper = [&body[..2], &body[85..168]].concat();
+    upper[6] |= 8;
+    let ci = [11, 0x60, 4, 0, 0, 0, 1, 0, 0, 0, 50, 0xa4];
+    for (first, second, last) in [
+        (&body[..168], &body[168..278], &body[278..]),
+        (&body[..85], &upper[..], &body[168..204]),
+    ] {
+        let mut records = [
+            IvfFrame {
+                timestamp: 0,
+                payload: [&first[..42], &ci, &first[42..]].concat().into(),
+            },
+            IvfFrame {
+                timestamp: 1,
+                payload: Bytes::copy_from_slice(second),
+            },
+            IvfFrame {
+                timestamp: 2,
+                payload: Bytes::copy_from_slice(last),
+            },
+        ];
+        fs::write(&input, pack(&header, &records)).unwrap();
+        for ext in ["mp4", "m4s"] {
+            let output = dir.path().join(format!("{}.{ext}", first.len()));
+            pipe(&input, &output, &options).await.unwrap();
+            assert_eq!(
+                sample_table(&output),
+                [(1, 0, 3600), (1, 3600, 3600), (1, 7200, 3600)]
+            );
+            for ((_, payload), expected) in extract(&output).into_iter().zip([first, second, last])
+            {
+                assert_eq!(payload.as_ref(), expected);
+            }
+        }
+        records[2].timestamp += 1;
+        fs::write(&input, pack(&header, &records)).unwrap();
+        let output = dir.path().join("late.mp4");
+        let error = pipe(&input, &output, &options).await.unwrap_err();
+        assert!(
+            error.public_message().contains("equal_picture_interval"),
+            "{error}"
+        );
+        assert!(!output.exists());
+    }
+}
+
 #[tokio::test]
 async fn ivf_origin_does_not_change_the_rounding_of_mp4_boundaries() {
     let dir = tempfile::tempdir().unwrap();
