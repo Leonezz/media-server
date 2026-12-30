@@ -57,6 +57,16 @@ pub struct Av2WedgeMask {
 impl Av2WedgeMask {
     pub const DENOMINATOR: u8 = 64;
     const WEDGE_TYPES: u8 = 68;
+
+    fn weights(self, other: Self) -> Option<[i64; 2]> {
+        (self.index == other.index
+            && self.index < Self::WEDGE_TYPES
+            && self.inverted == other.inverted
+            && self.denominator == Self::DENOMINATOR
+            && other.denominator == Self::DENOMINATOR
+            && self.weight.checked_add(other.weight) == Some(Self::DENOMINATOR))
+        .then_some([self.weight, other.weight].map(i64::from))
+    }
 }
 
 /// A skip candidate supplies an already resolved weight. It does not
@@ -533,6 +543,7 @@ impl Av2SamplePrediction {
     ) -> Option<Blend> {
         let Operation::Av2CompoundAffine {
             ref_list,
+            wedge_mask,
             prediction: warp,
             ..
         } = pair[first].operation
@@ -547,6 +558,7 @@ impl Av2SamplePrediction {
             Operation::Av2CompoundAffine {
                 ref_list,
                 prediction: p,
+                wedge_mask: other_mask,
                 ..
             } if usize::from(ref_list) == second => {
                 if warp.source != p.source
@@ -559,6 +571,19 @@ impl Av2SamplePrediction {
                             || warp != p
                             || pair[first].reads != pair[second].reads))
                 {
+                    return None;
+                }
+                if let (Some(a), Some(b)) = (wedge_mask, other_mask) {
+                    return Self::blended(
+                        [warp.interpolated, p.interpolated],
+                        a.weights(b)?,
+                        Av2WedgeMask::DENOMINATOR,
+                        bit_depth,
+                        value,
+                    )
+                    .then_some(Blend::WedgeMask);
+                }
+                if other_mask.is_some() {
                     return None;
                 }
                 p.interpolated
@@ -595,6 +620,9 @@ impl Av2SamplePrediction {
             }
             _ => return None,
         };
+        if wedge_mask.is_some() {
+            return None;
+        }
         Self::blended([warp.interpolated, other], [1, 1], 2, bit_depth, value)
             .then_some(Blend::EqualAverage)
     }
@@ -693,20 +721,8 @@ impl Av2SamplePrediction {
                     Av2ImplicitMask::DENOMINATOR,
                 )
             }
-            [Some(WedgeMask(a)), Some(WedgeMask(b))]
-                if chroma_mask.is_none()
-                    && a.index == b.index
-                    && a.index < Av2WedgeMask::WEDGE_TYPES
-                    && a.inverted == b.inverted
-                    && a.denominator == Av2WedgeMask::DENOMINATOR
-                    && b.denominator == Av2WedgeMask::DENOMINATOR
-                    && a.weight.checked_add(b.weight) == Some(Av2WedgeMask::DENOMINATOR) =>
-            {
-                (
-                    Blend::WedgeMask,
-                    [a.weight, b.weight].map(i64::from),
-                    Av2WedgeMask::DENOMINATOR,
-                )
+            [Some(WedgeMask(a)), Some(WedgeMask(b))] if chroma_mask.is_none() => {
+                (Blend::WedgeMask, a.weights(b)?, Av2WedgeMask::DENOMINATOR)
             }
             [Some(DifferenceMask(a)), Some(DifferenceMask(b))]
                 if a.inverted == b.inverted
@@ -1015,6 +1031,7 @@ mod affine_tests {
         p.interpolated <<= Av2SamplePrediction::COMPOUND_BITS;
         let leg = |ref_list, prediction| Contribution {
             operation: Operation::Av2CompoundAffine {
+                wedge_mask: None,
                 ref_list,
                 prediction,
                 fractional_bits: Av2SamplePrediction::COMPOUND_BITS,
@@ -1050,12 +1067,83 @@ mod affine_tests {
     }
 
     #[test]
+    fn affine_wedge_needs_both_masks_and_accumulates_before_rounding() {
+        use analyzer_core::presentation::PictureId;
+        let mask = |weight| Av2WedgeMask {
+            index: 38,
+            inverted: true,
+            weight,
+            denominator: Av2WedgeMask::DENOMINATOR,
+        };
+        let leg = |ref_list: u8, wedge_mask| {
+            let (mut p, reads) = footprint(scaled(32));
+            p.source = Av2AffineSource::Local;
+            p.ref_idx = ref_list;
+            p.slot = ref_list;
+            p.source_unit = SubUnitId(1 + u32::from(ref_list));
+            p.interpolated = [2467, 2472][usize::from(ref_list)];
+            Contribution {
+                operation: Operation::Av2CompoundAffine {
+                    wedge_mask,
+                    ref_list,
+                    prediction: p,
+                    fractional_bits: Av2SamplePrediction::COMPOUND_BITS,
+                },
+                reference: PictureId(1 + u32::from(ref_list)),
+                reads,
+            }
+        };
+        let blend = |a, b, value| {
+            Av2SamplePrediction::compound_blend(
+                &[leg(0, a), leg(1, b)],
+                (8, 0),
+                [8; 2],
+                8,
+                value,
+                None,
+            )
+        };
+        let (a, b) = (Some(mask(4)), Some(mask(60)));
+        assert!(matches!(blend(a, b, 154), Some(Blend::WedgeMask)));
+        assert!(blend(a, b, 155).is_none());
+        assert!(matches!(
+            blend(Some(mask(0)), Some(mask(64)), 155),
+            Some(Blend::WedgeMask)
+        ));
+        assert!(matches!(
+            blend(Some(mask(64)), Some(mask(0)), 154),
+            Some(Blend::WedgeMask)
+        ));
+        assert!(blend(None, b, 154).is_none());
+        assert!(blend(a, None, 154).is_none());
+        for wrong in [
+            mask(59),
+            mask(u8::MAX),
+            Av2WedgeMask {
+                index: 39,
+                ..mask(60)
+            },
+            Av2WedgeMask {
+                inverted: false,
+                ..mask(60)
+            },
+            Av2WedgeMask {
+                denominator: 63,
+                ..mask(60)
+            },
+        ] {
+            assert!(blend(a, Some(wrong), 154).is_none());
+        }
+    }
+
+    #[test]
     fn mixed_warp_cannot_change_a_shared_slots_scale() {
         use analyzer_core::presentation::PictureId;
         let (mut p, reads) = footprint(scaled(32));
         p.interpolated <<= Av2SamplePrediction::COMPOUND_BITS;
         let warp = Contribution {
             operation: Operation::Av2CompoundAffine {
+                wedge_mask: None,
                 ref_list: 0,
                 prediction: p,
                 fractional_bits: Av2SamplePrediction::COMPOUND_BITS,

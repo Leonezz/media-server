@@ -1327,6 +1327,10 @@ fn wedge_masks_report_the_selected_sign_and_component_weights() {
     // cbef4ed79261b51595dc3d34b31a7cc698932ec8a68bca381650af26dc1d32ee
     // 73625ee3ece6e9278e5df9cc40a5729d410346daafb22078725907484fa8e60d
     // 64f172b9ada2c709b6c3851670535201d74f44e91555d5123c6bf42c7b1f5a97
+    // AVM 1.0.0, rotating I420 64x64 at QP 154. Two local fits in the
+    // lower right 32x32. Raw 8-bit output, film grain disabled, SHA256
+    // 8000308b9cfe3e4a5a9fc4860d2d43973d0969ca772e360f2550ea08d3b3f6da.
+    let local = "../../codec/av2/tests/data/avm-local-wedge-warp.obu";
     let scaled = "../../codec/av2/tests/data/avm-wedge-420-10.obu";
     let half = "../../codec/av2/tests/data/avm-wedge-422-10.obu";
     let full = "../../codec/av2/tests/data/avm-wedge-444-8.obu";
@@ -1342,6 +1346,12 @@ fn wedge_masks_report_the_selected_sign_and_component_weights() {
         // The visible bottom-right block still uses the full 32x16 table.
         (full, "50,59", "cr", 0, false, 12, [1104, 1888], 109),
         (full, "59,59", "cr", 0, false, 64, [2928, 1968], 183),
+        (local, "32,32", "y", 38, true, 0, [2765, 2440], 153),
+        // Rounding both predictions to whole samples first gives 155.
+        (local, "41,32", "y", 38, true, 4, [2467, 2472], 154),
+        (local, "47,32", "y", 38, true, 64, [1808, 2134], 113),
+        (local, "44,32", "cb", 38, true, 46, [2075, 2177], 131),
+        (local, "44,40", "cr", 38, true, 46, [1435, 1354], 88),
     ] {
         let r = report(&[
             "video",
@@ -1362,7 +1372,13 @@ fn wedge_masks_report_the_selected_sign_and_component_weights() {
         let ops = root["operations"].as_array().unwrap();
         assert_eq!(ops.len(), 2);
         for (i, op) in ops.iter().enumerate() {
-            assert_eq!(op["operation"], "av2_compound_translation");
+            if file == local {
+                assert_eq!(op["operation"], "av2_compound_affine");
+                assert_eq!(op["source"], "local");
+                assert_eq!(op["fractional_bits"], 4);
+            } else {
+                assert_eq!(op["operation"], "av2_compound_translation");
+            }
             for field in ["ref_list", "ref_idx", "slot", "picture"] {
                 assert_eq!(op[field], i);
             }
@@ -1375,7 +1391,14 @@ fn wedge_masks_report_the_selected_sign_and_component_weights() {
                 json!({"weight":weight,"denominator":64,"index":index,"inverted":inverted}),
             );
             let reads = op["edges"].as_array().unwrap();
-            assert_eq!(reads.len(), if file == scaled { 64 } else { 1 });
+            assert_eq!(
+                reads.len(),
+                if file == scaled || file == local {
+                    64
+                } else {
+                    1
+                }
+            );
             assert_eq!(
                 reads.iter().all(|e| e["link"] == "loaded_only"),
                 weight == 0

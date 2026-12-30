@@ -164,6 +164,8 @@ pub enum Operation {
     Av2CompoundAffine {
         ref_list: u8,
         fractional_bits: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        wedge_mask: Option<Av2WedgeMask>,
         #[serde(flatten)]
         prediction: Av2AffinePrediction,
     },
@@ -428,6 +430,10 @@ impl Node {
             // regardless of their weights. A fixed zero weight excludes
             // its prediction on every plane while preserving each read.
             let excluded = match leg.operation {
+                Operation::Av2CompoundAffine {
+                    wedge_mask: Some(mask),
+                    ..
+                } => mask.weight == 0,
                 Operation::Av2CompoundTranslation {
                     weighting: Some(weighting),
                     ..

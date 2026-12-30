@@ -347,6 +347,7 @@ impl Av2Read {
                 if let Some(ref_list) = plan.ref_list() {
                     let prepared = plan.prepare(read).ok_or(failure)?;
                     let operation = Operation::Av2CompoundAffine {
+                        wedge_mask: None,
                         ref_list,
                         fractional_bits: prepared.fractional_bits(),
                         prediction: prediction(prepared.interpolated()),
@@ -452,15 +453,7 @@ fn combine_av2(
         a.combine_with_luma(b, luma)?
     };
     for (input, blend) in inputs.iter_mut().zip(result.inputs) {
-        if matches!(input.operation, Operation::Av2CompoundAffine { .. })
-            && matches!(blend, CompoundBlend::EqualAverage)
-        {
-            continue;
-        }
-        let Operation::Av2CompoundTranslation { weighting, .. } = &mut input.operation else {
-            return None;
-        };
-        *weighting = match blend {
+        let weight = match blend {
             CompoundBlend::EqualAverage => None,
             CompoundBlend::ImplicitMask { weight } => {
                 Some(Av2CompoundWeight::ImplicitMask(Av2ImplicitMask {
@@ -495,6 +488,15 @@ fn combine_av2(
                 },
             })),
         };
+        match (&mut input.operation, weight) {
+            (Operation::Av2CompoundTranslation { weighting, .. }, w) => *weighting = w,
+            (
+                Operation::Av2CompoundAffine { wedge_mask, .. },
+                Some(Av2CompoundWeight::WedgeMask(mask)),
+            ) => *wedge_mask = Some(mask),
+            (Operation::Av2CompoundAffine { .. }, None) => {}
+            _ => return None,
+        }
     }
     Some(result.value)
 }
