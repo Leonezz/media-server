@@ -5722,35 +5722,107 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
 }
 
 #[test]
-fn a_nonleading_scaled_ilrp_still_requires_a_native_colpic() {
-    for (bad, good) in gpm::MixedGpm::nonleading_base_without_tmvp() {
-        let bad = without_suffix_sei(&bad);
-        let good = without_suffix_sei(&good);
+fn native_mixed_prof_without_tmvp_feeds_sbcol_on_the_matching_short_term_list() {
+    for (case, hash) in gpm::SpatialProf::NATIVE_MIXED_VTM {
+        let aus = without_suffix_sei(&case.native_mixed_chain(false));
+        let steps = preflight_three_layers(&aus);
+        let refs = &steps[1][2].batch.references[0];
+        assert_eq!(refs.collocated, None);
+        let [a, b] = case.pair(0, 1);
+        assert_eq!(refs.lists[a][0].source.id(), Some(2));
+        assert_eq!(refs.lists[b][0].source.id(), Some(3));
+        let middle = "1bad6913d43a2018649acfb45ea7cb64d4cc1fb66b777715bf5c85a0484f7dba";
+        check_resampled_outputs(&aus, [middle, hash], |i, _, top| {
+            if i == 1 {
+                assert_eq!(
+                    top.subblock_at(0, 0),
+                    Some([direct_vector(a)(-2, -2), direct_vector(b)(2, 2)])
+                );
+            } else if i == 2 {
+                let vectors = [direct_vector(1)(-2, -2), direct_vector(1)(2, 2)];
+                assert_eq!(top.subblock_at(0, 0), Some(case.pair(vectors[a], None)));
+            }
+        });
+    }
+}
+
+#[test]
+fn a_nonleading_scaled_ilrp_without_tmvp_keeps_its_motion_and_layer() {
+    for (data, geometric, hash) in gpm::MixedGpm::nonleading_base_without_tmvp() {
+        let aus = without_suffix_sei(&data);
+        let steps = preflight_three_layers(&aus);
+        let refs = &steps[3][2].batch.references[0];
+        assert_eq!(refs.collocated, None);
+        for (list, first) in refs.lists.iter().zip([8, 10]) {
+            assert_eq!(list.len(), 15);
+            assert_eq!(list[0].source.id(), Some(first));
+            assert!(!list[0].scale.unwrap().constraints_active);
+            assert!(list[1..].iter().all(|r| r.active
+                && r.source.id() == Some(9)
+                && r.scale.unwrap().constraints_active));
+        }
+        check_resampled_outputs(&aus, [gpm::RETAINED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 3 {
+                assert_eq!(
+                    top.at(16, 16).unwrap().motion,
+                    if geometric {
+                        InterMotion::Geometric
+                    } else {
+                        InterMotion::Subblock
+                    }
+                );
+                let last = |x, y| {
+                    Some(Translation {
+                        ref_idx: 14,
+                        ..direct_vector(3)(x, y).unwrap()
+                    })
+                };
+                assert_eq!(
+                    top.at(16, 0).unwrap().motion,
+                    InterMotion::Translational([last(-4, -4), last(0, 0)])
+                );
+            } else if i == 4 {
+                let (dx, dy) = if geometric { (-7, -7) } else { (0, -3) };
+                assert_eq!(
+                    top.subblock_at(16, 16),
+                    Some([None, direct_vector(4)(dx, dy)])
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn a_sole_native_ilrp_still_cannot_supply_mixed_colpic() {
+    for (case, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
+        let bad = without_suffix_sei(&case.native_mixed_chain(true));
+        let good = without_suffix_sei(&case.native_mixed_chain(false));
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
         let mut support = LayeredDecodeSupport::default();
-        for (i, au) in bad[..3].iter().enumerate() {
-            preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
-            decoder.decode_without_block_maps(au).unwrap();
-        }
+        preflight(&mut support, &bad[0], &[0, 1, 2]);
+        decoder.decode_without_block_maps(&bad[0]).unwrap();
         let status = support
-            .advance(&bad[3], &[9, 10, 11], |_, _| unreachable!())
+            .advance(&bad[1], &[3, 4, 5], |_, _| unreachable!())
             .unwrap();
-        assert_eq!(status.batches[2].batch.references[0].collocated, None);
+        assert_eq!(
+            status.batches[2].batch.references[0].collocated,
+            Some(VvcReferenceSource::Picture { id: 3, poc: 1 })
+        );
         for error in [
             failure(status.support, Some(2)),
-            failure(decoder.decode(&bad[3]), Some(2)),
+            failure(decoder.decode(&bad[1]), Some(2)),
         ] {
             assert!(matches!(
                 error,
-                DecodeError::Unsupported("mixed or subpicture RPR")
+                DecodeError::Unsupported("inter-layer collocated picture")
             ));
         }
         let next = support
-            .advance(&bad[4], &[12, 13, 14], |_, _| unreachable!())
+            .advance(&bad[2], &[6, 7, 8], |_, _| unreachable!())
             .unwrap();
         for error in [
             failure(next.support, None),
-            failure(decoder.decode(&bad[4]), None),
+            failure(decoder.decode(&bad[2]), None),
         ] {
             assert!(matches!(error, DecodeError::MissingReference));
         }

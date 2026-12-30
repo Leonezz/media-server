@@ -507,6 +507,35 @@ impl SpatialProf {
         data
     }
 
+    // VTM 24.0, OLS 2. An upper POC 1 without TMVP uses PROF
+    // on both native lists. POC 2 selects SbCol and POC 3 Const4.
+    pub const NATIVE_MIXED_VTM: [(Self, &str); 2] = [
+        (
+            Self::L0,
+            "fb141326a9dc392c27bd0515eb5ee0d9a2651d64484332d873b3724bfac83d96",
+        ),
+        (
+            Self::L1,
+            "7e9535c210a3dcf3ba6e0f4b8762c09c3b1ab5d8664028311a2df9c20610c6fd",
+        ),
+    ];
+
+    pub fn native_mixed_chain(self, direct_colpic: bool) -> Vec<u8> {
+        let mut data = shared_tmvp_chain();
+        unscale_base(&mut data);
+        // Restore POC 1's mixed RPLs, retaining all the CABAC bytes.
+        data[884..901].copy_from_slice(&self.exported_upper(false)[884..901]);
+        if self == Self::L1 {
+            reverse_const4(&mut data);
+        }
+        if direct_colpic {
+            // Enable TMVP and select the only ILRP instead of the STRP.
+            let [_, direct] = self.pair(Self::L0, Self::L1);
+            direct.enable_tmvp_header(&mut data[884..901]);
+        }
+        data
+    }
+
     pub fn local_temporal_upper(self, disable_prof: bool) -> Vec<u8> {
         let mut data = self.local_upper(disable_prof);
         self.enable_tmvp_header(&mut data[884..901]);
@@ -825,18 +854,22 @@ fn mixed_const4_chain(current: &[u8], col_from_l1: bool) -> Vec<u8> {
     append_const4(&mut data, 4);
     // Keep POC 3 as ColPic on the same list as the leading STRP.
     if col_from_l1 {
-        data.splice(
-            data.len() - 28..,
-            [
-                0xd4, 0x25, 0xa6, 0x37, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xee, 0x40, 0xfb, 0x03, 0x2a,
-                0x03, 0x91, 0xbc, 0xfa, 0xe9, 0x5f, 0x56, 0x21, 0x32, 0x6f, 0xc3, 0xcc, 0x51, 0xc0,
-                0xc0,
-            ],
-        );
+        reverse_const4(&mut data);
     } else {
         data.splice(data.len() - 28.., original);
     }
     data
+}
+
+fn reverse_const4(data: &mut Vec<u8>) {
+    data.splice(
+        data.len() - 28..,
+        [
+            0xd4, 0x25, 0xa6, 0x37, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xee, 0x40, 0xfb, 0x03, 0x2a,
+            0x03, 0x91, 0xbc, 0xfa, 0xe9, 0x5f, 0x56, 0x21, 0x32, 0x6f, 0xc3, 0xcc, 0x51, 0xc0,
+            0xc0,
+        ],
+    );
 }
 
 const UNSCALED_MIDDLE: &str = "ba579d737884b9595ab368c189fbe556cba2ef8783906bb00d541d811d4f8ded";
@@ -1136,24 +1169,31 @@ impl MixedGpm {
         current
     }
 
-    pub fn nonleading_base_without_tmvp() -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
+    pub fn nonleading_base_without_tmvp() -> impl Iterator<Item = (Vec<u8>, bool, &'static str)> {
         // VTM 24.0. Disable TMVP at upper POC 3 and remove the two
         // collocated fields. Reuse the aligned weights and keep both
         // original active lists and all CABAC bytes.
         let weights = RepeatedIlrp::WeightFirst.payload();
         [
-            RepeatedIlrp::NativeFirst.payload(),
-            Self::ScaledMiddleFirst.payload(),
+            (
+                RepeatedIlrp::NativeFirst.payload(),
+                false,
+                "520deee8b5d761a59a46dc4d7b95f851e474318042a4b17618dc3afc017b3eab",
+            ),
+            (
+                Self::ScaledMiddleFirst.payload(),
+                true,
+                "6e062b35ffe9c59177e998974bb021578495f303bfaef8d90e690d958a181aa7",
+            ),
         ]
         .into_iter()
-        .map(move |mut current| {
-            let good = mixed_const4_chain(&current, false);
+        .map(move |(mut current, geometric, hash)| {
             assert_eq!(current[0], 0xd4);
             current[0] = 0xd0;
             assert!(matches!(current[13], 0xf6 | 0xf2));
             current[13] = 0xf3;
             current[14..40].copy_from_slice(&weights[14..40]);
-            (mixed_const4_chain(&current, false), good)
+            (mixed_const4_chain(&current, false), geometric, hash)
         })
     }
 

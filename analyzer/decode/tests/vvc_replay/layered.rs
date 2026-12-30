@@ -1539,34 +1539,81 @@ fn mixed_gpm_replay_keeps_the_local_colpic_and_both_slot_14_bindings() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_after_a_nonleading_scaled_base_without_tmvp() {
-    use codec_vvc::decode::DecodeError;
-    for (bad, good) in gpm::MixedGpm::nonleading_base_without_tmvp() {
-        let bad = without_hashes(&bad);
-        let good = without_hashes(&good);
-        let control = open("clean.vvc", ended(&good));
-        let s = open("two-sources.vvc", ended(&[bad, good].concat()));
+fn a_nonleading_scaled_base_replays_without_a_colpic_at_delayed_display() {
+    for (data, geometric, hash) in gpm::MixedGpm::nonleading_base_without_tmvp() {
+        let s = open("spatial.vvc", ended(&without_hashes(&data)));
         let frames = assemblies(&s).unwrap().frames();
-        assert_eq!(frames.len(), 30);
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
+            if i == 11 {
+                assert_eq!(
+                    units.at(16, 16).unwrap().motion,
+                    if geometric {
+                        SpatialMotion::Geometric
+                    } else {
+                        SpatialMotion::Subblock
+                    }
+                );
+                assert_eq!(
+                    units.at(0, 0).unwrap().motion,
+                    SpatialMotion::Translational([
+                        spatial_vector(frames[8].record, 2, 0, 4, 0),
+                        spatial_vector(frames[10].record, 3, 0, 0, -4),
+                    ])
+                );
+                assert_eq!(
+                    units.at(16, 0).unwrap().motion,
+                    SpatialMotion::Translational([
+                        spatial_vector(frames[9].record, 3, 14, -4, -4),
+                        spatial_vector(frames[9].record, 3, 14, 0, 0),
+                    ])
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn mixed_ilrp_replay_recovers_after_the_only_direct_source_is_selected_as_colpic() {
+    use codec_vvc::decode::DecodeError;
+    for (case, hash) in gpm::SpatialProf::NATIVE_MIXED_VTM {
+        let bad = without_hashes(&case.native_mixed_chain(true));
+        let good = without_hashes(&case.native_mixed_chain(false));
+        let control = open("clean.vvc", ended(&good));
+        let s = open("mixed.vvc", ended(&[bad, good].concat()));
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), 24);
         let mut cursor = playback().video();
-        let _ = ready(&mut cursor, &s, 8);
-        for i in [11, 10, 14, 13] {
+        let _ = ready(&mut cursor, &s, 2);
+        for i in [5, 4, 8, 7] {
             let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
                 panic!("published a partial AU at PU {i}")
             };
-            assert_eq!(missing_prereq.frame_id(), frames[11].record);
+            assert_eq!(missing_prereq.frame_id(), frames[5].record);
             assert_eq!(missing_prereq.stage(), "picture.preflight");
             assert!(matches!(
                 yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
-                Some(DecodeError::Unsupported("mixed or subpicture RPR"))
+                Some(DecodeError::Unsupported("inter-layer collocated picture"))
             ));
         }
-        for i in [14, 11] {
+        for i in [11, 5] {
             assert_eq!(
-                ready(&mut cursor, &s, 15 + i),
+                ready(&mut cursor, &s, 12 + i),
                 ready(&mut playback().video(), &control, i)
             );
         }
+        check_layered_displays(&control, hash, &[1, 2, 4, 5, 7, 8, 10, 11], |i, units| {
+            if i == 5 {
+                let frames = assemblies(&control).unwrap().frames();
+                let [(a, pa), (b, pb)] = case.pair((frames[2].record, 0), (frames[3].record, 1));
+                assert_eq!(
+                    units.subblock_at(0, 0).unwrap().vectors,
+                    [
+                        spatial_vector(a, pa, 0, -2, -2),
+                        spatial_vector(b, pb, 0, 2, 2),
+                    ]
+                );
+            }
+        });
     }
 }
 

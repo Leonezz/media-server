@@ -384,7 +384,7 @@ pub(super) fn mixed_prediction_lists<S, T>(
         if leading_scale.translation.is_some() {
             return false;
         }
-    } else if !slot.is_some_and(|(list, index)| {
+    } else if !slot.is_none_or(|(list, index)| {
         active[list].get(index).is_some_and(|r| {
             r.target != direct.target
                 || active.into_iter().flatten().any(|other| {
@@ -393,8 +393,9 @@ pub(super) fn mixed_prediction_lists<S, T>(
                 })
         })
     }) {
-        // A native mixed ColPic is a same-layer STRP or one of
-        // two direct sources. The plan checks its original RPL.
+        // Without TMVP there is no ColPic. Otherwise native mixed
+        // lists require a same-layer STRP or one of two direct sources.
+        // The plan checks the selected picture's own RPL.
         return false;
     }
     // §§8.3.6 and 8.5.2.12. Every active STRP contributes to
