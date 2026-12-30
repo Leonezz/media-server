@@ -5,6 +5,15 @@ use crate::errors::FLVError;
 pub mod ex_audio;
 pub mod ex_video;
 
+// Both ModEx headers use the same escape byte. Only the inline range carries a length.
+wire_codec::value_table! {
+    ModExSize, "flv.mod_ex_data_size", media_standards::ENHANCED_RTMP_V2, None,
+    [
+        (Range(0, u8::MAX as u64 - 1), Assigned, "Inline", "The payload length in bytes is this value plus one."),
+        (Exact(u8::MAX as u64), Assigned, "Extended", "The next 16 bits give the payload length in bytes minus one."),
+    ]
+}
+
 pub const fn make_four_cc(cc: &str) -> u32 {
     assert!(cc.len() == 4);
     let bytes = cc.as_bytes();

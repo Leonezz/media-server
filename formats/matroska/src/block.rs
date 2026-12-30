@@ -15,11 +15,20 @@ pub enum BlockKind {
     Grouped,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(table = "matroska.lacing", spec = media_standards::RFC9559, clause = "10.3")]
 pub enum Lacing {
+    /// The block carries one frame and has no lace header.
+    #[inspect(value = 0)]
     None,
+    /// Each explicit frame length is a sum of Xiph lacing octets.
+    #[inspect(value = 1)]
     Xiph,
+    /// All frames have the same byte length.
+    #[inspect(value = 2)]
     Fixed,
+    /// An unsigned first size precedes signed differences between frame sizes.
+    #[inspect(value = 3, label = "EBML")]
     Ebml,
 }
 
@@ -47,19 +56,23 @@ pub enum Lacing {
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Unused high flag bits reserved as zero, excluding the keyframe bit in a SimpleBlock."
 )]
 #[wire_transient(
     reserved_low,
+    domain = Reserved,
     doc = "Low bit reserved as zero in a Block carried by a BlockGroup."
 )]
 #[wire_transient(
     frame_count_minus_one,
+    domain = Numeric,
     syntax = "10.3",
     doc = "Number of frames in the lace minus one."
 )]
 #[wire_transient(
     xiph_size,
+    domain = Numeric,
     syntax = "10.3.2",
     doc = "One term of a Xiph frame length, with 255 indicating another term follows."
 )]
@@ -69,25 +82,28 @@ pub enum Lacing {
 )]
 pub struct Block {
     #[wire(
+        domain = Identifier,
         rename = "track",
         doc = "Variable-size integer selecting the TrackNumber of the enclosed frames."
     )]
     pub track_number: u64,
     /// Signed offset of the first frame from the Cluster timestamp in Track Ticks.
-    #[wire(semantics = "11.2")]
+    #[wire(domain = Numeric, semantics = "11.2")]
     pub timestamp: i16,
-    /// BlockGroup signals random access through the absence of references.
+    /// Set for a keyframe in a SimpleBlock. BlockGroup uses the absence of references instead.
+    #[wire(domain = Flag)]
     pub keyframe: Option<bool>,
     /// Indicates that the decoded frames are to be hidden during presentation.
+    #[wire(domain = Flag)]
     pub invisible: bool,
     /// Selects a single frame or Xiph, fixed-size or EBML lacing for multiple frames.
-    #[wire(semantics = "10.3")]
+    #[wire(values = Lacing, semantics = "10.3")]
     pub lacing: Lacing,
     /// A SimpleBlock with this flag may be dropped without affecting the decoding of subsequent blocks.
-    #[wire(semantics = "10.2")]
+    #[wire(domain = Flag, semantics = "10.2")]
     pub discardable: Option<bool>,
     /// Half-open ranges within the block payload, including its header.
-    #[wire(rename = "frame", doc = "One frame within the block, in stored order.")]
+    #[wire(domain = Structure, rename = "frame", doc = "One frame within the block, in stored order.")]
     pub frames: Vec<Range<usize>>,
 }
 

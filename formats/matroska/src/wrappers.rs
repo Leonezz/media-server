@@ -6,21 +6,21 @@ use wire_codec::{ByteCursor, WireSchema};
 
 use crate::{MatroskaError as Error, Result, fields::*};
 
-const ENCODING: u32 = 0x6240;
-const ORDER: u32 = 0x5031;
-const SCOPE: u32 = 0x5032;
-const KIND: u32 = 0x5033;
-const COMPRESSION: u32 = 0x5034;
-const ENCRYPTION: u32 = 0x5035;
-const COMP_ALGO: u32 = 0x4254;
-const COMP_SETTINGS: u32 = 0x4255;
-const ENC_ALGO: u32 = 0x47e1;
-const ENC_KEY_ID: u32 = 0x47e2;
-const AES_SETTINGS: u32 = 0x47e7;
-const CIPHER_MODE: u32 = 0x47e8;
-const BLOCK_MORE: u32 = 0xa6;
-const ADD_ID: u32 = 0xee;
-const ADDITIONAL: u32 = 0xa5;
+pub(super) const ENCODING: u32 = 0x6240;
+pub(super) const ORDER: u32 = 0x5031;
+pub(super) const SCOPE: u32 = 0x5032;
+pub(super) const KIND: u32 = 0x5033;
+pub(super) const COMPRESSION: u32 = 0x5034;
+pub(super) const ENCRYPTION: u32 = 0x5035;
+pub(super) const COMP_ALGO: u32 = 0x4254;
+pub(super) const COMP_SETTINGS: u32 = 0x4255;
+pub(super) const ENC_ALGO: u32 = 0x47e1;
+pub(super) const ENC_KEY_ID: u32 = 0x47e2;
+pub(super) const AES_SETTINGS: u32 = 0x47e7;
+pub(super) const CIPHER_MODE: u32 = 0x47e8;
+pub(super) const BLOCK_MORE: u32 = 0xa6;
+pub(super) const ADD_ID: u32 = 0xee;
+pub(super) const ADDITIONAL: u32 = 0xa5;
 
 /// Offsets of the list, compression settings and key identifiers all refer
 /// to the enclosing TrackEntry body. No encoded data is copied.
@@ -43,78 +43,80 @@ impl EncodingScope {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EncodingType {
-    Compression,
-    Encryption,
-    Other(u64),
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CompressionAlgorithm {
-    Zlib,
-    Bzip2,
-    Lzo1x,
-    HeaderStripping,
-    Other(u64),
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EncryptionAlgorithm {
-    Unencrypted,
-    Des,
-    TripleDes,
-    Twofish,
-    Blowfish,
-    Aes,
-    Other(u64),
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CipherMode {
-    Ctr,
-    Cbc,
-    Other(u64),
+// The same assignments drive both decoding and inspection. Preserve later
+// registrations as their original integers without inventing a table entry.
+macro_rules! encoding_codes {
+    ($ty:ident, $table:literal, $clause:literal, {
+        $($(#[$doc:meta])* $name:ident = $code:literal,)*
+    }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
+        #[inspect(table = $table, spec = media_standards::RFC9559, clause = $clause)]
+        pub enum $ty {
+            $(
+                $(#[$doc])*
+                #[inspect(value = $code)]
+                $name,
+            )*
+            #[inspect(none)]
+            Other(u64),
+        }
+
+        impl From<u64> for $ty {
+            fn from(value: u64) -> Self {
+                match value {
+                    $($code => Self::$name,)*
+                    n => Self::Other(n),
+                }
+            }
+        }
+    };
 }
 
-// RFC 9559 Tables 22, 23, 24 and 26 define extensible registries.
-impl From<u64> for EncodingType {
-    fn from(value: u64) -> Self {
-        match value {
-            0 => Self::Compression,
-            1 => Self::Encryption,
-            n => Self::Other(n),
-        }
+encoding_codes! {
+    EncodingType, "matroska.content_encoding_type", "Table 22", {
+        /// Reverse the compression described by ContentCompression.
+        Compression = 0,
+        /// Apply the parameters in ContentEncryption.
+        Encryption = 1,
     }
 }
-impl From<u64> for CompressionAlgorithm {
-    fn from(value: u64) -> Self {
-        match value {
-            0 => Self::Zlib,
-            1 => Self::Bzip2,
-            2 => Self::Lzo1x,
-            3 => Self::HeaderStripping,
-            n => Self::Other(n),
-        }
+
+encoding_codes! {
+    CompressionAlgorithm, "matroska.content_comp_algo", "Table 23", {
+        /// Data compressed using zlib.
+        Zlib = 0,
+        /// Data compressed using bzip2.
+        Bzip2 = 1,
+        /// Data compressed using LZO1X.
+        Lzo1x = 2,
+        /// Restore the bytes in ContentCompSettings at the start of each frame.
+        HeaderStripping = 3,
     }
 }
-impl From<u64> for EncryptionAlgorithm {
-    fn from(value: u64) -> Self {
-        match value {
-            0 => Self::Unencrypted,
-            1 => Self::Des,
-            2 => Self::TripleDes,
-            3 => Self::Twofish,
-            4 => Self::Blowfish,
-            5 => Self::Aes,
-            n => Self::Other(n),
-        }
+
+encoding_codes! {
+    EncryptionAlgorithm, "matroska.content_enc_algo", "Table 24", {
+        /// The selected data is unencrypted.
+        Unencrypted = 0,
+        /// Data Encryption Standard.
+        Des = 1,
+        /// Triple Data Encryption Algorithm.
+        TripleDes = 2,
+        /// Twofish block cipher.
+        Twofish = 3,
+        /// Blowfish block cipher.
+        Blowfish = 4,
+        /// Advanced Encryption Standard.
+        Aes = 5,
     }
 }
-impl From<u64> for CipherMode {
-    fn from(value: u64) -> Self {
-        match value {
-            1 => Self::Ctr,
-            2 => Self::Cbc,
-            n => Self::Other(n),
-        }
+
+encoding_codes! {
+    CipherMode, "matroska.aes_settings_cipher_mode", "Table 26", {
+        /// AES in counter mode.
+        Ctr = 1,
+        /// AES in cipher block chaining mode.
+        Cbc = 2,
     }
 }
 
@@ -123,29 +125,34 @@ impl From<u64> for CipherMode {
 #[wire(name = "matroska_content_encoding")]
 pub struct ContentEncoding {
     #[wire(
+        domain = Numeric,
         rename = "content_encoding_order",
         semantics = "5.1.4.1.31.2",
         doc = "Position in the encoding chain, undone in descending order during decoding."
     )]
     pub order: u64,
     #[wire(
+        domain = Bitmask,
         rename = "content_encoding_scope",
         semantics = "5.1.4.1.31.3",
-        doc = "Bit mask specifying whether the encoding covers frame data, codec initialization data or another encoding."
+        doc = "Bit 0 covers frame contents excluding lacing data, bit 1 covers CodecPrivate and bit 2 covers the next encoding's settings."
     )]
     pub scope: EncodingScope,
     #[wire(
+        values = EncodingType,
         rename = "content_encoding_type",
         semantics = "5.1.4.1.31.4",
         doc = "Selects compression or encryption for this transformation."
     )]
     pub kind: EncodingType,
     #[wire(
+        domain = Structure,
         semantics = "5.1.4.1.31.5",
         doc = "Compression algorithm and parameters."
     )]
     pub compression: Option<Compression>,
     #[wire(
+        domain = Structure,
         semantics = "5.1.4.1.31.8",
         doc = "Encryption parameters, ignored for compression."
     )]
@@ -156,12 +163,14 @@ pub struct ContentEncoding {
 #[wire(name="matroska_compression",spec=media_standards::RFC9559,syntax="5.1.4.1.31.5")]
 pub struct Compression {
     #[wire(
+        values = CompressionAlgorithm,
         rename = "content_comp_algo",
         semantics = "5.1.4.1.31.6",
         doc = "Compression method applied to the selected data."
     )]
     pub algorithm: CompressionAlgorithm,
     #[wire(
+        domain = Opaque,
         rename = "content_comp_settings",
         semantics = "5.1.4.1.31.7",
         doc = "Method-specific compression parameters, including stripped header bytes when applicable."
@@ -173,18 +182,21 @@ pub struct Compression {
 #[wire(name="matroska_encryption",spec=media_standards::RFC9559,syntax="5.1.4.1.31.8")]
 pub struct Encryption {
     #[wire(
+        values = EncryptionAlgorithm,
         rename = "content_enc_algo",
         semantics = "5.1.4.1.31.9",
         doc = "Encryption algorithm used for the selected data."
     )]
     pub algorithm: EncryptionAlgorithm,
     #[wire(
+        domain = Identifier,
         rename = "content_enc_key_id",
         semantics = "5.1.4.1.31.10",
-        doc = "Opaque identifier of the key associated with this encryption."
+        doc = "Binary identifier of the key associated with this encryption."
     )]
     pub key_id: Option<Range<usize>>,
     #[wire(
+        values = CipherMode,
         rename = "aes_settings_cipher_mode",
         semantics = "5.1.4.1.31.12",
         doc = "Block cipher mode used for AES encryption."
@@ -197,12 +209,14 @@ pub struct Encryption {
 #[wire(name = "matroska_block_more")]
 pub struct Addition {
     #[wire(
+        domain = Identifier,
         rename = "block_add_id",
         semantics = "5.1.3.5.2.3",
         doc = "Identifies the mapping that defines the interpretation of the additional block data."
     )]
     pub id: u64,
     #[wire(
+        domain = Opaque,
         rename = "block_additional",
         semantics = "5.1.3.5.2.2",
         doc = "Supplementary bytes associated with the block and identified by BlockAddID."

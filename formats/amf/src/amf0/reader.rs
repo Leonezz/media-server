@@ -2,8 +2,8 @@ use core::time;
 
 use bytes::Buf;
 use wire_codec::{
-    ByteCursor, ByteReader, FieldSpec, StructSchema, SyntaxValue, WireDecode, WireDecodeWith,
-    WireInspect, WireInspectWith,
+    ByteCursor, ByteReader, FieldSpec, InspectValues, StructSchema, SyntaxValue, WireDecode,
+    WireDecodeWith, WireInspect, WireInspectWith,
 };
 
 use crate::errors::{AmfError, AmfResult};
@@ -33,28 +33,9 @@ fn read_number<C: ByteCursor>(cursor: &mut C, field: FieldSpec) -> AmfResult<f64
 }
 
 fn marker_label(marker: u8) -> &'static str {
-    use amf0_marker::*;
-    match marker {
-        NUMBER => "Number",
-        BOOLEAN => "Boolean",
-        STRING => "String",
-        OBJECT => "Object",
-        MOVIECLIP => "Movie clip",
-        NULL => "Null",
-        UNDEFINED => "Undefined",
-        REFERENCE => "Reference",
-        ECMA_ARRAY => "ECMA array",
-        OBJECT_END => "Object end",
-        STRICT_ARRAY => "Strict array",
-        DATE => "Date",
-        LONG_STRING => "Long string",
-        UNSUPPORTED => "Unsupported",
-        RECORDSET => "Record set",
-        XML_DOCUMENT => "XML document",
-        TYPED_OBJECT => "Typed object",
-        AVMPLUS_OBJECT => "AVM+ object",
-        _ => "Unknown",
-    }
+    amf0_marker::Marker::TABLE
+        .lookup(u64::from(marker))
+        .map_or("Unknown", |entry| entry.label)
 }
 
 fn read_key_value_pairs<C: ByteCursor>(

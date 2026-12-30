@@ -34,6 +34,8 @@ pub enum FLVError {
     AMFError(#[from] amf_formats::errors::AmfError),
     #[error("unexpected value: {0}")]
     UnexpectedValue(String),
+    #[error("selective encryption reserved bits must be zero, got {0:#04x}")]
+    ReservedSelectiveEncryptionBits(u8),
     #[error("unknown fourcc: {0}")]
     UnknownFourCC(String),
     #[error("unknown audio packet type: {0}")]
@@ -97,6 +99,9 @@ impl Diagnostic for FLVError {
             }
             Self::InconsistentHeader(_) => reason!("flv.inconsistent_header"),
             Self::UnexpectedValue(_) => reason!("flv.unexpected_value"),
+            Self::ReservedSelectiveEncryptionBits(bits) => {
+                reason!("flv.reserved_selective_encryption_bits", bits)
+            }
             Self::UnknownFourCC(_) => reason!("flv.unknown_fourcc"),
             Self::InvalidOnMetaData(_) => reason!("flv.invalid_metadata"),
             Self::UnknownFLVTagType(tag_type) => reason!("flv.tag_type", tag_type),

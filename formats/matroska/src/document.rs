@@ -4,28 +4,31 @@ use wire_codec::{ByteCursor, WireSchema};
 
 use crate::{MatroskaError as Error, Result, fields::*};
 
-const EBML_VERSION: u32 = 0x4286;
-const EBML_READ_VERSION: u32 = 0x42f7;
-const MAX_ID_LENGTH: u32 = 0x42f2;
-const MAX_SIZE_LENGTH: u32 = 0x42f3;
-const DOC_TYPE: u32 = 0x4282;
-const DOC_TYPE_VERSION: u32 = 0x4287;
-const DOC_TYPE_READ_VERSION: u32 = 0x4285;
-const TIMESTAMP_SCALE: u32 = 0x2ad7b1;
-const DURATION: u32 = 0x4489;
-const TITLE: u32 = 0x7ba9;
-const MUXING_APP: u32 = 0x4d80;
-const WRITING_APP: u32 = 0x5741;
-const DATE_UTC: u32 = 0x4461;
-const SEGMENT_UUID: u32 = 0x73a4;
+pub(super) const EBML_VERSION: u32 = 0x4286;
+pub(super) const EBML_READ_VERSION: u32 = 0x42f7;
+pub(super) const MAX_ID_LENGTH: u32 = 0x42f2;
+pub(super) const MAX_SIZE_LENGTH: u32 = 0x42f3;
+pub(super) const DOC_TYPE: u32 = 0x4282;
+pub(super) const DOC_TYPE_VERSION: u32 = 0x4287;
+pub(super) const DOC_TYPE_READ_VERSION: u32 = 0x4285;
+pub(super) const TIMESTAMP_SCALE: u32 = 0x2ad7b1;
+pub(super) const DURATION: u32 = 0x4489;
+pub(super) const TITLE: u32 = 0x7ba9;
+pub(super) const MUXING_APP: u32 = 0x4d80;
+pub(super) const WRITING_APP: u32 = 0x5741;
+pub(super) const DATE_UTC: u32 = 0x4461;
+pub(super) const SEGMENT_UUID: u32 = 0x73a4;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(table = "ebml.doc_type", spec = media_standards::RFC8794, clause = "17.2")]
 pub enum DocType {
+    /// Document type required for a Matroska file.
+    #[inspect(value = "matroska", spec = media_standards::RFC9559, clause = "4.3")]
     Matroska,
+    /// The WebM spelling is reserved to the IETF in the EBML registry.
+    #[inspect(value = "webm", status = reserved)]
     WebM,
 }
-
-impl wire_codec::InspectLabel for DocType {}
 
 /// The only document-level parameter needed for reading subsequent records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,39 +44,46 @@ impl Default for SizeLimit {
 #[wire(name = "matroska_document")]
 pub struct Document {
     #[wire(
+        domain = Numeric,
         semantics = "11.2.2",
         doc = "Version of the EBML specification used to encode the document."
     )]
     pub ebml_version: u64,
     #[wire(
+        domain = Numeric,
         semantics = "11.2.3",
         doc = "Minimum EBML reader version required to interpret the document."
     )]
     pub ebml_read_version: u64,
     #[wire(
+        domain = Numeric,
         semantics = "11.2.4",
         doc = "Maximum encoded width of an Element ID in bytes."
     )]
     pub ebml_max_id_length: u8,
     #[wire(
+        values = DocType,
         rename = "doc_type",
         semantics = "11.2.6",
         doc = "ASCII identifier of the document type that supplies the EBML body schema."
     )]
     pub kind: DocType,
     #[wire(
+        domain = Numeric,
         rename = "doc_type_version",
         semantics = "11.2.7",
         doc = "Version of the document type used by the writer."
     )]
     pub version: u64,
     #[wire(
+        domain = Numeric,
         rename = "doc_type_read_version",
         semantics = "11.2.8",
         doc = "Minimum document type version that a reader must support to read the document."
     )]
     pub read_version: u64,
     #[wire(
+        domain = Numeric,
         rename = "ebml_max_size_length",
         semantics = "11.2.5",
         doc = "Maximum encoded width of an Element Data Size in bytes."
@@ -147,31 +157,36 @@ pub(super) fn document(c: &mut impl ByteCursor, context: &mut Children) -> Resul
 #[wire(spec = media_standards::RFC9559, syntax = "5.1.2")]
 #[wire(name = "matroska_info")]
 pub struct Info {
-    #[wire(semantics = "5.1.2.9", doc = "Number of nanoseconds per Segment Tick.")]
+    #[wire(domain = Numeric, semantics = "5.1.2.9", doc = "Number of nanoseconds per Segment Tick.")]
     pub timestamp_scale: u64,
     #[wire(
+        domain = Numeric,
         semantics = "5.1.2.10",
         doc = "Presentation duration of the Segment in Segment Ticks."
     )]
     pub duration: Option<f64>,
-    #[wire(semantics = "5.1.2.12", doc = "Human-readable name of the Segment.")]
+    #[wire(domain = Text, semantics = "5.1.2.12", doc = "Human-readable name of the Segment.")]
     pub title: Option<String>,
     #[wire(
+        domain = Text,
         semantics = "5.1.2.13",
         doc = "Name and version of the muxing library or application."
     )]
     pub muxing_app: Option<String>,
     #[wire(
+        domain = Text,
         semantics = "5.1.2.14",
         doc = "Name and version of the application that created the file."
     )]
     pub writing_app: Option<String>,
     #[wire(
+        domain = Numeric,
         semantics = "5.1.2.11",
         doc = "Creation time of the Segment as a signed nanosecond offset from 2001-01-01 00:00:00 UTC."
     )]
     pub date_utc: Option<i64>,
     #[wire(
+        domain = Identifier,
         semantics = "5.1.2.1",
         doc = "Binary 128-bit identifier that distinguishes this Segment from other Segments."
     )]

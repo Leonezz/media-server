@@ -24,17 +24,18 @@ pub(crate) const TIMESTAMP: u32 = 0xe7;
 pub(crate) const SIMPLE_BLOCK: u32 = 0xa3;
 pub(crate) const BLOCK_GROUP: u32 = 0xa0;
 
-const GROUP_BLOCK: u32 = 0xa1;
-const BLOCK_DURATION: u32 = 0x9b;
-const REFERENCE_BLOCK: u32 = 0xfb;
-const DISCARD_PADDING: u32 = 0x75a2;
-const CODEC_STATE: u32 = 0xa4;
-const BLOCK_ADDITIONS: u32 = 0x75a1;
+pub(super) const GROUP_BLOCK: u32 = 0xa1;
+pub(super) const BLOCK_DURATION: u32 = 0x9b;
+pub(super) const REFERENCE_BLOCK: u32 = 0xfb;
+pub(super) const DISCARD_PADDING: u32 = 0x75a2;
+pub(super) const CODEC_STATE: u32 = 0xa4;
+pub(super) const BLOCK_ADDITIONS: u32 = 0x75a1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec=media_standards::RFC9559,syntax="5.1.3.1",name="matroska_cluster_timestamp")]
 pub struct ClusterTimestamp {
     #[wire(
+        domain = Numeric,
         rename = "timestamp",
         doc = "Cluster presentation timestamp in Segment Ticks."
     )]
@@ -61,34 +62,40 @@ pub enum Value {
 #[wire(name = "matroska_block_group")]
 pub struct Frames {
     #[wire(
+        domain = Structure,
         semantics = "5.1.3.5.1",
         doc = "Frame data and block header associated with this metadata."
     )]
     pub block: Block,
     #[wire(
+        domain = Numeric,
         rename = "block_duration",
         semantics = "5.1.3.5.3",
         doc = "Duration of the block in Track Ticks."
     )]
     pub duration_ticks: Option<u64>,
     #[wire(
+        domain = Numeric,
         rename = "reference_block",
         semantics = "5.1.3.5.5",
         doc = "Relative timestamp of a required block in Track Ticks. Zero denotes an unspecified dependency."
     )]
     pub references: Vec<i64>,
     #[wire(
+        domain = Numeric,
         rename = "discard_padding",
         semantics = "5.1.3.5.7",
         doc = "Nanoseconds of padding to remove after decoding, positive at the end and negative at the beginning."
     )]
     pub discard_padding_ns: i64,
     #[wire(
+        domain = Opaque,
         semantics = "5.1.3.5.6",
         doc = "New codec initialization state effective from this block."
     )]
     pub codec_state: Option<Range<usize>>,
     #[wire(
+        domain = Structure,
         rename = "block_additions",
         semantics = "5.1.3.5.2",
         doc = "Collection of supplementary data items associated with the block."
@@ -114,13 +121,14 @@ impl Frames {
     syntax = "10.2",
     doc = "A SimpleBlock with its track, relative timestamp, flags and frame data."
 )]
-#[wire_transient(void, direct_only, spec = media_standards::RFC8794, syntax = "11.3.2", doc = "Padding bytes occupying space that readers can ignore.")]
+#[wire_transient(void, domain = Reserved, direct_only, spec = media_standards::RFC8794, syntax = "11.3.2", doc = "Padding bytes occupying space that readers can ignore.")]
 pub struct Record {
-    #[wire(direct_only, spec = media_standards::RFC8794, syntax = "5", syntax = "6", doc = "EBML identifier and size of the Matroska element.")]
+    #[wire(domain = Structure, direct_only, spec = media_standards::RFC8794, syntax = "5", syntax = "6", doc = "EBML identifier and size of the Matroska element.")]
     pub header: ElementHeader,
     #[wire(skip)]
     pub header_len: usize,
     #[wire(
+        domain = Structure,
         rename = "body",
         doc = "Element data following the identifier and size."
     )]

@@ -94,6 +94,14 @@ pub struct FlashAccessV2Object {
     _meta_data: String,
 }
 
+wire_codec::value_table! {
+    FilterName, "flv.filter_name", media_standards::FLV_10_1, "Annex F.3.1",
+    [
+        (Text(EncryptionTagHeader::ENCRYPTION), Assigned, "Encryption", "Full-packet encryption with a per-packet initialization vector."),
+        (Text(EncryptionTagHeader::SELECTIVE_ENCRYPTION), Assigned, "SE", "Selective encryption with a per-packet EncryptedAU flag."),
+    ]
+}
+
 /// Encryption tag header naming the pre-processing filter and parameter length.
 #[derive(Debug, WireSchema)]
 #[wire(
@@ -109,12 +117,13 @@ pub struct FlashAccessV2Object {
 )]
 #[wire_computed(
     filter_name,
+    values = FilterName,
     doc = "Derived UTF-8 filter name extracted from amf_filter_name (Encryption for full-packet AES-CBC or SE for selective encryption).",
     semantics = "Annex F.3.1"
 )]
 pub struct EncryptionTagHeader {
     /// Number of filters applied to the packet.
-    #[wire(constraint = "Annex F.3.1", note = "Shall be 1.")]
+    #[wire(domain = Fixed, constraint = "Annex F.3.1", note = "Shall be 1.")]
     num_filters: u8,
     /// Name of the filter.
     /// IF EncryptionHeader.Version == 1
@@ -125,8 +134,13 @@ pub struct EncryptionTagHeader {
     #[wire(skip)]
     pub filter_name: String,
     /// Byte length of the following FilterParams structure.
-    #[wire(unit = "bytes", syntax = "Annex F.3.1")]
+    #[wire(unit = "bytes", quantity = PayloadBytes, syntax = "Annex F.3.1")]
     pub length: u32,
+}
+
+impl EncryptionTagHeader {
+    pub(super) const ENCRYPTION: &'static str = "Encryption";
+    pub(super) const SELECTIVE_ENCRYPTION: &'static str = "SE";
 }
 
 use either::Either;
@@ -151,7 +165,7 @@ pub struct FilterParams {
 )]
 pub struct EncryptionFilterParams {
     /// 16-byte initialization vector for AES-CBC-128 decryption.
-    #[wire(note = "Fixed 16-byte AES-CBC initialization vector.")]
+    #[wire(domain = Bytes, note = "Fixed 16-byte AES-CBC initialization vector.")]
     iv: [u8; 16],
 }
 
@@ -159,24 +173,27 @@ pub struct EncryptionFilterParams {
 #[derive(Debug, WireSchema)]
 #[wire(
     name = "selective_encryption_filter_params",
+    version = 2,
     spec = media_standards::FLV_10_1,
     syntax = "Annex F.3.2"
 )]
+#[wire_scope(
+    flags,
+    doc = "EncryptedAU followed by seven reserved bits, most significant bit first."
+)]
 #[wire_transient(
     encrypted_au,
-    doc = "Selective encryption flag byte: bit 7 is EncryptedAU (1 = encrypted, 0 = clear) and bits 6..0 are reserved.",
-    constraint = "Annex F.3.2",
-    note = "Reserved low 7 bits shall be zero; the 16-byte IV follows only when bit 7 is 1."
+    domain = Flag,
+    doc = "Set for an encrypted packet with a following IV, clear for an unencrypted packet."
+)]
+#[wire_transient(
+    reserved,
+    domain = Reserved,
+    doc = "Seven reserved bits following EncryptedAU, all required to be zero.",
+    constraint = "Annex F.3.2"
 )]
 pub struct SelectiveEncryptionFilterParams {
-    // Selective Encryption indicator shows if the packet is encrypted.
-    // 0 = packet is not encrypted
-    // 1 = packet is encrypted.
-    // "EncryptedAU"
-    // encrypted_au: bool,
-    // F EncryptedAU == 1
-    // Only present if the packet is encrypted.
     /// 16-byte AES-CBC-128 initialization vector present only when EncryptedAU is 1.
-    #[wire(hex, note = "Present only when EncryptedAU (bit 7) is set.")]
+    #[wire(hex, domain = Bytes, note = "Present only when EncryptedAU (bit 7) is set.")]
     iv: Option<[u8; 16]>,
 }

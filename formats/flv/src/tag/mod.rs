@@ -20,7 +20,9 @@ pub mod writer;
 #[wire(name = "flv_tag", spec = media_standards::FLV_10_1, syntax = "Annex E.4.1")]
 pub struct FLVTag {
     /// 11-byte FLV tag header carrying tag type, filter flag, body size, timestamp, and stream ID.
+    #[wire(domain = Structure)]
     pub tag_header: FLVTagHeader,
     /// DataSize-bounded tag body containing an optional encryption filter prefix followed by audio, video, or script data.
+    #[wire(domain = Structure)]
     pub body_with_filter: FLVTagBodyWithFilter,
 }

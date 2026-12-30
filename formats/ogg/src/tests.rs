@@ -43,7 +43,23 @@ fn the_page_boundary_and_every_header_field_match_the_source() {
     assert_eq!(p.checksum, 0x150b_17e8);
     p.verify_checksum().unwrap();
     coverage(&report.tree, ID.len());
+    assert_eq!(report.tree.coverage().opaque_ranges, 1);
     let lookup = |path| report.tree.find_by_path(path).unwrap();
+    use wire_codec::ValueDomain;
+    for (path, domain) in [
+        ("capture_pattern", ValueDomain::Fixed),
+        ("header_type.reserved", ValueDomain::Reserved),
+        ("header_type.beginning", ValueDomain::Flag),
+        ("granule_position", ValueDomain::Contextual),
+        ("serial_number", ValueDomain::Identifier),
+        ("sequence_number", ValueDomain::Numeric),
+        ("checksum", ValueDomain::Bytes),
+        ("lacing_value[0]", ValueDomain::Numeric),
+        ("packet_fragment[0]", ValueDomain::Opaque),
+        ("checksum_valid", ValueDomain::Flag),
+    ] {
+        assert_eq!(lookup(path).desc.semantics.domain, Some(domain), "{path}");
+    }
     let bos = lookup("header_type.beginning");
     assert_eq!(bos.value, SyntaxValue::Bool(true));
     assert_eq!(bos.span.start, BitPos::new(5, 6));
@@ -151,6 +167,8 @@ fn nil_packet_exact_multiples_and_two_open_ends_keep_distinct_offsets() {
     let p = report.parsed.unwrap();
     coverage(&report.tree, data.len());
     assert_eq!(p.fragments.len(), 5);
+    // The two nil packets have no uninterpreted bytes.
+    assert_eq!(report.tree.coverage().opaque_ranges, 3);
     let offsets = [34..34, 34..289, 289..289, 289..294, 294..804];
     for (i, (f, range)) in p.fragments.iter().zip(offsets).enumerate() {
         assert_eq!(f.range, range);

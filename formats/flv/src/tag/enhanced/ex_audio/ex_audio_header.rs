@@ -8,7 +8,7 @@ use crate::{
     errors::FLVError,
     tag::{
         audio_tag_header::{self, AACPacketType},
-        enhanced::AvMultiTrackType,
+        enhanced::{AvMultiTrackType, ModExSize},
     },
 };
 
@@ -227,6 +227,7 @@ pub struct AudioTrackInfo {
 )]
 #[wire_transient(
     sound_format,
+    domain = Fixed,
     doc = "4-bit SoundFormat sentinel selecting the Enhanced RTMP v2 extended audio header.",
     note = "Must equal 9 (SoundFormat::ExHeader)."
 )]
@@ -236,16 +237,19 @@ pub struct AudioTrackInfo {
 )]
 #[wire_transient(
     mod_ex_data_size,
+    values = ModExSize,
     doc = "Modifier payload byte length minus 1; 255 indicates a 16-bit extended length follows.",
     note = "Encoded as payload byte length minus 1; TimestampOffsetNano uses 2 (3 bytes) or 255 with extended value 2."
 )]
 #[wire_transient(
     mod_ex_data_size_extended,
+    domain = Numeric,
     doc = "16-bit modifier payload byte length minus 1 present only when mod_ex_data_size is 255.",
     note = "Encoded as payload byte length minus 1."
 )]
 #[wire_transient(
     timestamp_nano,
+    domain = Numeric,
     unit = "ns",
     doc = "24-bit unsigned sub-millisecond timestamp offset added to the tag millisecond timestamp."
 )]
@@ -270,16 +274,19 @@ pub struct AudioTrackInfo {
 )]
 #[wire_transient(
     track_id,
+    domain = Identifier,
     doc = "8-bit audio track identifier distinguishing concurrent tracks within a multitrack stream.",
     note = "Must be unique within a single multitrack packet."
 )]
 #[wire_transient(
     track_data_size,
     unit = "bytes",
+    quantity = PayloadBytes,
     doc = "24-bit byte length of the following audio track payload."
 )]
 #[wire_transient(
     track_payload,
+    domain = Opaque,
     doc = "Raw coded audio or sequence payload bytes for this multitrack entry."
 )]
 pub struct ExAudioTagHeader {

@@ -12,26 +12,30 @@ use crate::errors::AmfResult;
 mod reader;
 mod writer;
 
-/// @see: 2.1 Types Overview
 mod amf0_marker {
-    pub const NUMBER: u8 = 0x00;
-    pub const BOOLEAN: u8 = 0x01;
-    pub const STRING: u8 = 0x02;
-    pub const OBJECT: u8 = 0x03;
-    pub const MOVIECLIP: u8 = 0x04; // reserved, not supported
-    pub const NULL: u8 = 0x05;
-    pub const UNDEFINED: u8 = 0x06;
-    pub const REFERENCE: u8 = 0x07;
-    pub const ECMA_ARRAY: u8 = 0x08;
-    pub const OBJECT_END: u8 = 0x09;
-    pub const STRICT_ARRAY: u8 = 0x0a;
-    pub const DATE: u8 = 0x0b;
-    pub const LONG_STRING: u8 = 0x0c;
-    pub const UNSUPPORTED: u8 = 0x0d;
-    pub const RECORDSET: u8 = 0x0e; // reserved, not supported
-    pub const XML_DOCUMENT: u8 = 0x0f;
-    pub const TYPED_OBJECT: u8 = 0x10;
-    pub const AVMPLUS_OBJECT: u8 = 0x11;
+    amf_markers! {
+        "amf0.marker", media_standards::AMF0, "2.1",
+        [
+            (NUMBER = 0x00, Assigned, "Number", "An IEEE 754 double-precision number."),
+            (BOOLEAN = 0x01, Assigned, "Boolean", "A Boolean encoded in the following byte."),
+            (STRING = 0x02, Assigned, "String", "UTF-8 text with a 16-bit byte length."),
+            (OBJECT = 0x03, Assigned, "Object", "An anonymous object with named properties."),
+            (MOVIECLIP = 0x04, Reserved, "Movie clip", "Reserved for the MovieClip type."),
+            (NULL = 0x05, Assigned, "Null", "The null value with no payload."),
+            (UNDEFINED = 0x06, Assigned, "Undefined", "The undefined value with no payload."),
+            (REFERENCE = 0x07, Assigned, "Reference", "A 16-bit index of an earlier complex object."),
+            (ECMA_ARRAY = 0x08, Assigned, "ECMA array", "An associative array of named properties."),
+            (OBJECT_END = 0x09, Assigned, "Object end", "Ends a property list after an empty name."),
+            (STRICT_ARRAY = 0x0a, Assigned, "Strict array", "A counted sequence of AMF 0 values."),
+            (DATE = 0x0b, Assigned, "Date", "UTC milliseconds followed by a reserved offset."),
+            (LONG_STRING = 0x0c, Assigned, "Long string", "UTF-8 text with a 32-bit byte length."),
+            (UNSUPPORTED = 0x0d, Assigned, "Unsupported", "A placeholder for an unserializable value."),
+            (RECORDSET = 0x0e, Reserved, "Record set", "Reserved for the RecordSet type."),
+            (XML_DOCUMENT = 0x0f, Assigned, "XML document", "An XML document encoded as a long string."),
+            (TYPED_OBJECT = 0x10, Assigned, "Typed object", "A class name followed by named properties."),
+            (AVMPLUS_OBJECT = 0x11, Assigned, "AVM+ object", "The next value uses AMF 3 encoding."),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, WireSchema)]
@@ -39,59 +43,74 @@ mod amf0_marker {
 #[wire_transient(
     marker,
     hex,
+    values = amf0_marker::Marker,
     doc = "Leading AMF 0 type marker byte (0x00..=0x11) selecting the payload encoding that follows."
 )]
 #[wire_transient(
     number,
+    domain = Numeric,
     doc = "IEEE 754 big-endian 64-bit floating-point payload for an AMF 0 Number value."
 )]
 #[wire_transient(
     boolean,
+    domain = Flag,
     doc = "1-byte AMF 0 Boolean payload where 0 is false and any nonzero value is true."
 )]
 #[wire_transient(
     length,
+    quantity = PayloadBytes,
     doc = "UTF-8 byte length encoded as a big-endian u16 for strings and typed object class names or a u32 for long strings and XML documents."
 )]
 #[wire_transient(
     string,
+    domain = Text,
     doc = "UTF-8 text bytes for AMF 0 String, Long String, or XML Document bounded by the preceding length."
 )]
 #[wire_transient(
     key_length,
+    quantity = PayloadBytes,
     doc = "Big-endian 16-bit byte length of this AMF 0 property name. A zero length alone can also introduce an empty key."
 )]
 #[wire_transient(
     key,
+    domain = Text,
     doc = "UTF-8 property name bytes for an AMF 0 Object, Typed Object, or ECMA Array entry."
 )]
 #[wire_transient(
     object_end,
+    domain = Fixed,
     hex,
     doc = "3-byte object terminator sequence (0x00 0x00 0x09) closing an AMF 0 Object, Typed Object, or ECMA Array property list."
 )]
 #[wire_transient(
     reference_index,
+    domain = Numeric,
     doc = "Big-endian 16-bit zero-based index into the AMF 0 object reference table for an already-decoded complex value."
 )]
 #[wire_transient(
     ecma_count,
+    domain = Numeric,
     doc = "Big-endian 32-bit approximate entry count hint preceding an AMF 0 ECMA Array's object-end-terminated property list."
 )]
 #[wire_transient(
     array_count,
+    domain = Numeric,
     doc = "Big-endian 32-bit exact element count for an AMF 0 Strict Array."
 )]
 #[wire_transient(
     date_timestamp,
+    domain = Numeric,
+    unit = "ms",
     doc = "IEEE 754 big-endian 64-bit float milliseconds since the Unix epoch for an AMF 0 Date value."
 )]
 #[wire_transient(
     time_zone,
+    domain = Reserved,
     doc = "Reserved signed 16-bit offset. It should be zero and does not modify the UTC date."
 )]
 #[wire_transient(
     class_name,
+    domain = Text,
     doc = "UTF-8 class name string for an AMF 0 Typed Object whose byte length is given by the preceding u16 length."
 )]
 #[wire_scope(
