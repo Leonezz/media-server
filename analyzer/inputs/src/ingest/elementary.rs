@@ -348,10 +348,16 @@ fn av2_auxiliary_plane(frame: &Av2CodedFrame) -> Option<AuxiliaryPlane> {
 // AV2 §§6.8.10, 6.10.1 and 6.10.6. A full-stream probe selects no
 // particular operating point. Only report a common description, allowing
 // another applicable declaration to supply unspecified CICP components.
-fn av2_layer_color(
-    frame: &Av2CodedFrame,
-    points: impl Iterator<Item = Av2Color>,
-) -> Option<Av2Color> {
+pub(crate) fn av2_frame_color(frame: &Av2CodedFrame, tu: &Av2TemporalUnit) -> Option<Av2Color> {
+    let config = frame.config();
+    if let Some(color) = config.content_obu().and_then(|_| config.color()) {
+        return Some(color);
+    }
+    let points = tu
+        .operating_point_colors()
+        .iter()
+        .filter(|binding| binding.applies_to(frame.header()))
+        .filter_map(|binding| binding.info.color());
     let layers = av2_layers(frame).filter_map(|x| x.lcr_xlayer_color_info?.color());
     let mut colors = layers.chain(points);
     let first = colors.next()?;
@@ -1209,7 +1215,7 @@ impl AssemblyIndex {
                     .removal_timings()
                     .iter()
                     .filter_map(|t| t.operating_points);
-                let color_sets = points.clone().map(|binding| binding.source.set);
+                let color_sets = points.map(|binding| binding.source.set);
                 let requested = input.selected.map(|choice| choice.source.set);
                 for set in requested.into_iter().chain(timing_sets).chain(color_sets) {
                     let id = origin(set.offset)?;
@@ -1272,9 +1278,7 @@ impl AssemblyIndex {
                     sequence,
                     multi_frame,
                     content,
-                    color: content.and_then(|_| config.color()).or_else(|| {
-                        av2_layer_color(frame, points.filter_map(|binding| binding.info.color()))
-                    }),
+                    color: av2_frame_color(frame, tu),
                 },
             });
         }

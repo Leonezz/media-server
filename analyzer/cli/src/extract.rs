@@ -7,7 +7,7 @@ use analyzer_core::{
     TrackId, TrackKind,
     export::{ExistingFile, ExportTarget},
 };
-use analyzer_inputs::{Movie, MovieInventory};
+use analyzer_inputs::{Movie, MovieInventory, formats, ingest::elementary::assemblies};
 use clap::Args;
 use serde_json::json;
 
@@ -50,7 +50,9 @@ pub struct Request {
     /// Zero-based MP4 audio track. Omit video for audio only.
     #[arg(long)]
     pub audio_track: Option<u32>,
-    /// Reconstruct AV2 Annex B from one clear MP4 video track. No audio or timestamps.
+    /// Extract AV2 Annex B from one clear MP4 video track, or from a whole
+    /// OBU or AV02 IVF input with --av2-operating-point and --av2-complete-stream.
+    /// No audio or timestamps.
     #[arg(long = "av2-annex-b", conflicts_with = "audio_track")]
     pub av2_annex_b: bool,
     /// Show the validated plan without opening a destination.
@@ -107,6 +109,20 @@ impl Request {
             ));
         }
         if self.av2_annex_b {
+            if matches!(s.format, formats::AV2_OBU | formats::IVF) {
+                if self.video_track.is_some() {
+                    return Err(ProbeError::Usage("--video-track requires an MP4 source"));
+                }
+                let [video] = s.tracks.as_slice() else {
+                    return Err(ProbeError::Unavailable("expected one AV2 video track"));
+                };
+                if assemblies(s).is_none_or(|a| a.requested_av2_operating_point().is_none()) {
+                    return Err(ProbeError::Unavailable(
+                        "OBU or AV02 IVF extraction requires --av2-operating-point and --av2-complete-stream",
+                    ));
+                }
+                return Ok(ExportTarget::Av2AnnexB(video.id));
+            }
             let mut candidates = s.mp4_av2_tracks().filter(|track| {
                 crate::selection::matches_media_track(s, self.video_track, track.id)
             });
@@ -225,7 +241,7 @@ impl Request {
         let end = plan.output.end_frame;
         // MP4 plans copy physical samples. Their stsd and in-band
         // configuration records are reported separately.
-        let samples_only = plan.selected_tracks().is_some();
+        let samples_only = s.format == formats::MP4 && plan.selected_tracks().is_some();
         let mut total = 0;
         let mut tracks = Vec::new();
         for track in s

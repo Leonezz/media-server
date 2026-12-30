@@ -421,3 +421,225 @@ fn av2_operating_point_keeps_original_units_and_never_exports_an_undeclared_part
         assert!(export_sample_bytes(&selected, cut).is_err());
     }
 }
+
+#[test]
+fn av2_selected_annex_b_preserves_source_obus_and_reopens_without_a_point() {
+    use analyzer_inputs::{ExportRange, export_sample_bytes};
+    const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    const GLOBAL: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-global-ops.obu");
+    // AVM 1.0.0 --all-layers, source --select-local-ops=0,0,0 and
+    // unselected standalone output both decode to 3 pictures. The second
+    // fixture retains both Xs (X0 M0 and X1 M0/M1) and their original MSDO.
+    for (raw, choice, ranges, displays) in [
+        (TIP, "0:0:0", &[0..74, 86..100, 113..122][..], 3),
+        (
+            GLOBAL,
+            "31:1:0",
+            &[0..90, 102..194, 207..242, 250..266][..],
+            9,
+        ),
+    ] {
+        let expected: Vec<_> = ranges
+            .iter()
+            .flat_map(|r| raw[r.clone()].iter().copied())
+            .collect();
+        let split = ranges[0].end;
+        let point = InputOptions::parse_av2_operating_point(choice).unwrap();
+        for (data, format) in [
+            (Bytes::from_static(raw), formats::AV2_OBU),
+            // One TU can cross records and a record can contain several TUs.
+            (
+                ivf_records(&[(31, &raw[..split]), (35, &raw[split..])]),
+                formats::IVF,
+            ),
+        ] {
+            let source = ByteSource::from_bytes("original", data.clone());
+            let s = complete()
+                .with_av2_operating_point(point)
+                .open_source(source.clone(), format)
+                .unwrap();
+            let all = ExportRange {
+                start_frame: 0,
+                end_frame: s.frames.len() - 1,
+                snap_to_gop_idr: true,
+            };
+            let req = all.av2_annex_b(s.tracks[0].id);
+            let mut checks = 0;
+            assert!(matches!(
+                s.export_plan_with_cancel(req, || {
+                    checks += 1;
+                    checks == 4
+                }),
+                Err(AnalyzerError::Cancelled)
+            ));
+            let plan = s.export_plan(req).unwrap();
+            assert_eq!(plan.total_bytes, expected.len());
+            assert_eq!(
+                plan.first_picture,
+                Some(assemblies(&s).unwrap().frames()[0].record)
+            );
+            let out = export_sample_bytes(&s, req).unwrap();
+            assert_eq!(out.as_ref(), expected);
+            let plain = open(out, formats::AV2_OBU).unwrap();
+            assert_eq!(plain.presentation().displays().len(), displays);
+            assert_eq!(export_sample_bytes(&s, all).unwrap(), data);
+            assert!(s.export_plan(all.av2_annex_b(TrackId(9))).is_err());
+            let mut cut = req;
+            cut.range.start_frame = 1;
+            assert!(s.export_plan(cut).is_err());
+            cut.range = all;
+            cut.range.end_frame -= 1;
+            assert!(s.export_plan(cut).is_err());
+            for options in [
+                complete(),
+                InputOptions::default().with_av2_operating_point(point),
+            ] {
+                let other = options.open_source(source.clone(), format).unwrap();
+                assert!(other.export_plan(req).is_err());
+                assert_eq!(export_sample_bytes(&other, all).unwrap(), data);
+            }
+        }
+    }
+}
+
+#[test]
+fn av2_selected_annex_b_preserves_prefixes_and_rejects_lossy_projections() {
+    use analyzer_inputs::{ExportRange, export_sample_bytes};
+    let tip = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    let deliver = |data: Vec<u8>, choice: &str| {
+        let point = InputOptions::parse_av2_operating_point(choice).unwrap();
+        let original = Bytes::from(data);
+        let source = ByteSource::from_bytes("projection", original.clone());
+        let s = complete()
+            .with_av2_operating_point(point)
+            .open_source(source, formats::AV2_OBU)
+            .unwrap();
+        let all = ExportRange {
+            start_frame: 0,
+            end_frame: s.frames.len() - 1,
+            snap_to_gop_idr: false,
+        };
+        assert_eq!(export_sample_bytes(&s, all).unwrap(), original);
+        let req = all.av2_annex_b(s.tracks[0].id);
+        let plan = s.export_plan(req);
+        let out = export_sample_bytes(&s, req);
+        assert_eq!(plan.is_ok(), out.is_ok());
+        out
+    };
+    // Non-minimal TD length, global §6.16 metadata targeting M0.
+    let prefix = [0x81, 0, 8, 7, 0xa0, 31, 0x11, 3, 0x41, 7, 0x80];
+    let raw = [&prefix[..], &tip[2..]].concat();
+    assert_eq!(
+        deliver(raw, "0:0:0").unwrap(),
+        [&prefix[..], &tip[2..74], &tip[86..100], &tip[113..122]].concat()
+    );
+    // No M0 frame in the second TU. Its cancellation must not be discarded
+    // or attached to the next picture to make the empty TU look legal.
+    let empty = [
+        &prefix[..],
+        &tip[2..74],
+        &[1, 8, 5, 0xa0, 31, 8, 3, 0x80],
+        &tip[74..],
+    ]
+    .concat();
+    assert!(
+        deliver(empty, "0:0:0")
+            .unwrap_err()
+            .to_string()
+            .contains("empty temporal unit")
+    );
+    // Two applicable points have different range flags. Copying just
+    // the OBUs would leave a no-selection consumer without this colour.
+    let colors = [
+        &tip[..17],
+        &[13, 0x48, 10, 0, 4, 3, 0x30, 4, 0x40, 3, 0x20, 4, 0x40, 0x40],
+        &tip[17..],
+    ]
+    .concat();
+    for choice in ["0:1:0", "0:1:1"] {
+        assert!(
+            deliver(colors.clone(), choice)
+                .unwrap_err()
+                .to_string()
+                .contains("colour")
+        );
+    }
+    // Two independent CLKs followed by an M1 SEF. The selected M1 point
+    // decodes but the preserved M0 point would have no CLK (§7.3.6).
+    let disjoint = [
+        &tip[..8],
+        &[11, 0x48, 2, 0, 0, 2, 0, 0x44, 2, 0, 0x84, 0x40],
+        &[0x19, 4, 0x88, 0x0a, 0x24, 0xca, 0xbf, 0xfe, 0x37, 0xe7],
+        &tip[26..74],
+        &[32, 0x90, 0x20, tip[44], 10],
+        &tip[46..74],
+        &[1, 8, 4, 0xb0, 0x20, 0xe8, 0x0c],
+    ]
+    .concat();
+    assert!(matches!(
+        deliver(disjoint, "0:0:1"),
+        Err(AnalyzerError::InvalidRecord(_))
+    ));
+    // This point retains only X0. A multistream declaration cannot become
+    // a standalone sequence containing only one X throughout (§7.3.1).
+    let global = include_bytes!("../../../../codec/av2/tests/data/avm-global-ops.obu");
+    let x0 = [
+        &global[..11],
+        &[12, 0xc8, 31, 9, 0, 0, 5, 0, 0, 0, 0, 0x80, 0x40],
+        &global[27..],
+    ]
+    .concat();
+    assert!(
+        deliver(x0, "31:1:0")
+            .unwrap_err()
+            .to_string()
+            .contains("one X layer")
+    );
+}
+
+#[test]
+fn av2_selected_annex_b_keeps_redisplays_and_drains_the_same_producers_at_end() {
+    use analyzer_inputs::{ExportRange, export_sample_bytes};
+    let order = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-ordering.obu");
+    let pending = include_bytes!("../../../../codec/av2/tests/data/avm-order-projection.obu");
+    let point = InputOptions::parse_av2_operating_point("0:0:0").unwrap();
+    let options = complete().with_av2_operating_point(point);
+    // The second stream has just M0. Reuse the first one's T0 OPS.
+    let tail = [&pending[..2], &order[8..17], &pending[2..]].concat();
+    for (raw, releases) in [(&order[..], &[][..]), (&tail, &[7, 6][..])] {
+        let source = ByteSource::from_bytes("ordered", Bytes::copy_from_slice(raw));
+        let selected = options.open_source(source, formats::AV2_OBU).unwrap();
+        let all = ExportRange {
+            start_frame: 0,
+            end_frame: selected.frames.len() - 1,
+            snap_to_gop_idr: false,
+        };
+        let emitted = export_sample_bytes(&selected, all.av2_annex_b(TrackId(0))).unwrap();
+        let plain = open(emitted, formats::AV2_OBU).unwrap();
+        let events = |s: &AnalysisSession| {
+            s.presentation()
+                .displays()
+                .iter()
+                .map(|d| {
+                    (
+                        d.target.unwrap().0,
+                        d.release,
+                        s.presentation().is_explicit_redisplay(d.id),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let actual = events(&plain);
+        assert_eq!(actual, events(&selected));
+        assert!(
+            actual
+                .iter()
+                .filter(|(_, r, _)| *r == DisplayRelease::EndOfBitstream)
+                .map(|(id, _, _)| *id)
+                .eq(releases.iter().copied())
+        );
+        if releases.is_empty() {
+            assert!(actual.iter().any(|(_, _, redisplay)| *redisplay));
+        }
+    }
+}

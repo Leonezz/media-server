@@ -414,9 +414,12 @@ configuration. A citation alone says nothing about which checks ran.
   displays at the first retained instruction without carrying parameters or
   reference pictures into the new entry.
   The presentation graph and decoder consume the same selected instructions.
-  Only a full copy of the original recording is available for export.
-  The [planner](inputs/src/export/plan.rs) rejects partial ranges and track
-  selection before opening the destination. For a paired MP4 the writer
+  The [planner](inputs/src/export/plan.rs) requires the full record range.
+  Source export copies every layer. For complete OBU and AV02 IVF inputs,
+  [explicit Annex B export](inputs/src/export/av2.rs) reassembles the
+  selected OBUs independently, preserving the original length fields.
+  It checks references, metadata and every display release before writing.
+  For a paired MP4 the source writer
   streams the initialization and media sources in that order, including
   original boxes and samples omitted from playback.
 - **Complete AV2 recordings.** For AV2 Annex B, AV02 IVF or AV2 MP4,

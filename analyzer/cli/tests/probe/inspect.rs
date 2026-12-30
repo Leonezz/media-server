@@ -803,6 +803,71 @@ fn av2_pending_picture_can_trigger_earlier_displays() {
 }
 
 #[test]
+fn av2_selected_annex_b_preflight_matches_the_stream_and_leaves_source_copy_intact() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = "../../codec/av2/tests/data/avm-mlayer-tip.obu";
+    let original = std::fs::read(input).unwrap();
+    let output = temp.path().join("point.obu");
+    let path = output.to_str().unwrap();
+    let with = |records, destination, extra: &[&'static str]| {
+        [
+            "extract",
+            input,
+            "--records",
+            records,
+            "--av2-operating-point",
+            "0:0:0",
+            "-o",
+            destination,
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .collect::<Vec<_>>()
+    };
+    let selected = ["--av2-complete-stream", "--av2-annex-b"];
+    probe(&with("0..12", path, &["--av2-annex-b"]), 2);
+    probe(
+        &with(
+            "0..12",
+            path,
+            &[
+                "--av2-complete-stream",
+                "--av2-annex-b",
+                "--video-track",
+                "0",
+            ],
+        ),
+        2,
+    );
+    probe(&with("1..12", path, &selected), 2);
+    let mut dry = with("0..12", path, &selected);
+    dry.push("--dry-run");
+    let plan = report(&dry);
+    assert!(!output.exists());
+    let data = &plan["data"];
+    assert_eq!(data["output"]["format"], "av2-annex-b");
+    assert_eq!(data["file_bytes"], 97);
+    assert_eq!(data["first_picture"], 4);
+    assert_eq!(data["remux"], false);
+    let written = report(&with("0..12", path, &selected));
+    assert_eq!(written["data"]["output"], data["output"]);
+    assert_eq!(written["data"]["file_bytes"], data["file_bytes"]);
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        [&original[..74], &original[86..100], &original[113..122]].concat()
+    );
+    let reopened = report(&["query", "displays", path, "--av2-complete-stream"]);
+    assert_eq!(reopened["data"]["rows"].as_array().unwrap().len(), 3);
+    let copy = temp.path().join("all.obu");
+    report(&with(
+        "0..12",
+        copy.to_str().unwrap(),
+        &["--av2-complete-stream"],
+    ));
+    assert_eq!(std::fs::read(copy).unwrap(), original);
+}
+
+#[test]
 fn av2_annex_b_preflights_the_selected_track_and_reopens_the_written_stream() {
     use analyzer_inputs::demo::{Av2SampleEntryKind::*, build_av2_mp4};
 

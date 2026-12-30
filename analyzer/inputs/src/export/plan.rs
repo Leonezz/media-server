@@ -195,6 +195,7 @@ impl ExportIndex {
 pub(super) enum Layout {
     Mp4(mp4::MoviePlan),
     Av2AnnexB(mp4::Av2StreamPlan),
+    Av2Point(crate::Av2OperatingPoint),
     Flv {
         header: usize,
         configs: Vec<FrameId>,
@@ -220,6 +221,19 @@ pub(super) fn prepare(
     let ExportRequest { range, target } = request;
     let index = &owner.export;
     let projected = owner.selected_av2_point();
+    if matches!(target, ExportTarget::Av2AnnexB(_))
+        && matches!(
+            session.format,
+            crate::formats::AV2_OBU | crate::formats::IVF
+        )
+    {
+        return super::av2::prepare(
+            &owner.container_configs.video_assembly,
+            session,
+            request,
+            checkpoint,
+        );
+    }
     // An operating point filters the presentation, not the physical source.
     // Neither a cut nor a remux may silently remove layers or their dependencies.
     if projected
@@ -228,7 +242,7 @@ pub(super) fn prepare(
             || range.end_frame + 1 != session.frames.len())
     {
         return Err(AnalyzerError::InvalidRange(
-            "AV2 operating point selection supports only a full source export with all layers"
+            "AV2 source copy with an operating point requires all records, layers and tracks"
                 .into(),
         ));
     }

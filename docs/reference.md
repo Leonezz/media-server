@@ -749,7 +749,7 @@ AV2 长度前缀完整但值为零时，只标记该前缀损坏并继续检查�
 - 对 AV2 Annex B、`AV02` IVF 或 AV2 MP4 录制文件，`yams-probe` 和 `yams-analyzer` 可用 `--av2-operating-point X:OPS:INDEX` 选择[操作点](../codec/av2/src/assembly/selection.rs)。X 为 0 至 30 时指定本地操作点集所在的扩展层，31 表示全局操作点集。OPS 是 0 至 15 的集标识，INDEX 是从 0 开始的点序号，最高为 6。选择需要有效的声明和对应的参考链。指定的操作点缺失时会报告错误。比较两份文件时分别使用 `--left-av2-operating-point` 和 `--right-av2-operating-point`。
 - 初始化段与媒体段分开保存时，可用 `yams-probe query displays media.m4s --init init.mp4`，比较时用 `--left-init`、`--right-init`。桌面端可按任意顺序同时打开两个文件。命令行的 `--init` 只能指定初始化段。识别出配对后，选层与完整码流选项作用于组合输入，配对错误会一次性报告。阅读原始字段时仍可区分两个文件及各自的偏移。
 - MP4 选层按输入的 AV2 轨道逐一验证。每次切换样本条目，都从该条目的配置和样本重新取得操作点集。外带声明、带内声明和允许重复的副本均保留实际文件位置。交织的其它轨道不会参与当前轨道的解码。被完全滤掉的样本仍保留原始单元，时钟和随机访问标记按原始样本检查。
-- 选层后，`query pictures` 和 `query displays` 按所选画面编号，JSON 的 `source.av2_operating_point` 标明请求，行内 `av2_operating_point_set` 给出生效声明的单元号和记录号。可用 `inspect --record` 查看被跳过的原始帧头。选层会话只接受从第一条到最后一条记录的原样导出，保留全部层和轨道。分开保存的 MP4 会按初始化段、媒体段的顺序逐字节复制到同一文件。截取子区间、选轨重封装或转为 Annex B 都会在写出前被拒绝。选层可与 `--av2-complete-stream` 合用。
+- 选层后，`query pictures` 和 `query displays` 按所选画面编号，JSON 的 `source.av2_operating_point` 标明请求，行内 `av2_operating_point_set` 给出生效声明的单元号和记录号。可用 `inspect --record` 查看被跳过的原始帧头。选层后默认导出要求覆盖从第一条到最后一条记录，逐字节保留全部层和轨道。分开保存的 MP4 会按初始化段、媒体段的顺序复制到同一文件。选层时不支持截取子区间或选轨重封装。要只提取所选层，可对完整裸流或 AV02 IVF 使用 [Annex B 导出](#av2-annex-b)。
 - 从多流录制片段开始预览时，各扩展层分别等待自己的随机访问点。已起播的流可以继续输出。等待期间的 OBU 仍可检查。即使等待和起播发生在同一条 IVF 记录内，也按时间单元顺序回放。单流片段可保留缺少历史的画面供诊断，这些画面不能充当后续流的起播依据。
 - 一条指令可触发多幅画面显示。显示已有帧（SEF）可再次显示参考槽中的画面，无需生成第二幅重建图像。遇到历史中断、顺序冲突或不支持的层依赖时停止推导。仅到达文件末尾不会强行输出等待中的画面。
 - [完整码流的最后一批显示](../analyzer/inputs/tests/elementary_video/av2_complete.rs)需要由调用者确认输入完整。对本地 AV2 裸流、`AV02` IVF 或[包含初始化信息和全部样本的 AV2 MP4](../analyzer/inputs/src/ingest/mp4/av2.rs)，给 `yams-probe` 或 `yams-analyzer` 加上 `--av2-complete-stream`。比较两个文件时用 `--left-av2-complete-stream`、`--right-av2-complete-stream` 分别声明。索引检查记录边界、引用历史和输出顺序，遇到截断或无法解析的依赖会中止。要校验实际像素，仍需运行解码检查。
@@ -791,6 +791,14 @@ AV2 样例的记录 1 依次显示画面 2 和画面 1。选择显示事件 2 �
 选择已配对的 AV2 颜色轨会自动带上透明度轨。导出时保留两条轨道各自的合成时间和两者共同的可见区间。时间选区会包含触发延迟显示所需的样本，必要时回溯到两轨均可重放的位置。预检会按选区的实际起点换算目标时钟。如果两个解码时间在目标时基下合为同一刻，或者合成偏移无法表示，将在创建文件前报错。
 
 <a id="av2-annex-b"></a>
+
+**按操作点提取 AV2 裸流。** 对完整的 AV2 裸流或 AV02 IVF，指定操作点并选中全部输入记录。例如，仓内的双层样本有 12 条记录（`0..12` 不含终点），以下命令提取其中一个操作点。
+
+```bash
+yams-probe extract codec/av2/tests/data/avm-mlayer-tip.obu --records 0..12 --av2-operating-point 0:0:0 --av2-complete-stream --av2-annex-b -o layer.obu
+```
+
+[提取器](../analyzer/inputs/src/export/av2.rs) 按原顺序保留选中的 OBU 字节，去掉 IVF 包头和时间戳。写文件前按普通码流重新装配，核对参考、颜色、元数据和显示顺序。空时间单元、缺失的关键帧或多流声明仅剩一个 X 层都会导致拒绝。加上 `--dry-run` 可预检，`output.records` 统计输入记录，`file_bytes` 给出输出长度。
 
 **从 MP4 提取 AV2 裸流。** 桌面导出对话框和 `yams-probe extract --av2-annex-b` 都能从一个未加密的 AV2 视频轨生成带长度前缀的 OBU 流。选区必须包含可独立起播的首帧。多条视频轨用 `--video-track` 指定从零开始的轨道编号。输出不含音频和容器时间戳。默认会回溯到可起播位置，`--no-snap-idr` 要求从指定位置开始。
 
