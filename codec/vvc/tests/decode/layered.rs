@@ -7,7 +7,7 @@ use codec_vvc::{
         VvcOlsSelection,
     },
     decode::{BlockMap, LayeredDecodeError, LayeredDecodeSupport, LayeredDecoder},
-    output::VvcLayeredOutputOrder,
+    output::{VvcLayeredOutputOrder, VvcOrderSignal, VvcPictureOutputBatch},
 };
 
 const GROUPED: &[u8] = include_bytes!("../vtm-grouped.vvc");
@@ -155,6 +155,26 @@ fn failure<T>(result: Result<T, LayeredDecodeError>, expected_index: Option<usiz
     };
     assert_eq!(error.picture_index, expected_index);
     error.source
+}
+
+fn preflight<T: Copy + Eq>(
+    support: &mut LayeredDecodeSupport<T>,
+    au: &VvcLayeredAccessUnit,
+    ids: &[T],
+) -> Vec<VvcPictureOutputBatch<T>> {
+    let status = support
+        .advance(au, ids, |_, _| panic!("unexpected order failure"))
+        .unwrap();
+    status.support.unwrap();
+    status.batches
+}
+
+fn preflight_three_layers(aus: &[VvcLayeredAccessUnit]) -> Vec<Vec<VvcPictureOutputBatch<usize>>> {
+    let mut support = LayeredDecodeSupport::default();
+    aus.iter()
+        .enumerate()
+        .map(|(i, au)| preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]))
+        .collect()
 }
 
 #[test]
@@ -319,12 +339,11 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
         let mut pocs = [Vec::new(), Vec::new()];
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
         let mut support = LayeredDecodeSupport::default();
-        let mut order = VvcLayeredOutputOrder::default();
         let aus = projected(data);
         for (i, au) in aus.iter().enumerate() {
             let ids = [2 * i, 2 * i + 1];
             let count = au.pictures().len();
-            let batches = order.observe_au(au, &ids[..count]).unwrap();
+            let batches = preflight(&mut support, au, &ids[..count]);
             if i == 1 && data == MMVD_NATIVE {
                 for pu in au.pictures() {
                     let seq = pu.config().sequence();
@@ -340,7 +359,6 @@ fn vtm_native_samples_and_hashes_match_each_pu_including_hidden_layers() {
                         .all(|r| !r.scale.unwrap().constraints_active)
                 );
             }
-            support.advance(au, &batches).unwrap();
             let pictures = decoder.decode(au).unwrap();
             assert_eq!(pictures.len(), count);
             for (pu, picture) in au.pictures().zip(pictures) {
@@ -501,18 +519,28 @@ fn a_reselected_parameter_snapshot_does_not_establish_suffix_delivery() {
     let next = seeded(&next, std::slice::from_ref(param));
     for keep in [false, true] {
         let mut decoder = LayeredDecoder::default();
+        let mut support = LayeredDecodeSupport::default();
+        preflight(&mut support, &first[0], &[0, 1]);
         verified(decoder.decode(&first[0]).unwrap());
-        decoder.reselect(|kind, id| keep && kind == codec_vvc::VvcApsType::Lmcs && id == 2);
-        verified(decoder.decode(&next[0]).unwrap());
-        if keep {
-            for au in &next[1..] {
-                verified(decoder.decode(au).unwrap());
+        let retained = |kind, id| keep && kind == codec_vvc::VvcApsType::Lmcs && id == 2;
+        decoder.reselect(retained);
+        support.reselect(retained);
+        for (i, au) in next.iter().enumerate() {
+            let ids = [2 * i + 2, 2 * i + 3];
+            let status = support
+                .advance(au, &ids[..au.pictures().len()], |_, _| unreachable!())
+                .unwrap();
+            if !keep && i == 1 {
+                for error in [
+                    failure(status.support, Some(1)),
+                    failure(decoder.decode(au), Some(1)),
+                ] {
+                    assert!(matches!(error, DecodeError::MissingReference));
+                }
+                break;
             }
-        } else {
-            assert!(matches!(
-                failure(decoder.decode(&next[1]), Some(1)),
-                DecodeError::MissingReference
-            ));
+            status.support.unwrap();
+            verified(decoder.decode(au).unwrap());
         }
     }
 }
@@ -574,28 +602,268 @@ fn an_error_in_the_last_pu_discards_the_first_and_every_reference() {
 }
 
 #[test]
-fn inter_layer_prediction_requires_the_exact_earlier_pu_and_supported_geometry() {
+fn preflight_and_output_order_reject_a_foreign_assembler_even_with_identical_bytes() {
+    let first = projected(GROUPED);
+    let other = projected(GROUPED);
+    let mut support = LayeredDecodeSupport::default();
+    preflight(&mut support, &first[0], &[0, 1]);
+    for au in [&other[1], &first[1]] {
+        assert!(matches!(
+            support.advance(au, &[2, 3], |_, _| unreachable!()),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "missing initial CVSS AU"
+            })
+        ));
+    }
+    let restart = preflight(&mut support, &other[0], &[4, 5]);
+    assert!(
+        restart
+            .iter()
+            .all(|p| p.batch.before.is_empty() && p.batch.discarded.is_empty())
+    );
+    preflight(&mut support, &other[1], &[6, 7]);
+}
+
+#[test]
+fn clearing_only_preflight_keeps_order_and_next_cvss_recovers() {
+    let aus = projected(&[GROUPED, GROUPED].concat());
     let mut support = LayeredDecodeSupport::default();
     let mut order = VvcLayeredOutputOrder::default();
-    let aus = projected(ILRP);
-    let mut first = order.observe_au(&aus[0], &[0, 1]).unwrap();
-    first[1].batch.references[0].lists[0][0].source = VvcReferenceSource::Picture { id: 1, poc: 0 };
-    assert!(matches!(
-        failure(support.advance(&aus[0], &first), Some(1)),
-        DecodeError::MissingReference
-    ));
-    let next = order.observe_au(&aus[1], &[2, 3]).unwrap();
-    assert!(matches!(
-        failure(support.advance(&aus[1], &next), None),
-        DecodeError::MissingReference
-    ));
-    // This sequence additionally uses ALF in the first scaled PU.
+    for (i, au) in aus.iter().enumerate() {
+        if i == 1 {
+            support.invalidate_preflight();
+        }
+        let ids = [2 * i, 2 * i + 1];
+        let status = support.advance(au, &ids, |_, _| unreachable!()).unwrap();
+        assert_eq!(status.batches, order.observe_au(au, &ids).unwrap());
+        if (1..3).contains(&i) {
+            assert!(matches!(
+                failure(status.support, None),
+                DecodeError::MissingReference
+            ));
+        } else {
+            status.support.unwrap();
+        }
+        if i == 3 {
+            assert!(au.starts_cvs());
+            assert_eq!(status.batches[0].batch.before, [0, 1, 2, 3, 4, 5]);
+        }
+    }
+}
+
+#[test]
+fn a_preflight_switch_transfers_pending_displays_but_no_old_references() {
+    let mut previous = LayeredDecodeSupport::default();
+    for (i, au) in projected(GROUPED).iter().enumerate() {
+        preflight(&mut previous, au, &[2 * i, 2 * i + 1]);
+    }
+    let next = projected(ILRP);
+    let mut switched = previous.clone();
+    switched.reselect(|_, _| false);
+    let mut moved =
+        LayeredDecodeSupport::from_pending_output(previous.clone().into_pending_output());
+    for support in [&mut switched, &mut moved] {
+        let start = preflight(support, &next[0], &[6, 7]);
+        assert_eq!(start[0].batch.before, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(start[0].retained_references, [(6, false)]);
+        assert_eq!(
+            start[1].batch.references[0].lists[0][0].source.id(),
+            Some(6)
+        );
+        preflight(support, &next[1], &[8, 9]);
+    }
+
+    // A single-layer transition can also take over the pending DPB.
+    for discard in [false, true] {
+        let mut bytes = VTM[..306].to_vec();
+        if discard {
+            bytes[194] |= 0x08; // sh_no_output_of_prior_pics_flag
+        }
+        let mut single =
+            VvcOutputOrder::from_pending_output(previous.clone().into_pending_output());
+        let row = single.observe(&assemble(&bytes)[0], 6).unwrap();
+        if discard {
+            assert_eq!(row.discarded, [0, 1, 2, 3, 4, 5]);
+            assert!(row.before.is_empty());
+        } else {
+            assert_eq!(row.before, [0, 1, 2, 3, 4, 5]);
+            assert!(row.discarded.is_empty());
+        }
+        let mut back = LayeredDecodeSupport::from_pending_output(single.into_pending_output());
+        let restart = preflight(&mut back, &next[0], &[7, 8]);
+        assert!(restart[0].batch.before.is_empty());
+    }
+
+    // The inverse switch preserves display order (POCs 3, 7), including
+    // when the IDs increase in decoding order.
+    let mut single = VvcOutputOrder::default();
+    for (id, au) in assemble(VVENC).iter().take(2).enumerate() {
+        single.observe(au, id).unwrap();
+    }
+    let mut back = LayeredDecodeSupport::from_pending_output(single.into_pending_output());
+    let restart = preflight(&mut back, &next[0], &[2, 3]);
+    assert_eq!(restart[0].batch.before, [1, 0]);
+    assert_eq!(restart[0].retained_references, [(2, false)]);
+
+    previous.reselect(|_, _| true);
+    assert!(
+        previous
+            .advance(&next[1], &[6, 7], |_, _| unreachable!())
+            .is_err()
+    );
+    let restart = preflight(&mut previous, &next[0], &[8, 9]);
+    assert!(
+        restart
+            .iter()
+            .all(|p| p.batch.before.is_empty() && p.batch.discarded.is_empty())
+    );
+}
+
+#[test]
+fn preflight_forwards_the_order_signal_and_drops_the_failed_au() {
+    use codec_vvc::{VvcNaluHeader, VvcNaluType};
+    // Add a dependent RAP indication to the last upper P slice.
+    // POC 1 in its active list is not the associated IRAP.
+    let mut header = VvcNaluHeader::new(VvcNaluType::PrefixSeiNut);
+    header.nuh_layer_id = 1.try_into().unwrap();
+    let bytes = [
+        &GROUPED[..946],
+        &[0, 0, 1],
+        &header.to_bytes().unwrap(),
+        &[145, 0, 0x80],
+        &GROUPED[946..],
+    ]
+    .concat();
+    let aus = projected(&bytes);
+    let mut support = LayeredDecodeSupport::default();
+    preflight(&mut support, &aus[0], &[0, 1]);
+    preflight(&mut support, &aus[1], &[2, 3]);
+    let mut at = None;
+    let result = support.advance(&aus[2], &[4, 5], |id, signal| at = Some((id, signal)));
+    assert!(result.is_err());
+    assert_eq!(at, Some((5, VvcOrderSignal::DependentRap(3))));
+    assert!(
+        support
+            .advance(&aus[1], &[6, 7], |_, _| unreachable!())
+            .is_err()
+    );
+    let restart = preflight(&mut support, &aus[0], &[8, 9]);
+    assert!(restart.iter().all(|p| p.batch.before.is_empty()));
+}
+
+#[test]
+fn a_cold_cra_keeps_skipped_rasl_ids_in_order_without_returning_pixels() {
+    use codec_vvc::{VvcNaluHeader, VvcNaluType};
+    // Both IDRs become CRA 2 with an inactive STRP to POC 0. Keep
+    // their CABAC and hashes. TRAIL 1 becomes RASL 1 on each layer.
+    let header = |kind, layer: u8| {
+        let mut nalu = VvcNaluHeader::new(kind);
+        nalu.nuh_layer_id = layer.try_into().unwrap();
+        nalu.to_bytes().unwrap()
+    };
+    let data = [
+        &GROUPED[..199],
+        &header(VvcNaluType::CraNut, 0),
+        &[0xc4, 0x0a, 0x40, 0x96, 0x37, 0xc0],
+        &GROUPED[206..485],
+        &header(VvcNaluType::CraNut, 1),
+        &[0xc2, 0x02, 0xb0, 0x25, 0x8d, 0xf0],
+        &GROUPED[492..652],
+        &header(VvcNaluType::RaslNut, 0),
+        &GROUPED[654..682],
+        &GROUPED[740..744],
+        &header(VvcNaluType::RaslNut, 1),
+        &GROUPED[746..780],
+    ]
+    .concat();
+    let aus = projected(&data);
+    let mut support = LayeredDecodeSupport::default();
+    let mut decoder = LayeredDecoder::default();
+    preflight(&mut support, &aus[0], &[0, 1]);
+    verified(decoder.decode(&aus[0]).unwrap());
+    let rasl = preflight(&mut support, &aus[1], &[2, 3]);
+    for pu in &rasl {
+        assert!(pu.batch.skipped_rasl);
+        assert!(pu.retained_references.contains(&(pu.id, false)));
+        assert_eq!(
+            pu.batch.references[0].collocated,
+            Some(VvcReferenceSource::Generated { poc: 0 })
+        );
+    }
+    assert!(decoder.decode(&aus[1]).unwrap().iter().all(Option::is_none));
+}
+
+#[test]
+fn a_partial_clvss_at_eob_cannot_reuse_the_previous_clvs_picture() {
+    use codec_vvc::{VvcNaluHeader, VvcNaluType};
+    // EOS only on layer 1. Enable GDR there and recode its second PH
+    // with recovery count 1, keeping the P slice's STRP and CABAC.
+    let mut eos = VvcNaluHeader::new(VvcNaluType::EosNut);
+    eos.nuh_layer_id = 1.try_into().unwrap();
+    let mut gdr = VvcNaluHeader::new(VvcNaluType::GdrNut);
+    gdr.nuh_layer_id = eos.nuh_layer_id;
+    let mut data = [
+        &GROUPED[..642],
+        &[0, 0, 1],
+        &eos.to_bytes().unwrap(),
+        &GROUPED[642..744],
+        &gdr.to_bytes().unwrap(),
+        &[0xd9, 0, 0xab, 0x41, 0x14, 0x0d, 0xe0],
+        &GROUPED[752..780],
+    ]
+    .concat();
+    data[340] |= 0x80;
+    for eob in [false, true] {
+        if eob {
+            data.extend([0, 0, 1]);
+            data.extend(VvcNaluHeader::new(VvcNaluType::EobNut).to_bytes().unwrap());
+        }
+        let aus = projected(&data);
+        let mut support = LayeredDecodeSupport::default();
+        let mut decoder = LayeredDecoder::default();
+        preflight(&mut support, &aus[0], &[0, 1]);
+        decoder.decode_without_block_maps(&aus[0]).unwrap();
+        let second = preflight(&mut support, &aus[1], &[2, 3]);
+        assert!(!aus[1].starts_cvs());
+        assert!(!second[0].batch.reset && second[1].batch.reset);
+        assert!(second[0].retained_references.contains(&(1, false)));
+        let refs = &second[1].batch.references[0];
+        assert_eq!(
+            refs.collocated,
+            Some(VvcReferenceSource::Generated { poc: 0 })
+        );
+        assert_eq!(refs.collocated, Some(refs.lists[0][0].source));
+        assert_eq!(second[1].retained_references.is_empty(), eob);
+        assert!(!second[1].retained_references.contains(&(1, false)));
+        decoder.decode_without_block_maps(&aus[1]).unwrap();
+    }
+}
+
+#[test]
+fn a_preflight_failure_still_returns_the_complete_committed_order() {
+    // ALF in the first scaled PU is unsupported. Indexing must still
+    // have exactly the same hidden pictures, references and outputs.
     let scaled = projected(SPATIAL);
-    let first = order.observe_au(&scaled[0], &[0, 1]).unwrap();
-    assert!(matches!(
-        failure(support.advance(&scaled[0], &first), Some(1)),
-        DecodeError::Unsupported("reference picture resampling")
-    ));
+    let mut order = VvcLayeredOutputOrder::default();
+    let mut support = LayeredDecodeSupport::default();
+    for (i, au) in scaled.iter().enumerate() {
+        let ids = [2 * i, 2 * i + 1];
+        let ids = &ids[..au.pictures().len()];
+        let status = support.advance(au, ids, |_, _| unreachable!()).unwrap();
+        assert_eq!(status.batches, order.observe_au(au, ids).unwrap());
+        if i == 0 {
+            assert!(matches!(
+                failure(status.support, Some(1)),
+                DecodeError::Unsupported("reference picture resampling")
+            ));
+        } else {
+            assert!(matches!(
+                failure(status.support, None),
+                DecodeError::MissingReference
+            ));
+        }
+    }
+    preflight(&mut support, &projected(ILRP)[0], &[47, 2]);
     let mut decoder = LayeredDecoder::default();
     assert!(matches!(
         failure(decoder.decode(&scaled[0]), Some(1)),
@@ -610,13 +878,12 @@ fn inter_layer_prediction_requires_the_exact_earlier_pu_and_supported_geometry()
 #[test]
 fn a_dependent_ilrp_reads_the_middle_picture_in_this_au_on_both_lists() {
     let aus = projected(CHAIN);
-    let mut order = VvcLayeredOutputOrder::default();
     let mut support = LayeredDecodeSupport::default();
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     let mut hashes = [Sha256::new(), Sha256::new(), Sha256::new()];
     for (i, au) in aus.iter().enumerate() {
         let ids = [i * 3, i * 3 + 1, i * 3 + 2];
-        let batches = order.observe_au(au, &ids).unwrap();
+        let batches = preflight(&mut support, au, &ids);
         let upper = au.pictures().nth(2).unwrap();
         assert_eq!(upper.direct_reference(0).unwrap().layer_id.get(), 2);
         assert_ne!(
@@ -628,31 +895,6 @@ fn a_dependent_ilrp_reads_the_middle_picture_in_this_au_on_both_lists() {
             assert!(list[0].active);
             assert_eq!(list[0].source.id(), Some(ids[1]));
         }
-        if i == 0 {
-            // Same POC, same dimensions, wrong physical PU on L1.
-            let mut wrong = batches.clone();
-            wrong[2].batch.references[0].lists[1][0].source =
-                VvcReferenceSource::Picture { id: ids[0], poc: 0 };
-            assert!(matches!(
-                failure(support.advance(au, &wrong), Some(2)),
-                DecodeError::MissingReference
-            ));
-            // Substituting the whole pair of bindings would make the
-            // target layer and source ID agree, but not the selected RPL.
-            wrong[2].batch.references = batches[1].batch.references.clone();
-            assert!(matches!(
-                failure(support.advance(au, &wrong), Some(2)),
-                DecodeError::MissingReference
-            ));
-            // The active prefix in the real slice still includes L1[0].
-            wrong[2].batch.references = batches[2].batch.references.clone();
-            wrong[2].batch.references[0].lists[1][0].active = false;
-            assert!(matches!(
-                failure(support.advance(au, &wrong), Some(2)),
-                DecodeError::MissingReference
-            ));
-        }
-        support.advance(au, &batches).unwrap();
         let pictures = decoder.decode(au).unwrap();
         assert_eq!(pictures.len(), 3);
         for (picture, hash) in pictures.iter().zip(&mut hashes) {
@@ -687,11 +929,10 @@ fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
         AFFINE_PROJECTED,
     ] {
         let aus = projected(data);
-        let mut order = VvcLayeredOutputOrder::default();
         let mut support = LayeredDecodeSupport::default();
         for (i, au) in aus.iter().enumerate() {
             let ids = [3 * i, 3 * i + 1, 3 * i + 2];
-            let batches = order.observe_au(au, &ids).unwrap();
+            let batches = preflight(&mut support, au, &ids);
             let upper = au.pictures().nth(2).unwrap();
             if matches!(
                 data,
@@ -731,40 +972,14 @@ fn dependent_colpic_uses_the_signalled_slot_and_both_direct_layer_bindings() {
                     assert!(list[0].active);
                     assert_eq!(list[0].source.id(), Some(ids[1]));
                 }
-                let mut wrong = batches.clone();
-                let r = &mut wrong[2].batch.references[0];
-                r.collocated = Some(middle.lists[0][0].source);
-                r.lists[1][0].source = r.collocated.unwrap();
-                assert!(matches!(
-                    failure(support.clone().advance(au, &wrong), Some(2)),
-                    DecodeError::MissingReference
-                ));
+                assert_ne!(refs.collocated, Some(middle.lists[0][0].source));
             } else if i == 1 {
                 // L0[0] and L1[0] differ only in the explicit RPL. Both
                 // local and inter-layer sources are active in both streams.
                 assert_eq!(refs.lists[0][0].source.id(), Some(ids[2] - 3));
-                let mut wrong = batches.clone();
-                wrong[2].batch.references[0].collocated = Some(refs.lists[1][1].source);
-                let reject = |wrong: &[_], index| {
-                    assert!(matches!(
-                        failure(support.clone().advance(au, wrong), Some(index)),
-                        DecodeError::MissingReference
-                    ))
-                };
-                reject(&wrong, 2);
-                // A consistent pair of forged source IDs still must not
-                // make the indirect ancestor the direct reference.
-                wrong[2].batch.references[0].lists[1][0].source = middle.lists[0][1].source;
-                wrong[2].batch.references[0].collocated = Some(middle.lists[0][1].source);
-                reject(&wrong, 2);
-                let mut wrong = batches.clone();
-                wrong[1].batch.references[0].lists[0][1].source = refs.lists[0][1].source;
-                reject(&wrong, 1);
-                wrong[1].batch.references[0].lists[0][1] = middle.lists[0][1];
-                wrong[1].batch.references[0].lists[0][1].active = false;
-                reject(&wrong, 1);
+                assert_ne!(refs.collocated, Some(refs.lists[1][1].source));
+                assert_eq!(refs.lists[0][1].source.id(), Some(ids[1]));
             }
-            support.advance(au, &batches).unwrap();
         }
     }
 }
@@ -1480,15 +1695,13 @@ fn each_direct_ilrp_must_match_its_own_layer_picture_and_scaling_window() {
 }
 
 fn check_direct_ilrp_bindings(aus: &[VvcLayeredAccessUnit], ratios: [[u32; 2]; 2]) {
-    let mut order = VvcLayeredOutputOrder::default();
+    let mut support = LayeredDecodeSupport::default();
     let ids = [41, 98, 7];
-    let first = order.observe_au(&aus[0], &ids).unwrap();
-    let next = order.observe_au(&aus[1], &[27, 15, 28]).unwrap();
+    let first = preflight(&mut support, &aus[0], &ids);
     let upper = aus[0].pictures().nth(2).unwrap();
     let refs = &first[2].batch.references[0];
     assert_eq!(refs.collocated, None);
-    let mut support = LayeredDecodeSupport::default();
-    for (l, list) in refs.lists.iter().enumerate() {
+    for list in &refs.lists {
         assert_eq!(list.len(), 2);
         for (slot, binding) in list.iter().enumerate() {
             let layer_id = upper.direct_reference(slot as u8).unwrap().layer_id;
@@ -1510,41 +1723,9 @@ fn check_direct_ilrp_bindings(aus: &[VvcLayeredAccessUnit], ratios: [[u32; 2]; 2
             let native = ratios[slot] == [1 << 14; 2];
             assert_eq!(scale.constraints_active, !native);
             assert_eq!(scale.translation, native.then_some([0, 0]));
-
-            let mut wrong = first.clone();
-            wrong[2].batch.references[0].lists[l][slot].source = list[1 - slot].source;
-            assert!(matches!(
-                failure(support.advance(&aus[0], &wrong), Some(2)),
-                DecodeError::MissingReference
-            ));
-            let mut wrong = first.clone();
-            let changed = wrong[2].batch.references[0].lists[l][slot]
-                .scale
-                .as_mut()
-                .unwrap();
-            if native {
-                changed.translation = Some([2, 0]);
-            } else {
-                changed.y += 1;
-            }
-            assert!(matches!(
-                failure(support.advance(&aus[0], &wrong), Some(2)),
-                DecodeError::InconsistentPicture
-            ));
         }
-        let mut wrong = first.clone();
-        wrong[2].batch.references[0].lists[l].swap(0, 1);
-        assert!(matches!(
-            failure(support.advance(&aus[0], &wrong), Some(2)),
-            DecodeError::MissingReference
-        ));
     }
-    assert!(matches!(
-        failure(support.advance(&aus[1], &next), None),
-        DecodeError::MissingReference
-    ));
-    support.advance(&aus[0], &first).unwrap();
-    support.advance(&aus[1], &next).unwrap();
+    preflight(&mut support, &aus[1], &[27, 15, 28]);
 }
 
 #[test]
@@ -1564,10 +1745,10 @@ fn multi_ilrp_scaling_windows_must_match_even_at_unit_ratios() {
         shift(&mut data, offset);
         let aus = without_suffix_sei(&data);
         let au = &aus[0];
-        let batches = VvcLayeredOutputOrder::default()
-            .observe_au(au, &[0, 1, 2])
+        let status = LayeredDecodeSupport::default()
+            .advance(au, &[0, 1, 2], |_, _| unreachable!())
             .unwrap();
-        for list in &batches[2].batch.references[0].lists {
+        for list in &status.batches[2].batch.references[0].lists {
             assert_eq!(list.len(), 2);
             for (entry, x) in list.iter().zip(dx) {
                 let scale = entry.scale.unwrap();
@@ -1577,10 +1758,7 @@ fn multi_ilrp_scaling_windows_must_match_even_at_unit_ratios() {
             }
         }
         for error in [
-            failure(
-                LayeredDecodeSupport::default().advance(au, &batches),
-                Some(2),
-            ),
+            failure(status.support, Some(2)),
             failure(decoder.decode_without_block_maps(au), Some(2)),
         ] {
             assert!(matches!(
@@ -1913,13 +2091,13 @@ fn multiple_ilrps_use_the_signalled_intra_or_short_term_colpic() {
     let mut reversed = MULTI_TMVP.to_vec();
     reversed[651..655].copy_from_slice(&[0x9d, 0x74, 0x84, 0x3f]);
     for (data, first_slot) in [(MULTI_TMVP, 0), (&reversed, 1)] {
-        let mut order = VvcLayeredOutputOrder::default();
+        let mut support = LayeredDecodeSupport::default();
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
         let aus = projected(data);
         assert_eq!(aus.len(), 2);
         for (i, au) in aus.iter().enumerate() {
             let ids = [41 + i, 98 + i, 7 + i];
-            let mut batches = order.observe_au(au, &ids).unwrap();
+            let batches = preflight(&mut support, au, &ids);
             let upper = au.pictures().nth(2).unwrap();
             let slot = if i == 0 { first_slot } else { 0 };
             assert_eq!(
@@ -1930,18 +2108,11 @@ fn multiple_ilrps_use_the_signalled_intra_or_short_term_colpic() {
                 upper.slices()[0].collocated_reference(upper.picture_header()),
                 Some((1, slot))
             );
-            let refs = &mut batches[2].batch.references[0];
+            let refs = &batches[2].batch.references[0];
             assert_eq!(refs.collocated, Some(refs.lists[1][slot].source));
             assert_eq!(refs.collocated.unwrap().id(), Some(ids[0]));
             if i == 0 {
-                refs.collocated = Some(refs.lists[1][1 - slot].source);
-                assert!(matches!(
-                    failure(
-                        LayeredDecodeSupport::default().advance(au, &batches),
-                        Some(2)
-                    ),
-                    DecodeError::MissingReference
-                ));
+                assert_eq!(refs.lists[1][1 - slot].source.id(), Some(ids[1]));
             }
             let pictures = decoder.decode(au).unwrap();
             if i == 1 {
@@ -2030,12 +2201,22 @@ fn ilrp_colpic_with_long_term_motion_uses_the_original_vector_on_both_lists() {
                 ],
             );
             let aus = without_suffix_sei(&bytes);
-            let mut order = VvcLayeredOutputOrder::default();
+            let mut support = LayeredDecodeSupport::default();
             let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-            order.observe_au(&aus[0], &[0, 1, 2]).unwrap();
+            preflight(&mut support, &aus[0], &[0, 1, 2]);
             decoder.decode_without_block_maps(&aus[0]).unwrap();
-            let next = order.observe_au(&aus[1], &[3, 4, 5]).unwrap();
-            assert_eq!(next[0].batch.references[0].lists[0][0].target, target);
+            let next = preflight(&mut support, &aus[1], &[3, 4, 5]);
+            for list in &next[0].batch.references[0].lists {
+                assert_eq!(list[0].target, target);
+                assert_eq!(
+                    list[0].source,
+                    VvcReferenceSource::Picture { id: 0, poc: 0 }
+                );
+            }
+            assert!(
+                next.iter()
+                    .all(|pu| pu.retained_references.contains(&(0, true)))
+            );
             let pictures = decoder.decode(&aus[1]).unwrap();
             let middle = pictures[1].as_ref().unwrap().block_map().unwrap();
             let mv = |dx_16| {
@@ -2117,17 +2298,12 @@ fn multi_ilrp_uses_sbcol_from_the_selected_dependent_picture() {
     temporal[653..655].copy_from_slice(&[0x84, 0x3f]);
     let aus = without_suffix_sei(&temporal);
     let au = &aus[0];
-    let batches = VvcLayeredOutputOrder::default()
-        .observe_au(au, &[0, 1, 2])
-        .unwrap();
+    let batches = preflight(&mut LayeredDecodeSupport::default(), au, &[0, 1, 2]);
     assert_eq!(
         batches[2].batch.references[0].collocated,
         Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
     );
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    LayeredDecodeSupport::default()
-        .advance(au, &batches)
-        .unwrap();
     let pictures = decoder.decode(au).unwrap();
     let top = pictures[2].as_ref().unwrap();
     let map = top.block_map().unwrap();
@@ -2279,11 +2455,12 @@ fn multi_ilrp_failures_discard_the_au_and_identify_the_failed_picture() {
     let mut mixed = CHAIN_MULTI.to_vec();
     mixed[887..891].copy_from_slice(&[0x6f, 0xaa, 0x43, 0x78]);
     let aus = without_suffix_sei(&mixed);
-    let mut order = VvcLayeredOutputOrder::default();
     let mut support = LayeredDecodeSupport::default();
-    let first = order.observe_au(&aus[0], &[0, 1, 2]).unwrap();
-    let next = order.observe_au(&aus[1], &[3, 4, 5]).unwrap();
-    let refs = &next[2].batch.references[0];
+    preflight(&mut support, &aus[0], &[0, 1, 2]);
+    let next = support
+        .advance(&aus[1], &[3, 4, 5], |_, _| unreachable!())
+        .unwrap();
+    let refs = &next.batches[2].batch.references[0];
     assert_eq!(refs.lists[0][1].target, VvcReferenceTarget::ShortTerm(0));
     assert_eq!(
         refs.lists[1]
@@ -2292,10 +2469,9 @@ fn multi_ilrp_failures_discard_the_au_and_identify_the_failed_picture() {
             .collect::<Vec<_>>(),
         [Some(3), Some(4)]
     );
-    support.advance(&aus[0], &first).unwrap();
     decoder.decode_without_block_maps(&aus[0]).unwrap();
     for error in [
-        failure(support.advance(&aus[1], &next), Some(2)),
+        failure(next.support, Some(2)),
         failure(decoder.decode_without_block_maps(&aus[1]), Some(2)),
     ] {
         assert!(matches!(
@@ -2590,12 +2766,7 @@ fn affine_padding_resamples_the_middle_colpic_before_the_next_merge() {
         ),
     ] {
         let aus = without_suffix_sei(&data);
-        let batches = VvcLayeredOutputOrder::default()
-            .observe_au(&aus[0], &[0, 1, 2])
-            .unwrap();
-        LayeredDecodeSupport::default()
-            .advance(&aus[0], &batches)
-            .unwrap();
+        let batches = preflight(&mut LayeredDecodeSupport::default(), &aus[0], &[0, 1, 2]);
         let scale = batches[1].batch.references[0].lists[0][0].scale.unwrap();
         assert!(scale.constraints_active);
         assert_eq!([scale.x, scale.y], [width << 8, 1 << 14]);
@@ -3640,9 +3811,9 @@ fn weighted_ilrps_select_colpic_before_assigning_prediction_slots() {
             upper.slices()[0].collocated_reference(upper.picture_header()),
             Some((slot, slot))
         );
-        let mut order = VvcLayeredOutputOrder::default();
-        let first = order.observe_au(&aus[0], &[41, 98, 7]).unwrap();
-        let next = order.observe_au(&aus[1], &[27, 15, 28]).unwrap();
+        let mut support = LayeredDecodeSupport::default();
+        let first = preflight(&mut support, &aus[0], &[41, 98, 7]);
+        preflight(&mut support, &aus[1], &[27, 15, 28]);
         let refs = &first[2].batch.references[0];
         assert_eq!(
             refs.collocated,
@@ -3655,19 +3826,7 @@ fn weighted_ilrps_select_colpic_before_assigning_prediction_slots() {
             assert!(!list[slot].scale.unwrap().constraints_active);
             assert_eq!(list[1 - slot].scale.unwrap().constraints_active, scaled);
         }
-        let mut wrong = first.clone();
-        wrong[2].batch.references[0].collocated = Some(refs.lists[slot][1 - slot].source);
-        let mut support = LayeredDecodeSupport::default();
-        assert!(matches!(
-            failure(support.advance(&aus[0], &wrong), Some(2)),
-            DecodeError::MissingReference
-        ));
-        assert!(matches!(
-            failure(support.advance(&aus[1], &next), None),
-            DecodeError::MissingReference
-        ));
-        support.advance(&aus[0], &first).unwrap();
-        support.advance(&aus[1], &next).unwrap();
+        assert_ne!(refs.collocated, Some(refs.lists[slot][1 - slot].source));
         check_resampled_outputs(&aus, hashes, |i, _, top| {
             if i != 0 {
                 return;
@@ -4037,10 +4196,10 @@ fn weighted_dual_ilrp_rejects_a_shifted_colpic_or_prediction_slot_and_can_restar
         upper.slices()[0].collocated_reference(upper.picture_header()),
         Some((1, 1))
     );
-    let batches = VvcLayeredOutputOrder::default()
-        .observe_au(&bad[0], &[0, 1, 2])
+    let status = LayeredDecodeSupport::default()
+        .advance(&bad[0], &[0, 1, 2], |_, _| unreachable!())
         .unwrap();
-    let refs = &batches[2].batch.references[0];
+    let refs = &status.batches[2].batch.references[0];
     assert_eq!(
         refs.collocated,
         Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
@@ -4048,10 +4207,7 @@ fn weighted_dual_ilrp_rejects_a_shifted_colpic_or_prediction_slot_and_can_restar
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     let good_first = decoder.decode(&good[0]).unwrap();
     for error in [
-        failure(
-            LayeredDecodeSupport::default().advance(&bad[0], &batches),
-            Some(2),
-        ),
+        failure(status.support, Some(2)),
         failure(decoder.decode(&bad[0]), Some(2)),
     ] {
         assert!(matches!(
@@ -4092,19 +4248,16 @@ fn spatial_prof_rejects_smvd_and_shifted_references_without_partial_output() {
 }
 
 #[test]
-fn spatial_prof_rejects_a_substituted_base() {
+fn spatial_prof_selects_the_base_even_when_the_middle_layer_shares_its_poc() {
     let good = without_suffix_sei(&gpm::SpatialProf::L1.local_upper(false));
-    let mut order = VvcLayeredOutputOrder::default();
-    let mut support = LayeredDecodeSupport::default();
-    let first = order.observe_au(&good[0], &[0, 1, 2]).unwrap();
-    support.advance(&good[0], &first).unwrap();
-    let mut wrong = order.observe_au(&good[1], &[3, 4, 5]).unwrap();
-    // Same POC, but id 4 belongs to the middle layer.
-    wrong[2].batch.references[0].lists[0][0].source = VvcReferenceSource::Picture { id: 4, poc: 1 };
-    assert!(matches!(
-        failure(support.advance(&good[1], &wrong), Some(2)),
-        DecodeError::MissingReference
-    ));
+    let steps = preflight_three_layers(&good);
+    let refs = &steps[1][2].batch.references[0];
+    assert_eq!(
+        refs.lists[0][0].source,
+        VvcReferenceSource::Picture { id: 3, poc: 1 }
+    );
+    assert_eq!(steps[1][1].batch.poc, 1);
+    assert_ne!(refs.lists[0][0].source.id(), Some(steps[1][1].id));
 }
 
 #[test]
@@ -4213,35 +4366,14 @@ fn an_exported_mixed_colpic_requires_the_original_short_term_slot() {
         col.picture_header().ph_temporal_mvp_enabled_flag,
         Some(false)
     );
-    let mut order = VvcLayeredOutputOrder::default();
-    let first = order.observe_au(&good[0], &[0, 1, 2]).unwrap();
-    let second = order.observe_au(&good[1], &[3, 4, 5]).unwrap();
-    for target in [
-        VvcReferenceTarget::LongTerm(0),
-        VvcReferenceTarget::LongTermLsb(0),
-    ] {
-        let mut support = LayeredDecodeSupport::default();
-        support.advance(&good[0], &first).unwrap();
-        let mut bad = second.clone();
-        let local = &mut bad[2].batch.references[0].lists[0][0];
-        assert_eq!(local.target, VvcReferenceTarget::ShortTerm(0));
-        local.target = target;
-        assert!(matches!(
-            failure(support.advance(&good[1], &bad), Some(2)),
-            DecodeError::Unsupported("layered long-term reference prediction")
-        ));
-    }
-    let mut support = LayeredDecodeSupport::default();
-    support.advance(&good[0], &first).unwrap();
-    support.advance(&good[1], &second).unwrap();
-    let mut third = order.observe_au(&good[2], &[6, 7, 8]).unwrap();
-    let col = &mut third[2].batch.references[0].collocated;
-    assert_eq!(*col, Some(VvcReferenceSource::Picture { id: 5, poc: 1 }));
-    *col = Some(VvcReferenceSource::Picture { id: 3, poc: 1 });
-    assert!(matches!(
-        failure(support.advance(&good[2], &third), Some(2)),
-        DecodeError::MissingReference
-    ));
+    let steps = preflight_three_layers(&good);
+    let local = &steps[1][2].batch.references[0].lists[0][0];
+    assert_eq!(local.target, VvcReferenceTarget::ShortTerm(0));
+    assert_eq!(local.source, VvcReferenceSource::Picture { id: 2, poc: 0 });
+    assert_eq!(
+        steps[2][2].batch.references[0].collocated,
+        Some(VvcReferenceSource::Picture { id: 5, poc: 1 })
+    );
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     decoder.decode_without_block_maps(&good[0]).unwrap();
     assert!(matches!(
@@ -4254,23 +4386,32 @@ fn an_exported_mixed_colpic_requires_the_original_short_term_slot() {
 }
 
 #[test]
-fn mixed_temporal_amvp_rejects_a_substituted_or_resampled_colpic() {
+fn mixed_temporal_amvp_rejects_a_resampled_colpic_in_output_order() {
     let mut data = gpm::SpatialProf::L1.local_temporal_upper(false);
     let good = without_suffix_sei(&data);
-    let mut order = VvcLayeredOutputOrder::default();
     let mut support = LayeredDecodeSupport::default();
-    let first = order.observe_au(&good[0], &[0, 1, 2]).unwrap();
-    support.advance(&good[0], &first).unwrap();
-    let mut wrong = order.observe_au(&good[1], &[3, 4, 5]).unwrap();
-    let col = &mut wrong[2].batch.references[0].collocated;
-    assert_eq!(*col, Some(VvcReferenceSource::Picture { id: 2, poc: 0 }));
-    *col = Some(VvcReferenceSource::Picture { id: 0, poc: 0 });
-    assert!(matches!(
-        failure(support.advance(&good[1], &wrong), Some(2)),
-        DecodeError::MissingReference
-    ));
+    preflight(&mut support, &good[0], &[0, 1, 2]);
+    let second = preflight(&mut support, &good[1], &[3, 4, 5]);
+    assert_eq!(
+        second[2].batch.references[0].collocated,
+        Some(VvcReferenceSource::Picture { id: 2, poc: 0 })
+    );
     data[887] |= 0x80; // §7.4.8. L0[0] is resampled.
     let bad = without_suffix_sei(&data);
+    preflight(&mut support, &bad[0], &[0, 1, 2]);
+    assert!(matches!(
+        support.advance(&bad[1], &[3, 4, 5], |_, _| unreachable!()),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "incompatible collocated reference geometry"
+        })
+    ));
+    assert!(
+        support
+            .advance(&good[1], &[3, 4, 5], |_, _| unreachable!())
+            .is_err()
+    );
+    preflight(&mut support, &good[0], &[0, 1, 2]);
+    preflight(&mut support, &good[1], &[3, 4, 5]);
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     decoder.decode(&bad[0]).unwrap();
     assert!(matches!(
@@ -4900,47 +5041,21 @@ fn a_p_colpic_exports_only_its_real_l0_motion_to_either_list() {
 }
 
 #[test]
-fn a_p_colpic_cannot_activate_l1_or_substitute_its_collocated_slot() {
+fn a_p_colpic_keeps_l1_inactive_and_uses_its_own_collocated_slot() {
     for second in [false, true] {
         let aus = without_suffix_sei(&gpm::p_colpic_chain(second));
-        let mut order = VvcLayeredOutputOrder::default();
-        let batches: Vec<_> = aus
-            .iter()
-            .enumerate()
-            .map(|(i, au)| {
-                order
-                    .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
-                    .unwrap()
-            })
-            .collect();
-        let mut bad = batches[2].clone();
-        let refs = &mut bad[2].batch.references[0];
+        let batches = preflight_three_layers(&aus);
+        let refs = &batches[2][2].batch.references[0];
         assert_eq!(
             refs.collocated,
             Some(VvcReferenceSource::Picture { id: 5, poc: 1 })
         );
         if second {
             assert!(refs.lists[1].is_empty());
-            refs.collocated = Some(refs.lists[0][0].source);
+            assert_ne!(refs.collocated, Some(refs.lists[0][0].source));
         } else {
             assert!(refs.lists[1].iter().all(|r| !r.active));
             assert_eq!(refs.lists[1][2].source, VvcReferenceSource::Missing);
-            refs.lists[1][0].active = true;
-        }
-        let mut support = LayeredDecodeSupport::default();
-        for (au, step) in aus.iter().zip(&batches).take(2) {
-            support.advance(au, step).unwrap();
-        }
-        assert!(matches!(
-            failure(support.advance(&aus[2], &bad), Some(2)),
-            DecodeError::MissingReference
-        ));
-        assert!(matches!(
-            failure(support.advance(&aus[3], &batches[3]), None),
-            DecodeError::MissingReference
-        ));
-        for (au, step) in aus.iter().zip(&batches) {
-            support.advance(au, step).unwrap();
         }
     }
 }
@@ -5259,16 +5374,7 @@ fn a_direct_colpic_and_its_source_must_bind_their_own_pus() {
 
 fn check_direct_colpic_bindings(data: &[u8], [col_slot, base_slot]: [usize; 2], scaled: bool) {
     let aus = without_suffix_sei(data);
-    let mut order = VvcLayeredOutputOrder::default();
-    let steps: Vec<_> = aus
-        .iter()
-        .enumerate()
-        .map(|(i, au)| {
-            order
-                .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
-                .unwrap()
-        })
-        .collect();
+    let steps = preflight_three_layers(&aus);
     let upper = &steps[3][2].batch.references[0];
     let col = upper.lists[1][col_slot];
     let base = upper.lists[1][base_slot];
@@ -5280,44 +5386,6 @@ fn check_direct_colpic_bindings(data: &[u8], [col_slot, base_slot]: [usize; 2], 
     assert_eq!(base.scale.unwrap().constraints_active, scaled);
     for list in &steps[3][1].batch.references[0].lists {
         assert_eq!(list, [base].as_slice());
-    }
-
-    let mut support = LayeredDecodeSupport::default();
-    for (pu, list, slot, wrong) in [
-        (2, 1, col_slot, base.source),
-        (2, 0, 14, col.source),
-        (2, 1, base_slot, col.source),
-        (1, 0, 0, col.source),
-        (1, 1, 0, col.source),
-    ] {
-        for (au, step) in aus.iter().zip(&steps).take(3) {
-            support.advance(au, step).unwrap();
-        }
-        let mut bad = steps[3].clone();
-        let refs = &mut bad[pu].batch.references[0];
-        if slot == 14 && col_slot == 14 && !scaled {
-            // Even a complete binding from the opposite list has the
-            // wrong layer despite identical POC, slot and geometry.
-            refs.lists[list][slot] = upper.lists[1 - list][slot];
-        } else {
-            refs.lists[list][slot].source = wrong;
-        }
-        if pu == 2 && list == 1 && slot == col_slot {
-            // The selected slot and its collocated ID agree with each
-            // other, but the layer signalled by ilrp_idx still differs.
-            refs.collocated = Some(wrong);
-        }
-        assert!(matches!(
-            failure(support.advance(&aus[3], &bad), Some(pu)),
-            DecodeError::MissingReference
-        ));
-        assert!(matches!(
-            failure(support.advance(&aus[4], &steps[4]), None),
-            DecodeError::MissingReference
-        ));
-        for (au, step) in aus.iter().zip(&steps) {
-            support.advance(au, step).unwrap();
-        }
     }
 }
 
@@ -5333,16 +5401,12 @@ fn a_direct_colpic_and_the_upper_layer_cannot_exchange_same_poc_strps() {
 
 fn check_mixed_strp_origins(case: gpm::MixedGpm) {
     let aus = without_suffix_sei(&case.chain());
-    let mut order = VvcLayeredOutputOrder::default();
+    let mut support = LayeredDecodeSupport::default();
     // Decreasing opaque IDs. Only the DPB retains the decoding order.
     let steps: Vec<_> = aus
         .iter()
         .enumerate()
-        .map(|(i, au)| {
-            order
-                .observe_au(au, &[14 - 3 * i, 13 - 3 * i, 12 - 3 * i])
-                .unwrap()
-        })
+        .map(|(i, au)| preflight(&mut support, au, &[14 - 3 * i, 13 - 3 * i, 12 - 3 * i]))
         .collect();
     let upper = &steps[3][2].batch.references[0];
     let base = &steps[3][0].batch.references[0];
@@ -5360,60 +5424,14 @@ fn check_mixed_strp_origins(case: gpm::MixedGpm) {
         upper.lists[0][0].source,
         VvcReferenceSource::Picture { id: 6, poc: 2 }
     );
-
-    let mut support = LayeredDecodeSupport::default();
-    let mut reject = |bad: &[_], index| {
-        for (au, step) in aus.iter().zip(&steps).take(3) {
-            support.advance(au, step).unwrap();
-        }
-        assert!(matches!(
-            failure(support.advance(&aus[3], bad), Some(index)),
-            DecodeError::MissingReference
-        ));
-        assert!(matches!(
-            failure(support.advance(&aus[4], &steps[4]), None),
-            DecodeError::MissingReference
-        ));
-        for (au, step) in aus.iter().zip(&steps) {
-            support.advance(au, step).unwrap();
-        }
-    };
-    // ID 7 is the previous middle layer, dropped during this AU.
-    for (lower, local) in [(6, 6), (8, 8), (6, 8), (7, 6), (8, 7)] {
-        let mut bad = steps[3].clone();
-        for list in &mut bad[0].batch.references[0].lists {
-            list[0].source = VvcReferenceSource::Picture { id: lower, poc: 2 };
-        }
-        bad[2].batch.references[0].lists[0][0].source =
-            VvcReferenceSource::Picture { id: local, poc: 2 };
-        reject(&bad, 2);
-        if lower == 7 || local == 7 {
-            // Keep 7 in the correct order. It has the right POC
-            // and marking but belongs to neither layer.
-            bad[1].retained_references.insert(2, (7, false));
-            bad[2].retained_references.insert(1, (7, false));
-            reject(&bad, 2);
-        } else if (lower, local) == (6, 8) {
-            // Exchange all retained IDs together with the bindings.
-            for step in &mut bad {
-                for (id, _) in &mut step.retained_references {
-                    *id = match *id {
-                        6 => 8,
-                        8 => 6,
-                        other => other,
-                    };
-                }
-            }
-            reject(&bad, 0);
-        }
+    // Marking on the middle PU removes its old picture (ID 7)
+    // while preserving the real STRP in each independent history.
+    assert!(steps[3][0].retained_references.contains(&(7, false)));
+    for pu in &steps[3][1..] {
+        assert!(!pu.retained_references.iter().any(|&(id, _)| id == 7));
+        assert!(pu.retained_references.contains(&(8, false)));
+        assert!(pu.retained_references.contains(&(6, false)));
     }
-    // Layer 2 cannot mark layer 0 long-term or resurrect it later.
-    let mut bad = steps[3].clone();
-    assert_eq!(bad[1].retained_references[1], (8, false));
-    bad[1].retained_references[1].1 = true;
-    reject(&bad, 1);
-    bad[1].retained_references.remove(1);
-    reject(&bad, 2);
 }
 
 #[test]
@@ -5436,21 +5454,46 @@ fn a_mixed_colpic_keeps_opaque_ids_until_the_last_pu_drains_the_dpb() {
     let aus = without_suffix_sei(&data);
     assert_eq!(aus.len(), 4);
     let mut support = LayeredDecodeSupport::default();
-    let mut order = VvcLayeredOutputOrder::default();
+    let mut alternate = LayeredDecodeSupport::default();
     let mut decoder = LayeredDecoder::default();
     let ids = [[107, 6, 19], [16, 40, 90], [82, 3, 27], [1, 110, 9]];
     for (au, row) in aus.iter().zip(ids) {
-        let batches = order.observe_au(au, &row.map(Id)).unwrap();
         if row == ids[3] {
-            assert!(batches[2].retained_references.is_empty());
-            let mut stale = batches.clone();
-            stale[2].retained_references.push((Id(82), false));
-            assert!(matches!(
-                failure(support.clone().advance(au, &stale), Some(2)),
-                DecodeError::MissingReference
-            ));
+            // Within the AU, in the live references, or awaiting output
+            // only. All three IDs are already owned when the EOB arrives.
+            for used in [110, 27, 40] {
+                let mut invalid = support.clone();
+                assert!(matches!(
+                    invalid.advance(au, &[Id(1), Id(110), Id(used)], |_, _| unreachable!()),
+                    Err(VvcCodecError::InvalidPicture {
+                        reason: "expected a distinct ID for each PU"
+                    })
+                ));
+                assert!(
+                    invalid
+                        .advance(au, &row.map(Id), |_, _| unreachable!())
+                        .is_err()
+                );
+                preflight(&mut invalid, &aus[0], &ids[0].map(Id));
+            }
         }
-        support.advance(au, &batches).unwrap();
+        let batches = preflight(&mut support, au, &row.map(Id));
+        // Identical live ID/marking pairs do not identify a DPB. The
+        // already unmarked picture awaiting output can still differ.
+        let other = preflight(
+            &mut alternate,
+            au,
+            &row.map(|n| Id(if n == 40 { 4 } else { n })),
+        );
+        if row == ids[2] {
+            assert_eq!(batches[2].retained_references, other[2].retained_references);
+        }
+        if row == ids[3] {
+            assert_eq!(other[1].batch.before, [Id(4), Id(90)]);
+            assert!(batches[2].retained_references.is_empty());
+            assert_eq!(batches[1].batch.before, [Id(40), Id(90)]);
+            assert_eq!(batches[2].batch.before, [Id(3), Id(27), Id(110)]);
+        }
         decoder.decode_without_block_maps(au).unwrap();
     }
 }
@@ -5644,57 +5687,21 @@ fn mixed_ilrps_reject_a_nonleading_scaled_base_with_either_colpic() {
 }
 
 #[test]
-fn mixed_slots_cannot_substitute_another_layer_or_the_current_picture() {
-    let strps = gpm::mixed_slot_chain(true);
-    let ilrps = gpm::RepeatedIlrp::OtherLayer.chain();
-    for (data, index, id, poc) in [
-        // The other STRP repetitions still identify upper picture 5.
-        (&strps, 14, 3, 1),
-        (&strps, 14, 11, 3),
-        // Slots 1 (unused) and 14 (used) must resolve to layers 0
-        // and 2 respectively, even though both are at POC 3.
-        (&ilrps, 1, 10, 3),
-        (&ilrps, 14, 9, 3),
-    ] {
-        let aus = without_suffix_sei(data);
-        let mut order = VvcLayeredOutputOrder::default();
-        let steps: Vec<_> = aus
-            .iter()
-            .enumerate()
-            .map(|(i, au)| {
-                order
-                    .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
-                    .unwrap()
-            })
-            .collect();
-        let mut support = LayeredDecodeSupport::default();
-
-        for (au, step) in aus.iter().zip(&steps).take(3) {
-            support.advance(au, step).unwrap();
-        }
-        let mut bad = steps[3].clone();
-        let self_reference = id == bad[2].id;
-        let slot = &mut bad[2].batch.references[0].lists[1][index];
-        if self_reference {
-            slot.target = VvcReferenceTarget::ShortTerm(poc);
-        }
-        slot.source = VvcReferenceSource::Picture { id, poc };
-        let err = failure(support.advance(&aus[3], &bad), Some(2));
-        if !self_reference {
-            assert!(matches!(err, DecodeError::MissingReference));
-        } else {
-            assert!(matches!(
-                err,
-                DecodeError::Unsupported("mixed or subpicture RPR")
-            ));
-        }
-        assert!(matches!(
-            failure(support.advance(&aus[4], &steps[4]), None),
-            DecodeError::MissingReference
-        ));
-        for (au, step) in aus.iter().zip(&steps) {
-            support.advance(au, step).unwrap();
-        }
+fn repeated_mixed_slots_resolve_to_their_original_layer_and_picture() {
+    let strps = preflight_three_layers(&without_suffix_sei(&gpm::mixed_slot_chain(true)));
+    let ilrps = preflight_three_layers(&without_suffix_sei(&gpm::RepeatedIlrp::OtherLayer.chain()));
+    // L1[14] repeats the earlier upper STRP in one stream. In the
+    // other, the unused L1[1] and used L1[14] are distinct direct PUs.
+    let strp = &strps[3][2].batch.references[0].lists[1][14];
+    assert_eq!(strp.target, VvcReferenceTarget::ShortTerm(1));
+    assert_eq!(strp.source, VvcReferenceSource::Picture { id: 5, poc: 1 });
+    let list = &ilrps[3][2].batch.references[0].lists[1];
+    for (slot, id) in [(1, 9), (14, 10)] {
+        assert!(list[slot].active);
+        assert_eq!(
+            list[slot].source,
+            VvcReferenceSource::Picture { id, poc: 3 }
+        );
     }
 }
 
@@ -5939,57 +5946,45 @@ fn reject_mixed_prof(data: &[u8], reason: &str) {
 fn scaled_prediction_checks_both_lists_against_the_actual_lower_picture() {
     let aus = projected(SCALED_ILRP);
     let mut support = LayeredDecodeSupport::default();
-    let mut order = VvcLayeredOutputOrder::default();
-    let first = order.observe_au(&aus[0], &[0, 1]).unwrap();
-    let next = order.observe_au(&aus[1], &[2, 3]).unwrap();
-    let mut wrong_scale = first.clone();
-    let binding = &mut wrong_scale[1].batch.references[0].lists[1][0];
-    binding.scale.as_mut().unwrap().x += 1;
-    assert!(matches!(
-        failure(support.advance(&aus[0], &wrong_scale), Some(1)),
-        DecodeError::InconsistentPicture
-    ));
-    support.advance(&aus[0], &first).unwrap();
-    let mut mixed = next.clone();
-    mixed[1].batch.references[0].lists[1][0].target = VvcReferenceTarget::ShortTerm(0);
-    assert!(matches!(
-        failure(support.advance(&aus[1], &mixed), Some(1)),
-        DecodeError::MissingReference
-    ));
-    assert!(matches!(
-        failure(support.advance(&aus[1], &next), None),
-        DecodeError::MissingReference
-    ));
-    support.advance(&aus[0], &first).unwrap();
-    support.advance(&aus[1], &next).unwrap();
+    for (i, au) in aus.iter().enumerate() {
+        let ids = [2 * i, 2 * i + 1];
+        let row = preflight(&mut support, au, &ids);
+        for list in &row[1].batch.references[0].lists {
+            let binding = &list[0];
+            assert_eq!(
+                binding.source,
+                VvcReferenceSource::Picture {
+                    id: ids[0],
+                    poc: i as i32
+                }
+            );
+            assert!(binding.scale.unwrap().constraints_active);
+        }
+    }
 }
 
 #[test]
 fn dependent_temporal_prediction_uses_the_bound_colpic_and_resets_on_a_gap() {
     let aus = projected(TMVP_LOCAL);
-    let mut order = VvcLayeredOutputOrder::default();
     let mut support = LayeredDecodeSupport::default();
-    let first = order.observe_au(&aus[0], &[0, 1]).unwrap();
-    support.advance(&aus[0], &first).unwrap();
-    let mut second = order.observe_au(&aus[1], &[2]).unwrap();
+    preflight(&mut support, &aus[0], &[0, 1]);
+    assert!(
+        support
+            .advance(&aus[2], &[3], |_, _| unreachable!())
+            .is_err()
+    );
+    assert!(
+        support
+            .advance(&aus[1], &[2], |_, _| unreachable!())
+            .is_err()
+    );
+    preflight(&mut support, &aus[0], &[0, 1]);
+    let second = preflight(&mut support, &aus[1], &[2]);
     let refs = &second[0].batch.references[0];
     assert_eq!(
         refs.collocated,
         Some(VvcReferenceSource::Picture { id: 1, poc: 0 })
     );
-    // The hidden base has the same POC, with a different record.
-    second[0].batch.references[0].collocated = Some(VvcReferenceSource::Picture { id: 0, poc: 0 });
-    assert!(matches!(
-        failure(support.advance(&aus[1], &second), Some(0)),
-        DecodeError::MissingReference
-    ));
-    second[0].batch.references[0].collocated = Some(VvcReferenceSource::Picture { id: 1, poc: 0 });
-    assert!(matches!(
-        failure(support.advance(&aus[1], &second), None),
-        DecodeError::MissingReference
-    ));
-    support.advance(&aus[0], &first).unwrap();
-    support.advance(&aus[1], &second).unwrap();
 
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     decoder.decode_without_block_maps(&aus[0]).unwrap();
@@ -6030,18 +6025,22 @@ fn dependent_temporal_prediction_uses_the_bound_colpic_and_resets_on_a_gap() {
 }
 
 #[test]
-fn mixed_lists_reject_a_substituted_collocated_slot() {
+fn delivered_batches_cannot_replace_the_order_or_its_collocated_sources() {
     let aus = projected(ILRP);
-    let mut order = VvcLayeredOutputOrder::default();
-    let first = order.observe_au(&aus[0], &[0, 1]).unwrap();
-    let mut next = order.observe_au(&aus[1], &[2, 3]).unwrap();
-    let local = &mut next[1].batch.references[0].lists[1][0];
-    local.target = VvcReferenceTarget::ShortTerm(0);
-    local.source = VvcReferenceSource::Picture { id: 1, poc: 0 };
     let mut support = LayeredDecodeSupport::default();
-    support.advance(&aus[0], &first).unwrap();
-    let err = failure(support.advance(&aus[1], &next), Some(1));
-    assert!(matches!(err, DecodeError::MissingReference), "{err:?}");
+    let mut first = preflight(&mut support, &aus[0], &[0, 1]);
+    first[0].id = 1;
+    first[1].batch.skipped_rasl = true;
+    first[1].retained_references.clear();
+    first[1].batch.references.clear();
+    let mut next = preflight(&mut support, &aus[1], &[2, 3]);
+    next[1].batch.references[0].collocated = Some(VvcReferenceSource::Picture { id: 1, poc: 0 });
+    next[1].retained_references.push((0, true));
+    let last = preflight(&mut support, &aus[2], &[4, 5]);
+    let mut order = VvcLayeredOutputOrder::default();
+    order.observe_au(&aus[0], &[0, 1]).unwrap();
+    order.observe_au(&aus[1], &[2, 3]).unwrap();
+    assert_eq!(last, order.observe_au(&aus[2], &[4, 5]).unwrap());
 }
 
 #[test]

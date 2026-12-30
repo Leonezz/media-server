@@ -18,7 +18,7 @@ mod layered;
 use deblocking::FilterPlan;
 #[cfg(feature = "decode")]
 pub use layered::LayeredDecoder;
-pub use layered::{LayeredDecodeError, LayeredDecodeSupport};
+pub use layered::{LayeredDecodeError, LayeredDecodeStatus, LayeredDecodeSupport};
 #[cfg(feature = "decode")]
 mod hash;
 #[cfg(feature = "decode")]

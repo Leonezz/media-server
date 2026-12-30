@@ -6,48 +6,103 @@ use super::{
     check_limits, deblocking, diff_pic_order_cnt,
 };
 use crate::{
-    VvcApsType, VvcAssemblyPosition, VvcLayerId, VvcNaluType, VvcSuffixHistory, VvcSyntax,
+    VvcApsType, VvcAssemblyPosition, VvcCodecResult, VvcNaluType, VvcSuffixHistory, VvcSyntax,
     access::{VvcLayeredAccessUnit, VvcPictureUnit},
-    output::VvcPictureOutputBatch,
+    output::{VvcLayeredOutputOrder, VvcOrderSignal, VvcPendingOutput, VvcPictureOutputBatch},
 };
 
-/// Preflight an OLS without linking the pixel backend or retaining samples.
-/// Use the complete result of `VvcLayeredOutputOrder::observe_au`. A failure
-/// invalidates all layers until the next CVSS.
+/// Preflight one OLS without linking the pixel backend or retaining samples.
+/// Ordering and preflight advance together on the same complete AU.
 #[derive(Debug, Clone)]
 pub struct LayeredDecodeSupport<T> {
-    last: Option<VvcAssemblyPosition>,
-    largest: SampleCount,
-    suffix: VvcSuffixHistory,
-    retained: Vec<ReferenceOrigin<T>>,
+    order: VvcLayeredOutputOrder<T>,
+    history: DecodeHistory,
 }
 
-#[derive(Debug, Clone)]
-struct ReferenceOrigin<T> {
-    id: T,
-    layer_id: VvcLayerId,
-    poc: i32,
-    long_term: bool,
+/// The output-order transition is committed even when reconstruction is
+/// unsupported. The batches include hidden PUs in decoding order.
+#[derive(Debug)]
+pub struct LayeredDecodeStatus<T> {
+    pub batches: Vec<VvcPictureOutputBatch<T>>,
+    pub support: Result<(), LayeredDecodeError>,
 }
 
 impl<T> Default for LayeredDecodeSupport<T> {
     fn default() -> Self {
         Self {
-            last: None,
-            largest: SampleCount::default(),
-            suffix: VvcSuffixHistory::default(),
-            retained: Vec::new(),
+            order: VvcLayeredOutputOrder::default(),
+            history: DecodeHistory::default(),
         }
     }
 }
 
-impl<T: Copy + Eq> LayeredDecodeSupport<T> {
-    /// Start a new projected reader at a CVSS. Keep only suffixes whose
-    /// original physical NAL survived the change of selection. The next
-    /// use must still match the exact bytes and header delivered earlier.
+impl<T> LayeredDecodeSupport<T> {
+    /// Retire this selection, preserving pending displays for the next CVSS.
+    pub fn into_pending_output(self) -> VvcPendingOutput<T> {
+        self.order.into_pending_output()
+    }
+
+    /// Start a new selection with pending displays but no reference history.
+    pub fn from_pending_output(pending: VvcPendingOutput<T>) -> Self {
+        Self {
+            order: VvcLayeredOutputOrder::from_pending_output(pending),
+            history: DecodeHistory::default(),
+        }
+    }
+
+    /// Change selection at a CVSS without losing pending displays. Keep only
+    /// suffixes whose original physical NAL survived the change of selection.
     pub fn reselect(&mut self, kept: impl Fn(VvcApsType, u8) -> bool) {
+        let pending = std::mem::take(&mut self.order).into_pending_output();
+        self.order = VvcLayeredOutputOrder::from_pending_output(pending);
+        self.history.reselect(kept);
+    }
+
+    /// Invalidate reconstruction after a delivery gap in a prerequisite.
+    /// Output order and reference indexing can still continue uninterrupted.
+    pub fn invalidate_preflight(&mut self) {
+        self.history = DecodeHistory::default();
+    }
+}
+
+impl<T: Copy + Eq> LayeredDecodeSupport<T> {
+    /// Supply one stream-unique ID per PU. As with
+    /// [VvcLayeredOutputOrder::observe_au_tracked], an ordering failure
+    /// reports the original SEI when known and invalidates the entire OLS.
+    /// A preflight failure invalidates only reconstruction until the next CVSS.
+    pub fn advance<S>(
+        &mut self,
+        au: &VvcLayeredAccessUnit<S>,
+        ids: &[T],
+        at: impl FnOnce(T, VvcOrderSignal),
+    ) -> VvcCodecResult<LayeredDecodeStatus<T>> {
+        let batches = self
+            .order
+            .observe_au_tracked(au, ids, at)
+            .inspect_err(|_| self.invalidate_preflight())?;
+        let mut picture_index = None;
+        let support = self
+            .history
+            .plan(au, &batches, &mut picture_index)
+            .map(drop)
+            .map_err(|source| LayeredDecodeError {
+                picture_index,
+                source,
+            });
+        Ok(LayeredDecodeStatus { batches, support })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct DecodeHistory {
+    last: Option<VvcAssemblyPosition>,
+    largest: SampleCount,
+    suffix: VvcSuffixHistory,
+}
+
+impl DecodeHistory {
+    fn reselect(&mut self, kept: impl Fn(VvcApsType, u8) -> bool) {
         self.last = None;
-        self.retained.clear();
         self.largest = SampleCount::default();
         self.suffix.retain(|set| {
             matches!(set.syntax(), VvcSyntax::Aps(a)
@@ -55,64 +110,7 @@ impl<T: Copy + Eq> LayeredDecodeSupport<T> {
         });
     }
 
-    pub fn advance<S>(
-        &mut self,
-        au: &VvcLayeredAccessUnit<S>,
-        batches: &[VvcPictureOutputBatch<T>],
-    ) -> Result<(), LayeredDecodeError> {
-        let mut picture_index = None;
-        self.plan(au, batches, &mut picture_index)
-            .map(drop)
-            .map_err(|source| LayeredDecodeError {
-                picture_index,
-                source,
-            })
-    }
-
-    // §§8.3.2–3 and C.5.2. Preserve the origins of the surviving
-    // IDs in decoding order. Only this PU can add a new identity.
-    // The DPB owns marking and removal, including layers absent from
-    // the current AU. Transient ILRP marking never changes their flags.
-    fn track_origins(
-        &mut self,
-        step: &VvcPictureOutputBatch<T>,
-        non_reference: bool,
-        capacity: usize,
-    ) -> Result<(), DecodeError> {
-        if step.retained_references.len() > capacity
-            || self.retained.iter().any(|r| r.id == step.id)
-        {
-            return Err(DecodeError::MissingReference);
-        }
-        let mut kept = step.retained_references.iter().copied().peekable();
-        self.retained.retain_mut(|r| {
-            let local = r.layer_id == step.layer_id;
-            if local && step.batch.reset {
-                return false;
-            }
-            let Some((_, long_term)) =
-                kept.next_if(|&(id, long)| id == r.id && (long == r.long_term || (local && long)))
-            else {
-                return false;
-            };
-            r.long_term = long_term;
-            true
-        });
-        if !non_reference && kept.next_if_eq(&(step.id, false)).is_some() {
-            self.retained.push(ReferenceOrigin {
-                id: step.id,
-                layer_id: step.layer_id,
-                poc: step.batch.poc,
-                long_term: false,
-            });
-        }
-        if kept.next().is_some() {
-            return Err(DecodeError::MissingReference);
-        }
-        Ok(())
-    }
-
-    fn plan<S>(
+    fn plan<S, T: Copy + Eq>(
         &mut self,
         au: &VvcLayeredAccessUnit<S>,
         batches: &[VvcPictureOutputBatch<T>],
@@ -138,7 +136,6 @@ impl<T: Copy + Eq> LayeredDecodeSupport<T> {
         // live references. Include the returned PUs even if no longer in the
         // DPB and charge translations and filter scratch for the current PU.
         let mut largest = if au.starts_cvs() {
-            previous.retained.clear();
             SampleCount::default()
         } else {
             previous.largest
@@ -176,28 +173,8 @@ impl<T: Copy + Eq> LayeredDecodeSupport<T> {
                 }
             }
             let mut decode = DecodePlan::select(&picture, batch)?;
-            // At EOB the final transition already drained the DPB.
-            // The last PU still reads the preceding live identities.
-            if eob && i + 1 == batches.len() {
-                if !transition.retained_references.is_empty() {
-                    return Err(DecodeError::MissingReference);
-                }
-            } else {
-                previous.track_origins(
-                    transition,
-                    pu.picture_header().prefix.ph_non_ref_pic_flag,
-                    capacity,
-                )?;
-            }
-            let inter_layer = plan_inter_layer(
-                au,
-                &batches[..i],
-                &plans,
-                transition,
-                pu,
-                &mut decode,
-                &previous.retained,
-            )?;
+            let inter_layer =
+                plan_inter_layer(au, &batches[..i], &plans, transition, pu, &mut decode)?;
             let filters = if deblocking::independent(&picture) {
                 FilterPlan::Separate
             } else {
@@ -209,7 +186,6 @@ impl<T: Copy + Eq> LayeredDecodeSupport<T> {
         self.last = Some(au.position());
         self.largest = largest;
         if !eob {
-            self.retained = previous.retained;
             previous.suffix.commit(au.units());
             self.suffix = previous.suffix;
         }
@@ -509,12 +485,10 @@ pub(super) fn native_strps<T, R: Copy + Eq>(
     Some([pocs(active[0])?, pocs(active[1])?])
 }
 
-// §§8.3.2–3. Both layers use the same earlier POC. Resolve
-// each ID to its original layer, including when another layer
-// at the same POC has survived. The ID itself has no ordering.
+// §§8.3.2–3. The output-order DPB resolved each same-layer ID and
+// full POC before preflight. Both layers must use the same STRP POC.
 fn check_mixed_strps<T: Copy + Eq>(
-    retained: &[ReferenceOrigin<T>],
-    producer: &VvcPictureOutputBatch<T>,
+    earlier: &[VvcPictureOutputBatch<T>],
     consumer: &VvcPictureOutputBatch<T>,
     base: &super::VvcReferenceBinding<T>,
 ) -> Result<(), DecodeError> {
@@ -527,18 +501,14 @@ fn check_mixed_strps<T: Copy + Eq>(
     if upper.target != base.target || local.any(|r| r.target != base.target) {
         return Err(DecodeError::Unsupported("inter-layer collocated picture"));
     }
-    for (step, binding) in [(producer, base), (consumer, upper)] {
-        if !retained.iter().any(|r| {
-            r.layer_id == step.layer_id
-                && Some(r.id) == binding.source.id()
-                && binding.target == VvcReferenceTarget::ShortTerm(r.poc)
-                && !r.long_term
-        }) {
+    // Use the marking immediately before this PU. At EOB the consumer's
+    // transition has already drained the DPB, including the producer.
+    let retained = &earlier.last().expect("earlier ColPic").retained_references;
+    for binding in [base, upper] {
+        let id = binding.source.id().ok_or(DecodeError::MissingReference)?;
+        if !retained.contains(&(id, false)) {
             return Err(DecodeError::MissingReference);
         }
-    }
-    if !retained.iter().any(|r| r.id == producer.id) {
-        return Err(DecodeError::MissingReference);
     }
     Ok(())
 }
@@ -553,7 +523,6 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     transition: &VvcPictureOutputBatch<T>,
     pu: VvcPictureUnit<'_, S>,
     decode: &mut DecodePlan,
-    retained: &[ReferenceOrigin<T>],
 ) -> Result<Vec<InterLayer>, DecodeError> {
     let mut selected = Vec::<InterLayer>::new();
     let mut local = false;
@@ -687,7 +656,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         && let Some(pocs) =
                             native_strps(&picture.coded_picture(), &earlier[source.index].batch)
                     {
-                        check_mixed_strps(retained, &earlier[source.index], transition, base)?;
+                        check_mixed_strps(earlier, transition, base)?;
                         source.temporal = ColMotion::ShortTerm(pocs);
                         continue;
                     }
@@ -1092,7 +1061,7 @@ use super::{
     recovery::{Recovery, Stored},
 };
 #[cfg(feature = "decode")]
-use crate::output::VvcLayeredOutputOrder;
+use crate::VvcLayerId;
 #[cfg(feature = "decode")]
 use oxideav_h266::inter::ReferencePicture;
 #[cfg(feature = "decode")]
@@ -1119,7 +1088,7 @@ pub struct LayeredDecodeError {
 #[derive(Default)]
 pub struct LayeredDecoder {
     order: VvcLayeredOutputOrder<u64>,
-    support: LayeredDecodeSupport<u64>,
+    history: DecodeHistory,
     layers: HashMap<VvcLayerId, Recovery>,
     serial: u64,
     block_budget: Option<usize>,
@@ -1149,7 +1118,7 @@ impl LayeredDecoder {
         self.order.reset();
         self.layers.clear();
         self.serial = 0;
-        self.support.reselect(kept);
+        self.history.reselect(kept);
     }
 
     /// Return PUs in coding order, including hidden reference layers. Only
@@ -1195,7 +1164,7 @@ impl LayeredDecoder {
         mut budget: Option<usize>,
         picture_index: &mut Option<usize>,
     ) -> Result<Vec<Option<Picture>>, DecodeError> {
-        if !au.starts_cvs() && self.support.last.as_ref().is_none_or(|p| !au.follows(p)) {
+        if !au.starts_cvs() && self.history.last.as_ref().is_none_or(|p| !au.follows(p)) {
             return Err(DecodeError::MissingReference);
         }
         let start = self.serial;
@@ -1205,7 +1174,7 @@ impl LayeredDecoder {
             .ok_or(DecodeError::Limit)?;
         let ids = (start..self.serial).collect::<Vec<_>>();
         let batches = self.order.observe_au(au, &ids)?;
-        let plans = self.support.plan(au, &batches, picture_index)?;
+        let plans = self.history.plan(au, &batches, picture_index)?;
         if au.starts_cvs() {
             self.layers.clear();
         }

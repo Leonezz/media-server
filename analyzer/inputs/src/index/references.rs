@@ -27,10 +27,10 @@ use codec_vvc::{
     access::{
         VvcLayeredAccessUnit, VvcPictureHeader, VvcReferenceScale, VvcSliceHeader, VvcSliceType,
     },
-    decode::DecodeError as VvcDecodeError,
+    decode::{DecodeError as VvcDecodeError, LayeredDecodeSupport},
     output::{
-        VvcLayeredOutputOrder, VvcOrderSignal, VvcOutputBatch, VvcOutputOrder, VvcPendingOutput,
-        VvcPictureOutputBatch, VvcReferenceSource, VvcReferenceTarget,
+        VvcOrderSignal, VvcOutputBatch, VvcOutputOrder, VvcPendingOutput, VvcPictureOutputBatch,
+        VvcReferenceSource, VvcReferenceTarget,
     },
 };
 use imbl::HashMap;
@@ -721,8 +721,7 @@ impl VvcReferenceTracker {
 /// All PUs share one anchor, including earlier CVSSs supplying suffixes.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VvcLayeredReferenceTracker {
-    order: VvcLayeredOutputOrder<VvcPictureId>,
-    support: codec_vvc::decode::LayeredDecodeSupport<VvcPictureId>,
+    support: LayeredDecodeSupport<VvcPictureId>,
     replay: VvcReplay,
     suffix_starts: VvcSuffixStarts,
     position: Option<VvcAssemblyPosition>,
@@ -736,24 +735,26 @@ pub(crate) struct VvcLayeredObservation {
 
 impl VvcLayeredReferenceTracker {
     pub(crate) fn into_pending_output(self) -> VvcPendingOutput<VvcPictureId> {
-        self.order.into_pending_output()
+        self.support.into_pending_output()
     }
 
     pub(crate) fn after_switch(pending: VvcPendingOutput<VvcPictureId>) -> Self {
         Self {
-            order: VvcLayeredOutputOrder::from_pending_output(pending),
+            support: LayeredDecodeSupport::from_pending_output(pending),
             ..Self::default()
         }
     }
 
     pub(crate) fn reselect(self, kept: impl Fn(VvcApsType, u8) -> bool) -> Self {
-        let mut next = Self::after_switch(self.order.into_pending_output());
+        let mut next = Self {
+            support: self.support,
+            ..Self::default()
+        };
         for (&(kind, id), &start) in &self.suffix_starts {
             if kept(kind, id) {
                 next.suffix_starts.insert((kind, id), start);
             }
         }
-        next.support = self.support;
         next.support
             .reselect(|kind, id| next.suffix_starts.contains_key(&(kind, id)));
         next
@@ -770,20 +771,21 @@ impl VvcLayeredReferenceTracker {
             *self = Self::default();
         }
         let mut signal = None;
-        let batches = self
-            .order
-            .observe_au_tracked(au, ids, |id, sei| signal = Some((id, sei)))
+        let status = self
+            .support
+            .advance(au, ids, |id, sei| signal = Some((id, sei)))
             .map_err(|error| {
                 *self = Self::default();
                 index.reject_order(ids, signal, error, |nal| au.units()[nal].1, resolve)
             })?;
+        let batches = status.batches;
         self.position = Some(au.position());
         // The caller has already bound every active set to its physical
         // origin. Preflight the entire AU before publishing its first PU.
         if au.starts_cvs() {
             self.replay = VvcReplay::From(ids[0].frame);
         }
-        let decode_error = self.support.advance(au, &batches).err().map(|error| {
+        let decode_error = status.support.err().map(|error| {
             let at = error.picture_index.map_or(ids[0].frame, |i| ids[i].frame);
             self.replay.reject(at, &error.source);
             error.source
@@ -793,7 +795,7 @@ impl VvcLayeredReferenceTracker {
             au.required_suffix_aps().map(|(_, set)| set),
             au.units(),
         ) {
-            self.support = codec_vvc::decode::LayeredDecodeSupport::default();
+            self.support.invalidate_preflight();
         }
         for (i, (pu, result)) in au.pictures().zip(&batches).enumerate() {
             // A CLVSS of just one layer retains the remaining layers' DPB.
