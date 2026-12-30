@@ -346,11 +346,16 @@ fn av2_imported_keys_survive_cold_seek_and_sef_replay() {
 #[path = "../../../codec/av2/tests/support/local_ras.rs"]
 mod local_ras;
 
+enum RasScan {
+    Coded(Option<usize>),
+    Bridge,
+}
+
 fn verify_ras_replay(s: &AnalysisSession, hidden: usize) {
     verify_ras_outputs(
         s,
         hidden,
-        [None, Some(hidden)],
+        [RasScan::Coded(None), RasScan::Coded(Some(hidden))],
         "96cd91f45f2a5aaee7624926f6dd506e307fd80a9bd6d72e186797c906457087",
     );
 }
@@ -358,7 +363,7 @@ fn verify_ras_replay(s: &AnalysisSession, hidden: usize) {
 fn verify_ras_outputs(
     s: &AnalysisSession,
     hidden: usize,
-    previous: [Option<usize>; 2],
+    scans: [RasScan; 2],
     expected_hash: &str,
 ) {
     let graph = s.presentation();
@@ -385,10 +390,21 @@ fn verify_ras_outputs(
         let picture = &graph.pictures()[hidden + i];
         assert_eq!(event.target, Ok(picture.id));
         let record = graph.action(picture.producer).unwrap().record;
-        let uses = cursor.scan_pictures(s, record, || false).unwrap().unwrap();
-        let usage = uses.iter().find(|u| u.picture == picture.id).unwrap();
-        let expected = previous[i].map(|index| graph.pictures()[index].id);
-        assert!(usage.references.iter().copied().eq(expected));
+        let result = cursor.scan_pictures(s, record, || false).unwrap();
+        match scans[i] {
+            RasScan::Bridge => {
+                // A synthetic bridge has a reconstruction but no coded blocks.
+                let error = result.unwrap_err();
+                assert_eq!(error.stage(), "av2.blocks");
+                assert_eq!(error.frame_id(), record);
+            }
+            RasScan::Coded(previous) => {
+                let uses = result.unwrap();
+                let usage = uses.iter().find(|u| u.picture == picture.id).unwrap();
+                let expected = previous.map(|index| graph.pictures()[index].id);
+                assert!(usage.references.iter().copied().eq(expected));
+            }
+        }
     }
     assert_eq!(format!("{:x}", hash.finalize()), expected_hash);
 }
@@ -438,6 +454,48 @@ fn av2_ras_replays_a_local_prediction_chain_only_with_known_sources() {
 }
 
 #[test]
+fn av2_ras_replays_a_local_bridge_tip_and_lower_layer_redisplay() {
+    use local_ras::{LAYERED_CUT, RAS_CUT, local_bridge_ras, local_tip_ras, lower_redisplay_ras};
+    for (bytes, hidden) in [(local_bridge_ras(), 2), (local_tip_ras(), 3)] {
+        verify_ras_replay(&open("local.obu", bytes[RAS_CUT..].to_vec()), hidden);
+    }
+    // The lower display is triggered by the SEF but owned by its source.
+    // The following RAS in the same TU never consumes that reference.
+    for (bridge, hash) in [
+        (
+            false,
+            "c2f335e5878f512ffc534a4e1458e4a764d98e57c67048a7b5f95a6dca8baf1a",
+        ),
+        (
+            true,
+            "2204d50375f7808280c54af6249b5e46ae9f084a3895f928fe67773685e7096f",
+        ),
+    ] {
+        let bytes = lower_redisplay_ras(bridge);
+        let s = open("lower.obu", bytes[LAYERED_CUT..].to_vec());
+        verify_ras_outputs(
+            &s,
+            usize::from(bridge),
+            [
+                if bridge {
+                    RasScan::Bridge
+                } else {
+                    RasScan::Coded(None)
+                },
+                RasScan::Coded(None),
+            ],
+            hash,
+        );
+        let graph = s.presentation();
+        let display = &graph.displays()[0];
+        assert_ne!(
+            display.trigger,
+            graph.pictures()[usize::from(bridge)].producer
+        );
+    }
+}
+
+#[test]
 fn av2_ras_preserves_the_output_from_the_lower_layer() {
     for implicit in [false, true] {
         let bytes = local_ras::lower_output_ras(implicit);
@@ -445,7 +503,7 @@ fn av2_ras_preserves_the_output_from_the_lower_layer() {
         verify_ras_outputs(
             &s,
             0,
-            [None, None],
+            [RasScan::Coded(None), RasScan::Coded(None)],
             "c2f335e5878f512ffc534a4e1458e4a764d98e57c67048a7b5f95a6dca8baf1a",
         );
     }

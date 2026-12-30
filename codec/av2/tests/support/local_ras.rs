@@ -80,3 +80,29 @@ pub fn unresolved_predictions_ras(explicit: bool) -> Vec<u8> {
     }
     bytes
 }
+
+// Resize the local intra in slot 1 to 32x32 before RAS replaces it.
+pub fn local_bridge_ras() -> Vec<u8> {
+    let mut bytes = hidden_intra_ras(RAS_START);
+    bytes.splice(162..162, [4, 0x4c, 0x93, 0xef, 0xc0]);
+    bytes
+}
+
+// Replace the second P with a hidden TIP. It reads the first P and the
+// intra (slots 2 and 1) and refreshes slot 3.
+pub fn local_tip_ras() -> Vec<u8> {
+    let mut bytes = local_predictions_ras(true);
+    bytes.splice(177..193, [6, 0x38, 0xc0, 0x30, 0x45, 0x23, 0x0d]);
+    bytes
+}
+
+// M0 shows its own slot 1 with explicit OrderHint 1, shared with M7 RAS.
+// The optional bridge replaces that slot before the SEF.
+pub fn lower_redisplay_ras(bridge: bool) -> Vec<u8> {
+    let mut bytes = layered_hidden_intra_ras();
+    bytes.splice(268..293, [4, 0x30, 0x84, 8, 0x0c]);
+    if bridge {
+        bytes.splice(268..268, [5, 0x4c, 8, 0x13, 0xef, 0xc0]);
+    }
+    bytes
+}

@@ -14,8 +14,8 @@ const TD: &[u8] = &[0x01, 0x08];
 #[path = "../support/local_ras.rs"]
 mod local_ras;
 use local_ras::{
-    LAYERED_CUT, RAS_CUT, RAS_START, hidden_intra_ras, layered_hidden_intra_ras,
-    local_predictions_ras, lower_output_ras,
+    LAYERED_CUT, RAS_CUT, RAS_START, hidden_intra_ras, layered_hidden_intra_ras, local_bridge_ras,
+    local_predictions_ras, local_tip_ras, lower_output_ras, lower_redisplay_ras,
 };
 
 const RAS_RETAINED: &[u8] = include_bytes!("../data/avm-ras-retained.obu");
@@ -154,6 +154,73 @@ fn ras_entry_includes_the_lower_layers_output() {
             format!("{:x}", Sha256::digest(&pixels)),
             "c2f335e5878f512ffc534a4e1458e4a764d98e57c67048a7b5f95a6dca8baf1a"
         );
+    }
+}
+
+#[test]
+fn ras_entry_reconstructs_local_bridge_tip_and_lower_layer_redisplay() {
+    use codec_av2::assembly::{Av2DecodeStep, Av2RandomAccess};
+
+    let switched = "96cd91f45f2a5aaee7624926f6dd506e307fd80a9bd6d72e186797c906457087";
+    for (bytes, cut, producers, digest) in [
+        (local_bridge_ras(), RAS_CUT, [2, 3], switched),
+        (local_tip_ras(), RAS_CUT, [3, 4], switched),
+        (
+            lower_redisplay_ras(false),
+            LAYERED_CUT,
+            [0, 2],
+            "c2f335e5878f512ffc534a4e1458e4a764d98e57c67048a7b5f95a6dca8baf1a",
+        ),
+        (
+            lower_redisplay_ras(true),
+            LAYERED_CUT,
+            [1, 3],
+            "2204d50375f7808280c54af6249b5e46ae9f084a3895f928fe67773685e7096f",
+        ),
+    ] {
+        let warm = assemble(&bytes, &[(0, bytes.len())]);
+        assert_eq!(warm[1].decode_step(), Av2DecodeStep::Continue);
+        let cold = assemble(&bytes, &[(cut, bytes.len())]);
+        assert_eq!(cold[0].random_access(), Av2RandomAccess::OpenOrSwitch);
+        assert_eq!(cold[0].decode_step(), Av2DecodeStep::Restart);
+        let (shown, pixels) = mlayer::rendered(&cold, OutputMode::Reconstruction);
+        assert_eq!(shown, producers);
+        assert_eq!(format!("{:x}", Sha256::digest(pixels)), digest);
+        // Include hidden pictures that RAS replaces before display.
+        let pictures = decode(&cold);
+        let sequential = decode(&warm);
+        assert_eq!(
+            pixel_hash(&pictures),
+            pixel_hash(&sequential[warm[0].frames().len()..])
+        );
+    }
+}
+
+#[test]
+fn ras_entry_rejects_bridge_tip_and_redisplay_that_need_an_earlier_key() {
+    use codec_av2::assembly::Av2DecodeStep;
+
+    // Change just one reference to the preceding CLK (slot 0, or M0's
+    // slot 3 in the layered streams). Sequential decoding still succeeds.
+    for (mut bytes, cut, pos, mask, frame) in [
+        (local_bridge_ras(), RAS_CUT, 164, 0x10, 1),
+        (local_tip_ras(), RAS_CUT, 182, 0x02, 2),
+        (lower_redisplay_ras(false), LAYERED_CUT, 271, 0x10, 1),
+        (lower_redisplay_ras(true), LAYERED_CUT, 277, 0x10, 2),
+    ] {
+        bytes[pos] ^= mask;
+        let warm = assemble(&bytes, &[(0, bytes.len())]);
+        assert_eq!(
+            mlayer::rendered(&warm, OutputMode::Reconstruction).0.len(),
+            warm[0].frames().len() + 2
+        );
+        let cold = assemble(&bytes, &[(cut, bytes.len())]);
+        assert!(cold[0].frames()[frame].info().missing_reference_history());
+        assert_eq!(cold[0].decode_step(), Av2DecodeStep::Continue);
+        assert!(matches!(
+            check_unit(&cold[0]),
+            Err(DecodeError::MissingReference)
+        ));
     }
 }
 
@@ -331,6 +398,10 @@ fn ordinary_prefixes_before_ras_preserve_the_avm_output_suffix() {
         (lower_output_ras(true), LAYERED_CUT, 2),
         (local_predictions_ras(false), RAS_CUT, 1),
         (local_predictions_ras(true), RAS_CUT, 1),
+        (local_bridge_ras(), RAS_CUT, 1),
+        (local_tip_ras(), RAS_CUT, 1),
+        (lower_redisplay_ras(false), LAYERED_CUT, 2),
+        (lower_redisplay_ras(true), LAYERED_CUT, 2),
     ] {
         let reference = grain::avm_output(&assemble(&bytes, &[(0, bytes.len())]), mode);
         let cold = assemble(&bytes, &[(cut, bytes.len())]);

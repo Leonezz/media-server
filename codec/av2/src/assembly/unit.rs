@@ -746,14 +746,22 @@ pub(super) fn random_access_kind(kind: Kind) -> bool {
 }
 
 // §7.4.1 step 3.3 tests the whole coded extended layer unit for RAS.
-// §7.3.6 permits earlier ordinary frames, including lower-layer outputs.
-// With a fresh DPB the caller requires every header and reference to
-// resolve, so inter frames can only use predictions and sizes from this TU.
+// §§7.3.3–6 allow hidden frames and a lower layer's output (including
+// a regular SEF) before RAS. On a fresh DPB the caller requires every
+// reference to resolve, so only pictures from this TU are available.
 fn starts_at_access(group: &[Av2CodedFrame]) -> bool {
     random_access_kind(group[0].header.obu_type)
         || group
             .iter()
-            .find(|f| f.header.obu_type != Kind::RegularTileGroup)
+            .find(|f| {
+                !matches!(
+                    f.header.obu_type,
+                    Kind::RegularTileGroup
+                        | Kind::RegularSef
+                        | Kind::BridgeFrame
+                        | Kind::RegularTip
+                )
+            })
             .is_some_and(|f| f.header.obu_type == Kind::RasFrame)
 }
 
