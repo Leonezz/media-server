@@ -1,8 +1,9 @@
-//! Configuration and per-access-unit limits of the native FD synthesis
+//! Configuration and per-access-unit limits of the native core synthesis
 //! path. Syntax inspection can use these without linking the filterbank.
 use super::{
-    ChannelPrefix, CoreElement, CoreMode, Extension, FdChannel, FrameContext, FrameElement,
-    FrameEnd, Patching, SbrPrefix, SecondChannel, UsacConfig, UsacFrame, extension::PreRoll,
+    ChannelPrefix, CoreElement, CoreMode, Division, Extension, FdChannel, FrameContext,
+    FrameElement, FrameEnd, LpdPrefix, LpdTail, Patching, PitchLag, SbrPrefix, SecondChannel,
+    UsacConfig, UsacFrame, extension::PreRoll, history::Side,
 };
 use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType, StereoConfig};
 use thiserror::Error;
@@ -10,8 +11,14 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum UnsupportedTool {
-    #[error("linear prediction domain coding")]
-    Lpd,
+    #[error("transform-coded excitation")]
+    Tcx,
+    #[error("ACELP outside the supported core clock range")]
+    AcelpRate,
+    #[error("a pair with different core domains")]
+    MixedCorePair,
+    #[error("a transition between frequency and linear prediction domains")]
+    CoreTransition,
     #[error("forward aliasing cancellation")]
     Fac,
     #[error("fragmented audio pre-roll")]
@@ -51,7 +58,10 @@ impl Diagnostic for SynthesisLimit {
             Self::Layout => reason!("aac.usac.layout"),
             Self::Unsupported { bit, tool } => {
                 let label = match tool {
-                    UnsupportedTool::Lpd => "lpd",
+                    UnsupportedTool::Tcx => "tcx",
+                    UnsupportedTool::AcelpRate => "acelp_rate",
+                    UnsupportedTool::MixedCorePair => "mixed_core_pair",
+                    UnsupportedTool::CoreTransition => "core_transition",
                     UnsupportedTool::Fac => "fac",
                     UnsupportedTool::FragmentedPreRoll => "fragmented_pre_roll",
                     UnsupportedTool::ConfigurationChange => "configuration_change",
@@ -70,7 +80,7 @@ impl Diagnostic for SynthesisLimit {
 impl UsacConfig {
     /// Configuration-only gate. The core domain and transitions can still
     /// change per access unit, even for an unchanged sample description.
-    pub fn check_fd_synthesis(&self) -> Result<(), SynthesisLimit> {
+    pub fn check_synthesis(&self) -> Result<(), SynthesisLimit> {
         for element in self.elements() {
             let channel = match element {
                 Element::Single(ch) => ch,
@@ -99,10 +109,10 @@ impl UsacConfig {
     }
 }
 
-/// How an FD decoder can enter an access unit. Tool support is reported
+/// How a decoder can enter an access unit. Tool support is reported
 /// separately because a dependent AU may still be valid in sequence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FdEntry {
+pub enum SynthesisEntry {
     /// Requires a continuous predecessor.
     Dependent,
     /// Can start with a new binding's initial filterbank state.
@@ -134,11 +144,11 @@ impl UsacFrame {
     /// Check the visible coding tools against the same context used for
     /// parsing. Return only the pre-roll AUs a decoder must synthesize.
     /// Unresolved spectra are not evidence of an unsupported coding tool.
-    pub fn fd_priming(&self, context: FrameContext<'_>) -> Result<&[Self], SynthesisLimit> {
+    pub fn synthesis_priming(&self, context: FrameContext<'_>) -> Result<&[Self], SynthesisLimit> {
         if !self.matches_context(context) {
             return Err(SynthesisLimit::Layout);
         }
-        context.config.check_fd_synthesis()?;
+        context.config.check_synthesis()?;
         let children = match Extension::pre_roll(self.elements.first()) {
             PreRoll::Absent => &[][..],
             PreRoll::Fragment => {
@@ -167,42 +177,70 @@ impl UsacFrame {
                 }
             }
         };
+        // Embedded children always begin a fresh run, even when a partial
+        // syntax predecessor retains the mode of one or more channels.
+        let mut previous = if children.is_empty() {
+            context
+        } else {
+            FrameContext::new(context.config)
+        };
         for child in children {
-            child.check_fd_tools()?;
+            child.check_tools(previous)?;
+            previous = context.with_previous(child);
         }
-        self.check_fd_tools()?;
+        self.check_tools(previous)?;
         Ok(children)
     }
 
-    /// Check the same cold transform sequence as the PCM decoder. An
+    /// Only an independent AU with embedded children can also be a seek
+    /// point. A continuous parse alone cannot establish cold decodability.
+    pub fn has_independent_pre_roll(&self) -> bool {
+        self.usac_independency_flag
+            && matches!(Extension::pre_roll(self.elements.first()),
+                PreRoll::Complete(roll) if !roll.access_units.is_empty())
+    }
+
+    /// Call on a frame parsed with a fresh `FrameContext`. A warm parse
+    /// may have inherited different syntax than the last pre-roll child.
+    /// Check the same cold synthesis sequence as the PCM decoder. An
     /// independent AU resets entropy, but only real pre-roll can restore
     /// the overlap lost when a continuous run is interrupted.
-    pub fn fd_entry(&self, config: &UsacConfig) -> Result<FdEntry, SynthesisLimit> {
-        let children = self.fd_priming(FrameContext::new(config))?;
+    pub fn synthesis_entry(&self, config: &UsacConfig) -> Result<SynthesisEntry, SynthesisLimit> {
+        let children = self.synthesis_priming(FrameContext::new(config))?;
         for (index, frame) in children.iter().chain(std::iter::once(self)).enumerate() {
-            if frame.missing_fd_history(index != 0).is_some() {
-                return Ok(FdEntry::Dependent);
+            if frame.missing_synthesis_history(index != 0).is_some() {
+                return Ok(SynthesisEntry::Dependent);
             }
         }
         if self.usac_independency_flag && !children.is_empty() {
-            Ok(FdEntry::PreRoll)
+            Ok(SynthesisEntry::PreRoll)
         } else {
-            Ok(FdEntry::Initial)
+            Ok(SynthesisEntry::Initial)
         }
     }
 
-    pub(crate) fn missing_fd_history(&self, has_previous: bool) -> Option<usize> {
+    pub(crate) fn missing_synthesis_history(&self, has_previous: bool) -> Option<usize> {
         if !self.usac_independency_flag && !has_previous {
             Some(self.bits.start)
         } else if self.end != FrameEnd::Aligned {
             Some(self.tail().start)
-        } else {
+        } else if has_previous {
             None
+        } else {
+            self.elements.iter().find_map(|element| {
+                let FrameElement::Channel { core, .. } = element else {
+                    return None;
+                };
+                core.element
+                    .lpd_channels()
+                    .find(|(_, lpd)| lpd.needs_previous())
+                    .map(|_| core.bits.start)
+            })
         }
     }
 
-    fn check_fd_tools(&self) -> Result<(), SynthesisLimit> {
-        for element in &self.elements {
+    pub(super) fn check_tools(&self, context: FrameContext<'_>) -> Result<(), SynthesisLimit> {
+        for (index, element) in self.elements.iter().enumerate() {
             let FrameElement::Channel { core, sbr, .. } = element else {
                 continue;
             };
@@ -215,40 +253,93 @@ impl UsacFrame {
                 });
             }
             let bit = core.bits.start;
-            let check = |channel: &FdChannel| {
-                if channel.fac_data.is_some() {
-                    return Err(SynthesisLimit::Unsupported {
-                        bit,
-                        tool: UnsupportedTool::Fac,
-                    });
+            let unsupported = |tool| SynthesisLimit::Unsupported { bit, tool };
+            let prior = context.core(index);
+            let check_fd = |channel: Option<&FdChannel>, side| {
+                if channel.is_some_and(|fd| fd.fac_data.is_some()) {
+                    return Err(unsupported(UnsupportedTool::Fac));
+                }
+                if prior.history(side).mode() == Some(CoreMode::LinearPrediction) {
+                    return Err(unsupported(UnsupportedTool::CoreTransition));
                 }
                 Ok(())
             };
-            let (first, second) = match &core.element {
-                CoreElement::Lfe(channel) => {
-                    check(channel)?;
-                    continue;
+            match &core.element {
+                CoreElement::Lfe(channel) => check_fd(Some(channel), Side::First)?,
+                CoreElement::Pair {
+                    first,
+                    second: Some(second),
+                } if first.mode() != second.mode() => {
+                    // Even a stalled first spectrum leaves both domain bits visible.
+                    return Err(unsupported(UnsupportedTool::MixedCorePair));
                 }
-                CoreElement::Single(channel) => (channel, None),
-                CoreElement::Pair { first, second } => (first, second.as_ref()),
-            };
-            let lpd = SynthesisLimit::Unsupported {
-                bit,
-                tool: UnsupportedTool::Lpd,
-            };
-            let ChannelPrefix::FrequencyDomain(fd) = first else {
-                return Err(lpd);
-            };
-            // Both modes precede the first spectrum. Even a reader stalled
-            // on the left spectrum can identify a pending right LPD mode.
-            if second.is_some_and(|s| s.mode() == CoreMode::LinearPrediction) {
-                return Err(lpd);
-            }
-            check(&fd.fd_channel_stream)?;
-            if let Some(SecondChannel::Stereo(channel)) = second {
-                check(channel)?;
+                CoreElement::Single(ChannelPrefix::FrequencyDomain(fd))
+                | CoreElement::Pair {
+                    first: ChannelPrefix::FrequencyDomain(fd),
+                    ..
+                } => {
+                    check_fd(Some(&fd.fd_channel_stream), Side::First)?;
+                    if let CoreElement::Pair {
+                        second: Some(second),
+                        ..
+                    } = &core.element
+                    {
+                        // The right mode precedes even a stalled left spectrum.
+                        let right = match second {
+                            SecondChannel::Stereo(right) => Some(right.as_ref()),
+                            SecondChannel::Pending(_) => None,
+                            SecondChannel::Separate(_) => return Err(SynthesisLimit::Layout),
+                        };
+                        check_fd(right, Side::Second)?;
+                    }
+                }
+                _ => {
+                    for (side, lpd) in core.element.lpd_channels() {
+                        if lpd.lpd_mode.divisions() != [Division::Acelp; 4] {
+                            return Err(unsupported(UnsupportedTool::Tcx));
+                        }
+                        if PitchLag::postfilter_limit(context.config).is_none() {
+                            return Err(unsupported(UnsupportedTool::AcelpRate));
+                        }
+                        if lpd.blocks.iter().any(|block| block.fac_data.is_some()) {
+                            return Err(unsupported(UnsupportedTool::Fac));
+                        }
+                        if prior.history(side).mode() == Some(CoreMode::FrequencyDomain) {
+                            return Err(unsupported(UnsupportedTool::CoreTransition));
+                        }
+                    }
+                }
             }
         }
         Ok(())
+    }
+}
+
+impl CoreElement {
+    fn lpd_channels(&self) -> impl Iterator<Item = (Side, &LpdPrefix)> {
+        let (left, right) = match self {
+            Self::Single(ch) => (Some(ch), None),
+            Self::Pair {
+                first,
+                second: Some(SecondChannel::Separate(second)),
+            } => (Some(first), Some(second)),
+            Self::Pair { first, .. } => (Some(first), None),
+            Self::Lfe(_) => (None, None),
+        };
+        [(Side::First, left), (Side::Second, right)]
+            .into_iter()
+            .filter_map(|(side, ch)| match ch? {
+                ChannelPrefix::LinearPrediction(lpd) => Some((side, lpd.as_ref())),
+                ChannelPrefix::FrequencyDomain(_) => None,
+            })
+    }
+}
+
+impl LpdPrefix {
+    fn needs_previous(&self) -> bool {
+        // Entropy independence cannot recreate excitation or filter memory.
+        // The initial FD overlap is long, so a short FAC requires a real predecessor.
+        self.core_mode_last == CoreMode::LinearPrediction
+            || matches!(&self.tail,LpdTail::Complete{transition:Some(t),..} if t.short_fac_flag)
     }
 }

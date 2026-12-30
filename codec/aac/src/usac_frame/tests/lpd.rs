@@ -76,6 +76,27 @@ fn schedule(code: u8, row: &[u8], samples: u32) -> (Vec<u8>, usize) {
 }
 
 #[test]
+fn a_terminal_acelp_filter_does_not_admit_earlier_tcx_divisions() {
+    let mono = &[0x31, 8, 0][..];
+    let config = UsacConfig::decode_exact(mono).unwrap();
+    let (pure, _) = checked(mono, &pitch_frame(&[0, 0, 0, 0]));
+    assert!(pure.synthesis_history(&config).is_some());
+    for (mode, row) in [(1, b"SAAA"), (7, b"SSSA"), (16, b"MMAA")] {
+        let (bytes, _) = schedule(mode, row, 1024);
+        let (frame, _) = checked(mono, &bytes);
+        assert!(frame.syntax_history(&config).is_some());
+        assert!(matches!(
+            frame.check_tools(FrameContext::new(&config)),
+            Err(SynthesisLimit::Unsupported {
+                tool: UnsupportedTool::Tcx,
+                ..
+            })
+        ));
+        assert!(frame.synthesis_history(&config).is_none());
+    }
+}
+
+#[test]
 fn division_order_and_spans_cover_the_complete_table_94_code_space() {
     // Independent schedule in coding order. Each medium or long
     // transform occupies two or four divisions respectively.

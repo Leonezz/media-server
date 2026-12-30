@@ -1,7 +1,7 @@
 //! Expand one bounded USAC unit with syntax history only. PCM eligibility
 //! and synthesis state have no bearing on the available wire evidence.
 use analyzer_core::{AnalysisSession, InspectView, SubUnit};
-use analyzer_inputs::{codecs::USAC_ID, units};
+use analyzer_inputs::{Movie, Mp4UsacPreRoll, codecs::USAC_ID, units};
 use analyzer_playback::{FrameError, MAX_ANALYSIS_RECORDS};
 use codec_aac::{
     mpeg4_configuration::usac_specific_config::UsacConfig,
@@ -69,11 +69,25 @@ fn previous_history(
     config: &UsacConfig,
     stop: &mut dyn FnMut() -> bool,
 ) -> Result<Option<SyntaxHistory>, AudioIssue> {
+    let restarts = |id| {
+        matches!(
+            access.session.mp4_usac_pre_roll(id),
+            Some(Mp4UsacPreRoll::Restart | Mp4UsacPreRoll::SyntaxOnly)
+        )
+    };
+    if restarts(access.frame.id) {
+        return Ok(None);
+    }
     let mut depth = 0;
     for distance in 1..=MAX_ANALYSIS_RECORDS {
         check(stop)?;
         match access.prior(distance) {
-            Ok(Some(_)) => depth = distance,
+            Ok(Some(prior)) => {
+                depth = distance;
+                if restarts(prior.frame.id) {
+                    break;
+                }
+            }
             Ok(None) | Err(AudioIssue::History(_)) => break,
             Err(error) => return Err(error),
         }

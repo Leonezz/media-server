@@ -57,6 +57,9 @@ impl From<AcelpGainIndex> for u8 {
 pub struct AcelpInnovation {
     samples: [f32; SAMPLES],
     gain: f32,
+    // Also used to estimate the voicing factor during synthesis.
+    #[cfg(feature = "decode")]
+    pub(crate) energy: f32,
 }
 
 impl AcelpInnovation {
@@ -90,11 +93,16 @@ impl AcelpSubframe {
             samples[i] += SHARPENING * samples[i - delay];
         }
 
-        let energy = samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
-        let rms = ((energy + ENERGY_BIAS) / SAMPLES as f64).sqrt();
+        let energy = ENERGY_BIAS + samples.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+        let rms = (energy / SAMPLES as f64).sqrt();
         let predicted = 10.0f64.powf(f64::from(mean.db()) / 20.0) / rms;
         let gain = (predicted * f64::from(self.gains.correction())) as f32;
-        Some(AcelpInnovation { samples, gain })
+        Some(AcelpInnovation {
+            samples,
+            gain,
+            #[cfg(feature = "decode")]
+            energy: energy as f32,
+        })
     }
 }
 

@@ -11,7 +11,7 @@ use num::complex::Complex64;
 
 use super::{ChannelEvidence, DecodeError, Origin, SynthesisMode, WindowSequence, WindowShape};
 
-const PCM_SCALE: f64 = 32768.0;
+pub(super) const PCM_SCALE: f64 = 32768.0;
 
 pub(super) struct Overlap {
     pub tag: Option<u8>,
@@ -55,6 +55,8 @@ impl Transform {
         static SHORT_120: OnceLock<Transform> = OnceLock::new();
         static USAC_LONG: OnceLock<Transform> = OnceLock::new();
         static USAC_SHORT: OnceLock<Transform> = OnceLock::new();
+        static FAC_48: OnceLock<Transform> = OnceLock::new();
+        static FAC_64: OnceLock<Transform> = OnceLock::new();
         static LD_512: OnceLock<Transform> = OnceLock::new();
         static LD_480: OnceLock<Transform> = OnceLock::new();
         static SSR_LONG: OnceLock<Transform> = OnceLock::new();
@@ -66,6 +68,8 @@ impl Transform {
             120 => &SHORT_120,
             768 => &USAC_LONG,
             96 => &USAC_SHORT,
+            48 => &FAC_48,
+            64 => &FAC_64,
             512 => &LD_512,
             480 => &LD_480,
             ssr::LONG => &SSR_LONG,
@@ -185,6 +189,16 @@ impl Transform {
             emit(n - 1 - 2 * j, pair.im as f32);
         }
     }
+}
+
+/// USAC FAC uses the unscaled DCT-IV in signed sample units, before
+/// applying the gain and the weighted LPC synthesis filter (§7.16.3).
+pub(super) fn fac_transform(spectrum: &[f32]) -> Vec<f32> {
+    let n = spectrum.len();
+    let mut out = vec![0.; n];
+    let mut scratch = vec![Complex64::default(); n];
+    Transform::for_size(n).scaled_dct_iv(spectrum, &mut scratch, 1., |i, x| out[i] = x);
+    out
 }
 
 pub(super) struct Fourier {

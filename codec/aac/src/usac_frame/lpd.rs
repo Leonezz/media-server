@@ -496,10 +496,11 @@ pub struct AcelpFrame {
 }
 
 impl AcelpFrame {
+    pub(crate) const SUBFRAME_SAMPLES: usize = innovation::SAMPLES;
+
     fn subframe_count(frame: FrameLength) -> u32 {
         const DIVISIONS: u32 = 4;
-        const SUBFRAME_SAMPLES: u32 = innovation::SAMPLES as u32;
-        frame.core_samples() / DIVISIONS / SUBFRAME_SAMPLES
+        frame.core_samples() / DIVISIONS / Self::SUBFRAME_SAMPLES as u32
     }
 
     fn read(

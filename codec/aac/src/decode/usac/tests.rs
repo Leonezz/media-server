@@ -1,9 +1,17 @@
 //! Packed AU fixtures. Window/noise checkpoints use FDK AAC 2.0.3,
 //! limiter and DRC disabled. Compare in signed 16-bit units. Synthesis
 //! itself retains floating-point precision and returns the untrimmed frame.
+mod acelp;
 mod pvc;
 mod sbr;
 mod stereo;
+
+fn fd_evidence(ch: &ChannelEvidence) -> &FdEvidence {
+    let CoreEvidence::Fd(fd) = &ch.core else {
+        panic!("expected frequency-domain channel")
+    };
+    fd
+}
 
 use super::*;
 use crate::{
@@ -101,7 +109,13 @@ fn selected_measurements_match_pcm_across_window_switches_and_failures() {
             }
             let output = analyzed.decode(Bytes::copy_from_slice(packet)).unwrap();
             assert_eq!(output.pcm, decode(&mut plain, packet));
-            let [ch] = output.channels.as_slice() else {
+            let [
+                ChannelEvidence {
+                    bits,
+                    core: CoreEvidence::Fd(ch),
+                },
+            ] = output.channels.as_slice()
+            else {
                 panic!("expected one channel")
             };
             assert_eq!(ch.overlap, prior);
@@ -121,7 +135,7 @@ fn selected_measurements_match_pcm_across_window_switches_and_failures() {
             let mut offset = 0;
             for span in &ch.windows {
                 assert_eq!(span.samples.start, offset);
-                assert_eq!(span.current[0].bits, ch.bits);
+                assert_eq!(span.current[0].bits, *bits);
                 assert_eq!(span.current[0].inputs_back, 0);
                 for j in span.samples.clone() {
                     assert_eq!(!span.previous.is_empty(), j < support);
@@ -138,7 +152,7 @@ fn selected_measurements_match_pcm_across_window_switches_and_failures() {
             assert_eq!(offset, n);
             if i == 1 {
                 assert_eq!(ch.quantized[..4], [0, 1, -3, 0]);
-                assert_eq!(ch.bits, 1..38);
+                assert_eq!(*bits, 1..38);
                 assert_eq!(ch.windows[0].previous[0].bits, 1..47);
                 for j in 0..n {
                     let a = long(n, j, power([0, 1, -3, 0]));
@@ -172,7 +186,7 @@ fn a_late_lpd_channel_cannot_commit_the_first_channels_overlap() {
             err,
             DecodeError::Limit(SynthesisLimit::Unsupported {
                 bit: 21,
-                tool: UnsupportedTool::Lpd
+                tool: UnsupportedTool::Tcx
             })
         ),
         "{err:?}"
@@ -434,7 +448,7 @@ fn rejected_outer_frame_does_not_commit_a_partially_primed_decoder() {
             err,
             DecodeError::Limit(SynthesisLimit::Unsupported {
                 bit: 123,
-                tool: UnsupportedTool::Lpd
+                tool: UnsupportedTool::Tcx
             })
         ),
         "{err:?}"
@@ -481,7 +495,7 @@ fn unsupported_transitions_and_configurations_do_not_return_partial_pcm() {
         (
             MONO,
             &[0xc6, 0x50, 0, 0x30, 0x0f, 0xd8][..],
-            UnsupportedTool::Lpd,
+            UnsupportedTool::Tcx,
         ),
         (MONO, &[0x8c, 0x80, 0x0c, 0x50, 0, 0], UnsupportedTool::Fac),
         (

@@ -17,6 +17,9 @@ const WEIGHT_DIVISOR: f32 = 400.0;
 pub struct LineSpectrum([f32; ORDER]);
 
 impl LineSpectrum {
+    #[cfg(feature = "decode")]
+    pub(crate) const ORDER: usize = ORDER;
+
     pub fn hz(&self) -> &[f32; ORDER] {
         &self.0
     }

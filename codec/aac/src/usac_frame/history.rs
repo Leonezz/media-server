@@ -2,7 +2,7 @@
 //! Never substitute the first channel for an unresolved second one.
 mod saved;
 use super::sbr::SbrHistory;
-pub use saved::{FdHistory, SyntaxHistory};
+pub use saved::{SyntaxHistory, SynthesisHistory};
 
 use super::{
     AACCodecError, AACCodecResult, ChannelPrefix, ChannelSlot, CoreElement, CoreMode, Division,
@@ -202,8 +202,8 @@ impl<'a> FrameContext<'a> {
         self
     }
 
-    /// Use the last committed FD models only for the same slot layout.
-    pub fn with_fd_history(self, history: &'a FdHistory) -> Self {
+    /// Use the last committed channel models only for the same slot layout.
+    pub fn with_synthesis_history(self, history: &'a SynthesisHistory) -> Self {
         self.with_history(&history.0)
     }
 

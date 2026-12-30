@@ -1,11 +1,11 @@
-//! Measurements from the same inverse transforms that produce the PCM.
+//! Measurements from the same synthesis stages that produce the PCM.
 //! Ranges identify whole coded elements. A stereo pair has one shared
 //! source even when its two reconstructed spectra differ.
 use std::ops::Range;
 
 use bytes::Bytes;
 
-use super::{Channel, DecodeError, Decoder, IcsInfo, Overlap};
+use super::{Channel, DecodeError, Decoder, IcsInfo, Overlap, acelp};
 use crate::decode::{SbrEvidence, WindowInput, WindowSpan, filterbank::Windowing};
 
 /// One outer access unit. Embedded pre-roll never emits a second frame.
@@ -22,6 +22,30 @@ pub struct DecodedFrame {
 pub struct ChannelEvidence {
     /// Entire core element, relative to the selected access unit.
     pub bits: Range<usize>,
+    pub core: CoreEvidence,
+}
+
+/// A predictive channel has no FD spectrum or overlap-add decomposition.
+pub enum CoreEvidence {
+    Fd(FdEvidence),
+    Acelp(AcelpEvidence),
+}
+
+pub struct AcelpEvidence {
+    /// Immediate predecessor supplying filter state and delayed samples.
+    pub previous: Option<WindowInput>,
+    pub bpf_control_info: bool,
+    /// Raw adaptive and fixed codebook sum retained for future prediction.
+    pub excitation: Vec<f32>,
+    /// Input to LP synthesis after gain smoothing and pitch enhancement.
+    pub enhanced: Vec<f32>,
+    /// De-emphasized samples before the bass post-filter, in 16-bit units.
+    pub synthesis: Vec<f32>,
+    /// Delayed and normalized signal supplied to the output or QMF bank.
+    pub core_pcm: Vec<f32>,
+}
+
+pub struct FdEvidence {
     /// Signalled window sequence, shape and scalefactor band layout.
     pub info: IcsInfo,
     /// Actual ramps selected using the preceding transform as well.
@@ -71,7 +95,31 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn record(
+    pub(super) fn record_acelp(
+        &mut self,
+        bits: &Range<usize>,
+        previous: Option<&acelp::State>,
+        bpf_control_info: bool,
+        measurements: acelp::Measurements,
+        core_pcm: Vec<f32>,
+    ) {
+        self.channels.push(ChannelEvidence {
+            bits: bits.clone(),
+            core: CoreEvidence::Acelp(AcelpEvidence {
+                previous: previous.map(|prior| WindowInput {
+                    inputs_back: self.inputs_back,
+                    bits: prior.bits.clone(),
+                }),
+                bpf_control_info,
+                excitation: measurements.excitation,
+                enhanced: measurements.enhanced,
+                synthesis: measurements.synthesis,
+                core_pcm,
+            }),
+        });
+    }
+
+    pub(super) fn record_fd(
         &mut self,
         channel: &Channel<'_>,
         previous: Option<&Overlap>,
@@ -113,19 +161,21 @@ impl Capture {
         }
         self.channels.push(ChannelEvidence {
             bits: bits.clone(),
-            info: channel.info,
-            windowing,
-            global_gain: channel.global_gain,
-            quantized: channel
-                .quantized
-                .iter()
-                .flat_map(|w| w.coefficients())
-                .collect(),
-            spectrum: channel.values.clone(),
-            imdct,
-            windowed: block.to_vec(),
-            overlap: previous.map_or_else(Vec::new, |p| p.tail.clone()),
-            windows,
+            core: CoreEvidence::Fd(FdEvidence {
+                info: channel.info,
+                windowing,
+                global_gain: channel.global_gain,
+                quantized: channel
+                    .quantized
+                    .iter()
+                    .flat_map(|w| w.coefficients())
+                    .collect(),
+                spectrum: channel.values.clone(),
+                imdct,
+                windowed: block.to_vec(),
+                overlap: previous.map_or_else(Vec::new, |p| p.tail.clone()),
+                windows,
+            }),
         });
     }
 }

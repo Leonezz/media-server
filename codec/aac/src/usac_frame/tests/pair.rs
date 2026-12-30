@@ -74,10 +74,10 @@ fn each_channel_continues_only_its_own_model() {
     let (l, r) = stereo_channels(&partial);
     assert!(l.is_complete() && !r.is_complete());
     let config = UsacConfig::decode_exact(PAIR).unwrap();
-    assert!(partial.fd_history(&config).is_none());
-    assert!(checked(PAIR, MIXED).0.fd_history(&config).is_none());
-    let saved = first.fd_history(&config).unwrap();
-    let from_saved = FrameContext::new(&config).with_fd_history(&saved);
+    assert!(partial.synthesis_history(&config).is_none());
+    assert!(checked(PAIR, MIXED).0.synthesis_history(&config).is_none());
+    let saved = first.synthesis_history(&config).unwrap();
+    let from_saved = FrameContext::new(&config).with_synthesis_history(&saved);
     assert_eq!(
         UsacFrame::decode_with_exact(both.as_slice(), from_saved).unwrap(),
         after(PAIR, &first, both).0
@@ -413,10 +413,21 @@ fn pending_right_domain_and_final_fac_have_distinct_synthesis_limits() {
         &[0x08, 0x06, 0x32, 0x3e, 0x8b, 0x8a, 0xe0, 0x04, 0xea, 0x00],
     );
     assert_eq!(unknown.end, FrameEnd::NeedsPreviousWindow);
-    assert!(unknown.fd_priming(context).unwrap().is_empty());
+    assert!(unknown.synthesis_priming(context).unwrap().is_empty());
+    let (mixed, _) = checked(PAIR, MIXED);
+    // The left spectrum is unresolved but both mode bits were read.
+    // Only the pending right side has an LPD predecessor.
+    let history = mixed.syntax_history(&config).unwrap();
+    assert_eq!(
+        unknown.synthesis_priming(context.with_history(&history)),
+        Err(SynthesisLimit::Unsupported {
+            bit: 1,
+            tool: UnsupportedTool::CoreTransition
+        })
+    );
     for (bytes, tool) in [
-        (&[0x26, 0x40, 0x08][..], UnsupportedTool::Lpd),
-        (MIXED, UnsupportedTool::Lpd),
+        (&[0x26, 0x40, 0x08][..], UnsupportedTool::MixedCorePair),
+        (MIXED, UnsupportedTool::MixedCorePair),
         (
             &[
                 0x88, 0x06, 0x32, 0x02, 0x4f, 0x1b, 0x65, 0x7a, 0xe1, 0x40, 0, 0,
@@ -426,7 +437,7 @@ fn pending_right_domain_and_final_fac_have_distinct_synthesis_limits() {
     ] {
         let (frame, _) = checked(PAIR, bytes);
         assert_eq!(
-            frame.fd_priming(context),
+            frame.synthesis_priming(context),
             Err(SynthesisLimit::Unsupported { bit: 1, tool })
         );
     }

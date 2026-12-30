@@ -183,7 +183,7 @@ fn configuration_limit(
 pub(crate) struct Mp4Records {
     pub(crate) frames: imbl::HashMap<FrameId, Mp4Record>,
     flac_samples: imbl::HashMap<FrameId, FlacSample>,
-    usac_pre_roll: imbl::HashSet<FrameId>,
+    usac_pre_roll: imbl::HashMap<FrameId, Mp4UsacPreRoll>,
     descriptions: imbl::HashMap<TrackId, Arc<[Mp4Description]>>,
     positions: imbl::HashMap<PacketId, Mp4BoxPosition>,
     // Only configurations are retained. The compressed samples already belong to ByteSource.
@@ -377,6 +377,17 @@ impl Mp4Records {
     }
 }
 
+/// How a separately parsed AudioPreRoll contributes to the coded sequence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mp4UsacPreRoll {
+    /// The previous synthesis run continues. A cold seek can use the children.
+    Fallback,
+    /// No synthesis predecessor was available. The children supplied history.
+    Restart,
+    /// The children recovered syntax, but an unsupported tool prevents playback.
+    SyntaxOnly,
+}
+
 pub trait Movie {
     fn mp4_presentation_count(&self) -> usize;
     fn mp4_box_type(&self, id: PacketId) -> Option<[u8; 4]>;
@@ -384,8 +395,8 @@ pub trait Movie {
     fn mp4_record(&self, id: FrameId) -> Option<&Mp4Record>;
     /// Available only for an intact FLAC sample whose native extent was verified.
     fn mp4_flac_sample(&self, id: FrameId) -> Option<&FlacSample>;
-    /// A complete independent FD entry with usable embedded warm-up audio.
-    fn mp4_usac_pre_roll(&self, id: FrameId) -> bool;
+    /// Cold pre-roll decision, including a possible syntax-only recovery.
+    fn mp4_usac_pre_roll(&self, id: FrameId) -> Option<Mp4UsacPreRoll>;
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded>;
     fn mp4_inspect_target(&self, frame: &MediaFrame) -> InspectTarget;
     fn mp4_nalu_length_size(&self, id: FrameId) -> Option<u8>;
@@ -430,9 +441,13 @@ impl Movie for AnalysisSession {
         self.builtin()?.container_configs.mp4.flac_samples.get(&id)
     }
 
-    fn mp4_usac_pre_roll(&self, id: FrameId) -> bool {
-        self.builtin()
-            .is_some_and(|s| s.container_configs.mp4.usac_pre_roll.contains(&id))
+    fn mp4_usac_pre_roll(&self, id: FrameId) -> Option<Mp4UsacPreRoll> {
+        self.builtin()?
+            .container_configs
+            .mp4
+            .usac_pre_roll
+            .get(&id)
+            .copied()
     }
 
     fn mp4_config(&self, id: FrameId) -> Option<&Encoded> {

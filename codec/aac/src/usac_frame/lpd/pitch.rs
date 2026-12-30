@@ -15,7 +15,17 @@ pub enum PitchIndex {
 pub struct PitchLag(u16);
 
 impl PitchLag {
-    const RESOLUTION: u16 = 4;
+    pub(crate) const RESOLUTION: u16 = 4;
+
+    /// Upper bound over all supported core rates, before rounding.
+    #[cfg(feature = "decode")]
+    pub(crate) const MAX_WHOLE: usize = Scale::at_rate(Scale::MAX_CORE_HZ).maximum() as usize;
+
+    /// The bass post-filter clips the rounded lag to the relative
+    /// addressing range even where absolute addresses extend beyond it.
+    pub(crate) fn postfilter_limit(config: &UsacConfig) -> Option<usize> {
+        Scale::new(config).map(|s| usize::from(s.maximum()))
+    }
 
     pub const fn quarters(self) -> u16 {
         self.0
@@ -32,7 +42,7 @@ impl PitchLag {
     }
 
     /// Pitch sharpening rounds a half-sample tie toward the shorter delay.
-    pub(super) fn rounded_samples(self) -> usize {
+    pub(crate) fn rounded_samples(self) -> usize {
         usize::from(self.whole_samples())
             + usize::from(u16::from(self.fraction()) > Self::RESOLUTION / 2)
     }
@@ -47,23 +57,34 @@ struct Scale {
 }
 
 impl Scale {
+    const MIN_CORE_HZ: u64 = 6_000;
+    const MAX_CORE_HZ: u64 = 24_000;
+
     fn new(config: &UsacConfig) -> Option<Self> {
-        const MIN_CORE_HZ: u64 = 6_000;
-        const MAX_CORE_HZ: u64 = 24_000;
-        const REFERENCE_HZ: u64 = 12_800;
-        const MIN_AT_REFERENCE: u64 = 34;
         let frame = config.frame_length();
         // FDK and libxaac first establish an integer core rate. A
         // fractional 3/8 clock can otherwise round up to the next lag.
         let core_hz = u64::from(config.frequency().hz()) * u64::from(frame.core_samples())
             / u64::from(frame.output_samples());
-        if !(MIN_CORE_HZ..=MAX_CORE_HZ).contains(&core_hz) {
-            return None;
-        }
+        (Self::MIN_CORE_HZ..=Self::MAX_CORE_HZ)
+            .contains(&core_hz)
+            .then(|| Self::at_rate(core_hz))
+    }
+
+    const fn at_rate(core_hz: u64) -> Self {
+        const REFERENCE_HZ: u64 = 12_800;
+        const MIN_AT_REFERENCE: u64 = 34;
         let minimum = (core_hz * MIN_AT_REFERENCE + REFERENCE_HZ / 2) / REFERENCE_HZ;
-        Some(Self {
+        Self {
             minimum: minimum as u16,
-        })
+        }
+    }
+
+    // TMAX scales by six samples per unit change of TMIN.
+    const fn maximum(self) -> u16 {
+        const MAX_INTERCEPT: u16 = 27;
+        const MAX_SLOPE: u16 = 6;
+        MAX_INTERCEPT + MAX_SLOPE * self.minimum
     }
 
     fn absolute(self, index: u16) -> PitchLag {
@@ -88,11 +109,7 @@ impl Scale {
     fn relative_start(self, lag: PitchLag) -> u16 {
         const BELOW: u16 = 8;
         const WIDTH: u16 = 16;
-        // TMAX scales by six samples per unit change of TMIN.
-        const MAX_INTERCEPT: u16 = 27;
-        const MAX_SLOPE: u16 = 6;
-        let maximum = MAX_INTERCEPT + MAX_SLOPE * self.minimum;
-        (lag.whole_samples() - BELOW).clamp(self.minimum, maximum - (WIDTH - 1))
+        (lag.whole_samples() - BELOW).clamp(self.minimum, self.maximum() - (WIDTH - 1))
     }
 }
 

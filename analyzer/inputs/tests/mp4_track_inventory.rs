@@ -2742,7 +2742,7 @@ fn usac_uses_its_own_config_and_preserves_raw_au_and_clock() {
             assert!(view.tree.find_by_path("byte_alignment").is_none());
         }
         assert!(analyzer_inputs::record_preview_compatible(&s, f));
-        assert!(!s.mp4_usac_pre_roll(id));
+        assert!(s.mp4_usac_pre_roll(id).is_none());
     }
 }
 
@@ -2774,7 +2774,7 @@ fn usac_pre_roll_has_the_same_bit_provenance_in_unit_sample_and_mdat() {
         if limit.kind().as_str() == "unsupported_usac_sample")
     );
     assert!(!analyzer_inputs::record_preview_compatible(&s, f));
-    assert!(!s.mp4_usac_pre_roll(f.id));
+    assert!(s.mp4_usac_pre_roll(f.id).is_none());
     let container = s.queries().container().unwrap();
     assert_eq!(container.missing_audio_samples(f.id, 48_000), Some(0..1024));
     assert_eq!(
