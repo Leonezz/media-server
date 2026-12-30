@@ -333,6 +333,403 @@ fn opaque_ranges_preserve_physical_ownership_without_claiming_interpretation() {
 }
 
 #[test]
+fn only_an_exact_partition_of_physical_children_resolves_an_opaque_range() {
+    #[derive(crate::WireSchema)]
+    #[wire(local, doc = "Envelope used to test mounted content.")]
+    #[wire_opaque(payload, local, doc = "Encoded envelope contents.")]
+    struct Envelope;
+    let input = Bytes::from_static(b"abcd");
+    let mut reader = InspectByteReader::new_root(Envelope::SCHEMA.root, input.clone());
+    let bytes = reader.remaining_bytes(Envelope::F.payload);
+    let mut tree = reader.finish(Ok::<_, WireCodecError>(bytes)).tree;
+    let id = tree.find_by_path("payload").unwrap().id;
+    let record = |start, end| PendingNode {
+        desc: &CHILD_FIELD_DESC,
+        index: None,
+        span: BitSpan::from_byte_range(start, end),
+        coding: BitCoding::Blob,
+        value: SyntaxValue::BytesRange {
+            start: start as u32,
+            len: (end - start) as u32,
+        },
+        meaning: None,
+        status: NodeStatus::Ok,
+    };
+    let mut decoded =
+        InspectByteReader::new_root(ScopeSpec::from_static(&CHILD_ROOT_DESC), input.clone());
+    let _ = decoded.remaining_bytes(FieldSpec::from_static(&CHILD_FIELD_DESC));
+    tree.attach_decoded(
+        id,
+        "decoded",
+        input,
+        decoded.finish(Ok::<_, WireCodecError>(())).tree,
+    );
+    assert!(tree.coverage_map().is_opaque(id));
+    for children in [
+        vec![record(1, 4)],
+        vec![record(0, 2), record(3, 4)],
+        vec![record(0, 2), record(1, 3)],
+        vec![record(0, 3), record(2, 4)],
+        vec![record(0, 5)],
+        vec![PendingNode {
+            status: NodeStatus::Truncated,
+            ..record(0, 4)
+        }],
+    ] {
+        let mut partial = tree.clone();
+        partial.try_graft(id, Graft::Nodes(&children)).unwrap();
+        assert!(partial.coverage_map().is_opaque(id));
+        assert!(partial.is_partial());
+    }
+    tree.try_graft(id, Graft::Nodes(&[record(2, 4)])).unwrap();
+    assert!(tree.is_partial());
+    let before = tree.coverage_map();
+    tree.try_graft(id, Graft::Nodes(&[record(0, 2)])).unwrap();
+    assert!(before.is_opaque(id));
+    assert!(tree.get(id).unwrap().is_opaque());
+    assert!(!tree.coverage_map().is_opaque(id));
+    assert_eq!(tree.coverage().opaque_ranges, 0);
+    assert!(!tree.is_partial());
+    tree.clear_children(id).unwrap();
+    assert!(tree.coverage_map().is_opaque(id));
+    let nested = PendingNode {
+        desc: Envelope::F.payload.descriptor(),
+        ..record(0, 4)
+    };
+    tree.try_graft(id, Graft::Nodes(&[nested])).unwrap();
+    assert_eq!(tree.coverage().opaque_ranges, 1);
+    assert!(!tree.coverage_map().is_opaque(id));
+    assert!(tree.coverage_map().is_opaque(tree.nodes.last().unwrap().id));
+}
+
+#[test]
+fn mounted_nibbles_must_partition_physical_bits_across_reader_orders() {
+    #[derive(crate::WireSchema)]
+    #[wire(local, doc = "Envelope for mounting bit fields.")]
+    #[wire_opaque(payload, local, doc = "Encoded byte.")]
+    #[wire_scope(bits, local, doc = "Two nibbles in reader order.")]
+    #[wire_transient(first, local, doc = "First nibble read.")]
+    #[wire_transient(second, local, doc = "Second nibble read.")]
+    struct Record;
+    let f = Record::F;
+    let reader = || InspectByteReader::new_root(Record::SCHEMA.root, Bytes::from_static(&[0xab]));
+    let mut outer = reader();
+    let raw = outer.remaining_bytes(f.payload);
+    let tree = outer.finish_exact(Ok::<_, WireCodecError>(raw)).tree;
+    let payload = tree.find_by_path("payload").unwrap().id;
+    let mut msb = reader();
+    let result = msb.msb_fields::<1, _, _, WireCodecError, _>(f.bits, |b| {
+        Ok((b.u8_bits(f.first, 4)?, b.u8_bits(f.second, 4)?))
+    });
+    let msb = msb.finish_exact(result);
+    assert_eq!(msb.parsed.unwrap(), (10, 11));
+    let mut lsb = reader();
+    let result = lsb.lsb_fields::<1, _, _, WireCodecError, _>(f.bits, |b| {
+        Ok((b.u8_bits(f.first, 4)?, b.u8_bits(f.second, 4)?))
+    });
+    let lsb = lsb.finish_exact(result);
+    assert_eq!(lsb.parsed.unwrap(), (11, 10));
+    for (other, path, complete) in [
+        (&lsb.tree, "bits.second", false),
+        (&lsb.tree, "bits.first", true),
+        (&msb.tree, "bits.second", true),
+    ] {
+        let mut mounted = tree.clone();
+        for (source, field) in [(&msb.tree, "bits.first"), (other, path)] {
+            mounted
+                .try_graft(
+                    payload,
+                    Graft::Selected {
+                        tree: source,
+                        roots: &[source.find_by_path(field).unwrap().id],
+                        byte_shift: 0,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            mounted.coverage_map().is_opaque(payload),
+            !complete,
+            "{path}"
+        );
+        assert_eq!(mounted.is_partial(), !complete, "{path}");
+        if complete {
+            let ids: Vec<_> = mounted
+                .nodes
+                .iter()
+                .filter(|node| node.parent == Some(payload))
+                .map(|n| n.id)
+                .collect();
+            assert_eq!(ids.len(), 2);
+            for bit in 0..8 {
+                let expected = BitHit::Node(ids[usize::from(bit >= 4)]);
+                assert_eq!(
+                    mounted.node_at_bit_in(BitPos::new(0, bit), BitOrder::Msb0),
+                    expected
+                );
+                assert_eq!(
+                    mounted.node_at_bit_in(BitPos::new(0, 7 - bit), BitOrder::Lsb0),
+                    expected
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn last_blob_uses_the_committed_span_even_after_a_display_annotation() {
+    #[derive(crate::WireSchema)]
+    #[wire(local, doc = "Record with a nested byte.")]
+    #[wire_opaque(raw, local, doc = "Raw nested payload.")]
+    #[wire_transient(kind, local, doc = "One code point.")]
+    struct Wrapper;
+    let f = Wrapper::F;
+    let input = Bytes::from_static(&[3, 5]);
+    let mut plain = crate::ByteReader::new(input.clone());
+    plain.remaining_bytes(f.raw);
+    plain.inspect_last_bytes(f.raw, || panic!("plain reader must skip inspection"));
+
+    let mut reader = InspectByteReader::new_root(Wrapper::SCHEMA.root, input);
+    reader.u8(f.kind).unwrap();
+    reader.inspect_last_bytes(f.kind, || panic!("not a blob"));
+    let raw = reader.remaining_bytes(f.raw);
+    reader.inspect_last_bytes(f.kind, || panic!("mismatched handle"));
+    reader.annotate_field(f.raw, || {
+        (SyntaxValue::BytesRange { start: 11, len: 1 }, None)
+    });
+    reader.inspect_last_bytes(f.raw, || {
+        let mut nested = InspectByteReader::new_root(Wrapper::SCHEMA.root, raw);
+        let parsed = nested.u8(f.kind);
+        nested.finish_exact(parsed).tree
+    });
+    let tree = reader.finish_exact(Ok::<_, WireCodecError>(())).tree;
+    let leaf = tree.nodes.last().unwrap();
+    assert_eq!(leaf.value, SyntaxValue::UInt(5));
+    assert_eq!(leaf.span.byte_range(), 1..2);
+    assert!(!tree.is_partial());
+}
+
+#[test]
+fn committed_bounded_slices_retain_unread_bytes_as_opaque_after_mounting() {
+    #[derive(crate::WireSchema)]
+    #[wire(local, doc = "Length-delimited envelope.")]
+    #[wire_opaque(payload, local, doc = "Encoded record.")]
+    #[wire_scope(record, local, doc = "Bounded record.")]
+    #[wire_transient(size, local, doc = "Length of record.")]
+    #[wire_transient(tag, local, doc = "First byte of record.")]
+    struct Record;
+    let f = Record::F;
+    for prefixed in [false, true] {
+        let input = Bytes::from_static(&[2, 0xab, 0xcd]).slice(usize::from(!prefixed)..);
+        let mut outer = InspectByteReader::new_root(Record::SCHEMA.root, input.clone());
+        let raw = outer.remaining_bytes(f.payload);
+        let mut tree = outer.finish_exact(Ok::<_, WireCodecError>(raw)).tree;
+        let payload = tree.find_by_path("payload").unwrap().id;
+        let mut inner = InspectByteReader::new_root(Record::SCHEMA.root, input.clone());
+        let parse = |c: &mut InspectByteReader| c.u8(f.tag);
+        let result = if prefixed {
+            inner.length_prefixed(f.size, crate::LengthPrefix::U8, f.record, parse)
+        } else {
+            inner.sub_bytes(f.record, 2, parse)
+        };
+        let report = inner.finish_exact(result);
+        assert_eq!(report.parsed.unwrap(), 0xab);
+        assert_eq!(report.tree.coverage().opaque_ranges, 1);
+        tree.mount_subtree(payload, 0, report.tree).unwrap();
+        let map = tree.coverage_map();
+        assert!(!map.is_opaque(payload));
+        assert_eq!(map.summary.opaque_ranges, 1);
+        let tail = tree.nodes.iter().find(|n| map.is_opaque(n.id)).unwrap();
+        assert_eq!(tail.span.byte_range(), input.len() - 1..input.len());
+        let mut rest =
+            InspectByteReader::new_root(Record::SCHEMA.root, input.slice(input.len() - 1..));
+        let result = rest.u8(f.tag);
+        let rest = rest.finish_exact(result);
+        assert_eq!(rest.parsed.unwrap(), 0xcd);
+        tree.try_graft(
+            tail.id,
+            Graft::Selected {
+                tree: &rest.tree,
+                roots: &[NodeId(0)],
+                byte_shift: tail.span.start.byte,
+            },
+        )
+        .unwrap();
+        assert!(!tree.is_partial());
+    }
+}
+
+#[test]
+fn unread_bits_keep_their_order_and_respect_independent_mounts() {
+    let root = ScopeSpec::from_static(&CHILD_ROOT_DESC);
+    let field = FieldSpec::from_static(&CHILD_FIELD_DESC);
+    let mut reader = InspectByteReader::new_root(root, Bytes::from_static(&[0xab, 0xcd]));
+    let result =
+        reader.lsb_fields::<2, _, _, WireCodecError, _>(root, |bits| bits.u8_bits(field, 4));
+    let report = reader.finish_exact(result);
+    assert_eq!(report.parsed.unwrap(), 11);
+    let tail = report.tree.nodes.iter().find(|n| n.is_opaque()).unwrap();
+    assert_eq!(tail.span.bit_order, BitOrder::Lsb0);
+    assert_eq!(tail.span.start, BitPos::new(0, 4));
+    assert_eq!(tail.span.end, BitPos::new(2, 0));
+    assert_eq!(tail.span.effective_bits, 12);
+
+    // A parser mounted at a known offset can cover bytes without advancing
+    // the enclosing cursor. Leave the gaps on either side separately visible.
+    let data = Bytes::from_static(b"abcd");
+    for (range, gaps) in [(1..4, vec![]), (2..3, vec![1..2, 3..4])] {
+        let mut mounted = InspectByteReader::new_root(root, data.slice(range.clone()));
+        let value = mounted.remaining_bytes(field);
+        let mounted = mounted.finish_exact(Ok::<_, WireCodecError>(value)).tree;
+        let mut outer = InspectByteReader::new_root(root, data.clone());
+        let result = outer.sub_bytes(root, data.len(), |child| {
+            let tag = child.u8(field)?;
+            child.mount_subtree_here(range.start as u32, mounted);
+            Ok::<_, WireCodecError>(tag)
+        });
+        let report = outer.finish_exact(result);
+        assert_eq!(report.parsed.unwrap(), b'a');
+        assert_eq!(report.tree.coverage().opaque_ranges, gaps.len());
+        let actual: Vec<_> = report
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.is_opaque())
+            .map(|n| n.span.byte_range())
+            .collect();
+        assert_eq!(actual, gaps);
+    }
+}
+
+#[test]
+fn bounded_rbsp_tracks_unread_escapes_without_consuming_the_next_record() {
+    let root = ScopeSpec::from_static(&ROOT_DESC);
+    let scope = ScopeSpec::from_static(&CHILD_ROOT_DESC);
+    let field = FieldSpec::from_static(&CHILD_FIELD_DESC);
+    let header = FieldSpec::from_static(&PAYLOAD_DESC);
+    let input = Bytes::from_static(&[0xee, 0xa0, 0, 0, 3, 1, 0, 0, 3, 0xff]);
+    // A zero run can begin before the cursor, even inside its buffered byte.
+    // At 48 bits only a terminal prevention byte is left on the wire.
+    for (read, end) in [
+        (4, BitPos::new(1, 4)),
+        (16, BitPos::new(3, 0)),
+        (20, BitPos::new(3, 4)),
+        (24, BitPos::new(4, 0)),
+        (25, BitPos::new(5, 1)),
+        (48, BitPos::new(8, 0)),
+        (49, BitPos::new(9, 0)),
+    ] {
+        let mut plain = crate::ByteReader::from_bytes(input.clone());
+        let mut traced = InspectByteReader::new_root(root, input.clone());
+        assert_eq!(plain.u8(header).unwrap(), traced.u8(header).unwrap());
+        let direct = plain.rbsp_bits(scope, 8, |b| b.bits(field, read));
+        let result = traced.rbsp_bits(scope, 8, |b| b.bits(field, read));
+        let (report, rest) = traced.finish_prefix(result);
+        assert_eq!(rest, plain.into_inner());
+        assert_eq!(&rest[..], &[0xff]);
+        assert_eq!(report.tree.ebsp_escapes, [4, 8]);
+        assert_eq!(report.tree.root().unwrap().span.effective_bits, 56);
+        let rbsp = report.tree.find_by_path("inner").unwrap();
+        assert_eq!(rbsp.span.effective_bits, 48);
+        assert_eq!(rbsp.span.byte_range(), 1..9);
+        let prefix = report.tree.find_by_path("inner.profile").unwrap();
+        assert_eq!(prefix.span.end, end);
+        assert_eq!(prefix.span.effective_bits, read.min(48));
+        let tail = report.tree.find_by_path("inner.unread[0]");
+        if read > 48 {
+            assert!(matches!(direct, Err(WireCodecError::UnexpectedEof { .. })));
+            assert!(matches!(
+                report.parsed,
+                Err(WireCodecError::UnexpectedEof { .. })
+            ));
+            assert_eq!(rbsp.status, NodeStatus::Truncated);
+            assert_eq!(prefix.status, NodeStatus::Truncated);
+            assert!(tail.is_none());
+            continue;
+        }
+        assert_eq!(report.parsed.unwrap(), direct.unwrap());
+        let tail = tail.unwrap();
+        assert_eq!(tail.span.start, end);
+        assert_eq!(tail.span.end, BitPos::new(9, 0));
+        assert_eq!(tail.span.effective_bits, 48 - read);
+        assert_eq!(report.tree.coverage().opaque_ranges, usize::from(read < 48));
+        assert_eq!(
+            report.tree.node_at_bit(BitPos::new(8, 1)),
+            BitHit::EmulationPreventionByte {
+                byte: 8,
+                enclosing_node: Some(tail.id),
+            }
+        );
+    }
+}
+
+#[test]
+fn unread_rbsp_budget_limits_only_the_inspection() {
+    let root = ScopeSpec::from_static(&ROOT_DESC);
+    let field = FieldSpec::from_static(&CHILD_FIELD_DESC);
+    let input = Bytes::from_static(&[0xa0, 0, 0, 3, 1, 0, 0, 3, 0xff]);
+    let mut reader = InspectByteReader::new_root(root, input);
+    let label_len = builder::MAX_DISPLAY_BYTES - size_of::<u32>();
+    reader.label_scope(|| Cow::Owned("x".repeat(label_len)));
+    let result = reader.rbsp_bits(root, 8, |bits| bits.u8_bits(field, 4));
+    let (report, rest) = reader.finish_prefix(result);
+    assert_eq!(report.parsed.unwrap(), 10);
+    assert_eq!(&rest[..], &[0xff]);
+    assert_eq!(report.tree.ebsp_escapes, [3]);
+    assert!(report.tree.coverage().budget_exhausted);
+    assert!(report.tree.has_budget_diagnostic());
+}
+
+#[test]
+fn bounded_table_distinguishes_folded_entries_from_the_unread_suffix() {
+    let scope = ScopeSpec::from_static(&CHILD_ROOT_DESC);
+    let field = FieldSpec::from_static(&CHILD_FIELD_DESC);
+    let count = crate::inspect::DEFAULT_TABLE_INLINE_LIMIT + 2;
+    for extra in [0, 1] {
+        let len = count + extra;
+        let mut reader = InspectByteReader::new_root(scope, Bytes::from(vec![1; len]));
+        let result = reader.sub_bytes(scope, len, |child| {
+            child.table_entries(scope, count, |entry, idx| {
+                entry.scope_indexed(scope, idx, |row| row.u8(field))
+            })
+        });
+        let report = reader.finish_exact(result);
+        assert_eq!(report.parsed.unwrap(), vec![1; count]);
+        let coverage = report.tree.coverage();
+        assert!(coverage.root_ok && !coverage.budget_exhausted);
+        assert_eq!(coverage.omitted_entries, 2);
+        assert_eq!(coverage.opaque_ranges, extra);
+    }
+}
+
+#[test]
+fn bit_order_conversion_matches_a_physical_bit_mask_for_every_three_byte_span() {
+    for order in [BitOrder::Msb0, BitOrder::Lsb0] {
+        for start in 0..24 {
+            for end in start + 1..=24 {
+                let span = BitSpan {
+                    start: BitPos::from_total_bits(0, start),
+                    end: BitPos::from_total_bits(0, end),
+                    effective_bits: (end - start) as u32,
+                    bit_order: order,
+                };
+                for target in [BitOrder::Msb0, BitOrder::Lsb0] {
+                    let mut expected: Vec<_> = (start..end)
+                        .map(|bit| if order == target { bit } else { bit ^ 7 })
+                        .map(|bit| bit as u64)
+                        .collect();
+                    expected.sort_unstable();
+                    assert_eq!(
+                        span.ranges_in(target).flatten().collect::<Vec<_>>(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_empty_or_failed_opaque_read_owns_no_bits() {
     #[derive(crate::WireSchema)]
     #[wire(local, doc = "Record with an optional extension and required tail.")]

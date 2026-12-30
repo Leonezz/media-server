@@ -875,6 +875,11 @@ impl ByteCursor for InspectByteReader {
         let full_slice_logical_bits = child.logical_bits + (unread_bytes * 8) as u32;
         self.logical_bits += full_slice_logical_bits;
         let (scope_end, eff) = if res.is_ok() {
+            self.builder.record_unread_tail(
+                scope_id,
+                BitPos::from_byte(child.pos),
+                BitPos::from_byte(end_byte),
+            );
             (BitPos::from_byte(end_byte), full_slice_logical_bits)
         } else {
             (BitPos::from_byte(child.pos), child.logical_bits)
@@ -997,6 +1002,13 @@ impl ByteCursor for InspectByteReader {
         self.logical_bits = self
             .logical_bits
             .saturating_sub(newly_inserted.saturating_mul(8));
+    }
+
+    fn inspect_last_bytes(&mut self, field: FieldSpec, build: impl FnOnce() -> SyntaxTree) {
+        if !self.silent {
+            let inserted = self.builder.inspect_last_bytes(field, build);
+            self.logical_bits = self.logical_bits.saturating_sub(inserted.saturating_mul(8));
+        }
     }
 
     fn attach_decoded_to_last(&mut self, label: &'static str, bytes: Bytes, tree: SyntaxTree) {

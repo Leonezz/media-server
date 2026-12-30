@@ -102,6 +102,31 @@ impl BitSpan {
         }
     }
 
+    /// Express the same physical bits in another reader's coordinates. Only
+    /// the partial bytes at the two ends can move. The interior stays whole.
+    pub(super) fn ranges_in(self, order: BitOrder) -> impl Iterator<Item = Range<u64>> {
+        let start = self.start.to_wire_bits();
+        let end = self.end.to_wire_bits();
+        let parts = if self.bit_order == order || (self.start.bit == 0 && self.end.bit == 0) {
+            [start..end, 0..0, 0..0]
+        } else {
+            let first = u64::from(self.start.byte) * 8;
+            let last = u64::from(self.end.byte) * 8;
+            let reflected_start = first + 8 - u64::from(self.start.bit);
+            let reflected_end = last + 8 - u64::from(self.end.bit);
+            if first == last {
+                [reflected_end..reflected_start, 0..0, 0..0]
+            } else {
+                [
+                    first..reflected_start,
+                    first + 8..last,
+                    reflected_end..last + 8,
+                ]
+            }
+        };
+        parts.into_iter().filter(|part| !part.is_empty())
+    }
+
     /// Physical wire bits spanned between `start` and `end` (including any crossed `0x03` bytes).
     #[inline]
     pub const fn wire_bits(&self) -> u64 {

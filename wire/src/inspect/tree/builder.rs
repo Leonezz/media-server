@@ -56,6 +56,15 @@ pub(super) fn display_bytes(value: &SyntaxValue, meaning: Option<&str>) -> usize
     text.saturating_add(meaning.map_or(0, str::len))
 }
 
+#[derive(crate::WireSchema)]
+#[wire(local, doc = "Coverage of a bounded cursor.")]
+#[wire_opaque(
+    unread,
+    local,
+    doc = "Committed bits left uninterpreted by the bounded reader."
+)]
+struct BoundedCursor;
+
 #[derive(Debug, Default)]
 pub(crate) struct SyntaxTreeBuilder {
     tree: SyntaxTree,
@@ -85,6 +94,29 @@ impl SyntaxTreeBuilder {
 
     pub(crate) fn ebsp_escapes_mut(&mut self) -> &mut Vec<u32> {
         &mut self.tree.ebsp_escapes
+    }
+
+    /// Charge optional escape positions to the display budget as they are
+    /// discovered. Stop scanning immediately if the tree cannot retain more.
+    pub(in crate::inspect) fn record_unread_escapes(&mut self, offsets: impl Iterator<Item = u32>) {
+        for byte in offsets {
+            let escapes = &self.tree.ebsp_escapes;
+            let index = if escapes.last().is_none_or(|&last| last < byte) {
+                escapes.len()
+            } else if let Err(index) = escapes.binary_search(&byte) {
+                index
+            } else {
+                // A separately mounted parser already recorded this escape.
+                continue;
+            };
+            if !self.reserve(Usage {
+                display: size_of::<u32>(),
+                ..Default::default()
+            }) {
+                break;
+            }
+            self.tree.ebsp_escapes.insert(index, byte);
+        }
     }
 
     #[inline]
@@ -123,20 +155,56 @@ impl SyntaxTreeBuilder {
         }
     }
 
+    fn last_field(&self, field: FieldSpec) -> Option<&SyntaxNode> {
+        self.tree.nodes.last().filter(|node| {
+            !self.omitted
+                && node.parent == self.current_parent()
+                && node.status == NodeStatus::Ok
+                && node.coding != BitCoding::Group
+                && std::ptr::eq(node.desc, field.descriptor())
+        })
+    }
+
+    pub(in crate::inspect) fn inspect_last_bytes(
+        &mut self,
+        field: FieldSpec,
+        build: impl FnOnce() -> SyntaxTree,
+    ) -> u32 {
+        let Some(node) = self.last_field(field) else {
+            return 0;
+        };
+        // An annotation can replace the display value. Only the committed
+        // read establishes the physical coordinates of a child grammar.
+        if node.coding != BitCoding::Blob || node.span.start.bit != 0 || node.span.end.bit != 0 {
+            return 0;
+        }
+        let parent = node.id;
+        let span = node.span;
+        let subtree = build();
+        if subtree
+            .root()
+            .is_none_or(|root| root.span.end.to_wire_bits() > span.wire_bits())
+        {
+            self.omitted = true;
+            return 0;
+        }
+        let inserted = self.mount_at_node(parent, span.start.byte, span.end.byte, subtree);
+        if inserted != 0 {
+            crate::inspect::arithmetic::account_escapes(
+                &mut self.tree.nodes[parent.index()].span,
+                &self.tree.ebsp_escapes,
+                false,
+            );
+        }
+        inserted
+    }
+
     pub(in crate::inspect) fn annotate_field(
         &mut self,
         field: FieldSpec,
         f: impl FnOnce() -> (SyntaxValue, Option<Cow<'static, str>>),
     ) {
-        if self.omitted {
-            return;
-        }
-        let Some(node) = self.tree.nodes.last().filter(|node| {
-            node.parent == self.current_parent()
-                && node.status == NodeStatus::Ok
-                && node.coding != BitCoding::Group
-                && std::ptr::eq(node.desc, field.descriptor())
-        }) else {
+        let Some(node) = self.last_field(field) else {
             return;
         };
         let index = node.id.index();
@@ -390,6 +458,66 @@ impl SyntaxTreeBuilder {
             self.scope_stack.push(id);
         }
         id
+    }
+
+    /// Successful bounded reads commit the complete slice even when the child
+    /// stops early. A separately mounted parser may already own part of the
+    /// suffix without moving that cursor. Only expose what remains unclaimed.
+    pub(in crate::inspect) fn record_unread_tail(
+        &mut self,
+        scope: NodeId,
+        start: BitPos,
+        end: BitPos,
+    ) {
+        if start >= end || self.omitted || scope == OMITTED {
+            return;
+        }
+        let order = self.tree.nodes[scope.index()].span.bit_order;
+        let mut next = start.to_wire_bits();
+        let limit = end.to_wire_bits();
+        let mut covered: Vec<_> = self.tree.nodes[scope.index() + 1..]
+            .iter()
+            .filter(|node| {
+                node.parent == Some(scope) && node.owns_span() && node.span.end.byte >= start.byte
+            })
+            .flat_map(|node| node.span.ranges_in(order))
+            .filter(|part| part.end > next && part.start < limit)
+            .collect();
+        covered.sort_unstable_by_key(|part| part.start);
+        let mut gap_index = 0;
+        for part in covered.into_iter().chain(std::iter::once(limit..limit)) {
+            if next < part.start {
+                let pos = |bit: u64| BitPos::new((bit / 8) as u32, (bit % 8) as u8);
+                let mut span = BitSpan {
+                    start: pos(next),
+                    end: pos(part.start),
+                    effective_bits: u32::try_from(part.start - next).unwrap_or(u32::MAX),
+                    bit_order: order,
+                };
+                crate::inspect::arithmetic::account_escapes(
+                    &mut span,
+                    &self.tree.ebsp_escapes,
+                    false,
+                );
+                self.push_node(
+                    BoundedCursor::F.unread.descriptor(),
+                    Some(gap_index),
+                    span,
+                    BitCoding::Blob,
+                    SyntaxValue::BytesRange {
+                        start: span.start.byte,
+                        len: span.byte_range().len() as u32,
+                    },
+                    None,
+                    NodeStatus::Ok,
+                );
+                gap_index += 1;
+            }
+            next = next.max(part.end);
+            if next >= limit || self.omitted {
+                break;
+            }
+        }
     }
 
     pub(crate) fn exit_scope(

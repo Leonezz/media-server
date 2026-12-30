@@ -12,7 +12,7 @@ use unicode_width::UnicodeWidthStr;
 
 use analyzer_app::{AppCommand, ByteDomain, ByteProjection, SessionState};
 use analyzer_core::{ByteBacking, InspectView, PayloadKind, WireLayout};
-use wire_codec::{BitOrder, BitPos, BitSpan, NodeStatus, SyntaxNode, SyntaxValue};
+use wire_codec::{BitOrder, BitPos, BitSpan, CoverageMap, NodeStatus, SyntaxNode, SyntaxValue};
 
 use super::value;
 use crate::ui::{ACCENT, DIM, SELECTED, WARNING, clean, panel, wrap_lines};
@@ -124,6 +124,7 @@ impl BytesPane {
         area: Rect,
         tab: &SessionState,
         focused: bool,
+        coverage: &CoverageMap,
     ) {
         let Some(view) = &tab.inspect_view else {
             let inner = panel(frame, area, "Hex / Bits", focused);
@@ -173,7 +174,7 @@ impl BytesPane {
             lines.push(Line::styled("Decoded · local offsets", DIM));
         }
         if let Some(node) = node {
-            field_lines(&mut lines, tab, view, node, width, height);
+            field_lines(&mut lines, tab, view, node, width, height, coverage);
             if !field.is_empty() && map.domain != ByteDomain::Local && lines.len() + 2 < height {
                 let description = map.describe_field(field.clone());
                 lines.push(Line::styled(description, DIM));
@@ -321,6 +322,7 @@ fn field_lines(
     node: &SyntaxNode,
     width: usize,
     height: usize,
+    coverage: &CoverageMap,
 ) {
     let mut path = view.tree.logical_node_path(node.id);
     if path.is_empty() {
@@ -354,7 +356,11 @@ fn field_lines(
     };
     let style = if state == "OK" { Style::new() } else { WARNING };
     lines.push(Line::styled(
-        format!("{state} · {} · {}", value(view, node), node.coding),
+        format!(
+            "{state} · {} · {}",
+            value(view, node, coverage),
+            node.coding
+        ),
         style,
     ));
     if tab.unit_loading(node.id) {

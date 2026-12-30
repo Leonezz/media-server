@@ -134,7 +134,7 @@ fn explicit_vectors() -> [(&'static [u8], &'static str, usize); 5] {
     ]
 }
 
-fn check_contiguous_leaves(tree: &SyntaxTree, end: u64) {
+fn check_contiguous_leaves(tree: &SyntaxTree, end: u64, committed: u64) {
     let mut next = 0;
     for node in &tree.nodes {
         if let Some(parent) = node.parent.and_then(|id| tree.get(id)) {
@@ -145,10 +145,18 @@ fn check_contiguous_leaves(tree: &SyntaxTree, end: u64) {
         {
             continue;
         }
+        // The outer byte cursor commits the complete ASC. Only the bit
+        // decoder's prefix belongs to the parsed configuration.
+        if node.is_opaque() {
+            assert_eq!(node.span.start.to_wire_bits(), end);
+            assert_eq!(node.span.end.to_wire_bits(), committed);
+            continue;
+        }
         assert_eq!(node.span.start.to_wire_bits(), next, "{}", node.name());
         next = node.span.end.to_wire_bits();
     }
     assert_eq!(next, end);
+    assert_eq!(tree.coverage().opaque_ranges, usize::from(end < committed));
 }
 
 #[test]
@@ -161,7 +169,11 @@ fn frequency_escape_keeps_its_input_span_and_selected_extension() {
         assert_eq!(&asc.to_bytes().unwrap()[..], raw);
         let mut bits = MsbBitReader::new(raw);
         let plain = AudioSpecificConfig::decode_bits(&mut bits).unwrap();
-        check_contiguous_leaves(&report.tree, bits.position_bits() as u64);
+        check_contiguous_leaves(
+            &report.tree,
+            bits.position_bits() as u64,
+            raw.len() as u64 * 8,
+        );
         assert_eq!(plain.sampling_frequency, asc.sampling_frequency);
         assert_eq!(plain.sbr_frequency().unwrap(), asc.sbr_frequency().unwrap());
         for split in 1..raw.len() {

@@ -127,7 +127,8 @@ impl<'a> Output<'a> {
         context: Option<(&InspectView, Option<FrameId>)>,
     ) {
         let id = self.trees.len();
-        let coverage = tree.coverage();
+        let map = tree.coverage_map();
+        let coverage = map.summary;
         let diagnostics = tree
             .diagnostics
             .iter()
@@ -185,7 +186,7 @@ impl<'a> Output<'a> {
                 continue;
             }
             if self.matched >= cursor && self.rows.len() < limit {
-                let mut row = node_row(tree, id, node, base);
+                let mut row = node_row(tree, id, node, base, map.is_opaque(node_id));
                 if self.request.explain {
                     let context = context.and_then(|(view, anchor)| {
                         let record = view.enclosing_sample(node.id).or(anchor)?;
@@ -283,7 +284,13 @@ pub(super) fn path_match(full: &str, requested: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-fn node_row(tree: &SyntaxTree, id: usize, n: &SyntaxNode, base: Option<usize>) -> Value {
+fn node_row(
+    tree: &SyntaxTree,
+    id: usize,
+    n: &SyntaxNode,
+    base: Option<usize>,
+    opaque: bool,
+) -> Value {
     let (kind, value) = match &n.value {
         SyntaxValue::Group => ("group", Value::Null),
         SyntaxValue::Incomplete => ("incomplete", Value::Null),
@@ -305,7 +312,7 @@ fn node_row(tree: &SyntaxTree, id: usize, n: &SyntaxNode, base: Option<usize>) -
     json!({"tree":id, "node":n.id.0, "parent":n.parent.map(|v|v.0),
         "depth":n.depth,"path":tree.logical_node_path(n.id),"name":n.name(),"index":n.index,
         "type":kind,"value":value,"coding":format!("{:?}",n.coding),
-        "status":format!("{:?}",n.status),"opaque":n.is_opaque(),"unit":n.unit(),"span":span(n.span,base)})
+        "status":format!("{:?}",n.status),"opaque":opaque,"unit":n.unit(),"span":span(n.span,base)})
 }
 
 fn span(bits: BitSpan, base: Option<usize>) -> Value {

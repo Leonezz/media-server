@@ -363,12 +363,13 @@ impl InspectByteReader {
             return res;
         };
         self.builder = restored_builder;
-        let escapes_in_slice = self
-            .builder
-            .ebsp_escapes()
-            .iter()
-            .filter(|&&b| (b as usize) >= start_byte && (b as usize) < end_byte)
-            .count();
+        if res.is_ok() && matches!(extent, BitExtent::Fixed(_)) && !self.builder.output_omitted() {
+            self.builder
+                .record_unread_escapes(source_after.unread_escapes(start_byte as u32));
+        }
+        let escapes = self.builder.ebsp_escapes();
+        let escapes_in_slice = escapes.partition_point(|&b| (b as usize) < end_byte)
+            - escapes.partition_point(|&b| (b as usize) < start_byte);
         let full_slice_logical_bits = (byte_len.saturating_sub(escapes_in_slice) * 8) as u32;
         let failed = if res.is_err() {
             Some(self.builder.latest_child_failure_since(scope_id))
@@ -376,6 +377,11 @@ impl InspectByteReader {
             None
         };
         let (scope_end, scope_eff) = if res.is_ok() {
+            self.builder.record_unread_tail(
+                scope_id,
+                source_after.wire_pos(start_byte as u32),
+                BitPos::from_byte(end_byte),
+            );
             (BitPos::from_byte(end_byte), full_slice_logical_bits)
         } else if failed == Some(NodeStatus::Truncated) {
             source_after.eof_pos(start_byte as u32)

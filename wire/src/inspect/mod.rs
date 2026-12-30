@@ -32,7 +32,7 @@ pub use options::{
 };
 pub use text_cursor::{DelimitedFields, InspectTextReader, PlainTextReader, TextCursor};
 pub use tree::{
-    BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, Coverage, DisplayHint,
+    BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, Coverage, CoverageMap, DisplayHint,
     FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError, InspectLabel, InspectReport,
     LengthBound, NodeId, NodeStatus, PayloadProgress, PendingNode, ScopeSpec, ScopeTarget,
     StructSchema, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,

@@ -131,22 +131,26 @@ pub(crate) fn rbsp_has_one(
     false
 }
 
-/// Count the unread logical bits without allocating or advancing the source.
-/// A zero run can start before the first unread byte.
-pub(crate) fn remaining_rbsp_bits(
+/// Offsets relative to the unread bytes. The zero run may start in the
+/// previously fetched (and possibly only partially consumed) byte.
+pub(crate) fn rbsp_escape_offsets(
     unread: &[u8],
     mut zeros: u8,
+) -> impl Iterator<Item = usize> + '_ {
+    unread.iter().enumerate().filter_map(move |(i, &byte)| {
+        let escape = zeros == 2 && byte == 0x03;
+        zeros = if byte == 0 { (zeros + 1).min(2) } else { 0 };
+        escape.then_some(i)
+    })
+}
+
+/// Count the unread logical bits without allocating or advancing the source.
+pub(crate) fn remaining_rbsp_bits(
+    unread: &[u8],
+    zeros: u8,
     bits_left: u8,
 ) -> crate::WireCodecResult<u32> {
-    let mut bytes = unread.len();
-    for &byte in unread {
-        if zeros == 2 && byte == 0x03 {
-            zeros = 0;
-            bytes -= 1;
-        } else {
-            zeros = if byte == 0 { (zeros + 1).min(2) } else { 0 };
-        }
-    }
+    let bytes = unread.len() - rbsp_escape_offsets(unread, zeros).count();
     let max = (u32::MAX / 8) as usize;
     if bytes > max {
         return Err(crate::WireCodecError::LengthOverflow { value: bytes, max });

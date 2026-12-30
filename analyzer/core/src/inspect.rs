@@ -324,7 +324,10 @@ impl CoverageSummary {
     /// Summarize `tree`, treating any root failure or reported `error` as a failed decode.
     /// Returns `None` when the tree shows everything it decoded.
     pub fn new(tree: &SyntaxTree, error: Option<&str>) -> Option<Self> {
-        let coverage = tree.coverage();
+        Self::from_coverage(tree.coverage(), error)
+    }
+
+    fn from_coverage(coverage: Coverage, error: Option<&str>) -> Option<Self> {
         coverage.is_partial().then_some(Self {
             coverage,
             decode: if coverage.root_ok && error.is_none() {
@@ -376,26 +379,29 @@ impl CoverageSummary {
 impl InspectView {
     /// Coverage summary that accounts for both the tree and the reported parse error.
     pub fn coverage_summary(&self) -> Option<CoverageSummary> {
-        let error = self
-            .error_message
+        CoverageSummary::new(&self.tree, self.decode_error())
+    }
+
+    fn decode_error(&self) -> Option<&str> {
+        self.error_message
             .as_deref()
-            .or_else(|| self.unit_pages.values().find_map(Option::as_deref));
-        CoverageSummary::new(&self.tree, error)
+            .or_else(|| self.unit_pages.values().find_map(Option::as_deref))
     }
 }
 
 /// Format a [`SyntaxTree`] into indented human-readable lines with byte/bit coordinates.
 pub fn format_syntax_tree_text(tree: &SyntaxTree) -> String {
-    format_tree_text(tree, CoverageSummary::new(tree, None))
+    format_tree_text(tree, None)
 }
 
 /// Format an [`InspectView`], including the coverage summary derived from its parse result.
 pub fn format_view_text(view: &InspectView) -> String {
-    format_tree_text(&view.tree, view.coverage_summary())
+    format_tree_text(&view.tree, view.decode_error())
 }
 
-fn format_tree_text(tree: &SyntaxTree, coverage: Option<CoverageSummary>) -> String {
+fn format_tree_text(tree: &SyntaxTree, error: Option<&str>) -> String {
     let mut out = String::new();
+    let ranges = tree.coverage_map();
     let mut has_child = vec![false; tree.nodes.len()];
     for node in &tree.nodes {
         if let Some(pid) = node.parent
@@ -417,7 +423,7 @@ fn format_tree_text(tree: &SyntaxTree, coverage: Option<CoverageSummary>) -> Str
             } else {
                 " (omitted; expand to inspect)".to_owned()
             }
-        } else if node.is_opaque() {
+        } else if ranges.is_opaque(nid) {
             " (opaque)".to_owned()
         } else {
             node.meaning
@@ -447,7 +453,7 @@ fn format_tree_text(tree: &SyntaxTree, coverage: Option<CoverageSummary>) -> Str
             diag.span.start.byte, diag.span.start.bit, diag.message
         );
     }
-    if let Some(summary) = coverage {
+    if let Some(summary) = CoverageSummary::from_coverage(ranges.summary, error) {
         let _ = writeln!(out, "{}", summary.line());
     }
     for att in &tree.attachments {
