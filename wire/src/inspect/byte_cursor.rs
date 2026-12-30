@@ -486,6 +486,12 @@ pub trait ByteCursor {
     #[inline(always)]
     fn mount_subtree_with(&mut self, _base_byte_offset: u32, _build: impl FnOnce() -> SyntaxTree) {}
 
+    /// Interpret the most recently read byte field in its own physical range.
+    /// The builder derives the base from the actual read. Plain and folded
+    /// cursors, omitted output and mismatched handles never run the callback.
+    #[inline(always)]
+    fn inspect_last_bytes(&mut self, _field: FieldSpec, _build: impl FnOnce() -> SyntaxTree) {}
+
     #[inline(always)]
     fn attach_decoded_to_last(&mut self, _label: &'static str, _bytes: Bytes, _tree: SyntaxTree) {}
 

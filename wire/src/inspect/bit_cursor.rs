@@ -276,4 +276,10 @@ pub trait TracedBitSource: BitRead {
     fn logical_bits_read(&self) -> u32;
     fn prepare_field_start(&mut self, _base_byte: u32, _escapes: &mut Vec<u32>) {}
     fn flush_escapes(&mut self, _base_byte: u32, _escapes: &mut Vec<u32>) {}
+
+    /// Physical escapes in a committed but uninterpreted suffix. Inspecting
+    /// them must leave the source at its actual parse position.
+    fn unread_escapes(&self, _base_byte: u32) -> impl Iterator<Item = u32> + '_ {
+        std::iter::empty()
+    }
 }

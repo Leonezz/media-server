@@ -163,6 +163,16 @@ impl SyntaxNode {
                 || matches!(self.desc.semantics.domain, Some(crate::ValueDomain::Opaque)))
     }
 
+    /// Only a successful read with well-formed, nonempty bit coordinates
+    /// can establish ownership of a region in the enclosing byte domain.
+    fn owns_span(&self) -> bool {
+        self.status == NodeStatus::Ok
+            && !matches!(self.value, SyntaxValue::Incomplete)
+            && self.span.start < self.span.end
+            && self.span.start.bit < 8
+            && self.span.end.bit < 8
+    }
+
     #[inline]
     pub const fn display_hint(&self) -> DisplayHint {
         self.desc.display
@@ -400,25 +410,29 @@ impl SyntaxTree {
                 && opaque.get(parent.index()) == Some(&true)
                 && child.span.start != child.span.end
             {
-                children.push((parent, child));
+                if !child.owns_span() {
+                    // A failed child invalidates the tiling even if another
+                    // child covers its diagnostic span.
+                    children.push((parent, 0..0));
+                } else {
+                    let order = self.nodes[parent.index()].span.bit_order;
+                    children.extend(child.span.ranges_in(order).map(|part| (parent, part)));
+                }
             }
         }
         // Lazy grafts need not arrive in wire order. Summing lengths would
         // let an overlap conceal a gap of the same size.
-        children.sort_unstable_by_key(|(parent, child)| (*parent, child.span.start));
+        children.sort_unstable_by_key(|(parent, part)| (*parent, part.start));
         for group in children.chunk_by(|a, b| a.0 == b.0) {
             let id = group[0].0.index();
             let parent = &self.nodes[id];
-            let mut next = parent.span.start;
-            let complete = group.iter().all(|(_, child)| {
-                let contiguous = child.status == NodeStatus::Ok
-                    && !matches!(child.value, SyntaxValue::Incomplete)
-                    && child.span.start == next
-                    && child.span.end > next;
-                next = child.span.end;
+            let mut next = parent.span.start.to_wire_bits();
+            let complete = group.iter().all(|(_, part)| {
+                let contiguous = part.start == next && part.end > next;
+                next = part.end;
                 contiguous
             });
-            if parent.status == NodeStatus::Ok && complete && next == parent.span.end {
+            if parent.owns_span() && complete && next == parent.span.end.to_wire_bits() {
                 opaque[id] = false;
             }
         }
@@ -449,11 +463,29 @@ impl SyntaxTree {
         self.output_budget_exhausted || self.coverage().is_partial()
     }
 
-    /// Reverse hit-test: locate the deepest leaf node (or `0x03` escape byte) owning `pos`.
+    /// Locate a bit using reader-relative indices. Use [Self::node_at_bit_in]
+    /// to query a physical bit across readers with different bit orders.
     pub fn node_at_bit(&self, pos: BitPos) -> BitHit {
+        self.bit_hit(pos, None)
+    }
+
+    /// Locate one physical bit. For example, bit 0 in Msb0 is bit 7 in Lsb0.
+    pub fn node_at_bit_in(&self, pos: BitPos, order: BitOrder) -> BitHit {
+        self.bit_hit(pos, Some(order))
+    }
+
+    fn bit_hit(&self, pos: BitPos, order: Option<BitOrder>) -> BitHit {
+        if pos.bit >= 8 {
+            return BitHit::None;
+        }
         let mut deepest: Option<&SyntaxNode> = None;
         for node in &self.nodes {
-            if node.span.contains_bit(pos) {
+            let local = if order.is_some_and(|order| order != node.span.bit_order) {
+                BitPos::new(pos.byte, 7 - pos.bit)
+            } else {
+                pos
+            };
+            if node.span.contains_bit(local) {
                 match deepest {
                     None => deepest = Some(node),
                     Some(prev) if node.depth >= prev.depth => deepest = Some(node),
