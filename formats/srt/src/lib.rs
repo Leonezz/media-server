@@ -211,15 +211,99 @@ mod tests {
             assert_eq!(row.status, ValueStatus::Private);
             assert!(row.refs.is_empty());
         }
-        for raw in [0u32, 3, 4, 5] {
-            let report = KmPayload::inspect_slice(&raw.to_be_bytes());
-            let KmPayload::Error(code) = report.parsed.unwrap() else {
-                panic!()
-            };
-            assert_eq!(code.to_wire(), raw);
-            let node = report.tree.find_by_path("error.error_code").unwrap();
-            assert_eq!(node.value_info(), code.value_info());
-            assert_eq!(node.value_info().is_some(), raw != 5);
+    }
+
+    #[test]
+    fn libsrt_kmrsp_state_words_match_control_and_handshake_packets() {
+        use wire_codec::{BitCoding, BitHit, InspectLabel, SyntaxValue, ValueStatus};
+
+        // libsrt 1.5.4 on little-endian hosts. The control and HSv5 extension
+        // headers are network order, but the status bytes survive both swaps.
+        let mut control = [0; SRT_HEADER_LEN + 4];
+        control[..4].copy_from_slice(&[0xff, 0xff, 0, 4]);
+        let mut handshake = [0; SRT_HEADER_LEN + HS_BASE_CIF_LEN + 8];
+        handshake[0] = 0x80;
+        handshake[19] = 5;
+        handshake[23] = 2;
+        handshake[36..40].fill(0xff);
+        handshake[64..68].copy_from_slice(&[0, 4, 0, 1]);
+        for (word, expected, label) in [
+            ([0, 0, 0, 0], KmErrorCode::Unsecured, Some("Unsecured")),
+            ([3, 0, 0, 0], KmErrorCode::NoSecret, Some("NoSecret")),
+            ([4, 0, 0, 0], KmErrorCode::BadSecret, Some("BadSecret")),
+            (
+                [5, 0, 0, 0],
+                KmErrorCode::BadCryptoMode,
+                Some("BadCryptoMode"),
+            ),
+            ([1, 0, 0, 0], KmErrorCode::Unknown(1), None),
+            ([2, 0, 0, 0], KmErrorCode::Unknown(2), None),
+            ([0, 0, 0, 3], KmErrorCode::Unknown(0x0300_0000), None),
+            (
+                [0x78, 0x56, 0x34, 0x12],
+                KmErrorCode::Unknown(0x1234_5678),
+                None,
+            ),
+        ] {
+            let payload = KmPayload::Error(expected);
+            assert_eq!(KmPayload::decode_exact(&word[..]).unwrap(), payload);
+            assert_eq!(payload.encode_to_bytes().unwrap().as_ref(), word);
+            control[16..].copy_from_slice(&word);
+            handshake[68..].copy_from_slice(&word);
+            for (bytes, path) in [
+                (&control[..], "control.cif.km_rsp.error.error_code"),
+                (
+                    &handshake[..],
+                    "control.cif.handshake.extensions[0].ext_body.km_rsp.error.error_code",
+                ),
+            ] {
+                let report = SrtPacket::inspect_slice(bytes);
+                let packet = report.parsed.unwrap();
+                assert_eq!(SrtPacket::decode_exact(bytes).unwrap(), packet);
+                assert_eq!(packet.encode_to_bytes().unwrap().as_ref(), bytes);
+                let SrtPacket::Control(ctrl) = packet else {
+                    panic!()
+                };
+                match ctrl.cif {
+                    SrtControlCif::KmRsp(km) => assert_eq!(km, payload),
+                    SrtControlCif::Handshake(hs) => assert_eq!(hs.km_rsp(), Some(&payload)),
+                    _ => panic!("expected KMRSP"),
+                }
+                let node = report.tree.find_by_path(path).unwrap();
+                assert_eq!(node.coding, BitCoding::BytesLe(4));
+                assert_eq!(node.span.byte_range(), bytes.len() - 4..bytes.len());
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+                assert_eq!(
+                    node.value,
+                    SyntaxValue::UInt(u32::from_le_bytes(word).into())
+                );
+                assert_eq!(node.value_info(), expected.value_info());
+                assert_eq!(node.value_info().map(|v| v.label), label);
+                if let Some(info) = node.value_info() {
+                    assert_eq!(info.status, ValueStatus::Private);
+                }
+                let sources = node.semantics().refs().map(|r| r.spec).collect::<Vec<_>>();
+                assert!(!sources.is_empty());
+                assert!(sources.iter().all(|s| **s == media_standards::LIBSRT_1_5_4));
+            }
+        }
+        for bytes in [&control[..], &handshake[..]] {
+            for n in 1..=3 {
+                let short = &bytes[..bytes.len() - n];
+                let report = SrtPacket::inspect_slice(short);
+                assert!(report.parsed.is_err());
+                assert!(SrtPacket::decode_exact(short).is_err());
+                assert!(
+                    report
+                        .tree
+                        .nodes
+                        .iter()
+                        .all(|node| node.name() != "error_code")
+                );
+            }
         }
     }
 

@@ -206,12 +206,12 @@ wire_codec::value_table! {
     ]
 }
 
-// Four-byte error replies are implementation extensions, not the rejection
-// codes from the handshake table in the draft.
+// libsrt 1.5.4 srt.h (SRT_KM_STATE) and crypto.cpp (processSrtMsg_KMRSP).
+// SECURING and SECURED are local states, not one-word response codes.
 macro_rules! km_error_codes {
     ($($(#[$attr:meta])* $variant:ident = $code:literal,)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-        #[inspect(table = "srt.km_error_code")]
+        #[inspect(table = "srt.km_error_code", spec = media_standards::LIBSRT_1_5_4)]
         pub enum KmErrorCode {
             $(
                 $(#[$attr])*
@@ -241,12 +241,14 @@ macro_rules! km_error_codes {
 }
 
 km_error_codes! {
+    /// Unsecured stream. A responder may report this when it received no KMREQ.
+    Unsecured = 0,
     /// No shared secret is configured.
-    NoSecret = 0,
+    NoSecret = 3,
     /// The supplied secret does not match.
-    BadSecret = 3,
-    /// The selected cryptographic mode is incompatible.
-    BadCryptoMode = 4,
+    BadSecret = 4,
+    /// The cryptographic modes differ (libsrt 1.5.4 AEAD preview).
+    BadCryptoMode = 5,
 }
 
 /// HaiCrypt Keying Material (`KMREQ` / `KMRSP`) message body.
@@ -450,19 +452,24 @@ impl WireEncode for KmMessage {
 
 /// Keying material extension or control packet payload (message or 32-bit error code).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "srt_km_payload", variant_scopes, spec = media_standards::SRT_DRAFT_01)]
-#[wire_transient(error_code, values = KmErrorCode, hex, doc = "32-bit key management error code.")]
+#[wire(name = "srt_km_payload", version = 2, variant_scopes, spec = media_standards::SRT_DRAFT_01)]
+#[wire_transient(error_code, values = KmErrorCode, hex, direct_only, spec = media_standards::LIBSRT_1_5_4,
+    doc = "One-word KMRSP status (srt.h SRT_KM_STATE) in the native byte order of a little-endian libsrt peer.")]
 pub enum KmPayload {
     /// Complete keying material message carrying wrapped stream encryption keys.
     Message(KmMessage),
-    /// Four-byte key management error response code.
+    /// One-word key management status response.
+    #[wire(direct_only, spec = media_standards::LIBSRT_1_5_4)]
     Error(KmErrorCode),
 }
 
 impl KmPayload {
     pub fn decode_wire<C: ByteCursor>(cursor: &mut C) -> SrtFormatResult<Self> {
-        if cursor.remaining() == 4 {
-            let raw = cursor.scope(Self::F.error, |c| c.u32_be(Self::F.error_code))?;
+        if cursor.remaining() == size_of::<u32>() {
+            // processSrtMsg_KMREQ stores a native state word. Both sendSrtMsg
+            // and fillHsExtKMRSP pre-swap it, cancelling CPacket's conversion.
+            // Match little-endian libsrt peers without guessing from the code.
+            let raw = cursor.scope(Self::F.error, |c| c.u32_le(Self::F.error_code))?;
             Ok(Self::Error(KmErrorCode::from_wire(raw)))
         } else {
             Ok(Self::Message(
@@ -496,7 +503,7 @@ impl WireEncode for KmPayload {
         match self {
             Self::Message(m) => m.encode(writer),
             Self::Error(code) => {
-                writer.write_u32_be(code.to_wire());
+                writer.write_u32_le(code.to_wire());
                 Ok(())
             }
         }
