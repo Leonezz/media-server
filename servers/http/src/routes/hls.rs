@@ -36,6 +36,16 @@ const VTT_HEADERS: [(axum::http::HeaderName, &str); 2] = [
     (header::CACHE_CONTROL, "private, no-cache, no-store"),
 ];
 
+fn append_subtitle_codec(codecs: &mut Option<String>, subtitle: Option<&str>) {
+    // A subtitle cannot complete an unavailable audio/video declaration.
+    if let Some(codecs) = codecs
+        && subtitle == Some("stpp")
+        && !codecs.split(',').any(|c| c.trim() == "stpp")
+    {
+        codecs.push_str(",stpp");
+    }
+}
+
 pub(crate) async fn serve(
     State(ctx): State<HttpServerContext>,
     delivery: Option<Extension<WindowRequest>>,
@@ -121,18 +131,7 @@ pub(crate) async fn serve(
                     variant.audio = Some(group_id);
                 }
                 if let Some((sub_uri, lang, sub_codec)) = subtitle_info {
-                    if sub_codec == Some("stpp") {
-                        variant.codecs = Some(match variant.codecs.take() {
-                            Some(existing) => {
-                                if existing.split(',').any(|c| c.trim() == "stpp") {
-                                    existing
-                                } else {
-                                    format!("{existing},stpp")
-                                }
-                            }
-                            None => "stpp".to_owned(),
-                        });
-                    }
+                    append_subtitle_codec(&mut variant.codecs, sub_codec);
                     let group_id = "subs".to_owned();
                     if !master.media.iter().any(|r| r.group_id == group_id) {
                         master.media.push(MediaRendition {
@@ -252,5 +251,36 @@ pub(crate) async fn serve(
             };
             Ok((segment_headers(mime), bytes).into_response())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MasterPlaylist, append_subtitle_codec};
+
+    #[test]
+    fn stpp_extends_only_complete_codec_lists() {
+        let mut master = MasterPlaylist::parse(concat!(
+            "#EXTM3U\n",
+            "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Main\",URI=\"subs.m3u8\"\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=1000,SUBTITLES=\"subs\"\na.m3u8\n",
+            "#EXT-X-STREAM-INF:BANDWIDTH=2000,CODECS=\"av01.0.08M.08,mp4a.40.2\",SUBTITLES=\"subs\"\nb.m3u8\n",
+        )).unwrap();
+        for variant in &mut master.variants {
+            append_subtitle_codec(&mut variant.codecs, Some("stpp"));
+            append_subtitle_codec(&mut variant.codecs, Some("stpp"));
+        }
+        let rendered = master.try_to_m3u8().unwrap();
+        let mut variants = rendered
+            .lines()
+            .filter(|line| line.starts_with("#EXT-X-STREAM-INF:"));
+        let incomplete = variants.next().unwrap();
+        assert!(incomplete.contains("SUBTITLES=\"subs\"") && !incomplete.contains("CODECS="));
+        assert!(
+            variants
+                .next()
+                .unwrap()
+                .contains("CODECS=\"av01.0.08M.08,mp4a.40.2,stpp\"")
+        );
     }
 }

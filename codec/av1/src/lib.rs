@@ -333,6 +333,16 @@ mod tests {
             assert_eq!(parsed.to_string(), input);
         }
         for (input, name, range) in [
+            ("av01.0.08M.12", "bit_depth", 11..13),
+            ("av01.1.08M.08.1.110.01.01.01.0", "mono_chrome", 14..15),
+            ("av01.0.08M.08.0.000.01.01.01.0", "subsampling_x", 16..17),
+            ("av01.0.08M.08.0.100.01.01.01.0", "subsampling_y", 17..18),
+            ("av01.2.08M.12.0.010.01.01.01.0", "subsampling_y", 17..18),
+            (
+                "av01.0.08M.08.1.111.01.01.01.0",
+                "chroma_sample_position",
+                18..19,
+            ),
             ("0.08M.08.0", "chroma", 10..10),
             ("0.08M.08.0.110", "color_primaries", 14..14),
             ("0.08M.08.0.110.01", "transfer_characteristics", 17..17),
@@ -595,6 +605,46 @@ mod tests {
     }
 
     #[test]
+    fn monochrome_has_no_chroma_sample_position() {
+        use wire_codec::NodeStatus;
+
+        let mono = "av01.0.08M.08.1.110.01.01.01.0"
+            .parse::<Av01CodecStringParams>()
+            .unwrap();
+        let mut record = Av1CodecConfigurationRecord::from(mono);
+        let mut bytes = [0x81, 0x08, 0x1c, 0x00];
+        assert_eq!(record.encode_to_bytes().unwrap().as_ref(), bytes);
+        assert_eq!(
+            Av1CodecConfigurationRecord::decode_exact(&bytes[..]).unwrap(),
+            record
+        );
+        assert_eq!(Av01CodecStringParams::try_from(&record).unwrap(), mono);
+
+        bytes[2] |= 1;
+        record.chroma_sample_position = Av1ChromaSamplePosition::Vertical;
+        assert!(!record.has_valid_sampling());
+        assert!(record.encode_to_bytes().is_err());
+        assert!(record.parse_sequence_header().is_err());
+        assert!(Av01CodecStringParams::try_from(&record).is_err());
+        let plain = Av1CodecConfigurationRecord::decode_exact(&bytes[..]).unwrap_err();
+        let report = Av1CodecConfigurationRecord::inspect_slice(&bytes);
+        assert_eq!(report.parsed.unwrap_err().to_string(), plain.to_string());
+        let node = report
+            .tree
+            .find_by_path("color_flags.chroma_sample_position")
+            .unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.span.start, BitPos::new(2, 6));
+        assert_eq!(node.span.end, BitPos::from_byte(3));
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+
+        let mut seq = Av1SequenceHeader::parse_payload(&[0x18, 0, 0, 0x11]).unwrap();
+        assert!(seq.color_config.mono_chrome);
+        seq.color_config.chroma_sample_position = Av1ChromaSamplePosition::Vertical;
+        assert!(Av1CodecConfigurationRecord::try_from(&seq).is_err());
+    }
+
+    #[test]
     fn av1c_sampling_matches_the_sequence_profile_without_config_obus() {
         use Av1BitDepth::*;
         use Av1Profile::*;
@@ -617,7 +667,47 @@ mod tests {
                             | (Professional, _, 0b111 | 0b010)
                             | (Professional, Bit12, 0b011 | 0b000)
                     );
-                    assert_eq!(record.has_valid_sampling(), allowed, "{record:?}");
+                    for position in 0..=3 {
+                        let record = Av1CodecConfigurationRecord {
+                            chroma_sample_position: Av1ChromaSamplePosition::from_2bits(position),
+                            ..record.clone()
+                        };
+                        let valid = allowed && (flags == 0b011 || position == 0);
+                        let raw = [
+                            0x81,
+                            profile.as_u8() << 5 | 8,
+                            match depth {
+                                Bit8 => 0,
+                                Bit10 => 0x40,
+                                Bit12 => 0x60,
+                            } | (flags << 2)
+                                | position,
+                            0,
+                        ];
+                        let token = format!(
+                            "av01.{}.08M.{:02}.{}.{:02b}{}.01.01.01.0",
+                            profile.as_u8(),
+                            depth.as_u8(),
+                            flags >> 2,
+                            flags & 3,
+                            position,
+                        );
+                        let binary = Av1CodecConfigurationRecord::decode_exact(&raw[..]);
+                        let text = token.parse::<Av01CodecStringParams>();
+                        assert_eq!(record.has_valid_sampling(), valid, "{token}");
+                        assert_eq!(record.encode_to_bytes().is_ok(), valid, "{token}");
+                        assert_eq!(binary.is_ok(), valid, "{token}");
+                        assert_eq!(text.is_ok(), valid, "{token}");
+                        if valid {
+                            assert_eq!(binary.unwrap(), record);
+                            assert_eq!(Av1CodecConfigurationRecord::from(text.unwrap()), record);
+                        } else {
+                            assert_eq!(
+                                binary.unwrap_err().to_string(),
+                                text.unwrap_err().to_string()
+                            );
+                        }
+                    }
                 }
             }
         }

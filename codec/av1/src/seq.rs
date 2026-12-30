@@ -78,25 +78,83 @@ impl Av1Profile {
         self as u8
     }
 
-    // §5.5.2 color_config() fixes the exponents when they are not signaled.
-    // Monochrome still signals (1, 1) in av1C even though it has no UV planes.
-    pub(crate) fn accepts_sampling(
+    pub(crate) fn validate_depth(self, depth: Av1BitDepth) -> Av1CodecResult<Av1BitDepth> {
+        if depth == Av1BitDepth::Bit12 && self != Self::Professional {
+            return Err(Av1CodecError::InvalidCodecParameter { field: "bit_depth" });
+        }
+        Ok(depth)
+    }
+
+    pub(crate) fn validate_mono(self, mono: bool) -> Av1CodecResult<bool> {
+        if mono && self == Self::High {
+            return Err(Av1CodecError::InvalidCodecParameter {
+                field: "mono_chrome",
+            });
+        }
+        Ok(mono)
+    }
+
+    // §5.5.2 color_config() infers both exponents except for 12-bit Professional
+    // colour. The same inferred values are explicit in av1C and the av01 suffix.
+    fn fixed_subsampling(self, depth: Av1BitDepth, mono: bool) -> Option<(bool, bool)> {
+        match self {
+            _ if mono => Some((true, true)),
+            Self::Main => Some((true, true)),
+            Self::High => Some((false, false)),
+            Self::Professional if depth == Av1BitDepth::Bit12 => None,
+            Self::Professional => Some((true, false)),
+        }
+    }
+
+    pub(crate) fn validate_x(
+        self,
+        depth: Av1BitDepth,
+        mono: bool,
+        sx: bool,
+    ) -> Av1CodecResult<bool> {
+        if self
+            .fixed_subsampling(depth, mono)
+            .is_some_and(|(x, _)| x != sx)
+        {
+            return Err(Av1CodecError::InvalidCodecParameter {
+                field: "subsampling_x",
+            });
+        }
+        Ok(sx)
+    }
+
+    pub(crate) fn validate_y(
         self,
         depth: Av1BitDepth,
         mono: bool,
         sx: bool,
         sy: bool,
-    ) -> bool {
-        if mono && (!sx || !sy) {
-            return false;
+    ) -> Av1CodecResult<bool> {
+        if self
+            .fixed_subsampling(depth, mono)
+            .map_or(!sx && sy, |(_, y)| y != sy)
+        {
+            return Err(Av1CodecError::InvalidCodecParameter {
+                field: "subsampling_y",
+            });
         }
-        let twelve = depth == Av1BitDepth::Bit12;
-        match self {
-            Self::Main => !twelve && sx && sy,
-            Self::High => !twelve && !mono && !sx && !sy,
-            Self::Professional if twelve => sx || !sy,
-            Self::Professional => mono || (sx && !sy),
-        }
+        Ok(sy)
+    }
+
+    pub(crate) fn validate_sampling(
+        self,
+        depth: Av1BitDepth,
+        mono: bool,
+        sx: bool,
+        sy: bool,
+        position: Av1ChromaSamplePosition,
+    ) -> Av1CodecResult<()> {
+        self.validate_depth(depth)?;
+        self.validate_mono(mono)?;
+        self.validate_x(depth, mono, sx)?;
+        self.validate_y(depth, mono, sx, sy)?;
+        position.validate(mono, sx, sy)?;
+        Ok(())
     }
 }
 
@@ -377,6 +435,15 @@ pub enum Av1ChromaSamplePosition {
 }
 
 impl Av1ChromaSamplePosition {
+    pub(crate) fn validate(self, mono: bool, sx: bool, sy: bool) -> Av1CodecResult<Self> {
+        if self != Self::Unknown && (mono || !sx || !sy) {
+            return Err(Av1CodecError::InvalidCodecParameter {
+                field: "chroma_sample_position",
+            });
+        }
+        Ok(self)
+    }
+
     #[inline]
     pub const fn from_2bits(val: u8) -> Self {
         match val & 0x03 {
@@ -482,7 +549,15 @@ impl Av1ColorConfig {
             return false;
         }
         !(self.mono_chrome && self.separate_uv_delta_q)
-            && profile.accepts_sampling(self.bit_depth, self.mono_chrome, sx, sy)
+            && profile
+                .validate_sampling(
+                    self.bit_depth,
+                    self.mono_chrome,
+                    sx,
+                    sy,
+                    self.chroma_sample_position,
+                )
+                .is_ok()
     }
 
     fn is_srgb_identity(self) -> bool {
@@ -1063,19 +1138,14 @@ impl Av1SequenceHeader {
             (true, false, false, Av1ChromaSamplePosition::Unknown)
         } else {
             let cr = b.bit(cf.color_range)?;
-            let (sx, sy) = match seq_profile {
-                Av1Profile::Main => (true, true),
-                Av1Profile::High => (false, false),
-                Av1Profile::Professional => {
-                    if bit_depth == Av1BitDepth::Bit12 {
-                        let sx = b.bit(cf.subsampling_x)?;
-                        let sy = if sx { b.bit(cf.subsampling_y)? } else { false };
-                        (sx, sy)
-                    } else {
-                        (true, false)
-                    }
-                }
-            };
+            let (sx, sy) =
+                if let Some(fixed) = seq_profile.fixed_subsampling(bit_depth, mono_chrome) {
+                    fixed
+                } else {
+                    let sx = b.bit(cf.subsampling_x)?;
+                    let sy = if sx { b.bit(cf.subsampling_y)? } else { false };
+                    (sx, sy)
+                };
             let csp = if sx && sy {
                 b.try_map_bits(cf.chroma_sample_position, 2, |v| {
                     Ok::<_, Av1CodecError>(Av1ChromaSamplePosition::from_2bits(v as u8))
@@ -1140,7 +1210,7 @@ impl Av1SequenceHeader {
             });
         }
         let cc = &self.color_config;
-        if cc.bit_depth == Av1BitDepth::Bit12 && self.seq_profile != Av1Profile::Professional {
+        if self.seq_profile.validate_depth(cc.bit_depth).is_err() {
             return Err(Av1CodecError::InvalidSequenceHeader {
                 context: "bit_depth",
                 reason: format!(
@@ -1149,7 +1219,7 @@ impl Av1SequenceHeader {
                 ),
             });
         }
-        if cc.mono_chrome && self.seq_profile == Av1Profile::High {
+        if self.seq_profile.validate_mono(cc.mono_chrome).is_err() {
             return Err(Av1CodecError::InvalidSequenceHeader {
                 context: "mono_chrome",
                 reason: "High profile (1) does not allow mono_chrome=1".to_owned(),
@@ -1198,8 +1268,10 @@ impl Av1SequenceHeader {
         } else {
             if !cc.is_srgb_identity() {
                 bw.write_bit(cc.color_range);
-                if self.seq_profile == Av1Profile::Professional
-                    && cc.bit_depth == Av1BitDepth::Bit12
+                if self
+                    .seq_profile
+                    .fixed_subsampling(cc.bit_depth, cc.mono_chrome)
+                    .is_none()
                 {
                     bw.write_bit(cc.subsampling_x);
                     if cc.subsampling_x {

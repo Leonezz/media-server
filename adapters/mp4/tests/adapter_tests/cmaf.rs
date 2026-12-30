@@ -1,6 +1,92 @@
 use super::*;
 
 #[test]
+fn cmaf_codecs_requires_a_declaration_for_every_present_track() {
+    use codec_av1::{
+        av1c::Av1CodecConfigurationRecord,
+        obu::{Av1ObuType, encode_av1_obus, split_av1_obus},
+        seq::Av1SequenceHeader,
+    };
+    use wire_codec::cicp::CicpColorPrimaries;
+
+    let obus = split_av1_obus(Bytes::from_static(include_bytes!(
+        "../../../../codec/av1/tests/data/422-grain-8.obu"
+    )))
+    .unwrap();
+    let obu = |kind| obus.iter().find(|o| o.header.obu_type == kind).unwrap();
+    let mut seq = Av1SequenceHeader::try_from(obu(Av1ObuType::SequenceHeader)).unwrap();
+    let frame = encode_av1_obus(std::slice::from_ref(obu(Av1ObuType::Frame)));
+    for primaries in [1, 100] {
+        // Both fit the sequence header. Only the first fits the two-digit av01 field.
+        seq.color_config.color_description_present = true;
+        seq.color_config.color_primaries = CicpColorPrimaries::try_from_u8(primaries).unwrap();
+        let record = Av1CodecConfigurationRecord::try_from(&seq).unwrap();
+        let mut mux = CmafSegmenter::new(Default::default()).unwrap();
+        let mut events = Vec::new();
+        for input in [
+            MediaFrame::VideoConfig {
+                timestamp_nano: 0,
+                config: Box::new(VideoConfig::try_from(record).unwrap()),
+                layer_id: None,
+            },
+            aac_config(),
+            MediaFrame::Video {
+                frame_info: VideoFrameInfo::new(
+                    VideoCodecCommon::AV1,
+                    FrameType::KeyFrame,
+                    MediaFrameTimestamp::with_timestamp_nano(0),
+                ),
+                payload: VideoFrameUnit::Av1 {
+                    frame: frame.clone(),
+                },
+            },
+            aac_frame(0, ChannelLayout::Stereo),
+        ] {
+            events.extend(mux.push_frame(&input).unwrap());
+        }
+        events.extend(mux.finish().unwrap());
+        let Some(CmafEvent::Init(init)) = events.first() else {
+            panic!("missing CMAF init");
+        };
+        assert!(init.has_video && init.has_audio);
+        let (_, moov) = extract_top_level_boxes(&init.bytes)
+            .into_iter()
+            .find(|(kind, _)| *kind == FourCC::MOOV)
+            .unwrap();
+        let movie = MovieBox::decode_exact(moov).unwrap();
+        assert_eq!(movie.tracks.len(), 2);
+        let mut entries = movie
+            .tracks
+            .iter()
+            .flat_map(|t| &t.mdia.minf.stbl.stsd.entries);
+        assert!(
+            entries
+                .clone()
+                .any(|e| matches!(e, SampleEntry::Mp4a { .. }))
+        );
+        let av1c = entries
+            .find_map(|entry| match entry {
+                SampleEntry::Av1 { av1c, .. } => Some(av1c.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let saved = Av1CodecConfigurationRecord::decode_checked(av1c).unwrap();
+        assert_eq!(saved.parse_sequence_header().unwrap().as_ref(), Some(&seq));
+        assert_eq!(init.audio_codec_rfc6381.as_deref(), Some("mp4a.40.2"));
+        if primaries == 100 {
+            assert_eq!(init.video_codec_rfc6381, None);
+            assert_eq!(init.codecs_attr(), None);
+        } else {
+            let codecs = init.codecs_attr().unwrap();
+            assert!(codecs.starts_with("av01.") && codecs.ends_with(",mp4a.40.2"));
+            let mut missing_audio = init.clone();
+            missing_audio.audio_codec_rfc6381 = None;
+            assert_eq!(missing_audio.codecs_attr(), None);
+        }
+    }
+}
+
+#[test]
 fn cmaf_pre_video_audio_hold_keyframeless_force_cut_and_live_mux_audio_fallback_and_traced() {
     use mp4_adapter::live::FragmentMode;
 

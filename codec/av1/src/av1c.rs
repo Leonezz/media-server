@@ -5,9 +5,9 @@ use std::{borrow::Cow, fmt, str::FromStr};
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, DelimitedFields, InspectReport, StructSchema,
-    SyntaxValue, TextCursor, TextFieldError, TextInspect, WireDecode, WireEncode, WireInspect,
-    WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, DelimitedFields, FieldSpec, InspectReport,
+    StructSchema, SyntaxValue, TextCursor, TextFieldError, TextInspect, WireDecode, WireEncode,
+    WireInspect, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
@@ -133,11 +133,16 @@ impl Av1CodecConfigurationRecord {
     /// occur together. This can be checked before an in-band sequence header
     /// supplies the remaining color information.
     pub fn has_valid_sampling(&self) -> bool {
-        self.seq_profile.accepts_sampling(
+        self.validate_sampling().is_ok()
+    }
+
+    fn validate_sampling(&self) -> Av1CodecResult<()> {
+        self.seq_profile.validate_sampling(
             self.bit_depth,
             self.mono_chrome,
             self.chroma_subsampling_x,
             self.chroma_subsampling_y,
+            self.chroma_sample_position,
         )
     }
 
@@ -161,6 +166,7 @@ impl Av1CodecConfigurationRecord {
     /// The raw record can preserve damaged payloads for inspection. A consumer
     /// installing a decoder configuration must check the complete OBU stream.
     pub fn parse_sequence_header(&self) -> Av1CodecResult<Option<Av1SequenceHeader>> {
+        self.validate_sampling()?;
         let mut invalid = None;
         let mut index = 0;
         let stream = Av1ObuStream::visit(self.config_obus.clone(), |range, obu| {
@@ -360,6 +366,9 @@ impl WireInspect for Av1CodecConfigurationRecord {
                         reason: "twelve_bit=1 with high_bitdepth=0 is invalid".to_owned(),
                     });
                 }
+                if tb {
+                    seq_profile.validate_depth(Av1BitDepth::Bit12)?;
+                }
                 Ok(tb)
             })?;
             let bit_depth = match (high_bitdepth, twelve_bit) {
@@ -371,11 +380,19 @@ impl WireInspect for Av1CodecConfigurationRecord {
             b.computed(f.bit_depth, || {
                 (SyntaxValue::UInt(bit_depth.as_u8().into()), None)
             });
-            let mono_chrome = b.bit(f.mono_chrome)?;
-            let chroma_subsampling_x = b.bit(f.chroma_subsampling_x)?;
-            let chroma_subsampling_y = b.bit(f.chroma_subsampling_y)?;
+            let mono_chrome = b.try_map_bit(f.mono_chrome, |m| seq_profile.validate_mono(m))?;
+            let chroma_subsampling_x = b.try_map_bit(f.chroma_subsampling_x, |x| {
+                seq_profile.validate_x(bit_depth, mono_chrome, x)
+            })?;
+            let chroma_subsampling_y = b.try_map_bit(f.chroma_subsampling_y, |y| {
+                seq_profile.validate_y(bit_depth, mono_chrome, chroma_subsampling_x, y)
+            })?;
             let chroma_sample_position = b.try_map_bits(f.chroma_sample_position, 2, |v| {
-                Ok::<_, Av1CodecError>(Av1ChromaSamplePosition::from_2bits(v as u8))
+                Av1ChromaSamplePosition::from_2bits(v as u8).validate(
+                    mono_chrome,
+                    chroma_subsampling_x,
+                    chroma_subsampling_y,
+                )
             })?;
             Ok((
                 seq_tier_0,
@@ -447,6 +464,7 @@ impl WireEncode for Av1CodecConfigurationRecord {
 
     fn encode(&self, writer: &mut ByteWriter<'_>) -> Result<(), Self::Error> {
         self.seq_level_idx_0.validate_tier(self.seq_tier_0)?;
+        self.validate_sampling()?;
         writer.write_u8(0x80 | AV1C_VERSION);
         let b1 = ((self.seq_profile.as_u8() & 0x07) << 5) | (self.seq_level_idx_0.get() & 0x1F);
         writer.write_u8(b1);
@@ -617,30 +635,8 @@ impl Av01CodecStringParams {
         .checked()
     }
 
-    fn validate_sampling(&self) -> Av1CodecResult<()> {
-        if !self.profile.accepts_sampling(
-            self.bit_depth,
-            self.mono_chrome,
-            self.subsampling_x,
-            self.subsampling_y,
-        ) {
-            return Err(Av1CodecError::InvalidCodecParameter {
-                field: "chromaSubsampling",
-            });
-        }
-        if !(self.subsampling_x && self.subsampling_y)
-            && self.chroma_sample_position != Av1ChromaSamplePosition::Unknown
-        {
-            return Err(Av1CodecError::InvalidCodecParameter {
-                field: "chroma_sample_position",
-            });
-        }
-        Ok(())
-    }
-
     fn checked(self) -> Av1CodecResult<Self> {
         self.level.validate_tier(self.tier)?;
-        self.validate_sampling()?;
         // Binary registries can retain future values outside the two-digit
         // codec string grammar. Never truncate them or emit an invalid token.
         for (field, code) in [
@@ -728,6 +724,25 @@ impl FromStr for Av01CodecStringParams {
     }
 }
 
+fn flag<'a>(
+    c: &mut impl TextCursor<'a>,
+    field: FieldSpec,
+    token: &'a str,
+    validate: impl FnOnce(bool) -> Av1CodecResult<bool>,
+) -> Av1CodecResult<bool> {
+    let root = c.root_str();
+    c.try_map_checked_uint_str(
+        field,
+        token,
+        |s| match s {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err(TextFieldError::invalid(field, root, s).into()),
+        },
+        validate,
+    )
+}
+
 impl TextInspect for Av01CodecStringParams {
     type Error = Av1CodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
@@ -747,13 +762,6 @@ impl TextInspect for Av01CodecStringParams {
                 }
                 c.try_map_str(field, token, |s| {
                     Err(TextFieldError::invalid(field, root, s))
-                })
-            };
-            let flag = |c: &mut C, field, token: &'a str| {
-                c.try_map_uint_str(field, token, |s| match s {
-                    "0" => Ok((0, false)),
-                    "1" => Ok((1, true)),
-                    _ => Err(TextFieldError::invalid(field, root, s)),
                 })
             };
             let profile = parts.required(c);
@@ -780,29 +788,28 @@ impl TextInspect for Av01CodecStringParams {
                 Ok(tier)
             })?;
             let depth = parts.required(c);
-            let bit_depth = c.map_decimal_byte_with_width(
-                f.bit_depth,
-                depth,
-                Some(2),
-                Av1BitDepth::try_from_u8,
-            )?;
+            let bit_depth = c.map_decimal_byte_with_width(f.bit_depth, depth, Some(2), |raw| {
+                profile.validate_depth(Av1BitDepth::try_from_u8(raw)?)
+            })?;
             let mut out = Self::short(profile, level, tier, bit_depth);
             // The six optional components form one indivisible group.
             if let Some(token) = parts.next(c) {
-                out.mono_chrome = flag(c, f.mono_chrome, token)?;
+                out.mono_chrome = flag(c, f.mono_chrome, token, |m| profile.validate_mono(m))?;
                 let cs = parts.required(c);
                 triple(c, f.chroma, cs)?;
-                out.subsampling_x = flag(c, f.subsampling_x, &cs[..1])?;
-                out.subsampling_y = flag(c, f.subsampling_y, &cs[1..2])?;
+                out.subsampling_x = flag(c, f.subsampling_x, &cs[..1], |x| {
+                    profile.validate_x(bit_depth, out.mono_chrome, x)
+                })?;
+                out.subsampling_y = flag(c, f.subsampling_y, &cs[1..2], |y| {
+                    profile.validate_y(bit_depth, out.mono_chrome, out.subsampling_x, y)
+                })?;
                 out.chroma_sample_position =
                     c.map_decimal_byte(f.chroma_sample_position, &cs[2..], |raw| {
-                        let position = Av1ChromaSamplePosition::try_from_u8(raw)?;
-                        Self {
-                            chroma_sample_position: position,
-                            ..out
-                        }
-                        .validate_sampling()?;
-                        Ok::<_, Av1CodecError>(position)
+                        Av1ChromaSamplePosition::try_from_u8(raw)?.validate(
+                            out.mono_chrome,
+                            out.subsampling_x,
+                            out.subsampling_y,
+                        )
                     })?;
                 let cp = parts.required(c);
                 out.color_primaries =
@@ -822,9 +829,15 @@ impl TextInspect for Av01CodecStringParams {
                         Ok::<_, Av1CodecError>(CicpMatrixCoefficients::try_from_u8(code)?)
                     })?;
                 let fr = parts.required(c);
-                out.full_range = flag(c, f.full_range, fr)?;
+                out.full_range = flag(c, f.full_range, fr, Ok)?;
             } else {
-                out.validate_sampling()?;
+                profile.validate_sampling(
+                    bit_depth,
+                    out.mono_chrome,
+                    out.subsampling_x,
+                    out.subsampling_y,
+                    out.chroma_sample_position,
+                )?;
             }
             parts.finish(c, f.extra)?;
             Ok(out)
