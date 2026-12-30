@@ -19,8 +19,8 @@ use mp4_adapter::{
     fragment::TrackSample,
     timeline::IndexedSample,
     track::{
-        Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, validate_av2_sample_clock,
-        validate_av2_sample_dimensions,
+        Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, validate_av2_composition_offset,
+        validate_av2_sample_clock, validate_av2_sample_dimensions, validate_av2_temporal_points,
     },
 };
 use mp4_formats::{
@@ -645,9 +645,15 @@ impl Track {
         };
         // Validate the original composition offset before any edit or
         // conversion to the movie clock, on both interpretation paths.
-        let clock_error = record
-            .clock()
-            .and_then(|clock| validate_av2_sample_clock(&tu, clock).err());
+        // A projected point may exclude conflicting temporal metadata.
+        // The original ctts still covers every layer, even in an empty projection.
+        let clock_error = match (point, record.clock()) {
+            (None, Some(clock)) => validate_av2_sample_clock(&tu, clock),
+            (None, None) => validate_av2_temporal_points(&tu),
+            (Some(_), Some(clock)) => validate_av2_composition_offset(&tu, clock),
+            (Some(_), None) => Ok(()),
+        }
+        .err();
         sample.damaged |= clock_error.is_some();
         if visual_error.is_some()
             || alpha_error.is_some()
@@ -776,6 +782,9 @@ impl Track {
             state.retain_origins();
             return Ok(id);
         };
+        if choice.is_some() {
+            validate_av2_temporal_points(projected).diagnose(AnalyzerError::InvalidRecord)?;
+        }
         let added = draft
             .container_configs
             .video_assembly

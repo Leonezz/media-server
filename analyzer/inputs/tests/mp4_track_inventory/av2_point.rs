@@ -64,12 +64,16 @@ pub(super) fn reordered_samples() -> (SampleEntry, Vec<&'static [u8]>) {
 }
 
 fn reordered() -> Bytes {
+    reordered_with_offsets(REORDER_OFFSETS)
+}
+
+fn reordered_with_offsets(offsets: [i32; REORDER_OFFSETS.len()]) -> Bytes {
     let (config, samples) = reordered_samples();
     tail(config, &samples, |stbl| {
         stbl.ctts = Some(CompositionOffsetBox {
             full_header: FullBoxHeader::new(1, 0),
             entries: CttsEntries::V1(
-                REORDER_OFFSETS
+                offsets
                     .map(|sample_offset| CttsEntryV1 {
                         sample_count: 1,
                         sample_offset,
@@ -750,6 +754,111 @@ fn selected_annex_b_carries_the_direct_container_colour_in_a_ci_obu() {
         assert_eq!(
             analyzer_inputs::av2_signal(c),
             analyzer_inputs::VideoColor::new(1, 1, 1, true)
+        );
+    }
+}
+
+#[test]
+fn temporal_points_belong_to_the_selected_outputs_and_keep_their_mdat_offsets() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    // AVM 1.0.0. OPS 0 is M0 only, OPS 1 includes both M0 and M1.
+    // Both sets apply to the same sequence and the next inter pictures.
+    let both = [9, 0x48, 9, 0, 0, 3, 0, 0xc4, 0x40, 0x40];
+    let config = [&TIP[2..17], &both, &TIP[17..42]].concat();
+    let key = [&config[..], &TIP[42..86]].concat();
+    let av02 = av2_entry(Av02, [&[0, 3][..], &config].concat());
+    for (entry, first) in [
+        (av02.clone(), &TIP[42..86]),
+        (av02, &key[..]),
+        (av2_entry(Au02, vec![7, 255]), &key[..]),
+    ] {
+        for ticks in [2, 3] {
+            let m1 = [6, 0xa0, 0x20, 0x22, 9, ticks, 0x80];
+            let next = [
+                &[5, 0x20, 0x22, 9, 2, 0x80][..],
+                &TIP[88..100],
+                &m1,
+                &TIP[100..113],
+            ]
+            .concat();
+            let bytes = tail(entry.clone(), &[first, &next], |_| {});
+            // The source sample is a single instant even without a CI timing grid.
+            let full = open(&bytes, None, false).unwrap();
+            let id = sample_ids(&full)[1];
+            let sample = full.frame(id).unwrap();
+            let offset = sample.payload_range.start + 23;
+            let index = assemblies(&full).unwrap();
+            let coded = index.for_record(id).nth(1).unwrap().coded.start;
+            let m = &index.av2_metadata(full.sub_units[coded].id).unwrap().active[0];
+            assert_eq!(m.payload, Some(offset..offset + 1));
+            assert_eq!(m.obu, sample.sub_units[2]);
+            assert_eq!(bytes[offset], ticks);
+            let clash = ticks != 2;
+            assert_eq!(sample.is_corrupted, clash);
+            let fault = full
+                .diagnostics
+                .iter()
+                .find(|i| i.code == "MP4_AV2_SAMPLE_CLOCK");
+            assert_eq!(fault.is_some(), clash);
+            if let Some(fault) = fault {
+                assert_eq!(fault.frame_id, Some(id));
+                assert_eq!(
+                    full.mp4_box_type(fault.packet_id.unwrap()),
+                    Some(FourCC::MDAT.0)
+                );
+                assert!(
+                    fault.detail.contains(&format!("offset={offset}")),
+                    "{fault:?}"
+                );
+            }
+            for point in [None, Some("0:1:0")] {
+                let strict = open(&bytes, point, true);
+                if clash {
+                    let error = strict.unwrap_err();
+                    assert!(
+                        matches!(
+                            yams_diagnostics::find_source::<Mp4AdapterError>(&error),
+                            Some(Mp4AdapterError::Av2TemporalPointConflict { offset: pos })
+                                if *pos == offset
+                        ),
+                        "{error:?}"
+                    );
+                } else {
+                    assert_eq!(strict.unwrap().presentation().displays().len(), 4);
+                }
+            }
+            for complete in [false, true] {
+                let selected = open(&bytes, Some("0:0:0"), complete).unwrap();
+                assert_eq!(selected.presentation().displays().len(), 2);
+                assert!(selected.sub_units.iter().eq(full.sub_units.iter()));
+                assert!(!selected.frame(id).unwrap().is_corrupted);
+                assert!(
+                    !selected
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.code == "MP4_AV2_SAMPLE_CLOCK")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_projection_still_checks_the_original_av2_composition_offset() {
+    use mp4_adapter::errors::Mp4AdapterError;
+    let mut offsets = REORDER_OFFSETS;
+    // OPS 1 filters the last ten samples, including this leading picture.
+    offsets[2] = i32::MIN;
+    let bytes = reordered_with_offsets(offsets);
+    for complete in [false, true] {
+        let error = open(&bytes, Some("0:1:0"), complete).unwrap_err();
+        assert!(
+            matches!(
+                yams_diagnostics::find_source::<Mp4AdapterError>(&error),
+                Some(Mp4AdapterError::InvalidSampleTable(message))
+                    if message.contains("non-output marker")
+            ),
+            "{error:?}"
         );
     }
 }
