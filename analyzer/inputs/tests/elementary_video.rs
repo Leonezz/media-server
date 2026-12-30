@@ -1290,9 +1290,7 @@ fn av2_fragmented_coded_inputs_exclude_ivf_headers_and_intervening_padding() {
         .unwrap();
     assert_eq!(start_tile.value, SyntaxValue::UInt(1));
     assert_eq!(start_tile.span.start.to_wire_bits(), 19);
-    let data = continuation.tree.find_by_path("tiles[1].data").unwrap();
-    assert_eq!(data.span.byte_range(), 3..4);
-    assert_eq!(continuation.tree.coverage().opaque_ranges, 0);
+    av2_inspection::assert_opaque_tiles(&continuation.tree, &[(1, 3..4)]);
     assert_eq!(s.action_last_record(start.id), Some(FrameId(1)));
     assert_eq!(s.picture_continuation(FrameId(0)), Some(FrameId(1)));
     assert_eq!(s.presentation_end_record(FrameId(0)), FrameId(1));

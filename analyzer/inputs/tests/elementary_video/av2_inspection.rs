@@ -1,8 +1,38 @@
 //! AV2 contextual inspection stays in physical OBU coordinates.
 
 use super::*;
-use codec_av2::frame::{Av2FrameSources, Av2ReferenceState};
-use wire_codec::{BitHit, BitPos};
+use codec_av2::frame::{Av2FrameSources, Av2ReferenceState, Av2Tile};
+use std::ops::Range;
+use wire_codec::{BitHit, BitPos, BitSpan, Coverage, NodeStatus, SyntaxTree};
+
+// Each tile includes its exit padding and excludes its length (AV2 §§5.20.1, 6.19.1).
+// In these views only the entropy payloads should remain opaque.
+pub(super) fn assert_opaque_tiles(tree: &SyntaxTree, expected: &[(usize, Range<usize>)]) {
+    let coverage = tree.coverage_map();
+    assert_eq!(
+        coverage.summary,
+        Coverage {
+            root_ok: true,
+            opaque_ranges: expected.len(),
+            ..Coverage::default()
+        }
+    );
+    for (index, range) in expected {
+        let tile = tree.find_by_path(&format!("tiles[{index}].data")).unwrap();
+        assert_eq!(tile.desc.key, Av2Tile::F.data.descriptor().key);
+        assert_eq!(tile.status, NodeStatus::Ok);
+        assert!(coverage.is_opaque(tile.id));
+        assert_eq!(tile.span, BitSpan::from_byte_range(range.start, range.end));
+        assert_eq!(
+            tile.value,
+            SyntaxValue::BytesRange {
+                start: range.start as u32,
+                len: range.len() as u32,
+            }
+        );
+        assert_eq!(tree.node_at_bit(tile.span.start), BitHit::Node(tile.id));
+    }
+}
 
 #[test]
 fn av2_ivf_record_uses_each_obus_own_context_and_offsets_only_once() {
@@ -187,17 +217,7 @@ fn av2_ivf_context_follows_the_tile_sequence_across_records_and_padding() {
         "{:?}",
         record.tree.diagnostics
     );
-    for (n, range) in [(1, 16..17), (2, 17..18), (3, 29..30)] {
-        assert_eq!(
-            record
-                .tree
-                .find_by_path(&format!("tiles[{n}].data"))
-                .unwrap()
-                .span
-                .byte_range(),
-            range
-        );
-    }
+    assert_opaque_tiles(&record.tree, &[(1, 16..17), (2, 17..18), (3, 29..30)]);
     let copy = record.tree.find_by_path("frame_header_copy").unwrap();
     assert_eq!(copy.span.start, BitPos::from_total_bits(22, 2));
     let unit = view(&session, EntityAnchor::SubUnit(SubUnitId(5)));
@@ -206,14 +226,7 @@ fn av2_ivf_context_follows_the_tile_sequence_across_records_and_padding() {
     let local = unit.tree.find_by_path("frame_header_copy").unwrap();
     assert_eq!(local.span.start, BitPos::from_total_bits(2, 2));
     assert_eq!(local.span.effective_bits, copy.span.effective_bits);
-    assert_eq!(
-        unit.tree
-            .find_by_path("tiles[3].data")
-            .unwrap()
-            .span
-            .byte_range(),
-        9..10
-    );
+    assert_opaque_tiles(&unit.tree, &[(3, 9..10)]);
 }
 
 #[test]
@@ -263,7 +276,6 @@ fn av2_indexed_frames_keep_wire_positions_and_decode_order_sources() {
             let v = view(&session, EntityAnchor::SubUnit(id));
             assert_eq!(v.error_message, None);
             assert!(v.tree.diagnostics.is_empty(), "{:?}", v.tree.diagnostics);
-            assert_eq!(v.tree.coverage().opaque_ranges, 0);
             assert_eq!(
                 v.raw_bytes,
                 session.source.slice_bytes(unit.byte_range.clone()).unwrap()
@@ -276,9 +288,7 @@ fn av2_indexed_frames_keep_wire_positions_and_decode_order_sources() {
             assert_eq!(field.span.start, BitPos::from_total_bits(0, at));
             assert_eq!(field.span.end, BitPos::from_total_bits(0, at + 8));
             assert_eq!(v.tree.node_at_bit(field.span.start), BitHit::Node(field.id));
-            let data = v.tree.find_by_path("tiles[0].data").unwrap();
-            assert_eq!(data.span.byte_range(), tile);
-            assert_eq!(v.tree.node_at_bit(data.span.start), BitHit::Node(data.id));
+            assert_opaque_tiles(&v.tree, &[(0, tile)]);
             assert!(v.tree.find_by_path("frame_header_prefix").is_none());
         }
         assert!(index.av2_snapshot(SubUnitId(4)).unwrap().heap_bytes() < initial.unwrap());
