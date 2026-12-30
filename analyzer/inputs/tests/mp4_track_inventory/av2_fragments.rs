@@ -840,6 +840,28 @@ fn paired_tracks_resolve_the_same_point_only_from_their_own_declarations() {
             assert_eq!(s.frame(owner).unwrap().track_id, sample.track_id);
             assert_eq!(owner == id, count == 2);
         }
+        // The first entry has two local av2C prefixes that cannot precede
+        // the pictures in one TU. Export track 1 using only its in-band OPS.
+        let request = ExportRange {
+            start_frame: 0,
+            end_frame: s.frames.len() - 1,
+            snap_to_gop_idr: false,
+        }
+        .av2_annex_b(TrackId(1));
+        if options.av2_complete_stream() {
+            let selected = export_sample_bytes(&s, request).unwrap();
+            let key = narrow_global_key();
+            assert_eq!(
+                selected.as_ref(),
+                [&DUAL[..2], &key[..88], &DUAL[102..168]].concat()
+            );
+            assert!(
+                s.export_plan(request.range.av2_annex_b(TrackId(0)))
+                    .is_err()
+            );
+        } else {
+            assert!(s.export_plan(request).is_err());
+        }
         let error = options.pair(&header, &bad, &mut ()).unwrap_err();
         assert!(matches!(
             yams_diagnostics::find_source::<Av2CodecError>(&error),

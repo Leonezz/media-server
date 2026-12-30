@@ -526,6 +526,32 @@ fn av2_selected_annex_b_preserves_prefixes_and_rejects_lossy_projections() {
         assert_eq!(plan.is_ok(), out.is_ok());
         out
     };
+    // A BASIC T.35 message belongs to M0. Cancellation on the omitted M1
+    // applies to the whole X layer (§6.16). Both the selected decoder and
+    // an ordinary reparse of its bytes would retain a stale message.
+    let cancelled = [
+        &tip[..42],
+        &[6, 0x20, 0x21, 3, 0x41, 7, 0x80],
+        &tip[42..74],
+        &[5, 0xa0, 32, 8, 3, 0x80],
+        &tip[74..],
+    ]
+    .concat();
+    let full = open(cancelled.clone().into(), formats::AV2_OBU).unwrap();
+    let pictures = assemblies(&full).unwrap();
+    let active = |i: usize| {
+        pictures
+            .av2_metadata(SubUnitId(pictures.frames()[i].coded.start as u32))
+            .map_or(0, |m| m.active.len())
+    };
+    assert_eq!([active(0), active(2), active(4)], [1, 0, 0]);
+    assert!(
+        deliver(cancelled, "0:0:0")
+            .unwrap_err()
+            .to_string()
+            .contains("metadata")
+    );
+
     // Non-minimal TD length, global §6.16 metadata targeting M0.
     let prefix = [0x81, 0, 8, 7, 0xa0, 31, 0x11, 3, 0x41, 7, 0x80];
     let raw = [&prefix[..], &tip[2..]].concat();

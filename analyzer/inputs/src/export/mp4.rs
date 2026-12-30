@@ -23,7 +23,7 @@ use mp4_adapter::{
 };
 use mp4_formats::fourcc::FourCC;
 
-use super::{ExportPlan, ExportRange, plan::Layout};
+use super::{ExportPlan, ExportRange, av2::Projection, plan::Layout};
 use crate::{
     AnalysisSession, AnalyzerError, AnalyzerResult, CodecKind, FrameId, FrameKind, MediaFrame,
     SnapshotVec, TrackId, TrackKind,
@@ -112,6 +112,7 @@ fn av2_entry(session: &AnalysisSession, id: FrameId) -> AnalyzerResult<(FrameId,
 pub(super) struct Av2StreamPlan {
     track: TrackId,
     first: FrameId,
+    point: Option<crate::Av2OperatingPoint>,
 }
 
 impl Av2StreamPlan {
@@ -127,6 +128,8 @@ impl Av2StreamPlan {
             Av2AnnexBExtractor::decode_exact(session.source.slice_bytes(desc.range.clone())?)
                 .diagnose(AnalyzerError::Container)?;
         let mut written = 0usize;
+        let mut position = 0usize;
+        let mut projection = self.point.map(Projection::new);
         for frame in session.frames.range(range.start_frame..=range.end_frame) {
             checkpoint()?;
             if frame.track_id != self.track || frame.kind == FrameKind::Config {
@@ -153,13 +156,105 @@ impl Av2StreamPlan {
                 None => extractor.extract_file_sample(offset, clock, payload),
             }
             .diagnose(AnalyzerError::Container)?;
-            written = written.checked_add(bytes.len()).ok_or_else(|| {
+            let len = if let Some(projection) = &mut projection {
+                // §3.4.1 restores the external bank, CI and each TD before
+                // Annex F selection. Never apply file offsets to these bytes.
+                let unit = projection.sample(position, bytes.clone())?;
+                check_projection(session, frame.id, &unit)?;
+                for obu in unit.obus() {
+                    let physical = obu.range();
+                    output.write_all(&bytes[physical.start - position..physical.end - position])?;
+                }
+                position += bytes.len(); // checked by the extractor
+                unit.encoded_len()
+            } else {
+                output.write_all(&bytes)?;
+                bytes.len()
+            };
+            written = written.checked_add(len).ok_or_else(|| {
                 AnalyzerError::InvalidRange("AV2 output exceeds platform limits".into())
             })?;
-            output.write_all(&bytes)?;
+        }
+        if let Some(projection) = projection {
+            projection.finish()?;
         }
         Ok(written)
     }
+}
+
+// The extractor validates physical sample properties and metadata on the
+// full TU. Check the retained instructions against the original point view,
+// including the opacity obligation of the actual composition instruction.
+fn check_projection(
+    session: &AnalysisSession,
+    id: FrameId,
+    unit: &codec_av2::assembly::Av2TemporalUnit,
+) -> AnalyzerResult<()> {
+    use crate::ingest::{
+        av2_container_color,
+        elementary::{FrameSyntax, assemblies, av2_frame_color},
+        mp4::Mp4Av2Plane,
+    };
+    let changed = || {
+        AnalyzerError::InvalidRange(format!(
+            "AV2 standalone projection changes the selected picture at sample #{}",
+            id.0,
+        ))
+    };
+    let mut expected = assemblies(session).ok_or_else(changed)?.for_record(id);
+    for frame in unit.frames() {
+        let source = expected.next().ok_or_else(changed)?;
+        let FrameSyntax::Av2 {
+            header,
+            output,
+            order_hint,
+            existing_slot,
+            color,
+            ..
+        } = source.syntax
+        else {
+            return Err(changed());
+        };
+        let info = frame.info();
+        if header != frame.header()
+            || output != frame.output()
+            || order_hint != info.order_hint.or(info.sef_order_hint)
+            || existing_slot != info.frame_to_show_map_idx
+            || source.display_size != frame.display_size()
+        {
+            return Err(changed());
+        }
+        // Direct nclx (including unspecified defaults) and its reconstructed
+        // CI are checked by the adapter. Other M/X layers use LCR and OPS.
+        if av2_container_color(session, source).is_none() && color != av2_frame_color(frame, unit) {
+            return Err(changed());
+        }
+    }
+    if expected.next().is_some() {
+        return Err(changed());
+    }
+    if let Some(link) = session.mp4_av2_embedded_alpha(id) {
+        let graph = session.presentation();
+        let colour = link.colour.iter().find_map(|&id| graph.action_for_unit(id));
+        let aligned = match colour {
+            Some(action) => graph.instruction_display(action.id).is_some_and(|event| {
+                matches!(session.mp4_av2_plane(event.id), Mp4Av2Plane::Colour { .. })
+            }),
+            // A sparse sample may have no pictures of this pair. An
+            // isolated opacity instruction cannot stand in for the pair.
+            None => !link
+                .opacity
+                .iter()
+                .any(|&id| graph.action_for_unit(id).is_some()),
+        };
+        if !aligned {
+            return Err(AnalyzerError::InvalidRange(format!(
+                "AV2 sample #{} requires unambiguous embedded opacity",
+                id.0
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -746,6 +841,7 @@ pub(super) fn plan(
     session: &AnalysisSession,
     range: ExportRange,
     target: ExportTarget,
+    point: Option<crate::Av2OperatingPoint>,
     checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
 ) -> AnalyzerResult<PreparedExport> {
     let tracks = select_tracks(index, session, range, target.tracks())?;
@@ -767,6 +863,15 @@ pub(super) fn plan(
         let (requested, last, _) = entries
             .within(range)
             .ok_or(AnalyzerError::InvalidTrackSelection)?;
+        // Check the requested span before keyframe snapping can extend it.
+        if point.is_some()
+            && (entries.samples.first().map(|s| s.0) != Some(requested)
+                || entries.samples.last().map(|s| s.0) != Some(last))
+        {
+            return Err(AnalyzerError::InvalidRange(
+                "AV2 layer extraction requires the entire video track".into(),
+            ));
+        }
         output.start_frame = match &linked {
             Some(pair) => pair.start(session, entries, range, checkpoint)?,
             None => entries.video_start(session, video, range, checkpoint)?,
@@ -797,7 +902,11 @@ pub(super) fn plan(
             return Err(group_error(id, group));
         }
         check_av2_start(session, first)?;
-        let stream = Av2StreamPlan { track, first };
+        let stream = Av2StreamPlan {
+            track,
+            first,
+            point,
+        };
         // Reconstruct incrementally during preflight, before a destination
         // exists. This also gives dry runs an exact byte count.
         let total_bytes = stream.emit(session, output, &mut std::io::sink(), checkpoint)?;

@@ -868,6 +868,57 @@ fn av2_selected_annex_b_preflight_matches_the_stream_and_leaves_source_copy_inta
 }
 
 #[test]
+fn av2_selected_annex_b_checks_embedded_opacity_before_creating_a_file() {
+    use analyzer_core::presentation::AuxiliaryPlane;
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("depth.mp4");
+    let output = dir.path().join("point.obu");
+    std::fs::write(
+        &input,
+        analyzer_inputs::demo::build_av2_auxiliary_mp4(AuxiliaryPlane::Depth),
+    )
+    .unwrap();
+    let args = |file, records| {
+        [
+            "extract",
+            file,
+            "--records",
+            records,
+            "--video-track",
+            "0",
+            "--av2-operating-point",
+            "0:0:0",
+            "--av2-complete-stream",
+            "--av2-annex-b",
+            "-o",
+            output.to_str().unwrap(),
+        ]
+    };
+    let alpha = "../inputs/tests/av2-alpha-embedded.mp4";
+    probe(&args(alpha, "0..4"), 2);
+    let file = input.to_str().unwrap();
+    probe(&args(file, "2..4"), 2);
+    let full = args(file, "0..4");
+    let plan = report(&[&full[..], &["--dry-run"]].concat());
+    assert!(!output.exists());
+    let written = report(&full);
+    assert_eq!(written["data"]["file_bytes"], plan["data"]["file_bytes"]);
+    assert_eq!(
+        written["data"]["file_bytes"],
+        output.metadata().unwrap().len()
+    );
+    assert_eq!(written["data"]["output"]["records"], 3);
+    assert_eq!(written["data"]["output"]["tracks"][0]["track"], 0);
+    let reopened = report(&[
+        "query",
+        "displays",
+        output.to_str().unwrap(),
+        "--av2-complete-stream",
+    ]);
+    assert_eq!(reopened["data"]["rows"].as_array().unwrap().len(), 3);
+}
+
+#[test]
 fn av2_annex_b_preflights_the_selected_track_and_reopens_the_written_stream() {
     use analyzer_inputs::demo::{Av2SampleEntryKind::*, build_av2_mp4};
 

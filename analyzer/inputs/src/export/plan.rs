@@ -75,22 +75,23 @@ impl ExportIndex {
         draft: &crate::ingest::IngestDraft,
         graph: &crate::presentation::PresentationIndex,
     ) {
-        // A selected AV2 view has a physical-source plan, including in MP4.
-        // Build the usual damage and picture summaries instead of per-track remux indexes.
-        if format == crate::formats::MP4
-            && draft
-                .container_configs
-                .video_assembly
-                .requested_av2_operating_point()
-                .is_none()
-        {
-            if frame.kind != FrameKind::Config {
+        if format == crate::formats::MP4 {
+            let assembly = &draft.container_configs.video_assembly;
+            let selected = assembly.requested_av2_operating_point().is_some();
+            // A complete selected view can also export a whole video track.
+            // Keep the physical source summaries for the ordinary copy path.
+            if frame.kind != FrameKind::Config
+                && (!selected
+                    || assembly.av2_complete_stream() && frame.codec == crate::codecs::AV2)
+            {
                 self.mp4
                     .entry(frame.track_id)
                     .or_default()
                     .push(frame, draft, graph, source.len());
             }
-            return;
+            if !selected {
+                return;
+            }
         }
         if !matches!(
             format,
@@ -234,6 +235,24 @@ pub(super) fn prepare(
             checkpoint,
         );
     }
+    if session.format == crate::formats::MP4
+        && (!projected || matches!(target, ExportTarget::Av2AnnexB(_)))
+    {
+        let assembly = &owner.container_configs.video_assembly;
+        if projected && !assembly.av2_complete_stream() {
+            return Err(AnalyzerError::InvalidRange(
+                "AV2 layer extraction requires a complete bitstream".into(),
+            ));
+        }
+        return mp4::plan(
+            index,
+            session,
+            range,
+            target,
+            assembly.requested_av2_operating_point(),
+            checkpoint,
+        );
+    }
     // An operating point filters the presentation, not the physical source.
     // Neither a cut nor a remux may silently remove layers or their dependencies.
     if projected
@@ -245,9 +264,6 @@ pub(super) fn prepare(
             "AV2 source copy with an operating point requires all records, layers and tracks"
                 .into(),
         ));
-    }
-    if session.format == crate::formats::MP4 && !projected {
-        return mp4::plan(index, session, range, target, checkpoint);
     }
     if target != ExportTarget::Source {
         return Err(AnalyzerError::InvalidRange(

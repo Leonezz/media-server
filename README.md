@@ -204,7 +204,7 @@ Desktop Analyzer and `yams-probe` with `deep-analysis` use native Rust decoders 
 
 Use `yams-probe query annotations input.vvc` to trace object masks and bounding boxes to their source messages. Run `yams-probe query text-descriptions input.vvc` to see which text IDs apply to each picture. Use `yams-probe query processing-orders input.vvc` to compare processing instructions before and after layer selection. Use `yams-probe query displays input.vvc` to check rotation, mirroring and sample aspect ratio in display order. For AV2 in MP4, `query displays` shows per-sample pixel aspect ratios and clean apertures in `mp4_visual_groups`. Export as MP4 to keep those groups. To extract a clear AV2 video track with one sample entry, no linked alpha and no required visual groups, use the desktop export dialog or [`yams-probe extract --av2-annex-b`](docs/reference.md#av2-annex-b).
 
-For a complete AV2 OBU or AV02 IVF file, select all input records and combine `--av2-annex-b`, `--av2-operating-point X:OPS:INDEX` and `--av2-complete-stream` to extract the chosen layers. The probe checks that the result can play on its own before writing it.
+To extract selected AV2 layers, combine `--av2-annex-b`, `--av2-operating-point X:OPS:INDEX` and `--av2-complete-stream`. Select the complete OBU or AV02 IVF file, or every sample of one MP4 video track. The probe checks that the result stands alone and preserves the effective metadata of each retained picture.
 
 For AV2 in MP4, `video pixel` reports native samples with `preview.rgb` set to `null` when the declared channels have no RGB mapping.
 

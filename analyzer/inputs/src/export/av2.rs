@@ -76,55 +76,128 @@ pub(super) fn emit(
     output: &mut dyn Write,
     checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
 ) -> AnalyzerResult<usize> {
-    let mut full = Av2TemporalAssembler::default();
-    let mut selector = Av2OperatingPointAssembler::new(point);
-    let mut standalone = Standalone::default();
+    let mut projection = Projection::new(point);
     let mut written = 0usize;
-    let mut visit =
-        |full: &Av2TemporalAssembler, original: Av2TemporalUnit| -> AnalyzerResult<()> {
-            let selection = selector
-                .select(full, &original)
-                .diagnose(AnalyzerError::InvalidRecord)?;
-            // Annex F.3.2 preserves every TD. A TU left with just that delimiter
-            // or HLS (even a metadata cancellation) fails §§7.3.1 and 7.3.6.
-            let unit = selection.unit.ok_or_else(|| {
-                AnalyzerError::InvalidRange(format!(
-                    "AV2 operating point {point} leaves an empty temporal unit at byte {}",
-                    original.obus()[0].offset
-                ))
-            })?;
-            standalone.check(&unit)?;
-            written = written.checked_add(unit.encoded_len()).ok_or_else(|| {
-                AnalyzerError::InvalidRange("AV2 output exceeds platform limits".into())
-            })?;
-            // Offsets are in the original byte domain, including the actual
-            // Annex B length width. An IVF record boundary need not be a TU.
-            for record in unit.obus() {
-                output.write_all(&session.source.slice_bytes(record.range())?)?;
-            }
-            Ok(())
-        };
+    let mut visit = |unit: Av2TemporalUnit| -> AnalyzerResult<()> {
+        written = written.checked_add(unit.encoded_len()).ok_or_else(|| {
+            AnalyzerError::InvalidRange("AV2 output exceeds platform limits".into())
+        })?;
+        // Offsets are in the original byte domain, including the actual
+        // Annex B length width. An IVF record boundary need not be a TU.
+        for record in unit.obus() {
+            output.write_all(&session.source.slice_bytes(record.range())?)?;
+        }
+        Ok(())
+    };
     for unit in &session.sub_units {
         checkpoint()?;
         let obu = Av2Obu::decode_exact(session.source.slice_bytes(unit.byte_range.clone())?)
             .diagnose(AnalyzerError::InvalidRecord)?;
-        if let Some(original) = full
-            .push(unit.byte_range.start, obu)
-            .diagnose(AnalyzerError::InvalidRecord)?
-        {
-            visit(&full, original)?;
+        if let Some(unit) = projection.push(unit.byte_range.start, obu)? {
+            visit(unit)?;
         }
     }
-    if let Some(last) = full.finish().diagnose(AnalyzerError::InvalidRecord)? {
-        visit(&full, last)?;
+    if let Some(last) = projection.finish_unit()? {
+        visit(last)?;
     }
-    full.finish_bitstream()
-        .diagnose(AnalyzerError::InvalidRecord)?;
-    selector
-        .finish_bitstream()
-        .diagnose(AnalyzerError::InvalidRecord)?;
-    standalone.finish()?;
+    projection.finish()?;
     Ok(written)
+}
+
+/// One continuous Annex B history. A raw reader supplies physical OBU
+/// positions, an MP4 reader positions in the reconstructed elementary stream.
+pub(super) struct Projection {
+    full: Av2TemporalAssembler,
+    selector: Av2OperatingPointAssembler,
+    standalone: Standalone,
+}
+
+impl Projection {
+    pub(super) fn new(point: Av2OperatingPoint) -> Self {
+        Self {
+            full: Av2TemporalAssembler::default(),
+            selector: Av2OperatingPointAssembler::new(point),
+            standalone: Standalone::default(),
+        }
+    }
+
+    fn select(&mut self, original: Av2TemporalUnit) -> AnalyzerResult<Av2TemporalUnit> {
+        let selection = self
+            .selector
+            .select(&self.full, &original)
+            .diagnose(AnalyzerError::InvalidRecord)?;
+        // Annex F.3.2 preserves every TD. A TU left with just that delimiter
+        // or HLS (even a metadata cancellation) fails §§7.3.1 and 7.3.6.
+        let unit = selection.unit.ok_or_else(|| {
+            AnalyzerError::InvalidRange(format!(
+                "AV2 operating point {} leaves an empty temporal unit at byte {}",
+                self.selector.choice(),
+                original.obus()[0].offset
+            ))
+        })?;
+        // Both selected assemblers omit the same OBUs. A declaration or
+        // cancellation on a removed layer can still affect a kept picture
+        // in the source (§6.16), so compare it before checking standalone use.
+        for (&i, kept) in selection.frame_indices.iter().zip(unit.frames()) {
+            let source = &original.frames()[i];
+            if !source.same_metadata(kept) {
+                return Err(AnalyzerError::InvalidRange(format!(
+                    "AV2 layer extraction changes effective metadata at byte {}",
+                    original.obus()[source.obu_range().start].offset
+                )));
+            }
+        }
+        self.standalone.check(&unit)?;
+        Ok(unit)
+    }
+
+    fn push(&mut self, offset: usize, obu: Av2Obu) -> AnalyzerResult<Option<Av2TemporalUnit>> {
+        self.full
+            .push(offset, obu)
+            .diagnose(AnalyzerError::InvalidRecord)?
+            .map(|tu| self.select(tu))
+            .transpose()
+    }
+
+    fn finish_unit(&mut self) -> AnalyzerResult<Option<Av2TemporalUnit>> {
+        self.full
+            .finish()
+            .diagnose(AnalyzerError::InvalidRecord)?
+            .map(|tu| self.select(tu))
+            .transpose()
+    }
+
+    /// The adapter has already validated and delimited exactly one TU.
+    pub(super) fn sample(
+        &mut self,
+        base: usize,
+        mut bytes: tokio_util::bytes::Bytes,
+    ) -> AnalyzerResult<Av2TemporalUnit> {
+        let invalid =
+            || AnalyzerError::InvalidRange("expected one reconstructed AV2 temporal unit".into());
+        let mut offset = base;
+        while !bytes.is_empty() {
+            let (obu, rest) =
+                Av2Obu::decode_prefix(bytes).diagnose(AnalyzerError::InvalidRecord)?;
+            let len = obu.encoded_len();
+            if self.push(offset, obu)?.is_some() {
+                return Err(invalid());
+            }
+            offset += len; // already checked by push()
+            bytes = rest;
+        }
+        self.finish_unit()?.ok_or_else(invalid)
+    }
+
+    pub(super) fn finish(self) -> AnalyzerResult<()> {
+        self.full
+            .finish_bitstream()
+            .diagnose(AnalyzerError::InvalidRecord)?;
+        self.selector
+            .finish_bitstream()
+            .diagnose(AnalyzerError::InvalidRecord)?;
+        self.standalone.finish()
+    }
 }
 
 #[derive(Default)]

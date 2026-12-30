@@ -2269,3 +2269,48 @@ fn physical_direct_layer_follows_a_renumbered_stream_on_a_complete_restart() {
     );
     assert!(!annex_b(&s).is_empty());
 }
+
+#[test]
+fn selected_annex_b_preserves_an_embedded_mask_only_with_its_texture() {
+    use analyzer_inputs::{ByteSource, InputOptions, formats, ingest::elementary::assemblies};
+    // M0 and M1 at T0. The original video carries only M0 in its point.
+    let both = [9, 0x48, 1, 0, 0, 3, 0, 0xc4, 0x40, 0x40];
+    let key = [&auxiliary_lcr(Auxiliary::Alpha)[..], &both, &TIP[17..86]].concat();
+    let mut entry = layered_entry(None, true, Some((2, false)));
+    let SampleEntry::Av2 { visual, .. } = &mut entry else {
+        unreachable!()
+    };
+    *visual = VisualSampleEntryHeader::new(64, 64);
+    let bytes = layered_bytes(entry, &[&key, &TIP[88..113], &TIP[115..]], &[1], |_| {});
+    let complete = InputOptions::default().with_av2_complete_stream();
+    let s = complete
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap())
+        .open_source(ByteSource::from_bytes("alpha.mp4", bytes), formats::MP4)
+        .unwrap();
+    let ids = sample_ids(&s);
+    assert_eq!(ids.len(), 3);
+    assert!(ids.iter().all(|&id| s.mp4_av2_embedded_alpha(id).is_some()));
+    let raw = annex_b(&s);
+    assert_eq!(raw, [&TIP[..2], &key, &TIP[86..]].concat());
+    let standalone = complete
+        .open_source(
+            ByteSource::from_bytes("alpha.obu", raw.into()),
+            formats::AV2_OBU,
+        )
+        .unwrap();
+    assert_eq!(assemblies(&standalone).unwrap().frames().len(), 6);
+    let displays = standalone.presentation().displays();
+    assert_eq!(displays.len(), 6);
+    for i in [0, 2, 4] {
+        assert_eq!(
+            standalone.presentation().auxiliary_plane(displays[i].id),
+            None
+        );
+        assert_eq!(
+            standalone
+                .presentation()
+                .auxiliary_plane(displays[i + 1].id),
+            Some(AuxiliaryPlane::Alpha)
+        );
+    }
+}

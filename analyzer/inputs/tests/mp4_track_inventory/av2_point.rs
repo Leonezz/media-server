@@ -459,7 +459,6 @@ pub(super) fn check_source_copy(s: &AnalysisSession, bytes: &[u8]) -> ExportRang
             video: Some(video),
             audio: None,
         }),
-        whole.av2_annex_b(video),
     ] {
         assert!(
             matches!(s.export_plan(request), Err(AnalyzerError::InvalidRange(_))),
@@ -467,6 +466,11 @@ pub(super) fn check_source_copy(s: &AnalysisSession, bytes: &[u8]) -> ExportRang
         );
         assert!(export_sample_bytes(s, request).is_err(), "{request:?}");
     }
+    // These source-only fixtures have either a filtered TU, a trimmed
+    // timeline, or an av2C with local headers for different X layers.
+    let stream = whole.av2_annex_b(video);
+    assert!(s.export_plan(stream).is_err());
+    assert!(export_sample_bytes(s, stream).is_err());
     assert_eq!(s.export_capability(), ExportCapability::Original);
     for request in [whole, range(0, end, true)] {
         let plan = s.export_plan(request).unwrap();
@@ -558,5 +562,194 @@ fn selected_point_preserves_the_original_movie_including_filtered_samples_and_tr
         let whole = check_source_copy(&selected, &bytes);
         assert!(normal.export_plan(whole).unwrap().is_remux());
         assert!(export_sample_bytes(&normal, whole.av2_annex_b(TrackId(0))).is_ok());
+    }
+}
+
+fn selected_stream(s: &AnalysisSession, track: TrackId) -> analyzer_inputs::ExportRequest {
+    ExportRange {
+        start_frame: 0,
+        end_frame: s.frames.len() - 1,
+        snap_to_gop_idr: true,
+    }
+    .av2_annex_b(track)
+}
+
+#[test]
+fn selected_annex_b_restores_av2c_or_in_band_headers_before_applying_the_point() {
+    let config = av2_entry(Av02, [&[0, 2][..], &TIP[2..42]].concat());
+    let local = [&TIP[..74], &TIP[86..100], &TIP[113..122]].concat();
+    let global = [&DUAL[..90], &DUAL[102..194], &DUAL[207..242], &DUAL[250..]].concat();
+    let ib = av2_entry(Au02, vec![7, 255]);
+    for (point, entry, samples, expected) in [
+        (
+            "0:0:0",
+            config.clone(),
+            [&TIP[42..86], &TIP[88..113], &TIP[115..]],
+            &local,
+        ),
+        (
+            "0:0:0",
+            config,
+            [&TIP[2..86], &TIP[88..113], &TIP[115..]],
+            &local,
+        ),
+        (
+            "0:0:0",
+            ib.clone(),
+            [&TIP[2..86], &TIP[88..113], &TIP[115..]],
+            &local,
+        ),
+        (
+            "31:1:0",
+            ib,
+            [&DUAL[2..180], &DUAL[182..233], &DUAL[235..]],
+            &global,
+        ),
+    ] {
+        let bytes = tail(entry, &samples, |_| {});
+        let s = open(&bytes, Some(point), true).unwrap();
+        let track = s.tracks[0].id;
+        let whole = selected_stream(&s, track);
+        let plan = s.export_plan(whole).unwrap();
+        let ids = sample_ids(&s);
+        assert_eq!(plan.first_picture, Some(ids[0]));
+        assert_eq!(
+            plan.configurations(),
+            &[s.mp4_av2_declaration(ids[0]).unwrap()]
+        );
+        assert_eq!(plan.total_bytes, expected.len());
+        let out = export_sample_bytes(&s, whole).unwrap();
+        assert_eq!(&out[..], expected);
+        let plain = InputOptions::default()
+            .with_av2_complete_stream()
+            .open_source(ByteSource::from_bytes("point.obu", out), formats::AV2_OBU)
+            .unwrap();
+        assert_eq!(
+            plain.presentation().displays().len(),
+            s.presentation().displays().len()
+        );
+        assert_eq!(export_sample_bytes(&s, whole.range).unwrap(), bytes);
+        let mut media = whole;
+        media.range.start_frame = ids[0].0 as usize;
+        assert_eq!(export_sample_bytes(&s, media).unwrap().as_ref(), expected);
+        for cut_start in [true, false] {
+            let mut cut = media;
+            if cut_start {
+                cut.range.start_frame += 1;
+            } else {
+                cut.range.end_frame -= 1;
+            }
+            assert!(s.export_plan(cut).is_err());
+            assert!(export_sample_bytes(&s, cut).is_err());
+        }
+        let incomplete = open(&bytes, Some(point), false).unwrap();
+        assert!(incomplete.export_plan(whole).is_err());
+        assert_eq!(
+            export_sample_bytes(&incomplete, whole.range).unwrap(),
+            bytes
+        );
+    }
+}
+
+#[test]
+fn selected_annex_b_rejects_invalid_standalone_layouts_and_lost_metadata() {
+    use mp4_formats::boxes::ContentLightLevelBox;
+    let ib = av2_entry(Au02, vec![7, 255]);
+    let mut hdr = ib.clone();
+    let SampleEntry::Av2 { visual_ext, .. } = &mut hdr else {
+        unreachable!()
+    };
+    visual_ext.clli = Some(ContentLightLevelBox {
+        max_content_light_level: 1200,
+        max_pic_average_light_level: 400,
+    });
+    let headers = [&DUAL[58..102], &DUAL[135..180]].concat();
+    // A suffix on M1 cancels the M0 declaration before the next sample.
+    let cancelled = [
+        &TIP[2..42],
+        &[6, 0x20, 0x21, 3, 0x41, 7, 0x80],
+        &TIP[42..86],
+        &[5, 0xa0, 32, 0x88, 3, 0x80],
+    ]
+    .concat();
+    let cases = [
+        (
+            "0:0:0",
+            tail(
+                ib.clone(),
+                &[&cancelled, &TIP[88..113], &TIP[115..]],
+                |_| {},
+            ),
+            "metadata",
+        ),
+        (
+            "31:1:0",
+            tail(global_config(), &[&headers], |_| {}),
+            "local headers",
+        ),
+        (
+            "31:1:0",
+            switched(ib, &DUAL[2..180], &narrow_global_key()),
+            "one sample entry",
+        ),
+        ("0:0:0", tail(hdr, &[&TIP[2..86]], |_| {}), "HDR CLL"),
+        ("0:1:0", reordered(), "empty temporal unit"),
+        (
+            "0:0:0",
+            Bytes::from_static(include_bytes!("../av2-alpha-embedded.mp4")),
+            "opacity",
+        ),
+    ];
+    for (point, bytes, why) in cases {
+        let s = open(&bytes, Some(point), true).unwrap();
+        let request = selected_stream(&s, s.tracks[0].id);
+        use std::error::Error;
+        let err = match s.export_plan(request).unwrap_err() {
+            AnalyzerError::Container(context) => context.source().unwrap().to_string(),
+            error => error.to_string(),
+        };
+        assert!(err.contains(why), "{why}: {err}");
+        assert!(export_sample_bytes(&s, request).is_err());
+        assert_eq!(export_sample_bytes(&s, request.range).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn selected_annex_b_carries_the_direct_container_colour_in_a_ci_obu() {
+    use mp4_formats::boxes::{ColourInformationBox, ColourType};
+    let mut entry = av2_entry(Au02, vec![7, 255]);
+    let SampleEntry::Av2 { visual_ext, .. } = &mut entry else {
+        unreachable!()
+    };
+    visual_ext.colr = Some(ColourInformationBox {
+        colour_type: ColourType::Nclx {
+            colour_primaries: 1,
+            transfer_characteristics: 1,
+            matrix_coefficients: 1,
+            full_range_flag: true,
+        },
+    });
+    let bytes = tail(entry, &[&TIP[2..74], &TIP[88..100], &TIP[115..122]], |_| {});
+    let s = open(&bytes, Some("0:0:0"), true).unwrap();
+    let raw = export_sample_bytes(&s, selected_stream(&s, s.tracks[0].id)).unwrap();
+    let plain = InputOptions::default()
+        .with_av2_complete_stream()
+        .open_source(ByteSource::from_bytes("colour.obu", raw), formats::AV2_OBU)
+        .unwrap();
+    let frames = assemblies(&plain).unwrap().frames();
+    assert_eq!(frames.len(), 3);
+    for picture in frames {
+        let FrameSyntax::Av2 {
+            content: Some(_),
+            color: Some(c),
+            ..
+        } = picture.syntax
+        else {
+            panic!("missing CI")
+        };
+        assert_eq!(
+            analyzer_inputs::av2_signal(c),
+            analyzer_inputs::VideoColor::new(1, 1, 1, true)
+        );
     }
 }
