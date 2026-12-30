@@ -96,6 +96,10 @@ impl FlvStreamDemuxEngine {
         self.config
     }
 
+    pub(crate) fn sequencer_mut(&mut self) -> &mut TapSequencer {
+        &mut self.sequencer
+    }
+
     #[inline]
     pub fn flv_header(&self) -> Option<FLVHeader> {
         match self.phase {

@@ -577,6 +577,127 @@ async fn rtsp_tap_scopes_standalone_pull_and_each_pipe_output() {
 }
 
 #[tokio::test]
+async fn http_and_ws_taps_keep_container_units_distinct_from_their_envelopes() {
+    use std::collections::HashMap;
+
+    use clap::Parser;
+    use stream_types::tap_archive::{Direction, PacketSummary, SessionRole, TapRecord, TapSummary};
+    use yam_client::cli::{ClientCli, Command};
+
+    let srv = TestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let publisher = ClientCli::try_parse_from([
+        "yam_client",
+        "push",
+        &format!("rtsp://127.0.0.1:{}/live/container", srv.rtsp_port),
+        "--size",
+        "160x96",
+        "--audio",
+        "none",
+        "--gop",
+        "6",
+        "--duration",
+        "4s",
+    ])
+    .unwrap();
+    let Command::Push(args) = publisher.command else {
+        unreachable!()
+    };
+    let observe = async {
+        srv.wait_stream_active("container").await;
+        for (format, suffix, route) in [
+            ("httpflv", "flv", "live_stream/v1"),
+            ("httpfmp4", "mp4", "fmp4/v1"),
+        ] {
+            for (ws, pipe) in [(false, false), (true, false), (true, true)] {
+                let input = if ws {
+                    let kind = if suffix == "flv" { "flv" } else { "fmp4" };
+                    format!(
+                        "ws://127.0.0.1:{}/ws/v1/{kind}/live/container.{suffix}",
+                        srv.http_port
+                    )
+                } else {
+                    format!("{}/{route}/live/container.{suffix}", srv.http_base())
+                };
+                let output = format!("rtsp://127.0.0.1:{}/live/{suffix}_out", srv.rtsp_port);
+                let path = dir.path().join(format!("{suffix}-{ws}-{pipe}.jsonl"));
+                let mut cli = vec!["yam_client"];
+                if pipe {
+                    cli.extend(["pipe", "--input", &input, "--output", &output]);
+                } else {
+                    cli.extend(["pull", &input, "--protocol", format]);
+                }
+                cli.extend(["--max-frames", "4", "--tap-out", path.to_str().unwrap()]);
+                let cli = ClientCli::try_parse_from(cli).unwrap();
+                let report = match cli.command {
+                    Command::Pull(args) => commands::pull::execute(cli.global, *args).await,
+                    Command::Pipe(args) => commands::pipe::execute(cli.global, args).await,
+                    _ => unreachable!(),
+                }
+                .unwrap();
+                assert_eq!(report.frames_forwarded, 4);
+                let mut units = HashMap::new();
+                let mut envelopes = 0;
+                let mut contributions = 0;
+                let mut sent = false;
+                for line in std::fs::read_to_string(path).unwrap().lines() {
+                    let row = serde_json::from_str::<TapRecord>(line).unwrap();
+                    match row.summary {
+                        TapSummary::TransportUnit {
+                            id,
+                            packet,
+                            direction,
+                            ..
+                        } => {
+                            assert!(
+                                units
+                                    .insert((row.session_id, id), (direction, packet))
+                                    .is_none(),
+                                "duplicate unit {id} for {input}"
+                            );
+                            if matches!(packet, PacketSummary::WebSocketFrame { .. }) {
+                                envelopes += 1;
+                            }
+                        }
+                        TapSummary::FrameLineage { unit_ids, .. } => {
+                            for id in unit_ids {
+                                let (dir, packet) = units[&(row.session_id, id)];
+                                match row.session_role {
+                                    SessionRole::Pull => {
+                                        assert_eq!(dir, Direction::Rx);
+                                        assert!(matches!(
+                                            (suffix, packet),
+                                            ("flv", PacketSummary::FlvTag { .. })
+                                                | ("mp4", PacketSummary::IsobmffBox)
+                                        ));
+                                        contributions += 1;
+                                    }
+                                    SessionRole::Push => {
+                                        assert_eq!(dir, Direction::Tx);
+                                        sent = true;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(envelopes > 0, ws);
+                assert!(contributions > 0);
+                assert_eq!(sent, pipe);
+            }
+        }
+    };
+    let (push, ()) = timeout(Duration::from_secs(12), async {
+        tokio::join!(commands::push::execute(publisher.global, args), observe)
+    })
+    .await
+    .unwrap();
+    push.unwrap();
+    srv.shutdown().await;
+}
+
+#[tokio::test]
 async fn push_and_pull_with_assertions_and_flv_capture() {
     let srv = TestServer::start().await;
     let dir = tempfile::tempdir().unwrap();

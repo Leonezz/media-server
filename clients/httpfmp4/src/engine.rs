@@ -88,6 +88,10 @@ pub struct HttpFmp4DemuxEngine {
 }
 
 impl HttpFmp4DemuxEngine {
+    pub(crate) fn sequencer_mut(&mut self) -> &mut TapSequencer {
+        &mut self.sequencer
+    }
+
     pub fn new(config: Fmp4StreamDemuxConfig) -> Self {
         Self::from_backend(DemuxBackend::Fmp4(Box::new(Fmp4StreamDemuxEngine::new(
             config,
