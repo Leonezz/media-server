@@ -704,15 +704,58 @@ impl SpatialProf {
         data
     }
 
-    pub fn translated_dependent_merge_chain(self, disable_prof: bool) -> Vec<u8> {
+    // VTM 24.0, OLS 2. Luma translation and ph_prof_disabled_flag
+    // at POC 3, followed by the middle and upper output digests.
+    pub const TRANSLATED_MERGE_VTM: [(Self, [i32; 2], bool, [&str; 2]); 4] = [
+        (
+            Self::L0,
+            [2, 0],
+            true,
+            [
+                "5e160750452b7bd1357223a368046c3ae1e36ec634ff701f1e157e1f7b0ff73d",
+                "bf196e328aae9325910fb7ef6c5e2e1389629be934d10c5ad0db791f5a142e0d",
+            ],
+        ),
+        (
+            Self::L1,
+            [2, 0],
+            true,
+            [
+                "5e160750452b7bd1357223a368046c3ae1e36ec634ff701f1e157e1f7b0ff73d",
+                "7b97f5443d2822b1039222336f2204489bf271cca5ed2bf66284b6e4f99173ff",
+            ],
+        ),
+        (
+            Self::L0,
+            [0, 2],
+            false,
+            [
+                "823485912311ec31740600071009604a12ecec88ddcb5428ef4f94f2e39391aa",
+                "1644856495099f0e9fe324808cc8c516075f48fe01b1ddc1abb5c32fb36cd179",
+            ],
+        ),
+        (
+            Self::L1,
+            [2, 2],
+            false,
+            [
+                "7ae7132d5b8dffbfdfd09d3827b54b9f0791ca3a57ef9987a75a065461f14b54",
+                "89b85c056db9addbc0519ec38c12bc5e195c4b8d2f0b4f2f751583c78de8bb38",
+            ],
+        ),
+    ];
+
+    pub fn translated_dependent_merge_chain(
+        self,
+        translation: [i32; 2],
+        disable_prof: bool,
+    ) -> Vec<u8> {
         let mut data = self.dependent_merge_chain(true);
         if !disable_prof {
             data[1483] &= !0x80; // ph_prof_disabled_flag at POC 3
         }
-        // Layer 0 keeps a 64×64 window with offsets (+1, −1).
         // POCs 0 and 4 bind only layer 2 as a direct source so that
         // the shifted base is used only by the ColPic producer.
-        data[152..161].copy_from_slice(&[0x0a, 0x9e, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62]);
         data[585..614].copy_from_slice(&[
             0xd5, 0x3a, 0xaa, 0x46, 0xfd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x51, 0x98, 0x0a, 0x54,
             0x07, 0xcf, 0x20, 0x7d, 0x81, 0x95, 0x01, 0xc8, 0xa5, 0x40, 0x6e, 0x60, 0x23, 0xc7,
@@ -722,6 +765,16 @@ impl SpatialProf {
         Self::L0.dependent_colpic_header(&mut data[start..start + 17]);
         data[start] |= 1; // ph_mvd_l1_zero_flag
         data[start + 3] |= 0x20; // sh_collocated_from_l0_flag
+        // The 64×64 base window keeps its size. Recode the PPS last
+        // because a translation on both axes adds one byte.
+        let pps: &[u8] = match translation {
+            [2, 0] => &[0x0a, 0x9e, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62],
+            [0, 2] => &[0x0b, 0xa6, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62],
+            [2, 2] => &[0x0a, 0x9a, 0x6b, 0x80, 0x20, 0x7b, 0x21, 0x65, 0x96, 0x20],
+            [-2, 0] => &[0x0a, 0xd6, 0xb8, 0x02, 0x07, 0xb2, 0x16, 0x59, 0x62],
+            _ => panic!("unavailable base window"),
+        };
+        data.splice(152..161, pps.iter().copied());
         data
     }
 

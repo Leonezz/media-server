@@ -5252,13 +5252,37 @@ fn mixed_motion_without_tmvp_exports_the_ilrp_marking_to_the_next_colpic() {
 
 #[test]
 fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
-    for (case, scaled, hashes) in gpm::SpatialProf::DEPENDENT_MERGE_VTM {
-        let aus = without_suffix_sei(&case.dependent_merge_chain(scaled));
+    use gpm::SpatialProf;
+    let original = SpatialProf::DEPENDENT_MERGE_VTM
+        .into_iter()
+        .map(|(case, scaled, hashes)| {
+            (
+                case,
+                case.dependent_merge_chain(scaled),
+                (!scaled).then_some([0, 0]),
+                true,
+                hashes,
+            )
+        });
+    let translated =
+        SpatialProf::TRANSLATED_MERGE_VTM
+            .into_iter()
+            .map(|(case, offset, disabled, hashes)| {
+                (
+                    case,
+                    case.translated_dependent_merge_chain(offset, disabled),
+                    Some(offset),
+                    disabled,
+                    hashes,
+                )
+            });
+    for (case, data, translation, disabled, hashes) in original.chain(translated) {
+        let aus = without_suffix_sei(&data);
         let steps = preflight_three_layers(&aus);
         let refs = &steps[3][2].batch.references[0];
         let [direct, local] = case.pair(0, 1);
         let pu = aus[3].pictures().nth(2).unwrap();
-        assert_eq!(pu.picture_header().ph_prof_disabled_flag, Some(true));
+        assert_eq!(pu.picture_header().ph_prof_disabled_flag, Some(disabled));
         assert_eq!(
             pu.slices()[0].collocated_reference(pu.picture_header()),
             Some((direct, 5))
@@ -5269,12 +5293,12 @@ fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
                 VvcReferenceSource::Picture { id: 9, poc: 3 }
             );
             let scale = list[0].scale.unwrap();
-            assert_eq!(scale.constraints_active, scaled);
+            assert_eq!(scale.constraints_active, translation != Some([0, 0]));
             assert_eq!(
                 [scale.x, scale.y],
-                [if scaled { 15872 } else { 16384 }, 16384]
+                [if translation.is_none() { 15872 } else { 16384 }, 16384]
             );
-            assert_eq!(scale.translation, (!scaled).then_some([0, 0]));
+            assert_eq!(scale.translation, translation);
         }
         assert!(!refs.lists[direct][5].scale.unwrap().constraints_active);
         let col = refs.lists[direct][5].source;
@@ -5288,6 +5312,11 @@ fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
             steps[4][2].batch.references[0].collocated,
             Some(VvcReferenceSource::Picture { id: 11, poc: 3 })
         );
+        let translated = translation.is_some_and(|v| v != [0, 0]);
+        assert_eq!(
+            steps[4][2].batch.references[0].lists[1][0].source.id(),
+            Some(if translated { 13 } else { 12 })
+        );
         check_resampled_outputs(&aus, hashes, |i, middle, top| {
             if i < 3 {
                 return;
@@ -5297,7 +5326,14 @@ fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
                 // original motion at the displaced inter centre.
                 assert_eq!(
                     middle.rows(0).nth(8).unwrap()[24],
-                    if scaled { 312 } else { 341 }
+                    match translation {
+                        None => 312,
+                        Some([0, 0]) => 341,
+                        Some([2, 0]) => 292,
+                        Some([0, 2]) => 345,
+                        Some([2, 2]) => 301,
+                        _ => unreachable!(),
+                    }
                 );
                 assert_eq!(
                     middle.block_map().unwrap().at(24, 8).unwrap().motion,
@@ -5310,15 +5346,13 @@ fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
             for y in 0..4 {
                 for x in 0..4 {
                     let vectors = match (i, case) {
-                        (3, gpm::SpatialProf::L0) => [
+                        (3, SpatialProf::L0) => [
                             direct_vector(3)(20, 0),
                             direct_vector(2)(-32 - 64 * x, -36 - 64 * y),
                         ],
-                        (3, gpm::SpatialProf::L1) => [None, direct_vector(3)(16, 0)],
-                        (4, gpm::SpatialProf::L0) => {
-                            [direct_vector(3)(0, 0), direct_vector(4)(0, 0)]
-                        }
-                        (4, gpm::SpatialProf::L1) => [None, direct_vector(4)(16, x + y - 3)],
+                        (3, SpatialProf::L1) => [None, direct_vector(3)(16, 0)],
+                        (4, SpatialProf::L0) => [direct_vector(3)(0, 0), direct_vector(4)(0, 0)],
+                        (4, SpatialProf::L1) => [None, direct_vector(4)(16, x + y - 3)],
                         _ => unreachable!(),
                     };
                     assert_eq!(
@@ -5349,14 +5383,14 @@ fn a_sole_dependent_colpic_can_use_zero_padding_after_the_last_affine_candidate(
 }
 
 #[test]
-fn a_translated_colpic_base_still_requires_the_projection_path() {
+fn a_shifted_colpic_surface_still_requires_the_projection_path() {
     use gpm::SpatialProf;
-    let bad = without_suffix_sei(&SpatialProf::L0.translated_dependent_merge_chain(true));
-    let good = without_suffix_sei(&SpatialProf::L1.translated_dependent_merge_chain(true));
+    let bad = without_suffix_sei(&SpatialProf::L0.translated_dependent_merge_chain([-2, 0], true));
+    let good = without_suffix_sei(&SpatialProf::L1.translated_dependent_merge_chain([-2, 0], true));
     let steps = preflight_three_layers(&bad);
     let base = &steps[3][1].batch.references[0].lists[0][0];
     assert_eq!(base.source, VvcReferenceSource::Picture { id: 9, poc: 3 });
-    assert_eq!(base.scale.unwrap().translation, Some([2, 0]));
+    assert_eq!(base.scale.unwrap().translation, Some([-2, 0]));
     let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
     for au in &bad[..3] {
         decoder.decode_without_block_maps(au).unwrap();
@@ -5375,8 +5409,8 @@ fn a_translated_colpic_base_still_requires_the_projection_path() {
     check_resampled_outputs(
         &good,
         [
-            "5e160750452b7bd1357223a368046c3ae1e36ec634ff701f1e157e1f7b0ff73d",
-            "7b97f5443d2822b1039222336f2204489bf271cca5ed2bf66284b6e4f99173ff",
+            "2b30d0152608a33dac0adfa01265b7580be34ae834ba792119b62612b564a43c",
+            "c514158c6fd0cdc1e6b4e3fe3fa95753095eff389f2533f4a70ace51647bae22",
         ],
         |_, _, _| {},
     );
@@ -6030,9 +6064,9 @@ fn dependent_amvp_refines_both_native_lists_with_either_base_window() {
 }
 
 #[test]
-fn a_translated_colpic_still_declines_prof_and_recovers_at_a_fresh_cvss() {
+fn a_shifted_colpic_surface_still_declines_prof_and_recovers_at_a_fresh_cvss() {
     for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_suffix_sei(&case.translated_dependent_merge_chain(false));
+        let bad = without_suffix_sei(&case.translated_dependent_merge_chain([-2, 0], false));
         let good = without_suffix_sei(&case.native_mixed_chain(true));
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
         let mut support = LayeredDecodeSupport::default();

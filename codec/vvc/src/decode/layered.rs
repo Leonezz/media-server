@@ -694,16 +694,15 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                             });
                         // §8.5.6.3.1 scales positions inside the producer's
                         // base picture. The exported grid stays in ColPic
-                        // coordinates (§8.5.2.12). Do not admit a translated
-                        // surface as evidence of per-sample reconstruction.
+                        // coordinates (§8.5.2.12). The per-sample walker
+                        // also handles offset windows at unit ratios.
+                        // Keep shifted surfaces on the projection path.
                         let allow_scaled = if sole {
                             base_ilrp
                                 && matches!(
                                     plans[source.index].0.sampling,
                                     super::Sampling::PerSample(super::RowSyntax::Walker)
                                 )
-                                && active()
-                                    .all(|r| r.scale.is_some_and(|s| s.translation.is_none()))
                         } else {
                             !multiple || resampled || base_ilrp
                         };

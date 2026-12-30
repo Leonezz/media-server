@@ -1267,12 +1267,12 @@ fn native_mixed_motion_replays_both_sources_after_a_picture_without_tmvp() {
 }
 
 #[test]
-fn translated_colpic_replay_declines_affine_and_recovers_with_sbcol() {
+fn shifted_surface_replay_declines_affine_and_recovers_with_sbcol() {
     use codec_vvc::decode::DecodeError;
     use gpm::SpatialProf;
 
-    let bad = without_hashes(&SpatialProf::L0.translated_dependent_merge_chain(true));
-    let good = without_hashes(&SpatialProf::L1.translated_dependent_merge_chain(true));
+    let bad = without_hashes(&SpatialProf::L0.translated_dependent_merge_chain([-2, 0], true));
+    let good = without_hashes(&SpatialProf::L1.translated_dependent_merge_chain([-2, 0], true));
     let control = open("clean.vvc", ended(&good));
     let s = open("shifted.vvc", ended(&[bad, good].concat()));
     let frames = assemblies(&s).unwrap().frames();
@@ -1301,11 +1301,22 @@ fn translated_colpic_replay_declines_affine_and_recovers_with_sbcol() {
 #[test]
 fn dependent_colpic_replay_attributes_const6_and_sbcol_to_their_actual_layers() {
     use gpm::SpatialProf;
-    for (case, scaled, [_, hash]) in SpatialProf::DEPENDENT_MERGE_VTM {
-        let s = open(
-            "merge.vvc",
-            ended(&without_hashes(&case.dependent_merge_chain(scaled))),
-        );
+    let original = SpatialProf::DEPENDENT_MERGE_VTM
+        .into_iter()
+        .map(|(case, scaled, [_, hash])| (case, case.dependent_merge_chain(scaled), hash, 12));
+    let translated =
+        SpatialProf::TRANSLATED_MERGE_VTM
+            .into_iter()
+            .map(|(case, offset, disabled, [_, hash])| {
+                (
+                    case,
+                    case.translated_dependent_merge_chain(offset, disabled),
+                    hash,
+                    13,
+                )
+            });
+    for (case, data, hash, direct) in original.chain(translated) {
+        let s = open("merge.vvc", ended(&without_hashes(&data)));
         let frames = assemblies(&s).unwrap().frames();
         check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
             let mv = |j: usize, poc, x, y| spatial_vector(frames[j].record, poc, 0, x, y);
@@ -1315,8 +1326,8 @@ fn dependent_colpic_replay_attributes_const6_and_sbcol_to_their_actual_layers() 
                         [mv(10, 3, 20, 0), mv(8, 2, -32 - 64 * k, -36 - 64 * k)]
                     }
                     (11, SpatialProf::L1) => [None, mv(10, 3, 16, 0)],
-                    (14, SpatialProf::L0) => [mv(11, 3, 0, 0), mv(12, 4, 0, 0)],
-                    (14, SpatialProf::L1) => [None, mv(12, 4, 16, 2 * k - 3)],
+                    (14, SpatialProf::L0) => [mv(11, 3, 0, 0), mv(direct, 4, 0, 0)],
+                    (14, SpatialProf::L1) => [None, mv(direct, 4, 16, 2 * k - 3)],
                     _ => return,
                 };
                 assert_eq!(units.subblock_at(p, p).unwrap().vectors, vectors);
@@ -1687,7 +1698,7 @@ fn a_nonleading_scaled_base_replays_without_a_colpic_at_delayed_display() {
 fn mixed_ilrp_replay_recovers_with_the_independent_colpic_after_a_shifted_source() {
     use codec_vvc::decode::DecodeError;
     for (case, plain, temporal) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_hashes(&case.translated_dependent_merge_chain(false));
+        let bad = without_hashes(&case.translated_dependent_merge_chain([-2, 0], false));
         let good = without_hashes(&case.native_mixed_chain(true));
         let control = open("clean.vvc", ended(&good));
         let s = open("mixed.vvc", ended(&[bad, good].concat()));
