@@ -25,7 +25,8 @@ pub(in crate::decode) fn render_usac(
     let bank = match config.frame_length() {
         FrameLength::Sbr2To1 => qmf::Bank::Standard,
         FrameLength::Sbr8To3 => qmf::Bank::Usac8To3,
-        FrameLength::Core768 | FrameLength::Core1024 | FrameLength::Sbr4To1 => {
+        FrameLength::Sbr4To1 => qmf::Bank::Usac4To1,
+        FrameLength::Core768 | FrameLength::Core1024 => {
             return Err(DecodeError::Layout);
         }
     };
@@ -36,7 +37,7 @@ pub(in crate::decode) fn render_usac(
             continue;
         };
         let prefix = sbr.as_deref().ok_or(DecodeError::Layout)?;
-        append_element(prefix, config.frequency().hz(), previous, &mut packets)?;
+        append_element(prefix, bank, previous, &mut packets)?;
     }
     if packets.len() != channels {
         return Err(DecodeError::Layout);
@@ -55,7 +56,7 @@ pub(in crate::decode) fn render_usac(
 
 fn append_element(
     prefix: &SbrPrefix,
-    rate: u32,
+    bank: qmf::Bank,
     previous: &[Channel],
     packets: &mut Vec<Packet>,
 ) -> Result<(), DecodeError> {
@@ -85,7 +86,7 @@ fn append_element(
         .frequencies
         .as_ref()
         .clone()
-        .synthesis_bands(rate, header.extra2)
+        .synthesis_bands(header.extra2)
         .ok_or(DecodeError::SbrPatches { bit })?;
     let payload = &data.payload;
     let coupled = matches!(prefix.channels, SbrChannels::Coupled(_));
@@ -107,7 +108,7 @@ fn append_element(
             coupled,
             settings,
             bands.clone(),
-            Grid::from_envelope(raw, settings.coarse),
+            Grid::from_envelope(raw, settings.coarse, bank),
         );
         packet
             .invf

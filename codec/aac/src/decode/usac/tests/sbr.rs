@@ -1,10 +1,7 @@
 //! Hand-packed conventional SBR. PCM checkpoints are from FDK AAC
 //! 2.0.3, signed 16-bit output with DRC, limiter and concealment disabled.
 use super::*;
-use crate::{
-    decode::SbrHeaderSource,
-    mpeg4_configuration::usac_specific_config::{FrameLength, StereoConfig},
-};
+use crate::{decode::SbrHeaderSource, mpeg4_configuration::usac_specific_config::StereoConfig};
 
 const CONFIG: &[u8] = &[0x1b, 0x08, 0, 0x59, 0];
 // Nonzero FD core, default header, FIXFIX, absolute level 12 and three tones.
@@ -845,21 +842,85 @@ fn both_patching_choices_in_a_pair_must_be_conventional() {
 }
 
 #[test]
-fn configuration_gates_reject_unavailable_filterbanks_before_decoding() {
-    for (config, expected) in [
-        (
-            &[0x1c, 8, 0, 0x59, 0][..],
-            SynthesisLimit::Sbr(FrameLength::Sbr4To1),
-        ),
-        (
-            &[0x1b, 0x10, 0x24, 0x59, 0x22, 0, 4],
-            SynthesisLimit::Mps(StereoConfig::ResidualMonoSbr),
-        ),
-    ] {
-        let cfg = UsacConfig::decode_exact(config).unwrap();
-        assert_eq!(cfg.check_fd_synthesis(), Err(expected));
-        assert!(
-            matches!(Decoder::try_new(&cfg), Err(DecodeError::Limit(limit)) if limit == expected)
-        );
-    }
+fn four_to_one_renders_both_halves_and_commits_only_complete_frames() {
+    // 88.2 kHz output. The same syntax codes as START/REUSE select
+    // a different master table at the quad-rate sampling frequency.
+    let config = &[0x0c, 0x08, 0, 0x89, 0];
+    let mut d = decoder(config);
+    let mut plain = decoder(config);
+    let first = d.decode(Bytes::from_static(START)).unwrap();
+    assert_eq!(first.channels[0].spectrum.len(), 1024);
+    assert_eq!(first.pcm.len(), 4096);
+    assert_eq!(first.pcm, decode(&mut plain, START));
+    assert_eq!(first.sbr[0].frame_slots, 64);
+    assert_eq!(first.sbr[0].envelopes[0].slots, 0..64);
+    check(first.pcm[1477], -81);
+    check(first.pcm[4091], 930);
+    assert!(d.decode_pcm(Bytes::from_static(&REUSE[..6])).is_err());
+    let second = d.decode(Bytes::from_static(REUSE)).unwrap();
+    assert_eq!(second.pcm, decode(&mut plain, REUSE));
+    check(second.pcm[1788], 1774);
+    check(second.pcm[4095], 1041);
+    d.reset();
+    assert_eq!(decode(&mut d, START), first.pcm);
+}
+
+#[test]
+fn four_to_one_accepts_six_patches_and_reports_seven_at_the_extension() {
+    // 48 kHz. A silent FD core leaves the transmitted noise and tones.
+    let mut d = decoder(&[0x1c, 0x08, 0, 0x59, 0]);
+    let first = decode(
+        &mut d,
+        &[
+            0x80, 0, 0x04, 0x10, 0, 0x28, 0x8e, 0x80, 0x2e, 0xca, 0x40, 0x08,
+        ],
+    );
+    check(first[512], -704);
+    check(first[4095], -738);
+    let next = decode(&mut d, &[0, 0, 0, 0x18, 0, 0, 0, 0, 0, 0]);
+    check(next[577], 890);
+    check(next[4095], 620);
+
+    let mut d = decoder(&[0x1c, 0x08, 0, 0x7d, 0]);
+    let err = d
+        .decode_pcm(Bytes::from_static(&[
+            0x80, 0, 0x04, 0x10, 0, 0x02, 0xd0, 0, 0, 0x58, 0,
+        ]))
+        .unwrap_err();
+    assert!(matches!(err, DecodeError::SbrPatches { bit: 21 }));
+    assert!(err.diagnostic().is_some());
+    assert!(d.history.is_none());
+}
+
+#[test]
+fn quad_rate_fixvar_carries_twelve_rows_across_a_preprocessing_change() {
+    let config = &[0x0c, 0x08, 0, 0x89, 0];
+    let first = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x0d, 0xc0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    let second = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x06, 0xc0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    let mut enabled = *second;
+    enabled[6] |= 0x08;
+    let mut switched = decoder(config);
+    let mut steady = decoder(config);
+    let lead = switched.decode(Bytes::from_static(first)).unwrap();
+    assert_eq!(lead.sbr[0].envelopes[0].slots, 0..76);
+    assert_eq!(lead.pcm, decode(&mut steady, first));
+    let off = switched.decode(Bytes::from_static(second)).unwrap();
+    assert_eq!(off.sbr[0].envelopes[0].slots, 12..64);
+    let on = decode(&mut steady, &enabled);
+    assert_eq!(&off.pcm[..12 * 64], &on[..12 * 64]);
+    check(off.pcm[512], 1328);
+    check(off.pcm[1297], 1639);
+    check(on[1297], 1634);
+}
+
+#[test]
+fn configuration_rejects_spatial_rendering_before_decoding() {
+    let cfg = UsacConfig::decode_exact(&[0x1b, 0x10, 0x24, 0x59, 0x22, 0, 4][..]).unwrap();
+    let expected = SynthesisLimit::Mps(StereoConfig::ResidualMonoSbr);
+    assert_eq!(cfg.check_fd_synthesis(), Err(expected));
+    assert!(matches!(Decoder::try_new(&cfg), Err(DecodeError::Limit(limit)) if limit == expected));
 }

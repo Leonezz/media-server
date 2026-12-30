@@ -3,7 +3,7 @@
 use crate::sbr::{EnvelopeGrid, GridFormat, MAX_AAC_FIXED, SbrInput, fixed_borders};
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
-use super::{DecodeError, Input};
+use super::{DecodeError, Input, qmf::Bank};
 
 /// The LD grid distinguishes fixed borders from an explicit transient
 /// position. Each step is one analysis slot, including the last of the
@@ -129,14 +129,14 @@ impl Grid {
                 slots: (slots / 2) as u8,
             },
         )?;
-        Ok(Self::from_envelope(&raw, coarse))
+        Ok(Self::from_envelope(&raw, coarse, Bank::Standard))
     }
 
-    /// Both regular AAC and 2:1 eSBR use two QMF slots per envelope slot.
-    pub(super) fn from_envelope(raw: &EnvelopeGrid, coarse: bool) -> Self {
+    /// Convert the transmitted envelope grid to analysis QMF rows once.
+    pub(super) fn from_envelope(raw: &EnvelopeGrid, coarse: bool, bank: Bank) -> Self {
         let mut borders = raw.borders();
         for point in &mut borders {
-            *point *= 2;
+            *point *= bank.envelope_rate();
         }
         Self {
             ld: None,

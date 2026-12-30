@@ -237,8 +237,8 @@ impl Adjustment {
             }
             self.add_tones(interval, &levels, bands);
         }
-        // Variable trailing grids can extend six subband samples into
-        // the next block. Newly signalled borders must not overwrite them.
+        // Variable grids can extend into the next block by six rows
+        // (twelve at 4:1). Preserve them across a header change.
         rows[..self.tail.len()].copy_from_slice(&self.tail);
         let end = *packet
             .grid
