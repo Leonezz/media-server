@@ -61,13 +61,19 @@ impl TextInspect for SctpPort {
 
     fn decode_text<'a, C: TextCursor<'a>>(cursor: &mut C) -> Result<Self, Self::Error> {
         cursor.with_trimmed_str(Self::F.padding, |c, raw| {
-            let port = c.parse_uint_str::<u16, _, _>(Self::F.value, raw, |e| {
-                SDPError::integer("sctp-port", e)
-            })?;
-            if port == 0 {
-                return Err(SDPError::SyntaxError("sctp-port must be non-zero"));
-            }
-            Ok(Self(port))
+            c.try_map_checked_uint_str(
+                Self::F.value,
+                raw,
+                |s| {
+                    s.parse::<u16>()
+                        .map_err(|e| SDPError::integer("sctp-port", e))
+                },
+                |port| match port {
+                    0 => Err(SDPError::SyntaxError("sctp-port must be non-zero")),
+                    _ => Ok(port),
+                },
+            )
+            .map(Self)
         })
     }
 }
@@ -224,7 +230,16 @@ mod tests {
     fn rfc8841_sctp_port_and_max_message_size_accept_zero_max_and_preserve_trim_spans() {
         let port_rep = SctpPort::inspect_text(" 5000 ");
         assert_eq!(port_rep.parsed.unwrap().0, 5000);
-        assert!(SctpPort::parse_text("0").is_err());
+        let port_zero = SctpPort::inspect_text(" 0 ");
+        assert_eq!(
+            port_zero.parsed.unwrap_err().to_string(),
+            SctpPort::parse_text(" 0 ").unwrap_err().to_string()
+        );
+        let node = port_zero.tree.find_by_path("value").unwrap();
+        assert_eq!(node.status, wire_codec::NodeStatus::Invalid);
+        assert_eq!(node.value, wire_codec::SyntaxValue::UInt(0));
+        assert_eq!(node.span.byte_range(), 1..2);
+        assert_eq!(port_zero.tree.diagnostics[0].node_id, node.id);
         assert!(SctpPort::parse_text("abc").is_err());
 
         // RFC 8841 §6 allows 0 (unlimited, bounded locally by receiver).

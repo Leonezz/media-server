@@ -67,6 +67,31 @@ mod tests {
     }
 
     #[test]
+    fn av01_reserved_decimal_retains_its_code_and_original_token() {
+        use wire_codec::{BitCoding, NodeStatus, SyntaxValue, TextInspect, ValueStatus};
+
+        let input = " av01.0.13H.10.0.112.03.16.09.0 ";
+        let report = Av01CodecStringParams::inspect_text(input);
+        let error = input.parse::<Av01CodecStringParams>().unwrap_err();
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        let node = report.tree.find_by_path("color_primaries").unwrap();
+        assert_eq!(node.coding, BitCoding::Text);
+        assert_eq!(node.span.byte_range(), 21..23);
+        assert_eq!(&input[node.span.byte_range()], "03");
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.value, SyntaxValue::UInt(3));
+        assert_eq!(node.value_info().unwrap().status, ValueStatus::Reserved);
+        let diagnostic = &report.tree.diagnostics[0];
+        assert_eq!(diagnostic.node_id, node.id);
+        assert_eq!(diagnostic.span, node.span);
+        assert_eq!(diagnostic.message, error.to_string());
+    }
+
+    #[test]
     fn av01_fields_have_source_offsets_without_echoing_the_codec_string() {
         use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};

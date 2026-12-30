@@ -143,25 +143,32 @@ impl<'a> Parameter<'a> {
         E: Diagnostic + Error + Send + Sync + 'static,
     {
         let root = c.root_str();
-        c.try_map_uint_str(field, self.value(), |s| {
-            let raw = decimal(field, root, s).ctx(self.wrap, |e| {
-                frame!("rtp.fmtp", parameter = self.pair.index).with_reason(e.diagnostic())
-            })?;
-            let value = convert(raw).ctx(self.wrap, |e| {
-                let mut frame = frame!(
-                    "rtp.fmtp",
-                    parameter = self.pair.index,
-                    field = field.descriptor().name,
-                    bytes = s.len()
-                );
-                if let Some(range) = wire_codec::subslice_byte_range(root.as_bytes(), s.as_bytes())
-                {
-                    frame = frame.field("byte_offset", range.start);
-                }
-                frame.with_reason(e.diagnostic())
-            })?;
-            Ok((raw.into(), value))
-        })
+        let token = self.value();
+        c.try_map_checked_uint_str(
+            field,
+            token,
+            |s| {
+                decimal(field, root, s).ctx(self.wrap, |e| {
+                    frame!("rtp.fmtp", parameter = self.pair.index).with_reason(e.diagnostic())
+                })
+            },
+            |raw| {
+                convert(raw).ctx(self.wrap, |e| {
+                    let mut frame = frame!(
+                        "rtp.fmtp",
+                        parameter = self.pair.index,
+                        field = field.descriptor().name,
+                        bytes = token.len()
+                    );
+                    if let Some(range) =
+                        wire_codec::subslice_byte_range(root.as_bytes(), token.as_bytes())
+                    {
+                        frame = frame.field("byte_offset", range.start);
+                    }
+                    frame.with_reason(e.diagnostic())
+                })
+            },
+        )
         .here()
     }
 
@@ -409,17 +416,48 @@ mod tests {
     }
 
     #[test]
+    fn checked_numbers_keep_only_complete_tokens_on_rejection() {
+        use crate::codec::{
+            framed_audio::MpaFmtp, h264::paramters::rfc6184::RtpH264Fmtp, red::RedFmtp,
+        };
+
+        fn rejected<T: TextInspect>(input: &str, path: &str, token: &str, raw: Option<u64>) {
+            let report = T::inspect_text(input);
+            let plain = T::parse_text(input).err().expect("plain rejection");
+            let traced = report.parsed.err().expect("traced rejection");
+            assert_eq!(plain.to_string(), traced.to_string());
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(&input[node.span.byte_range()], token);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+            assert_eq!(report.tree.diagnostics[0].span, node.span);
+            assert!(!report.tree.diagnostics[0].message.contains("PRIVATE"));
+            match raw {
+                Some(n) => assert_eq!(node.value, SyntaxValue::UInt(n)),
+                None => assert!(matches!(&node.value, SyntaxValue::Text(s) if s == token)),
+            }
+        }
+        rejected::<RtpVp9Fmtp>("profile-id=04", "profile_id", "04", Some(4));
+        for token in ["", "+4", "256", "PRIVATE"] {
+            rejected::<RtpVp9Fmtp>(&format!("profile-id={token}"), "profile_id", token, None);
+        }
+        rejected::<RtpH264Fmtp>("redundant-pic-cap=2", "redundant_pic_cap", "2", Some(2));
+        rejected::<MpaFmtp>("samplerate=8000", "samplerate", "8000", Some(8000));
+        rejected::<RedFmtp>("128", "encodings", "128", Some(128));
+        rejected::<RtpOpusFmtp>("stereo=01", "stereo", "01", None);
+    }
+
+    #[test]
     fn semantic_errors_mark_the_field_that_completes_an_invalid_combination() {
         use codec_av1::errors::Av1CodecError;
-        for (text, field) in [
-            ("level-idx=7;tier=1", "tier"),
-            ("tier=1;level-idx=7", "level_idx"),
+        for (text, field, raw) in [
+            ("level-idx=7;tier=1", "tier", 1),
+            ("tier=1;level-idx=7", "level_idx", 7),
         ] {
             let inspected = RtpAv1Fmtp::inspect_text(text);
-            assert_eq!(
-                inspected.tree.find_by_path(field).unwrap().status,
-                NodeStatus::Invalid
-            );
+            let node = inspected.tree.find_by_path(field).unwrap();
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value, SyntaxValue::UInt(raw));
             for error in [
                 inspected.parsed.unwrap_err(),
                 RtpAv1Fmtp::parse_text(text).unwrap_err(),

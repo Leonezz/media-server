@@ -1899,6 +1899,7 @@ fn service_ids_are_unique_and_all_latency_targets_survive_roundtrip() {
         .unwrap();
     assert_eq!(&duplicate[node.span.byte_range()], "007");
     assert_eq!(node.status, NodeStatus::Invalid);
+    assert_eq!(node.value, wire_codec::SyntaxValue::UInt(7));
     mpd.service_descriptions[1].id = 7;
     assert!(matches!(
         mpd.try_to_xml(),
@@ -2406,6 +2407,70 @@ fn representation_ids_reject_embedded_whitespace_after_entity_expansion() {
 }
 
 #[test]
+fn checked_numbers_keep_the_original_xml_span_and_only_complete_values() {
+    use wire_codec::SyntaxValue;
+    for (element, path, token, raw) in [
+        (
+            "AdaptationSet startWithSAP",
+            "adaptation_sets[0].start_with_sap",
+            "&#55;",
+            Some(7),
+        ),
+        (
+            "AdaptationSet startWithSAP",
+            "adaptation_sets[0].start_with_sap",
+            "256",
+            None,
+        ),
+        (
+            "AdaptationSet startWithSAP",
+            "adaptation_sets[0].start_with_sap",
+            "PRIVATE",
+            None,
+        ),
+        (
+            "AdaptationSet startWithSAP",
+            "adaptation_sets[0].start_with_sap",
+            "",
+            None,
+        ),
+        (
+            "AdaptationSet audioSamplingRate",
+            "adaptation_sets[0].audio_sampling_rate",
+            "00",
+            Some(0),
+        ),
+        (
+            "SegmentTemplate timescale",
+            "segment_template.timescale",
+            " 0 ",
+            Some(0),
+        ),
+        ("SegmentTemplate k", "segment_template.k", "0", Some(0)),
+    ] {
+        let xml = format!(
+            r#"<MPD profiles="p" minBufferTime="PT1S"><Period><{element}="{token}"/></Period></MPD>"#
+        );
+        let report = Mpd::inspect_text(&xml);
+        let error = Mpd::parse(&xml).unwrap_err();
+        assert_eq!(report.parsed.unwrap_err().to_string(), error.to_string());
+        let node = report
+            .tree
+            .find_by_path(&format!("period[0].{path}"))
+            .unwrap();
+        assert_eq!(&xml[node.span.byte_range()], token);
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+        assert_eq!(report.tree.diagnostics[0].span, node.span);
+        assert!(!report.tree.diagnostics[0].message.contains("PRIVATE"));
+        match raw {
+            Some(n) => assert_eq!(node.value, SyntaxValue::UInt(n)),
+            None => assert_eq!(node.value, SyntaxValue::Text(token.into())),
+        }
+    }
+}
+
+#[test]
 fn start_with_sap_uses_the_schema_range_on_input_and_output() {
     let xml = r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet startWithSAP="6"/></Period></MPD>"#;
     for value in 0..=6 {
@@ -2845,7 +2910,15 @@ fn cenc_roles_events_and_segment_base_roundtrip_and_inspect() {
     );
 
     // Validation rejections
-    assert!(DashByteRange::parse("100-50").is_err());
+    let range = DashByteRange::inspect_text("100-50");
+    assert_eq!(
+        range.parsed.unwrap_err().to_string(),
+        DashByteRange::parse("100-50").unwrap_err().to_string()
+    );
+    let end = range.tree.find_by_path("end").unwrap();
+    assert_eq!(end.status, NodeStatus::Invalid);
+    assert_eq!(end.value, wire_codec::SyntaxValue::UInt(50));
+    assert_eq!(end.span.byte_range(), 4..6);
     assert!(
         parse_mpd(r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Representation id="v" bandwidth="1"><SegmentBase indexRange="99-10"/></Representation></AdaptationSet></Period></MPD>"#).is_err()
     );

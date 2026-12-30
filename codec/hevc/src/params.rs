@@ -742,7 +742,8 @@ impl HevcSps {
         }
     }
 
-    /// Shared RBSP parser serving both production `RbspBitReader` and traced `InspectBitReader`.
+    /// Read the configuration prefix through bit_depth_chroma_minus8.
+    /// The slice parameter reader continues on this same cursor.
     pub fn decode_rbsp<C: BitCursor>(br: &mut C) -> HevcCodecResult<Self> {
         let f = &Self::F;
         let cwf = &HevcConformanceWindow::F;
@@ -826,6 +827,8 @@ impl HevcSps {
         Ok(sps)
     }
 
+    /// Extract hvcC metadata without requiring a supported SPS tail.
+    /// Use [`WireInspect::decode_wire`] to validate the full parameter-set syntax.
     pub fn from_nalu(nalu: &HevcNalUnit) -> HevcCodecResult<Self> {
         if nalu.header.nal_unit_type != HevcNaluType::SpsNut {
             return Err(HevcCodecError::UnexpectedNaluType {
@@ -921,6 +924,8 @@ impl HevcSps {
     }
 }
 
+/// Read one bounded SPS NAL through its RBSP trailing bits and return the
+/// configuration summary. Syntax acceptance alone does not establish decodability.
 impl WireInspect for HevcSps {
     type Error = HevcCodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
@@ -933,14 +938,9 @@ impl WireInspect for HevcSps {
                 actual: header.nal_unit_type,
             });
         }
-        let rem = c.remaining();
-        if C::TRACING {
-            c.rbsp_bits(Self::F.sps_rbsp, rem, |b| {
-                SliceSps::decode_rbsp(b).map(|record| record.sps)
-            })
-        } else {
-            c.rbsp_bits(Self::F.sps_rbsp, rem, Self::decode_rbsp)
-        }
+        c.rbsp_bits(Self::F.sps_rbsp, c.remaining(), |b| {
+            SliceSps::decode_rbsp(b).map(|record| record.sps)
+        })
     }
 }
 
@@ -999,6 +999,8 @@ pub struct HevcPps {
 }
 
 impl HevcPps {
+    /// Extract hvcC metadata without requiring a supported PPS tail.
+    /// Use [`WireInspect::decode_wire`] to validate the full parameter-set syntax.
     pub fn from_nalu(nalu: &HevcNalUnit) -> HevcCodecResult<Self> {
         if nalu.header.nal_unit_type != HevcNaluType::PpsNut {
             return Err(HevcCodecError::UnexpectedNaluType {
@@ -1010,6 +1012,8 @@ impl HevcPps {
         Self::decode_rbsp(&mut br)
     }
 
+    /// Read the configuration prefix through num_extra_slice_header_bits.
+    /// The slice parameter reader continues on this same cursor.
     pub fn decode_rbsp<C: BitCursor>(b: &mut C) -> HevcCodecResult<Self> {
         let f = &Self::F;
         let pps_id = b.try_map_ue(f.pps_id, HevcPpsId::try_from_u64)?;
@@ -1070,6 +1074,8 @@ impl HevcPps {
     }
 }
 
+/// Read one bounded PPS NAL through its RBSP trailing bits and return the
+/// configuration summary. Resolution against an SPS is a separate operation.
 impl WireInspect for HevcPps {
     type Error = HevcCodecError;
     const SCHEMA: &'static StructSchema = &Self::SCHEMA;
@@ -1082,14 +1088,9 @@ impl WireInspect for HevcPps {
                 actual: header.nal_unit_type,
             });
         }
-        let rem = c.remaining();
-        if C::TRACING {
-            c.rbsp_bits(Self::F.pps_rbsp, rem, |b| {
-                SlicePps::decode_rbsp(b).map(|record| record.pps)
-            })
-        } else {
-            c.rbsp_bits(Self::F.pps_rbsp, rem, Self::decode_rbsp)
-        }
+        c.rbsp_bits(Self::F.pps_rbsp, c.remaining(), |b| {
+            SlicePps::decode_rbsp(b).map(|record| record.pps)
+        })
     }
 }
 

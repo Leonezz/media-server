@@ -247,13 +247,7 @@ where
     T: TryFrom<u8> + InspectLabel,
     Vp9CodecError: From<T::Error>,
 {
-    let root = c.root_str();
-    c.map_decimal_byte(field, token, |v| {
-        if token.len() != 2 {
-            return Err(TextFieldError::invalid(field, root, token).into());
-        }
-        Ok(T::try_from(v)?)
-    })
+    c.map_decimal_byte_with_width(field, token, Some(2), |v| Ok(T::try_from(v)?))
 }
 
 impl TextInspect for Vp09CodecStringParams {
@@ -284,12 +278,7 @@ impl TextInspectWith<VpLevelPolicy> for Vp09CodecStringParams {
         let profile = parts.required(c);
         let profile: Vp9Profile = decimal_pair(c, f.profile, profile)?;
         let level = parts.required(c);
-        let level = c.map_decimal_byte(f.level, level, |v| {
-            if level.len() != 2 {
-                return Err(Vp9CodecError::from(TextFieldError::invalid(
-                    f.level, root, level,
-                )));
-            }
+        let level = c.map_decimal_byte_with_width(f.level, level, Some(2), |v| {
             policy.parse(v).map_err(Vp9CodecError::from)
         })?;
         let depth = parts.required(c);
@@ -310,9 +299,9 @@ impl TextInspectWith<VpLevelPolicy> for Vp09CodecStringParams {
             let token = parts.required(c);
             let field = f.video_full_range_flag;
             out.video_full_range_flag =
-                c.map_decimal_byte(field, token, |v| match (token.len(), v) {
-                    (2, 0) => Ok(false),
-                    (2, 1) => Ok(true),
+                c.map_decimal_byte_with_width(field, token, Some(2), |v| match v {
+                    0 => Ok(false),
+                    1 => Ok(true),
                     _ => Err(TextFieldError::invalid(field, root, token)),
                 })?;
         }

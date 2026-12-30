@@ -282,13 +282,15 @@ fn decode_address<'a, C: TextCursor<'a>>(
                 .try_map_redacted_str(f.port_separator, suffix, |_| Err(IceServerError::Brackets));
         };
         c.record_str(f.port_separator, &suffix[..1]);
-        c.try_map_uint_str(f.port, token, |s| {
-            let port = s.parse::<u16>()?;
-            if port == 0 {
-                return Err(IceServerError::ZeroPort);
-            }
-            Ok((u64::from(port), port))
-        })?
+        c.try_map_checked_uint_str(
+            f.port,
+            token,
+            |s| s.parse::<u16>().map_err(IceServerError::Port),
+            |port| match port {
+                0 => Err(IceServerError::ZeroPort),
+                _ => Ok(port),
+            },
+        )?
     };
     Ok((host, port))
 }

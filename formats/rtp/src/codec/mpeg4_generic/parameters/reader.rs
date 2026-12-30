@@ -100,18 +100,23 @@ impl RtpMpeg4Fmtp {
             }
             match key.as_str() {
                 "streamtype" => {
-                    result.stream_type =
-                        Some(cursor.try_map_uint_str(f.stream_type, value, |s| {
-                            let raw: u8 = fmtp::decimal(f.stream_type, root, s)
+                    result.stream_type = Some(cursor.try_map_checked_uint_str(
+                        f.stream_type,
+                        value,
+                        |s| {
+                            fmtp::decimal::<u8>(f.stream_type, root, s)
                                 .ctx(RtpMpeg4Error::InvalidInteger, |e| {
                                     frame!("rtp.mpeg4_fmtp").with_reason(e.diagnostic())
-                                })?;
+                                })
+                        },
+                        |raw| {
                             let ty = StreamType::try_from(raw)?;
                             if ty == StreamType::Forbidden {
                                 return Err(RtpMpeg4Error::InvalidStreamType(raw));
                             }
-                            Ok((u64::from(raw), ty))
-                        })?);
+                            Ok(ty)
+                        },
+                    )?);
                 }
                 "profile-level-id" => {
                     result.profile_level_id = number(cursor, f.profile_level_id, value)?;
@@ -252,10 +257,10 @@ mod tests {
             report.parsed,
             Err(RtpMpeg4Error::InvalidStreamType(0))
         ));
-        assert_eq!(
-            report.tree.find_by_path("stream_type").unwrap().status,
-            NodeStatus::Invalid
-        );
+        let rejected = report.tree.find_by_path("stream_type").unwrap();
+        assert_eq!(rejected.status, NodeStatus::Invalid);
+        assert_eq!(rejected.value, wire_codec::SyntaxValue::UInt(0));
+        assert_eq!(report.tree.diagnostics[0].node_id, rejected.id);
     }
 
     #[test]
