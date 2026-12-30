@@ -262,6 +262,16 @@ impl State {
             Some(state) => state,
             slot @ None => slot.insert(Av2EmbeddedAlpha::new(&desc.config, Some(pixi))?),
         };
+        // §3.5.1.2 requires an active LCR to associate embedded opacity.
+        // Report a lost direct colour binding under §3.2.3 alone when
+        // neither the current declarations nor a prior pair suggest alpha.
+        if direct.is_none()
+            && state.pairs().is_empty()
+            && mp4_adapter::track::av2_allows_colour_preview(Some(pixi))
+            && unit.frames().iter().all(|f| f.layer_selection().is_none())
+        {
+            return Ok(None);
+        }
         let pairs = state.observe(unit, direct)?;
         Ok((!pairs.is_empty()).then_some(pairs))
     }

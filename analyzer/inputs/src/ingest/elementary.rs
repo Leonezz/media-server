@@ -263,6 +263,12 @@ impl Av2History {
     // AV2 §§7.3.1–7.3.2, 7.3.6 and 7.4.6. A stream joining later
     // needs its own CLK. Follow logical streams across X-ID reassignment.
     fn accepts_complete(&self, tu: &Av2TemporalUnit) -> bool {
+        // Independent single-X sequences can occupy successive TUs (§7.6,
+        // Annex F.3.1). Require a common declaration for a shared TU, not
+        // for the accumulated set of reference and pending-output histories.
+        if tu.extended_layers().nth(1).is_some() && !tu.has_multistream_declaration() {
+            return false;
+        }
         if self
             .last
             .as_ref()
@@ -1371,12 +1377,6 @@ impl AssemblyIndex {
         let producer = |i: usize| units[self.frames[begin + i].coded.start].id;
         // A continuous description change carries only display obligations.
         // References, reconstruction and parameters belong to the new entry.
-        if self.av2_complete_stream()
-            && history.sources.len() > 1
-            && !tu.has_multistream_declaration()
-        {
-            return None;
-        }
         let releases = if let Some(old) = replaced {
             history.order = old;
             history.order.observe_reconfigured_unit(tu, producer)

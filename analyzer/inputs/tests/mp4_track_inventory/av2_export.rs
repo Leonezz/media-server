@@ -1175,6 +1175,44 @@ fn sparse_monochrome_x1_does_not_receive_x0_pixel_properties() {
 }
 
 #[test]
+fn complete_av2_keeps_pending_pictures_across_independent_single_x_sequences() {
+    use analyzer_inputs::presentation::DisplayRelease;
+    let (key, delta) = x1_key_and_delta();
+    let x0 = (&IVF[46..286], &IVF[300..530]);
+    let x1 = (key.as_slice(), delta.as_slice());
+    for ((ka, pa), (kb, pb)) in [(x0, x1), (x1, x0)] {
+        let bytes = layered_bytes(
+            layered_entry(None, false, None),
+            &[ka, pa, kb, pb, ka],
+            &[1, 3, 5],
+            |_| {},
+        );
+        let cut = Inputs::from_bytes("cut.mp4", bytes.clone(), None).unwrap();
+        let whole = complete_av2(bytes).unwrap();
+        let ids = sample_ids(&whole);
+        let graph = whole.presentation();
+        assert_eq!(ids.len(), 5);
+        assert_eq!(cut.presentation().displays().len(), 4);
+        assert_eq!(graph.displays().len(), 5);
+        // The third key only flushes the first X. The other X waits for EOF.
+        for (picture, release) in [
+            (1, DisplayRelease::Instruction),
+            (3, DisplayRelease::EndOfBitstream),
+        ] {
+            let event = graph
+                .reconstruction_display(analyzer_inputs::presentation::PictureId(picture))
+                .unwrap();
+            assert_eq!(event.release, release);
+            assert_eq!(graph.action(event.trigger).unwrap().record, ids[4]);
+            let producer = ids[picture as usize];
+            assert_eq!(whole.display_clock_record(event.id), Some(producer));
+            assert_eq!(whole.display_time(event.id), whole.frame_time(producer));
+        }
+        assert_eq!(annex_b(&whole), annex_b(&cut));
+    }
+}
+
+#[test]
 fn av2_clip_selects_a_file_history_for_distinct_single_x_keys() {
     let (key, _) = x1_key_and_delta();
     for (a, b) in [
@@ -1699,11 +1737,66 @@ fn sparse_alpha_does_not_hide_a_pending_independent_view() {
 }
 
 #[test]
+fn missing_direct_colour_is_not_an_embedded_alpha_declaration() {
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
+
+    let (x1, _) = x1_key_and_delta();
+    let x0 = &IVF[46..286];
+    for (a, b) in [(x0, x1.as_slice()), (x1.as_slice(), x0)] {
+        for pixels in [false, true] {
+            let entry = layered_entry(None, pixels, Some((2, false)));
+            for switched in [false, true] {
+                let s = layered_file_with(entry.clone(), &[a, a, b], &[1, 2, 3], |table| {
+                    if switched {
+                        table.stsd.entries.push(entry.clone());
+                        third_in_new_description(table);
+                    }
+                });
+                let ids = sample_ids(&s);
+                let last = s.mp4_record(ids[2]).unwrap();
+                assert_eq!(last.av2_direct_layer.is_some(), switched);
+                assert_eq!(
+                    analyzer_inputs::ingest::video_color(&s, ids[2]).is_some(),
+                    switched
+                );
+                assert_eq!(last.status == Mp4DescriptionStatus::Invalid, !switched);
+                assert_eq!(
+                    s.diagnostics
+                        .iter()
+                        .any(|d| d.code == "MP4_AV2_INVALID" && d.frame_id == Some(ids[2])),
+                    !switched
+                );
+                assert!(
+                    !s.diagnostics
+                        .iter()
+                        .any(|d| d.code == "MP4_AV2_EMBEDDED_ALPHA")
+                );
+                assert_eq!(
+                    s.mp4_av2_plane(s.presentation().displays()[2].id),
+                    Mp4Av2Plane::Independent
+                );
+                let range = ExportRange {
+                    start_frame: 0,
+                    end_frame: s.frames.len() - 1,
+                    snap_to_gop_idr: true,
+                };
+                assert_eq!(s.export_plan(range).is_ok(), switched);
+            }
+        }
+    }
+}
+
+#[test]
 fn embedded_alpha_without_a_resolved_direct_layer_cannot_fall_back_to_opaque() {
     use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
     let [_, _, _, mask] = layer_pair_samples(Auxiliary::Alpha);
     let s = layered_file(layered_entry(None, true, Some((2, false))), &[&mask], &[1]);
     let id = sample_ids(&s)[0];
+    assert!(
+        s.diagnostics
+            .iter()
+            .any(|d| d.code == "MP4_AV2_EMBEDDED_ALPHA" && d.frame_id == Some(id))
+    );
     assert_eq!(
         s.mp4_record(id).unwrap().status,
         Mp4DescriptionStatus::Invalid
@@ -1718,6 +1811,30 @@ fn embedded_alpha_without_a_resolved_direct_layer_cannot_fall_back_to_opaque() {
         s.mp4_av2_plane(graph.displays()[0].id),
         Mp4Av2Plane::MissingOrAmbiguousOpacity
     );
+}
+
+#[test]
+fn losing_the_direct_binding_cannot_silently_drop_a_previous_alpha_pair() {
+    use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
+    let pair = [&auxiliary_lcr(Auxiliary::Alpha)[..], &TIP[8..86]].concat();
+    let (plain, _) = x1_key_and_delta();
+    let s = layered_file(
+        layered_entry(None, true, Some((2, false))),
+        &[&pair, &plain, &pair],
+        &[1, 2, 3],
+    );
+    let ids = sample_ids(&s);
+    assert!(s.mp4_av2_embedded_alpha(ids[0]).is_some());
+    assert!(s.mp4_av2_embedded_alpha(ids[2]).is_some());
+    assert!(s.mp4_record(ids[1]).unwrap().av2_direct_layer.is_none());
+    assert_eq!(
+        s.mp4_av2_plane(s.presentation().displays()[2].id),
+        Mp4Av2Plane::MissingOrAmbiguousOpacity
+    );
+    assert!(!analyzer_inputs::record_preview_compatible(
+        &s,
+        s.frame(ids[1]).unwrap()
+    ));
 }
 
 #[test]

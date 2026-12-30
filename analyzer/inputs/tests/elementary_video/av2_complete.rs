@@ -227,6 +227,48 @@ fn explicit_end_rejects_unchecked_or_incomplete_records_and_never_recovers_acros
 }
 
 #[test]
+fn independent_single_x_sequences_keep_their_own_sources_without_a_declaration() {
+    use codec_av2::frame::Av2FrameSources;
+
+    // AVM 1.0.0. Each extracted X has its own SH, CLK and inter picture.
+    // Decoding the two runs gives Y(0, 0) = 16, 16, 191, 191 or the reverse.
+    let pair = include_bytes!("../../../../codec/av2/tests/data/avm-x-closed.obu");
+    let td = &pair[..2];
+    let x0 = [td, &pair[11..49], td, &pair[91..101]].concat();
+    let x1 = [td, &pair[49..89], td, &pair[101..112]].concat();
+    for (a, b) in [(&x0, &x1), (&x1, &x0)] {
+        for (data, format) in [
+            ([a.as_slice(), b].concat().into(), formats::AV2_OBU),
+            (ivf_records(&[(0, a), (2, b)]), formats::IVF),
+        ] {
+            let whole = open(data, format).unwrap();
+            let index = assemblies(&whole).unwrap();
+            assert_eq!(whole.presentation().displays().len(), 4);
+            assert!(index.frames().iter().all(|f| f.reconstruction_supported));
+            for (delta, key) in [(4, 2), (9, 7)] {
+                assert_eq!(
+                    index.av2_sources(SubUnitId(delta)),
+                    Some(&Av2FrameSources::References(vec![Some(SubUnitId(key))]))
+                );
+            }
+        }
+    }
+
+    // Even if X1 has the same slot number, the returning X0 inter picture
+    // references X0's key. Availability of pixel replay is a separate check.
+    let interleaved = [&x0[..40], &x1[..42], &x0[40..]].concat();
+    let whole = open(interleaved.into(), formats::AV2_OBU).unwrap();
+    assert_eq!(
+        assemblies(&whole).unwrap().av2_sources(SubUnitId(7)),
+        Some(&Av2FrameSources::References(vec![Some(SubUnitId(2))]))
+    );
+
+    // The other layer's active sequence and slots cannot supply X1's key.
+    let missing = [&x0[..], td, &pair[49..74], &pair[101..112]].concat();
+    assert!(open(missing.into(), formats::AV2_OBU).is_err());
+}
+
+#[test]
 fn a_late_logical_stream_must_start_its_own_coded_sequence() {
     // AVM 1.0.0 --num-streams=2. The first TU starts only X1.
     // SVT's open key uses no preceding slots, but cannot start X0.
