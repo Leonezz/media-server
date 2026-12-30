@@ -19,7 +19,7 @@ use codec_h264::nalu_type::NALUType;
 use codec_hevc::nalu::{HevcNalUnit, HevcNaluType};
 use codec_mp3::{Mp3Header, MpegVersion};
 use codec_opus::head::OpusChannelMapping;
-use codec_vvc::{VvcAccessUnit, VvcConfig, VvcNaluType, VvcSuffixHistory};
+use codec_vvc::{VvcAccessUnit, VvcAccessUnitAssembler, VvcConfig, VvcNaluType, VvcSuffixHistory};
 use media_core::MediaFrame;
 use mpegts_formats::{
     AdaptationField, OpusAudioHeader, PCR_BASE_MASK_33, PCR_EXTENSION_MOD, PatProgram, PatSection,
@@ -1315,7 +1315,12 @@ fn prepare_vvc_au(
     let seed = previous
         .cloned()
         .or_else(|| inherit.then(|| config.clone()));
-    let prepared = VvcAccessUnit::try_new(seed, nals)
+    // Adding an AUD or parameter sets cannot switch the selected OLS.
+    let prepared = seed
+        .map(VvcAccessUnitAssembler::with_config)
+        .unwrap_or_default()
+        .with_operating_point(unit.operating_point())
+        .assemble(nals)
         .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
             frame!("mpegts.mux.vvc.parameter_sets", pid).with_reason(e.diagnostic())
         })?;

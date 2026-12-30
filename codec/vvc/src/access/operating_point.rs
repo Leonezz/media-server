@@ -56,97 +56,149 @@ impl VvcOperatingPoint {
 
 /// In-band signalling needed by a single-layer receiver without the source's
 /// external selection. Keep a separate history for each output bitstream.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct VvcOpiHistory {
     selected: Option<VvcOperatingPoint>,
     policy: OpiPolicy,
+    segment_start: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 enum OpiPolicy {
     #[default]
     Start,
-    Preserve,
-    Complete {
-        synthesized: bool,
+    Unsent,
+    Sent {
+        nal: std::sync::Arc<VvcNalUnit>,
+        completion: Option<VvcOperatingPoint>,
     },
 }
 
 impl VvcOpiHistory {
-    /// §§7.4.3.2 and 8.1.1. Return an OPI to insert or replace when the
-    /// transmitted fields would select a different point at a CVS boundary.
-    /// A later CRA or GDR does not by itself start a CVS. Repeated OPIs
-    /// must receive the same edit as the first one, including extensions.
+    /// The next AU can be read without the earlier part of this bitstream.
+    /// This does not start a new CVS for a continuous receiver.
+    pub fn start_segment(&mut self) {
+        self.segment_start = true;
+    }
+
+    /// §§7.4.3.2 and 8.1.1. A late OPI can lift a previous CVS's
+    /// immediate-refresh restriction for this entire CVS. Until then,
+    /// leave an inherited zero implicit. When signalling Htid for a new
+    /// reader, use Htid+1 = 1 unless this CVS explicitly declares zero.
+    fn completion<T>(
+        &self,
+        unit: &super::VvcAccessUnit<T>,
+        opi: Option<&crate::VvcOpi>,
+    ) -> VvcCodecResult<Option<VvcOperatingPoint>> {
+        let point = unit.operating_point();
+        let ols = opi.and_then(|o| o.opi_ols_idx);
+        let htid = opi.and_then(|o| o.opi_htid_plus1);
+        if ols.is_some_and(|i| i != u32::from(point.ols_index()))
+            || htid.is_some_and(|h| h != point.htid_plus1())
+        {
+            return Err(VvcCodecError::picture(
+                "OPI conflicts with output operating point",
+            ));
+        }
+        let cfg = unit.config();
+        let need_ols = ols.is_none()
+            && (point.ols_index() != cfg.operating_points().default_index()
+                || self
+                    .selected
+                    .is_some_and(|p| p.ols_index() != point.ols_index()));
+        let inherited_zero = point.htid_plus1() == 0 && htid.is_none();
+        let need_htid = htid.is_none()
+            && (!inherited_zero || opi.is_some() || self.segment_start || self.selected.is_none())
+            && (point.highest_tid() != cfg.independent_ols_max_tid(point.ols_index())?
+                || self
+                    .selected
+                    .is_some_and(|p| p.htid_plus1() != point.htid_plus1()));
+        if !need_ols && !need_htid {
+            return Ok(None);
+        }
+        Ok(Some(if inherited_zero {
+            VvcOperatingPoint::try_new(point.ols_index(), 0)?
+        } else {
+            point
+        }))
+    }
+
+    /// Return the OPI to insert or replace. A later CRA or GDR does not
+    /// itself start a CVS. Both cold and continuous readers must see the
+    /// same OPI content, including extension bits.
     pub fn advance<T>(
         &mut self,
         unit: &super::VvcAccessUnit<T>,
     ) -> VvcCodecResult<Option<VvcNalUnit>> {
         let first = matches!(self.policy, OpiPolicy::Start)
             || unit.random_access() == crate::VvcRandomAccess::Idr;
-        let point = unit.operating_point();
         let explicit = opi_unit(unit.units()).and_then(|(nal, _)| match nal.syntax() {
             VvcSyntax::Opi(opi) => Some((nal, opi)),
             _ => None,
         });
-        let policy = if !first {
-            self.policy
-        } else if !unit.is_decoding_refresh() {
-            OpiPolicy::Preserve
+        let refresh = unit.is_decoding_refresh();
+        let mut policy = if first {
+            OpiPolicy::Unsent
         } else {
-            let ols = explicit.and_then(|(_, opi)| opi.opi_ols_idx);
-            let htid = explicit.and_then(|(_, opi)| opi.opi_htid_plus1);
-            if ols.is_some_and(|i| i != u32::from(point.ols_index()))
-                || htid.is_some_and(|h| h != point.htid_plus1())
-            {
-                return Err(VvcCodecError::picture(
-                    "OPI conflicts with output operating point",
-                ));
-            }
-            let cfg = unit.config();
-            let need_ols = ols.is_none()
-                && (point.ols_index() != cfg.operating_points().default_index()
-                    || self
-                        .selected
-                        .is_some_and(|p| p.ols_index() != point.ols_index()));
-            let need_htid = htid.is_none()
-                && (point.htid_plus1() != cfg.independent_ols_max_tid(point.ols_index())? + 1
-                    || self
-                        .selected
-                        .is_some_and(|p| p.htid_plus1() != point.htid_plus1()));
-            if need_ols || need_htid {
-                OpiPolicy::Complete {
-                    synthesized: explicit.is_none(),
-                }
-            } else {
-                OpiPolicy::Preserve
-            }
+            self.policy.clone()
         };
-        let replacement = if let OpiPolicy::Complete { synthesized } = policy
-            && (first || explicit.is_some())
-        {
-            // A first, late OPI cannot change an OPI already sent. Its
-            // extension was unavailable at the start of the CVS.
-            if synthesized
-                && let Some((_, opi)) = explicit
-                && (opi.opi_extension_flag
-                    || opi
+        let replacement = if let OpiPolicy::Sent { nal, completion } = &policy {
+            if let Some((input, opi)) = explicit {
+                let edited = if let Some(point) = completion {
+                    if opi
                         .opi_ols_idx
                         .is_some_and(|i| i != u32::from(point.ols_index()))
-                    || opi.opi_htid_plus1.is_some_and(|h| h != point.htid_plus1()))
-            {
-                return Err(VvcCodecError::picture(
-                    "late OPI conflicts with the transmitted OPI",
-                ));
+                        || opi.opi_htid_plus1.is_some_and(|h| {
+                            h != point.htid_plus1()
+                                && !(h == 0
+                                    && point.htid_plus1() == 1
+                                    && unit.operating_point().htid_plus1() == 0)
+                        })
+                    {
+                        return Err(VvcCodecError::picture(
+                            "late OPI conflicts with the transmitted OPI",
+                        ));
+                    }
+                    Some(
+                        point
+                            .encode_opi(input.header(), opi.opi_extension_flag.then_some(input))?,
+                    )
+                } else {
+                    None
+                };
+                if edited.as_ref().unwrap_or(input).payload() != nal.payload() {
+                    return Err(VvcCodecError::picture("OPI changes within a CVS"));
+                }
+                edited
+            } else {
+                (self.segment_start && refresh).then(|| nal.as_ref().clone())
             }
-            let (header, extension) = explicit.map_or(
-                (crate::VvcNaluHeader::new(VvcNaluType::OpiNut), None),
-                |(nal, opi)| (nal.header(), opi.opi_extension_flag.then_some(nal)),
-            );
-            Some(point.encode_opi(header, extension)?)
         } else {
-            None
+            let completion = if refresh && (first || self.segment_start) {
+                self.completion(unit, explicit.map(|(_, fields)| fields))?
+            } else {
+                None
+            };
+            let replacement = if let Some(point) = completion {
+                let (header, extension) = explicit.map_or(
+                    (crate::VvcNaluHeader::new(VvcNaluType::OpiNut), None),
+                    |(nal, opi)| (nal.header(), opi.opi_extension_flag.then_some(nal)),
+                );
+                Some(point.encode_opi(header, extension)?)
+            } else {
+                None
+            };
+            if let Some(nal) = replacement.as_ref().or_else(|| explicit.map(|(n, _)| n)) {
+                super::config::check_budget(nal.encoded_len())?;
+                policy = OpiPolicy::Sent {
+                    nal: std::sync::Arc::new(nal.detached()),
+                    completion,
+                };
+            }
+            replacement
         };
-        self.selected = Some(point);
+        self.selected = Some(unit.operating_point());
+        self.segment_start = false;
         self.policy = if unit.units().last().is_some_and(|(n, _)| {
             matches!(
                 n.header().nal_unit_type,

@@ -1864,6 +1864,112 @@ fn nal_hrd_transmits_the_external_sublayer_used_by_the_pes_clock() {
         }
     }
 }
+#[test]
+fn inherited_zero_allows_a_later_opi_to_describe_the_whole_cvs() {
+    // Htid+1 = 0 restricts the first CVS to immediate refresh. The second starts
+    // without an OPI. Its CRA carries that CVS's first declaration.
+    let src = access_units(CRA);
+    let mut asm = VvcAccessUnitAssembler::default();
+    let mut aus = Vec::new();
+    for (i, payload) in [(0, Some(0x42)), (0, None), (16, Some(0x4a))] {
+        let mut nals = src[i].clone().into_nals();
+        if let Some(p) = payload {
+            let at = usize::from(nals[0].header().nal_unit_type == VvcNaluType::AudNut);
+            nals.insert(
+                at,
+                codec_vvc::VvcNalUnit::decode_exact(&[0, 0x61, p][..]).unwrap(),
+            );
+        }
+        for nal in nals {
+            assert!(asm.push(nal, ()).unwrap().is_none());
+        }
+        aus.push(asm.finish_access_unit().unwrap().unwrap());
+    }
+    assert_eq!(
+        aus.iter()
+            .map(|au| au.operating_point().htid_plus1())
+            .collect::<Vec<_>>(),
+        [0, 0, 1]
+    );
+    for join in [None, Some(1), Some(2)] {
+        for layout in [None, Some(plan(&[(BASE, 0, 0)]))] {
+            let mut mux = MpegTsMuxPlan::try_new(config(), layout).unwrap().muxer();
+            let mut out = BytesMut::new();
+            let mut offset = None;
+            for (i, au) in aus.iter().enumerate() {
+                if Some(i) == join {
+                    offset = Some(out.len());
+                    mux.mark_segment_boundary();
+                }
+                let t = i as u64 * 3000;
+                mux.push_frame(&video(au, t, t), &mut out).unwrap();
+            }
+            if let Some(offset) = offset {
+                let cold = demux(&out[offset..]);
+                let first = cold
+                    .iter()
+                    .find(|f| matches!(f.frame, MediaFrame::Video { .. }))
+                    .unwrap();
+                assert_eq!(picture(first).operating_point().htid_plus1(), 1);
+            }
+            let frames = demux(&out);
+            let pics = frames
+                .iter()
+                .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+                .map(picture)
+                .collect::<Vec<_>>();
+            assert_eq!(pics.len(), 3);
+            if join == Some(1) {
+                assert_eq!(pics[1].operating_point().htid_plus1(), 1);
+            } else {
+                assert!(
+                    pics[1]
+                        .units()
+                        .iter()
+                        .all(|(n, _)| n.header().nal_unit_type != VvcNaluType::OpiNut)
+                );
+            }
+            assert_eq!(pics[2].operating_point().htid_plus1(), 1);
+        }
+    }
+}
+
+#[test]
+fn temporal_ols_survives_aud_insertion_without_a_repeated_opi() {
+    let units = vtm_ols0();
+    let point = units[0].operating_point();
+    assert_eq!(point.ols_index(), 0);
+    for layout in [None, Some(plan(&[(BASE, 0, 0), (MID, 1, 2), (TOP, 3, 4)]))] {
+        let mut mux = MpegTsMuxPlan::try_new(config(), layout).unwrap().muxer();
+        let mut out = BytesMut::new();
+        let mut asm = VvcAccessUnitAssembler::default().with_operating_point(point);
+        for (i, au) in units.iter().enumerate() {
+            for (n, ()) in au.units() {
+                if n.header().nal_unit_type != VvcNaluType::OpiNut
+                    && (i == 0 || n.header().nal_unit_type != VvcNaluType::AudNut)
+                {
+                    assert!(asm.push(n.clone(), ()).unwrap().is_none());
+                }
+            }
+            let pic = asm.finish_access_unit().unwrap().unwrap();
+            let t = i as u64 * 3000;
+            mux.push_frame(&video(&pic, t, t), &mut out).unwrap();
+        }
+        let frames = demux(&out);
+        assert_eq!(frames.len(), units.len() + 1);
+        for (i, frame) in frames[1..].iter().enumerate() {
+            let pic = picture(frame);
+            assert_eq!(pic.operating_point(), point);
+            assert_eq!(pic.units()[0].0.header().nal_unit_type, VvcNaluType::AudNut);
+            assert_eq!(
+                pic.units()
+                    .iter()
+                    .any(|(n, _)| n.header().nal_unit_type == VvcNaluType::OpiNut),
+                i == 0
+            );
+        }
+    }
+}
 
 #[test]
 fn a_later_cra_does_not_replace_the_first_aus_partial_opi() {
@@ -1876,6 +1982,7 @@ fn a_later_cra_does_not_replace_the_first_aus_partial_opi() {
             MpegTsMuxer::new_with_vvc_temporal_plan(config(), plan(&[(BASE, 0, 3)])).unwrap();
         let mut out = BytesMut::new();
         let mut count = 0;
+        let mut cut = None;
         for (i, unit) in access_units(CRA).into_iter().take(17).enumerate() {
             if unit.temporal_id() > 3 {
                 continue;
@@ -1891,9 +1998,17 @@ fn a_later_cra_does_not_replace_the_first_aus_partial_opi() {
             let pic = asm.finish_access_unit().unwrap().unwrap();
             let t = (i as u64) * 3000;
             assert_eq!(pic.operating_point().highest_tid(), 3);
+            if i == 16 {
+                mux.mark_segment_boundary();
+                cut = Some(out.len());
+            }
             mux.push_frame(&video(&pic, t, t), &mut out).unwrap();
             count += 1;
         }
+        let cold = demux(&out[cut.unwrap()..]);
+        let first = picture(cold.last().unwrap());
+        assert_eq!(first.operating_point().highest_tid(), 3);
+        assert!(first.units().iter().any(|(n, _)| n == &opi));
         let frames = demux(&out);
         let pictures = frames
             .iter()

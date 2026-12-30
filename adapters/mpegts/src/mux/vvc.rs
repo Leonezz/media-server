@@ -659,6 +659,7 @@ impl VvcClock {
     }
 
     pub(super) fn start_segment(&mut self) {
+        self.opi.start_segment();
         if let ClockAnchor::Video { segment_start, .. } = &mut self.anchor {
             *segment_start = true;
         }

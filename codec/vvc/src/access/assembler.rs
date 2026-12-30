@@ -491,18 +491,24 @@ impl VvcAccessUnit<()> {
     /// Validate one externally delimited picture. An embedded second picture
     /// or a dangling prefix is an error, even when the first AU was complete.
     pub fn try_new(config: Option<VvcConfig>, units: Vec<VvcNalUnit>) -> VvcCodecResult<Self> {
-        let mut assembler = config
+        config
             .map(VvcAccessUnitAssembler::with_config)
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .assemble(units)
+    }
+}
+
+impl VvcAccessUnitAssembler<()> {
+    /// Consume one bounded AU using this assembler's configuration and selection.
+    pub fn assemble(mut self, units: Vec<VvcNalUnit>) -> VvcCodecResult<VvcAccessUnit> {
         for unit in units {
-            if assembler.push(unit, ())?.is_some() {
+            if self.push(unit, ())?.is_some() {
                 return Err(VvcCodecError::picture(
                     "multiple pictures in a bounded access unit",
                 ));
             }
         }
-        assembler
-            .finish()?
+        self.finish()?
             .ok_or_else(|| VvcCodecError::picture("empty access unit"))
     }
 }
