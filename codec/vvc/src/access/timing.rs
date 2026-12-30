@@ -4,6 +4,9 @@ use super::{VvcSequenceHeader, config::allocation, ue_max};
 use crate::{VvcCodecError, VvcCodecResult, params::bounded_ue};
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
+pub(super) mod removal;
+pub use removal::{VvcHrdClock, VvcHrdTime};
+
 const MAX_CPB_COUNT: u8 = 32;
 const MAX_DURATION_MINUS1: u32 = 2047;
 const MAX_CPB_VALUE_MINUS1: u32 = u32::MAX - 1;

@@ -7,7 +7,7 @@ mod vvc;
 use std::{
     fs::{self, File},
     io::{Read, Seek},
-    num::NonZeroU128,
+    num::{NonZeroU32, NonZeroU128},
     time::SystemTime,
 };
 
@@ -139,13 +139,33 @@ fn changed() -> ClientError {
     invalid("elementary video file changed during validation or playback")
 }
 
+// Positions stay in the source clock until the final conversion. A VVC
+// composition delay can be an integral number of ticks but a fractional
+// number of frame intervals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Grid {
+    unit: NonZeroU32,
+    scale: NonZeroU32,
+    step: u64,
+    delay: u64,
+}
+
+impl Grid {
+    fn start(self, position: u128, delay: u64) -> ClientResult<u128> {
+        position
+            .checked_mul(u128::from(self.step))
+            .and_then(|v| v.checked_add(u128::from(delay)))
+            .ok_or_else(clock_error)
+    }
+}
+
 struct Playback {
     file: File,
     len: usize,
     modified: Option<SystemTime>,
     plan: Plan,
     display: Vec<u32>,
-    presentation_delay: usize,
+    grid: Grid,
     clock: VideoSourceClock,
 }
 
@@ -173,38 +193,55 @@ impl Playback {
         let len = usize::try_from(metadata.len())
             .map_err(|_| invalid("elementary video file is too large"))?;
         let mut display = Vec::new();
-        let mut pass = Pass::new(plan.rate, Mode::Index(&mut display));
+        let cycle = if loop_input && matches!(plan.target, Target::Vvc(_)) {
+            Cycle::CheckSeam
+        } else {
+            Cycle::Once
+        };
+        let mut pass = Pass::new(
+            plan.rate,
+            Mode::Index {
+                display: &mut display,
+                cycle,
+            },
+        );
         if !pass.read(&mut file, len, plan.target, stop)? {
             return Err(cancelled());
         }
         // H.222.0 §2.4.3.7 and H.266 §C.3.3. For an untimed VVC stream,
         // choose the smallest constant delay that places every DPB output
         // at or after CPB removal. Compute it in frames before rounding.
-        // AV2 in ISOBMFF uses its own signed composition offsets.
-        let presentation_delay = match plan.target {
-            Target::Vvc(_) => display
-                .iter()
-                .enumerate()
-                .map(|(i, rank)| i.saturating_sub(*rank as usize))
-                .max()
-                .unwrap_or(0),
-            Target::Av2(_) => 0,
-        };
-        let repeat = loop_input
-            .then(|| NonZeroU128::new(display.len() as u128))
-            .flatten();
-        let clock = VideoSourceClock::new(plan.rate.denominator, plan.rate.numerator, 0, repeat)?;
+        let grid = pass.schedule.unwrap_or_else(|| Grid {
+            unit: plan.rate.denominator,
+            scale: plan.rate.numerator,
+            step: 1,
+            // Without explicit output times, shift only as far as needed.
+            // AV2 in ISOBMFF uses its own signed composition offsets.
+            delay: match plan.target {
+                Target::Vvc(_) => display
+                    .iter()
+                    .enumerate()
+                    .map(|(i, rank)| i.saturating_sub(*rank as usize) as u64)
+                    .max()
+                    .unwrap_or(0),
+                Target::Av2(_) => 0,
+            },
+        });
+        let span = grid.start(display.len() as u128, 0)?;
+        let repeat = loop_input.then(|| NonZeroU128::new(span)).flatten();
+        let clock = VideoSourceClock::new(grid.unit, grid.scale, 0, repeat)?;
         // Even a stats-only sink must not receive a partial zero-step clock.
-        clock.nanosecond_interval(0, 1)?;
-        let end = (display.len() + presentation_delay) as u128;
-        clock.nanosecond_interval(end - 1, end)?;
+        let step = u128::from(grid.step);
+        clock.nanosecond_interval(0, step)?;
+        let end = grid.start(display.len() as u128, grid.delay)?;
+        clock.nanosecond_interval(end - step, end)?;
         let file = Self {
             file,
             len,
             modified,
             plan,
             display,
-            presentation_delay,
+            grid,
             clock,
         };
         file.check()?;
@@ -250,7 +287,7 @@ impl Playback {
             self.plan.rate,
             Mode::Replay {
                 display: &self.display,
-                presentation_delay: self.presentation_delay,
+                grid: self.grid,
                 base,
                 clock: &self.clock,
                 ticks: matches!(self.plan.target,Target::Av2(o) if o.needs_mux())
@@ -268,11 +305,23 @@ impl Playback {
 const MAX_UNITS: usize = (64 * 1024 * 1024) / size_of::<u32>();
 const PENDING: u32 = u32::MAX;
 
+// The second lap checks the same display permutation against the continuous
+// decoder state. Retain only one index, even for a full-budget loop.
+#[derive(Clone, Copy)]
+enum Cycle {
+    Once,
+    CheckSeam,
+    Repeated,
+}
+
 enum Mode<'a> {
-    Index(&'a mut Vec<u32>),
+    Index {
+        display: &'a mut Vec<u32>,
+        cycle: Cycle,
+    },
     Replay {
         display: &'a [u32],
-        presentation_delay: usize,
+        grid: Grid,
         base: u128,
         clock: &'a VideoSourceClock,
         ticks: bool,
@@ -285,6 +334,7 @@ struct Pass<'a> {
     rate: FrameRate,
     next: usize,
     shown: u32,
+    schedule: Option<Grid>,
 }
 impl<'a> Pass<'a> {
     fn new(rate: FrameRate, mode: Mode<'a>) -> Self {
@@ -293,6 +343,7 @@ impl<'a> Pass<'a> {
             rate,
             next: 0,
             shown: 0,
+            schedule: None,
         }
     }
     fn index(&self) -> usize {
@@ -329,7 +380,9 @@ impl<'a> Pass<'a> {
             ));
         }
         if input.offset != len
-            || matches!(self.mode,Mode::Replay{display,..} if display.len()!=self.next)
+            || matches!(&self.mode,Mode::Index {display,cycle:Cycle::Repeated} if display.len() * 2 != self.next)
+            || matches!(self.mode,Mode::Replay{display,grid,..} if display.len()!=self.next
+                || self.schedule.is_some_and(|declared| declared != grid))
         {
             return Err(changed());
         }
@@ -344,7 +397,15 @@ impl<'a> Pass<'a> {
         let index = self.next;
         self.next += 1;
         match &mut self.mode {
-            Mode::Index(display) => {
+            Mode::Index {
+                display,
+                cycle: Cycle::Repeated,
+            } => {
+                if index >= display.len() * 2 {
+                    return Err(changed());
+                }
+            }
+            Mode::Index { display, .. } => {
                 if index >= MAX_UNITS {
                     return Err(invalid("elementary video display index exceeds 64 MiB"));
                 }
@@ -352,24 +413,27 @@ impl<'a> Pass<'a> {
             }
             Mode::Replay {
                 display,
-                presentation_delay,
+                grid,
                 base,
                 clock,
                 ticks,
                 emit,
             } => {
                 let pts = *display.get(index).ok_or_else(changed)?;
-                let at = |position: usize| {
-                    let start = base.checked_add(position as u128).ok_or_else(clock_error)?;
-                    let end = start.checked_add(1).ok_or_else(clock_error)?;
+                let at = |position: usize, delay: u64| {
+                    let frame = base.checked_add(position as u128).ok_or_else(clock_error)?;
+                    let start = grid.start(frame, delay)?;
+                    let end = start
+                        .checked_add(u128::from(grid.step))
+                        .ok_or_else(clock_error)?;
                     Ok::<_, ClientError>(if *ticks {
                         clock.interval(start, end)?
                     } else {
                         clock.nanosecond_interval(start, end)?
                     })
                 };
-                let (dts, duration) = at(index)?;
-                let (pts, _) = at(pts as usize + *presentation_delay)?;
+                let (dts, duration) = at(index, 0)?;
+                let (pts, _) = at(pts as usize, grid.delay)?;
                 if let Some(config) = config
                     && !emit(MediaFrame::VideoConfig {
                         timestamp_nano: dts,
@@ -399,7 +463,16 @@ impl<'a> Pass<'a> {
 
     fn display(&mut self, index: usize) -> ClientResult<()> {
         match &mut self.mode {
-            Mode::Index(display) => {
+            Mode::Index {
+                display,
+                cycle: Cycle::Repeated,
+            } if index >= display.len() => {
+                let n = display.len();
+                if self.shown.checked_sub(n as u32).as_ref() != display.get(index - n) {
+                    return Err(invalid("VVC loop changes the display order"));
+                }
+            }
+            Mode::Index { display, .. } => {
                 let entry = display
                     .get_mut(index)
                     .filter(|v| **v == PENDING)

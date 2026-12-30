@@ -333,6 +333,8 @@ pub(super) struct AuTiming<'a> {
     dui: du::Decoder,
     limits: Option<BpLimits>,
     cvs: Option<&'a mut CvsBuffering>,
+    pub(super) selected: Option<u16>,
+    pub(super) signal: crate::access::timing::removal::Signal,
     pub(super) pictures: Option<BpPictures<'a>>,
     pub(super) max_ctbs: u64,
 }
@@ -353,6 +355,8 @@ impl<'a> AuTiming<'a> {
             limits: map.video,
             cvs: None,
             pictures: None,
+            selected: None,
+            signal: Default::default(),
             max_ctbs: u64::MAX,
         }
     }
@@ -568,6 +572,14 @@ impl<'a> AuTiming<'a> {
                     }
                 }
             }
+            // Equivalent OLSs have passed the D.2.2 agreement check.
+            // A subpicture-only PT is not a clock for the whole picture.
+            if self
+                .selected
+                .is_some_and(|id| ids.contains(&id) && targets(id).is_empty())
+            {
+                self.signal.note(group.timing, group.buffering_period);
+            }
             if let Some(bp) = group.buffering_period {
                 if let Some(limits) = self.limits {
                     limits.check(bp)?;
@@ -634,6 +646,10 @@ impl<'a> AuTiming<'a> {
                                             && subpics.is_empty()
                                             && let Some(pictures) = &mut self.pictures
                                         {
+                                            if self.selected == Some(id) {
+                                                self.signal
+                                                    .bind(facts.removal_minus1, facts.output_delay);
+                                            }
                                             pictures.picture_period(id, facts.periods_minus1);
                                         }
                                         facts.count

@@ -1,8 +1,11 @@
 //! H.266 Annex B. Keep prefix validation, AU assembly and DPB output in the codec.
+use std::io::Seek;
+
 use bytes::BytesMut;
 use codec_common::video::{VideoConfig, VideoFrameUnit};
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexBStream, VvcConfig,
+    access::{VvcHrdClock, VvcHrdTime},
     output::{VvcOutputOrder, VvcPictureOutput},
 };
 use media_core::MediaFrame;
@@ -12,7 +15,7 @@ use rtsp_client::{engine::RtspClientEngineConfig, errors::RtspClientError};
 use wire_codec::nalu::AnnexBScanner;
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
-use super::{Destination, Input, Pass, invalid};
+use super::{Cycle, Destination, Grid, Input, Mode, Pass, clock_error, invalid};
 use crate::{
     cli::FileOutputFormat,
     errors::{ClientError, ClientResult},
@@ -130,45 +133,114 @@ pub(super) fn read(input: &mut Input<'_>, pass: &mut Pass<'_>) -> ClientResult<b
     let mut stream = VvcAnnexBStream::default();
     let mut assembler = VvcAccessUnitAssembler::default();
     let mut state = Pictures::default();
+    // A repeated Annex B file is delivered on one continuous bitstream.
+    // Do not flush the DPB, reset BP predictors or forget constraints at
+    // the seam. In particular a second BP does not reinitialize the HRD.
     loop {
-        let mut scanner = AnnexBScanner::default();
-        let Some((offset, bytes)) = input.next_record(
-            VvcAccessUnitAssembler::<()>::MAX_UNIT_BYTES + 4,
-            |buf, eof| Ok(scanner.packet_len(buf, eof)),
-        )?
-        else {
-            break;
-        };
-        let packet = stream
-            .decode_packet(bytes)
-            .ctx(ClientError::RawInput, |e| {
-                frame!("raw.vvc_nal", offset = offset).with_reason(e.diagnostic())
-            })?;
-        let ready = assembler
-            .push(packet.nal, ())
-            .ctx(ClientError::RawInput, |e| {
-                frame!("raw.vvc_assemble", offset = offset).with_reason(e.diagnostic())
-            })?;
-        if let Some(unit) = ready
-            && !state.submit(pass, unit, false)?
+        let repeat = matches!(
+            pass.mode,
+            Mode::Index {
+                cycle: Cycle::CheckSeam,
+                ..
+            }
+        );
+        loop {
+            let mut scanner = AnnexBScanner::default();
+            let Some((offset, bytes)) = input.next_record(
+                VvcAccessUnitAssembler::<()>::MAX_UNIT_BYTES + 4,
+                |buf, eof| Ok(scanner.packet_len(buf, eof)),
+            )?
+            else {
+                break;
+            };
+            let packet = stream
+                .decode_packet(bytes)
+                .ctx(ClientError::RawInput, |e| {
+                    frame!("raw.vvc_nal", offset = offset).with_reason(e.diagnostic())
+                })?;
+            let ready = assembler
+                .push(packet.nal, ())
+                .ctx(ClientError::RawInput, |e| {
+                    frame!("raw.vvc_assemble", offset = offset).with_reason(e.diagnostic())
+                })?;
+            if let Some(unit) = ready
+                && !state.submit(pass, unit, false)?
+            {
+                return Ok(false);
+            }
+        }
+        let end = input.offset;
+        let last = if repeat {
+            assembler.finish_access_unit()
+        } else {
+            assembler.finish()
+        }
+        .ctx(ClientError::RawInput, |e| {
+            frame!("raw.vvc_eof", offset = end).with_reason(e.diagnostic())
+        })?;
+        if let Some(unit) = last
+            && !state.submit(pass, unit, !repeat)?
         {
             return Ok(false);
         }
+        if let Mode::Index { cycle, .. } = &mut pass.mode
+            && repeat
+        {
+            *cycle = Cycle::Repeated;
+            input.file.rewind()?;
+            input.offset = 0;
+        } else {
+            return Ok(true);
+        }
     }
-    let end = input.offset;
-    let last = assembler.finish().ctx(ClientError::RawInput, |e| {
-        frame!("raw.vvc_eof", offset = end).with_reason(e.diagnostic())
-    })?;
-    if let Some(unit) = last {
-        return state.submit(pass, unit, true);
-    }
-    Ok(true)
 }
 
 #[derive(Default)]
 struct Pictures {
-    order: VvcOutputOrder<usize>,
+    order: VvcOutputOrder<Output>,
+    hrd: VvcHrdClock,
     active: Option<VvcConfig>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Output {
+    index: usize,
+    time: Option<VvcHrdTime>,
+}
+
+impl Output {
+    fn display(self, pass: &mut Pass<'_>) -> ClientResult<()> {
+        if let Some(time) = self.time {
+            let rate = pass.rate();
+            let interval = u64::from(rate.denominator.get()) * u64::from(time.time_scale);
+            let tick = u64::from(rate.numerator.get()) * u64::from(time.num_units_in_tick);
+            if tick == 0 || interval == 0 || !interval.is_multiple_of(tick) {
+                return Err(invalid("VVC file rate does not span whole HRD clock ticks"));
+            }
+            let step = interval / tick;
+            let mismatch = || invalid("VVC removal or output time conflicts with the file clock");
+            if step.checked_mul(self.index as u64) != Some(time.removal) {
+                return Err(mismatch());
+            }
+            let delay = time
+                .output
+                .checked_sub(
+                    step.checked_mul(u64::from(pass.shown))
+                        .ok_or_else(clock_error)?,
+                )
+                .ok_or_else(mismatch)?;
+            let grid = Grid {
+                unit: std::num::NonZeroU32::new(time.num_units_in_tick).ok_or_else(clock_error)?,
+                scale: std::num::NonZeroU32::new(time.time_scale).ok_or_else(clock_error)?,
+                step,
+                delay,
+            };
+            if *pass.schedule.get_or_insert(grid) != grid {
+                return Err(mismatch());
+            }
+        }
+        pass.display(self.index)
+    }
 }
 
 impl Pictures {
@@ -205,10 +277,14 @@ impl Pictures {
                 ));
             }
         }
+        let time = self.hrd.observe(&unit).ctx(ClientError::RawInput, |e| {
+            frame!("raw.vvc_hrd", index = index).with_reason(e.diagnostic())
+        })?;
+        let output = Output { index, time };
         let batch = if last {
-            std::mem::take(&mut self.order).observe_final(&unit, index)
+            std::mem::take(&mut self.order).observe_final(&unit, output)
         } else {
-            self.order.observe(&unit, index)
+            self.order.observe(&unit, output)
         }
         .ctx(ClientError::RawInput, |e| {
             frame!("raw.vvc_order", index = index).with_reason(e.diagnostic())
@@ -231,13 +307,13 @@ impl Pictures {
             return Ok(false);
         }
         for i in batch.before {
-            pass.display(i)?;
+            i.display(pass)?;
         }
         if batch.output == VvcPictureOutput::Immediate {
-            pass.display(index)?;
+            output.display(pass)?;
         }
         for i in batch.after {
-            pass.display(i)?;
+            i.display(pass)?;
         }
         Ok(true)
     }

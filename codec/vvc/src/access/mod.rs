@@ -44,7 +44,8 @@ mod pps;
 pub use pps::{VvcPictureParameters, VvcPpsWindow, VvcRectangularSlice, VvcTileGrid};
 mod timing;
 pub use timing::{
-    VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdSublayer, VvcNalHrdLimits, VvcTimingHrd,
+    VvcCpbSchedule, VvcGeneralTimingHrd, VvcHrdClock, VvcHrdSublayer, VvcHrdTime, VvcNalHrdLimits,
+    VvcTimingHrd,
 };
 mod slice;
 pub use slice::{VvcReferenceSelection, VvcSliceControls};

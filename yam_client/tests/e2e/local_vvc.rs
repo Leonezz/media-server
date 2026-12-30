@@ -17,11 +17,25 @@ use super::local_ivf::pipe;
 
 const VTM: &[u8] = include_bytes!("../../../analyzer/inputs/tests/vtm.vvc");
 const B: &[u8] = include_bytes!("../../../codec/vvc/tests/vvenc-b.vvc");
+// VTM 24.0 Main 10, GOP16 on a synthetic 64x64 ramp, BP + PT, 30 Hz.
+// The test encoder initialized displayElementalPeriods to 1. The stock
+// decoder reports POC 0,4,2,1,3,5 and PT output delays 4,7,4,2,3,4.
+const HRD: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-hrd-6.vvc");
 // Decoded picture 3 is the first one displayed. A 3-frame delay is the
 // smallest constant offset that keeps all presentation times at or after DTS.
 const B_PRESENTATION: [u64; 12] = [10, 6, 4, 3, 5, 8, 7, 9, 14, 12, 11, 13];
 
 fn check(bytes: &[u8], raw: &[u8], at: impl Fn(u64) -> u64, positions: &[u64]) {
+    check_clock(bytes, raw, at, positions, 0)
+}
+
+fn check_clock(
+    bytes: &[u8],
+    raw: &[u8],
+    at: impl Fn(u64) -> u64,
+    positions: &[u64],
+    pts_offset: u64,
+) {
     let mut reader = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
         strict_eof: true,
         ..Default::default()
@@ -51,7 +65,7 @@ fn check(bytes: &[u8], raw: &[u8], at: impl Fn(u64) -> u64, positions: &[u64]) {
     let expected = positions
         .iter()
         .enumerate()
-        .map(|(i, p)| (at(i as u64), at(*p)))
+        .map(|(i, p)| (at(i as u64), at(*p) + pts_offset))
         .collect::<Vec<_>>();
     assert_eq!(times, expected);
     let original = VvcAnnexB::decode_exact(raw).unwrap();
@@ -77,6 +91,8 @@ async fn raw_vvc_preserves_each_coded_picture_and_uses_display_order_at_complete
     for (raw, rate, ticks, positions) in [
         (VTM, "30000/1001", 3003, &[0, 1, 2][..]),
         (B, "30", 3000, &B_PRESENTATION[..]),
+        // Minimal reordering would only add two frames here.
+        (HRD, "30", 3000, &[4, 8, 6, 5, 7, 9][..]),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let input = dir.path().join("in.vvc");
@@ -124,6 +140,108 @@ async fn vvc_loops_round_each_boundary_from_the_original_clock() {
         VTM,
         |i| (i * 15_015 + 2) / 4,
         &(0..13).collect::<Vec<_>>(),
+    );
+}
+
+#[tokio::test]
+async fn vvc_picture_timing_must_match_both_clocks_before_opening_the_sink() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.vvc");
+    let output = dir.path().join("out.ts");
+    fs::write(&output, b"keep").unwrap();
+    let args = [
+        "--in-format",
+        "vvc",
+        "--input-rate",
+        "30",
+        "--max-frames",
+        "1",
+    ];
+    // The final T4 PT has two six-bit delays and no lower sublayer fields.
+    assert_eq!(&HRD[1161..1166], &[1, 3, 0x10, 0x40, 0x08]);
+    for (offset, bit) in [(1163, 0x04), (1164, 0x10)] {
+        let mut bad = HRD.to_vec();
+        bad[offset] ^= bit;
+        fs::write(&input, bad).unwrap();
+        assert!(pipe(&input, &output, &args).await.is_err(), "{offset}");
+        assert_eq!(fs::read(&output).unwrap(), b"keep");
+    }
+}
+
+/// H.266 C.1 and C.2.3. A later BP uses the previous BP as origin.
+/// The unmodified first delay of one tick would go backwards on lap two.
+#[tokio::test]
+async fn vvc_picture_timing_checks_the_loop_seam_on_the_original_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("loop.vvc");
+    let output = dir.path().join("out.ts");
+    let args = [
+        "--in-format",
+        "vvc",
+        "--input-rate",
+        "30",
+        "--loop",
+        "--max-frames",
+        "13",
+    ];
+    fs::write(&output, b"keep").unwrap();
+    fs::write(&input, HRD).unwrap();
+    assert!(pipe(&input, &output, &args).await.is_err());
+    assert_eq!(fs::read(&output).unwrap(), b"keep");
+    // The delay is ignored on initialization. On subsequent laps make the
+    // first picture's removal exactly six ticks after the preceding IDR.
+    let mut repeat = HRD.to_vec();
+    assert_eq!(&repeat[255..258], &[1, 7, 2]);
+    repeat[257] |= 5 << 2;
+    fs::write(&input, &repeat).unwrap();
+    pipe(&input, &output, &args).await.unwrap();
+    check(
+        &fs::read(output).unwrap(),
+        &repeat,
+        |i| i * 3000,
+        &[4, 8, 6, 5, 7, 9, 10, 14, 12, 11, 13, 15, 16],
+    );
+}
+
+// Two 30 Hz elemental periods per picture; the nine-tick initial output
+// delay is 4.5 frames. These six PT edits preserve the VTM decoded planes.
+#[tokio::test]
+async fn vvc_picture_timing_preserves_subframe_lead_in_the_transport_clock() {
+    let mut stream = HRD.to_vec();
+    for (i, (first, last, delay)) in [
+        (257, 263, 9),
+        (620, 624, 15),
+        (802, 805, 9),
+        (941, 943, 5),
+        (1066, 1068, 7),
+        (1163, 1165, 9),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // The highest removal delay occupies six leading bits. The last
+        // two bytes hold the low output-delay nibble, period count and pad.
+        stream[first] = (stream[first] & 3) | ((2 * i as u8).saturating_sub(1) << 2);
+        stream[last - 1] = delay << 4;
+        stream[last] = 0x18;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("repeated.vvc");
+    let output = dir.path().join("out.ts");
+    fs::write(&input, &stream).unwrap();
+    pipe(
+        &input,
+        &output,
+        &["--in-format", "vvc", "--input-rate", "15"],
+    )
+    .await
+    .unwrap();
+    check_clock(
+        &fs::read(&output).unwrap(),
+        &stream,
+        |i| i * 6000,
+        &[4, 8, 6, 5, 7, 9],
+        3000,
     );
 }
 

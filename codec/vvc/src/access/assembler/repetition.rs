@@ -688,6 +688,7 @@ impl<'a> AuSei<'a> {
         self.processing.projected = projected;
         self.neural.projected = projected;
         self.face.projected = projected;
+        self.timing.selected = point.map(|p| p.ols_index());
         pictures.select(self.timing.map, self.layers, point);
         self.timing.pictures = Some(pictures);
         self
@@ -723,6 +724,7 @@ impl<'a> AuSei<'a> {
                 .expect("borrowed SEI in AU");
             return Err((tag, error));
         }
+        self.targets.hrd = self.timing.signal;
         self.targets.output_periods = self
             .timing
             .pictures

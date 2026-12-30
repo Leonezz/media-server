@@ -170,6 +170,16 @@ impl Picture {
             .expect("assembled picture has exactly one PH")
     }
 
+    // D.4.2 prevNonDiscardableAu, shared by BP applicability and the
+    // single-layer HRD counter. A mixed picture can have leading slices.
+    fn not_discardable(&self) -> bool {
+        self.header.temporal_id() == 0
+            && !self.picture_header().prefix.ph_non_ref_pic_flag
+            && self
+                .slices
+                .iter()
+                .any(|s| !matches!(s.nal_unit_type, VvcNaluType::RaslNut | VvcNaluType::RadlNut))
+    }
     fn mixed(&self) -> bool {
         self.config
             .picture()
@@ -840,6 +850,9 @@ impl<T> VvcAccessUnit<T> {
     }
     pub fn layer_id(&self) -> VvcLayerId {
         self.picture.header.nuh_layer_id
+    }
+    pub(super) fn hrd_signal(&self) -> (super::timing::removal::Signal, bool) {
+        (self.targets.hrd, self.picture.not_discardable())
     }
     pub fn temporal_id(&self) -> u8 {
         self.picture.header.temporal_id()

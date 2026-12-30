@@ -567,7 +567,6 @@ impl TimingOls {
 
 impl Source<'_> {
     fn project(&self) -> Projection {
-        use VvcNaluType::{RadlNut, RaslNut};
         let mut result = Projection::default();
         match self {
             Self::Single(picture) => {
@@ -580,12 +579,7 @@ impl Source<'_> {
                     picture.mixed(),
                     ph.ph_recovery_poc_cnt,
                 );
-                let not_discardable = result.tid == 0
-                    && !ph.prefix.ph_non_ref_pic_flag
-                    && picture
-                        .slices
-                        .iter()
-                        .any(|s| !matches!(s.nal_unit_type, RaslNut | RadlNut));
+                let not_discardable = picture.not_discardable();
                 result.add(
                     bit(h.nuh_layer_id),
                     kind,

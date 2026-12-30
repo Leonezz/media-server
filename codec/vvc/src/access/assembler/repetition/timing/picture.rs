@@ -148,7 +148,8 @@ pub(super) struct Limits {
 pub(super) struct Facts {
     required_ctbs: u64,
     pub(super) count: Option<u32>,
-    output_delay: bool,
+    pub(super) removal_minus1: u32,
+    pub(super) output_delay: u32,
     pub(super) periods_minus1: u8,
     alternatives: bool,
 }
@@ -165,7 +166,8 @@ impl From<&VvcPictureTiming> for Facts {
         Self {
             required_ctbs,
             count: pt.du_cpb.as_ref().map(|du| du.units.len().max(1) as u32),
-            output_delay: pt.pt_dpb_output_delay != 0,
+            removal_minus1: pt.pt_cpb_removal_delay_minus1,
+            output_delay: pt.pt_dpb_output_delay,
             periods_minus1: pt.pt_display_elemental_periods_minus1,
             alternatives: !pt.alternatives.is_empty(),
         }
@@ -190,7 +192,7 @@ impl Facts {
         if self.alternatives && limits.all_rasl {
             return Err(VvcCodecError::picture("alternative PT timing on a RASL AU"));
         }
-        if self.output_delay && limits.zero_dpb {
+        if self.output_delay != 0 && limits.zero_dpb {
             return Err(VvcCodecError::picture(
                 "nonzero PT output delay with one DPB slot",
             ));
