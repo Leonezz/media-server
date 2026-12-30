@@ -216,6 +216,9 @@ impl SbrTiming {
             } else {
                 let prior = previous.and_then(|p| match p.grid?.envelope {
                     LastEnvelope::Standard(coarse) => coarse[i],
+                    // There was no ordinary amplitude step in a PVC frame.
+                    // Apply §4.3.7.2.9 of ISO/IEC 23003-7:2022. The next
+                    // time difference refers to quantized indices.
                     LastEnvelope::Pvc(_) => None,
                 });
                 DifferentialStart::explicit(reset, prior, grid.coarse(update))

@@ -63,15 +63,25 @@ fn window<const N: usize>() -> [f64; N] {
     weights.map(|w| w / sum)
 }
 
-#[derive(Clone, Debug)]
-enum Predictor {
+/// Active PVC energy model. An ordinary band envelope has no model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PvcModel {
     EightGroups,
     SixGroups,
 }
 
+impl PvcModel {
+    pub fn mode(self) -> PvcMode {
+        match self {
+            Self::EightGroups => PvcMode::Mode1,
+            Self::SixGroups => PvcMode::Mode2,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Plan {
-    predictor: Predictor,
+    predictor: PvcModel,
     weights: &'static [f64],
     ids: [u8; SLOTS],
     first: usize,
@@ -87,16 +97,19 @@ impl Plan {
         bank: Bank,
         bit: usize,
     ) -> Result<Grid, DecodeError> {
+        if timing.bs_var_len_hf != crate::usac_frame::PvcLength::Zero {
+            return Err(DecodeError::Layout);
+        }
         // Table 103. Switching window or model does not reset the history.
         static W16: LazyLock<[f64; 16]> = LazyLock::new(window);
         static W12: LazyLock<[f64; 12]> = LazyLock::new(window);
         static W4: LazyLock<[f64; 4]> = LazyLock::new(window);
         static W3: LazyLock<[f64; 3]> = LazyLock::new(window);
         let (predictor, weights): (_, &[f64]) = match (mode, envelope.ns_mode) {
-            (Some(PvcMode::Mode1), false) => (Predictor::EightGroups, &*W16),
-            (Some(PvcMode::Mode1), true) => (Predictor::EightGroups, &*W4),
-            (Some(PvcMode::Mode2), false) => (Predictor::SixGroups, &*W12),
-            (Some(PvcMode::Mode2), true) => (Predictor::SixGroups, &*W3),
+            (Some(PvcMode::Mode1), false) => (PvcModel::EightGroups, &*W16),
+            (Some(PvcMode::Mode1), true) => (PvcModel::EightGroups, &*W4),
+            (Some(PvcMode::Mode2), false) => (PvcModel::SixGroups, &*W12),
+            (Some(PvcMode::Mode2), true) => (PvcModel::SixGroups, &*W3),
             _ => return Err(DecodeError::Layout),
         };
         let mut ids = [0; SLOTS];
@@ -133,10 +146,7 @@ impl Plan {
 
     pub(super) fn source(&self, i: usize) -> EnvelopeSource {
         EnvelopeSource::Pvc {
-            mode: match self.predictor {
-                Predictor::EightGroups => PvcMode::Mode1,
-                Predictor::SixGroups => PvcMode::Mode2,
-            },
+            model: self.predictor,
             id: self.ids[self.first + i],
             smoothing_slots: self.weights.len(),
         }
@@ -158,8 +168,8 @@ impl Plan {
             let smoothed = state.push(current, self.weights);
             let id = self.ids[t];
             energies.push(match self.predictor {
-                Predictor::EightGroups => books::MODE_1.predict(id, smoothed, rate, bands.len()),
-                Predictor::SixGroups => books::MODE_2.predict(id, smoothed, rate, bands.len()),
+                PvcModel::EightGroups => books::MODE_1.predict(id, smoothed, rate, bands.len()),
+                PvcModel::SixGroups => books::MODE_2.predict(id, smoothed, rate, bands.len()),
             });
         }
         energies

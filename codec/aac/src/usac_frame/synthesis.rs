@@ -133,16 +133,15 @@ impl SbrPrefix {
         ) {
             return Some(UnsupportedTool::HarmonicSbr);
         }
-        let spectrum = self.spectrum()?;
-        if spectrum
-            .timing
-            .grids
-            .iter()
-            .any(|g| matches!(g, SbrGrid::Pvc(timing) if timing.bs_var_len_hf != PvcLength::Zero))
-        {
+        if self.timing().is_some_and(|timing| {
+            timing
+                .grids
+                .iter()
+                .any(|grid| matches!(grid, SbrGrid::Pvc(p) if p.bs_var_len_hf != PvcLength::Zero))
+        }) {
             return Some(UnsupportedTool::PvcVariableBorder);
         }
-        spectrum
+        self.spectrum()?
             .frequencies
             .patch_limit()
             .map(|limit| UnsupportedTool::SbrPatchCount { limit })

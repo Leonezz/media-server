@@ -270,13 +270,13 @@ impl<'a> RenderedPcm<'a> {
                         (bands, "SBR band")
                     }
                     EnvelopeSource::Pvc {
-                        mode,
+                        model,
                         id,
                         smoothing_slots,
                     } => {
                         fields.extend([
                             ("Resolution", "QMF".into()),
-                            ("PVC mode", u8::from(mode).to_string()),
+                            ("PVC mode", u8::from(model.mode()).to_string()),
                             ("pvcID", id.to_string()),
                             ("Smoothing slots", smoothing_slots.to_string()),
                         ]);

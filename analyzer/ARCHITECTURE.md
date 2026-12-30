@@ -1457,7 +1457,10 @@ history. Resolve vector reuse in the syntax reader. Update the power
 history only in the analysis path, resetting it when the crossover changes
 or conventional envelopes intervene. The probe reports the effective ID,
 smoothing length and per-bin targets on the output clock. Preserve any
-adjusted leading overlap from conventional SBR. Reject a variable PVC
+adjusted leading overlap from conventional SBR. PVC updates noise but leaves
+the last transmitted envelope levels intact. A channel that can switch
+models retains those levels by high-resolution band index until ordinary
+envelopes replace them or the decoder resets. Reject a variable PVC
 end border or active harmonic transposition before publishing PCM.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
 reader. The index marks complete, independent FD pre-roll points. Ingestion
