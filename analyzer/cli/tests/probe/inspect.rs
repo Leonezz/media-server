@@ -1104,12 +1104,70 @@ fn deep_usac_inspection_checks_transitions_even_when_a_cold_read_aligns() {
     assert_eq!(last["status"], "Invalid");
     assert!(!rows.iter().any(|r| r["name"] == "x_ac_dec"));
     assert!(
+        !rows
+            .iter()
+            .any(|r| r["name"] == "byte_alignment" || r["name"] == "coded_data")
+    );
+    assert!(
         result["diagnostics"]
             .as_array()
             .unwrap()
             .iter()
             .any(|r| r["code"] == "syntax_diagnostic")
     );
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn deep_usac_inspection_can_replace_a_failed_cold_pre_roll() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usac-cold-pre-roll.m4a");
+    let file = path.to_str().unwrap();
+    let asc = &[0xf9, 0x46, 0x23, 0x21, 0x1c, 0xc0, 0];
+    // The actual predecessor is LPD. The embedded pre-roll contains FD
+    // instead, so a cold read cannot validate the outer TCX transition.
+    let previous = &[0xa3, 0x20, 0, 0x18, 0x07, 0xed, 0xfd, 0x80][..];
+    let packet = &[
+        0xc1, 0x20, 0x20, 0, 0xd1, 0x48, 1, 4, 0x9e, 0x36, 0xd1, 0x94, 0, 0x0c, 3, 0xf6,
+    ][..];
+    let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[previous, packet])], None);
+    let at = source
+        .windows(packet.len())
+        .position(|w| w == packet)
+        .unwrap()
+        * 8;
+    std::fs::write(file, source).unwrap();
+    let mut args = vec![
+        "inspect",
+        file,
+        "--record",
+        "2",
+        "--layer",
+        "unit",
+        "--require-complete",
+    ];
+    let cold = json_status(&args, 5);
+    let rows = cold["data"]["rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["name"] == "core_mode_last" && r["status"] == "Invalid")
+    );
+    args.push("--deep");
+    for layer in ["unit", "frame", "all"] {
+        args[5] = layer;
+        let result = json_status(&args, 0);
+        assert_eq!(result["coverage"]["complete"], true);
+        assert_eq!(result["data"]["trees"][0]["root_ok"], true);
+        assert!(result["diagnostics"].as_array().unwrap().is_empty());
+        let rows = result["data"]["rows"].as_array().unwrap();
+        let last = rows.iter().find(|r| r["name"] == "core_mode_last").unwrap();
+        assert_eq!(last["span"]["media_bits"], json!([at + 93, at + 94]));
+        assert_eq!(last["status"], "Ok");
+        assert!(rows.iter().any(
+            |r| r["name"] == "qn_ext" && r["span"]["media_bits"] == json!([at + 125, at + 128])
+        ));
+        assert_eq!(result["coverage"]["unit_reads"], 1);
+    }
 }
 
 #[test]

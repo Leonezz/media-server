@@ -5,7 +5,7 @@ use std::num::NonZeroU8;
 use analyzer_core::{
     CodecId, CodecKind, FrameKind, InspectTarget, Key, SubUnitKind, TrackAnalyzers,
     TrackCapabilityReason, ViewDescriptor, ViewKind,
-    inspect::{RecordRole, SyntaxProfile, SyntaxScope, UnitProfile, UnitRole},
+    inspect::{RecordRole, SyntaxProfile, SyntaxScope, UnitProfile, UnitRole, UnitScope},
 };
 use codec_aac::{
     adts::AdtsFrame,
@@ -139,7 +139,7 @@ pub(crate) struct Syntax {
     watches: &'static [&'static str],
     pub trace: fn(Bytes, TraceContext<'_>) -> Trace,
     /// Fields in this syntax that need decoder context for a complete read.
-    contextual: Option<fn(&wire_codec::SyntaxNode, &wire_codec::SyntaxNode) -> bool>,
+    contextual: Option<fn(&wire_codec::SyntaxNode, &wire_codec::SyntaxNode) -> Option<UnitScope>>,
 }
 
 impl Syntax {
@@ -197,7 +197,7 @@ pub(crate) const ADTS: Syntax = Syntax {
     badge: "ADTS",
     configuration: false,
     watches: &["sampling_frequency_index", "aac_frame_length"],
-    contextual: Some(|_, node| AdtsFrame::is_contextual(node)),
+    contextual: Some(|_, node| AdtsFrame::is_contextual(node).then_some(UnitScope::Branch)),
     trace: trace::<AdtsFrame>,
 };
 const RAW_DATA_BLOCK: Syntax = Syntax {
@@ -212,7 +212,7 @@ const RAW_DATA_BLOCK: Syntax = Syntax {
         "global_gain",
         "max_sfb",
     ],
-    contextual: Some(|_, node| RawDataBlockUnit::is_contextual(node)),
+    contextual: Some(|_, node| RawDataBlockUnit::is_contextual(node).then_some(UnitScope::Branch)),
     trace: |bytes, context| match context {
         TraceContext::Packet(PacketLayout::AacLowDelay(first)) => {
             let report = low_delay::BlockPrefix::inspect_bytes_with(bytes, first);
@@ -232,7 +232,10 @@ const USAC_FRAME: Syntax = Syntax {
     badge: "USAC",
     configuration: false,
     watches: &["usac_independency_flag", "num_pre_roll_frames", "core_mode"],
-    contextual: Some(|_, node| UsacFrame::is_contextual(node)),
+    contextual: Some(|root, node| {
+        (root.desc == UsacFrame::SCHEMA.root.descriptor() && UsacFrame::is_contextual(node))
+            .then_some(UnitScope::Whole)
+    }),
     trace: |bytes, context| {
         let TraceContext::Usac(config) = context else {
             return (
@@ -284,7 +287,7 @@ const OPUS_PACKET: Syntax = Syntax {
     badge: "Opus",
     configuration: false,
     watches: &["config", "c"],
-    contextual: Some(|_, node| OpusAccessUnit::is_contextual(node)),
+    contextual: Some(|_, node| OpusAccessUnit::is_contextual(node).then_some(UnitScope::Branch)),
     trace: |bytes, context| {
         let TraceContext::Packet(layout) = context else {
             return (
@@ -307,7 +310,9 @@ const MPEG_FRAME: Syntax = Syntax {
         "sampling_frequency_index",
         "main_data_begin",
     ],
-    contextual: Some(|_, node| node.desc == Mp3Frame::F.main_data.descriptor()),
+    contextual: Some(|_, node| {
+        (node.desc == Mp3Frame::F.main_data.descriptor()).then_some(UnitScope::Branch)
+    }),
     trace: trace::<Mp3Frame>,
 };
 const DAC3: Syntax = Syntax {
@@ -328,8 +333,9 @@ const SYNCFRAME: Syntax = Syntax {
     configuration: false,
     watches: &["fscod", "frmsizecod", "acmod", "lfeon"],
     contextual: Some(|root, node| {
-        root.desc == Ac3Frame::SCHEMA.root.descriptor()
-            && node.desc == Ac3Frame::F.body.descriptor()
+        (root.desc == Ac3Frame::SCHEMA.root.descriptor()
+            && node.desc == Ac3Frame::F.body.descriptor())
+        .then_some(UnitScope::Branch)
     }),
     trace: trace::<Ac3Frame>,
 };
@@ -925,10 +931,11 @@ fn syntaxes() -> impl Iterator<Item = &'static Syntax> {
 pub(crate) fn contextual_unit(
     root: &wire_codec::SyntaxNode,
     node: &wire_codec::SyntaxNode,
-) -> Option<SubUnitKind> {
-    syntaxes()
-        .find(|syntax| syntax.contextual.is_some_and(|matches| matches(root, node)))
-        .map(|syntax| syntax.kind)
+) -> Option<(SubUnitKind, UnitScope)> {
+    syntaxes().find_map(|syntax| {
+        let scope = (syntax.contextual?)(root, node)?;
+        Some((syntax.kind, scope))
+    })
 }
 
 pub(crate) fn by_target(target: InspectTarget) -> Option<&'static Syntax> {

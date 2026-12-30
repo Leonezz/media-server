@@ -122,7 +122,8 @@ pub enum FrameEnd {
 /// All bit ranges, including pre-roll children, are in outer AU coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "usac_frame", spec = media_standards::ISO_23003_3_2020, syntax = "Table 21", semantics = "6.2.2")]
-#[wire_scope(bits, local, doc = "One bounded USAC access unit.")]
+#[wire_scope(access_unit, local, doc = "One bounded USAC access unit.")]
+#[wire_scope(bits, local, doc = "Bits reached by the USAC syntax reader.")]
 #[wire_scope(core, doc = "Core channel data in this element.")]
 #[wire_scope(usac_sbr_data, doc = "SBR channel data after this core.")]
 #[wire_scope(mps212_data, doc = "MPEG Surround parameters after SBR.")]
@@ -162,10 +163,10 @@ fn position(b: &impl MsbBitCursor, end: usize) -> usize {
 }
 
 impl UsacFrame {
-    /// The whole bit scope is stable when a predecessor changes the
-    /// elements or replaces an unresolved suffix with decoded fields.
+    /// The byte scope owns the complete AU even if a transition check
+    /// ends the inner bit scope before the last element.
     pub fn is_contextual(node: &wire_codec::SyntaxNode) -> bool {
-        node.desc == Self::F.bits.descriptor()
+        node.desc == Self::F.access_unit.descriptor()
     }
 
     /// Alignment or the unresolved part of the AU, excluding parsed fields.
@@ -302,16 +303,18 @@ impl WireInspectWith<FrameContext<'_>> for UsacFrame {
         if len > max {
             return Err(WireCodecError::LengthOverflow { value: len, max }.into());
         }
-        c.msb_bits(Self::F.bits, len, |b| {
-            let frame = Self::read(b, context, 0..len * 8, Placement::Current)?;
-            // Nested AUs are exact sub_bits. The outer msb_bits cursor
-            // also needs an explicit trailing-octet check.
-            if b.has_bits(8) {
-                return Err(
-                    WireCodecError::TrailingBytes(b.available_bits_up_to(len * 8) / 8).into(),
-                );
-            }
-            Ok(frame)
+        c.scope(Self::F.access_unit, |c| {
+            c.msb_bits(Self::F.bits, len, |b| {
+                let frame = Self::read(b, context, 0..len * 8, Placement::Current)?;
+                // Nested AUs are exact sub_bits. The outer msb_bits cursor
+                // also needs an explicit trailing-octet check.
+                if b.has_bits(8) {
+                    return Err(
+                        WireCodecError::TrailingBytes(b.available_bits_up_to(len * 8) / 8).into(),
+                    );
+                }
+                Ok(frame)
+            })
         })
     }
 }

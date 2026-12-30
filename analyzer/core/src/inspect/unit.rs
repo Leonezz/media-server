@@ -6,8 +6,18 @@ use wire_codec::{Graft, NodeId, SyntaxValue};
 use super::{DecodeState, ExpansionError, InspectMessage, InspectView, UnitOutcome, UnitPages};
 use crate::{AnalysisSession, ByteBacking, EntityAnchor, SubUnitId};
 
+/// How much of the original syntax the contextual reader owns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitScope {
+    /// Independently parsed headers and siblings remain authoritative.
+    Branch,
+    /// A standalone unit's entire syntax and verdict depend on history.
+    Whole,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UnitRegion {
+    pub(super) scope: UnitScope,
     pub unit: SubUnitId,
     pub branch: NodeId,
     /// Start of the whole coded unit in this view, including its header.
@@ -50,7 +60,7 @@ impl InspectView {
         {
             return None;
         }
-        let kind = session.queries().inspector()?.contextual_unit(
+        let (kind, scope) = session.queries().inspector()?.contextual_unit(
             root,
             field,
             &self.raw_bytes[local.clone()],
@@ -74,6 +84,7 @@ impl InspectView {
             })?;
             return Some(UnitRegion {
                 unit,
+                scope,
                 branch,
                 start: 0,
             });
@@ -123,6 +134,7 @@ impl InspectView {
             })?;
         Some(UnitRegion {
             unit,
+            scope,
             branch,
             start: root.span.start.byte,
         })
@@ -301,9 +313,70 @@ impl InspectView {
         {
             return Err(ExpansionError::NoMatch);
         }
+        let outcome = match detail.error_message.take() {
+            Some(issue) => UnitOutcome::Reported(issue),
+            None if detail.inspection_summary().decode == DecodeState::Failed => {
+                UnitOutcome::SyntaxFailure
+            }
+            None => UnitOutcome::Complete,
+        };
+        let whole = if region.scope == UnitScope::Whole {
+            // Only a single complete scope may replace its owner's verdict.
+            let root = old.parent.ok_or(ExpansionError::NoMatch)?;
+            let owner = &self.tree.nodes[root.index()];
+            let extent = wire_codec::BitSpan::from_byte_range(0, length);
+            let exclusive = |tree: &wire_codec::SyntaxTree, parent, child| {
+                !tree
+                    .nodes
+                    .iter()
+                    .any(|n| n.parent == Some(parent) && n.id != child)
+                    && !tree
+                        .diagnostics
+                        .iter()
+                        .any(|d| d.node_id == parent && !d.is_budget_notice())
+            };
+            if old.span != extent.shifted_bytes(region.start)
+                || branch.span != extent
+                || branch.parent != Some(NodeId(0))
+                || owner.desc != source.nodes[0].desc
+                || source.nodes[0].span != extent
+                || owner.span != old.span
+                || !exclusive(&self.tree, root, old.id)
+                || !exclusive(source, NodeId(0), branch.id)
+                || detail.has_unit_pages()
+            {
+                return Err(ExpansionError::NoMatch);
+            }
+            if root == NodeId(0) {
+                if self.target != detail.target || start != 0 || end != self.raw_bytes.len() {
+                    return Err(ExpansionError::NoMatch);
+                }
+                // The new tree accounts for the entire record, including
+                // failures and budget notices that have no surviving node.
+                detail.label.clone_from(&self.label);
+                detail.backing.clone_from(&self.backing);
+                detail.error_node = None;
+                detail.unit_pages = Some(UnitPages {
+                    by_unit: [(region.unit, outcome)].into(),
+                    ..UnitPages::default()
+                });
+                return Ok(detail);
+            }
+            Some(root)
+        } else {
+            None
+        };
         let mut next = self.clone();
+        if let Some(root) = whole {
+            next.tree.nodes[root.index()].status = source.nodes[0].status;
+            if next.error_node == Some(root) {
+                next.error_message = None;
+                next.error_node = None;
+            }
+        }
         let reject = |e| ExpansionError::rejected(e, Some(region.branch));
         let ids = next.tree.clear_children(region.branch).map_err(reject)?;
+        next.error_node = next.error_node.and_then(|node| ids[node.index()]);
         if raw {
             // The basic read can own escapes in a header that overlaps this
             // blob. Reloading a symbols page must keep their physical offsets.
@@ -361,17 +434,12 @@ impl InspectView {
                 .map_err(reject)?;
         }
         next.snapshot = session.snapshot_ref();
-        let pages = next.unit_pages.get_or_insert_with(|| UnitPages {
-            record: self.inspection_summary().decode,
-            by_unit: Default::default(),
+        let pages = next.unit_pages.get_or_insert_with(|| {
+            let mut pages = UnitPages::default();
+            pages.record.observe(&self.tree, 0, 0);
+            pages
         });
-        let outcome = match detail.error_message {
-            Some(issue) => UnitOutcome::Reported(issue),
-            None if detail.inspection_summary().decode == DecodeState::Failed => {
-                UnitOutcome::SyntaxFailure
-            }
-            None => UnitOutcome::Complete,
-        };
+        pages.record.remap(&ids, region, old.parent);
         pages.by_unit.insert(region.unit, outcome);
         Ok(next)
     }

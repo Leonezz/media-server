@@ -9,6 +9,8 @@ use codec_aac::{
 };
 use wire_codec::{InspectFocus, WireDecodeWith, WireInspectWith};
 
+use yams_diagnostics::ResultExt;
+
 use super::config;
 use crate::{
     audio::{self, Access, MAX_PACKET_BYTES, check},
@@ -45,8 +47,9 @@ pub(crate) fn inspect_unit(
                 report.tree,
                 report
                     .parsed
+                    .diagnose(AudioIssue::UsacSyntax)
                     .err()
-                    .map(|error| AudioIssue::from(error).inspection_message()),
+                    .map(AudioIssue::inspection_message),
             ))
         },
     )

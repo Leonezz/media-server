@@ -100,7 +100,7 @@ impl AudioDecoder for UsacDecoder {
 fn config(session: &AnalysisSession, id: FrameId) -> Result<&UsacConfig, AudioIssue> {
     if session.format != formats::MP4 {
         return Err(AudioIssue::Unsupported(
-            "USAC decoding requires an MP4 sample description",
+            "USAC requires an MP4 sample description",
         ));
     }
     session

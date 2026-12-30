@@ -89,13 +89,13 @@ impl Inspector for crate::index::SessionIndex {
         root: &wire_codec::SyntaxNode,
         node: &wire_codec::SyntaxNode,
         enclosing: &[u8],
-    ) -> Option<crate::SubUnitKind> {
-        if let Some(kind) = crate::audio::contextual_unit(root, node) {
-            return Some(kind);
-        }
-        self.container_configs
-            .video
-            .contextual(root, node, enclosing)
+    ) -> Option<(crate::SubUnitKind, UnitScope)> {
+        crate::audio::contextual_unit(root, node).or_else(|| {
+            self.container_configs
+                .video
+                .contextual(root, node, enclosing)
+                .map(|kind| (kind, UnitScope::Branch))
+        })
     }
     fn unit(&self, kind: crate::SubUnitKind) -> UnitProfile {
         crate::syntax::unit(self.container_configs.video, kind)
@@ -174,6 +174,7 @@ fn inspect_builtin(
         }
         _ => &VideoParameters::Missing,
     };
+    let mut error_node = None;
     let (raw_bytes, mut tree, mut error_message) = match target {
         target if let Some(syntax) = crate::audio::by_target(target) => {
             let (tree, error) = (syntax.trace)(
@@ -306,7 +307,12 @@ fn inspect_builtin(
                 from_report(&slice, Raw::inspect_bytes(slice.clone()))
             }
         }
-        crate::targets::MP4_SAMPLE => mp4::inspect_sample(session, frame, &slice, parameters),
+        crate::targets::MP4_SAMPLE => {
+            let (bytes, tree, issue) = mp4::inspect_sample(session, frame, &slice, parameters);
+            let (owner, message) = issue.unzip();
+            error_node = owner;
+            (bytes, tree, message)
+        }
         crate::targets::MP4_AV2_CONFIG => mp4::inspect_av2_config(session, frame, &slice),
         crate::targets::MPEGTS_PACKET => {
             from_report(&slice, TsPacket::inspect_bytes(slice.clone()))
@@ -405,6 +411,9 @@ fn inspect_builtin(
         tree,
         error_message.map(analyzer_core::InspectMessage::Invalid),
     );
+    if let Some(node) = error_node {
+        view.attribute_error_to(node);
+    }
     if let Some(binding) = media.and_then(|f| bindings.get(&f.codec)) {
         view.profile.codec_roots = binding.roots;
     }

@@ -466,7 +466,7 @@ pub(crate) enum AudioIssue {
     #[context(from = codec_aac::decode::DecodeError, diagnostic)]
     #[error("{}", aac_failure(.0))]
     AacBackend,
-    #[context(from = codec_aac::errors::AACCodecError, diagnostic)]
+    #[context]
     #[error("Invalid USAC access unit")]
     UsacSyntax,
     #[context(from = codec_aac::decode::usac::DecodeError, diagnostic)]

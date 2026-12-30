@@ -296,16 +296,21 @@ pub(super) fn inspect_sample(
     frame: Option<FrameId>,
     slice: &Bytes,
     parameters: &VideoParameters,
-) -> (Bytes, SyntaxTree, Option<String>) {
+) -> (Bytes, SyntaxTree, Option<(NodeId, String)>) {
+    // Keep the origin of the message we surface at the sample level.
+    // A later contextual read can replace exactly that codec subtree.
+    let sample = |message| (NodeId(0), message);
     let Some((frame, record)) =
         frame.and_then(|id| Some((session.frame(id)?, session.mp4_record(id)?)))
     else {
-        return super::from_report(slice, super::Raw::inspect_bytes(slice.clone()));
+        let (raw, tree, error) =
+            super::from_report(slice, super::Raw::inspect_bytes(slice.clone()));
+        return (raw, tree, error.map(sample));
     };
     let (raw, mut tree, error) =
         super::from_report(slice, Sample::inspect_bytes_with(slice.clone(), record));
     let Some(parent) = tree.find_by_path("sample_data").map(|n| n.id) else {
-        return (raw, tree, error);
+        return (raw, tree, error.map(sample));
     };
     if record.status == Mp4DescriptionStatus::Encrypted {
         let ctx = CencSampleInspectCtx {
@@ -315,7 +320,7 @@ pub(super) fn inspect_sample(
         let (subtree, layout_err) =
             super::trace(CencSampleLayout::inspect_bytes_with(slice.clone(), ctx));
         tree.mount_subtree(parent, 0, subtree);
-        return (raw, tree, error.or(layout_err));
+        return (raw, tree, error.or(layout_err).map(sample));
     }
     if session
         .mp4_description(frame.id)
@@ -325,10 +330,10 @@ pub(super) fn inspect_sample(
             mp4_formats::boxes::subtitle::WebVttSample::inspect_bytes(slice.clone()),
         );
         tree.mount_subtree(parent, 0, subtree);
-        return (raw, tree, error.or(vtt_err));
+        return (raw, tree, error.or(vtt_err).map(sample));
     }
     if frame.kind == FrameKind::Unit && record.status != Mp4DescriptionStatus::Supported {
-        return (raw, tree, error);
+        return (raw, tree, error.map(sample));
     }
     let parsed = if let Some(config) = session
         .mp4_description(frame.id)
@@ -360,10 +365,13 @@ pub(super) fn inspect_sample(
             })
     };
     if let Some((subtree, codec_error)) = parsed {
-        tree.mount_subtree(parent, 0, subtree);
-        return (raw, tree, error.or(codec_error));
+        let child = tree.mount_subtree(parent, 0, subtree);
+        let issue = error
+            .map(sample)
+            .or_else(|| codec_error.map(|message| (child.unwrap_or(NodeId(0)), message)));
+        return (raw, tree, issue);
     }
-    (raw, tree, error)
+    (raw, tree, error.map(sample))
 }
 
 fn inspect_frame(session: &AnalysisSession, frame: &MediaFrame) -> Option<InspectView> {

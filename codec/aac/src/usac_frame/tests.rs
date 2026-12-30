@@ -100,6 +100,34 @@ fn span(tree: &SyntaxTree, path: &str, start: usize, end: usize) {
 }
 
 #[test]
+fn contextual_scope_owns_the_au_even_when_mode_validation_stops_at_bit_twelve() {
+    let (fd, _) = checked(MONO, &[0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c]);
+    let config = UsacConfig::decode_exact(MONO).unwrap();
+    let previous = FrameContext::new(&config).with_previous(&fd);
+    let dependent = &[0x46, 0x50, 0, 2, 1, 0xfb, 0][..];
+    for (packet, cold_tail) in [(TCX, "byte_alignment"), (dependent, "coded_data")] {
+        let (_, cold) = checked(MONO, packet);
+        let (_, failed) = rejected_with(previous, packet);
+        for tree in [&cold, &failed] {
+            let mut anchors = tree.nodes.iter().filter(|n| UsacFrame::is_contextual(n));
+            let anchor = anchors.next().unwrap();
+            assert_eq!(
+                anchor.span,
+                wire_codec::BitSpan::from_byte_range(0, packet.len())
+            );
+            assert!(anchors.next().is_none());
+        }
+        assert!(cold.find_by_path(cold_tail).is_some());
+        assert!(failed.find_by_path(cold_tail).is_none());
+        assert_eq!(failed.find_by_path("bits").unwrap().span.wire_bits(), 12);
+        span(&failed, "core_mode_last", 11, 12);
+        let last = failed.find_by_path("core_mode_last").unwrap();
+        assert_eq!(last.status, NodeStatus::Invalid);
+        assert_eq!(failed.diagnostics[0].node_id, last.id);
+    }
+}
+
+#[test]
 fn mode_bits_follow_the_core_count_not_the_output_layout() {
     let (mono, _) = checked(MONO, TCX);
     assert!(matches!(

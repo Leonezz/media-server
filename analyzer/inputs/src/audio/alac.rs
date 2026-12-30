@@ -79,7 +79,8 @@ const PACKET: Syntax = Syntax {
         "exceeds_max_frame_bytes",
     ],
     contextual: Some(|root, node| {
-        root.desc == Packet::F.encoded.descriptor() && node.desc == Packet::F.body.descriptor()
+        (root.desc == Packet::F.encoded.descriptor() && node.desc == Packet::F.body.descriptor())
+            .then_some(UnitScope::Branch)
     }),
     trace: |bytes, context| {
         let TraceContext::Alac(config) = context else {
