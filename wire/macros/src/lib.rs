@@ -392,6 +392,9 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///     Roots and structural scopes have no value domain. Every other field with
 ///     a standard source must declare a domain or a binding that supplies one.
 ///     `values = T`, `quantity = Q` and `wire_opaque` imply Code, Numeric and Opaque.
+///     `contextual_values = T` generates a contextual handle. Select the table with
+///     `.when(condition)`, optionally declaring `fallback_values = U` for false.
+///     For more alternatives, use `contextual_values(T, U, V)` and destructure `.variants()`.
 ///     Code requires `values = T`. A citation such as `table = "Table 2"` does
 ///     not supply a lookup. Use `domain = Negotiated` for a session binding,
 ///     with or without a static table, or `domain = Numeric` for a scalar.
@@ -1052,6 +1055,36 @@ mod tests {
         for input in [
             parse_quote!(
                 #[wire(spec = A, domain = Code)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, fallback_values = T, doc = "Missing primary table.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, contextual_values = T, values = U, doc = "Two bindings.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, contextual_values(), doc = "Empty list.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, contextual_values(T, U), fallback_values = W, doc = "Ambiguous fallback.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_computed(x, contextual_values = V, doc = "Computed tag.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, contextual_values = V, domain = Flag, doc = "Wrong domain.")]
                 struct S;
             ),
             parse_quote!(

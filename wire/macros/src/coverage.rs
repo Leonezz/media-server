@@ -20,6 +20,7 @@ use super::{
 enum Category {
     CodeWithTable,
     CodeWithoutTable,
+    ContextualWithTables,
     NegotiatedWithTable,
     Negotiated,
     Numeric,
@@ -62,6 +63,7 @@ impl Category {
             Some(Domain::Text) => Self::Text,
             Some(Domain::Structure) => Self::Structure,
             Some(Domain::Bytes) => Self::Bytes,
+            Some(Domain::Contextual) if meta.has_table() => Self::ContextualWithTables,
             Some(Domain::Contextual) => Self::Contextual,
             Some(Domain::Opaque) => Self::Opaque,
             None if meta.refs.cites_table() => Self::TableCitationOnly,
