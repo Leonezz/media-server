@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use super::{
-    ChannelState, FrameContext, FrameEnd, FrameLayout, Model, Previous, SbrHistory, Side, Slot,
-    UsacConfig, UsacFrame,
+    ChannelState, FrameContext, FrameEnd, FrameLayout, LpcFilter, Model, Previous, SbrHistory,
+    Side, Slot, UsacConfig, UsacFrame,
 };
 use crate::usac_frame::spectral::CarriedModel;
 
@@ -21,13 +21,17 @@ pub struct SyntaxHistory {
 pub struct FdHistory(pub(super) SyntaxHistory);
 
 pub(super) struct SavedSlot {
-    first: ChannelState<CarriedModel>,
-    second: ChannelState<CarriedModel>,
+    first: ChannelState<CarriedModel, Box<LpcFilter>>,
+    second: ChannelState<CarriedModel, Box<LpcFilter>>,
     pub(super) sbr: Option<Box<SbrHistory>>,
 }
 
-impl<M> ChannelState<M> {
-    fn map_window<'a, T>(&'a self, map: impl FnOnce(&'a M) -> T) -> ChannelState<T> {
+impl<M, L> ChannelState<M, L> {
+    fn map_models<'a, T, U>(
+        &'a self,
+        map: impl FnOnce(&'a M) -> T,
+        terminal: impl FnOnce(&'a L) -> U,
+    ) -> ChannelState<T, U> {
         match self {
             Self::Unknown => ChannelState::Unknown,
             Self::Pending(mode) => ChannelState::Pending(*mode),
@@ -35,8 +39,9 @@ impl<M> ChannelState<M> {
                 info: *info,
                 window: window.as_ref().map(map),
             },
-            Self::Lpd { last, window } => ChannelState::Lpd {
+            Self::Lpd { last, window, lpc4 } => ChannelState::Lpd {
                 last: *last,
+                lpc4: lpc4.as_ref().map(terminal),
                 window: window.as_ref().map(map),
             },
         }
@@ -59,7 +64,7 @@ impl SavedSlot {
             Side::First => &self.first,
             Side::Second => &self.second,
         }
-        .map_window(Model::Carried)
+        .map_models(Model::Carried, Box::as_ref)
     }
 
     fn complete_fd(&self, slot: &Slot) -> bool {
@@ -80,7 +85,10 @@ impl UsacFrame {
         let slots = (0..self.elements.len())
             .map(|index| {
                 let core = ctx.core(index);
-                let save = |side| core.history(side).map_window(|model| model.carry());
+                let save = |side| {
+                    core.history(side)
+                        .map_models(|model| model.carry(), |filter| Box::new((*filter).clone()))
+                };
                 SavedSlot {
                     first: save(Side::First),
                     second: save(Side::Second),

@@ -10,7 +10,7 @@ pub(super) fn lpd(frame: &UsacFrame) -> &LpdPrefix {
     data
 }
 
-const ZERO_PAIR: u64 = 0b1111_110_110; // two escaped Q0 indices, Table 37
+pub(super) const ZERO_PAIR: u64 = 0b1111_110_110; // two escaped Q0 indices, Table 37
 
 fn acelp(w: &mut MsbBitWriter, count: usize, width: u32) {
     acelp_with_word(w, count, width, u64::MAX >> (64 - width));

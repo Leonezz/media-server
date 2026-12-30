@@ -1,6 +1,6 @@
 //! USAC LPC filter parameters in bitstream order, Tables 36, 38 and 148.
 //! Filter numbering follows the superframe boundary rather than transmission order.
-use super::{AACCodecResult, Division};
+use super::{AACCodecError, AACCodecResult, Division, LineSpectrum, LpcSpectra};
 use crate::usac_frame::{AvqIndex, avq::NumberCoding};
 use wire_codec::{BitCursor, InspectLabel, SyntaxValue, WireSchema};
 
@@ -28,6 +28,18 @@ pub enum LpcMode {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec=media_standards::ISO_23003_3_2020,syntax="Table 36",semantics="7.13.7")]
 #[wire_scope(lpc_set, doc = "Index of this filter in the superframe.")]
+#[wire_scope(line, doc = "Reconstructed line in frequency order.")]
+#[wire_computed(
+    lsf_hz,
+    semantics = "7.13.8",
+    unit = "Hz",
+    doc = "Ordered line spectral frequency in the 12.8 kHz reference domain."
+)]
+#[wire_computed(
+    previous_lpc4_missing,
+    local,
+    doc = "LPC1 interpolation requires LPC4 from the previous superframe."
+)]
 #[wire_computed(
     mode_lpc,
     doc = "Quantization mode after applying the set-specific prefix code."
@@ -96,21 +108,72 @@ impl LpcSet {
     }
 }
 
-impl LpcFilter {
-    pub(super) fn read_all(
-        b: &mut impl BitCursor,
+/// Complete, dependency-ordered parameters of one LPD superframe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LpcData {
+    filters: Vec<LpcFilter>,
+}
+
+impl LpcData {
+    /// Signalled filters in transmission order, starting with LPC4.
+    pub fn filters(&self) -> &[LpcFilter] {
+        &self.filters
+    }
+
+    /// Use the preceding LPC4 from the same channel when continuous.
+    /// A transmitted LPC0 supersedes it on a transition from FD.
+    pub fn line_spectra(&self, previous: Option<LineSpectrum>) -> LpcSpectra {
+        let mut spectra = LpcSpectra::new(previous);
+        for filter in &self.filters {
+            spectra.push(filter);
+        }
+        spectra
+    }
+
+    pub(super) fn read<C: BitCursor>(
+        b: &mut C,
         first: bool,
         divisions: [Division; 4],
-    ) -> AACCodecResult<Vec<Self>> {
+        previous: Option<&LpcFilter>,
+    ) -> AACCodecResult<Self> {
         use LpcSet::*;
         let order = [Lpc4, Lpc0, Lpc2, Lpc1, Lpc3];
         let mut filters = Vec::with_capacity(order.len());
+        let mut spectra =
+            C::TRACING.then(|| LpcSpectra::new(previous.and_then(LineSpectrum::absolute)));
         for set in order {
             if set.present(first, divisions) {
-                filters.push(b.scope_indexed(Self::F.lpc_set, set as u32, |b| Self::read(b, set))?);
+                filters.push(b.scope_indexed(LpcFilter::F.lpc_set, set as u32, |b| {
+                    let filter = LpcFilter::read(b, set)?;
+                    if let Some(spectra) = &mut spectra {
+                        filter.inspect_lines(b, spectra)?;
+                    }
+                    Ok::<_, AACCodecError>(filter)
+                })?);
             }
         }
-        Ok(filters)
+        Ok(Self { filters })
+    }
+}
+
+impl LpcFilter {
+    fn inspect_lines(
+        &self,
+        b: &mut impl BitCursor,
+        spectra: &mut LpcSpectra,
+    ) -> AACCodecResult<()> {
+        let f = &Self::F;
+        let Some(spectrum) = spectra.push(self) else {
+            b.computed(f.previous_lpc4_missing, || (SyntaxValue::Bool(true), None));
+            return Ok(());
+        };
+        for (i, &hz) in spectrum.hz().iter().enumerate() {
+            b.scope_indexed(f.line, i as u32, |b| {
+                b.computed(f.lsf_hz, || (SyntaxValue::Float(f64::from(hz)), None));
+                Ok::<_, AACCodecError>(())
+            })?;
+        }
+        Ok(())
     }
 
     fn read(b: &mut impl BitCursor, set: LpcSet) -> AACCodecResult<Self> {

@@ -2,6 +2,7 @@
 //! divisions. Medium and long TCX blocks span multiple divisions.
 mod innovation;
 mod lpc;
+mod lsf;
 mod pitch;
 use super::{
     AACCodecError, AACCodecResult, AvqIndex, CoreMode, FacData, SpectralWindow, UsacConfig,
@@ -11,7 +12,8 @@ use super::{
 use crate::mpeg4_configuration::usac_specific_config::FrameLength;
 use innovation::Layout;
 pub use innovation::{AcelpIndex, AcelpPulse};
-pub use lpc::{LpcFilter, LpcMode, LpcSet};
+pub use lpc::{LpcData, LpcFilter, LpcMode, LpcSet};
+pub use lsf::{LineSpectrum, LpcBoundary, LpcSpectra};
 use pitch::PitchBook;
 pub use pitch::{PitchIndex, PitchLag};
 use std::borrow::Cow;
@@ -202,7 +204,7 @@ pub enum LpdTail {
         header: TcxHeader,
     },
     Complete {
-        lpc_data: Vec<LpcFilter>,
+        lpc_data: LpcData,
         /// A transition from FD follows the LPC filters and includes a gain.
         transition: Option<FdTransition>,
     },
@@ -254,6 +256,13 @@ fn last_tcx(blocks: &[LpdBlock]) -> Option<&SpectralWindow> {
 impl LpdPrefix {
     pub fn is_complete(&self) -> bool {
         matches!(self.tail, LpdTail::Complete { .. })
+    }
+
+    pub(super) fn terminal_lpc(&self) -> Option<&LpcFilter> {
+        match &self.tail {
+            LpdTail::Complete { lpc_data, .. } => lpc_data.filters().first(),
+            LpdTail::NeedsPreviousWindow { .. } => None,
+        }
     }
 
     pub(super) fn last_model(&self) -> Option<Model<'_>> {
@@ -398,7 +407,7 @@ impl Plan {
             k += count;
         }
         let lpc_data = b.scope(f.lpc_data, |b| {
-            LpcFilter::read_all(b, self.first_lpd, self.divisions)
+            LpcData::read(b, self.first_lpd, self.divisions, previous.lpc4())
         })?;
         let transition = (self.first_lpd && self.fac_data_present)
             .then(|| {

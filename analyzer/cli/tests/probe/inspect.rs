@@ -1317,8 +1317,17 @@ fn usac_lpc_indices_and_derived_vectors_keep_separate_bit_ranges() {
         assert_eq!(row["span"]["bits"], json!([bit, bit]));
         assert_eq!(row["span"]["media_bits"], json!([at + bit, at + bit]));
     }
+    let lines: Vec<_> = rows.iter().filter(|r| r["name"] == "lsf_hz").collect();
+    assert_eq!(lines.len(), 16);
+    for (line, value) in [(0, 274.7571), (7, 2987.4412), (8, 3194.082), (15, 5846.653)] {
+        let row = lines[line];
+        assert!((row["value"].as_f64().unwrap() - value).abs() < 0.002);
+        assert_eq!(row["span"]["bits"], json!([60, 60]));
+        assert_eq!(row["span"]["media_bits"], json!([at + 60, at + 60]));
+    }
     let partial = inspect("2", 5);
     let rows = partial["data"]["rows"].as_array().unwrap();
+    assert!(!rows.iter().any(|r| r["name"] == "lsf_hz"));
     assert!(
         rows.iter()
             .any(|r| r["name"] == "code_book_index" && r["status"] == "Truncated")
