@@ -4,7 +4,7 @@ use crate::{
     errors::{H264CodecError, H264CodecResult},
     nalu::NalUnit,
     pps::Pps,
-    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc, level},
     sps_ext::SpsExt,
 };
 
@@ -202,8 +202,11 @@ pub struct AvcDecoderConfigurationRecord {
     /// SPS constraint_set0_flag through constraint_set5_flag occupy bits 7 through 2 respectively. Bits 1 and 0 are reserved as zero.
     #[wire(domain = Bitmask, hex)]
     pub profile_compatibility: u8, // u(8)
-    /// SPS level_idc. The profile indication and constraint_set3_flag in profile_compatibility distinguish Level 1b from 1.1 for code 11.
-    #[wire(values = crate::sps::LevelIdc, rename = "AVCLevelIndication")]
+    /// SPS level_idc qualified by AVCProfileIndication and constraint_set3_flag in profile_compatibility.
+    #[wire(
+        contextual_values(level::Baseline, level::BaselineSet3, level::High, level::Multiview),
+        rename = "AVCLevelIndication"
+    )]
     pub avc_level_indication: u8, // u(8)
     /// Six reserved bits preceding lengthSizeMinusOne, written as all ones (0b111111).
     #[allow(unused)]
@@ -245,6 +248,7 @@ impl AvcDecoderConfigurationRecord {
     /// SPS and PPS identifiers carried by an H.264 bitstream.
     pub const MAX_SEQUENCE_PARAMETER_SETS: usize = 31;
     pub const MAX_PICTURE_PARAMETER_SETS: usize = u8::MAX as usize;
+    const CONSTRAINT_SET3_SHIFT: u32 = 4;
 
     /// The convenience SPS belongs to the first picture's dependency chain.
     pub fn primary_sps(&self) -> Option<&Sps> {
@@ -289,7 +293,7 @@ impl AvcDecoderConfigurationRecord {
         let compat = (u8::from(sps.constraint_set0_flag) << 7)
             | (u8::from(sps.constraint_set1_flag) << 6)
             | (u8::from(sps.constraint_set2_flag) << 5)
-            | (u8::from(sps.constraint_set3_flag) << 4)
+            | (u8::from(sps.constraint_set3_flag) << Self::CONSTRAINT_SET3_SHIFT)
             | (u8::from(sps.constraint_set4_flag) << 3)
             | (u8::from(sps.constraint_set5_flag) << 2);
 
@@ -384,8 +388,68 @@ mod tests {
     use crate::nalu_type::NALUType;
 
     #[test]
+    fn profile_and_constraint_select_the_same_level_for_sps_and_avcc() {
+        use wire_codec::{
+            BitDecode, BitHit, RbspBitReader,
+            ValueStatus::{Assigned, Reserved, Unspecified},
+        };
+
+        for (profile, flags, code, expected) in [
+            (66, 0, 9, Some((Reserved, "Reserved"))),
+            (66, 0, 0, Some((Reserved, "Reserved"))),
+            (66, 0, 11, Some((Assigned, "Level 1.1"))),
+            (66, 0x10, 11, Some((Assigned, "Level 1b"))),
+            (77, 0x10, 11, Some((Assigned, "Level 1b"))),
+            (88, 0x10, 11, Some((Assigned, "Level 1b"))),
+            (88, 0x20, 11, Some((Assigned, "Level 1.1"))),
+            (100, 0, 0, Some((Reserved, "Reserved"))),
+            (100, 0, 9, Some((Assigned, "Level 1b"))),
+            (100, 0x10, 11, Some((Assigned, "Level 1.1"))),
+            (83, 0, 9, Some((Assigned, "Level 1b"))),
+            (118, 0, 0, Some((Unspecified, "Unspecified (multiview)"))),
+            (138, 0, 0, Some((Unspecified, "Unspecified (multiview)"))),
+            (139, 0, 9, Some((Assigned, "Level 1b"))),
+            (255, 0, 11, None),
+        ] {
+            let mut raw = vec![profile, flags, code];
+            if matches!(profile, 83 | 100 | 118 | 138 | 139) {
+                raw.extend([0xac, 0xf7, 0x90]); // additional 4:2:0 syntax
+            } else {
+                raw.extend([0xfb, 0xc8]);
+            }
+            let sps = Sps::inspect_slice(&raw);
+            let plain = Sps::decode_bits(&mut RbspBitReader::new(&raw)).unwrap();
+            assert_eq!(sps.parsed.unwrap().level_idc, plain.level_idc);
+            assert_eq!(plain.try_to_nalu().unwrap().body.as_ref(), &raw);
+            let data = [1, profile, flags, code, 0xff, 0xe0, 0];
+            let config = AvcDecoderConfigurationRecord::inspect_slice(&data);
+            assert_eq!(
+                config.parsed.unwrap().encode_to_bytes().unwrap().as_ref(),
+                &data
+            );
+            let plain = AvcDecoderConfigurationRecord::decode_exact(&data[..]).unwrap();
+            assert_eq!(plain.avc_level_indication, code);
+            for (tree, path, byte) in [
+                (&sps.tree, "level_idc", 2),
+                (&config.tree, "AVCLevelIndication", 3),
+            ] {
+                let node = tree.find_by_path(path).unwrap();
+                assert_eq!(node.value, SyntaxValue::UInt(code.into()));
+                assert_eq!(node.span.byte_range(), byte..byte + 1);
+                assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+                assert_eq!(
+                    node.value_info().map(|v| (v.status, v.label)),
+                    expected,
+                    "{raw:x?}"
+                );
+                assert_eq!(node.meaning.as_deref(), expected.map(|(_, label)| label));
+            }
+        }
+    }
+
+    #[test]
     fn configuration_and_sps_share_the_raw_profile_and_level_assignments() {
-        use crate::sps::{LevelIdc, ProfileIdc};
+        use crate::sps::ProfileIdc;
         use wire_codec::{InspectValues, SyntaxValue, ValueStatus};
 
         // Baseline with constraint_set3_flag and level_idc 11 indicates 1b.
@@ -396,7 +460,7 @@ mod tests {
         assert_eq!(config.parsed.unwrap().profile_compatibility, 0x10);
         for (path, sps_path, code, expected) in [
             ("AVCProfileIndication", "profile_idc", 66, "Baseline"),
-            ("AVCLevelIndication", "level_idc", 11, "Level 1.1 or 1b"),
+            ("AVCLevelIndication", "level_idc", 11, "Level 1b"),
         ] {
             let avcc = config.tree.find_by_path(path).unwrap();
             let rbsp = sps.tree.find_by_path(sps_path).unwrap();
@@ -408,29 +472,53 @@ mod tests {
                 rbsp.value_info().unwrap()
             ));
         }
-        for (table, assigned) in [
-            (
-                ProfileIdc::TABLE,
-                &[
-                    44, 66, 77, 83, 86, 88, 100, 110, 118, 122, 128, 134, 135, 138, 139, 244,
-                ][..],
-            ),
-            (
-                LevelIdc::TABLE,
-                &[
-                    9, 10, 11, 12, 13, 20, 21, 22, 30, 31, 32, 40, 41, 42, 50, 51, 52, 60, 61, 62,
-                ][..],
-            ),
+        for code in 0..=255 {
+            let profile = if matches!(
+                code,
+                44 | 66
+                    | 77
+                    | 83
+                    | 86
+                    | 88
+                    | 100
+                    | 110
+                    | 118
+                    | 122
+                    | 128
+                    | 134
+                    | 135
+                    | 138
+                    | 139
+                    | 244
+            ) {
+                ValueStatus::Assigned
+            } else {
+                ValueStatus::Reserved
+            };
+            assert_eq!(ProfileIdc::TABLE.lookup(code).unwrap().status, profile);
+        }
+        assert!(ProfileIdc::TABLE.lookup(256).is_none());
+        for (table, has_nine, multiview) in [
+            (level::Baseline::TABLE, false, false),
+            (level::BaselineSet3::TABLE, false, false),
+            (level::High::TABLE, true, false),
+            (level::Multiview::TABLE, true, true),
         ] {
             for code in 0..=255 {
-                let expected = if assigned.contains(&code) {
-                    ValueStatus::Assigned
-                } else if code == 0 && std::ptr::eq(table, LevelIdc::TABLE) {
-                    ValueStatus::Unspecified
-                } else {
-                    ValueStatus::Reserved
+                let status = match code {
+                    0 if multiview => ValueStatus::Unspecified,
+                    9 if has_nine => ValueStatus::Assigned,
+                    10..=13 | 20..=22 | 30..=32 | 40..=42 | 50..=52 | 60..=62 => {
+                        ValueStatus::Assigned
+                    }
+                    _ => ValueStatus::Reserved,
                 };
-                assert_eq!(table.lookup(code).unwrap().status, expected, "{code}");
+                assert_eq!(
+                    table.lookup(code).unwrap().status,
+                    status,
+                    "{} code {code}",
+                    table.name
+                );
             }
             assert!(table.lookup(256).is_none());
         }

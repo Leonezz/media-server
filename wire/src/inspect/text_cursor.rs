@@ -901,7 +901,9 @@ impl<'a> TextCursor<'a> for InspectTextReader<'a> {
     ) -> Result<T, E> {
         let first = self.builder.next_node_id();
         let parsed = read(self)?;
-        self.builder.select_fields_since(first, select(&parsed));
+        if first != self.builder.next_node_id() {
+            self.builder.select_fields_since(first, select(&parsed));
+        }
         Ok(parsed)
     }
 

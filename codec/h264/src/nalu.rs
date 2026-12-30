@@ -13,7 +13,7 @@ pub struct NalUnit {
     #[wire(domain = Structure)]
     pub header: NaluHeader,
     /// EBSP excluding the header. The NAL unit type selects the RBSP syntax, and slice headers use the active parameter sets.
-    #[wire(domain = Structure)]
+    #[wire(domain = Opaque)]
     pub body: Bytes,
 }
 

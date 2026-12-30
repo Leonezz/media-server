@@ -11,7 +11,7 @@ use crate::{
     nalu_type::NALUType,
     pps::Pps,
     slice::pps_sps_id,
-    sps::{Sps, chroma_format_idc::ChromaFormatIdc},
+    sps::{Sps, chroma_format_idc::ChromaFormatIdc, level},
     sps_ext::SpsExt,
 };
 
@@ -155,7 +155,11 @@ impl WireInspect for AvcDecoderConfigurationRecord {
         })?;
         let avc_profile_indication = c.u8(f.avc_profile_indication)?;
         let profile_compatibility = c.u8(f.profile_compatibility)?;
-        let avc_level_indication = c.u8(f.avc_level_indication)?;
+        let avc_level_indication = c.u8(level::field(
+            f.avc_level_indication,
+            avc_profile_indication,
+            profile_compatibility & (1 << Self::CONSTRAINT_SET3_SHIFT) != 0,
+        ))?;
 
         let (reserved_6_bits_1, length_size_minus_one) = c
             .msb_fields::<1, _, _, H264CodecError, _>(f.nalu_length_size_byte, |b| {

@@ -35,7 +35,7 @@ pub enum NalPlacement {
 )]
 #[wire_transient(
     payload,
-    domain = Structure,
+    domain = Opaque,
     doc = "Escaped NAL unit bytes (EBSP) excluding the start code and trailing zero bytes.",
     note = "Must be non-empty. Parsed by the codec-specific AVC, HEVC or VVC NAL unit grammar.",
     reference(spec = media_standards::H264_V15, clause = "7.3.1", role = syntax),

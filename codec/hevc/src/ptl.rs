@@ -4,9 +4,9 @@
 use std::{borrow::Cow, fmt, str::FromStr};
 
 use wire_codec::{
-    BitCursor, BitWrite, DelimitedFields, InspectLabel, InspectValues, MsbBitReader, MsbBitWriter,
-    RefRole, StructSchema, TextCursor, TextFieldError, TextInspect, ValueInfo, ValueKey,
-    ValueStatus, ValueTable, WireSchema,
+    BitCursor, BitWrite, ContextualField, DelimitedFields, FieldSpec, InspectLabel, InspectValues,
+    MsbBitReader, MsbBitWriter, RefRole, StructSchema, TextCursor, TextFieldError, TextInspect,
+    ValueInfo, ValueKey, ValueStatus, ValueTable, WireSchema,
 };
 
 use crate::errors::{HevcCodecError, HevcCodecResult};
@@ -674,8 +674,9 @@ pub struct HevcProfileTierLevel {
     /// 1-bit tier indicator (0 = Main tier / L, 1 = High tier / H) selecting the applicable level limits.
     #[wire(values = HevcTier)]
     pub general_tier_flag: HevcTier,
-    /// Five-bit profile code in profile space zero. Compatibility and constraint flags further qualify profile conformance.
-    #[wire(values = HevcProfileIdc)]
+    /// Five-bit code in general_profile_space. Only space zero assigns profiles in this edition.
+    /// Compatibility and constraint flags further qualify profile conformance.
+    #[wire(contextual_values = HevcProfileIdc)]
     pub general_profile_idc: HevcProfileIdc,
     /// Profile compatibility mask with bit 31 minus j set for profile j. The HEVC codec string reverses the bit order before hexadecimal encoding.
     #[wire(domain = Bitmask, hex)]
@@ -719,6 +720,21 @@ impl HevcProfileTierLevel {
     }
 }
 
+// The RBSP (including each sub-layer) and hvcC share the same packed byte.
+pub(crate) fn decode_profile_header(
+    b: &mut impl BitCursor,
+    space: FieldSpec,
+    tier: FieldSpec,
+    idc: ContextualField,
+) -> HevcCodecResult<(HevcProfileSpace, HevcTier, HevcProfileIdc)> {
+    let space = b.try_map_bits(space, 2, |v| HevcProfileSpace::try_from_u8(v as u8))?;
+    let tier = b.try_map_bit(tier, |v| Ok::<_, HevcCodecError>(HevcTier::from_bool(v)))?;
+    let idc = b.try_map_bits(idc.when(space.defines_profile_idc()), 5, |v| {
+        HevcProfileIdc::try_from_u8(v as u8)
+    })?;
+    Ok((space, tier, idc))
+}
+
 /// Conditional profile in profile_tier_level(). The level is independently optional.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.3")]
@@ -729,8 +745,8 @@ pub struct HevcSubLayerProfile {
     /// Tier flag selecting Main or High limits for the sub-layer level.
     #[wire(values = HevcTier)]
     pub sub_layer_tier_flag: HevcTier,
-    /// Five-bit sub-layer profile code in profile space zero, qualified by the corresponding compatibility and constraint flags.
-    #[wire(values = HevcProfileIdc)]
+    /// Five-bit code in sub_layer_profile_space, qualified by this layer's compatibility and constraint flags.
+    #[wire(contextual_values = HevcProfileIdc)]
     pub sub_layer_profile_idc: HevcProfileIdc,
     /// Bit 31 minus j indicates that the sub-layer representation conforms to profile j in profile space zero.
     #[wire(domain = Bitmask, hex)]
@@ -743,15 +759,20 @@ pub struct HevcSubLayerProfile {
 
 impl HevcSubLayerProfile {
     // General and temporal profiles share one bit layout, with different field names.
-    fn decode(b: &mut impl BitCursor, fields: [wire_codec::FieldSpec; 5]) -> HevcCodecResult<Self> {
-        let [space, tier, idc, compatibility, constraints] = fields;
+    fn decode(
+        b: &mut impl BitCursor,
+        space: FieldSpec,
+        tier: FieldSpec,
+        idc: ContextualField,
+        compatibility: FieldSpec,
+        constraints: FieldSpec,
+    ) -> HevcCodecResult<Self> {
+        let (sub_layer_profile_space, sub_layer_tier_flag, sub_layer_profile_idc) =
+            decode_profile_header(b, space, tier, idc)?;
         Ok(Self {
-            sub_layer_profile_space: b
-                .try_map_bits(space, 2, |v| HevcProfileSpace::try_from_u8(v as u8))?,
-            sub_layer_tier_flag: b
-                .try_map_bit(tier, |v| Ok::<_, HevcCodecError>(HevcTier::from_bool(v)))?,
-            sub_layer_profile_idc: b
-                .try_map_bits(idc, 5, |v| HevcProfileIdc::try_from_u8(v as u8))?,
+            sub_layer_profile_space,
+            sub_layer_tier_flag,
+            sub_layer_profile_idc,
             sub_layer_profile_compatibility_flags: b.u32_bits(compatibility, 32)?,
             sub_layer_constraint_flags: b.try_map_bits(
                 constraints,
@@ -867,13 +888,11 @@ impl HevcRbspProfileTierLevel {
         let g = HevcProfileTierLevel::F;
         let profile = HevcSubLayerProfile::decode(
             b,
-            [
-                g.general_profile_space,
-                g.general_tier_flag,
-                g.general_profile_idc,
-                g.general_profile_compatibility_flags,
-                g.general_constraint_indicator_flags,
-            ],
+            g.general_profile_space,
+            g.general_tier_flag,
+            g.general_profile_idc,
+            g.general_profile_compatibility_flags,
+            g.general_constraint_indicator_flags,
         )?;
         let general = HevcProfileTierLevel {
             general_profile_space: profile.sub_layer_profile_space,
@@ -922,13 +941,11 @@ impl HevcRbspProfileTierLevel {
                     .then(|| {
                         HevcSubLayerProfile::decode(
                             r,
-                            [
-                                p.sub_layer_profile_space,
-                                p.sub_layer_tier_flag,
-                                p.sub_layer_profile_idc,
-                                p.sub_layer_profile_compatibility_flags,
-                                p.sub_layer_constraint_flags,
-                            ],
+                            p.sub_layer_profile_space,
+                            p.sub_layer_tier_flag,
+                            p.sub_layer_profile_idc,
+                            p.sub_layer_profile_compatibility_flags,
+                            p.sub_layer_constraint_flags,
                         )
                     })
                     .transpose()?;
@@ -1046,8 +1063,11 @@ impl TextInspect for HevcProfileTierLevel {
                     Ok::<_, TextFieldError>((u64::from(space.as_u8()), space))
                 })?;
             }
-            let general_profile_idc =
-                c.map_decimal_byte(f.general_profile_idc, idc, HevcProfileIdc::try_from_u8)?;
+            let general_profile_idc = c.map_decimal_byte(
+                f.general_profile_idc.when(space.defines_profile_idc()),
+                idc,
+                HevcProfileIdc::try_from_u8,
+            )?;
             let compat = parts.required(c);
             let field = f.general_profile_compatibility_flags;
             let general_profile_compatibility_flags = c.try_map_uint_str(field, compat, |s| {
@@ -1208,6 +1228,47 @@ mod tests {
     }
 
     #[test]
+    fn profile_idc_uses_each_layers_own_profile_space() {
+        use wire_codec::{SyntaxTree, SyntaxValue};
+
+        let check = |tree: &SyntaxTree, path: &str, general: bool| {
+            let node = tree.find_by_path(path).unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(14));
+            assert_eq!(node.span.effective_bits, 5);
+            assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+            let expected = general.then(|| HevcProfileIdc::TABLE.lookup(14).unwrap());
+            assert_eq!(node.value_info(), expected);
+            assert_eq!(node.meaning.as_deref(), expected.map(|entry| entry.label));
+        };
+        for (header, sub_header) in [(0x4e, 0x0e), (0x0e, 0x8e), (0xce, 0x4e)] {
+            let mut bytes = PTL.to_vec();
+            bytes[0] = header;
+            bytes[14] = sub_header;
+            let report = inspect(&bytes);
+            let ptl = report.parsed.unwrap();
+            let size = std::num::NonZeroU32::new(64).unwrap();
+            let mut sps = HevcSps::minimal_main(size, size, ptl.general);
+            sps.profile_tier_level = ptl.clone();
+            let vps = HevcVps {
+                profile_tier_level: ptl,
+                ..Default::default()
+            };
+            let sps_report = HevcSps::inspect_bytes(sps.to_nalu().encode_to_bytes().unwrap());
+            let vps_report = HevcVps::inspect_bytes(vps.to_nalu().encode_to_bytes().unwrap());
+            assert_eq!(sps_report.parsed.unwrap(), sps);
+            assert_eq!(vps_report.parsed.unwrap(), vps);
+            for tree in [&report.tree, &sps_report.tree, &vps_report.tree] {
+                check(tree, "general_profile_idc", header == 0x0e);
+                check(
+                    tree,
+                    "sub_layer_ptl[0].sub_layer_profile_idc",
+                    sub_header == 0x0e,
+                );
+            }
+        }
+    }
+
+    #[test]
     fn profile_and_level_assignments_cover_their_complete_wire_widths() {
         for idc in 0..32 {
             let profile = HevcProfileIdc::from_5bits(idc);
@@ -1296,6 +1357,25 @@ mod tests {
                     table.lookup(code).unwrap()
                 ));
             }
+        }
+        for text in [
+            "hvc1.A14.4000.L120.B0",
+            "hev1.B14.4000.L120.B0",
+            "C14.4000.L120.B0",
+        ] {
+            let report = HevcProfileTierLevel::inspect_text(text);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(parsed, text.parse().unwrap());
+            assert_eq!(parsed.profile_name(), "Reserved profile space");
+            let node = report.tree.find_by_path("general_profile_idc").unwrap();
+            assert_eq!(&text[node.span.byte_range()], "14");
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(node.value, SyntaxValue::UInt(14));
+            assert!(node.value_info().is_none());
+            assert!(node.meaning.is_none());
         }
         let report = HevcProfileTierLevel::inspect_text("hvc1.12.0.L189");
         let parsed = report.parsed.unwrap();

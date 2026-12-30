@@ -947,7 +947,7 @@ mod flv_evidence {
 fn physical_bit_hit_and_two_local_paths_refer_to_the_same_field() {
     let hit = report(&["inspect", TRAIN, "--offset", "0x2E7BEB", "--bit", "1"]);
     let node = &hit["data"]["rows"][0];
-    assert_eq!(node["path"], "slice_header.slice_type");
+    assert_eq!(node["path"], "body.slice_header.slice_type");
     assert_eq!(node["type"], "uint");
     assert_eq!(node["value"], 6);
     assert_eq!(node["span"]["effective_bits"], 5);
@@ -964,7 +964,15 @@ fn physical_bit_hit_and_two_local_paths_refer_to_the_same_field() {
     ])["data"]["rows"]
         .clone();
     assert_eq!(rows.as_array().unwrap().len(), 2);
-    assert_eq!(rows[0]["span"]["media_bits"], rows[1]["span"]["media_bits"]);
+    for row in rows.as_array().unwrap() {
+        assert!(
+            row["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("body.slice_header.slice_type")
+        );
+        assert_eq!(row["span"]["media_bits"], node["span"]["media_bits"]);
+    }
     assert_ne!(rows[0]["span"]["bits"], rows[1]["span"]["bits"]);
     let relative = report(&[
         "inspect", TRAIN, "--record", "453", "--layer", "unit", "--byte", "1", "--bit", "1",

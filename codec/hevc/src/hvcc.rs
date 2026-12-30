@@ -15,10 +15,7 @@ use crate::{
     errors::{HevcCodecError, HevcCodecResult},
     nalu::{HevcLayerId, HevcNalUnit, HevcNaluType},
     params::{HevcBitDepth, HevcChromaFormatIdc, HevcSps},
-    ptl::{
-        HevcConstraintFlags, HevcLevel, HevcProfileIdc, HevcProfileSpace, HevcProfileTierLevel,
-        HevcTier,
-    },
+    ptl::{HevcConstraintFlags, HevcLevel, HevcProfileTierLevel, decode_profile_header},
     slice::HevcParameterSets,
 };
 
@@ -744,16 +741,12 @@ impl WireInspect for HevcDecoderConfigurationRecord {
         let profile_tier_level = c.scope(f.profile_tier_level, |pc| {
             let (general_profile_space, general_tier_flag, general_profile_idc) =
                 pc.msb_fields::<1, _, _, HevcCodecError, _>(f.general_profile_flags, |b| {
-                    let space = b.try_map_bits(ptl_f.general_profile_space, 2, |v| {
-                        Ok::<_, HevcCodecError>(HevcProfileSpace::from_2bits(v as u8))
-                    })?;
-                    let tier = b.try_map_bit(ptl_f.general_tier_flag, |bit| {
-                        Ok::<_, HevcCodecError>(HevcTier::from_bool(bit))
-                    })?;
-                    let idc = b.try_map_bits(ptl_f.general_profile_idc, 5, |v| {
-                        Ok::<_, HevcCodecError>(HevcProfileIdc::from_5bits(v as u8))
-                    })?;
-                    Ok((space, tier, idc))
+                    decode_profile_header(
+                        b,
+                        ptl_f.general_profile_space,
+                        ptl_f.general_tier_flag,
+                        ptl_f.general_profile_idc,
+                    )
                 })?;
             let general_profile_compatibility_flags =
                 pc.u32_be(ptl_f.general_profile_compatibility_flags)?;
@@ -924,6 +917,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::ptl::{HevcProfileIdc, HevcProfileSpace, HevcTier};
 
     // Main, level 4, one nested layer and no arrays. The sample prefix width is four bytes.
     const HEADER: [u8; 23] = [
@@ -981,6 +975,35 @@ mod tests {
         ] {
             let node = report.tree.find_by_path(path).unwrap();
             assert!(std::ptr::eq(node.value_info().unwrap(), entry.unwrap()));
+        }
+    }
+
+    #[test]
+    fn configuration_keeps_nonzero_profile_spaces_unresolved() {
+        for header in [0x4e, 0x8e, 0xce] {
+            let mut data = HEADER;
+            data[1] = header;
+            let report = HevcDecoderConfigurationRecord::inspect_slice(&data);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(
+                parsed,
+                HevcDecoderConfigurationRecord::decode_exact(&data[..]).unwrap()
+            );
+            assert_eq!(
+                parsed.profile_tier_level.profile_name(),
+                "Reserved profile space"
+            );
+            assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), &data);
+            let node = report.tree.find_by_path("general_profile_idc").unwrap();
+            assert_eq!(node.value, wire_codec::SyntaxValue::UInt(14));
+            assert_eq!(node.span.start, BitPos::new(1, 3));
+            assert_eq!(node.span.effective_bits, 5);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            assert!(node.value_info().is_none());
+            assert!(node.meaning.is_none());
         }
     }
 

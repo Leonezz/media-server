@@ -1093,23 +1093,41 @@ pub fn check_ebsp_len(bytes: usize) -> WireCodecResult<()> {
     Ok(())
 }
 
-fn trailing_bits(c: &mut Bits<'_>, alignment: u32) -> WireCodecResult<()> {
+/// At a known RBSP end, consume a complete stop bit and its alignment only.
+/// A prefix-tolerant reader leaves any other suffix available for inspection.
+pub fn read_optional_rbsp_trailing_bits(c: &mut impl RbspBitCursor) -> WireCodecResult<()> {
+    const MAX_TRAILING_BITS: usize = u8::BITS as usize;
+    let bits = c.available_bits_up_to(MAX_TRAILING_BITS + 1);
+    if (1..=MAX_TRAILING_BITS).contains(&bits) && c.has_rbsp_stop_bit() && !c.more_rbsp_data() {
+        read_rbsp_trailing_bits(c, bits as u32 - 1)?;
+    }
+    Ok(())
+}
+
+fn read_rbsp_trailing_bits(c: &mut impl BitCursor, alignment: u32) -> WireCodecResult<()> {
     let f = Trailing::F;
     c.scope(Trailing::SCHEMA.root, |c| {
         c.try_map_bit(f.rbsp_stop_one_bit, |v| {
             v.then_some(())
                 .ok_or(WireCodecError::InvalidData("expected rbsp_stop_one_bit"))
         })?;
-        c.try_map_bits(f.rbsp_alignment_zero_bit, alignment, |v| {
-            (v == 0)
-                .then_some(())
-                .ok_or(WireCodecError::InvalidData("nonzero RBSP alignment bits"))
-        })
-    })?;
+        if alignment != 0 {
+            c.try_map_bits(f.rbsp_alignment_zero_bit, alignment, |v| {
+                (v == 0)
+                    .then_some(())
+                    .ok_or(WireCodecError::InvalidData("nonzero RBSP alignment bits"))
+            })?;
+        }
+        Ok(())
+    })
+}
+
+fn trailing_bits(c: &mut Bits<'_>, alignment: u32) -> WireCodecResult<()> {
+    read_rbsp_trailing_bits(c, alignment)?;
     // Annex-B trailing_zero_8bits are outside the RBSP stop/alignment syntax.
     if c.has_bits(8) {
         c.byte_field(
-            f.trailing_zero_8bits,
+            Trailing::F.trailing_zero_8bits,
             |source| {
                 while source.has_bits(8) {
                     if source.read_bits(8)? != 0 {
@@ -1419,6 +1437,24 @@ mod tests {
             assert!(field.value_info().is_none());
             assert_eq!(report.tree.diagnostics[0].node_id, field.id);
             assert_eq!(report.tree.diagnostics[0].span, field.span);
+        }
+    }
+
+    #[test]
+    fn optional_rbsp_end_consumes_only_a_stop_bit_followed_by_zeroes() {
+        for width in 1..=8 {
+            for suffix in 0..(1u16 << width) {
+                let mut cursor = OwnedRbspBitReader::new([suffix as u8]);
+                cursor.read_bits(8 - width).unwrap();
+                read_optional_rbsp_trailing_bits(&mut cursor).unwrap();
+                let consumed = suffix == 1 << (width - 1);
+                let expected = if consumed { 0 } else { width as usize };
+                assert_eq!(
+                    cursor.available_bits_up_to(9),
+                    expected,
+                    "{width} bits, {suffix:#x}"
+                );
+            }
         }
     }
 
@@ -1916,6 +1952,11 @@ mod tests {
         // Annex B framing cites both AVC and HEVC byte-stream clauses.
         let annexb = AnnexB::inspect_slice_with(&[0, 0, 0, 1, 0x09, 0xf0, 0], 4..6);
         assert!(annexb.parsed.is_ok());
+        let payload = node(&annexb.tree, "payload");
+        assert_eq!(payload.span.byte_range(), 4..6);
+        assert!(annexb.tree.coverage_map().is_opaque(payload.id));
+        assert_eq!(annexb.tree.coverage().opaque_ranges, 1);
+        assert!(annexb.tree.is_partial());
         let sc_refs: Vec<_> = node(&annexb.tree, "start_code")
             .semantics()
             .refs()

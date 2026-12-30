@@ -138,7 +138,10 @@ impl Sps {
             }
             Ok(v)
         })?;
-        let level_idc = cursor.bits(f.level_idc, 8)? as u8;
+        let level_idc = cursor.u8_bits(
+            super::level::field(f.level_idc, profile_idc, constraint_set3_flag),
+            8,
+        )?;
         let seq_parameter_set_id = ue_u8(cursor, f.seq_parameter_set_id)?;
         let profile_idc_related = if matches!(
             profile_idc,
@@ -233,7 +236,11 @@ impl WireInspect for Sps {
 
     fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self, Self::Error> {
         let rem = cursor.remaining();
-        cursor.rbsp_bits(Self::F.rbsp, rem, Self::decode_bits_cursor)
+        cursor.rbsp_bits(Self::F.rbsp, rem, |c| {
+            let sps = Self::decode_bits_cursor(c)?;
+            codec_h26x::read_optional_rbsp_trailing_bits(c)?;
+            Ok(sps)
+        })
     }
 }
 

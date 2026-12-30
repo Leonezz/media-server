@@ -108,80 +108,144 @@ impl InspectValues for ProfileIdc {
     };
 }
 
-pub(crate) struct LevelIdc;
-impl InspectValues for LevelIdc {
-    const TABLE: &'static ValueTable = {
-        const fn level(code: u64, label: &'static str) -> ValueInfo {
-            ValueInfo {
-                key: ValueKey::Exact(code),
-                label,
-                status: ValueStatus::Assigned,
-                summary: None,
-                refs: &[],
-            }
-        }
+// Both SPS and avcC select a level table from the immediately preceding profile
+// and constraint flags. Only the assignments of 0, 9 and 11 differ.
+pub(crate) mod level {
+    use wire_codec::{ContextualField, FieldSpec};
 
-        static TABLE: ValueTable = ValueTable::new(
-            "h264.level_idc",
-            &[
-                H264_V15.reference(RefRole::ValueTable, Some("Table A-1")),
-                H264_V15.reference(RefRole::Semantics, Some("A.3.1")),
-                H264_V15.reference(RefRole::Semantics, Some("A.3.2")),
-            ],
-            &[
-                ValueInfo {
-                    key: ValueKey::Exact(0),
-                    label: "Unspecified (multiview)",
-                    status: ValueStatus::Unspecified,
-                    summary: Some(
-                        "For multiview signalling under Annex G or H, the level for all output views is unspecified. Reserved in Annex A.",
-                    ),
-                    refs: &[
-                        H264_V15.reference(RefRole::Semantics, Some("G.10.2.1")),
-                        H264_V15.reference(RefRole::Semantics, Some("H.10.2.1")),
-                    ],
-                },
-                reserved(1, 8),
-                ValueInfo {
-                    summary: Some(
-                        "Level 1b for profiles using the level indication of A.3.2 or the corresponding extension rules.",
-                    ),
-                    ..level(9, "Level 1b")
-                },
-                level(10, "Level 1"),
-                ValueInfo {
-                    summary: Some(
-                        "Level 1b when profile_idc is 66, 77 or 88 and constraint_set3_flag is set. Otherwise Level 1.1.",
-                    ),
-                    ..level(11, "Level 1.1 or 1b")
-                },
-                level(12, "Level 1.2"),
-                level(13, "Level 1.3"),
-                reserved(14, 19),
-                level(20, "Level 2"),
-                level(21, "Level 2.1"),
-                level(22, "Level 2.2"),
-                reserved(23, 29),
-                level(30, "Level 3"),
-                level(31, "Level 3.1"),
-                level(32, "Level 3.2"),
-                reserved(33, 39),
-                level(40, "Level 4"),
-                level(41, "Level 4.1"),
-                level(42, "Level 4.2"),
-                reserved(43, 49),
-                level(50, "Level 5"),
-                level(51, "Level 5.1"),
-                level(52, "Level 5.2"),
-                reserved(53, 59),
-                level(60, "Level 6"),
-                level(61, "Level 6.1"),
-                level(62, "Level 6.2"),
-                reserved(63, 255),
-            ],
-        );
-        &TABLE
+    use super::{
+        H264_V15, InspectValues, RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable, profile,
+        reserved,
     };
+
+    const fn level(code: u64, label: &'static str) -> ValueInfo {
+        ValueInfo {
+            key: ValueKey::Exact(code),
+            label,
+            status: ValueStatus::Assigned,
+            summary: None,
+            refs: &[],
+        }
+    }
+
+    macro_rules! level_table {
+        ($kind:ident, $name:literal, [$($clause:literal),+], $zero:expr, $nine:expr, $eleven:literal) => {
+            pub(crate) struct $kind;
+            impl InspectValues for $kind {
+                const TABLE: &'static ValueTable = {
+                    static TABLE: ValueTable = ValueTable::new(
+                        $name,
+                        &[
+                            H264_V15.reference(RefRole::ValueTable, Some("Table A-1")),
+                            $(H264_V15.reference(RefRole::Semantics, Some($clause)),)+
+                        ],
+                        &[
+                            $zero,
+                            reserved(1, 8),
+                            $nine,
+                            level(10, "Level 1"),
+                            level(11, $eleven),
+                            level(12, "Level 1.2"),
+                            level(13, "Level 1.3"),
+                            reserved(14, 19),
+                            level(20, "Level 2"),
+                            level(21, "Level 2.1"),
+                            level(22, "Level 2.2"),
+                            reserved(23, 29),
+                            level(30, "Level 3"),
+                            level(31, "Level 3.1"),
+                            level(32, "Level 3.2"),
+                            reserved(33, 39),
+                            level(40, "Level 4"),
+                            level(41, "Level 4.1"),
+                            level(42, "Level 4.2"),
+                            reserved(43, 49),
+                            level(50, "Level 5"),
+                            level(51, "Level 5.1"),
+                            level(52, "Level 5.2"),
+                            reserved(53, 59),
+                            level(60, "Level 6"),
+                            level(61, "Level 6.1"),
+                            level(62, "Level 6.2"),
+                            reserved(63, 255),
+                        ],
+                    );
+                    &TABLE
+                };
+            }
+        };
+    }
+
+    const UNSPECIFIED: ValueInfo = ValueInfo {
+        key: ValueKey::Exact(0),
+        label: "Unspecified (multiview)",
+        status: ValueStatus::Unspecified,
+        summary: Some("The level for all views being target output views is unspecified."),
+        refs: &[],
+    };
+    level_table!(
+        Baseline,
+        "h264.level_idc.baseline",
+        ["A.3.1"],
+        reserved(0, 0),
+        reserved(9, 9),
+        "Level 1.1"
+    );
+    level_table!(
+        BaselineSet3,
+        "h264.level_idc.baseline_set3",
+        ["A.3.1"],
+        reserved(0, 0),
+        reserved(9, 9),
+        "Level 1b"
+    );
+    level_table!(
+        High,
+        "h264.level_idc.high",
+        ["A.3.2", "F.10.2.1"],
+        reserved(0, 0),
+        level(9, "Level 1b"),
+        "Level 1.1"
+    );
+    level_table!(
+        Multiview,
+        "h264.level_idc.multiview",
+        ["G.10.2.1", "H.10.2.1", "I.10.2.1"],
+        UNSPECIFIED,
+        level(9, "Level 1b"),
+        "Level 1.1"
+    );
+
+    pub(crate) fn field(
+        field: ContextualField<4>,
+        profile_idc: u8,
+        constraint_set3: bool,
+    ) -> FieldSpec {
+        let [baseline, baseline_set3, high, multiview] = field.variants();
+        match profile_idc {
+            profile::BASELINE | profile::MAIN | profile::EXTENDED => {
+                if constraint_set3 {
+                    baseline_set3
+                } else {
+                    baseline
+                }
+            }
+            profile::CAVLC_444_INTRA
+            | profile::HIGH
+            | profile::HIGH_10
+            | profile::HIGH_422
+            | profile::HIGH_444_PREDICTIVE
+            | profile::SCALABLE_BASELINE
+            | profile::SCALABLE_HIGH => high,
+            profile::MULTIVIEW_HIGH
+            | profile::STEREO_HIGH
+            | profile::MFC_HIGH
+            | profile::MFC_DEPTH_HIGH
+            | profile::MULTIVIEW_DEPTH_HIGH
+            | profile::ENHANCED_MULTIVIEW_DEPTH_HIGH => multiview,
+            _ => field.unresolved(),
+        }
+    }
 }
 
 wire_codec::value_table! {
@@ -293,8 +357,13 @@ pub struct Sps {
     /// Two bits reserved as zero between constraint_set5_flag and level_idc.
     #[wire(domain = Reserved)]
     pub reserved_zero_2bits: u8, // u(2), equal to 0
-    /// Level code. For code 11, profile_idc and constraint_set3_flag distinguish Level 1b from Level 1.1.
-    #[wire(values = LevelIdc)]
+    /// Level indication qualified by profile_idc and constraint_set3_flag.
+    #[wire(contextual_values(
+        level::Baseline,
+        level::BaselineSet3,
+        level::High,
+        level::Multiview
+    ))]
     pub level_idc: u8, // u(8)
     /// Identifier of this sequence parameter set (0 to 31), referenced by picture parameter sets.
     #[wire(domain = Identifier)]

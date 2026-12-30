@@ -1092,13 +1092,13 @@ fn avcc_only_applies_in_band_parameters_to_subsequent_nalus() {
     assert!(
         report
             .tree
-            .find_by_path("entry[0].nalu.slice_header.frame_num")
+            .find_by_path("entry[0].nalu.body.slice_header.frame_num")
             .is_none()
     );
     assert!(
         report
             .tree
-            .find_by_path("entry[3].nalu.slice_header.slice_qp_delta")
+            .find_by_path("entry[3].nalu.body.slice_header.slice_qp_delta")
             .is_some()
     );
     assert!(sets.pictures.is_empty());
@@ -1131,7 +1131,7 @@ fn avcc_committed_picture_keeps_its_pps_for_all_slices() {
     assert_eq!(report.parsed.unwrap(), parsed);
     assert!(report.tree.diagnostics.is_empty());
     let qp = |tree: &wire_codec::SyntaxTree, index| {
-        tree.find_by_path(&format!("entry[{index}].nalu.slice_header.slice_qp_y"))
+        tree.find_by_path(&format!("entry[{index}].nalu.body.slice_header.slice_qp_y"))
             .unwrap()
             .value
             .clone()

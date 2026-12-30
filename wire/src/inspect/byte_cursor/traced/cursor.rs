@@ -20,6 +20,19 @@ use super::{BitExtent, ByteCursor, InspectByteReader};
 impl ByteCursor for InspectByteReader {
     const TRACING: bool = true;
 
+    fn select_fields<T, E>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        select: impl FnOnce(&T) -> &'static [(FieldSpec, FieldSpec)],
+    ) -> Result<T, E> {
+        let first = self.builder.next_node_id();
+        let parsed = read(self)?;
+        if first != self.builder.next_node_id() {
+            self.builder.select_fields_since(first, select(&parsed));
+        }
+        Ok(parsed)
+    }
+
     type Sub = InspectByteReader;
     type MsbArray<const N: usize> = InspectBitReader<OwnedMsbBitReader<[u8; N]>>;
     type LsbArray<const N: usize> = InspectBitReader<OwnedLsbBitReader<[u8; N]>>;
