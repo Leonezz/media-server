@@ -54,7 +54,8 @@ pub(in crate::access) struct Evidence {
     depth_minus8: u8,
     chroma: u8,
     ctu: u8,
-    required: level::Required,
+    shape: level::Shape,
+    hrd: level::Hrd,
     partition: Option<codec_h26x::VvcLevelIdc>,
     multilayer: bool,
     dependent: bool,
@@ -84,7 +85,8 @@ impl Evidence {
     }
 
     pub(super) fn with_level(mut self, required: level::Required) -> Self {
-        self.required = required;
+        self.shape = required.shape;
+        self.hrd = required.hrd;
         self
     }
 
@@ -148,7 +150,8 @@ impl Evidence {
             depth_minus8: self.depth_minus8.max(other.depth_minus8),
             chroma: self.chroma.max(other.chroma),
             ctu: self.ctu.max(other.ctu),
-            required: self.required.union(other.required),
+            shape: self.shape.union(other.shape),
+            hrd: self.hrd.union(other.hrd),
             partition: self.partition.max(other.partition),
             multilayer: self.multilayer || other.multilayer,
             dependent: self.dependent || other.dependent,
@@ -174,8 +177,10 @@ impl Evidence {
                 && (!self.multilayer || c.multilayer)
                 && (!self.aps || !constraints.no_aps)
                 && (self.enabled & super::INTER == 0 || !constraints.intra_only)
-                && c.level
-                    .covers(self.required.union(level::Required::grid(self.partition)))
+                && c.level.covers(
+                    self.shape.union(level::Shape::grid(self.partition)),
+                    self.hrd,
+                )
                 && self.count.violation(c.picture_limit).is_none()
                 && constraints.violation.is_none()
                 && constraints
@@ -624,17 +629,17 @@ impl DciProfiles {
             let mut facts = facts;
             if scope.is_some_and(|mask| mask.count_ones() > 1) {
                 // A.4.1 replaces the SPS bounds with this OLS's VPS
-                // geometry and DPB. A layer's actual PPS still applies.
+                // geometry, DPB and HRD. The actual PPS still applies.
                 let (new_grid, spare) =
                     picture
                         .grids
                         .observe(h, first_tiles, facts.partition.take());
                 room = room.min(spare);
-                facts.required = if complete && (new_vcl || new_grid) {
+                facts = facts.with_level(if complete && (new_vcl || new_grid) {
                     ols.check_levels(index, &self.vcl, &picture.grids)?
                 } else {
                     level::Required::default()
-                };
+                });
             }
             if picture.limit != PictureLimit::Unlimited {
                 let witnessed = self.history.observe(picture, ols, index, h, immediate);
@@ -684,7 +689,7 @@ mod tests {
 
     #[test]
     fn no_dci_retains_only_incomparable_requirements() {
-        assert!(size_of::<Evidence>() <= 24);
+        assert!(size_of::<Evidence>() <= 32);
         let mut earlier = Earlier::default();
         for _ in 0..(HISTORY * 4) {
             for tools in [1, 2, 3, 1, 2] {

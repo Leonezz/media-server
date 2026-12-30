@@ -4,7 +4,8 @@ use super::{MAX_TEMPORAL_ID, ProfileMode, VvcPictureParameters, VvcSequenceHeade
 use crate::{
     VvcCodecError, VvcCodecResult, VvcNaluHeader, VvcProfileTierLevel,
     access::{
-        VvcDpbParameters, VvcGeneralTimingHrd, VvcHrdSublayer, VvcVideoParameters, layers,
+        VvcCpbSchedule, VvcDpbParameters, VvcGeneralTimingHrd, VvcHrdSublayer, VvcVideoParameters,
+        layers,
         pps::{MAX_SLICES, MAX_TILE_COLS, MAX_TILES},
     },
 };
@@ -180,12 +181,12 @@ fn minimum(accepts: impl Fn(Limits) -> bool) -> Option<VvcLevelIdc> {
 /// larger picture and another layer's longer DPB could cause a false
 /// conflict. Still-picture alternatives do not test DPB capacity.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub(in crate::access) struct Required {
+pub(super) struct Shape {
     layout: Option<VvcLevelIdc>,
     video: Option<VvcLevelIdc>,
 }
 
-impl Required {
+impl Shape {
     pub(super) fn grid(layout: Option<VvcLevelIdc>) -> Self {
         Self {
             layout,
@@ -201,11 +202,62 @@ impl Required {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::access) struct Required {
+    pub(super) shape: Shape,
+    pub(super) hrd: Hrd,
+}
+
+// Table A.4 gives a 10:11 VCL:NAL factor ratio for *both* the
+// rate and size of every profile, including the High tier multiplier.
+// Round the observed minima up to these units. All finite bounds are
+// exact multiples, and even the largest rate ceiling in these units
+// (2 * 800 * 1_600_000) is below u32::MAX, so saturation still fails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Hrd {
+    rate: u32,
+    size: u32,
+}
+
+const VCL_UNIT: u64 = 10;
+const NAL_UNIT: u64 = 11;
+
+impl Hrd {
+    fn units(value: u64, divisor: u64) -> u32 {
+        value.div_ceil(divisor).try_into().unwrap_or(u32::MAX)
+    }
+
+    fn limits(ptl: &VvcProfileTierLevel, level: VvcLevelIdc) -> Option<Self> {
+        let bounds = ptl.hrd_bounds(level).ok()?;
+        let vcl = bounds.vcl;
+        let nal = bounds.nal;
+        debug_assert_eq!(
+            vcl.bit_rate.map(|n| n * NAL_UNIT),
+            nal.bit_rate.map(|n| n * VCL_UNIT)
+        );
+        debug_assert_eq!(vcl.cpb_size_bits * NAL_UNIT, nal.cpb_size_bits * VCL_UNIT);
+        Some(Self {
+            rate: vcl.bit_rate.map_or(u32::MAX, |n| Self::units(n, VCL_UNIT)),
+            size: Self::units(vcl.cpb_size_bits, VCL_UNIT),
+        })
+    }
+
+    pub(super) fn union(self, other: Self) -> Self {
+        Self {
+            rate: self.rate.max(other.rate),
+            size: self.size.max(other.size),
+        }
+    }
+}
+
 pub(super) enum Capability {
     Unknown,
     InvalidTier,
-    Still(VvcLevelIdc),
-    Video(VvcLevelIdc),
+    Known {
+        level: VvcLevelIdc,
+        mode: ProfileMode,
+        hrd: Hrd,
+    },
 }
 
 impl Capability {
@@ -218,21 +270,25 @@ impl Capability {
         };
         if invalid_tier(level, ptl.general_tier_flag) {
             Self::InvalidTier
-        } else if mode == ProfileMode::Still {
-            Self::Still(level)
+        } else if let Some(hrd) = Hrd::limits(ptl, level) {
+            Self::Known { level, mode, hrd }
         } else {
-            Self::Video(level)
+            Self::Unknown
         }
     }
 
     // §7.4.3.1 requires a complete PTL alternative for this OLS.
     // Compare witnessed requirements, not two advertised maxima.
-    pub(super) fn covers(&self, required: Required) -> bool {
+    pub(super) fn covers(&self, shape: Shape, required: Hrd) -> bool {
         match *self {
             Self::Unknown => true,
             Self::InvalidTier => false,
-            Self::Still(level) => required.layout <= Some(level),
-            Self::Video(level) => required.layout.max(required.video) <= Some(level),
+            Self::Known { level, mode, hrd } => {
+                shape.layout <= Some(level)
+                    && (mode == ProfileMode::Still || shape.video <= Some(level))
+                    && required.rate <= hrd.rate
+                    && required.size <= hrd.size
+            }
         }
     }
 }
@@ -287,8 +343,8 @@ impl Geometry {
         dpb.is_some_and(|d| d.dpb_max_dec_pic_buffering_minus1 >= limits.dpb_size(self.area))
     }
 
-    fn required(self, dpb: Option<&VvcDpbParameters>) -> Required {
-        Required {
+    fn required(self, dpb: Option<&VvcDpbParameters>) -> Shape {
+        Shape {
             layout: minimum(|limits| self.dimensions(limits).is_none()),
             video: minimum(|limits| {
                 self.dimensions(limits).is_none() && !self.exceeds_dpb(limits, dpb)
@@ -321,50 +377,60 @@ impl Geometry {
 // §C.1 steps 4 and 6 select the applicable OLS and test both AU
 // and (when signalled) DU operation. No clock or in-band BP is needed
 // to check the signalled schedule extrema.
-fn hrd_issue(
-    ptl: &VvcProfileTierLevel,
-    level: VvcLevelIdc,
-    general: &VvcGeneralTimingHrd,
-    row: &VvcHrdSublayer,
-) -> Option<Issue> {
-    // No finite bounds for level 15.5 or unassigned profiles.
-    let limits = ptl.hrd_bounds(level).ok()?;
-    for (schedules, bounds, rate, size) in [
-        (
-            &row.vcl_schedules,
-            limits.vcl,
-            Issue::VclRate,
-            Issue::VclCpb,
-        ),
-        (
-            &row.nal_schedules,
-            limits.nal,
-            Issue::NalRate,
-            Issue::NalCpb,
-        ),
-    ] {
-        let (Some(first), Some(last)) = (schedules.first(), schedules.last()) else {
-            continue;
-        };
+#[derive(Default)]
+struct Schedules {
+    vcl: [Hrd; 2],
+    nal: [Hrd; 2],
+}
+
+impl Schedules {
+    fn new(general: &VvcGeneralTimingHrd, row: &VvcHrdSublayer) -> Self {
         // §7.4.6.3 already checked increasing rates and non-increasing
         // sizes. §A.4.1 f/g and §A.4.2 e/f each require at least one
         // qualifying index. They need not be the same schedule.
-        for (low_rate, small_cpb) in [
-            (first.au_limits(general), last.au_limits(general)),
-            (first.du_limits(general), last.du_limits(general)),
-        ] {
-            if small_cpb.is_some_and(|(_, n)| n > bounds.cpb_size_bits) {
-                return Some(size);
-            }
-            if low_rate
-                .zip(bounds.bit_rate)
-                .is_some_and(|((n, _), max)| n > max)
-            {
-                return Some(rate);
-            }
+        let extrema = |schedules: &[VvcCpbSchedule], unit| {
+            let (Some(first), Some(last)) = (schedules.first(), schedules.last()) else {
+                return [Hrd::default(); 2];
+            };
+            [
+                (first.au_limits(general), last.au_limits(general)),
+                (first.du_limits(general), last.du_limits(general)),
+            ]
+            .map(|(low_rate, small_cpb)| Hrd {
+                rate: low_rate.map_or(0, |(r, _)| Hrd::units(r, unit)),
+                size: small_cpb.map_or(0, |(_, s)| Hrd::units(s, unit)),
+            })
+        };
+        Self {
+            vcl: extrema(&row.vcl_schedules, VCL_UNIT),
+            nal: extrema(&row.nal_schedules, NAL_UNIT),
         }
     }
-    None
+
+    fn required(&self) -> Hrd {
+        self.vcl[0]
+            .union(self.vcl[1])
+            .union(self.nal[0])
+            .union(self.nal[1])
+    }
+
+    fn issue(&self, ptl: &VvcProfileTierLevel, level: VvcLevelIdc) -> Option<Issue> {
+        let limits = Hrd::limits(ptl, level)?;
+        for (rows, rate, size) in [
+            (self.vcl, Issue::VclRate, Issue::VclCpb),
+            (self.nal, Issue::NalRate, Issue::NalCpb),
+        ] {
+            for row in rows {
+                if row.size > limits.size {
+                    return Some(size);
+                }
+                if row.rate > limits.rate {
+                    return Some(rate);
+                }
+            }
+        }
+        None
+    }
 }
 
 const TIDS: usize = MAX_TEMPORAL_ID as usize + 1;
@@ -372,7 +438,8 @@ const TIDS: usize = MAX_TEMPORAL_ID as usize + 1;
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct SingleLayer {
     by_tid: [Option<Issue>; TIDS],
-    required: [Required; TIDS],
+    shape: [Shape; TIDS],
+    hrd: [Hrd; TIDS],
     general: [Option<Issue>; TIDS],
     max_tid: u8,
     has_vps: bool,
@@ -396,18 +463,21 @@ impl SingleLayer {
         );
         for tid in 0..=result.max_tid {
             let dpb = s.dpb_for_tid(tid);
-            result.required[usize::from(tid)] = size.required(dpb);
+            let schedules = s.timing_hrd.as_ref().and_then(|hrd| {
+                let row = VvcHrdSublayer::for_tid(&hrd.sublayers, result.max_tid, tid)?;
+                Some(Schedules::new(&hrd.general, row))
+            });
+            result.shape[usize::from(tid)] = size.required(dpb);
+            if let Some(schedules) = &schedules {
+                result.hrd[usize::from(tid)] = schedules.required();
+            }
             let Some((ptl, mode)) = known else {
                 continue;
             };
             let check = |code: u8| {
                 let level = ceiling(code, ptl.general_tier_flag)?;
                 size.check(level, ptl.general_tier_flag, mode, dpb, partition)
-                    .or_else(|| {
-                        let hrd = s.timing_hrd.as_ref()?;
-                        let row = VvcHrdSublayer::for_tid(&hrd.sublayers, result.max_tid, tid)?;
-                        hrd_issue(ptl, level, &hrd.general, row)
-                    })
+                    .or_else(|| schedules.as_ref()?.issue(ptl, level))
             };
             let id = ptl.level_for_sublayer(tid);
             let problem = check(id);
@@ -422,10 +492,17 @@ impl SingleLayer {
     }
 
     pub(super) fn required(&self, tid: u8) -> Required {
-        self.required
-            .get(usize::from(tid))
-            .copied()
-            .unwrap_or_default()
+        // A DCI PTL has only a general level. §C.1 tests each OP
+        // witnessed by a retained VCL at opTid, including the inferred
+        // single-layer VPS of §7.4.3.4.
+        let i = usize::from(tid);
+        if i >= TIDS {
+            return Required::default();
+        }
+        Required {
+            shape: self.shape[i],
+            hrd: self.hrd[i],
+        }
     }
 
     pub(super) fn witnessed(&self, tid: u8) -> Option<&'static str> {
@@ -523,7 +600,7 @@ impl Witness {
 /// requirements at each retained TID across the CVS.
 #[derive(Clone, Default)]
 pub(in crate::access) struct Grids {
-    by_tid: [Required; TIDS],
+    by_tid: [Shape; TIDS],
     au: AuGrid,
 }
 
@@ -565,7 +642,7 @@ impl Grids {
         let room = Limits::for_level(video.unwrap_or(VvcLevelIdc::L1))
             .map_or(u32::MAX, |l| l.slices - au.slices);
         let slot = &mut self.by_tid[usize::from(h.temporal_id())];
-        let next = slot.union(Required {
+        let next = slot.union(Shape {
             layout: level,
             video,
         });
@@ -581,7 +658,8 @@ pub(in crate::access) struct VpsLevels([Row; TIDS]);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Row {
     signalled: Option<Result<(VvcLevelIdc, ProfileMode), Issue>>,
-    required: Required,
+    shape: Shape,
+    hrd: Hrd,
 }
 
 impl VpsLevels {
@@ -610,24 +688,25 @@ impl VpsLevels {
             }
             let dpb =
                 table.and_then(|v| v.sublayers.get(if v.sublayers.len() == 1 { 0 } else { i }));
+            let schedules = hrd.and_then(|table| {
+                let row =
+                    VvcHrdSublayer::for_tid(&table.sublayers, table.vps_hrd_max_tid, i as u8)?;
+                Some(Schedules::new(video.general_timing_hrd.as_ref()?, row))
+            });
             let signalled = profile.and_then(|(_, mode)| {
                 let level = ceiling(p.level_for_sublayer(i as u8), p.general_tier_flag)?;
                 let problem = size
                     .check(level, p.general_tier_flag, mode, dpb, &Partition::default())
-                    .or_else(|| {
-                        let table = hrd?;
-                        let row = VvcHrdSublayer::for_tid(
-                            &table.sublayers,
-                            table.vps_hrd_max_tid,
-                            i as u8,
-                        )?;
-                        hrd_issue(p, level, video.general_timing_hrd.as_ref()?, row)
-                    });
+                    .or_else(|| schedules.as_ref()?.issue(p, level));
                 Some(problem.map_or(Ok((level, mode)), Err))
             });
             Row {
                 signalled,
-                required: size.required(dpb),
+                shape: size.required(dpb),
+                hrd: schedules
+                    .as_ref()
+                    .map(Schedules::required)
+                    .unwrap_or_default(),
             }
         }))
     }
@@ -641,7 +720,7 @@ impl VpsLevels {
     ) -> VvcCodecResult<Required> {
         let mut required = Required::default();
         let mut seen = 0;
-        let mut minimum = Required::default();
+        let mut minimum = Shape::default();
         for (i, keep) in ordinary.iter().enumerate() {
             let retained = (vcl.ordinary[i] & keep) | (vcl.refresh[i] & layers);
             seen |= retained;
@@ -662,7 +741,8 @@ impl VpsLevels {
                     return Err(VvcCodecError::picture(Issue::Aggregate.reason()));
                 }
             }
-            required = required.union(row.required).union(minimum);
+            required.shape = required.shape.union(row.shape).union(minimum);
+            required.hrd = required.hrd.union(row.hrd);
         }
         Ok(required)
     }

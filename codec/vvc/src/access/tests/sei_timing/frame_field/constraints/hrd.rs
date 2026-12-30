@@ -166,3 +166,182 @@ fn vps_hrd_is_checked_only_when_its_multilayer_ols_is_witnessed() {
         external_au(&units[2], &units[..8]).unwrap();
     }
 }
+
+const DCI_ERROR: &str = "no DCI profile covers all constraints of this OLS";
+
+fn main_ten(level: u8, p: &mut [u8]) {
+    p[2] = 2;
+    p[3] = level;
+}
+
+#[test]
+fn one_dci_alternative_must_cover_both_hrd_extrema_of_the_same_ols() {
+    // Main 10 L5.1 permits 44 Mbit/s and 44 Mbit, Main 12 High
+    // L4 permits 79.2 Mbit/s and 39.6 Mbit. The SPS itself permits
+    // 66 Mbit/s and 66 Mbit, so either alternative can be sufficient.
+    let pair = dci::capability(&[
+        |s| main_ten(83, s),
+        |s| {
+            s[2] = 5;
+            s[3] = 64;
+        },
+    ]);
+    for (rate, size, reason) in [
+        (44_000_000, 42_000_000, None),
+        (50_000_000, 39_600_000, None),
+        (50_000_000, 42_000_000, Some(DCI_ERROR)),
+    ] {
+        let mut units = with_nal_schedule(1, false, 86, &[(rate / 64, size / 16)]);
+        let mut late = Readers::default();
+        late.picture(&units, None);
+        units.insert(1, pair.clone());
+        check(&units, reason);
+        // An intervening CVS has different maxima. A late DCI needs
+        // a whole candidate for *each* CVS, not one for their union.
+        let other = with_nal_schedule(1, false, 86, &[(50_000_000 / 64, 39_600_000 / 16)]);
+        late.picture(&other, None);
+        let mut end = vtm()[..7].to_vec();
+        end.insert(1, pair.clone());
+        late.picture(&end, reason.map(|_| 1));
+        late.picture(&end, None);
+    }
+}
+
+#[test]
+fn dci_uses_declared_schedules_not_the_sps_level_or_one_schedule_index() {
+    const R: u64 = 13_200_000 / 64;
+    const S: u64 = 13_200_000 / 16;
+    let main = dci::capability(&[|s| main_ten(64, s)]);
+    let still = dci::capability(&[|s| {
+        s[2] = 65 << 1;
+        s[3] = 64;
+    }]);
+    for (dci, schedule, reason) in [
+        (main.clone(), vec![(R, S + 1), (R + 1, S)], None),
+        (main.clone(), vec![(R + 1, S)], Some(DCI_ERROR)),
+        (main, vec![(R, S + 1)], Some(DCI_ERROR)),
+        (still.clone(), vec![(R + 1, S)], None),
+        (still, vec![(R, S + 1)], Some(DCI_ERROR)),
+        (
+            dci::capability(&[|s| main_ten(255, s)]),
+            vec![(R + 1, S + 1)],
+            None,
+        ),
+    ] {
+        let mut units = with_nal_schedule(1, false, 67, &schedule);
+        units.insert(1, dci);
+        check(&units, reason);
+    }
+}
+
+#[test]
+fn dci_covers_vcl_du_even_when_the_nal_limits_fit() {
+    let mut units = first(DU, 10);
+    units.retain(|n| n.header().nal_unit_type != VvcNaluType::PrefixSeiNut);
+    units.insert(0, dci::capability(&[|s| main_ten(48, s)]));
+    let original = units[1].clone();
+    for (rate, size, reason) in [
+        (0x21, 0x36, None),
+        (0x25, 0x36, Some(DCI_ERROR)),
+        (0x21, 0x37, Some(DCI_ERROR)),
+    ] {
+        units[1] = edited(&original, |s| {
+            s[119] = rate;
+            s[120] = size;
+        });
+        check(&units, reason);
+    }
+}
+
+#[test]
+fn dci_covers_the_vps_schedule_only_after_the_second_layer_is_proven() {
+    let (mut units, _) = buffering::grouped_schedule();
+    units.insert(
+        2,
+        dci::capability(&[|s| {
+            s[2] = 0x22;
+            s[3] = 48;
+            s[4] |= 0x40;
+        }]),
+    );
+    let original = units[3].clone();
+    for (scale, fail) in [(13, false), (14, true)] {
+        units[3] = edited(&original, |v| {
+            let at = v.len() - 6;
+            v[at] = scale;
+        });
+        external_au(&units[3], &units[..9]).unwrap();
+        assert_eq!(physical(units.clone()).err(), fail.then_some(12));
+        assert_eq!(external_au(&units[3], &units).is_err(), fail);
+    }
+}
+
+#[test]
+fn dci_checks_only_the_hrd_rows_witnessed_by_retained_vcl() {
+    use wire_codec::{BitRead, RbspBitReader};
+
+    // Start with rates()'s two-sublayer L3.1 version of the VTM SPS.
+    // Keep the clocks but add one NAL schedule per row. Both fit L3.1.
+    let sps = rates([true, true]);
+    let mut b = RbspBitReader::new(sps.payload().as_ref());
+    let mut w = MsbBitWriter::new();
+    for _ in 0..(880 + 8 + 1 + 64) {
+        w.write_bit(b.read_bit().unwrap());
+    }
+    assert_eq!(b.read_bits(7).unwrap(), 0b0011111);
+    w.write_bits(12, 0x800).unwrap();
+    w.write_ue(0).unwrap();
+    w.write_bit(true); // sps_sublayer_cpb_params_present_flag
+    for rate in [6_400_000, 7_040_000] {
+        w.write_bit(true);
+        w.write_ue(0).unwrap();
+        w.write_ue(rate / 64 - 1).unwrap();
+        w.write_ue(0).unwrap();
+        w.write_bit(false);
+    }
+    w.write_bits(3, 0).unwrap();
+    w.write_rbsp_trailing_bits();
+    let mut source = vtm();
+    source[1] = VvcNalUnit::try_new(sps.header(), w.into_ebsp_bytes()).unwrap();
+    source.insert(1, dci::capability(&[|s| main_ten(48, s)]));
+    let mut readers = Readers::default();
+    readers.picture(&source[..8], None);
+    readers.picture(&source[8..11], None);
+    let last = source[11..]
+        .iter()
+        .map(|n| {
+            VvcNalUnit::try_new(
+                VvcNaluHeader {
+                    nuh_temporal_id_plus1: VvcTemporalIdPlus1::TID1,
+                    ..n.header()
+                },
+                n.payload().clone(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    readers.picture(&last, Some(first_vcl(&last)));
+}
+
+#[test]
+fn dci_hrd_extrema_above_u32_units_cannot_wrap_into_any_finite_tier() {
+    // L6.3 High Main 16 4:4:4 Intra has the greatest finite
+    // A.4 NAL rate and size factors. The SPS itself uses L15.5.
+    let max = dci::capability(&[|s| {
+        s[2] = (43 << 1) | 1;
+        s[3] = 105;
+    }]);
+    const R: u64 = 2 * 8_800 * 1_600_000 / 64;
+    const S: u64 = 8_800 * 1_600_000 / 16;
+    for (r, s, reason) in [
+        (R, S, None),
+        (R + 1, S, Some(DCI_ERROR)),
+        (R, S + 1, Some(DCI_ERROR)),
+        ((11 << 32) / 64, 1, Some(DCI_ERROR)),
+        (1, (11 << 32) / 16, Some(DCI_ERROR)),
+    ] {
+        let mut units = with_nal_schedule(1, false, 255, &[(r, s)]);
+        units.insert(1, max.clone());
+        check(&units, reason);
+    }
+}
