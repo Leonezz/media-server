@@ -28,7 +28,7 @@ impl Layout {
             nal: general.general_nal_hrd_params_present_flag,
             vcl: general.general_vcl_hrd_params_present_flag,
             du: general.tick_divisor_minus2.is_some(),
-            schedules: row.nal_schedules.len().max(row.vcl_schedules.len()),
+            schedules: row.schedule_count(),
         }
     }
 

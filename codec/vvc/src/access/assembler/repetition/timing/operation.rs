@@ -442,8 +442,9 @@ impl<'a> BpPictures<'a> {
 }
 
 impl TimingOls {
-    pub(in crate::access) fn general_hrd(&self) -> Option<&VvcGeneralTimingHrd> {
-        self.hrd.as_ref().map(|hrd| &hrd.general)
+    pub(in crate::access) fn hrd_signal(&self) -> Option<(&VvcGeneralTimingHrd, usize)> {
+        let h = self.hrd.as_ref()?;
+        Some((&h.general, h.tables[0].sublayers[0].schedule_count()))
     }
 
     pub(in crate::access) fn has_low_delay_hrd(&self) -> bool {

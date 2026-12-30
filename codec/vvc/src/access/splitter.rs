@@ -8,7 +8,7 @@ use super::{
         PictureTargets, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit, check_after_ph,
         check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
-    config::{ParameterSets, ProfileUpdates, Slot, same_vps_content},
+    config::{BitstreamHrd, ParameterSets, ProfileUpdates, Slot, same_vps_content},
     constraints::{
         BoundConstraints, Constraints,
         dci::{DciProfiles, Evidence},
@@ -868,7 +868,7 @@ pub struct VvcAccessUnitSplitter<T> {
     graph: Option<LayerGraph>,
     // §7.4.6.1 makes this signal common across all VPSs and SPSs. Keep
     // positive evidence from the parameter sets we have actually bound.
-    same_timing: bool,
+    hrd: BitstreamHrd,
     order: [LayerOrder; VvcLayerId::MAX_ASSIGNED as usize + 1],
     previous: Option<Picture>,
     // An AUD or OPI proves that the preceding AU ended before the
@@ -891,7 +891,7 @@ impl<T> Default for VvcAccessUnitSplitter<T> {
             pictures: None,
             syntax: [const { None }; 1 << SPS_VPS_ID_BITS],
             graph: None,
-            same_timing: false,
+            hrd: BitstreamHrd::default(),
             order: [LayerOrder::default(); VvcLayerId::MAX_ASSIGNED as usize + 1],
             previous: None,
             delimited_after: None,
@@ -1098,7 +1098,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 check_after_ph(kind)?;
             }
             if matches!(kind, VpsNut | SpsNut | PpsNut) {
-                self.sets.insert(&nal)?;
+                self.sets.insert_signalled(&nal, &mut self.hrd)?;
                 if let VvcSyntax::Sps(s) = nal.syntax() {
                     self.syntax[usize::from(s.sps_seq_parameter_set_id)] = None;
                 }
@@ -1316,7 +1316,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 let params = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
                     vps.payload().clone(),
                 ))?;
-                self.same_timing |= params.common_picture_timing();
+                self.hrd.include(params.hrd_signal())?;
                 let bindings = (0..=params.additional_layers.len())
                     .map(|i| params.layer_binding(params.layer_id(i).expect("known layer")))
                     .collect::<VvcCodecResult<Vec<_>>>()?;
@@ -1350,7 +1350,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 let sequence = VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(
                     sps.payload().clone(),
                 ))?;
-                self.same_timing |= sequence.common_picture_timing();
+                self.hrd.include(sequence.hrd_signal())?;
                 slot.insert(SpsSyntax {
                     constraints: BoundConstraints::new(&sequence, None),
                     order: OrderSyntax::new(&sequence),
@@ -1473,7 +1473,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                 vps,
                 layer,
                 max_tid: prefix.sps_max_sublayers_minus1,
-                same_timing: self.same_timing,
+                same_timing: self.hrd.common_picture_timing(),
             },
             bound.timing.clone(),
             MaskPicture::new(pps_nal, pps, prefix, bound.timing.bit_depth),

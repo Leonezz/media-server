@@ -70,10 +70,17 @@ fn vcl_ceilings_are_independent_of_the_nal_transport_schedule() {
         assert_eq!(limits.max_bit_rate(), 13_200_000);
         check(&units, reason);
     }
-    let bad = units[0].clone();
-    units[0] = original;
-    units.insert(1, edited(&bad, |s| s[0] |= 0x10));
-    check(&units, None); // spare SPS
+    // The spare's general timing must still match, but its lower level
+    // cannot constrain a picture that never activates it.
+    units[0] = original.clone();
+    units.insert(
+        1,
+        edited(&original, |s| {
+            s[0] |= 0x10;
+            s[3] = 16;
+        }),
+    );
+    check(&units, None);
 }
 
 // NAL HRD only, both scales zero. Pairs are in whole units of
@@ -139,6 +146,22 @@ fn independent_minima_and_profile_specific_factors() {
         &with_nal_schedule(2, true, 64, &[(2 * HIGH / 64, HIGH / 16 + 1)]),
         Some(NAL_SIZE),
     );
+}
+
+#[test]
+fn unselected_vps_and_sps_must_signal_the_same_general_hrd() {
+    let (source, _) = buffering::grouped_schedule();
+    let sps = with_timing(&vtm()[1], 1, 25, &[0x31]);
+    // Equal nominal clocks, but only the VPS signals both HRD tables.
+    let mut reader = VvcAccessUnitAssembler::default();
+    reader.push(source[2].clone(), 0).unwrap();
+    assert!(matches!(
+        reader.push(sps.clone(), 1),
+        Err(VvcCodecError::InvalidPicture {
+            reason: "inconsistent general HRD parameters in bitstream"
+        })
+    ));
+    assert_eq!(physical(vec![source[2].clone(), sps]).err(), Some(1));
 }
 
 #[test]

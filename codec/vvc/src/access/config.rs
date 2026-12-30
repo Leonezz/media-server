@@ -2,8 +2,8 @@
 use std::{fmt, mem::size_of, sync::Arc};
 
 use super::{
-    VvcAdaptationParameters, VvcApsData, VvcPictureParameters, VvcSequenceHeader,
-    VvcVideoParameters, layers::LayerRules, operating_point::OperatingPoints,
+    VvcAdaptationParameters, VvcApsData, VvcGeneralTimingHrd, VvcPictureParameters,
+    VvcSequenceHeader, VvcVideoParameters, layers::LayerRules, operating_point::OperatingPoints,
 };
 use crate::{
     VvcApsType, VvcChromaFormat, VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit,
@@ -129,6 +129,59 @@ impl ProfileUpdates {
     }
 }
 
+// §7.4.6.1 compares the general syntax across the entire bitstream,
+// including parameter sets never selected by a picture. The CPB count
+// is encoded here but represented by each enabled table's length.
+// Per-OLS schedules and sublayer timing need not be identical.
+#[derive(Clone, Default)]
+pub(super) struct BitstreamHrd(Option<(VvcGeneralTimingHrd, usize)>);
+
+impl BitstreamHrd {
+    pub(super) fn from_config(config: &VvcConfig) -> Self {
+        Self(
+            config
+                .hrd_signal()
+                .map(|(syntax, count)| (syntax.clone(), count)),
+        )
+    }
+
+    pub(super) fn common_picture_timing(&self) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|(g, _)| g.general_same_pic_timing_in_all_ols_flag)
+            == Some(true)
+    }
+
+    pub(super) fn include(
+        &mut self,
+        signal: Option<(&VvcGeneralTimingHrd, usize)>,
+    ) -> VvcCodecResult<()> {
+        if let Some((general, count)) = signal {
+            let (old, len) = self.0.get_or_insert_with(|| (general.clone(), count));
+            if old != general || *len != count {
+                return Err(VvcCodecError::picture(
+                    "inconsistent general HRD parameters in bitstream",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VvcSequenceHeader {
+    pub(super) fn hrd_signal(&self) -> Option<(&VvcGeneralTimingHrd, usize)> {
+        let h = self.timing_hrd.as_ref()?;
+        Some((&h.general, h.sublayers[0].schedule_count()))
+    }
+}
+
+impl VvcVideoParameters {
+    pub(super) fn hrd_signal(&self) -> Option<(&VvcGeneralTimingHrd, usize)> {
+        let g = self.general_timing_hrd.as_ref()?;
+        Some((g, self.timing_parameters[0].sublayers[0].schedule_count()))
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ParameterSets {
     slots: Vec<(Slot, VvcNalUnit)>,
@@ -163,6 +216,36 @@ impl ParameterSets {
 
     pub(super) fn contains(&self, slot: Slot) -> bool {
         self.slots.iter().any(|(key, _)| *key == slot)
+    }
+
+    pub(super) fn insert_signalled(
+        &mut self,
+        nal: &VvcNalUnit,
+        hrd: &mut BitstreamHrd,
+    ) -> VvcCodecResult<()> {
+        self.insert(nal)?;
+        // The active sets have already been checked. External snapshots
+        // remain provisional until activation or actual in-band receipt.
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|c| c.sps() == nal || c.vps() == Some(nal))
+        {
+            return Ok(());
+        }
+        match nal.syntax() {
+            VvcSyntax::Vps(_) => hrd.include(
+                VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
+                    nal.payload().clone(),
+                ))?
+                .hrd_signal(),
+            ),
+            VvcSyntax::Sps(_) => hrd.include(
+                VvcSequenceHeader::decode_wire(&mut ByteReader::from_bytes(nal.payload().clone()))?
+                    .hrd_signal(),
+            ),
+            _ => Ok(()),
+        }
     }
 
     pub(super) fn insert(&mut self, nal: &VvcNalUnit) -> VvcCodecResult<()> {
@@ -470,8 +553,8 @@ impl VvcConfig {
             let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
                 vps.payload().clone(),
             ))?;
-            if let (Some(v), Some(s)) = (&video.general_timing_hrd, &sequence.timing_hrd)
-                && *v != s.general
+            if let (Some(v), Some(s)) = (video.hrd_signal(), sequence.hrd_signal())
+                && v != s
             {
                 return Err(VvcCodecError::picture(
                     "conflicting VPS and SPS general HRD parameters",

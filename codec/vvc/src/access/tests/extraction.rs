@@ -1503,6 +1503,90 @@ fn sei_composition_preserves_common_pt_when_the_full_stream_has_other_layers() {
 }
 
 #[test]
+fn general_hrd_is_bitstream_wide_even_for_an_inactive_sps() {
+    let first = sps_with_common_pt(true);
+    let original = &vtm()[1];
+    let readers = || {
+        let mut assemble = VvcAccessUnitAssembler::default();
+        let mut split = VvcAccessUnitSplitter::default();
+        for (i, nal) in first.iter().chain(&first[..1]).enumerate() {
+            assert_eq!(assemble.push(nal.clone(), i).unwrap().is_some(), i == 7);
+            assert_eq!(split.push(nal.clone(), i).unwrap().is_some(), i == 7);
+        }
+        (assemble, split)
+    };
+    // §7.4.6.1 includes the CPB count but not individual schedules.
+    let different_rate = with_timing(original, 1001, 30000, &[0xa0, 0x0e, 0xa1]);
+    let two_schedules = with_timing(original, 1001, 30000, &[0xa0, 0x05, 0xd1, 0x42]);
+    for (sps, count) in [(&different_rate, 1), (&two_schedules, 2)] {
+        let hrd = VvcSequenceHeader::inspect_bytes(sps.payload().clone())
+            .parsed
+            .unwrap()
+            .timing_hrd
+            .unwrap();
+        assert_eq!(hrd.sublayers[0].nal_schedules.len(), count);
+    }
+    for sps in [&first[1], original, &different_rate] {
+        let (mut single, mut physical) = readers();
+        single.push(sps.clone(), 8).unwrap();
+        physical.push(sps.clone(), 8).unwrap();
+    }
+    for sps in [
+        sps_with_common_pt(false)[1].clone(),
+        with_timing(original, 2002, 60000, &[0xa0, 0x0f, 0x84]),
+        two_schedules,
+    ] {
+        // Neither activation nor a second picture header is required.
+        for other in [sps.clone(), edited(&sps, |p| p[0] |= 0x10)] {
+            let (mut single, mut physical) = readers();
+            let mut at = None;
+            assert!(single.push(other.clone(), 8).is_err());
+            assert!(
+                physical
+                    .push_tracked(other, 8, |&i| at = Some(i), Err, |_| {})
+                    .is_err()
+            );
+            assert_eq!(at, Some(8));
+            // Failure resets both readers, including the bitstream-wide check.
+            single.push(sps.clone(), 9).unwrap();
+            physical.push(sps.clone(), 9).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_parameter_snapshot_establishes_general_hrd_only_when_activated() {
+    const CONFLICT: &str = "inconsistent general HRD parameters in bitstream";
+    let timed = sps_with_common_pt(true);
+    let changed = sps_with_common_pt(false);
+    let mut reader = VvcAccessUnitAssembler::try_with_parameter_sets(&timed[1..5]).unwrap();
+    for (i, nal) in changed.iter().enumerate() {
+        reader.push(nal.clone(), i).unwrap();
+    }
+    reader.finish().unwrap().unwrap();
+
+    let config = VvcAccessUnit::try_new(None, timed.clone())
+        .unwrap()
+        .config()
+        .clone();
+    let mut reader = VvcAccessUnitAssembler::with_config(config);
+    assert!(matches!(
+        reader.push(changed[1].clone(), 0),
+        Err(VvcCodecError::InvalidPicture { reason: CONFLICT })
+    ));
+
+    let mut reader = VvcAccessUnitAssembler::try_with_parameter_sets(&timed[1..5]).unwrap();
+    for i in [0, 5, 6] {
+        reader.push(timed[i].clone(), i).unwrap();
+    }
+    assert!(reader.push(changed[0].clone(), 7).unwrap().is_some());
+    assert!(matches!(
+        reader.push(changed[1].clone(), 8),
+        Err(VvcCodecError::InvalidPicture { reason: CONFLICT })
+    ));
+}
+
+#[test]
 fn sei_composition_honours_bitstream_timing_across_cvs_and_resets_on_failure() {
     let mut second = vtm()[..7].to_vec();
     second.insert(5, checked_prefix(vec![0, 1, 0x59, 1, 1, 0x51]));

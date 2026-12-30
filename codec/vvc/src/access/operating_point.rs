@@ -1,8 +1,6 @@
 //! H.266 V4 §§7.4.3.2–4 and 8.1.1. An OLS index is neither a VPS
 //! layer index nor a nuh_layer_id.
-use super::{
-    VvcConfig, VvcGeneralTimingHrd, VvcSequenceHeader, VvcVideoParameters, assembler::TimingOls,
-};
+use super::{VvcConfig, VvcGeneralTimingHrd, VvcVideoParameters, assembler::TimingOls};
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluType, VvcSyntax,
     params::MAX_TEMPORAL_ID,
@@ -53,15 +51,6 @@ impl VvcOperatingPoint {
             ));
         }
         Ok(self)
-    }
-}
-
-impl VvcSequenceHeader {
-    pub(super) fn common_picture_timing(&self) -> bool {
-        self.timing_hrd
-            .as_ref()
-            .and_then(|hrd| hrd.general.general_same_pic_timing_in_all_ols_flag)
-            == Some(true)
     }
 }
 
@@ -212,10 +201,14 @@ impl VvcConfig {
     /// H.266 §7.4.6.1. The VPS clock applies to every OLS, including
     /// an independent layer that does not repeat it in its SPS.
     pub fn general_timing_hrd(&self) -> Option<&VvcGeneralTimingHrd> {
+        self.hrd_signal().map(|(general, _)| general)
+    }
+
+    pub(super) fn hrd_signal(&self) -> Option<(&VvcGeneralTimingHrd, usize)> {
         self.operating_points()
             .timing_ols()
-            .general_hrd()
-            .or_else(|| self.sequence().timing_hrd.as_ref().map(|hrd| &hrd.general))
+            .hrd_signal()
+            .or_else(|| self.sequence().hrd_signal())
     }
 
     /// Whether any schedule in the active VPS or SPS permits low-delay

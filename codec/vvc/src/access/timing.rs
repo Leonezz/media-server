@@ -245,6 +245,10 @@ pub struct VvcHrdSublayer {
 }
 
 impl VvcHrdSublayer {
+    pub(super) fn schedule_count(&self) -> usize {
+        self.nal_schedules.len().max(self.vcl_schedules.len())
+    }
+
     pub(super) fn retained_bytes(rows: &Vec<Self>) -> usize {
         allocation(rows)
             + rows

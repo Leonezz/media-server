@@ -2,7 +2,7 @@
 //! H.266 V4 §§7.4.2.2, 7.4.2.4.3–7.4.2.4.5, 7.4.3.8 and 7.4.8.
 use super::{
     VvcConfig, VvcOperatingPoint, VvcPictureHeader, VvcSliceContext, VvcSliceHeader, VvcSliceType,
-    config::{ParameterSets, allocation, nal_bytes, same_vps_content},
+    config::{BitstreamHrd, ParameterSets, allocation, nal_bytes, same_vps_content},
     constraints::dci::DciProfiles,
     inspection::{TimingIndex, VvcTimingContext},
     operating_point::{ExternalSelection, OperatingState},
@@ -1037,7 +1037,7 @@ pub struct VvcAccessUnitAssembler<T = ()> {
     declarations: CvsDeclarations,
     inclusion: InclusionHistory,
     nesting: CvsNesting,
-    same_timing: bool,
+    hrd: BitstreamHrd,
     last: Option<VvcAssemblyPosition>,
     sequence: Sequence,
     operating: OperatingState,
@@ -1060,7 +1060,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
             declarations: CvsDeclarations::default(),
             inclusion: InclusionHistory::default(),
             nesting: CvsNesting::default(),
-            same_timing: false,
+            hrd: BitstreamHrd::default(),
             last: None,
             sequence: Sequence::Start,
             operating: OperatingState::default(),
@@ -1125,7 +1125,7 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// Seed from an out-of-band configuration or a previously committed AU.
     pub fn with_config(config: VvcConfig) -> Self {
         Self {
-            same_timing: config.common_picture_timing(),
+            hrd: BitstreamHrd::from_config(&config),
             sets: ParameterSets::from_config(config),
             ..Self::default()
         }
@@ -1302,7 +1302,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 .as_ref()
                 .map_or(1, |layout| layout.regions.len() as u16);
             // §7.4.6.1 makes signalled timing common to the bitstream.
-            self.same_timing |= picture.config.common_picture_timing();
+
             // A selected OLS may have dropped the SEI carrier layer.
             let projected = matches!(self.operating.external, ExternalSelection::Exact(_))
                 && picture.config.vps().is_some();
@@ -1319,7 +1319,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                         start && refresh,
                         immediate,
                     )],
-                    self.same_timing,
+                    self.hrd.common_picture_timing(),
                     picture.config.operating_points().timing_ols(),
                 )
                 .with_buffering(
@@ -1615,7 +1615,7 @@ impl<T> VvcAccessUnitAssembler<T> {
             _ => (),
         }
         if kind.is_parameter_set() {
-            self.sets.insert(&nal)?;
+            self.sets.insert_signalled(&nal, &mut self.hrd)?;
         }
         self.units.push((nal, source));
         if !self.layered && matches!(kind, PrefixSeiNut | SuffixSeiNut) {
@@ -1671,6 +1671,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                 prefix.ph_pic_parameter_set_id,
                 self.layered.then_some(h.nuh_layer_id),
             )?;
+            self.hrd.include(config.hrd_signal())?;
             let mixed = config.picture().prefix.pps_mixed_nalu_types_in_pic_flag;
             config.validate_picture_nal(h)?;
             if !self.layered {
