@@ -66,13 +66,9 @@ enum Time {
     /// A 33-bit DTS extended against the same reference for every PID.
     /// Defer the media clock commit until all earlier pictures are known.
     Queued(i128),
-    Preroll,
-    Present {
-        pts_ns: u64,
-        dts_ns: u64,
-        pts_ticks_rel: i128,
-        dts_ticks_rel: i128,
-    },
+    /// Single PID: the wrap anchor was advanced at the AUD. Pairing
+    /// renditions can still move the origin before this AU is released.
+    Absolute { dts: i128, pts: i128 },
 }
 
 impl Time {
@@ -80,17 +76,8 @@ impl Time {
         let Some(pts) = header.pts else {
             return Ok(Self::Missing);
         };
-        let Some((dts, pts, dts_ns, pts_ns)) = clock.unwrap_pts_dts_opt(pts, header.dts)? else {
-            return Ok(Self::Preroll);
-        };
-        let origin = clock.origin_ticks().unwrap_or(dts);
-
-        Ok(Self::Present {
-            pts_ns,
-            dts_ns,
-            pts_ticks_rel: pts - origin,
-            dts_ticks_rel: dts - origin,
-        })
+        let (dts, pts) = clock.unwrap_video_ticks(pts, header.dts)?;
+        Ok(Self::Absolute { dts, pts })
     }
 }
 
@@ -443,11 +430,11 @@ impl Elementary {
             // Single PID: media time was already resolved at the AUD.
             // Compare the wire timestamp around the selected PCR, never
             // the relative nanoseconds (which may include preroll).
-            Time::Present { .. } => {
+            Time::Absolute { .. } => {
                 let h = &self.pending.pes[0].source.header;
                 Some(extend_near(h.dts.or(h.pts)?.get(), pcr?))
             }
-            Time::Preroll | Time::Missing => None,
+            Time::Missing => None,
         }?;
         Some((dts, Head::Pending(self.pending.bytes.len())))
     }
@@ -833,9 +820,11 @@ impl VvcStream {
             } else if !e.pending.bytes.is_empty() {
                 match e.pending.time {
                     // Only a single-PID program resolves time at begin().
-                    Time::Present { dts_ns, .. } => return Some(dts_ns),
+                    Time::Absolute { dts, pts } => {
+                        return Some(clock.video_time_ns(dts, pts).ok()??.0);
+                    }
                     Time::Queued(_) => &e.pending.pes[0].source.header,
-                    Time::Missing | Time::Preroll => return None,
+                    Time::Missing => return None,
                 }
             } else if let Some(pes) = active_pes.get(&e.pid().get()) {
                 // §2.4.3.7 timestamps the first AU starting in this PES,
@@ -851,10 +840,9 @@ impl VvcStream {
                 continue;
             };
             let mut projection = clock;
-            let Time::Present { dts_ns, .. } = Time::from_header(header, &mut projection).ok()?
-            else {
-                return None;
-            };
+            let (_, _, dts_ns, _) = projection
+                .unwrap_pts_dts_opt(header.pts?, header.dts)
+                .ok()??;
             earliest = Some(earliest.map_or(dts_ns, |t| t.min(dts_ns)));
         }
         earliest
@@ -1070,7 +1058,7 @@ impl VvcStream {
                     Time::Missing => return false,
                     Time::Queued(dts) => dts,
                     // Only a single-PID stream resolves time immediately.
-                    Time::Preroll | Time::Present { .. } => 0,
+                    Time::Absolute { .. } => 0,
                 };
                 (
                     dts,
@@ -1383,32 +1371,28 @@ impl VvcStream {
             Time::Queued(_) => Time::from_header(&raw.pes[0].source.header, out.clock)?,
             other => other,
         };
-        let (pts_ns, dts_ns, pts_ticks_rel, dts_ticks_rel) = match time {
-            Time::Missing => {
-                return Err(self.elements[index]
-                    .unsupported("no timestamp for the start of this access unit"));
-            }
-            Time::Queued(_) => unreachable!("queued timestamp was resolved in decoding order"),
-            Time::Preroll => {
-                self.pes_clock = Default::default();
-                return Ok(None);
-            }
-            Time::Present {
-                pts_ns,
-                dts_ns,
-                pts_ticks_rel,
-                dts_ticks_rel,
-            } => (pts_ns, dts_ns, pts_ticks_rel, dts_ticks_rel),
+        let Time::Absolute { dts, pts } = time else {
+            return Err(
+                self.elements[index].unsupported("no timestamp for the start of this access unit")
+            );
         };
+        let Some((dts_ns, pts_ns)) = out.clock.video_time_ns(dts, pts)? else {
+            self.pes_clock = Default::default();
+            return Ok(None);
+        };
+        let origin = out.clock.origin_ticks().expect("unwrapped AU time");
+        let relative = |value: i128| {
+            u64::try_from((value - origin).max(0)).map_err(|_| Error::TimestampOutOfRange)
+        };
+        let pts_ticks_rel = relative(pts)?;
+        let dts_ticks_rel = relative(dts)?;
+        let header = &raw.pes[0].source.header;
+        let pts = header
+            .pts
+            .expect("present AU time comes from the first PES");
         self.pes_clock
-            .check(&unit, dts_ticks_rel, pts_ticks_rel)
+            .check(&unit, header.dts.unwrap_or(pts), pts)
             .map_err(|reason| self.elements[index].unsupported(reason))?;
-        // Keep signed preroll above for the HRD comparison. Public
-        // timestamps share the demuxer's non-negative timeline.
-        let relative =
-            |value: i128| u64::try_from(value.max(0)).map_err(|_| Error::TimestampOutOfRange);
-        let pts_ticks_rel = relative(pts_ticks_rel)?;
-        let dts_ticks_rel = relative(dts_ticks_rel)?;
         let after_discontinuity = std::mem::take(&mut self.recovering);
         let pes_header_ref = raw
             .pes

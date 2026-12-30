@@ -1120,6 +1120,112 @@ fn a_second_bp_cannot_reset_away_a_contradictory_increment() {
 }
 
 #[test]
+fn pes_clock_survives_pairing_the_output_with_an_earlier_rendition() {
+    for split in [false, true] {
+        let raw = timed_vvc(split, false);
+        let mut video = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+            strict_eof: true,
+            ..Default::default()
+        });
+        let mut audio = MpegTsStreamDemuxEngine::new(Default::default());
+        let mut frames = vec![];
+        let mut paired = false;
+        let (packets, tail) = raw.as_chunks::<TS_PACKET_LEN>();
+        assert!(tail.is_empty());
+        for packet in packets {
+            video.push_bytes(packet, &mut frames).unwrap();
+            if !paired && frames.iter().any(|f| matches!(f, MediaFrame::Video { .. })) {
+                let earlier = video.origin_ticks().unwrap() - 10_000;
+                audio.set_origin_ticks(earlier);
+                video.pair_timelines(&mut audio);
+                assert_eq!(video.origin_ticks(), Some(earlier));
+                if let Some(pending) = video.pending_vvc_dts_ns() {
+                    assert_eq!(pending, ticks_to_ns_u64(13_000).unwrap());
+                }
+                paired = true;
+            }
+        }
+        video.finish_eof(&mut frames).unwrap();
+        let ticks: Vec<_> = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                MediaFrame::Video { frame_info, .. } => {
+                    Some((frame_info.timestamp.dts(), frame_info.timestamp.pts()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(paired);
+        assert_eq!(ticks.len(), 6);
+        for (i, poc) in [0, 4, 2, 1, 3, 5].into_iter().enumerate() {
+            let shift = if i == 0 { 0 } else { 10_000 };
+            assert_eq!(
+                ticks[i],
+                (
+                    ticks_to_ns_u64(i as i128 * 3_000 + shift).unwrap(),
+                    ticks_to_ns_u64((poc + 4) * 3_000 + shift).unwrap()
+                ),
+                "picture {i} split={split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pes_clock_checks_a_new_buffering_period_from_another_assembler() {
+    use codec_vvc::VvcRandomAccess::{Cra, Gdr, Idr};
+    // First picture as CRA and zero-recovery GDR, POC 1. Insert
+    // two explicit empty RPLs, then realign. Stock VTM 24.0 verifies
+    // the resulting picture hashes both in isolation and after the IDR.
+    for (kind, header) in [
+        (Idr, None),
+        (
+            Cra,
+            Some([0x49, 0xc4, 4, 0x93, 0xff, 0xfe, 0xc0, 0xab, 0xe0]),
+        ),
+        (
+            Gdr,
+            Some([0x51, 0xd4, 6, 0x49, 0xff, 0xff, 0x60, 0x55, 0xf0]),
+        ),
+    ] {
+        let mut data = VTM_HRD[..612].to_vec();
+        if kind == Gdr {
+            assert_eq!(data[13], 0x40);
+            data[13] |= 0x80; // sps_gdr_enabled_flag
+        }
+        let mut mux = MpegTsMuxer::new(config()).unwrap();
+        let mut out = BytesMut::new();
+        let unit = &access_units(data.clone())[0];
+        if let Some(header) = header {
+            assert_eq!(data[330], 0x41);
+            data.splice(330..338, header);
+        }
+        mux.push_frame(&video(unit, 12_000, 0), &mut out).unwrap();
+        mux.mark_segment_boundary();
+        let next = &access_units(data)[0];
+        assert_eq!(next.random_access(), kind);
+        let before = out.clone();
+        let drift = mux
+            .push_frame(&video(next, 21_000, 9_000), &mut out)
+            .unwrap_err();
+        assert!(
+            matches!(drift, MpegTsAdapterError::UnsupportedVvc {reason,..} if reason.contains("VVC DTS")),
+            "{drift:?}"
+        );
+        assert_eq!(out, before);
+        mux.push_frame(&video(next, 15_000, 3_000), &mut out)
+            .unwrap();
+        assert_eq!(
+            demux(&out)
+                .iter()
+                .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+                .count(),
+            2
+        );
+    }
+}
+
+#[test]
 fn pes_clock_allows_rounding_each_stamp_but_not_incremental_drift() {
     let units = access_units(VTM_HRD);
     let mut mux = MpegTsMuxer::new(config()).unwrap();
@@ -1228,24 +1334,26 @@ fn check_hrd(mut mux: MpegTsMuxer) {
         rbsp.extend(30_u32.to_be_bytes());
         rbsp.extend_from_slice(schedule);
         nals[1] = VvcNalUnit::try_new(nals[1].header(), rbsp_vec_to_ebsp_bytes(rbsp)).unwrap();
-        VvcAccessUnit::try_new(None, nals).unwrap()
+        VvcAccessUnit::try_new(None, nals)
     };
     let mut out = BytesMut::new();
     // 32 768 × 512 bits/s exceeds the active Main 10 level 3.1.
     let too_fast = with_hrd(&[0x83, 0x4e, 0, 2, 0, 0, 0, 0x20, 0, 0x10]);
     assert!(matches!(
-        mux.push_frame(&announce(&too_fast), &mut out),
-        Err(MpegTsAdapterError::EncodeVideoAccessUnit(_))
+        too_fast,
+        Err(codec_vvc::VvcCodecError::InvalidPicture {
+            reason: "NAL HRD BitRate exceeds BrNalFactor * MaxBR"
+        })
     ));
     // A signalled rate of 64 bit/s cannot carry even the mandatory
     // PCR packets. low_delay_hrd_flag does not alter that rate.
-    let slow = with_hrd(&[0x80, 0x09, 0xc2]);
+    let slow = with_hrd(&[0x80, 0x09, 0xc2]).unwrap();
     assert!(matches!(
         mux.push_frame(&announce(&slow), &mut out),
         Err(MpegTsAdapterError::UnsupportedVvc { pid: BASE, .. })
     ));
     // A 256-bit CPB cannot hold the first picture.
-    let too_small = with_hrd(&[0x83, 0x4e, 0, 0x20, 2, 0x10]);
+    let too_small = with_hrd(&[0x83, 0x4e, 0, 0x20, 2, 0x10]).unwrap();
     assert!(matches!(
         mux.push_frame(&video(&too_small, 0, 0), &mut out),
         Err(MpegTsAdapterError::UnsupportedVvc {
@@ -1255,7 +1363,7 @@ fn check_hrd(mut mux: MpegTsMuxer) {
     ));
     assert!(out.is_empty());
     // 2 048 × 512 bits/s, 4 096 × 256 bits. No PTL-rate fallback.
-    let valid = with_hrd(&[0x83, 0x4e, 0, 0x20, 0, 0, 0x20, 0, 0x10]);
+    let valid = with_hrd(&[0x83, 0x4e, 0, 0x20, 0, 0, 0x20, 0, 0x10]).unwrap();
     mux.push_frame(&video(&valid, 0, 0), &mut out).unwrap();
     assert_eq!(check_clock(&out, 1_048_576, 2_700_000), 1);
     let end = packets(&out)

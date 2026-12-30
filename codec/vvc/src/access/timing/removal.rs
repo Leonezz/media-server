@@ -246,9 +246,9 @@ struct Active {
     predictor: Predictors,
 }
 
-/// Derives the AU-level timestamps of an independent layer in assembly order.
-/// Use a fresh clock at an independent start. An unbound message or a schedule
-/// requiring external arrival information returns an error without advancing.
+/// Derives the AU-level timestamps of an independent layer in delivery order.
+/// A new assembler may join with an applicable whole-AU BP. Use a fresh clock at a timeline discontinuity. Unbound messages
+/// and schedules requiring external arrival times fail without advancing.
 /// This does not simulate buffer occupancy or validate transport arrival times.
 #[derive(Clone, Default)]
 pub struct VvcHrdClock(Option<Active>);
@@ -310,7 +310,11 @@ impl VvcHrdClock {
         let (removal, top_removal, base, predictor) = if let Some(active) = active {
             // (1632) predicts each sublayer independently. A new BP can
             // change the selected Htid without breaking assembly order.
-            if !unit.follows(&active.previous)
+            // A new BP supplies this AU's timing layout even if the
+            // picture still needs an earlier decoder reference. On a
+            // continuous timeline the preceding predictor still
+            // governs this interval, including D.3.2 at the join.
+            if !(start || unit.follows(&active.previous))
                 || period.highest != active.period.highest
                 || htid != active.period.selected
                 || time_scale != active.time.time_scale
@@ -518,12 +522,28 @@ mod tests {
         // A legal six-tick interval across the second IDR.
         assert_eq!(&data[255..258], &[1, 7, 2]);
         data[257] |= 5 << 2;
+        let detached = assemble(&data, None);
         assert_eq!(&data[229..231], &[0x80, 0x24]);
         data[229..231].copy_from_slice(&[0x81, 0x64]); // delta_minus1 = 5
         let units = assemble(&data.repeat(2), None);
         let mut clock = VvcHrdClock::default();
         for unit in &units[..6] {
             clock.observe(unit).unwrap().unwrap();
+        }
+        // The new assembler has no parameter-set provenance in common
+        // with the old one. It still cannot erase the six-tick seam.
+        assert!(matches!(
+            clock.observe(&detached[0]),
+            Err(VvcCodecError::InvalidPicture {
+                reason: "BP increment disagrees with PT removal delay"
+            })
+        ));
+        let mut joined = clock.clone();
+        for (index, unit) in assemble(&data, None).iter().enumerate() {
+            assert_eq!(
+                joined.observe(unit).unwrap().unwrap().removal,
+                6 + index as u64
+            );
         }
         // Model an earlier selection at another Htid. A fresh BP can
         // supply this AU's syntax, but cannot recover the old predictor i.

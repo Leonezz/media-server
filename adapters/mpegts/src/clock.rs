@@ -39,20 +39,33 @@ pub fn ticks_to_ns_u64(rel_ticks: i128) -> MpegTsAdapterResult<u64> {
 /// Annex C clock. Keep a single origin across reordered AUs, PIDs
 /// and 33-bit wraps. Only streams with bound AU timing need state.
 #[derive(Clone, Default)]
-pub(crate) struct VvcPesClock(Option<std::sync::Arc<(VvcHrdClock, i128)>>);
+pub(crate) struct VvcPesClock(Option<std::sync::Arc<VvcTiming>>);
+
+struct VvcTiming {
+    clock: VvcHrdClock,
+    dts: Timestamp33,
+    elapsed: i128,
+}
 
 impl VvcPesClock {
     pub(crate) fn check<T>(
         &mut self,
         unit: &VvcAccessUnit<T>,
-        dts: i128,
-        pts: i128,
+        dts: Timestamp33,
+        pts: Timestamp33,
     ) -> Result<(), &'static str> {
-        let (mut clock, mut origin) = self
-            .0
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| (VvcHrdClock::default(), dts));
+        // The media origin can move when renditions pair, even while the
+        // next AU is pending. Accumulate exact PES differences on the video
+        // PID group itself, retaining the sign of the composition offset.
+        let (mut clock, mut elapsed) = self.0.as_ref().map_or_else(
+            || (VvcHrdClock::default(), 0),
+            |last| {
+                (
+                    last.clock.clone(),
+                    last.elapsed + signed_mod33_diff(dts.get(), last.dts.get()),
+                )
+            },
+        );
         let mut time = clock.observe(unit);
         // Joining a new independent sequence can change the HRD model,
         // or end a previous sequence's in-band clock altogether.
@@ -62,7 +75,7 @@ impl VvcPesClock {
             if matches!(time, Err(VvcCodecError::Unsupported { .. })) || matches!(first, Ok(None)) {
                 time = first;
                 clock = fresh;
-                origin = dts;
+                elapsed = 0;
             }
         }
         let time = match time {
@@ -83,16 +96,20 @@ impl VvcPesClock {
         // 90 kHz tick in their difference, without accumulating drift.
         let scale = i128::from(time.time_scale);
         let tick = i128::from(time.num_units_in_tick) * i128::from(TIMESCALE);
-        let agrees = |stamp: i128, delay: u64| {
-            ((stamp - origin) * scale - i128::from(delay) * tick).abs() <= scale
-        };
-        if !agrees(dts, time.removal) {
+        let agrees =
+            |stamp: i128, delay: u64| (stamp * scale - i128::from(delay) * tick).abs() <= scale;
+        if !agrees(elapsed, time.removal) {
             return Err("VVC DTS conflicts with nominal CPB removal time");
         }
-        if !agrees(pts, time.output) {
+        let output = elapsed + signed_mod33_diff(pts.get(), dts.get());
+        if !agrees(output, time.output) {
             return Err("VVC PTS conflicts with nominal DPB output time");
         }
-        self.0 = Some(std::sync::Arc::new((clock, origin)));
+        self.0 = Some(std::sync::Arc::new(VvcTiming {
+            clock,
+            dts,
+            elapsed,
+        }));
         Ok(())
     }
 }
@@ -230,6 +247,19 @@ impl TsClockUnwrapper {
         pts: Timestamp33,
         dts: Option<Timestamp33>,
     ) -> MpegTsAdapterResult<Option<(i128, i128, u64, u64)>> {
+        let (dts, pts) = self.unwrap_video_ticks(pts, dts)?;
+        Ok(self
+            .video_time_ns(dts, pts)?
+            .map(|(dn, pn)| (dts, pts, dn, pn)))
+    }
+
+    /// Commit the wrap anchor in decoding order. A caller waiting for
+    /// an AU delimiter may need to project these ticks in a later epoch.
+    pub(crate) fn unwrap_video_ticks(
+        &mut self,
+        pts: Timestamp33,
+        dts: Option<Timestamp33>,
+    ) -> MpegTsAdapterResult<(i128, i128)> {
         let pts_raw = pts.get();
         let dts_raw = dts.map_or(pts_raw, Timestamp33::get);
 
@@ -257,21 +287,32 @@ impl TsClockUnwrapper {
             }
         };
 
-        let mut origin = self.origin_ticks.expect("initialized above");
-        let mut dts_rel = dts_abs - origin;
-        let mut pts_rel = pts_abs - origin;
-        if dts_rel < -MAX_NEGATIVE_PREROLL_TICKS || pts_rel < -MAX_NEGATIVE_PREROLL_TICKS {
+        let origin = self.origin_ticks.expect("initialized above");
+        let first = dts_abs.min(pts_abs);
+        if first - origin < -MAX_NEGATIVE_PREROLL_TICKS {
             return Err(MpegTsAdapterError::TimestampOutOfRange);
         }
-        if !self.anchored
-            && (dts_rel < -SUB_SAMPLE_TOLERANCE_TICKS || pts_rel < -SUB_SAMPLE_TOLERANCE_TICKS)
-        {
-            origin = origin.min(dts_abs).min(pts_abs);
-            self.origin_ticks = Some(origin);
-            self.anchored = true;
-            dts_rel = dts_abs - origin;
-            pts_rel = pts_abs - origin;
-        } else if pts_rel < -SUB_SAMPLE_TOLERANCE_TICKS {
+        if !self.anchored && first - origin < -SUB_SAMPLE_TOLERANCE_TICKS {
+            self.origin_ticks = Some(first);
+        }
+        self.anchored = true;
+        Ok((dts_abs, pts_abs))
+    }
+
+    pub(crate) fn video_time_ns(
+        &self,
+        dts: i128,
+        pts: i128,
+    ) -> MpegTsAdapterResult<Option<(u64, u64)>> {
+        let origin = self
+            .origin_ticks
+            .ok_or(MpegTsAdapterError::TimestampOutOfRange)?;
+        let dts_rel = dts - origin;
+        let pts_rel = pts - origin;
+        if dts_rel.min(pts_rel) < -MAX_NEGATIVE_PREROLL_TICKS {
+            return Err(MpegTsAdapterError::TimestampOutOfRange);
+        }
+        if pts_rel < -SUB_SAMPLE_TOLERANCE_TICKS {
             return Ok(None);
         }
         let dts_ns = if dts_rel < -SUB_SAMPLE_TOLERANCE_TICKS {
@@ -280,8 +321,7 @@ impl TsClockUnwrapper {
             ticks_to_ns_u64(dts_rel)?
         };
         let pts_ns = ticks_to_ns_u64(pts_rel)?;
-        self.anchored = true;
-        Ok(Some((dts_abs, pts_abs, dts_ns, pts_ns)))
+        Ok(Some((dts_ns, pts_ns)))
     }
 
     /// Unwrap a `(pts, optional dts)` pair into `(dts_ticks_abs, pts_ticks_abs, dts_ns, pts_ns)`.

@@ -715,11 +715,7 @@ impl VvcClock {
             |(_, last, extended)| extended + signed_mod33_diff(dts.get(), last.get()),
         );
         self.pes_clock
-            .check(
-                unit,
-                decoded,
-                decoded + signed_mod33_diff(pts.get(), dts.get()),
-            )
+            .check(unit, dts, pts)
             .map_err(|reason| unsupported(pid, reason))?;
         self.last_dts = Some((dts_ns, dts, decoded));
         Ok(DecodePosition {
