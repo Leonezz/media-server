@@ -31,7 +31,10 @@ fn write_ts(
 
     for frame in frames {
         let frame = frame?;
-        if stop.is_cancelled() {
+        // The driver also stops empty recordings at a duration limit.
+        // Drain queued metadata and configuration so the driver can report that limit.
+        let media = matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. });
+        if media && stop.is_cancelled() {
             return Err(ClientError::ClientUtils(
                 client_utils::errors::ClientUtilsError::Cancelled,
             ));
@@ -41,7 +44,7 @@ fn write_ts(
         if !buf.is_empty() {
             stage.writer()?.write_all(&buf)?;
             bytes_written += buf.len() as u64;
-            if matches!(frame, MediaFrame::Video { .. } | MediaFrame::Audio { .. }) {
+            if media {
                 frames_consumed += 1;
                 keyframes += u64::from(frame.is_video_key_frame());
             }
@@ -116,6 +119,14 @@ mod tests {
             let cancel = CancellationToken::new();
             cancel.cancel();
             let sink = spawn_ts_file_sink(target, cancel);
+            // A zero-media limit may stop the worker before it sees queued metadata.
+            sink.tx
+                .send(MediaFrame::Metadata {
+                    timestamp_nano: 0,
+                    metadata: Default::default(),
+                })
+                .await
+                .unwrap();
             drop(sink.tx);
             assert!(matches!(sink.task.await.unwrap(),
                 Ok(crate::pipeline::SinkCompletion::Complete(report)) if report.bytes_sent == 0));
