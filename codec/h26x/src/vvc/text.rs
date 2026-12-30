@@ -119,12 +119,29 @@ pub(super) fn utf8(
     b: &mut impl BitRead,
     limit: Option<usize>,
     error: &'static str,
+    observe: impl FnMut(&str),
+) -> WireCodecResult<Option<Box<str>>> {
+    utf8_bounded(b, limit, None, error, observe)
+}
+
+// A syntax limit is independent of the optional retention budget. It
+// includes the NUL. Never borrow that terminator from another syntax region.
+pub(super) fn utf8_bounded(
+    b: &mut impl BitRead,
+    limit: Option<usize>,
+    mut region: Option<usize>,
+    error: &'static str,
     mut observe: impl FnMut(&str),
 ) -> WireCodecResult<Option<Box<str>>> {
     let mut output = limit.map(|_| String::new());
     let mut bytes = [0; 256];
     let mut n = 0;
     loop {
+        if let Some(left) = region.as_mut() {
+            *left = left.checked_sub(1).ok_or(WireCodecError::InvalidData(
+                "st(v) exceeds its syntax region",
+            ))?;
+        }
         let byte = b.read_u8(8)?;
         if byte != 0 {
             bytes[n] = byte;

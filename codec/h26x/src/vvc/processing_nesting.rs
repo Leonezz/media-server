@@ -68,7 +68,12 @@ impl VvcProcessingMessage {
         left: &mut usize,
     ) -> WireCodecResult<Self> {
         let kind = extended_value(c, SeiPayload::F.kind, &[], Some(placement))?;
-        let syntax = placement.syntax(kind);
+        let syntax = match placement.syntax(kind) {
+            VvcPayloadSyntax::NeuralFilterActivation { .. } => {
+                VvcPayloadSyntax::NeuralFilterActivation { pon: true }
+            }
+            syntax => syntax,
+        };
         if matches!(syntax, VvcPayloadSyntax::Reserved) {
             let other = match placement {
                 VvcSei::Prefix => VvcSei::Suffix,

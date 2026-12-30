@@ -14,6 +14,8 @@ const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
 
 pub(super) mod acquisition;
 use acquisition::VvcMultiviewAcquisitionInfo;
+pub(super) mod neural;
+use neural::{VvcNeuralFilterActivation, VvcNeuralFilterCharacteristics};
 pub(super) mod processing_nesting;
 use processing_nesting::VvcProcessingOrderNesting;
 pub(super) mod processing;
@@ -380,6 +382,8 @@ pub enum VvcSeiPayload {
     PictureTiming(Box<VvcPictureTiming>),
     SubpictureLevelInfo(VvcSubpictureLevelInfo),
     Manifest(VvcSeiManifest),
+    NeuralFilterCharacteristics(Arc<VvcNeuralFilterCharacteristics>),
+    NeuralFilterActivation(Arc<VvcNeuralFilterActivation>),
     ProcessingOrder(Arc<VvcSeiProcessingOrder>),
     ProcessingOrderNesting(Arc<VvcProcessingOrderNesting>),
     PrefixIndication(VvcSeiPrefixIndication),
@@ -491,6 +495,8 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
         SeiData::Codec(VvcSeiPayload::ImageFormatMetadata(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::NeuralFilterCharacteristics(p)) => p.detail_bytes(),
+        SeiData::Codec(VvcSeiPayload::NeuralFilterActivation(p)) => p.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ProcessingOrder(p)) => p.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ProcessingOrderNesting(n)) => n.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ScalableNesting(sn)) => {
@@ -656,8 +662,12 @@ impl VvcSei {
             (Prefix, 202) => return VvcPayloadSyntax::AnnotatedRegions,
             (Prefix, 207) => return VvcPayloadSyntax::ConstrainedRasl,
             (Prefix, 209) => "vdi_sei_envelope",
-            (_, 210) => "nn_post_filter_characteristics",
-            (_, 211) => "nn_post_filter_activation",
+            (_, VvcNeuralFilterCharacteristics::PAYLOAD_TYPE) => {
+                return VvcPayloadSyntax::NeuralFilterCharacteristics;
+            }
+            (_, VvcNeuralFilterActivation::PAYLOAD_TYPE) => {
+                return VvcPayloadSyntax::NeuralFilterActivation { pon: false };
+            }
             (_, VvcProcessingOrderNesting::PAYLOAD_TYPE) => {
                 return VvcPayloadSyntax::ProcessingOrderNesting(self);
             }
@@ -703,6 +713,8 @@ enum VvcPayloadSyntax {
     DecodingUnitInfo,
     DecodedPictureHash,
     ScalableNesting(VvcSei),
+    NeuralFilterCharacteristics,
+    NeuralFilterActivation { pon: bool },
     ProcessingOrderNesting(VvcSei),
     Reserved,
     Other(&'static str),
@@ -772,6 +784,8 @@ impl VvcPayloadSyntax {
             Self::DecodingUnitInfo => VvcDecodingUnitInfo::SCHEMA.name(),
             Self::DecodedPictureHash => VvcDecodedPictureHash::SCHEMA.name(),
             Self::ScalableNesting(_) => VvcScalableNesting::SCHEMA.name(),
+            Self::NeuralFilterCharacteristics => VvcNeuralFilterCharacteristics::SCHEMA.name(),
+            Self::NeuralFilterActivation { .. } => VvcNeuralFilterActivation::SCHEMA.name(),
             Self::ProcessingOrderNesting(_) => VvcProcessingOrderNesting::SCHEMA.name(),
             Self::Reserved => "reserved_message",
             Self::Other(name) => name,
@@ -953,6 +967,39 @@ impl VvcPayloadSyntax {
                 (
                     SeiData::Codec(VvcSeiPayload::DecodedPictureHash(value)),
                     tail,
+                )
+            }
+            Self::NeuralFilterCharacteristics => {
+                let value = c.scope(VvcNeuralFilterCharacteristics::SCHEMA.root, |b| {
+                    VvcNeuralFilterCharacteristics::decode(b, Some(header.size), detail_budget)
+                })?;
+                (
+                    SeiData::Codec(VvcSeiPayload::NeuralFilterCharacteristics(value)),
+                    Extension,
+                )
+            }
+            Self::NeuralFilterActivation { pon } => {
+                let value = c.scope(VvcNeuralFilterActivation::SCHEMA.root, |b| {
+                    VvcNeuralFilterActivation::decode(
+                        b,
+                        pon,
+                        detail_budget,
+                        wire_codec::RbspBitCursor::more_rbsp_data,
+                    )
+                })?;
+                // A present extension always needs the following marker, even
+                // if its final syntax element already ended on a byte boundary.
+                if value
+                    .activation
+                    .as_ref()
+                    .is_some_and(|a| a.extension.is_some())
+                    && !c.has_bits(1)
+                {
+                    c.bit(Sei::<()>::F.payload_bit_equal_to_one)?;
+                }
+                (
+                    SeiData::Codec(VvcSeiPayload::NeuralFilterActivation(value)),
+                    Extension,
                 )
             }
             Self::ProcessingOrderNesting(placement) => {

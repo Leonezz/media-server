@@ -82,7 +82,7 @@ pub enum VvcProcessingSuitability {
 }
 
 impl VvcProcessingSuitability {
-    fn from_bits(v: u64) -> Self {
+    pub(super) fn from_bits(v: u64) -> Self {
         [
             Self::Unknown,
             Self::Unsuitable,
@@ -243,15 +243,21 @@ pub struct VvcProcessingComplexity {
     pub po_total_kilobyte_size: u32,
 }
 
-impl VvcProcessingComplexity {
-    fn decode(b: &mut impl BitCursor) -> WireCodecResult<Self> {
-        let f = Self::F;
-        let ty = match b.u8_bits(f.po_parameter_type_idc, 2)? {
+impl VvcProcessingParameterType {
+    pub(super) fn from_bits(value: u8) -> Self {
+        match value {
             0 => VvcProcessingParameterType::Integer,
             1 => VvcProcessingParameterType::FloatingOrInteger,
             2 => VvcProcessingParameterType::Binary,
             _ => VvcProcessingParameterType::Reserved,
-        };
+        }
+    }
+}
+
+impl VvcProcessingComplexity {
+    fn decode(b: &mut impl BitCursor) -> WireCodecResult<Self> {
+        let f = Self::F;
+        let ty = VvcProcessingParameterType::from_bits(b.u8_bits(f.po_parameter_type_idc, 2)?);
         let count = |v: u64| {
             (v < u64::from(u32::MAX))
                 .then_some(v as u32)

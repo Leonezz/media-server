@@ -10,6 +10,7 @@ mod indications;
 mod luminance;
 mod modality;
 mod multiview;
+mod neural;
 mod object_mask;
 mod omni;
 mod packed_regions;

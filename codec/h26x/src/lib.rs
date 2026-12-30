@@ -41,6 +41,14 @@ pub use vvc::image_format::{
     VvcImageFormatSummary, VvcImageMetadataData, VvcImageMetadataPayload, VvcImageMetadataType,
 };
 pub use vvc::modality::{VvcModalityInfo, VvcModalityType, VvcWavelengthRange};
+pub use vvc::neural::{
+    VvcNeuralActivation, VvcNeuralActivationExtension, VvcNeuralBitstream, VvcNeuralColour,
+    VvcNeuralColourFormat, VvcNeuralComplexity, VvcNeuralFilterActivation,
+    VvcNeuralFilterCharacteristics, VvcNeuralFormat, VvcNeuralMetadata, VvcNeuralMode,
+    VvcNeuralPadding, VvcNeuralProperties, VvcNeuralResampling, VvcNeuralScanType,
+    VvcNeuralSpatialOffsets, VvcNeuralTensor, VvcNeuralTensorFormat, VvcNeuralTensorOrder,
+    VvcNeuralText,
+};
 pub use vvc::object_mask::{
     VvcObjectMask, VvcObjectMaskBounds, VvcObjectMaskInfo, VvcObjectMaskLabels,
     VvcObjectMaskPicture, VvcObjectMaskRect, VvcObjectMaskRef, VvcObjectMaskSummary,

@@ -277,6 +277,26 @@ impl BitRead for PrefixReader<'_> {
 
 impl BitCursor for PrefixReader<'_> {}
 
+impl super::neural::NeuralCursor for PrefixReader<'_> {
+    fn position(&self) -> u32 {
+        self.source.position_bits() as u32
+    }
+    fn bitstream(&mut self, _: wire_codec::FieldSpec, _: Option<u32>) -> WireCodecResult<u32> {
+        let bytes = (self.end - self.source.position_bits()) / 8;
+        consume(self, bytes * 8)?;
+        Ok(bytes as u32)
+    }
+    fn reserved(
+        &mut self,
+        _: wire_codec::ScopeSpec,
+        _: wire_codec::FieldSpec,
+        n: u32,
+    ) -> WireCodecResult<()> {
+        // The reserved u(v) is one syntax element even when longer than u64.
+        self.element(|b| b.skip_bits(n))
+    }
+}
+
 // Each inline IFM byte is a complete b(8) syntax element.
 impl super::image_format::ImageCursor for PrefixReader<'_> {}
 
@@ -362,6 +382,13 @@ pub(super) fn validate_prefix(target: u16, data: &[u8], bits: u32) -> WireCodecR
         }
         VvcPayloadSyntax::AnnotatedRegions => super::VvcAnnotatedRegions::decode(&mut b).map(drop),
         VvcPayloadSyntax::ObjectMaskInfo => super::VvcObjectMaskInfo::decode(&mut b).map(drop),
+        VvcPayloadSyntax::NeuralFilterCharacteristics => {
+            super::VvcNeuralFilterCharacteristics::decode(&mut b, None, 0).map(drop)
+        }
+        // A prefix is not an activation. Its target can be PON-nested.
+        VvcPayloadSyntax::NeuralFilterActivation { .. } => {
+            super::VvcNeuralFilterActivation::decode(&mut b, true, 0, |b| b.has_bits(1)).map(drop)
+        }
         VvcPayloadSyntax::ImageFormatMetadata => {
             super::VvcImageFormatMetadata::decode(&mut b, 0).map(drop)
         }
