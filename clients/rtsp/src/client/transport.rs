@@ -1,5 +1,6 @@
 //! TCP/TLS and per-track UDP socket ownership for one RTSP connection.
 use std::{
+    collections::VecDeque,
     io,
     net::{IpAddr, SocketAddr},
     sync::atomic::{AtomicUsize, Ordering},
@@ -11,7 +12,7 @@ use tokio::{
     net::UdpSocket,
     time::Instant,
 };
-use utils::net::{RandomUdpBindError, bind_random_even_udp};
+use utils::net::{RandomUdpBindError, bind_random_even_udp, recv_queued_udp};
 use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure};
 
 use crate::{
@@ -37,6 +38,27 @@ impl Drop for UdpClientTrackSockets {
             }
         }
     }
+}
+
+// Bound the synchronous snapshot at a PLAY boundary, including empty
+// datagrams. Its payload budget matches the requested session receive buffers.
+const SESSION_RECEIVE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TAIL_DATAGRAMS: usize = 4096;
+
+pub(super) type PlaybackTail = VecDeque<RtspClientResult<PlaybackDatagram>>;
+
+pub(super) struct PlaybackDatagram {
+    pub(super) track: usize,
+    pub(super) rtcp: bool,
+    pub(super) data: Box<[u8]>,
+}
+
+pub(super) enum PlaybackEdge {
+    /// Only a BYE read on a dedicated control socket needs reordering.
+    Bye {
+        track: usize,
+    },
+    Eof,
 }
 
 #[derive(Default)]
@@ -186,12 +208,11 @@ impl UdpTracks {
     // second, unbounded queue above the delivery driver. These are requested
     // sizes. The kernel can clamp, double or reject SO_RCVBUF.
     pub(super) fn tune_receiver(&self, track: usize, tracks: usize) {
-        const SESSION_BUDGET: usize = 4 * 1024 * 1024;
         const TRACK_BUDGET: usize = 2 * 1024 * 1024;
         let Some(entry) = self.entries.iter().find(|entry| entry.track_index == track) else {
             return;
         };
-        let requested = (SESSION_BUDGET / tracks.max(1)).min(TRACK_BUDGET);
+        let requested = (SESSION_RECEIVE_BYTES / tracks.max(1)).min(TRACK_BUDGET);
         let socket = socket2::SockRef::from(&entry.rtp_sock);
         if let Ok(current) = socket.recv_buffer_size()
             && current < requested
@@ -271,6 +292,78 @@ impl UdpTracks {
             socket.send_to(&dgram.payload, dgram.remote_addr).await
         };
         check_send(dgram, sent)
+    }
+
+    /// Freeze only packets already queued at the edge. Never wait for
+    /// another datagram or probe again after yielding to a blocked sink.
+    /// The reactor may not have observed readiness on the other port yet.
+    pub(super) fn playback_tail(&self, edge: PlaybackEdge, scratch: &mut [u8]) -> PlaybackTail {
+        let mut tail = PlaybackTail::new();
+        if let Err(error) = self.fill_playback_tail(
+            edge,
+            scratch,
+            &mut tail,
+            MAX_TAIL_DATAGRAMS,
+            SESSION_RECEIVE_BYTES,
+        ) {
+            // Report a read failure only after delivering the accepted prefix.
+            tail.push_back(Err(error));
+        }
+        tail
+    }
+
+    fn fill_playback_tail(
+        &self,
+        edge: PlaybackEdge,
+        scratch: &mut [u8],
+        tail: &mut PlaybackTail,
+        max_datagrams: usize,
+        max_bytes: usize,
+    ) -> RtspClientResult<()> {
+        let control = match edge {
+            PlaybackEdge::Bye { track } => Some(track),
+            PlaybackEdge::Eof => None,
+        };
+        let mut bytes = 0;
+        let mut count = 0;
+        // Only separate sockets need ordering. Multiplexed RTP/RTCP stays
+        // in its single FIFO, classified by the engine after dequeue.
+        for rtcp in [false, true] {
+            if rtcp && control.is_some() {
+                break;
+            }
+            loop {
+                let before = tail.len();
+                for (_, track, is_control, socket) in self.connected() {
+                    if is_control != rtcp || control.is_some_and(|i| i != track) {
+                        continue;
+                    }
+                    let Some(n) = check_receive(track, rtcp, recv_queued_udp(socket, scratch))?
+                    else {
+                        continue;
+                    };
+                    bytes += n;
+                    count += 1;
+                    if count > max_datagrams || bytes > max_bytes {
+                        // An exact fit is legal. Only an actual excess
+                        // datagram proves the snapshot would be truncated.
+                        return Err(RtspClientError::Protocol(
+                            "RTSP UDP playback backlog exceeds the receive budget".to_owned(),
+                        ));
+                    }
+                    tail.push_back(Ok(PlaybackDatagram {
+                        track,
+                        rtcp,
+                        data: scratch[..n].into(),
+                    }));
+                }
+                if tail.len() == before {
+                    break;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub(super) fn try_receive(
@@ -364,6 +457,35 @@ async fn bind_even_odd_udp_pair(
             )
             .with_reason(error.diagnostic())
         }),
+    }
+}
+
+#[cfg(test)]
+impl UdpTracks {
+    // A successful send_to does not guarantee loopback delivery yet. Observe
+    // one pending datagram without consuming it or advancing the reactor.
+    pub(super) fn wait_for_queued_rtp(&self, track: usize) {
+        let socket = &self
+            .entries
+            .iter()
+            .find(|e| e.track_index == track)
+            .unwrap()
+            .rtp_sock;
+        let probe: std::net::UdpSocket = socket2::SockRef::from(socket).try_clone().unwrap().into();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut bytes = vec![0; usize::from(u16::MAX)];
+        loop {
+            match probe.peek(&mut bytes) {
+                Ok(_) => return,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::yield_now()
+                }
+                Err(e) => panic!("waiting for queued RTP: {e}"),
+            }
+        }
     }
 }
 
@@ -475,6 +597,100 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn playback_control_freezes_same_track_rtp_without_crossing_a_mux_fifo() {
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let mut tracks = UdpTracks::default();
+        let peer = std::net::UdpSocket::bind((ip, 0)).unwrap();
+        let control = std::net::UdpSocket::bind((ip, 0)).unwrap();
+        let mut targets = Vec::new();
+        for track in 0..2 {
+            let (local_rtp, local_rtcp) = tracks.bind(track, ip).await.unwrap();
+            let mux = track == 1;
+            let transport = RtspNegotiatedTransport::UdpUnicast {
+                local_rtp,
+                local_rtcp: if mux { local_rtp } else { local_rtcp },
+                remote_rtp: peer.local_addr().unwrap(),
+                remote_rtcp: if mux {
+                    peer.local_addr().unwrap()
+                } else {
+                    control.local_addr().unwrap()
+                },
+            };
+            tracks.connect(track, &transport).await.unwrap();
+            targets.push(local_rtp);
+        }
+        // Observe a separate control datagram before Tokio has reported the
+        // corresponding RTP socket. The other track must stay untouched.
+        peer.send_to(b"one", targets[0]).unwrap();
+        peer.send_to(b"bye", targets[1]).unwrap();
+        tracks.wait_for_queued_rtp(0);
+        tracks.wait_for_queued_rtp(1);
+        let mut scratch = [0u8; 32];
+        let tail = tracks.playback_tail(PlaybackEdge::Bye { track: 0 }, &mut scratch);
+        peer.send_to(b"after", targets[0]).unwrap();
+        tracks.wait_for_queued_rtp(0);
+        let entries = |queue: PlaybackTail| {
+            queue
+                .into_iter()
+                .map(|result| {
+                    let packet = result.unwrap();
+                    (packet.track, packet.rtcp, packet.data.into_vec())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(entries(tail), vec![(0, false, b"one".to_vec())]);
+        let tail = entries(tracks.playback_tail(PlaybackEdge::Eof, &mut scratch));
+        assert_eq!(
+            tail,
+            vec![(0, false, b"after".to_vec()), (1, false, b"bye".to_vec()),]
+        );
+    }
+
+    #[tokio::test]
+    async fn playback_eof_reports_only_actual_snapshot_overflow_and_keeps_the_prefix() {
+        let ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let mut tracks = UdpTracks::default();
+        let peer = std::net::UdpSocket::bind((ip, 0)).unwrap();
+        let mut targets = Vec::new();
+        let remote_rtp = peer.local_addr().unwrap();
+        for track in 0..2 {
+            let (local_rtp, _) = tracks.bind(track, ip).await.unwrap();
+            tracks
+                .connect(
+                    track,
+                    &RtspNegotiatedTransport::UdpUnicast {
+                        local_rtp,
+                        local_rtcp: local_rtp,
+                        remote_rtp,
+                        remote_rtcp: remote_rtp,
+                    },
+                )
+                .await
+                .unwrap();
+            targets.push(local_rtp);
+        }
+        // Reaching either limit exactly succeeds, including a final empty
+        // datagram. A further byte or packet must preserve the first packet.
+        for (packets, extra, ok) in [(2, b"".as_slice(), true), (1, b"", false), (2, b"x", false)] {
+            peer.send_to(b"head", targets[0]).unwrap();
+            peer.send_to(extra, targets[1]).unwrap();
+            tracks.wait_for_queued_rtp(0);
+            tracks.wait_for_queued_rtp(1);
+            let mut tail = PlaybackTail::new();
+            let result =
+                tracks.fill_playback_tail(PlaybackEdge::Eof, &mut [0; 16], &mut tail, packets, 4);
+            assert_eq!(result.is_ok(), ok);
+            assert_eq!(&*tail.pop_front().unwrap().unwrap().data, b"head");
+            assert_eq!(tail.len(), usize::from(ok));
+            assert!(
+                tracks
+                    .playback_tail(PlaybackEdge::Eof, &mut [0; 16])
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

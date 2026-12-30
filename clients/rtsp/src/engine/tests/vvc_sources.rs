@@ -284,6 +284,37 @@ fn av_bye(id: u8) -> Bytes {
 }
 
 #[test]
+fn only_a_validated_bye_needs_a_split_media_drain() {
+    let now = Instant::now();
+    let mut engine = vvc_opus_engine(now, false);
+    let mut tap = MemoryTap::new();
+    let packet = av_bye(123);
+    // The leading RR + SDES is an ordinary complete report.
+    let report = engine
+        .receive_udp_datagram(now, 0, true, &packet[..20], &mut tap)
+        .unwrap()
+        .unwrap();
+    assert!(!report.has_bye());
+    engine.commit_control(now, report, &mut tap).unwrap();
+    assert!(
+        engine
+            .receive_udp_datagram(now, 0, true, &packet[..packet.len() - 1], &mut tap)
+            .unwrap()
+            .is_none()
+    );
+    let bye = engine
+        .receive_udp_datagram(now, 0, true, &packet, &mut tap)
+        .unwrap()
+        .unwrap();
+    assert!(bye.has_bye());
+    let progress = engine.track_reports()[0].progress;
+    assert_eq!(progress.udp_rtcp_datagrams, 3);
+    assert_eq!(progress.rtcp_packets_received, 1);
+    engine.commit_control(now, bye, &mut tap).unwrap();
+    assert_eq!(engine.track_reports()[0].progress.rtcp_packets_received, 2);
+}
+
+#[test]
 fn matching_bye_unblocks_only_the_wait_for_the_departed_track() {
     let now = Instant::now();
     let key = VvcRtpPayload::Aggregation(vtm_nals()[..7].to_vec());

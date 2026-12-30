@@ -16,7 +16,7 @@ use media_core::MediaFrame;
 use rtp_adapter::engine::{RtpEgressTrackEngine, RtpIngestOutput, RtpIngestTrackEngine};
 use rtp_formats::{
     packet::{RtpTrivialPacket, sequencer::PacketOrigins},
-    rtcp::{RtcpPacket, feedback::RtcpFeedbackPacket},
+    rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket, feedback::RtcpFeedbackPacket},
 };
 use rtp_session::{
     mux::RtpFeedbackEvent,
@@ -209,6 +209,22 @@ impl ClientTrackState {
                 }
             }
         }
+    }
+}
+
+/// Already unprotected and decoded. Commit feedback and source departure
+/// together, after the media which preceded this compound packet.
+pub(crate) struct ReceivedControl {
+    track_index: usize,
+    compound: RtcpCompoundPacket,
+}
+
+impl ReceivedControl {
+    pub(crate) fn has_bye(&self) -> bool {
+        self.compound
+            .packets()
+            .iter()
+            .any(|p| matches!(p, RtcpPacket::Bye(_)))
     }
 }
 
@@ -427,11 +443,25 @@ impl RtspClientEngine {
         data: &[u8],
         tap: &mut T,
     ) -> RtspClientResult<()> {
+        if let Some(packet) = self.receive_udp_datagram(now, track_index, is_rtcp, data, tap)? {
+            self.commit_control(now, packet, tap)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn receive_udp_datagram<T: WireTap>(
+        &mut self,
+        now: Instant,
+        track_index: usize,
+        is_rtcp: bool,
+        data: &[u8],
+        tap: &mut T,
+    ) -> RtspClientResult<Option<ReceivedControl>> {
         if self.is_closing() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(track) = self.tracks.get_mut(track_index) else {
-            return Ok(());
+            return Ok(None);
         };
         // RFC 5761 §4 classification precedes SRTP/SRTCP unprotection.
         let is_rtcp = if track.transport.rtcp_mux() {
@@ -450,12 +480,12 @@ impl RtspClientEngine {
         };
         *count = count.saturating_add(1);
         if data.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         self.resume_read_idle(now);
         self.total_rx_bytes = self.total_rx_bytes.saturating_add(data.len() as u64);
         let payload = Bytes::copy_from_slice(data);
-        self.process_inbound_track_packet(now, track_index, is_rtcp, payload, tap)
+        self.receive_track_packet(now, track_index, is_rtcp, payload, tap)
     }
 
     /// Live recovery can lag behind reception while the first audio/video
@@ -932,11 +962,25 @@ impl RtspClientEngine {
         payload: Bytes,
         tap: &mut T,
     ) -> RtspClientResult<()> {
+        if let Some(packet) = self.receive_track_packet(now, track_index, is_rtcp, payload, tap)? {
+            self.commit_control(now, packet, tap)?;
+        }
+        Ok(())
+    }
+
+    fn receive_track_packet<T: WireTap>(
+        &mut self,
+        now: Instant,
+        track_index: usize,
+        is_rtcp: bool,
+        payload: Bytes,
+        tap: &mut T,
+    ) -> RtspClientResult<Option<ReceivedControl>> {
         if self.is_closing() {
-            return Ok(());
+            return Ok(None);
         }
         let Some(track) = self.tracks.get_mut(track_index) else {
-            return Ok(());
+            return Ok(None);
         };
         let wire_transport = track.wire_transport(is_rtcp);
         let payload = if let Some(ref mut srtp) = track.srtp {
@@ -950,7 +994,7 @@ impl RtspClientEngine {
                 Err(error) => {
                     let error = rtp_session::errors::RtpSessionError::from(error);
                     track.malformed(track_index, is_rtcp, payload.len(), &error);
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         } else {
@@ -973,108 +1017,17 @@ impl RtspClientEngine {
                 );
             }
 
-            let (compound, feedback_events) =
-                match track.rtp_engine.on_inbound_rtcp_bytes(now, &payload) {
-                    Ok(packet) => packet,
-                    Err(error) => {
-                        track.malformed(track_index, is_rtcp, payload.len(), &error);
-                        return Ok(());
-                    }
-                };
-            let progress = &mut track.progress;
-            progress.rtcp_packets_received = progress.rtcp_packets_received.saturating_add(1);
-            progress
-                .first_rtcp_ms
-                .get_or_insert_with(|| millis_since(self.anchor.mono, now));
-            let media = match track.descriptor.media_type {
-                SDPMediaType::Audio => Some(RtpPlayoutMedia::Audio),
-                SDPMediaType::Video => Some(RtpPlayoutMedia::Video),
-                _ => None,
-            };
-            let bye = match &mut track.pipeline {
-                ClientTrackPipeline::Ingest(ingest) => {
-                    self.interleave.on_rtcp_bye(ingest, now, &compound)
+            let compound = match track.rtp_engine.decode_inbound_rtcp(&payload) {
+                Ok(packet) => packet,
+                Err(error) => {
+                    track.malformed(track_index, is_rtcp, payload.len(), &error);
+                    return Ok(None);
                 }
-                ClientTrackPipeline::Egress(_) => None,
             };
-            let mut retransmit: Vec<RtpTrivialPacket> = Vec::new();
-            // Observe every feedback entry, but request an encoder refresh
-            // only for this track's published video source.
-            let local_video_ssrc = match (&track.pipeline, media) {
-                (ClientTrackPipeline::Egress(_), Some(RtpPlayoutMedia::Video)) => {
-                    Some(track.rtp_engine.local_ssrc())
-                }
-                _ => None,
-            };
-            let mut keyframe_requested = false;
-            for fb in feedback_events {
-                match fb {
-                    RtpFeedbackEvent::Nack {
-                        lost_seqs,
-                        retransmit_packets,
-                        ..
-                    } => {
-                        if T::ENABLED {
-                            tap.on_event(
-                                now,
-                                TapEvent::Qos(TapQosEvent::Feedback {
-                                    kind: "NACK",
-                                    direction: TapDir::Rx,
-                                    detail: format!(
-                                        "lost={lost_seqs:?}, available={}",
-                                        retransmit_packets.len()
-                                    ),
-                                }),
-                            );
-                        }
-                        retransmit.extend(retransmit_packets);
-                    }
-                    RtpFeedbackEvent::Pli { media_ssrc, .. } => {
-                        if T::ENABLED {
-                            tap.on_event(
-                                now,
-                                TapEvent::Qos(TapQosEvent::Feedback {
-                                    kind: "PLI",
-                                    direction: TapDir::Rx,
-                                    detail: format!("media_ssrc={media_ssrc:#010x}"),
-                                }),
-                            );
-                        }
-                        keyframe_requested |= local_video_ssrc == Some(media_ssrc);
-                    }
-                    RtpFeedbackEvent::Fir {
-                        media_ssrc, seq_nr, ..
-                    } => {
-                        if T::ENABLED {
-                            tap.on_event(
-                                now,
-                                TapEvent::Qos(TapQosEvent::Feedback {
-                                    kind: "FIR",
-                                    direction: TapDir::Rx,
-                                    detail: format!("media_ssrc={media_ssrc:#010x}, seq={seq_nr}"),
-                                }),
-                            );
-                        }
-                        keyframe_requested |= local_video_ssrc == Some(media_ssrc);
-                    }
-                }
-            }
-            if let Some(media) = media {
-                self.release_playout(now, tap, |playout, events| {
-                    playout.on_track_report(now, media, &compound, events);
-                });
-            }
-            if let Some(out) = bye {
-                self.handle_ingest_output(now, track_index, out, tap);
-            }
-            for pkt in retransmit {
-                let raw = pkt.encode_to_bytes()?;
-                self.enqueue_track_packet(now, track_index, Completion::Repair(pkt), raw, tap)?;
-            }
-            if keyframe_requested {
-                self.events.push_back(RtspClientEvent::KeyFrameRequested);
-            }
-            return Ok(());
+            return Ok(Some(ReceivedControl {
+                track_index,
+                compound,
+            }));
         }
 
         // Dedicated RTP channel
@@ -1082,7 +1035,7 @@ impl RtspClientEngine {
             Ok(packet) => packet,
             Err(error) => {
                 track.malformed(track_index, is_rtcp, payload.len(), &error);
-                return Ok(());
+                return Ok(None);
             }
         };
         self.rtp_packets_received = self.rtp_packets_received.saturating_add(1);
@@ -1117,7 +1070,7 @@ impl RtspClientEngine {
         });
 
         let ClientTrackPipeline::Ingest(ingest) = &mut track.pipeline else {
-            return Ok(());
+            return Ok(None);
         };
         if T::ENABLED {
             ingest.enable_packet_lineage();
@@ -1148,6 +1101,116 @@ impl RtspClientEngine {
             }
         }
         self.handle_ingest_output(now, track_index, out, tap);
+        Ok(None)
+    }
+
+    pub(crate) fn commit_control<T: WireTap>(
+        &mut self,
+        now: Instant,
+        packet: ReceivedControl,
+        tap: &mut T,
+    ) -> RtspClientResult<()> {
+        let ReceivedControl {
+            track_index,
+            compound,
+        } = packet;
+        let Some(track) = self.tracks.get_mut(track_index) else {
+            return Ok(());
+        };
+        let feedback_events = track.rtp_engine.on_inbound_rtcp_compound(now, &compound);
+        let progress = &mut track.progress;
+        progress.rtcp_packets_received = progress.rtcp_packets_received.saturating_add(1);
+        progress
+            .first_rtcp_ms
+            .get_or_insert_with(|| millis_since(self.anchor.mono, now));
+        let media = match track.descriptor.media_type {
+            SDPMediaType::Audio => Some(RtpPlayoutMedia::Audio),
+            SDPMediaType::Video => Some(RtpPlayoutMedia::Video),
+            _ => None,
+        };
+        let bye = match &mut track.pipeline {
+            ClientTrackPipeline::Ingest(ingest) => {
+                self.interleave.on_rtcp_bye(ingest, now, &compound)
+            }
+            ClientTrackPipeline::Egress(_) => None,
+        };
+        let mut retransmit: Vec<RtpTrivialPacket> = Vec::new();
+        // Observe every feedback entry, but request an encoder refresh
+        // only for this track's published video source.
+        let local_video_ssrc = match (&track.pipeline, media) {
+            (ClientTrackPipeline::Egress(_), Some(RtpPlayoutMedia::Video)) => {
+                Some(track.rtp_engine.local_ssrc())
+            }
+            _ => None,
+        };
+        let mut keyframe_requested = false;
+        for fb in feedback_events {
+            match fb {
+                RtpFeedbackEvent::Nack {
+                    lost_seqs,
+                    retransmit_packets,
+                    ..
+                } => {
+                    if T::ENABLED {
+                        tap.on_event(
+                            now,
+                            TapEvent::Qos(TapQosEvent::Feedback {
+                                kind: "NACK",
+                                direction: TapDir::Rx,
+                                detail: format!(
+                                    "lost={lost_seqs:?}, available={}",
+                                    retransmit_packets.len()
+                                ),
+                            }),
+                        );
+                    }
+                    retransmit.extend(retransmit_packets);
+                }
+                RtpFeedbackEvent::Pli { media_ssrc, .. } => {
+                    if T::ENABLED {
+                        tap.on_event(
+                            now,
+                            TapEvent::Qos(TapQosEvent::Feedback {
+                                kind: "PLI",
+                                direction: TapDir::Rx,
+                                detail: format!("media_ssrc={media_ssrc:#010x}"),
+                            }),
+                        );
+                    }
+                    keyframe_requested |= local_video_ssrc == Some(media_ssrc);
+                }
+                RtpFeedbackEvent::Fir {
+                    media_ssrc, seq_nr, ..
+                } => {
+                    if T::ENABLED {
+                        tap.on_event(
+                            now,
+                            TapEvent::Qos(TapQosEvent::Feedback {
+                                kind: "FIR",
+                                direction: TapDir::Rx,
+                                detail: format!("media_ssrc={media_ssrc:#010x}, seq={seq_nr}"),
+                            }),
+                        );
+                    }
+                    keyframe_requested |= local_video_ssrc == Some(media_ssrc);
+                }
+            }
+        }
+        if let Some(media) = media {
+            self.release_playout(now, tap, |playout, events| {
+                playout.on_track_report(now, media, &compound, events);
+            });
+        }
+        if let Some(out) = bye {
+            self.handle_ingest_output(now, track_index, out, tap);
+        }
+        for pkt in retransmit {
+            let raw = pkt.encode_to_bytes()?;
+            self.enqueue_track_packet(now, track_index, Completion::Repair(pkt), raw, tap)?;
+        }
+        if keyframe_requested {
+            self.events.push_back(RtspClientEvent::KeyFrameRequested);
+        }
         Ok(())
     }
 

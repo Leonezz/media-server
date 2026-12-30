@@ -31,7 +31,7 @@ use yams_diagnostics::{Diagnostic, ResultExt, frame, log_failure, reason};
 
 use super::{
     RtspClient, RtspClientConfig, RtspSessionReport, RtspUdpFallback,
-    transport::{UdpTracks, flush_all_outbound},
+    transport::{PlaybackEdge, PlaybackTail, UdpTracks, flush_all_outbound},
 };
 use crate::{
     engine::{
@@ -488,6 +488,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let mut flush = PendingWrite::default();
         let mut datagram = PendingWrite::default();
         let write_timeout = config.engine.write_timeout;
+        let mut queued = PlaybackTail::new();
+        let mut pending_bye = None;
         let mut tcp_eof = false;
         let mut udp_drained = false;
         let mut ingest_finished = false;
@@ -507,32 +509,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     // Protocol timers stop at TCP EOF. Resume the ready
                     // suffix before dequeuing the next buffered datagram.
                     self.engine.poll_ingest_track(now_std(), index, tap)?;
-                } else if !udp_drained
-                    && let Some((index, is_rtcp, n)) = self.udp.try_receive(&mut udp_scratch)?
-                {
-                    self.engine.handle_udp_datagram(
-                        now_std(),
-                        index,
-                        is_rtcp,
-                        &udp_scratch[..n],
-                        tap,
-                    )?;
-                } else {
+                    continue;
+                }
+                if queued.is_empty() {
                     // Feed complete tail AUs through the same event and
                     // backpressure path before closing the delivery driver.
                     udp_drained = true;
                     ingest_finished = self.engine.finish_ingest(now_std(), tap);
+                    continue;
                 }
-                continue;
             }
-            if sink_ready && (tcp_eof || self.engine.phase() == RtspClientPhase::Closed) {
+            if sink_ready && (ingest_finished || self.engine.phase() == RtspClientPhase::Closed) {
                 break DriveBreak::InputEnded;
             }
 
             // Leave timers, writes, feedback and sink progress selectable
             // while the preceding batch still owns the receive window.
-            let reading = sink_ready && pending_ingest.is_none();
-            if self.engine.has_pending_udp() {
+            let can_ingest = sink_ready && pending_ingest.is_none();
+            let have_tail = !queued.is_empty() || pending_bye.is_some();
+            let reading = can_ingest && !have_tail && !tcp_eof;
+            if !tcp_eof && self.engine.has_pending_udp() {
                 datagram.start();
             }
             let effective_deadline = if tcp_eof {
@@ -562,15 +558,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 && !self.engine.has_pending_udp();
             tokio::select! {
                 _ = config.session.cancellation.cancelled() => break DriveBreak::Cancelled,
-                _ = datagram.stalled(write_timeout), if datagram.is_pending() => {
+                _ = datagram.stalled(write_timeout), if !tcp_eof && datagram.is_pending() => {
                     self.tcp_unclean = true;
                     return Err(RtspClientError::WriteStallTimeout(write_timeout));
                 }
-                _ = flush.stalled(write_timeout), if flush.is_pending() && !self.engine.has_pending_outbound() => {
+                _ = flush.stalled(write_timeout), if !tcp_eof && flush.is_pending() && !self.engine.has_pending_outbound() => {
                     self.tcp_unclean = true;
                     return Err(RtspClientError::WriteStallTimeout(write_timeout));
                 }
-                result = write_step(&mut self.tcp, self.engine.out_buf()), if self.engine.has_pending_outbound() || flush.is_pending() => {
+                result = write_step(&mut self.tcp, self.engine.out_buf()), if !tcp_eof && (self.engine.has_pending_outbound() || flush.is_pending()) => {
                     let written = match result {
                         Ok(w) => w,
                         Err(err) => {
@@ -584,14 +580,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         flush.start();
                     }
                 }
-                sent = self.udp.send(self.engine.pending_udp()), if self.engine.has_pending_udp() => {
+                sent = self.udp.send(self.engine.pending_udp()), if !tcp_eof && self.engine.has_pending_udp() => {
                     sent?;
                     self.engine.pop_outbound_udp(now_std());
                     datagram.complete();
                 }
                 ctrl = recv_control(controls) => match ctrl {
                     ClientControl::Stop => break DriveBreak::Stopped,
-                    ClientControl::RequestKeyFrame if !publishing => {
+                    ClientControl::RequestKeyFrame if !publishing && !tcp_eof => {
                         self.engine.request_keyframe(now_std(), random_rtcp_jitter(), tap)?;
                     }
                     _ => continue,
@@ -603,13 +599,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         return Err(timeout_to_err(kind, &config.engine));
                     }
                 }
+                _ = ready(()), if can_ingest && !control_pending && have_tail => {
+                    if let Some(packet) = queued.pop_front() {
+                        let packet = packet?;
+                        self.engine.handle_udp_datagram(
+                            now_std(), packet.track, packet.rtcp, &packet.data, tap,
+                        )?;
+                    } else if let Some(bye) = pending_bye.take() {
+                        self.engine.commit_control(now_std(), bye, tap)?;
+                    }
+                    tokio::task::consume_budget().await;
+                }
                 result = self.udp.receive(&mut udp_scratch), if reading => {
-                    let (index, is_rtcp, n) = result?;
+                    let mut packet = result?;
                     let start = now_std();
-                    self.engine.handle_udp_datagram(start, index, is_rtcp, &udp_scratch[..n], tap)?;
-                    let mut bytes = n;
-                    for _ in 1..UDP_BURST_PACKETS {
-                        if !self.engine.is_playing() || bytes >= UDP_BURST_BYTES
+                    let mut bytes = 0;
+                    for count in 1..=UDP_BURST_PACKETS {
+                        let (track, rtcp, len) = packet;
+                        if rtcp && !publishing {
+                            // Authenticate and decode once. Reports and feedback
+                            // must not drain a continuously active media port.
+                            if let Some(packet) = self.engine.receive_udp_datagram(
+                                now_std(), track, rtcp, &udp_scratch[..len], tap,
+                            )? {
+                                if packet.has_bye() {
+                                    queued = self.udp.playback_tail(
+                                        PlaybackEdge::Bye { track }, &mut udp_scratch,
+                                    );
+                                    pending_bye = Some(packet);
+                                } else {
+                                    self.engine.commit_control(now_std(), packet, tap)?;
+                                }
+                            }
+                            break;
+                        }
+                        self.engine.handle_udp_datagram(now_std(), track, rtcp, &udp_scratch[..len], tap)?;
+                        bytes += len;
+                        if count == UDP_BURST_PACKETS || !self.engine.is_playing() || bytes >= UDP_BURST_BYTES
                             || config.session.cancellation.is_cancelled()
                             || controls.as_deref().is_some_and(|rx| !rx.is_empty())
                             || self.engine.has_pending_udp() || self.engine.has_pending_outbound()
@@ -620,20 +646,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         // has retained a blocked sample outside the driver.
                         self.drain_events(media, tap, config.session.delivery).await?;
                         let now = now_std();
-                        if self.pending.is_some() || now.saturating_duration_since(start) >= UDP_BURST_TIME
+                        if self.pending.is_some() || self.engine.pending_ingest().is_some()
+                            || now.saturating_duration_since(start) >= UDP_BURST_TIME
                             || self.engine.poll_timeout().is_some_and(|deadline| now >= deadline)
                             || fallback.is_some_and(|deadline| now >= deadline)
                         {
                             break;
                         }
-                        let Some((track, rtcp, len)) = self.udp.try_receive(&mut udp_scratch)? else {
+                        let Some(next) = self.udp.try_receive(&mut udp_scratch)? else {
                             break;
                         };
-                        self.engine.handle_udp_datagram(now, track, rtcp, &udp_scratch[..len], tap)?;
-                        bytes += len;
+                        packet = next;
                     }
                 }
-                result = self.reader.read(tcp_scratch), if reading && !tcp_eof => {
+                result = self.reader.read(tcp_scratch), if reading => {
                     let n = match result {
                         Ok(n) => n,
                         Err(err) => {
@@ -649,6 +675,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                             } else { "publish_negotiation" }));
                         }
                         self.engine.finish_play_input()?;
+                        queued = self.udp.playback_tail(PlaybackEdge::Eof, &mut udp_scratch);
                         tcp_eof = true;
                         continue;
                     }
@@ -664,6 +691,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     match result? {
                         MediaProgress::End => break DriveBreak::MediaEnd,
                         MediaProgress::Frame(frame) => self.engine.push_media_frame(now_std(), *frame, tap)?,
+                        MediaProgress::Keyframe if tcp_eof => {}
                         MediaProgress::Keyframe => self.engine.request_recovery_keyframe(now_std(), random_rtcp_jitter(), tap)?,
                         MediaProgress::Advanced => {}
                     }
