@@ -56,19 +56,12 @@ pub(super) fn validate_config(config: &Av2FrameConfig) -> Mp4AdapterResult<()> {
             "AV2 decoder model requires the original CI clock".into(),
         ));
     }
-    if let Some((units, scale)) = picture_interval(clock) {
-        // §6.4.12 defines the rate at the highest temporal layer. The
-        // track cannot prove that no intermediate layer was discarded.
-        if seq.max_tlayer_id != 0 {
-            return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 fixed interval requires a complete single temporal layer".into(),
-            ));
-        }
-        if units * u128::from(VIDEO_TIMESCALE) < scale {
-            return Err(Mp4AdapterError::InvalidSampleTable(
-                "AV2 fixed interval is shorter than one video media tick".into(),
-            ));
-        }
+    if let Some((units, scale)) = picture_interval(clock)
+        && units * u128::from(VIDEO_TIMESCALE) < scale
+    {
+        return Err(Mp4AdapterError::InvalidSampleTable(
+            "AV2 fixed interval is shorter than one video media tick".into(),
+        ));
     }
     Ok(())
 }
@@ -109,17 +102,22 @@ impl Clock {
         let Some((units, scale)) = picture_interval(clock) else {
             return Ok((Self::Samples, duration));
         };
-        // One output instant per complete TU, including a show-existing
-        // instruction or a hidden prefix. Every previous TU on this clock
-        // passed the same check, so no implicit output can be pending.
+        // §§6.4.12, E.5.7. All embedded layers in a TU share one
+        // presentation instant. Validate the supplied sequence of TUs
+        // against the signalled rate even if temporal layers are absent.
+        // A final SEF need not release another layer's implicit output.
         if timestamp.pts() != timestamp.dts()
-            || !matches!(
-                unit.frames().last().map(|f| f.output()),
-                Some(Av2Output::Immediate | Av2Output::ShowExisting)
-            )
+            || unit
+                .frames()
+                .iter()
+                .any(|f| f.is_discarded() || f.output() == Av2Output::Implicit)
+            || unit
+                .frames()
+                .last()
+                .is_none_or(|f| f.output() == Av2Output::NotOutput)
         {
             return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 fixed interval requires immediate single-layer output at CTS=DTS".into(),
+                "AV2 fixed interval requires immediate output at CTS=DTS".into(),
             ));
         }
         let actual = u128::from(timestamp.pts()) * scale;

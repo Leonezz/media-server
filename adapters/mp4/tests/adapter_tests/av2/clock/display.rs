@@ -519,24 +519,64 @@ fn explicit_fractional_boundaries_retain_the_supplied_phase_and_the_short_tail()
 }
 
 #[test]
+fn layered_display_clock_advances_once_per_tu_and_rejects_a_missing_instant() {
+    // M0 and M1 each output at T0, T1 and T0. §6.4.12, §E.5.7
+    // specify 2 display ticks of 1/50 s between successive TUs.
+    let body = include_bytes!("../../../../../../codec/av2/tests/data/avm-mlayer-scaled.obu");
+    for (flag, last, middle_ticks) in [(0xa4, 2 * STEP, 3600), (0x20, 100_000_000, 5400)] {
+        let ci = [11, 0x60, 4, 0, 0, 0, 1, 0, 0, 0, 50, flag];
+        let raw = [&body[..42], &ci, &body[42..]].concat();
+        let mut input = parameters::texture_stream(&raw);
+        input[3].set_decode_timestamp_ns(last);
+        input[3].set_presentation_timestamp_ns(last);
+        duration(&mut input[3], 17_000_000);
+        for kind in [Av02, Au02] {
+            if flag == 0xa4 {
+                let mut mux = live(kind, true);
+                mux.push_frame(&input[0]).unwrap();
+                mux.push_frame(&input[1]).unwrap();
+                let mut late = input[2].clone();
+                late.set_decode_timestamp_ns(2 * STEP);
+                late.set_presentation_timestamp_ns(2 * STEP);
+                assert!(matches!(
+                    mux.push_frame(&late),
+                    Err(Mp4AdapterError::InvalidSampleTable(_))
+                ));
+                mux.push_frame(&input[2]).unwrap();
+                mux.push_frame(&input[3]).unwrap();
+            }
+            let end = u64::from(3600 + middle_ticks);
+            for wire in [
+                encoded(kind, false, &input),
+                encoded(kind, true, &input),
+                segment(kind, &input),
+            ] {
+                assert_eq!(
+                    sample_clocks(&wire),
+                    [
+                        (0, 0, 3600),
+                        (3600, 3600, middle_ticks),
+                        (end, i128::from(end), 1530)
+                    ]
+                );
+                assert_eq!(annex_b::extract(&wire).concat(), &body[..]);
+            }
+        }
+    }
+}
+
+#[test]
 fn unrepresentable_fixed_clock_does_not_activate_a_description() {
     let mut mux = live(Av02, false);
     let key = content::interpreted(FIXED);
     mux.push_frame(&configuration(&key)).unwrap();
-    // One picture per tick at 90001 Hz, or a sequence where temporal
-    // filtering can change which instants the signalled rate applies to.
+    // One picture per tick at 90001 Hz.
     let fast = content::interpreted(&[4, 0, 0, 0, 1, 0, 1, 0x5f, 0x91, 0xd0]);
-    let layered = parse_gray(&[&IVF[44..46], &content::temporal_key(&[])].concat())
-        .with_external_content(*key.config().unwrap().content_interpretation().unwrap())
-        .unwrap();
     assert!(matches!(
         mux.push_frame(&configuration(&fast)),
         Err(Mp4AdapterError::InvalidSampleTable(_))
     ));
-    assert!(matches!(
-        mux.push_frame(&configuration(&layered)),
-        Err(Mp4AdapterError::UnsupportedCodec(_))
-    ));
+
     mux.push_frame(&video(key, 0, 0)).unwrap();
     assert_eq!(mux.pending_samples(), 1);
 
@@ -550,6 +590,53 @@ fn unrepresentable_fixed_clock_does_not_activate_a_description() {
     ));
     assert!(!mux.init_emitted());
     assert_eq!(mux.pending_samples(), 0);
+}
+
+#[test]
+fn a_final_show_existing_cannot_mask_earlier_implicit_output_in_the_same_tu() {
+    // AVM 1.0.0, reordered implicit pictures followed by derived SEFs.
+    // The third TU has two different presentation instants. A final SEF
+    // alone cannot prove the original fixed interval will survive CI removal.
+    let tip = include_bytes!("../../../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    let raw = [
+        &[
+            1, 8, 24, 4, 0x88, 0x0a, 1, 0xc5, 0x5f, 0xff, 3, 0xcc, 0, 0, 1, 0xed, 0xdc, 0xd0, 0x13,
+            0x57, 0xe7, 0x77, 0xea, 0x4d, 0xcc, 0xad, 0x20,
+        ][..],
+        &[11, 0x60, 4, 0, 0, 0, 1, 0, 0, 0, 50, 0xa4],
+        &tip[42..74],
+        &[
+            1, 8, 11, 0x1c, 0xf0, 8, 0x99, 0x0d, 0x21, 0xf0, 3, 0, 0x8a, 0x34, 3, 0x30, 0xc0, 0x0c,
+        ],
+        &[
+            1, 8, 0x20, 0x9c, 0x40, 0xe4, 0x0a, 0x86, 0x90, 0xf0, 0x2f, 0x5e, 0x77, 0xf0,
+        ],
+        &tip[53..74],
+        &[3, 0xb0, 0x60, 0xce, 1, 8, 4, 0xb0, 0x40, 0xc8, 0x0c],
+    ]
+    .concat();
+    let input = parameters::texture_stream(&raw);
+    assert_eq!(input.len(), 5);
+    let MediaFrame::Video {
+        payload: VideoFrameUnit::Av2 { unit },
+        ..
+    } = &input[3]
+    else {
+        panic!()
+    };
+    assert_eq!(
+        unit.frames().iter().map(|f| f.output()).collect::<Vec<_>>(),
+        [Av2Output::Implicit, Av2Output::ShowExisting]
+    );
+    for kind in [Av02, Au02] {
+        let mut mux = live(kind, false);
+        for frame in &input[..3] {
+            mux.push_frame(frame).unwrap();
+        }
+        assert!(
+            matches!(mux.push_frame(&input[3]), Err(Mp4AdapterError::UnsupportedCodec(reason)) if reason.contains("immediate output"))
+        );
+    }
 }
 
 #[test]

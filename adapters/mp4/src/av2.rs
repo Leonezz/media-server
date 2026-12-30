@@ -162,17 +162,85 @@ impl SequenceConstraint {
     }
 }
 
+/// Return the common decoder configuration of a complete transport sample.
+/// All temporal and embedded layers travel together. A single MediaFrame
+/// cannot carry different configurations or colours for its pictures.
+pub fn av2_transport_config(unit: &Av2TemporalUnit) -> Mp4AdapterResult<&Av2FrameConfig> {
+    if unit.waiting_xlayers() != 0 {
+        return Err(Mp4AdapterError::UnsupportedCodec(
+            "AV2 transport cannot skip waiting layers".into(),
+        ));
+    }
+    let config = active(unit)?;
+    transport_obu(config.sequence())?;
+    for record in unit.obus() {
+        transport_obu(&record.obu)?;
+    }
+    // A sparse sample may inherit parameter records from a previous TU
+    // or the file's decoder configuration. Validate the effective sources.
+    for frame in unit.frames() {
+        if frame.stream_id() != 0 || frame.header().xlayer_id() != 0 {
+            return Err(Mp4AdapterError::UnsupportedCodec(
+                "AV2 transport requires a single extended layer at X0".into(),
+            ));
+        }
+        if let Some(s) = frame.layer_selection() {
+            for source in [
+                s.msdo(),
+                s.local(),
+                s.global(),
+                s.local_atlas(),
+                s.global_atlas(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                transport_obu(source.obu())?;
+            }
+        }
+    }
+    let explicit = config
+        .content_interpretation()
+        .and_then(Av2ContentInterpretation::color);
+    layer_color(unit, explicit)?;
+    Ok(config)
+}
+
+fn check_embedded_presentation(content: Option<&Av2ContentInterpretation>) -> Mp4AdapterResult<()> {
+    if content.is_some_and(|ci| ci.chroma_positions.is_some() || ci.aspect_ratio.is_some()) {
+        return Err(Mp4AdapterError::UnsupportedCodec(
+            "AV2 embedded layers require layer-specific chroma positions or aspect ratios".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn transport_obu(obu: &Av2Obu) -> Mp4AdapterResult<()> {
+    check_layers(obu, LayerScope::TextureStream)
+}
+
+#[derive(Clone, Copy)]
+enum LayerScope {
+    Single(Av2AlphaRole),
+    TextureStream,
+}
+
 pub(crate) fn single_layer(obu: &Av2Obu) -> Mp4AdapterResult<()> {
     single_layer_for(obu, Av2AlphaRole::Colour)
 }
 
 fn single_layer_for(obu: &Av2Obu, role: Av2AlphaRole) -> Mp4AdapterResult<()> {
+    check_layers(obu, LayerScope::Single(role))
+}
+
+fn check_layers(obu: &Av2Obu, scope: LayerScope) -> Mp4AdapterResult<()> {
+    let single = matches!(scope, LayerScope::Single(_));
     let header = obu.header();
     let unsupported = || Mp4AdapterError::UnsupportedCodec("multilayer AV2 file track".into());
     if !matches!(header.xlayer_id(), 0 | GLOBAL_XLAYER_ID)
-        || header.mlayer_id() != 0
+        || single && header.mlayer_id() != 0
         || header.obu_type == Av2ObuType::Msdo
-        || obu.sequence_header().is_some_and(|s| s.max_mlayer_id != 0)
+        || single && obu.sequence_header().is_some_and(|s| s.max_mlayer_id != 0)
     {
         return Err(unsupported());
     }
@@ -184,17 +252,24 @@ fn single_layer_for(obu: &Av2Obu, role: Av2AlphaRole) -> Mp4AdapterResult<()> {
             .xlayer(0)
             .and_then(|x| x.lcr_embedded_layer_info.as_ref())
         {
-            if info.lcr_mlayer_map != 1 {
+            if single && info.lcr_mlayer_map != 1 {
                 return Err(unsupported());
             }
-            let layer = info.layer(0).ok_or_else(unsupported)?;
-            let required = match role {
-                Av2AlphaRole::Colour => (Av2LcrLayerType::Texture, None),
-                Av2AlphaRole::Auxiliary => {
+
+            let required = match scope {
+                LayerScope::TextureStream | LayerScope::Single(Av2AlphaRole::Colour) => {
+                    (Av2LcrLayerType::Texture, None)
+                }
+                LayerScope::Single(Av2AlphaRole::Auxiliary) => {
                     (Av2LcrLayerType::Auxiliary, Some(Av2LcrAuxiliaryType::Alpha))
                 }
             };
-            if (layer.lcr_layer_type, layer.lcr_auxiliary_type) != required {
+            if info.layers.is_empty()
+                || info
+                    .layers
+                    .iter()
+                    .any(|layer| (layer.lcr_layer_type, layer.lcr_auxiliary_type) != required)
+            {
                 return Err(Mp4AdapterError::UnsupportedCodec(
                     "AV2 layer configuration conflicts with the track role".into(),
                 ));
@@ -225,13 +300,14 @@ fn single_layer_for(obu: &Av2Obu, role: Av2AlphaRole) -> Mp4AdapterResult<()> {
                 return Err(unsupported());
             }
             let more = match &op.layers {
-                Av2OperatingPointLayers::Local(l) => l.ops_mlayer_info.ops_mlayer_map > 1,
+                Av2OperatingPointLayers::Local(l) => single && l.ops_mlayer_info.ops_mlayer_map > 1,
                 Av2OperatingPointLayers::Global(g) => {
                     g.ops_xlayer_map != 1
-                        || g.layers.iter().any(|l| {
-                            matches!(l.ops_mlayer_info,
+                        || single
+                            && g.layers.iter().any(|l| {
+                                matches!(l.ops_mlayer_info,
                         Av2OpsLayerSource::Explicit(map) if map.ops_mlayer_map > 1)
-                        })
+                            })
                 }
             };
             if more {
@@ -267,6 +343,9 @@ impl Presentation {
             chroma: None,
             pasp: None,
         };
+        if config.syntax().prefix.max_mlayer_id != 0 {
+            check_embedded_presentation(config.content_interpretation())?;
+        }
         let Some(ci) = config.content_interpretation() else {
             return Ok(result);
         };
@@ -335,17 +414,26 @@ fn layer_color(
     unit: &Av2TemporalUnit,
     container: Option<Av2Color>,
 ) -> Mp4AdapterResult<Option<Av2Color>> {
-    // One sample publishes one presentation. X and M are fixed by the
-    // single-layer binding. Check each represented T against the same OPS.
+    // X is fixed. OPS membership is a function of both M and T.
     let first = &unit.frames()[0];
-    let color = frame_color(unit, first, container)?;
-    let mut seen = 1u8 << first.header().tlayer_id();
+    // §3.2.3.1: a direct nclx can complete the first M, never a
+    // different M. A layered track can share a colour only when the
+    // coded declarations already agree without this override.
+    let layered = first.config().syntax().prefix.max_mlayer_id != 0;
+    let external = container.filter(|_| !layered);
+    let color = frame_color(unit, first, external)?;
+    let mut seen = [0u8; u8::BITS as usize];
+    seen[usize::from(first.header().mlayer_id())] = 1 << first.header().tlayer_id();
     for frame in &unit.frames()[1..] {
-        let bit = 1u8 << frame.header().tlayer_id();
-        if seen & bit == 0 && frame_color(unit, frame, container)? != color {
+        let row = &mut seen[usize::from(frame.header().mlayer_id())];
+        let bit = 1 << frame.header().tlayer_id();
+        if *row & bit == 0 && frame_color(unit, frame, external)? != color {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
         }
-        seen |= bit;
+        *row |= bit;
+    }
+    if layered && container.is_some_and(|value| value != color.unwrap_or(DEFAULT_COLOR)) {
+        return Err(Mp4AdapterError::Av2ConfigurationMismatch);
     }
     Ok(color)
 }
@@ -406,7 +494,14 @@ pub(crate) fn apply_content(
     content: Option<Av2ContentInterpretation>,
     has_nclx: bool,
 ) -> Mp4AdapterResult<Av2TemporalUnit> {
-    Ok(match resolved_content(&unit, content, has_nclx)? {
+    let resolved = resolved_content(&unit, content, has_nclx)?;
+    if active(&unit)?.syntax().prefix.max_mlayer_id != 0 {
+        // The original LCR/OPS still carry the checked colour. Do
+        // not synthesize CI for unrelated embedded layers (§6.14).
+        check_embedded_presentation(content.as_ref())?;
+        return Ok(unit);
+    }
+    Ok(match resolved {
         Some(ci) => unit.with_external_content(ci)?,
         None => unit,
     })
@@ -485,6 +580,15 @@ pub(crate) fn external_content(
     Ok(Some(ci))
 }
 
+pub(crate) fn validate_transport_description(
+    config: &Av2CodecConfiguration,
+) -> Mp4AdapterResult<()> {
+    for obu in config.obus() {
+        transport_obu(obu)?;
+    }
+    validate_sequence_bank(config)
+}
+
 pub(crate) fn validate_description(
     config: &Av2CodecConfiguration,
     role: Av2AlphaRole,
@@ -558,6 +662,54 @@ pub(crate) fn active(unit: &Av2TemporalUnit) -> Mp4AdapterResult<&Av2FrameConfig
     })
 }
 
+// The lowest embedded layer is selected at the sample description,
+// not afresh in each TU. Keep its binding with the parser that owns
+// this description so a failed mux candidate cannot change either one.
+#[derive(Clone)]
+pub(crate) struct TransportDecoder {
+    pub(crate) assembler: Av2TemporalAssembler,
+    direct: crate::demux::Av2DirectBinding,
+}
+
+impl TransportDecoder {
+    pub(crate) fn new(config: &Av2CodecConfiguration, offset: u64) -> Mp4AdapterResult<Self> {
+        Ok(Self {
+            assembler: bind(config, offset)?,
+            direct: Default::default(),
+        })
+    }
+
+    pub(crate) fn decode(
+        &mut self,
+        config: &Av2CodecConfiguration,
+        file_offset: u64,
+        raw: Bytes,
+    ) -> Mp4AdapterResult<Av2TemporalUnit> {
+        let unit = decode_all_layers(&mut self.assembler, config, file_offset, raw)?;
+        av2_transport_config(&unit)?;
+        Ok(unit)
+    }
+
+    pub(crate) fn assemble(&mut self, sample: Av2Sample) -> Mp4AdapterResult<Av2TemporalUnit> {
+        let unit = self
+            .assembler
+            .assemble_external_unit(0, sample.into_obus())?;
+        av2_transport_config(&unit)?;
+        Ok(unit)
+    }
+
+    pub(crate) fn check_direct(
+        &mut self,
+        unit: &Av2TemporalUnit,
+        pixi: Option<&Av2PixelInformationBox>,
+    ) -> Mp4AdapterResult<()> {
+        check_channels(pixi, Av2AlphaRole::Colour)?;
+        self.direct
+            .observe(unit)?
+            .validate_properties(unit, pixi, None, false)
+    }
+}
+
 pub(crate) fn decode(
     assembler: &mut Av2TemporalAssembler,
     config: &Av2CodecConfiguration,
@@ -574,7 +726,6 @@ pub(crate) fn decode(
         Av2AlphaRole::Colour,
     )
 }
-
 pub(crate) fn decode_for(
     assembler: &mut Av2TemporalAssembler,
     config: &Av2CodecConfiguration,
@@ -728,15 +879,6 @@ pub(crate) fn verify_projection(
     Ok(())
 }
 
-pub(crate) fn assemble(
-    assembler: &mut Av2TemporalAssembler,
-    sample: Av2Sample,
-    pixi: Option<&Av2PixelInformationBox>,
-    offset: usize,
-) -> Mp4AdapterResult<Av2TemporalUnit> {
-    assemble_for(assembler, sample, pixi, offset, Av2AlphaRole::Colour)
-}
-
 fn assemble_for(
     assembler: &mut Av2TemporalAssembler,
     sample: Av2Sample,
@@ -760,6 +902,9 @@ pub(crate) fn single_layer_config<'a>(
     role: Av2AlphaRole,
 ) -> Mp4AdapterResult<&'a Av2FrameConfig> {
     let config = active(unit)?;
+    // An av02 sample can have no sequence header of its own and
+    // consist entirely of M0 even in a layered sequence.
+    single_layer_for(config.sequence(), role)?;
     check_channels(pixi, role)?;
     if let Some(pixi) = pixi {
         pixi.validate_direct(unit, (0, 0))?;

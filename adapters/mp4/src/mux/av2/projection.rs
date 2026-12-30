@@ -61,7 +61,7 @@ fn headers<'a>(
         external.push(config.sequence());
     }
     for obu in &external {
-        av2::single_layer(obu)?;
+        av2::transport_obu(obu)?;
     }
     external.sort_by_key(|o| Av2Sample::configuration_order(o));
     Ok(external)
@@ -103,7 +103,13 @@ fn frame_prefix(obu: &Av2Obu) -> bool {
 fn insert_parameters<'a>(records: &mut Vec<&'a Av2Obu>, frame: &'a Av2CodedFrame) {
     let config = frame.config();
     let mut inputs = Vec::new();
-    let matching_layer = |o: &Av2Obu| o.header().tlayer_id() == frame.header().tlayer_id();
+    let matching_layer = |o: &Av2Obu| {
+        let h = o.header();
+        let f = frame.header();
+        h.tlayer_id() == f.tlayer_id()
+            && h.mlayer_id() == f.mlayer_id()
+            && h.xlayer_id() == f.xlayer_id()
+    };
     if config.multi_frame_is_external()
         && let Some(mfh) = config.multi_frame()
         && matching_layer(mfh)
@@ -177,7 +183,7 @@ pub(super) fn project(
         match obu.header().obu_type {
             Kind::TemporalDelimiter | Kind::Padding => continue,
             Kind::ContentInterpretation => {
-                av2::single_layer(obu)?;
+                av2::transport_obu(obu)?;
                 if obu.content_interpretation() != activated.content_interpretation() {
                     return Err(Mp4AdapterError::Av2ConfigurationMismatch);
                 }

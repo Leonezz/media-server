@@ -966,3 +966,177 @@ fn changed_copies_and_missing_points_never_borrow_a_prior_description() {
         })
     ));
 }
+
+const TIP: &[u8] = include_bytes!("../../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+const SCALED: &[u8] = include_bytes!("../../../../../codec/av2/tests/data/avm-mlayer-scaled.obu");
+
+pub(super) fn texture_stream(raw: &[u8]) -> Vec<MediaFrame> {
+    let mut frames = Vec::new();
+    let mut assembler = Av2TemporalAssembler::default();
+    let mut at = 0;
+    let mut push = |unit: Av2TemporalUnit| {
+        if frames.is_empty() {
+            frames.push(configuration(&unit));
+        }
+        let time = (frames.len() - 1) as u64 * STEP;
+        frames.push(video(unit, time, time));
+    };
+    for obu in Av2ObuStream::decode_exact(raw).unwrap().obus {
+        let len = obu.encoded_len();
+        if let Some(unit) = assembler.push(at, obu).unwrap() {
+            push(unit);
+        }
+        at += len;
+    }
+    push(assembler.finish().unwrap().unwrap());
+    frames
+}
+
+// Two independent closed keys encoded with the same SH. The first
+// description can start at M1, provided M0 never appears under that entry.
+fn texture_keys() -> (Vec<u8>, Vec<u8>) {
+    let upper = [&[32, 0x90, 0x20, TIP[44], 10][..], &TIP[46..74]].concat();
+    let sh = [
+        1, 8, 0x18, 4, 0x88, 0x0a, 1, 0x45, 0x5f, 0xff, 3, 0xcc, 0, 0, 1, 0xed, 0xdc, 0xd0, 0x13,
+        0x57, 0xe7, 0x77, 0xea, 0x4d, 0xcc, 0xad, 0x20,
+    ];
+    (
+        [&sh[..], &upper].concat(),
+        [&sh[..], &TIP[42..74], &upper].concat(),
+    )
+}
+
+#[test]
+fn direct_nclx_cannot_silently_move_to_a_lower_embedded_layer_without_pixi() {
+    let (first, second) = texture_keys();
+    let (_, mut movie) = init(&encoded(Au02, true, &texture_stream(&first)));
+    let mut entry = movie.tracks[0].mdia.minf.stbl.stsd.entries.remove(0);
+    for nclx in [true, false] {
+        let SampleEntry::Av2 {
+            pixi, visual_ext, ..
+        } = &mut entry
+        else {
+            panic!()
+        };
+        *pixi = None;
+        if !nclx {
+            visual_ext.colr = None;
+        }
+        let data = custom_stream(
+            Au02,
+            |_, movie| {
+                movie.tracks[0].mdia.minf.stbl.stsd.entries[0] = entry.clone();
+            },
+            &[(1, &first[2..]), (1, &second[2..])],
+        );
+        let mut reader = Mp4Demuxer::open(Cursor::new(data), Default::default()).unwrap();
+        let mut picture = || {
+            while let Some(frame) = reader.next_frame()? {
+                if let MediaFrame::Video {
+                    payload: VideoFrameUnit::Av2 { unit },
+                    ..
+                } = frame
+                {
+                    return Ok::<_, Mp4AdapterError>(unit.frames().len());
+                }
+            }
+            panic!("missing AV2 picture")
+        };
+        assert_eq!(picture().unwrap(), 1);
+        if nclx {
+            let failure = picture().unwrap_err();
+            assert!(yams_diagnostics::typed_causes::<Mp4AdapterError>(&failure).any(|e| matches!(e, Mp4AdapterError::UnsupportedCodec(reason) if reason.contains("first layer"))));
+        } else {
+            assert_eq!(picture().unwrap(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_new_au02_colour_description_binds_its_own_first_embedded_layer() {
+    let (first, second) = texture_keys();
+    // Both layers of the new sequence carry the same full-range BT.709 OPS.
+    let color = [9, 0x48, 1, 0, 4, 3, 0x30, 0x0c, 0x44, 0x40];
+    let raw = [&first[..], &second[..2], &color, &second[2..]].concat();
+    let input = texture_stream(&raw);
+    assert_eq!(input.len(), 3);
+    let bytes = encoded(Au02, false, &input);
+    let (_, movie) = init(&bytes);
+    assert_eq!(movie.tracks[0].mdia.minf.stbl.stsd.entries.len(), 2);
+    let frames = read(&bytes);
+    assert_eq!(unit(&frames[2]).frames().len(), 1);
+    assert_eq!(unit(&frames[4]).frames().len(), 2);
+}
+
+#[test]
+fn layered_texture_tracks_keep_each_tu_together_and_use_the_sequence_canvas() {
+    // The middle TU of the last stream contains just M1, between two
+    // half-resolution M0 pictures. It must not rebind the direct boxes.
+    let mut upper = SCALED[85..168].to_vec();
+    upper[4] |= 8;
+    let alternating = [&SCALED[..85], &SCALED[..2], &upper, &SCALED[168..204]].concat();
+    for raw in [TIP, SCALED, &alternating] {
+        let frames = texture_stream(raw);
+        assert_eq!(frames.len(), 4);
+        for kind in [Av02, Au02] {
+            for fragmented in [false, true] {
+                let bytes = encoded(kind, fragmented, &frames);
+                let (_, movie) = init(&bytes);
+                let entries = &movie.tracks[0].mdia.minf.stbl.stsd.entries;
+                let [SampleEntry::Av2 { visual, .. }] = entries.as_slice() else {
+                    panic!()
+                };
+                assert_eq!((visual.width, visual.height), (64, 64));
+                let actual = read(&bytes);
+                assert_eq!(actual.len(), 5);
+                for (i, (source, out)) in frames[1..].iter().zip(&actual[2..]).enumerate() {
+                    let MediaFrame::Video { frame_info, .. } = out else {
+                        panic!()
+                    };
+                    assert_eq!(frame_info.timestamp.dts(), i as u64 * STEP);
+                    assert_eq!(frame_info.timestamp.pts(), frame_info.timestamp.dts());
+                    assert_eq!(frame_info.frame_type == FrameType::KeyFrame, i == 0);
+                    let layers = |u: &Av2TemporalUnit| {
+                        u.frames()
+                            .iter()
+                            .map(|f| {
+                                let h = f.header();
+                                (h.mlayer_id(), h.tlayer_id(), f.display_size(), f.output())
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(layers(unit(out)), layers(unit(source)));
+                    assert_eq!(
+                        unit(out).config().unwrap().sequence_is_external(),
+                        kind == Av02
+                    );
+                }
+                let payload = |bytes: &[u8]| {
+                    extract_top_level_boxes(bytes)
+                        .into_iter()
+                        .filter(|(k, _)| *k == FourCC::MDAT)
+                        .flat_map(|(_, data)| data)
+                        .collect::<Vec<_>>()
+                };
+                let mut expected = Vec::new();
+                for frame in &frames[1..] {
+                    for record in unit(frame).obus() {
+                        if record.obu.header().obu_type == Av2ObuType::TemporalDelimiter
+                            || kind == Av02
+                                && mp4_formats::boxes::Av2Sample::configuration_order(&record.obu)
+                                    .is_some()
+                        {
+                            continue;
+                        }
+                        expected.extend(record.obu.encode_to_vec().unwrap());
+                    }
+                }
+                assert_eq!(payload(&bytes), expected);
+                assert_eq!(annex_b::extract(&bytes).concat(), raw);
+                let other = if kind == Av02 { Au02 } else { Av02 };
+                let transposed = encoded(other, !fragmented, &actual);
+                assert_eq!(read(&transposed).len(), 5);
+            }
+        }
+    }
+}

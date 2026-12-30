@@ -9,7 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use codec_av2::assembly::{Av2TemporalAssembler, Av2TemporalUnit};
+use codec_av2::assembly::Av2TemporalUnit;
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     audio::{AudioCodecCommon, AudioConfig, AudioFrameInfo},
@@ -81,7 +81,7 @@ struct SelectedTrack {
     record_base: u64,
     effective_video: Option<Arc<VideoConfig>>,
     parameters: Option<InbandParameterSets>,
-    av2: Option<Box<Av2TemporalAssembler>>,
+    av2: Option<Box<crate::av2::TransportDecoder>>,
     av2_constraint: crate::av2::SequenceConstraint,
     edit: Result<Option<PresentationEdit>, crate::timeline::MediaEditError>,
     frag: TrackFragmentDefaults,
@@ -547,6 +547,7 @@ impl SelectedTrack {
                 pixi,
                 content,
                 has_nclx,
+                has_direct_properties,
                 width,
                 height,
                 ..
@@ -571,15 +572,14 @@ impl SelectedTrack {
                         } else {
                             0
                         };
-                        self.av2 = Some(Box::new(crate::av2::bind(config, offset)?));
+                        self.av2 =
+                            Some(Box::new(crate::av2::TransportDecoder::new(config, offset)?));
                     }
-                    let unit = crate::av2::decode(
-                        self.av2.as_deref_mut().expect("AV2 description bound"),
-                        config,
-                        pixi.as_ref(),
-                        sample.file_offset,
-                        raw,
-                    )?;
+                    let stream = self.av2.as_deref_mut().expect("AV2 description bound");
+                    let unit = stream.decode(config, sample.file_offset, raw)?;
+                    if *has_direct_properties {
+                        stream.check_direct(&unit, pixi.as_ref())?;
+                    }
                     // Inspection keeps the raw clock and TU together for the
                     // same validation as file-only descriptions in the analyzer.
                     if matches!(usage, SampleUse::Deliver { .. }) {

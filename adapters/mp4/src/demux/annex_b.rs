@@ -53,7 +53,7 @@ pub struct Av2AnnexBExtractor {
 // active. Once a declaration or sample exceeds the transport contract,
 // keep the complete file path for the remainder of this extraction.
 enum Transport {
-    SingleLayer,
+    TextureStream,
     // Each reader shares its immutable bank. Compare a large external
     // declaration by value only across changes, by identity otherwise.
     Compared(Av2FrameConfig, Av2FrameConfig),
@@ -120,8 +120,8 @@ impl Av2AnnexBExtractor {
             unreachable!("checked AV2 binding")
         };
         layers::check_entry(&config, pixi.as_ref())?;
-        let transport = if config.obus().iter().all(|o| av2::single_layer(o).is_ok()) {
-            Transport::SingleLayer
+        let transport = if config.obus().iter().all(|o| av2::transport_obu(o).is_ok()) {
+            Transport::TextureStream
         } else {
             Transport::FileOnly
         };
@@ -199,21 +199,11 @@ impl Av2AnnexBExtractor {
     ) -> Mp4AdapterResult<Bytes> {
         if expected.is_some() && matches!(self.transport, Transport::FileOnly) {
             return Err(Mp4AdapterError::UnsupportedCodec(
-                "AV2 file history cannot be represented by a single transport layer".into(),
+                "AV2 file history cannot be represented by a single transport configuration".into(),
             ));
         }
         let mut source = self.source.clone();
-        let input = if expected.is_some() {
-            av2::decode(
-                &mut source,
-                &self.binding,
-                self.pixi.as_ref(),
-                source_offset,
-                payload,
-            )?
-        } else {
-            av2::decode_all_layers(&mut source, &self.binding, source_offset, payload)?
-        };
+        let input = av2::decode_all_layers(&mut source, &self.binding, source_offset, payload)?;
         av2::validate_av2_sample_clock(&input, clock)?;
         validate_av2_sample_dimensions(&input, self.dimensions.0, self.dimensions.1)?;
         if self.written == 0 && !input.is_closed_random_access() {
@@ -235,6 +225,7 @@ impl Av2AnnexBExtractor {
         let direct = binding.for_file(&input, self.has_direct_properties())?;
         let mut transport = None;
         let input = if let Some(expected) = expected {
+            av2::av2_transport_config(&input)?;
             let input = av2::apply_content(input, self.content, self.has_nclx)?;
             let selected = av2::active(&input)?;
             let unchanged = matches!(&self.transport, Transport::Compared(prior, declared)
@@ -281,10 +272,7 @@ impl Av2AnnexBExtractor {
             self.transport = transport;
         } else if expected.is_none()
             && !matches!(self.transport, Transport::FileOnly)
-            && input
-                .obus()
-                .iter()
-                .any(|r| av2::single_layer(&r.obu).is_err())
+            && av2::av2_transport_config(&input).is_err()
         {
             self.transport = Transport::FileOnly;
         }

@@ -25,8 +25,8 @@ use media_core::StreamMetadata;
 use mp4_formats::{
     av2_codec::Av2CodecString,
     boxes::{
-        AudioSampleEntryHeader, Av2AlphaRole, Av2CodecConfiguration, Av2PixelInformationBox,
-        AvcSampleEntryKind, HandlerType, HevcSampleEntryKind, SampleEntry, VisualSampleEntryHeader,
+        AudioSampleEntryHeader, Av2CodecConfiguration, Av2PixelInformationBox, AvcSampleEntryKind,
+        HandlerType, HevcSampleEntryKind, SampleEntry, VisualSampleEntryHeader,
         VisualSampleExtensions,
     },
     descriptors::{EsdsBox, ObjectTypeIndication, StreamType},
@@ -38,8 +38,8 @@ use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 mod manifest;
 pub use crate::av2::{
     Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, Av2EmbeddedLayer, Av2PairLayout, Av2PairTimeline,
-    Av2PlaneMatch, Av2PlaneTime, av2_allows_colour_preview, av2_unmapped_channels,
-    validate_av2_paired_plane, validate_av2_sample_clock,
+    Av2PlaneMatch, Av2PlaneTime, av2_allows_colour_preview, av2_transport_config,
+    av2_unmapped_channels, validate_av2_paired_plane, validate_av2_sample_clock,
 };
 pub use manifest::ManifestCodecs;
 
@@ -53,6 +53,8 @@ pub enum DecodedTrackConfig {
         pixi: Option<Av2PixelInformationBox>,
         content: Option<codec_av2::content::Av2ContentInterpretation>,
         has_nclx: bool,
+        /// Direct visual boxes can select an embedded layer even without pixi.
+        has_direct_properties: bool,
         width: u16,
         height: u16,
         bitrate_bps: Option<u32>,
@@ -161,7 +163,7 @@ pub fn validate_av2_sample_dimensions(
 fn decode_av2_entry(entry: &SampleEntry) -> Mp4AdapterResult<DecodedTrackConfig> {
     let properties = av2_entry_properties(entry)?;
     if let DecodedTrackConfig::Av2 { config, pixi, .. } = &properties {
-        crate::av2::validate_description(config, Av2AlphaRole::Colour)?;
+        crate::av2::validate_transport_description(config)?;
         crate::av2::check_transport_channels(pixi.as_ref())?;
     }
     Ok(properties)
@@ -193,6 +195,7 @@ pub(crate) fn av2_entry_properties(entry: &SampleEntry) -> Mp4AdapterResult<Deco
         pixi: pixi.clone(),
         content: crate::av2::external_content(visual_ext, pixi.as_ref(), *pasp)?,
         has_nclx: visual_ext.colr.is_some(),
+        has_direct_properties: crate::demux::Av2DirectBinding::required_by_entry(entry),
         width: visual.width,
         height: visual.height,
         bitrate_bps: btrt.map(|b| b.avg_bitrate).filter(|&br| br > 0),
@@ -876,7 +879,7 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             Some(out)
         }
         SampleEntry::Av2 { config, .. } => {
-            crate::av2::validate_description(config, Av2AlphaRole::Colour).ok()?;
+            crate::av2::validate_transport_description(config).ok()?;
             let declared = Av2CodecString::from_configuration(config)?;
             declared.has_defined_limits().then(|| declared.to_string())
         }

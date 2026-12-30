@@ -258,7 +258,10 @@ impl Av2AnnexBExtractor {
         direct: Option<Av2DirectLayer>,
         transport: bool,
     ) -> Mp4AdapterResult<()> {
-        if transport {
+        // Only single-M transport merges the sample-entry properties
+        // into a common CI. With embedded layers, check the actual
+        // direct layer and each other layer separately below.
+        if transport && av2::active(input)?.syntax().prefix.max_mlayer_id == 0 {
             let signalled = av2::active(output)?.content_interpretation().copied();
             if signalled != self.content
                 || av2::resolved_content(output, signalled, self.has_nclx)?

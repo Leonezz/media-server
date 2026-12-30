@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use codec_av2::{
-    assembly::{Av2AssemblyPosition, Av2FrameConfig, Av2TemporalAssembler, Av2TemporalUnit},
+    assembly::{Av2AssemblyPosition, Av2FrameConfig, Av2TemporalUnit},
     seq::Av2ChromaFormat,
 };
 use codec_common::{
@@ -22,9 +22,9 @@ use codec_common::{
 };
 use media_core::sample::SampleClock;
 use mp4_formats::boxes::{
-    Av2AlphaRole, Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox,
-    Av2SampleEntryKind, InBandAv2CodecConfigurationBox, PixelChannelId, PixelSubsampling,
-    SampleEntry, VisualSampleEntryHeader, VisualSampleExtensions,
+    Av2CodecConfiguration, Av2PixelChannel, Av2PixelInformationBox, Av2SampleEntryKind,
+    InBandAv2CodecConfigurationBox, PixelChannelId, PixelSubsampling, SampleEntry,
+    VisualSampleEntryHeader, VisualSampleExtensions,
 };
 use wire_codec::WireEncode;
 
@@ -221,7 +221,7 @@ impl Target {
 // A raw MP4 sample has no upstream assembly identity. Preserve its physical
 // parameter bank without claiming it was assembled by the typed source.
 struct Decoder {
-    assembler: Av2TemporalAssembler,
+    stream: av2::TransportDecoder,
     source: Option<Av2AssemblyPosition>,
     binding: Arc<Av2CodecConfiguration>,
     presentation: av2::Presentation,
@@ -307,9 +307,9 @@ impl Av2Track {
                 self.selection.as_ref().map(|s| &s.base.binding),
             )?,
             Av2SampleEntryKind::Au02 => {
-                av2::single_layer(config.sequence())?;
+                av2::transport_obu(config.sequence())?;
                 for (_, obu) in config.external_parameters() {
-                    av2::single_layer(obu)?;
+                    av2::transport_obu(obu)?;
                 }
                 Arc::new(
                     InBandAv2CodecConfigurationBox {
@@ -321,7 +321,7 @@ impl Av2Track {
                 )
             }
         };
-        av2::validate_description(&binding, Av2AlphaRole::Colour)?;
+        av2::validate_transport_description(&binding)?;
         let chroma = presentation
             .chroma
             .map(|position| PixelSubsampling::for_av2_chroma(seq.chroma_format_idc, position))
@@ -415,8 +415,8 @@ impl Av2Track {
         current: Option<&MuxVideoConfig>,
     ) -> Mp4AdapterResult<Prepared> {
         let plan = self.current()?;
-        let pixels = plan.target.projected()?;
-        let activated = av2::active(unit)?;
+        plan.target.projected()?;
+        let activated = av2::av2_transport_config(unit)?;
         plan.validate_input(activated)?;
         // Reassembling the surviving records would otherwise make a lost
         // reference frame (or an unrelated branch) look contiguous.
@@ -436,22 +436,27 @@ impl Av2Track {
         } else {
             plan.binding().clone()
         };
-        let mut assembler = plan.candidate(&binding)?;
+        let mut stream = plan.candidate(&binding)?;
         let (sample, repeated) = projection::sample(
             records,
             &binding,
-            &assembler,
+            &stream.assembler,
             unit.is_closed_random_access(),
         )?;
         let payload = sample.encode_to_bytes()?;
-        let projected = av2::assemble(&mut assembler, sample, Some(pixels), 0)?;
+        let projected = stream.assemble(sample)?;
         if let Some(repeated) = repeated {
-            av2::verify_optional_copies(&repeated.unit, &projected, &repeated.state, &assembler)?;
+            av2::verify_optional_copies(
+                &repeated.unit,
+                &projected,
+                &repeated.state,
+                &stream.assembler,
+            )?;
         }
         av2::verify_projection(unit, &projected)?;
         let continuation = Continuation {
             decoder: Decoder {
-                assembler,
+                stream,
                 source: Some(unit.position()),
                 binding,
                 presentation: plan.presentation_for(&projected)?,
@@ -479,12 +484,21 @@ impl Av2Track {
         if display::timing(config).is_some() {
             return Err(Mp4AdapterError::Av2ConfigurationMismatch);
         }
-        let (binding, pixels) = match &plan.target {
-            Target::Projected(pixels) => (plan.binding(), Some(pixels)),
-            Target::Source(source) => (&plan.binding, source.entry.pixels()),
+        let binding = match &plan.target {
+            Target::Projected(_) => plan.binding(),
+            Target::Source(_) => &plan.binding,
         };
-        let mut assembler = plan.candidate(binding)?;
-        let unit = av2::decode(&mut assembler, binding, pixels, 0, payload.clone())?;
+        let mut stream = plan.candidate(binding)?;
+        let unit = match &plan.target {
+            Target::Projected(_) => stream.decode(binding, 0, payload.clone())?,
+            Target::Source(source) => av2::decode(
+                &mut stream.assembler,
+                binding,
+                source.entry.pixels(),
+                0,
+                payload.clone(),
+            )?,
+        };
         // The remuxer can receive rebased or rounded nanoseconds. Neither
         // can establish that the original ctts/trun offset was zero.
         av2::validate_av2_sample_clock(&unit, clock)?;
@@ -506,7 +520,7 @@ impl Av2Track {
         };
         let continuation = Continuation {
             decoder: Decoder {
-                assembler,
+                stream,
                 source: None,
                 binding: binding.clone(),
                 presentation,
@@ -571,17 +585,17 @@ impl Plan {
     fn candidate(
         &self,
         binding: &Arc<Av2CodecConfiguration>,
-    ) -> Mp4AdapterResult<Av2TemporalAssembler> {
+    ) -> Mp4AdapterResult<av2::TransportDecoder> {
         match self.active.as_ref() {
-            Some(active) if Arc::ptr_eq(binding, &active.binding) => Ok(active.assembler.clone()),
-            _ => av2::bind(binding, 0),
+            Some(active) if Arc::ptr_eq(binding, &active.binding) => Ok(active.stream.clone()),
+            _ => av2::TransportDecoder::new(binding, 0),
         }
     }
 
     fn finish(
         &self,
         unit: Av2TemporalUnit,
-        continuation: Continuation,
+        mut continuation: Continuation,
         payload: Bytes,
         info: &VideoFrameInfo,
         current: Option<&MuxVideoConfig>,
@@ -598,7 +612,7 @@ impl Plan {
         if unit.is_closed_random_access() != is_sync {
             return Err(Mp4AdapterError::Av2SyncMismatch);
         }
-        let decoder = &continuation.decoder;
+        let decoder = &mut continuation.decoder;
         if let Target::Source(source) = &self.target {
             let changed = self.binding_changed(&decoder.binding);
             return Ok(Prepared {
@@ -615,7 +629,14 @@ impl Plan {
             }
             _ => None,
         });
-        let size = unit.display_size();
+        // A sparse TU may contain only a smaller embedded layer.
+        // Keep the common sequence bounds in this sample description.
+        let seq = &self.expected.syntax().prefix;
+        let size = if seq.max_mlayer_id != 0 {
+            Some((seq.max_frame_width(), seq.max_frame_height()))
+        } else {
+            unit.display_size()
+        };
         let changed = self.active.as_ref().is_none_or(|prior| {
             !Arc::ptr_eq(&prior.binding, &decoder.binding)
                 || prior.presentation != decoder.presentation
@@ -632,10 +653,21 @@ impl Plan {
                     "AV2 display dimensions require decoder state".into(),
                 )
             })?;
+            // A new stsd slot starts a fresh parameter bank and direct
+            // layer binding even when au2C limits have not changed.
+            if !self.binding_changed(&decoder.binding) {
+                let mut fresh = av2::TransportDecoder::new(&decoder.binding, 0)?;
+                let first = fresh.decode(&decoder.binding, 0, payload.clone())?;
+                av2::verify_projection(&unit, &first)?;
+                decoder.stream = fresh;
+            }
             Some(self.description(width, height, decoder)?)
         } else {
             None
         };
+        decoder
+            .stream
+            .check_direct(&unit, Some(self.target.projected()?))?;
         Ok(Prepared {
             payload,
             description,
