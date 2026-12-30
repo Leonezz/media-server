@@ -1198,6 +1198,55 @@ fn malformed_webcodecs_identifiers_roundtrip_as_custom_without_slicing_utf8() {
 }
 
 #[test]
+fn av1_tiers_share_the_same_open_codec_vocabulary_in_msf_and_loc() {
+    use wire_codec::{SyntaxValue, TextInspect};
+
+    for (token, known) in [
+        ("av01.0.08M.08", true),
+        ("av01.0.08m.08", false),
+        ("av01.0.13H.10", true),
+        ("av01.0.13h.10", false),
+        ("av01.av01.0.08M.08", false),
+        ("av01. 0.08M.08", false),
+        ("av01.0.08M.08.PRIVATE", false),
+    ] {
+        let raw = format!(
+            r#"{{"version":"draft-02","tracks":[{{"name":"v","packaging":"loc","isLive":true,"codec":"{token}","bitrate":600000}}]}}"#
+        );
+        let report = MsfCatalog::inspect_text(&raw);
+        let catalog = report.parsed.unwrap();
+        assert_eq!(catalog, MsfCatalog::parse_text(&raw).unwrap());
+        let track = &catalog.tracks[0];
+        let codec = track.codec.as_ref().unwrap();
+        assert_eq!(codec.is_video(), known, "{token}");
+        assert_eq!(track.media_role(), known.then_some(MsfTrackRole::Video));
+        assert_eq!(codec.to_string(), token);
+        if known {
+            assert!(matches!(codec, WebCodecsCodec::Av01(_)));
+        } else {
+            assert!(matches!(codec, WebCodecsCodec::Custom(id) if id == token));
+        }
+
+        let pair = RawKeyValuePair::odd(LocProperty::ID_CODEC_STRING, token).unwrap();
+        let property = LocProperty::from_raw(pair.clone()).unwrap();
+        assert_eq!(property, LocProperty::CodecString(codec.clone()));
+        assert_eq!(property.to_raw().unwrap(), pair);
+
+        let node = report.tree.find_by_path("tracks.item[0].codec").unwrap();
+        assert_eq!(node.status, NodeStatus::Ok);
+        assert_eq!(&raw[node.span.byte_range()], format!(r#""{token}""#));
+        assert_eq!(node.value, SyntaxValue::Text("[redacted]".into()));
+        assert!(node.meaning.is_none() && node.value_info().is_none());
+        if !known {
+            let debug = format!("{catalog:?} {property:?} {:?}", report.tree);
+            assert!(!debug.contains(token) && !debug.contains("PRIVATE"));
+            let safe = catalog.encode_for_inspection().unwrap();
+            assert_eq!(safe, r#"{"version":"draft-02","tracks":[]}"#);
+        }
+    }
+}
+
+#[test]
 fn test_webcodecs_codec_concrete_rfc6381_parsing_and_display() {
     for valid in [
         "hvc1.1.6.L120.B0",

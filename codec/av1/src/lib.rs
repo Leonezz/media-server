@@ -1,7 +1,7 @@
 //! Normative Zero-I/O AV1 codec structures built on [`wire_codec`]:
 //! - **AV1 Bitstream Specification §5.3**: Open Bitstream Unit framing ([`obu::Av1ObuHeader`], [`obu::Av1ObuType`], [`obu::Av1Obu`], zero-copy [`obu::split_av1_obus`])
 //! - **AV1 Bitstream Specification §5.5**: [`seq::Av1SequenceHeader`], [`seq::Av1ColorConfig`], and temporal-unit keyframe inspection ([`seq::inspect_av1_obus`])
-//! - **AV1-ISOBMFF v1.2.0 §2.3 & §2.4**: [`av1c::Av1CodecConfigurationRecord`] (`av1C`) and [`av1c::Av01CodecStringParams`] (`av01.<profile>.<level><tier>.<bitDepth>...`)
+//! - **AV1-ISOBMFF v1.2.0 §2.3 & §5**: [`av1c::Av1CodecConfigurationRecord`] (`av1C`) and [`av1c::Av01CodecStringParams`] (`av01.<profile>.<level><tier>.<bitDepth>...`)
 
 pub mod av1c;
 #[cfg(feature = "decode")]
@@ -191,6 +191,57 @@ mod tests {
     }
 
     #[test]
+    fn av01_tier_accepts_only_the_registered_uppercase_letters() {
+        use wire_codec::{NodeStatus, SyntaxValue, TextInspect, ValueKey};
+        use yams_diagnostics::Diagnostic;
+
+        for (input, offset, expected) in [
+            (" av01.0.08M.08 ", 10, Some(Av1Tier::Main)),
+            ("0.13H.10", 4, Some(Av1Tier::High)),
+            (" av01.0.08m.08 ", 10, None),
+            ("0.13h.10", 4, None),
+            ("av01.0.05h.08", 9, None),
+            ("av01.0.08X.08", 9, None),
+        ] {
+            let plain = input.parse::<Av01CodecStringParams>();
+            let report = Av01CodecStringParams::inspect_text(input);
+            let node = report.tree.find_by_path("tier").unwrap();
+            let token = &input[offset..offset + 1];
+            assert_eq!(node.span.byte_range(), offset..offset + 1);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            assert!(matches!(&node.value, SyntaxValue::Text(s) if s == token));
+            if let Some(tier) = expected {
+                let parsed = plain.unwrap();
+                assert_eq!(report.parsed.unwrap(), parsed);
+                assert_eq!(parsed.tier, tier);
+                assert_eq!(node.status, NodeStatus::Ok);
+                assert_eq!(node.value_info().unwrap().key, ValueKey::Text(token));
+                assert!(report.tree.diagnostics.is_empty());
+            } else {
+                for err in [plain.unwrap_err(), report.parsed.unwrap_err()] {
+                    assert_eq!(err.diagnostic().unwrap().code(), "wire.invalid_text");
+                    let Av1CodecError::InvalidCodecString(field) = err else {
+                        panic!("expected an invalid tier token");
+                    };
+                    assert_eq!(
+                        (field.field, field.byte_offset, field.bytes),
+                        ("tier", Some(offset), 1)
+                    );
+                }
+                assert_eq!(node.status, NodeStatus::Invalid);
+                assert!(node.value_info().is_none());
+                assert!(report.tree.find_by_path("bit_depth").is_none());
+                assert_eq!(report.tree.diagnostics.len(), 1);
+                assert_eq!(report.tree.diagnostics[0].node_id, node.id);
+                assert_eq!(report.tree.diagnostics[0].span, node.span);
+            }
+        }
+    }
+
+    #[test]
     fn av01_fields_have_source_offsets_without_echoing_the_codec_string() {
         use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
         use yams_diagnostics::{Diagnostic, find_source};
@@ -210,13 +261,6 @@ mod tests {
         assert_eq!(end, valid.len());
         assert!(report.tree.find_by_path("level_tier").is_none());
         assert!(report.tree.find_by_path("chroma").is_none());
-        // The parser also accepts lowercase input. Only the literal tokens
-        // specified for av01 carry a table assignment.
-        let alias = Av01CodecStringParams::inspect_text("0.13h.10");
-        assert_eq!(alias.parsed.unwrap().tier, Av1Tier::High);
-        let lower = alias.tree.find_by_path("tier").unwrap();
-        assert!(matches!(&lower.value, SyntaxValue::Text(s) if s == "h"));
-        assert!(lower.value_info().is_none());
         for (name, range, value) in [
             ("level", 8..10, 13),
             ("chroma_sample_position", 19..20, 2),
