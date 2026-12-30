@@ -1334,11 +1334,66 @@ fn mixed_replay_resolves_the_direct_colpic_and_both_same_poc_references() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot() {
+fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
+    for (case, [_, hash]) in gpm::MixedGpm::VTM {
+        let native = matches!(case, gpm::MixedGpm::Native);
+        let s = open("mixed-gpm.vvc", ended(&without_hashes(&case.chain())));
+        let frames = assemblies(&s).unwrap().frames();
+        let mv = |id: usize, poc, slot, x, y| spatial_vector(frames[id].record, poc, slot, x, y);
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
+            let (dx, dy) = if native { (16, 0) } else { (12, -4) };
+            let expected = match i {
+                11 => {
+                    assert_eq!(units.at(16, 16).unwrap().motion, SpatialMotion::Geometric);
+                    assert_eq!(
+                        units.at(16, 0).unwrap().motion,
+                        SpatialMotion::Translational([mv(9, 3, 14, 12, -4), mv(10, 3, 14, 16, 0)])
+                    );
+                    assert_eq!(
+                        units.at(0, 16).unwrap().motion,
+                        SpatialMotion::Translational([mv(8, 2, 0, 8, 0), mv(10, 3, 14, 16, -4)])
+                    );
+                    [mv(9, 3, 14, dx - 4, dy), mv(10, 3, 14, dx, dy + 4)]
+                }
+                14 => {
+                    let (x, y) = if native { (16, -10) } else { (19, -7) };
+                    assert_eq!(
+                        units.subblock_at(16, 16).unwrap().vectors,
+                        [None, mv(12, 4, 0, x, y)]
+                    );
+                    [mv(11, 3, 0, 4, 0), mv(12, 4, 0, dx, 0)]
+                }
+                _ => return,
+            };
+            assert_eq!(
+                units.at(32, 32).unwrap().motion,
+                SpatialMotion::Translational(expected)
+            );
+        });
+    }
+}
+
+#[test]
+fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_gpm_colpic() {
     use codec_vvc::decode::DecodeError;
-    for (case, _) in gpm::RepeatedIlrp::DIRECT_COLPIC_VTM {
-        let bad = without_hashes(&gpm::RepeatedIlrp::NativeFirst.chain());
-        let good = without_hashes(&case.chain());
+    let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
+        .into_iter()
+        .map(|(case, _)| {
+            (
+                gpm::RepeatedIlrp::NativeFirst.chain(),
+                case.chain(),
+                "mixed or subpicture RPR",
+                "picture.preflight",
+            )
+        });
+    for (bad, good, reason, stage) in cases.chain([(
+        gpm::MixedGpm::LocalColPic.chain(),
+        gpm::MixedGpm::Horizontal.chain(),
+        "mixed inter-layer temporal MVP mode",
+        "picture.decode",
+    )]) {
+        let bad = without_hashes(&bad);
+        let good = without_hashes(&good);
         let control = open("clean.vvc", ended(&good));
         let s = open("two-sources.vvc", ended(&[bad, good].concat()));
         let frames = assemblies(&s).unwrap().frames();
@@ -1350,10 +1405,10 @@ fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot() {
                 panic!("published a partial AU at PU {i}")
             };
             assert_eq!(missing_prereq.frame_id(), frames[11].record);
-            assert_eq!(missing_prereq.stage(), "picture.preflight");
+            assert_eq!(missing_prereq.stage(), stage);
             assert!(matches!(
                 yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
-                Some(DecodeError::Unsupported("mixed or subpicture RPR"))
+                Some(DecodeError::Unsupported(why)) if *why == reason
             ));
         }
         for i in [14, 11] {

@@ -1,7 +1,7 @@
 //! H.266 V4 §§8.5.4.2 and 8.5.7. An LT/LT Col candidate may shift a
 //! partition's merge index. Keep native prediction only when each exact
 //! list, slot and vector can be selected together in the walker's list.
-//! For direct RPR, resample each original partition before blending.
+//! For RPR, resample each original partition before blending.
 use super::{
     CtuWalker, DecodeError, LeafCuInfo, MotionVector, MvField, Projection, Result, Temporal,
     VvcReferenceSource, VvcReferenceTarget, VvcSliceReferences, mmvd, temporal_merge,
@@ -23,6 +23,7 @@ impl<R: Copy> Temporal<'_, R> {
         &self,
         walker: &CtuWalker<'_, '_>,
         info: &LeafCuInfo,
+        mixed_rpr_lists: bool,
     ) -> Result<Projection> {
         let [n0, a0] = self.motion(0, 0)?;
         let [n1, a1] = self.motion(1, 0)?;
@@ -37,16 +38,17 @@ impl<R: Copy> Temporal<'_, R> {
             .ok_or(DecodeError::InconsistentPicture)?;
         let actual = corrected.as_deref().unwrap_or(&native);
         let geometry = Geometric::select(walker, info, actual)?;
+        let mut scaled = false;
         for (list, _, slot) in geometry.parts {
             let binding = mmvd::active(self.refs, list as usize, slot)
                 .ok_or(DecodeError::MissingReference)?;
-            if binding
+            scaled |= binding
                 .scale
                 .ok_or(DecodeError::MissingReference)?
-                .constraints_active
-            {
-                return Err(DecodeError::Unsupported("scaled geometric partition"));
-            }
+                .constraints_active;
+        }
+        if scaled && !mixed_rpr_lists {
+            return Err(DecodeError::Unsupported("scaled geometric partition"));
         }
         let (a, b) = indices(candidates, geometry.parts).ok_or(DecodeError::Unsupported(
             "geometric partition with unavailable inter-layer merge candidate",
@@ -57,7 +59,14 @@ impl<R: Copy> Temporal<'_, R> {
         // both coded indices and the original partition angle in the CU.
         merge.gpm_idx0 = a;
         merge.gpm_idx1 = b - u32::from(b > a);
-        Ok(Projection::Leaf(view, Expected::Geometric(geometry)))
+        // §8.5.7.1. When either partition is scaled, predict both
+        // from their original slots before the single geometric blend.
+        let expected = if scaled {
+            Expected::ResampledGeometric(geometry)
+        } else {
+            Expected::Geometric(geometry)
+        };
+        Ok(Projection::Leaf(view, expected))
     }
 }
 

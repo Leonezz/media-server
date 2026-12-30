@@ -5314,17 +5314,78 @@ fn a_direct_colpic_and_its_scaled_source_must_bind_their_own_pus() {
 }
 
 #[test]
-fn mixed_ilrps_still_require_a_scaled_leading_ilrp() {
-    for (case, _) in gpm::RepeatedIlrp::DIRECT_COLPIC_VTM {
-        let bad = without_suffix_sei(&gpm::RepeatedIlrp::NativeFirst.chain());
-        let good = without_suffix_sei(&case.chain());
+fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
+    for (case, hashes) in gpm::MixedGpm::VTM {
+        let native = matches!(case, gpm::MixedGpm::Native);
+        let aus = without_suffix_sei(&case.chain());
+        check_resampled_outputs(&aus, hashes, |i, _, top| {
+            let (dx, dy) = if native { (16, 0) } else { (12, -4) };
+            if i == 3 {
+                let geo = top.at(16, 16).unwrap();
+                assert!(geo.merge && !geo.skip);
+                assert_eq!(geo.motion, InterMotion::Geometric);
+                assert_eq!(geo.mts_idx, 0);
+                assert!(top.subblock_at(16, 16).is_none());
+
+                // B1 supplies L0[14], A1 supplies L1[14], B2 supplies L0[0].
+                let last = |x, y| {
+                    Some(Translation {
+                        ref_idx: 14,
+                        ..direct_vector(3)(x, y).unwrap()
+                    })
+                };
+                for (x, y, motion) in [
+                    (16, 0, [last(12, -4), last(16, 0)]),
+                    (0, 16, [direct_vector(2)(8, 0), last(16, -4)]),
+                    (0, 0, [direct_vector(2)(4, 0), direct_vector(3)(16, -4)]),
+                    (32, 32, [last(dx - 4, dy), last(dx, dy + 4)]),
+                ] {
+                    assert_eq!(
+                        top.at(x, y).unwrap().motion,
+                        InterMotion::Translational(motion)
+                    );
+                }
+            } else if i == 4 {
+                // The collocated lookup at (24,24) reads partition A.
+                let (x, y) = if native { (16, -10) } else { (19, -7) };
+                assert_eq!(
+                    top.subblock_at(16, 16),
+                    Some([None, direct_vector(4)(x, y)])
+                );
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([direct_vector(3)(4, 0), direct_vector(4)(dx, 0)])
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn mixed_ilrps_reject_an_unscaled_leading_slot_or_local_gpm_colpic() {
+    let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
+        .into_iter()
+        .map(|(case, _)| {
+            (
+                gpm::RepeatedIlrp::NativeFirst.chain(),
+                case.chain(),
+                "mixed or subpicture RPR",
+            )
+        });
+    for (bad, good, reason) in cases.chain([(
+        gpm::MixedGpm::LocalColPic.chain(),
+        gpm::MixedGpm::Horizontal.chain(),
+        "mixed inter-layer temporal MVP mode",
+    )]) {
+        let bad = without_suffix_sei(&bad);
+        let good = without_suffix_sei(&good);
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
         for au in &bad[..3] {
             decoder.decode_without_block_maps(au).unwrap();
         }
         assert!(matches!(
             failure(decoder.decode(&bad[3]), Some(2)),
-            DecodeError::Unsupported("mixed or subpicture RPR")
+            DecodeError::Unsupported(why) if why == reason
         ));
         assert!(matches!(
             failure(decoder.decode(&bad[4]), None),

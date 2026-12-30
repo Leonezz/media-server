@@ -883,6 +883,10 @@ impl RepeatedIlrp {
     ];
 
     pub fn chain(self) -> Vec<u8> {
+        mixed_const4_chain(&self.payload(), false)
+    }
+
+    fn payload(self) -> Vec<u8> {
         let mut current = vec![
             0xd4, 0x20, 0x83, 0xff, 0xff, 0xff, 0xf0, 0x87, 0xff, 0xff, 0xff, 0xf1, 0xe3, 0xdb,
             0x70, 0x00, 0x60, 0x00, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xeb, 0x09, 0x20, 0x33, 0x30,
@@ -928,7 +932,73 @@ impl RepeatedIlrp {
                 }
             }
         }
-        mixed_const4_chain(&current, false)
+        current
+    }
+}
+
+// VTM 24.0, OLS 2. POC 3 has a 16x16 GPM merge with luma and
+// joint CbCr residuals. The second partition is always L1[14]
+// (layer 2). The first uses L0[14] (layer 0) or L0[0] (POC 2).
+#[derive(Clone, Copy)]
+pub enum MixedGpm {
+    Horizontal,
+    Native,
+    Vertical,
+    LocalColPic,
+}
+
+impl MixedGpm {
+    pub const VTM: [(Self, [&str; 2]); 3] = [
+        (
+            Self::Horizontal,
+            [
+                RETAINED_TMVP_HASHES[0],
+                "c5af76e72bea6abbcec6b276020cca998c91db60fce95a54344fb294fb9a96bb",
+            ],
+        ),
+        (
+            Self::Native,
+            [
+                RETAINED_TMVP_HASHES[0],
+                "be949db1c34bbe806842d42b0858ea1c67b91810b152ef480ae1b474d5a735bc",
+            ],
+        ),
+        (
+            Self::Vertical,
+            [
+                "01f0a03aff3ee5b6d1746f6993a277fc00a32e4e4055916bd6fe959e77072abe",
+                "084868631fd7760513ce830a0e2ad4b8b6ad0efcdd10e8819e449f56c118c5da",
+            ],
+        ),
+    ];
+
+    pub fn chain(self) -> Vec<u8> {
+        let source = if matches!(self, Self::LocalColPic) {
+            RepeatedIlrp::OtherLayer
+        } else {
+            RepeatedIlrp::DirectColPic
+        };
+        // Replace the same CABAC suffix in both slice headers.
+        let mut current = source.payload();
+        current.truncate(current.len() - 17);
+        current.extend_from_slice(if matches!(self, Self::Native) {
+            &[
+                0x7a, 0xb9, 0xfc, 0xf4, 0x00, 0x67, 0xbb, 0x8c, 0xcf, 0xbe, 0x7b, 0x2f, 0xbb, 0xed,
+                0xba, 0x08, 0x3e, 0x95, 0x1f, 0xb5, 0xdc,
+            ]
+        } else {
+            &[
+                0x7a, 0xb9, 0xfc, 0xf3, 0xfd, 0xfc, 0xcd, 0xc7, 0xfb, 0x4d, 0xff, 0x31, 0xf6, 0x1c,
+                0x1f, 0xfc, 0x75, 0x7f, 0x54, 0x38,
+            ]
+        });
+        let mut data = mixed_const4_chain(&current, false);
+        if matches!(self, Self::Vertical) {
+            // Change the base PPS scaling window from 62x64 to 64x66.
+            assert_eq!(data[152], 0x0a);
+            data[152] = 0x0b;
+        }
+        data
     }
 }
 

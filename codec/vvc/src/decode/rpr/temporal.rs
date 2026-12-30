@@ -116,7 +116,7 @@ impl Sampler<'_> {
                     "mixed inter-layer temporal MVP mode",
                 ));
             }
-            return t.geometric(walker, info).map(Some);
+            return t.geometric(walker, info, self.mixed_rpr_lists).map(Some);
         }
         if merge.merge_subblock_flag {
             let tools = &walker.sps().tool_flags;
