@@ -64,7 +64,6 @@ type Curve = [Level; 64];
 #[derive(Default, Clone)]
 pub(super) struct Adjustment {
     bw: [f64; 5],
-    previous_tones: u64,
     noise_index: usize,
     phase: usize,
     tail: Vec<Row>,
@@ -114,7 +113,6 @@ impl Adjustment {
     ) {
         self.prepare(slots, packet, previous, frame_index);
         let envelopes = packet.grid.high.len();
-        self.previous_tones = self.tones(packet, envelopes - 1);
         let rows = packet.grid.borders[envelopes] - packet.grid.borders[0];
         self.noise_index = (self.noise_index + rows * packet.bands.range().len()) % NOISE.len();
         self.phase = (self.phase + rows) & 3;
@@ -133,11 +131,16 @@ impl Adjustment {
         self.prepare(slots, packet, previous, frame_index);
         let mut rows = self.generate(low, packet);
         let previous_attack = previous.is_some_and(|p| p.grid.attack == Some(p.grid.high.len()));
-        let mut last_tones = 0;
+        let signalled = signalled_tones(packet);
+        let carried = signalled & previous.map_or(0, signalled_tones);
         for (i, borders) in packet.grid.borders.windows(2).enumerate() {
             let time = borders[0]..borders[1];
             let attack = packet.grid.attack == Some(i) || (i == 0 && previous_attack);
-            let tones = self.tones(packet, i);
+            let tones = if packet.grid.attack.is_some_and(|start| i < start) {
+                carried
+            } else {
+                signalled
+            };
             let levels = levels(&rows[time.clone()], packet, i, tones, attack);
             let smooth = packet.settings.extra2.is_some_and(|s| !s.bs_smoothing_mode);
             let interval = &mut rows[time];
@@ -147,9 +150,7 @@ impl Adjustment {
                 inter_tes(interval, bands.clone(), mode);
             }
             self.add_tones(interval, &levels, bands);
-            last_tones = tones;
         }
-        self.previous_tones = last_tones;
         // Variable trailing grids can extend six subband samples into
         // the next block. Newly signalled borders must not overwrite them.
         rows[..self.tail.len()].copy_from_slice(&self.tail);
@@ -186,26 +187,6 @@ impl Adjustment {
             }
         }
         rows
-    }
-
-    fn tones(&self, p: &Packet, envelope: usize) -> u64 {
-        let mut tones = 0;
-        for (range, &active) in p
-            .bands
-            .frequencies()
-            .grid(true)
-            .windows(2)
-            .zip(&p.harmonics)
-        {
-            let center = (range[0] + range[1]) / 2;
-            if active
-                && (p.grid.attack.is_none_or(|i| envelope >= i)
-                    || self.previous_tones & (1 << center) != 0)
-            {
-                tones |= 1 << center;
-            }
-        }
-        tones
     }
 
     fn apply_gain_and_noise(
@@ -271,6 +252,26 @@ impl Adjustment {
         }
         self.phase = (self.phase + rows.len()) & 3;
     }
+}
+
+// A pointer can defer the attack until after the last envelope. The next
+// frame still inherits the transmitted flags, including tones not yet heard.
+// Match their absolute QMF centers even if the frequency grid changes.
+fn signalled_tones(p: &Packet) -> u64 {
+    let mut tones = 0;
+    for (range, &active) in p
+        .bands
+        .frequencies()
+        .grid(true)
+        .windows(2)
+        .zip(&p.harmonics)
+    {
+        if active {
+            let center = (range[0] + range[1]) / 2;
+            tones |= 1 << center;
+        }
+    }
+    tones
 }
 
 // ISO/IEC 23003-3:2020, 7.6.3. Shape the adjusted signal and noise

@@ -91,6 +91,33 @@ fn silent_core_still_renders_noise_and_tones() {
 }
 
 #[test]
+fn deferred_attack_carries_only_tones_signalled_in_both_frames() {
+    // Silent core, FIXVAR with a single envelope and bs_pointer = 1.
+    // The first frame never activates its three signalled harmonics.
+    let sent = &[
+        0x80, 0, 0, 0x14, 0x20, 0x05, 0x11, 0xd0, 0x05, 0xd9, 0x48, 0x01,
+    ];
+    let absent = &[0x80, 0, 0, 0x14, 0x20, 0x05, 0x11, 0xd0, 0x05, 0xd8];
+    let mut continuing = decoder(CONFIG);
+    let mut starting = decoder(CONFIG);
+    let mut released = decoder(CONFIG);
+    let first = decode(&mut continuing, sent);
+    assert_eq!(first, decode(&mut starting, absent));
+    assert_eq!(first, decode(&mut released, sent));
+    check(first[1796], -238);
+    let second = decode(&mut continuing, sent);
+    let new = decode(&mut starting, sent);
+    let stopped = decode(&mut released, absent);
+    for (i, expected) in [(959, -367), (1477, -374), (1796, 883)] {
+        check(second[i], expected);
+        check(new[i], 0);
+        check(stopped[i], 0);
+    }
+    check(decode(&mut starting, sent)[1796], 883);
+    check(decode(&mut released, sent)[1796], 0);
+}
+
+#[test]
 fn coupled_pair_shares_timing_and_keeps_two_signal_histories() {
     let mut d = decoder(&[0x1b, 0x10, 0x20, 0x59, 0]);
     let packet: &'static [u8] = &[
