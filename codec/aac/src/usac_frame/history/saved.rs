@@ -108,11 +108,15 @@ impl UsacFrame {
     }
 
     /// FD requires an arithmetic model, ACELP a terminal LPC filter.
-    /// The caller checks the tool selection and owns the signal history.
+    /// The caller checks transitions and owns the signal history.
     pub fn synthesis_history(&self, config: &UsacConfig) -> Option<SynthesisHistory> {
         if self.end != FrameEnd::Aligned {
             return None;
         }
+        // A final ACELP division does not prove the entire superframe
+        // was ACELP, or that both sides of a pair used the same domain.
+        config.check_synthesis().ok()?;
+        self.check_tools(FrameContext::new(config)).ok()?;
         let saved = self.syntax_history(config)?;
         saved
             .slots

@@ -56,6 +56,7 @@ fn qmf_sources(
     if (timing.is_none() || matches!(packet.patches, SbrPatches::Harmonic { .. }))
         && let CoreEvidence::Acelp(ac) = &ch.core
         && let Some(previous) = &ac.previous
+        && !sources.contains(previous)
     {
         sources.push(previous.clone());
     }

@@ -174,7 +174,7 @@ impl ReplayPlan {
                 beginning = Some(depth);
                 break;
             }
-            if earlier.is_none() && access.session.mp4_usac_pre_roll(prior.frame.id) {
+            if earlier.is_none() && access.session.mp4_usac_pre_roll(prior.frame.id).is_some() {
                 if depth == 0 {
                     current = Some(0);
                 } else {

@@ -41,7 +41,7 @@ pub use index::references::DecoderParameters;
 pub use ingest::SampleFraming;
 pub use ingest::ivf::IvfSession;
 pub use ingest::matroska::{MatroskaSample, MatroskaSession, requires_separate_alpha};
-pub use ingest::mp4::{Movie, MovieInventory};
+pub use ingest::mp4::{Movie, MovieInventory, Mp4UsacPreRoll};
 pub use ingest::ogg::{OggSession, OggStream};
 pub use model::Inputs;
 

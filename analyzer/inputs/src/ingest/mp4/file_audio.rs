@@ -2,7 +2,7 @@
 //! its PCM extent, and only the presentation edit may shorten that extent.
 use super::{
     AlacConfig, AlacSampleError, Captured, Configuration, FlacConfig, FlacSample, Mp4AudioSamples,
-    Mp4Record, Track, intersect_samples, inventory, span_in, to_pcm,
+    Mp4Record, Mp4UsacPreRoll, Track, intersect_samples, inventory, span_in, to_pcm,
 };
 use crate::{
     AnalyzerError, AnalyzerResult, ByteSource, CodecKind, FrameId, FrameKind, codecs,
@@ -81,7 +81,7 @@ enum Packet {
         exceeded_limit: Option<u32>,
     },
     Usac {
-        primed: bool,
+        pre_roll: Option<Mp4UsacPreRoll>,
     },
     UnsupportedUsac(SynthesisLimit),
     UnsupportedAlac(AlacSampleError),
@@ -198,22 +198,52 @@ impl UsacSequence {
             Self::Syntax { history, .. } => cold.with_history(history),
             Self::Start | Self::Interrupted => cold,
         };
-        let frame = UsacFrame::decode_with_exact(raw, syntax).map_err(|e| inventory::reason(&e))?;
-        // Only an uninterrupted synthesis run may ignore unsupported embedded
-        // children. A syntax-only predecessor cannot prime the filterbank.
-        let entry = frame.synthesis_entry(config);
-        let eligible = match previous {
-            Self::Ready { .. } => frame.synthesis_priming(syntax).map(|_| true),
-            Self::Start => entry.map(|e| e != SynthesisEntry::Dependent),
-            Self::Interrupted | Self::Syntax { .. } => entry.map(|e| e == SynthesisEntry::PreRoll),
+        let parsed = UsacFrame::decode_with_exact(raw.clone(), syntax);
+        // A complete predecessor changes how the outer AU is read. Check a
+        // potential seek point with its own children, not those inherited
+        // syntax decisions. An unusable syntax-only predecessor can even
+        // make a valid cold restart fail to parse.
+        let retry = match &parsed {
+            Ok(frame) => {
+                frame.has_independent_pre_roll()
+                    && matches!(previous, Self::Ready { .. } | Self::Syntax { .. })
+            }
+            Err(_) => matches!(previous, Self::Syntax { .. }),
+        };
+        let cold_frame = retry
+            .then(|| UsacFrame::decode_with_exact(raw, cold).ok())
+            .flatten();
+        let entry = cold_frame
+            .as_ref()
+            .map(|frame| frame.synthesis_entry(config));
+        let continuous = matches!(previous, Self::Ready { .. });
+        let restart = !continuous && entry == Some(Ok(SynthesisEntry::PreRoll));
+        let frame = if let Some(frame) = cold_frame.filter(|_| restart) {
+            frame
+        } else {
+            parsed.map_err(|e| inventory::reason(&e))?
+        };
+        let entry = match previous {
+            Self::Start | Self::Interrupted => Some(frame.synthesis_entry(config)),
+            Self::Ready { .. } | Self::Syntax { .. } => entry,
+        };
+        let eligible = match (&previous, entry) {
+            (Self::Ready { .. }, _) => frame.synthesis_priming(syntax).map(|_| true),
+            (Self::Start, Some(result)) => result.map(|e| e != SynthesisEntry::Dependent),
+            (_, Some(result)) => result.map(|e| e == SynthesisEntry::PreRoll),
+            // The syntax run remains inspectable but cannot resume playback.
+            (_, None) => frame.synthesis_priming(cold).map(|_| false),
         };
         if matches!(eligible, Ok(true))
             && let Some(history) = frame.synthesis_history(config)
         {
             *self = Self::Ready { pts_us, history };
-            return Ok(Packet::Usac {
-                primed: entry == Ok(SynthesisEntry::PreRoll),
+            let pre_roll = (entry == Some(Ok(SynthesisEntry::PreRoll))).then_some(if continuous {
+                Mp4UsacPreRoll::Fallback
+            } else {
+                Mp4UsacPreRoll::Restart
             });
+            return Ok(Packet::Usac { pre_roll });
         }
         if let Some(history) = frame.syntax_history(config) {
             *self = Self::Syntax { pts_us, history };
@@ -222,7 +252,7 @@ impl UsacSequence {
             Err(limit @ SynthesisLimit::Unsupported { .. }) => Ok(Packet::UnsupportedUsac(limit)),
             // Configuration limits are reported by the description. A
             // missing predecessor alone never disables the whole track.
-            _ => Ok(Packet::Usac { primed: false }),
+            _ => Ok(Packet::Usac { pre_roll: None }),
         }
     }
 }
@@ -387,8 +417,10 @@ impl Track {
             Ok(Packet::Flac(frame)) => {
                 draft.container_configs.mp4.flac_samples.insert(id, frame);
             }
-            Ok(Packet::Usac { primed: true }) => {
-                draft.container_configs.mp4.usac_pre_roll.insert(id);
+            Ok(Packet::Usac {
+                pre_roll: Some(kind),
+            }) => {
+                draft.container_configs.mp4.usac_pre_roll.insert(id, kind);
             }
             Ok(Packet::UnsupportedUsac(error)) => {
                 self.restrict_sample(

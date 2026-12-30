@@ -127,3 +127,33 @@ fn subtract_low_band(
         output.push(sample - low);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_pitch_changes_the_reference_but_keeps_the_original_gain() {
+        // Gain = 1/4 at the signalled lag. Both 160-point windows are
+        // constant, so the half-period reference has unit similarity.
+        let mut signal = [0.; 448];
+        signal[..64].fill(4.);
+        signal[96..256].fill(2.);
+        signal[288..].fill(1.);
+        assert_eq!(difference(&signal, 384, 384), [-0.125; SAMPLES]);
+    }
+
+    #[test]
+    fn the_last_short_frame_subframe_can_exhaust_the_forward_reference() {
+        // A 768-point frame provides 384 samples from the last estimate.
+        let at = PitchLag::MAX_WHOLE;
+        for (lag, available) in [(360, 24), (411, 0)] {
+            let mut signal = vec![0.; at + 384];
+            signal[at - lag..at - lag + SAMPLES].fill(4.);
+            signal[at..at + SAMPLES].fill(1.);
+            let delta = difference(&signal, at, lag);
+            assert!(delta[..available].iter().all(|&v| v == -0.125));
+            assert!(delta[available..].iter().all(|&v| v == -0.375));
+        }
+    }
+}

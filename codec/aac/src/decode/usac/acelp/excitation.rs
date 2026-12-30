@@ -84,10 +84,7 @@ impl Excitation {
         self.samples.copy_within(SAMPLES..PAST, 0);
         self.samples[PAST - SAMPLES..PAST].copy_from_slice(&raw);
 
-        let periodic = pitch.iter().map(|x| x * x).sum::<f32>();
-        // The innovation energy includes the nonzero regularization term.
-        let fixed = innovation.energy * gain * gain;
-        let voicing = (periodic - fixed) / (periodic + fixed);
+        let voicing = voicing(&pitch, innovation.energy, gain);
         let smoothing = 0.5 * (1. - voicing) * stability;
         let enhanced_gain = self.smooth_gain(gain, smoothing);
         let enhanced = enhance(pitch, innovation.samples(), enhanced_gain, voicing);
@@ -99,6 +96,14 @@ impl Excitation {
         self.threshold = self.threshold.clamp(gain / STEP, gain * STEP);
         gain + smoothing * (self.threshold - gain)
     }
+}
+
+// A finite, strongly amplified pitch vector can have energy above f32::MAX.
+fn voicing(pitch: &[f32; SAMPLES], innovation_energy: f32, gain: f32) -> f32 {
+    let periodic = pitch.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>();
+    // The innovation energy includes the nonzero regularization term.
+    let fixed = f64::from(innovation_energy) * f64::from(gain).powi(2);
+    ((periodic - fixed) / (periodic + fixed)) as f32
 }
 
 fn enhance(
@@ -116,4 +121,11 @@ fn enhance(
         *out += gain * (code[i] - emphasis * (prior + next));
     }
     pitch
+}
+
+#[test]
+fn voicing_retains_finite_ratios_above_single_precision_energy() {
+    let pitch = [f32::MAX; SAMPLES];
+    assert!(voicing(&pitch, SAMPLES as f32, f32::MAX).abs() < f32::EPSILON);
+    assert_eq!(voicing(&pitch, 1., 1.), 1.);
 }

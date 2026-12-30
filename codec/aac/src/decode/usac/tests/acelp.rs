@@ -77,6 +77,20 @@ fn pair(n: usize, start: Start, bass: bool) -> Bytes {
 }
 
 #[test]
+fn fac_spectra_use_an_unscaled_cosine_transform_for_both_window_lengths() {
+    for n in [48, 64, 96, 128] {
+        let mut input = vec![0.; n];
+        input[1] = -4.;
+        input[n - 1] = 3.;
+        for (i, sample) in filterbank::fac_transform(&input).into_iter().enumerate() {
+            let a = PI * (i as f64 + 0.5) / n as f64;
+            let expected = -4. * (a * 1.5).cos() + 3. * (a * (n as f64 - 0.5)).cos();
+            assert!((f64::from(sample) - expected).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
 fn fac_residual_seeds_excitation_and_synthesis_at_both_frame_lengths() {
     for (n, clock, expected) in [
         (768, 0x30, [798, -19, 47, 100, 20, -22]),
@@ -107,6 +121,65 @@ fn fac_residual_seeds_excitation_and_synthesis_at_both_frame_lengths() {
         assert_ne!(ac.excitation, ac.enhanced);
         assert_eq!(ac.synthesis.len(), n);
     }
+}
+
+#[test]
+fn low_rate_bass_filter_reaches_the_leading_part_of_a_96_sample_fac() {
+    let mut d = decoder(&[0x58, 8, 0]); // 8 kHz, 768 samples
+    let first = d.decode_pcm(mono(768, Start::LongFac)).unwrap();
+    for (i, v) in [
+        (271, 2),
+        (287, -3),
+        (288, 794),
+        (383, -17),
+        (384, 31),
+        (418, -11),
+    ] {
+        check(first[i], v);
+    }
+    let next = d.decode_pcm(mono(768, Start::Continued)).unwrap();
+    check(next[0], 26);
+    check(next[512], 28);
+}
+
+#[test]
+fn sustained_maximum_gain_only_rolls_back_a_nonfinite_frame() {
+    // 8 kHz, absolute and relative pitch addresses zero. Repeated maximum
+    // pitch gain pushes energy above the f32 range before samples overflow.
+    let loud = |continued: bool| {
+        let mut w = MsbBitWriter::new();
+        w.write_bits(13, 0x1800 | (u64::from(continued) << 1))
+            .unwrap();
+        for _ in 0..4 {
+            w.write_bits(2, 0).unwrap();
+            for width in [37, 34, 37, 34] {
+                w.write_bits(width, (1 << 27) | 127).unwrap();
+            }
+        }
+        w.write_bits(18, 0x3f6).unwrap();
+        if !continued {
+            w.write_bits(11, 0x7f6).unwrap();
+        }
+        w.write_bits(11, 0x7f6).unwrap();
+        w.write_bits(5, 0x18).unwrap();
+        w.into_bytes()
+    };
+    let mut d = decoder(&[0x59, 8, 0]);
+    let mut reference = decoder(&[0x59, 8, 0]);
+    for i in 0..19 {
+        let bytes = loud(i != 0);
+        let pcm = d.decode_pcm(bytes.clone()).unwrap();
+        assert_eq!(pcm, reference.decode_pcm(bytes).unwrap());
+    }
+    assert!(matches!(
+        d.decode(loud(true)),
+        Err(DecodeError::NonFinite { channel: 0 })
+    ));
+    let retry = mono(1024, Start::Continued);
+    assert_eq!(
+        d.decode_pcm(retry.clone()).unwrap(),
+        reference.decode_pcm(retry).unwrap()
+    );
 }
 
 #[test]

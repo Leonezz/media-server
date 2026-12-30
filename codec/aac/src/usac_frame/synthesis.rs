@@ -177,7 +177,13 @@ impl UsacFrame {
                 }
             }
         };
-        let mut previous = context;
+        // Embedded children always begin a fresh run, even when a partial
+        // syntax predecessor retains the mode of one or more channels.
+        let mut previous = if children.is_empty() {
+            context
+        } else {
+            FrameContext::new(context.config)
+        };
         for child in children {
             child.check_tools(previous)?;
             previous = context.with_previous(child);
@@ -186,6 +192,16 @@ impl UsacFrame {
         Ok(children)
     }
 
+    /// Only an independent AU with embedded children can also be a seek
+    /// point. A continuous parse alone cannot establish cold decodability.
+    pub fn has_independent_pre_roll(&self) -> bool {
+        self.usac_independency_flag
+            && matches!(Extension::pre_roll(self.elements.first()),
+                PreRoll::Complete(roll) if !roll.access_units.is_empty())
+    }
+
+    /// Call on a frame parsed with a fresh `FrameContext`. A warm parse
+    /// may have inherited different syntax than the last pre-roll child.
     /// Check the same cold synthesis sequence as the PCM decoder. An
     /// independent AU resets entropy, but only real pre-roll can restore
     /// the overlap lost when a continuous run is interrupted.
@@ -223,7 +239,7 @@ impl UsacFrame {
         }
     }
 
-    fn check_tools(&self, context: FrameContext<'_>) -> Result<(), SynthesisLimit> {
+    pub(super) fn check_tools(&self, context: FrameContext<'_>) -> Result<(), SynthesisLimit> {
         for (index, element) in self.elements.iter().enumerate() {
             let FrameElement::Channel { core, sbr, .. } = element else {
                 continue;
@@ -239,8 +255,8 @@ impl UsacFrame {
             let bit = core.bits.start;
             let unsupported = |tool| SynthesisLimit::Unsupported { bit, tool };
             let prior = context.core(index);
-            let check_fd = |channel: &FdChannel, side| {
-                if channel.fac_data.is_some() {
+            let check_fd = |channel: Option<&FdChannel>, side| {
+                if channel.is_some_and(|fd| fd.fac_data.is_some()) {
                     return Err(unsupported(UnsupportedTool::Fac));
                 }
                 if prior.history(side).mode() == Some(CoreMode::LinearPrediction) {
@@ -249,7 +265,7 @@ impl UsacFrame {
                 Ok(())
             };
             match &core.element {
-                CoreElement::Lfe(channel) => check_fd(channel, Side::First)?,
+                CoreElement::Lfe(channel) => check_fd(Some(channel), Side::First)?,
                 CoreElement::Pair {
                     first,
                     second: Some(second),
@@ -262,12 +278,18 @@ impl UsacFrame {
                     first: ChannelPrefix::FrequencyDomain(fd),
                     ..
                 } => {
-                    check_fd(&fd.fd_channel_stream, Side::First)?;
+                    check_fd(Some(&fd.fd_channel_stream), Side::First)?;
                     if let CoreElement::Pair {
-                        second: Some(SecondChannel::Stereo(right)),
+                        second: Some(second),
                         ..
                     } = &core.element
                     {
+                        // The right mode precedes even a stalled left spectrum.
+                        let right = match second {
+                            SecondChannel::Stereo(right) => Some(right.as_ref()),
+                            SecondChannel::Pending(_) => None,
+                            SecondChannel::Separate(_) => return Err(SynthesisLimit::Layout),
+                        };
                         check_fd(right, Side::Second)?;
                     }
                 }

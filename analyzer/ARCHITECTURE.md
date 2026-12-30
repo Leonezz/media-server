@@ -1442,7 +1442,12 @@ one continuous stream. Arithmetic contexts, noise seeds, tails, pair
 prediction, ACELP state and QMF state commit together. The compact
 syntax history preserves each slot and channel without
 retaining a parsed frame, pre-roll children or their spectral pairs. A cold
-start uses embedded pre-roll without emitting child audio. The FD path handles 768 or 1024
+start uses embedded pre-roll without emitting child audio. An independent
+pre-roll in a continuous run is indexed as a seek fallback only after a
+separate cold parse succeeds with its own children. After a gap or a
+syntax-only run, a successful restart also begins a fresh history for
+wire inspection. Ordinary continuous frames use a single parse.
+The FD path handles 768 or 1024
 samples per core channel without time warping. TNS runs on the
 signalled side of M/S or complex stereo upmix. Each pair keeps its own
 last reconstructed L/R window and final group's prediction coefficients.
