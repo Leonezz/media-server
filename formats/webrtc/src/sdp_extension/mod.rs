@@ -77,6 +77,7 @@ mod tests {
         assert_eq!(node.span.byte_range(), range);
         assert_eq!(diag.span, node.span);
         if !range.is_empty() {
+            assert!(matches!(&node.value, wire_codec::SyntaxValue::Text(raw) if raw == token));
             assert_eq!(
                 report.tree.node_at_bit(BitPos::from_byte(start)),
                 BitHit::Node(node.id)
@@ -186,6 +187,22 @@ mod tests {
                 "rid.direction",
             ),
             (
+                rejected::<Rid>("h  SeNd pt=96", "direction", "SeNd"),
+                "rid.direction",
+            ),
+            (
+                rejected::<Rid>("h RECV", "direction", "RECV"),
+                "rid.direction",
+            ),
+            (
+                rejected::<Simulcast>("SEND h", "direction", "SEND"),
+                "simulcast.direction",
+            ),
+            (
+                rejected::<Simulcast>("send h  ReCv q", "direction", "ReCv"),
+                "simulcast.direction",
+            ),
+            (
                 rejected::<Simulcast>(
                     "recv f send rid=q;~PRIVATE/RID",
                     "send",
@@ -196,6 +213,10 @@ mod tests {
             (
                 rejected::<Simulcast>("send q send PRIVATE_ID", "direction", "send"),
                 "simulcast.duplicate_send",
+            ),
+            (
+                rejected::<Simulcast>("recv q recv PRIVATE_ID", "direction", "recv"),
+                "simulcast.duplicate_recv",
             ),
         ] {
             assert!(
@@ -292,10 +313,10 @@ mod tests {
         assert_eq!((ext.id, ext.uri.as_str()), (65535, "urn:test"));
         assert!(accepted::<Group>("BUNDLE").mids.is_empty());
         assert_eq!(accepted::<Msid>("- t"), Msid::no_stream("t"));
-        let rid = accepted::<Rid>("h  SeNd max-br=unknown");
+        let rid = accepted::<Rid>("h  send max-br=unknown");
         assert_eq!(rid.direction, RidDirection::Send);
         assert_eq!(rid.max_br(), None);
-        let sim = accepted::<Simulcast>("SEND rid=f;~h recv q");
+        let sim = accepted::<Simulcast>(" send  rid=f;~h recv q ");
         assert!(sim.send[1].alternatives[0].paused);
         assert_eq!(sim.recv.len(), 1);
     }
@@ -356,13 +377,21 @@ mod tests {
         }
 
         // RFC 8851 §10 and RFC 8853 §5.1 use case-sensitive ABNF literals.
+        for (rid, simulcast, key) in [("h send", "send h", "send"), ("h recv", "recv h", "recv")] {
+            let report = Rid::inspect_text(rid);
+            assert_eq!(report.parsed.unwrap(), rid.parse().unwrap());
+            check(&report.tree, rid, "direction", key, Some(key));
+            let report = Simulcast::inspect_text(simulcast);
+            assert_eq!(report.parsed.unwrap(), simulcast.parse().unwrap());
+            check(&report.tree, simulcast, "direction", key, Some(key));
+        }
         let input = "h SeNd";
         let report = Rid::inspect_text(input);
-        assert_eq!(report.parsed.unwrap().direction, RidDirection::Send);
+        assert!(report.parsed.is_err());
         check(&report.tree, input, "direction", "SeNd", None);
         let input = "SeNd h";
         let report = Simulcast::inspect_text(input);
-        assert_eq!(report.parsed.unwrap().send.len(), 1);
+        assert!(report.parsed.is_err());
         check(&report.tree, input, "direction", "SeNd", None);
     }
 

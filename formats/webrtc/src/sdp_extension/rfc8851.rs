@@ -48,7 +48,8 @@ impl FromStr for RidDirection {
     type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        // RFC 8851 §10 and RFC 8853 §5.1 both use case-sensitive literals.
+        match s.trim() {
             "send" => Ok(Self::Send),
             "recv" => Ok(Self::Recv),
             _ => Err(SDPError::InvalidAttributeExtension("rid.direction")),
