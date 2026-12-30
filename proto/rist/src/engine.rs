@@ -28,7 +28,9 @@ use rtp_formats::{
         sdes::RtcpSourceDescriptionPacket,
     },
 };
-use rtp_session::{loss_detector::LossDetector, packet_history::PacketHistory};
+use rtp_session::{
+    loss_detector::LossDetector, mux::is_rtcp_packet, packet_history::PacketHistory,
+};
 use wire_codec::{ByteWriter, WireDecode, WireEncode};
 
 use crate::{
@@ -191,6 +193,32 @@ pub enum RistAction {
     DeliverTs(Bytes),
     /// Idle timeout expired.
     Closed,
+}
+
+/// Packets that can introduce a Main Profile peer. Listening senders
+/// may impose a stricter policy on media than on keep-alive and RTCP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MainFirstPacket {
+    KeepAlive,
+    CompoundRtcp,
+    Media,
+}
+
+impl MainFirstPacket {
+    pub fn classify(bytes: Bytes) -> Option<Self> {
+        let gre = GrePacket::decode_exact(bytes).ok()?;
+        if gre.is_keepalive() {
+            return Some(Self::KeepAlive);
+        }
+        let (_, _, inner) = gre.split_reduced_overhead()?;
+        if is_rtcp_packet(&inner) {
+            RtcpCompoundPacket::decode_exact_with_mode(inner, RtcpValidationMode::Compound).ok()?;
+            Some(Self::CompoundRtcp)
+        } else {
+            let packet = RtpTrivialPacket::decode_exact(inner).ok()?;
+            (packet.header.payload_type() == MP2T_PAYLOAD_TYPE).then_some(Self::Media)
+        }
+    }
 }
 
 /// Outcome of processing one datagram from the already bound egress peer.
@@ -405,17 +433,17 @@ impl RistSessionEngine {
         now: Instant,
     ) -> RistProtoResult<Vec<RistAction>> {
         let gre = GrePacket::decode_exact(bytes)?;
+        // TR-06-2:2023 §5.1. Unsupported tunneled packets still count
+        // as activity on an established tunnel. Only reduced UDP goes on
+        // to the RTP/RTCP handlers.
         self.last_recv_at = now;
-        if gre.is_keepalive() {
-            Ok(Vec::new())
-        } else if let Some((_src, _dst, body)) = gre.split_reduced_overhead() {
-            if body.len() >= 2 && matches!(body[1], 200..=207) {
-                self.on_rtcp_datagram(body, now)
-            } else {
-                self.on_rtp_datagram(body, now)
-            }
+        let Some((_, _, body)) = gre.split_reduced_overhead() else {
+            return Ok(Vec::new());
+        };
+        if is_rtcp_packet(&body) {
+            self.on_rtcp_datagram(body, now)
         } else {
-            Ok(Vec::new())
+            self.on_rtp_datagram(body, now)
         }
     }
 
@@ -691,9 +719,6 @@ impl RistSessionEngine {
                 let Ok(gre) = GrePacket::decode_exact(bytes) else {
                     return EchoProgress::Rejected;
                 };
-                if gre.is_keepalive() {
-                    return EchoProgress::Rejected;
-                }
                 let Some((_src, _dst, inner)) = gre.split_reduced_overhead() else {
                     return EchoProgress::Rejected;
                 };

@@ -30,3 +30,6 @@ tracing = { workspace = true }
 utils = { workspace = true }
 wire-codec = { workspace = true }
 yams-diagnostics = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+client-utils = { workspace = true, default-features = false, features = ["test-support"] }

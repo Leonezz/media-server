@@ -13,15 +13,11 @@ use bytes::{Bytes, BytesMut};
 use media_core::MediaFrame;
 use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxConfig, MpegTsMuxer, MpegTsStreamDemuxEngine};
 use observability::ObservabilityHub;
-use rist_formats::GrePacket;
 use rist_proto::{
-    MP2T_PAYLOAD_TYPE, RistAction, RistProfile, RistSessionConfig, RistSessionEngine,
+    MainFirstPacket, RistAction, RistProfile, RistSessionConfig, RistSessionEngine,
     SimpleRtcpRoutes, SimpleSenderReport, rtp_timestamp_90khz, valid_initial_simple_media,
 };
-use rtp_formats::{
-    packet::RtpTrivialPacket,
-    rtcp::compound_packet::{RtcpCompoundPacket, RtcpValidationMode},
-};
+use rtp_formats::rtcp::compound_packet::{RtcpCompoundPacket, RtcpValidationMode};
 use server_utils::auth::{
     AdmissionService, AuthCredential, AuthProtocol, PlayIntent, PublishIntent, RequestMeta,
     authorize,
@@ -39,7 +35,6 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-use wire_codec::WireDecode;
 use yams_diagnostics::{Diagnostic, DiagnosticReport, FailureCount, ResultExt, frame};
 
 use crate::{
@@ -94,27 +89,11 @@ fn validate_first_packet(
 ) -> bool {
     match (profile, is_rtcp) {
         (RistProfile::Main, true) => false,
-        (RistProfile::Main, false) => {
-            let Ok(gre) = GrePacket::decode_exact(bytes.clone()) else {
-                return false;
-            };
-            if gre.is_keepalive() {
-                return true;
-            }
-            let Some((_src, _dst, inner)) = gre.split_reduced_overhead() else {
-                return false;
-            };
-            if inner.len() >= 2 && matches!(inner[1], 200..=207) {
-                RtcpCompoundPacket::decode_exact_with_mode(inner, RtcpValidationMode::Compound)
-                    .is_ok()
-            } else {
-                if mode == RistServerMode::Egress {
-                    return false;
-                }
-                RtpTrivialPacket::decode_exact(inner)
-                    .is_ok_and(|pkt| pkt.header.payload_type() == MP2T_PAYLOAD_TYPE)
-            }
-        }
+        (RistProfile::Main, false) => match MainFirstPacket::classify(bytes.clone()) {
+            Some(MainFirstPacket::KeepAlive | MainFirstPacket::CompoundRtcp) => true,
+            Some(MainFirstPacket::Media) => mode == RistServerMode::Ingest,
+            None => false,
+        },
         (RistProfile::Simple, false) => {
             if mode == RistServerMode::Egress {
                 return false;
@@ -1205,5 +1184,44 @@ async fn run_egress_session(
     {
         let report = DiagnosticReport::capture(&err);
         tracing::debug!(operation = "rist.subscription_close", session_id, code = report.code(), error = %report);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn main_first_packet_checks_the_vsf_protocol_and_subtype_before_admission() {
+        for mode in [RistServerMode::Ingest, RistServerMode::Egress] {
+            let accepts = |raw: &'static [u8]| {
+                validate_first_packet(RistProfile::Main, mode, false, &Bytes::from_static(raw))
+            };
+            assert!(!accepts(&[0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 1, 1, 2, 3, 4]));
+            assert!(!accepts(&[0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 2, 1, 2, 3, 4]));
+            assert!(!accepts(&[
+                0, 0x10, 0xcc, 0xe0, 0, 1, 0x80, 0, 2, 0, 0, 0, 0, 0, 0x25, 0x20
+            ]));
+            assert!(!accepts(&[0, 0x10, 0xcc, 0xe0, 0, 0, 0x80]));
+            assert!(accepts(&[
+                0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 0, 2, 0, 0, 0, 0, 0, 0x25, 0x20
+            ]));
+            assert!(accepts(&[0, 0, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20]));
+            // RV=100 is compatible, RV=101 has an unknown packet format.
+            assert!(accepts(&[
+                0, 0x20, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20
+            ]));
+            assert!(!accepts(&[
+                0, 0x28, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20
+            ]));
+            // A reduced-overhead MP2T packet can only start ingest.
+            assert_eq!(
+                accepts(&[
+                    0, 0x10, 0xcc, 0xe0, 0, 0, 0, 0, 0x13, 0x88, 7, 0xb0, 0x80, 33, 0, 1, 0, 0, 0,
+                    1, 0, 0, 0, 2, 0x47,
+                ]),
+                mode == RistServerMode::Ingest
+            );
+        }
     }
 }

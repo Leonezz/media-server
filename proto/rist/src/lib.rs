@@ -6,8 +6,8 @@ mod simple;
 pub mod url;
 
 pub use engine::{
-    MP2T_PAYLOAD_TYPE, RistAction, RistNackMode, RistSessionConfig, RistSessionEngine,
-    rtp_timestamp_90khz,
+    MP2T_PAYLOAD_TYPE, MainFirstPacket, RistAction, RistNackMode, RistSessionConfig,
+    RistSessionEngine, rtp_timestamp_90khz,
 };
 pub use errors::{RistProtoError, RistProtoResult};
 pub use simple::{
@@ -151,6 +151,110 @@ mod tests {
             RistTargetUrl::parse("rist://127.0.0.1:1968?secret=mysecret"),
             Err(RistProtoError::UnsupportedEncryption)
         ));
+    }
+
+    #[test]
+    fn unknown_rist_versions_cannot_introduce_a_peer_or_change_media_state() {
+        let start = Instant::now();
+        let mut rx = RistSessionEngine::new(
+            RistSessionConfig::new(RistProfile::Main, 0x1234_0000),
+            1,
+            start,
+        );
+        let deadline = rx.idle_deadline();
+        let now = start + Duration::from_millis(20);
+        let media = |flags| {
+            Bytes::from(vec![
+                0, flags, 0xcc, 0xe0, 0, 0, 0, 0, 0x13, 0x88, 7, 0xb0, 0x80, 33, 0, 1, 0, 0, 0, 1,
+                0, 0, 0, 2, 0x47,
+            ])
+        };
+        // An unknown outer-header format cannot be processed as a valid
+        // tunnel containing an unsupported inner packet.
+        for flags in [0x28, 0x30, 0x38] {
+            assert_eq!(MainFirstPacket::classify(media(flags)), None);
+            assert!(rx.on_gre_datagram(media(flags), now).is_err());
+        }
+        assert_eq!(rx.idle_deadline(), deadline);
+        assert_eq!(rx.received_packets, 0);
+        assert_eq!(rx.media_ssrc(), None);
+        for flags in [0x18, 0x20] {
+            assert_eq!(
+                MainFirstPacket::classify(media(flags)),
+                Some(MainFirstPacket::Media)
+            );
+        }
+        rx.on_gre_datagram(media(0x20), now).unwrap();
+        assert_eq!(rx.received_packets, 1);
+        assert_eq!(rx.media_ssrc(), Some(2));
+    }
+
+    #[test]
+    fn unsupported_gre_only_counts_as_activity_on_an_established_tunnel() {
+        let start = Instant::now();
+        let elapsed = Duration::from_millis(20);
+        let now = start + elapsed;
+        let mut rx = RistSessionEngine::new(
+            RistSessionConfig::new(RistProfile::Main, 0x1234_0000),
+            1,
+            start,
+        );
+        let deadline = rx.idle_deadline();
+        // This reserved VSF control carries the same ports and MP2T bytes
+        // as a valid reduced-overhead packet.
+        let mut raw = vec![
+            0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 2, 0x13, 0x88, 7, 0xb0, 0x80, 33, 0, 1, 0, 0, 0, 1, 0,
+            0, 0, 2, 0x47,
+        ];
+        let unsupported = Bytes::copy_from_slice(&raw);
+        assert_eq!(MainFirstPacket::classify(unsupported.clone()), None);
+        assert!(rx.on_gre_datagram(unsupported.slice(..7), now).is_err());
+        assert_eq!(rx.idle_deadline(), deadline);
+        assert!(rx.on_gre_datagram(unsupported, now).unwrap().is_empty());
+        assert_eq!(rx.idle_deadline(), deadline + elapsed);
+        assert_eq!(rx.received_packets, 0);
+        assert_eq!(rx.media_ssrc(), None);
+
+        raw[6..8].fill(0);
+        let media = Bytes::from(raw);
+        assert_eq!(
+            MainFirstPacket::classify(media.clone()),
+            Some(MainFirstPacket::Media)
+        );
+        rx.on_gre_datagram(media, now).unwrap();
+        assert_eq!(rx.received_packets, 1);
+        assert_eq!(rx.media_ssrc(), Some(2));
+    }
+
+    #[test]
+    fn vsf_control_never_dispatches_an_inner_rtcp_request() {
+        let now = Instant::now();
+        let mut rx = RistSessionEngine::new(
+            RistSessionConfig::new(RistProfile::Main, 0x1234_0000),
+            1,
+            now,
+        );
+        let RistAction::SendGre(request) = rx.build_echo_challenge([6; 8]).unwrap() else {
+            panic!("missing GRE request");
+        };
+        assert_eq!(
+            MainFirstPacket::classify(request.clone()),
+            Some(MainFirstPacket::CompoundRtcp)
+        );
+        let mut raw = vec![0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 1];
+        raw.extend_from_slice(&request[4..]);
+        let control = Bytes::copy_from_slice(&raw);
+        assert_eq!(MainFirstPacket::classify(control.clone()), None);
+        assert!(rx.on_gre_datagram(control, now).unwrap().is_empty());
+
+        raw[6..8].fill(0);
+        let reduced = Bytes::from(raw);
+        assert_eq!(
+            MainFirstPacket::classify(reduced.clone()),
+            Some(MainFirstPacket::CompoundRtcp)
+        );
+        let actions = rx.on_gre_datagram(reduced, now).unwrap();
+        assert!(matches!(actions.as_slice(), [RistAction::SendGre(_)]));
     }
 
     #[test]
@@ -708,6 +812,11 @@ mod tests {
                 RistAction::SendRtcp(b) if profile == RistProfile::Simple => b,
                 other => panic!("unexpected response action: {other:?}"),
             };
+            if profile == RistProfile::Main {
+                let mut unknown = resp_a_bytes.to_vec();
+                unknown[1] = 0x38; // RV=111 on an otherwise valid echo response.
+                assert!(!srv_a.confirm_echo_response(Bytes::from(unknown), &nonce_a, t0));
+            }
             assert!(srv_a.confirm_echo_response(resp_a_bytes, &nonce_a, t0));
 
             // Multiple ECHO_REQUESTs packed into one compound RTCP emit at most one response.
