@@ -1459,7 +1459,11 @@ silence to the low bands. Current SBR envelopes,
 tones and noise still drive the high bands.
 For 2:1 and 8:3, use the current analysis to prime the critically sampled
 QMF banks even on conventional frames. Preserve the overlap needed by
-a later harmonic frame. When selected, generate the second through fourth
+a later harmonic frame. Retain 24 older rows of populated analysis bands
+alongside the held low bands. When an in-band header shifts a harmonic
+border, replay the two preceding analysis blocks and reconstruct the
+overlap with the previous frame's pitch on the new grid.
+When selected, generate the second through fourth
 orders on the per-grid harmonic borders, add signalled pitch products and
 fit inverse filtering on the transposed subbands. The probe includes the
 current core in addition to the low-band source and SBR data. Coupled

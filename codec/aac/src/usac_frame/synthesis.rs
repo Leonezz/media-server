@@ -117,15 +117,17 @@ impl SbrPrefix {
     // Configuration enables optional tools. Only the AU selects
     // harmonic transposition and PVC mode.
     fn unsupported_tool(&self, length: FrameLength) -> Option<UnsupportedTool> {
-        let spectrum = self.spectrum()?;
+        // Patching and the configured clock are already known when
+        // a dependent AU cannot resolve its inherited frequency grid.
+        let spectrum = self.spectrum();
         self.channels.patching().iter().find_map(|mode| match mode {
-            Patching::Implicit | Patching::Conventional => spectrum
+            Patching::Implicit | Patching::Conventional => spectrum?
                 .frequencies
                 .patch_limit()
                 .map(|limit| UnsupportedTool::SbrPatchCount { limit }),
             Patching::Harmonic(_) => {
                 (!matches!(length, FrameLength::Sbr2To1 | FrameLength::Sbr8To3)
-                    || spectrum.frequencies.harmonic_borders().is_none())
+                    || spectrum.is_some_and(|s| s.frequencies.harmonic_borders().is_none()))
                 .then_some(UnsupportedTool::HarmonicSbr)
             }
         })

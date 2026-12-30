@@ -566,6 +566,28 @@ mod tests {
     }
 
     #[test]
+    fn harmonic_coverage_and_limiter_follow_the_selected_grid() {
+        let mode = BandMode::Usac;
+        for (start, stop, expected) in [
+            (4, 1, &[12, 23][..]),
+            (5, 5, &[13, 26, 32]),
+            (5, 9, &[13, 26, 37, 45]),
+            // At 2*k_x=34 the preceding low edge is 30. Use high edge 32.
+            (9, 6, &[17, 32, 35]),
+        ] {
+            let grid = mode.derive(48_000, params(start, stop)).unwrap();
+            let borders = grid.harmonic_borders().unwrap();
+            assert_eq!(borders.as_slice(), expected);
+            let selected = limiter(&grid.low, borders.as_slice(), None);
+            assert!(expected.iter().all(|b| selected.contains(b)));
+        }
+        let wide = mode.derive(32_000, params(1, 8)).unwrap();
+        assert_eq!(wide.low[0], 12);
+        assert_eq!(wide.low.last(), Some(&49));
+        assert!(wide.harmonic_borders().is_none());
+    }
+
+    #[test]
     fn six_conventional_patches_fit_only_the_quad_rate_budget() {
         let quad = BandMode::Usac4To1;
         let grid = quad.derive(48_000, params(5, 9)).unwrap();

@@ -8,7 +8,7 @@ use std::ops::Range;
 use num::complex::Complex64 as C;
 
 use super::{
-    EnvelopeCoding, Packet, hbe, pvc,
+    BandInput, EnvelopeCoding, Packet, hbe, pvc,
     qmf::{Bank, Row},
     tables::NOISE,
 };
@@ -151,14 +151,6 @@ struct Level {
 // where the crossover can move inside a single prediction frame.
 type Curve = [Level; 64];
 
-#[derive(Clone, Copy)]
-pub(super) struct Input<'a> {
-    /// The low frequencies delivered to this output.
-    pub low: &'a [Row],
-    /// The newest analysis. HBE reads it one frame ahead of delivery.
-    pub current: &'a [Row],
-}
-
 #[derive(Default, Clone)]
 pub(super) struct Adjustment {
     hbe: Option<Box<hbe::Transposer>>,
@@ -223,12 +215,12 @@ impl Adjustment {
 
     pub fn process(
         &mut self,
-        input: Input<'_>,
+        input: BandInput<'_>,
         bank: Bank,
         packet: &mut Packet,
-        previous: Option<&Packet>,
         frame_index: u64,
     ) -> Vec<Row> {
+        let previous = input.previous;
         let low = input.low;
         let slots = low.len() - bank.history();
         self.prepare(slots, packet, previous, frame_index);
@@ -302,7 +294,7 @@ impl Adjustment {
         rows
     }
 
-    fn generate(&mut self, input: Input<'_>, bank: Bank, p: &Packet) -> Vec<Row> {
+    fn generate(&mut self, input: BandInput<'_>, bank: Bank, p: &Packet) -> Vec<Row> {
         let low = input.low;
         let mut rows = low[2..].to_vec();
         let bands = p.bands.range();
@@ -339,9 +331,8 @@ impl Adjustment {
                             &mut self.hbe,
                             bank,
                             borders,
-                            hbe::Operation::Prime,
-                            low,
-                            input.current,
+                            hbe::Operation::Prime { pitch: None },
+                            input,
                         );
                     } else {
                         // Do not resume a pre-change vocoder after an
@@ -381,8 +372,7 @@ impl Adjustment {
                     hbe::Operation::Render {
                         pitch: *pitch_in_bins,
                     },
-                    low,
-                    input.current,
+                    input,
                 );
                 for k in bands {
                     filter(&mut rows, &high, k, k, predictor(&high, k), 1.);

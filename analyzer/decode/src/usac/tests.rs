@@ -1148,6 +1148,60 @@ fn embedded_pvc_overlap_keeps_both_ranges_in_the_selected_access_unit() {
 }
 
 #[test]
+fn harmonic_admission_distinguishes_a_known_limit_from_missing_history() {
+    // SBR info absent, harmonic patching explicitly selected. The 4:1
+    // clock alone rules out synthesis even without the inherited grid.
+    let dependent = &[0; 12][..];
+    let quad = &[0xf9, 0x42, 0x01, 0x81, 0, 0x91, 0x20];
+    let dual = &[0xf9, 0x46, 0x03, 0x61, 0, 0x8b, 0x20];
+    // At 32 kHz the 12..49 grid needs more than four times k_x.
+    let wide = &[0xf9, 0x4a, 0x05, 0x61, 0, 0x83, 0];
+    let start = &[0x80, 0, 0x04, 0x10, 0, 0x02, 0x80, 0, 0x10, 0];
+    for (asc, sample, limited) in [
+        (quad.as_slice(), dependent, true),
+        (dual.as_slice(), dependent, false),
+        (wide.as_slice(), start.as_slice(), true),
+    ] {
+        let s = file(&[(asc, &[sample])]);
+        let id = FrameId(1);
+        let frame = s.frame(id).unwrap();
+        assert!(!frame.is_corrupted, "{:?}", s.diagnostics);
+        assert_eq!(
+            record_preview_compatible(&s, frame),
+            !limited,
+            "{asc:?} {:?}",
+            s.diagnostics
+        );
+        assert_eq!(
+            s.diagnostics
+                .iter()
+                .any(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE"),
+            limited
+        );
+        let tree = crate::audio::expanded_unit(&s, id);
+        assert!(
+            tree.tree
+                .find_by_path("patching[0].sbr_patching_mode")
+                .is_some()
+        );
+        if limited {
+            let mut decoder = UsacDecoder::default();
+            let error = decoder.decode_audio(&s, id).unwrap_err();
+            let DecodeError::UnsupportedTrack(failure) = error else {
+                panic!("{error:?}");
+            };
+            assert!(matches!(
+                find_source::<SynthesisLimit>(&failure),
+                Some(SynthesisLimit::Unsupported {
+                    tool: UnsupportedTool::HarmonicSbr,
+                    ..
+                })
+            ));
+        }
+    }
+}
+
+#[test]
 fn active_harmonic_sbr_maps_the_current_analysis_and_the_delayed_low_bands() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20];
     let sample = &[

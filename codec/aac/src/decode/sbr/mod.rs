@@ -366,6 +366,18 @@ impl Packet {
 struct HeldAnalysis {
     bits: Range<usize>,
     rows: Vec<qmf::Row>,
+    // The older analysis required when rebuilding the transposer.
+    prefix: Option<hbe::Prefix>,
+}
+
+#[derive(Clone, Copy)]
+struct BandInput<'a> {
+    /// The low frequencies delivered to this output.
+    low: &'a [qmf::Row],
+    /// The newest analysis. HBE reads it ahead of delivery.
+    current: &'a [qmf::Row],
+    prefix: Option<&'a hbe::Prefix>,
+    previous: Option<&'a Packet>,
 }
 
 #[derive(Default)]
@@ -441,11 +453,12 @@ impl Channel {
             // ISO/IEC 23003-3:2020 §7.5. HBE reserves one frame even
             // when this channel explicitly selects conventional patches.
             let silence;
+            let held = previous.and_then(|c| c.held.as_ref());
             let signal = if p.lookahead.is_some() {
                 let count = low.len();
                 // The decoder's configuration is fixed across an epoch.
                 // Layout changes require a fresh analysis bank.
-                if let Some(held) = previous.and_then(|c| c.held.as_ref()) {
+                if let Some(held) = held {
                     debug_assert_eq!(held.rows.len(), count);
                     &held.rows[..]
                 } else {
@@ -457,17 +470,23 @@ impl Channel {
                 &low
             };
             let rows = self.adjustment.process(
-                hf::Input {
+                BandInput {
                     low: signal,
                     current: &low,
+                    prefix: held.and_then(|p| p.prefix.as_ref()),
+                    previous: previous.and_then(|c| c.last.as_ref()),
                 },
                 bank,
                 p,
-                previous.and_then(|c| c.last.as_ref()),
                 frame_index,
             );
             if let Some(bits) = p.lookahead.take() {
-                self.held = Some(HeldAnalysis { bits, rows: low });
+                let prefix = held.and_then(|old| hbe::Prefix::capture(&old.rows, bank));
+                self.held = Some(HeldAnalysis {
+                    bits,
+                    rows: low,
+                    prefix,
+                });
             }
             rows
         } else {

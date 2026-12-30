@@ -4,19 +4,54 @@
 //! prefix separate from the envelope-adjusted SBR overlap.
 mod products;
 
-use super::qmf::{self, Bank, Row, SILENCE, critical::Critical};
+use super::{
+    BandInput, SbrPatches,
+    qmf::{self, Bank, Row, SILENCE, critical::Critical},
+};
 use crate::mpeg4_configuration::sbr_header::HarmonicBorders;
+use num::complex::Complex64 as C;
 use products::{Bin, Order};
 
 const WINDOW: usize = 12;
 const CENTER: usize = WINDOW / 2;
 const PITCH_UNITS: usize = 12;
 
-/// In a conventional frame, only windows reaching the following
-/// frame can affect output. No pitch is signalled for these windows.
+/// An in-band grid change needs two successive 32-row analysis blocks.
+/// The held block already starts with eight historical rows. Keep only
+/// the 24 older rows, and only the populated bands (9 or 12 KiB).
+pub(super) struct Prefix(Box<[C]>);
+
+impl Prefix {
+    pub(super) fn capture(rows: &[Row], bank: Bank) -> Option<Self> {
+        if !matches!(bank, Bank::Standard | Bank::Usac8To3) {
+            return None;
+        }
+        let h = bank.history();
+        let width = bank.analysis_bands();
+        let mut packed = Vec::with_capacity((rows.len() - 2 * h) * width);
+        for row in &rows[h..rows.len() - h] {
+            packed.extend_from_slice(&row[..width]);
+        }
+        Some(Self(packed.into_boxed_slice()))
+    }
+
+    fn expand(&self, bank: Bank, tail: &[Row]) -> Vec<Row> {
+        let width = bank.analysis_bands();
+        let packed_rows = self.0.len() / width;
+        let mut rows = vec![SILENCE; packed_rows + tail.len()];
+        for (row, band) in rows.iter_mut().zip(self.0.chunks_exact(width)) {
+            row[..width].copy_from_slice(band);
+        }
+        rows[packed_rows..].copy_from_slice(tail);
+        rows
+    }
+}
+
+/// Priming keeps only windows reaching the next frame. Ordinary
+/// frames have no pitch. A grid change can replay a pitched frame.
 #[derive(Clone, Copy)]
 pub(super) enum Operation {
-    Prime,
+    Prime { pitch: Option<u8> },
     Render { pitch: Option<u8> },
 }
 
@@ -45,23 +80,35 @@ impl Transposer {
         bank: Bank,
         borders: HarmonicBorders,
         operation: Operation,
-        low: &[Row],
-        current: &[Row],
+        input: BandInput<'_>,
     ) -> Vec<Row> {
         let history = bank.history();
         let transposer = match state {
             Some(old) if old.borders == borders => old,
             _ => {
                 let mut fresh = Self::new(bank, borders);
-                // When an in-band header changes, rebuild the sub-sampled
-                // banks in the new coordinate system from the held low bands.
-                // At startup this is the silent prefix. A previous grid
-                // without a valid partition can also leave no state here.
-                fresh.run(&low[history..], history, Operation::Prime);
+                // Even a change of upper border can move a harmonic
+                // product into a different order. Restore the analysis
+                // window, then regenerate the held overlap in the new
+                // partition using the pitch signalled for that frame.
+                if let Some(prefix) = input.prefix {
+                    fresh.run(
+                        &prefix.expand(bank, &input.low[..history]),
+                        history,
+                        Operation::Prime { pitch: None },
+                    );
+                }
+                if let Some(previous) = input.previous {
+                    let pitch = match previous.bands.patches() {
+                        SbrPatches::Harmonic { pitch_in_bins, .. } => *pitch_in_bins,
+                        SbrPatches::Conventional(_) => None,
+                    };
+                    fresh.run(&input.low[history..], history, Operation::Prime { pitch });
+                }
                 state.insert(Box::new(fresh))
             }
         };
-        transposer.run(&current[history..], history, operation)
+        transposer.run(&input.current[history..], history, operation)
     }
 
     fn run(&mut self, rows: &[Row], history: usize, operation: Operation) -> Vec<Row> {
@@ -70,7 +117,10 @@ impl Transposer {
             Operation::Render { pitch } => (usize::from(pitch.unwrap_or(0)), 0),
             // Window i ends before history + 2*i + WINDOW. Discard
             // windows falling entirely before the retained prefix.
-            Operation::Prime => (0, slots.saturating_sub(history + WINDOW - 1).div_ceil(2)),
+            Operation::Prime { pitch } => (
+                usize::from(pitch.unwrap_or(0)),
+                slots.saturating_sub(history + WINDOW - 1).div_ceil(2),
+            ),
         };
         let mut gamma = std::mem::take(&mut self.gamma);
         gamma.reserve(slots / 2);
