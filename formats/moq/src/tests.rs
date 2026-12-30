@@ -1353,6 +1353,20 @@ fn publish_parameters_and_location_filter_cite_their_definitions() {
     let bytes = [0x1d, 11, 4, 0, 1, b'a', 7, 1, 0x21, 3, 2, 1, 3];
     let report = RequestStreamMessage::inspect_slice(&bytes);
     assert!(report.parsed.is_ok(), "{:?}", report.parsed);
+    for (path, label) in [
+        ("message_type", "PUBLISH"),
+        (
+            "message_payload.parameters.parameter[0].parameter_type",
+            "LOCATION_FILTER",
+        ),
+        (
+            "message_payload.parameters.parameter[0].value.filter_type",
+            "Absolute Group Range",
+        ),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.value_info().unwrap().label, label);
+    }
     for (path, clause) in [
         ("message_payload.parameters", "9.19"),
         (
@@ -1362,9 +1376,11 @@ fn publish_parameters_and_location_filter_cite_their_definitions() {
         ("message_payload.parameters.parameter[0].value.start", "8.2"),
     ] {
         let node = report.tree.find_by_path(path).unwrap();
-        assert_eq!(
-            *node.semantics().refs().next().unwrap(),
-            media_standards::MOQT_23.reference(RefRole::Syntax, Some(clause)),
+        let source = media_standards::MOQT_23.reference(RefRole::Syntax, Some(clause));
+        assert!(
+            node.semantics()
+                .refs()
+                .any(|reference| *reference == source)
         );
     }
 }
@@ -1415,6 +1431,29 @@ fn unidirectional_headers_inherit_only_the_selected_layout() {
     .unwrap();
     let sg_hdr_report = UniStreamHeader::inspect_slice(&sg_hdr_bytes);
     assert!(sg_hdr_report.parsed.is_ok());
+    let mode = sg_hdr_report
+        .tree
+        .find_by_path("stream_type.subgroup_mode")
+        .unwrap();
+    assert_eq!(mode.value_info().unwrap().label, "Explicit");
+    assert_eq!(
+        mode.desc
+            .semantics
+            .values
+            .unwrap()
+            .lookup(3)
+            .unwrap()
+            .status,
+        wire_codec::ValueStatus::Reserved
+    );
+    assert!(
+        sg_hdr_report
+            .tree
+            .find_by_path("subgroup_id")
+            .unwrap()
+            .value_info()
+            .is_none()
+    );
     assert_eq!(
         sg_hdr_report
             .tree
@@ -1434,6 +1473,16 @@ fn unidirectional_headers_inherit_only_the_selected_layout() {
     .unwrap();
     let fetch_hdr_report = UniStreamHeader::inspect_slice(&fetch_hdr_bytes);
     assert!(fetch_hdr_report.parsed.is_ok());
+    assert_eq!(
+        fetch_hdr_report
+            .tree
+            .find_by_path("stream_type")
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "FETCH_HEADER"
+    );
     assert_eq!(
         fetch_hdr_report
             .tree
@@ -1471,6 +1520,15 @@ fn status_codes_follow_the_object_layout() {
     // An explicit FETCH gap is a complete indicator with an inclusive endpoint.
     let state = FetchStreamState::new(GroupOrder::Ascending);
     let gap = FetchObjectRecord::inspect_slice_with(&[0x80, 0x8c, 1, 2], &state);
+    assert_eq!(
+        gap.tree
+            .find_by_path("serialization_flags")
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "End of Non-Existent Range"
+    );
     assert_eq!(
         gap.parsed.unwrap(),
         FetchObjectRecord::EndOfRange {
@@ -1957,6 +2015,56 @@ fn marking_flags_retain_both_rfc_and_loc_roles() {
 }
 
 #[test]
+fn http3_settings_keep_reserved_unknown_and_truncated_values_distinct() {
+    let reserved = H3Frame::inspect_slice(&[4, 2, 2, 0]);
+    assert!(reserved.parsed.is_err());
+    let id = reserved
+        .tree
+        .find_by_path("frame_payload.setting_id")
+        .unwrap();
+    assert_eq!(id.status, NodeStatus::Invalid);
+    assert_eq!(
+        id.value_info().unwrap().status,
+        wire_codec::ValueStatus::Reserved
+    );
+
+    let unknown = H3Frame::inspect_slice(&[4, 2, 0x20, 0]);
+    assert_eq!(unknown.parsed.unwrap(), H3Frame::Settings(vec![(0x20, 0)]));
+    let id = unknown
+        .tree
+        .find_by_path("frame_payload.setting_id")
+        .unwrap();
+    assert!(id.value_info().is_none());
+    let table = id.desc.semantics.values.unwrap();
+    assert_eq!(
+        table.lookup(0x21).unwrap().status,
+        wire_codec::ValueStatus::Reserved
+    );
+    assert_eq!(table.lookup(0x33).unwrap().label, "SETTINGS_H3_DATAGRAM");
+    assert_eq!(
+        table.lookup(0x20b8_933b).unwrap().label,
+        "SETTINGS_WT_ENABLED"
+    );
+    assert_eq!(
+        table.lookup(0x2b60_3742).unwrap().label,
+        "SETTINGS_ENABLE_WEBTRANSPORT"
+    );
+    assert_eq!(
+        table.lookup(0xc671_706a).unwrap().label,
+        "SETTINGS_WEBTRANSPORT_MAX_SESSIONS"
+    );
+
+    let truncated = H3Frame::inspect_slice(&[4, 1, 0x40]);
+    assert!(truncated.parsed.is_err());
+    let id = truncated
+        .tree
+        .find_by_path("frame_payload.setting_id")
+        .unwrap();
+    assert_eq!(id.status, NodeStatus::Truncated);
+    assert!(id.value_info().is_none());
+}
+
+#[test]
 fn http3_settings_and_goaway_retain_webtransport_context() {
     let control_init = H3Frame::encode_server_control_stream_init(true);
     let settings_report = H3Frame::inspect_slice(&control_init[1..]);
@@ -1965,19 +2073,45 @@ fn http3_settings_and_goaway_retain_webtransport_context() {
         .tree
         .find_by_path("frame_payload.setting_id")
         .unwrap();
+    assert_eq!(
+        settings_report
+            .tree
+            .find_by_path("frame_type")
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "SETTINGS"
+    );
+    assert_eq!(
+        setting_id.value_info().unwrap().label,
+        "SETTINGS_QPACK_MAX_TABLE_CAPACITY"
+    );
+    let setting_val = settings_report
+        .tree
+        .find_by_path("frame_payload.setting_val")
+        .unwrap();
+    assert_eq!(
+        setting_val.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Contextual)
+    );
+    assert!(setting_val.value_info().is_none());
     let setting_cites: Vec<_> = setting_id
         .semantics()
         .refs()
         .map(|r| (r.spec, r.clause, r.role))
         .collect();
     use media_standards::{
-        RFC9114, WEBTRANSPORT_HTTP3_02, WEBTRANSPORT_HTTP3_07, WEBTRANSPORT_HTTP3_17,
+        IANA_HTTP3_PARAMETERS, RFC9114, WEBTRANSPORT_HTTP3_02, WEBTRANSPORT_HTTP3_07,
+        WEBTRANSPORT_HTTP3_17,
     };
     assert_eq!(
         setting_cites,
         [
+            (&IANA_HTTP3_PARAMETERS, None, RefRole::ValueTable),
             (&RFC9114, Some("7.2.4"), RefRole::Syntax),
             (&RFC9114, Some("7.2.4.1"), RefRole::Constraint),
+            (&WEBTRANSPORT_HTTP3_17, Some("9.2"), RefRole::ValueTable),
             (&WEBTRANSPORT_HTTP3_17, Some("3.1"), RefRole::Semantics),
             (&WEBTRANSPORT_HTTP3_07, Some("8.2"), RefRole::ValueTable),
             (&WEBTRANSPORT_HTTP3_02, Some("8.2"), RefRole::ValueTable),

@@ -19,19 +19,19 @@ use crate::{
 #[wire(name = "publish", spec = media_standards::MOQT_23, syntax = "9.8")]
 pub struct PublishRequest {
     /// Publisher-assigned identifier of this subscription offer.
-    #[wire(semantics = "6.4.2.1")]
+    #[wire(domain = Identifier, semantics = "6.4.2.1")]
     pub request_id: RequestId,
     /// Full name of the track being offered.
-    #[wire(semantics = "2.4")]
+    #[wire(domain = Structure, semantics = "2.4")]
     pub track: FullTrackName,
     /// Publisher-assigned alias identifying the track on object data streams and datagrams.
-    #[wire(semantics = "3.1.3")]
+    #[wire(domain = Identifier, semantics = "3.1.3")]
     pub track_alias: TrackAlias,
     /// Initial subscription parameters, optionally referencing a SUBSCRIBE_TRACKS request.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
     /// Properties of the offered track in ascending key order.
-    #[wire(syntax = "8.4")]
+    #[wire(domain = Structure, syntax = "8.4")]
     pub track_properties: Vec<RawKeyValuePair>,
 }
 
@@ -39,13 +39,13 @@ pub struct PublishRequest {
 #[wire(name = "subscribe_ok", spec = media_standards::MOQT_23, syntax = "9.7")]
 pub struct SubscribeOkMessage {
     /// Alias used by the publisher for subsequent delivery of this track.
-    #[wire(semantics = "3.1.3")]
+    #[wire(domain = Identifier, semantics = "3.1.3")]
     pub track_alias: TrackAlias,
     /// Accepted subscription parameters, including the largest object when known.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
     /// Properties of the accepted track, independent of the subscription parameters.
-    #[wire(syntax = "8.4")]
+    #[wire(domain = Structure, syntax = "8.4")]
     pub track_properties: Vec<RawKeyValuePair>,
 }
 
@@ -53,10 +53,10 @@ pub struct SubscribeOkMessage {
 #[wire(name = "request_ok", spec = media_standards::MOQT_23, syntax = "9.3")]
 pub struct RequestOkMessage {
     /// Success parameters selected by the type of request being acknowledged.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
     /// Track properties carried by responses that describe a track.
-    #[wire(syntax = "8.4")]
+    #[wire(domain = Structure, syntax = "8.4")]
     pub track_properties: Vec<RawKeyValuePair>,
 }
 
@@ -119,7 +119,7 @@ impl RequestOkMessage {
 #[wire(name = "publish_state_notify", spec = media_standards::MOQT_23, syntax = "9.10")]
 pub struct PublishStateNotifyMessage {
     /// Publisher changes to the active subscription state, without requesting a response.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
@@ -146,6 +146,7 @@ largest!(
 #[wire(name = "publish_done", spec = media_standards::MOQT_23, syntax = "9.9")]
 #[wire_transient(
     reason_len,
+    domain = Numeric,
     doc = "Number of UTF-8 bytes in the following reason phrase.",
     unit = "bytes",
     syntax = "8.5"
@@ -155,9 +156,10 @@ pub struct PublishDoneMessage {
     #[wire(values = PublishDoneCode, syntax = "12.4")]
     pub status_code: PublishDoneCode,
     /// u64::MAX indicates an unknown stream count.
+    #[wire(domain = Numeric)]
     pub stream_count: u64,
     /// Human-readable explanation of the final publication status.
-    #[wire(name = "reason", syntax = "8.5")]
+    #[wire(domain = Text, name = "reason", syntax = "8.5")]
     pub reason_phrase: String,
 }
 

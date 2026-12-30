@@ -158,42 +158,102 @@ pub const fn h3_stream_error_to_wt(code: u64) -> Option<u32> {
     Some((shifted - shifted / H3_RESERVED_STRIDE) as u32)
 }
 
+// Include the WebTransport draft assignments as well as the registry.
+// The open-ended reserved progression 0x1f * N + 0x21 is shown through
+// 0x4d. Higher gaps are left unmapped, including any further reserved IDs.
+wire_codec::value_table! {
+    H3FrameType, "http3.frame_type", media_standards::IANA_HTTP3_PARAMETERS, None,
+    [
+        (Exact(H3Frame::TYPE_DATA), Assigned, "DATA", "Carries HTTP message content."),
+        (Exact(H3Frame::TYPE_HEADERS), Assigned, "HEADERS", "Carries a QPACK field section."),
+        (Exact(0x02), Reserved, "Reserved", "HTTP/2 PRIORITY is prohibited in HTTP/3."),
+        (Exact(H3Frame::TYPE_CANCEL_PUSH), Assigned, "CANCEL_PUSH", "Cancels a server push by Push ID."),
+        (Exact(H3Frame::TYPE_SETTINGS), Assigned, "SETTINGS", "Advertises connection settings."),
+        (Exact(H3Frame::TYPE_PUSH_PROMISE), Assigned, "PUSH_PROMISE", "Promises a pushed request and its Push ID."),
+        (Exact(0x06), Reserved, "Reserved", "HTTP/2 PING is prohibited in HTTP/3."),
+        (Exact(H3Frame::TYPE_GOAWAY), Assigned, "GOAWAY", "Indicates the first request or push that will not be accepted."),
+        (Range(0x08, 0x09), Reserved, "Reserved", "HTTP/2 WINDOW_UPDATE and CONTINUATION are prohibited in HTTP/3."),
+        (Range(0x0a, 0x0b), Unassigned, "Unassigned", "No registered frame type."),
+        (Exact(0x0c), Assigned, "ORIGIN", "Advertises origins for which a connection can be used."),
+        (Exact(H3Frame::TYPE_MAX_PUSH_ID), Assigned, "MAX_PUSH_ID", "Sets the highest Push ID the server may promise."),
+        (Range(0x0e, H3_RESERVED_FIRST - 1), Unassigned, "Unassigned", "No registered frame type."),
+        (Exact(H3_RESERVED_FIRST), Reserved, "Reserved", "Reserved to exercise handling of unknown frame types."),
+        (Range(H3_RESERVED_FIRST + 1, H3_RESERVED_FIRST + H3_RESERVED_STRIDE - 1), Unassigned, "Unassigned", "No registered frame type."),
+        (Exact(H3_RESERVED_FIRST + H3_RESERVED_STRIDE), Reserved, "Reserved", "Reserved to exercise handling of unknown frame types."),
+        (Exact(H3_FRAME_WEBTRANSPORT_BI_STREAM), Reserved, "WT_STREAM", "WebTransport bidirectional stream signal with no frame length."),
+        (Range(H3_FRAME_WEBTRANSPORT_BI_STREAM + 1, 0x4c), Unassigned, "Unassigned", "No registered frame type."),
+        (Exact(0x4d), Assigned, "METADATA", "Provisional HTTP metadata frame."),
+        (Exact(0xf0700), Assigned, "PRIORITY_UPDATE", "Updates the priority of a request stream."),
+        (Exact(0xf0701), Assigned, "PRIORITY_UPDATE", "Updates the priority of a push stream."),
+    ]
+}
+
+wire_codec::value_table! {
+    H3Setting, "http3.setting_id", media_standards::IANA_HTTP3_PARAMETERS, None,
+    [
+        (Exact(0x00), Reserved, "Reserved", "Reserved HTTP/3 setting identifier."),
+        (Exact(H3_SETTING_QPACK_MAX_TABLE_CAPACITY), Assigned, "SETTINGS_QPACK_MAX_TABLE_CAPACITY", "Maximum QPACK dynamic table capacity in bytes."),
+        (Range(0x02, 0x05), Reserved, "Reserved", "HTTP/2 setting identifiers prohibited in HTTP/3."),
+        (Exact(H3_SETTING_MAX_FIELD_SECTION_SIZE), Assigned, "SETTINGS_MAX_FIELD_SECTION_SIZE", "Maximum uncompressed field section size in bytes."),
+        (Exact(H3_SETTING_QPACK_BLOCKED_STREAMS), Assigned, "SETTINGS_QPACK_BLOCKED_STREAMS", "Maximum number of streams blocked on QPACK inserts."),
+        (Exact(H3_SETTING_ENABLE_CONNECT_PROTOCOL), Assigned, "SETTINGS_ENABLE_CONNECT_PROTOCOL", "A value of one enables Extended CONNECT."),
+        (Exact(H3_RESERVED_FIRST), Reserved, "Reserved", "Reserved to exercise handling of unknown settings."),
+        (Exact(H3_SETTING_H3_DATAGRAM), Assigned, "SETTINGS_H3_DATAGRAM", "A value of one enables HTTP Datagrams."),
+        (Exact(H3_RESERVED_FIRST + H3_RESERVED_STRIDE), Reserved, "Reserved", "Reserved to exercise handling of unknown settings."),
+        (Exact(H3_SETTING_WT_INITIAL_MAX_DATA), Assigned, "SETTINGS_WT_INITIAL_MAX_DATA", "Initial byte limit for a WebTransport session."),
+        (Exact(H3_SETTING_WT_INITIAL_MAX_STREAMS_UNI), Assigned, "SETTINGS_WT_INITIAL_MAX_STREAMS_UNI", "Initial unidirectional stream limit per WebTransport session."),
+        (Exact(H3_SETTING_WT_INITIAL_MAX_STREAMS_BIDI), Assigned, "SETTINGS_WT_INITIAL_MAX_STREAMS_BIDI", "Initial bidirectional stream limit per WebTransport session."),
+        (Exact(0x4d44), Assigned, "SETTINGS_ENABLE_METADATA", "Provisional metadata capability."),
+        (Exact(H3_SETTING_WT_ENABLED), Assigned, "SETTINGS_WT_ENABLED", "A value of one advertises WebTransport draft-17 support."),
+        (Exact(H3_SETTING_ENABLE_WEBTRANSPORT_DRAFT02), Assigned, "SETTINGS_ENABLE_WEBTRANSPORT", "A value of one advertises the draft-02 WebTransport profile."),
+        (Exact(H3_SETTING_WT_MAX_SESSIONS_DRAFT07), Assigned, "SETTINGS_WEBTRANSPORT_MAX_SESSIONS", "Maximum number of concurrent WebTransport sessions in draft-07."),
+    ]
+}
+
 /// Strongly-typed HTTP/3 Control / Request stream frame.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "h3_frame", spec = media_standards::RFC9114, syntax = "7.1")]
 #[wire_transient(
     frame_type,
-    doc = "HTTP/3 frame type varint (DATA 0x00, HEADERS 0x01, SETTINGS 0x04, GOAWAY 0x07)."
+    values = H3FrameType,
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "9.3", role = value_table),
+    doc = "HTTP/3 frame type. Values of the form 0x1f * N + 0x21 are reserved."
 )]
 #[wire_transient(
     frame_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Byte length of frame_payload as a QUIC variable-length integer."
 )]
 #[wire_transient(
     frame_payload,
+    domain = Contextual,
     doc = "Frame-type-specific payload (DATA bytes, QPACK HEADERS block, SETTINGS pairs, or GOAWAY ID)."
 )]
 #[wire_transient(
     setting_id,
+    values = H3Setting,
+    reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "9.2", role = value_table),
     syntax = "7.2.4",
     constraint = "7.2.4.1",
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "3.1", role = semantics),
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_07, clause = "8.2", role = value_table),
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_02, clause = "8.2", role = value_table),
     doc = "HTTP/3 SETTINGS identifier varint (including WebTransport capability settings).",
-    note = "HTTP/2 setting identifiers 0x02 through 0x05 are reserved in HTTP/3."
+    note = "HTTP/2 identifiers 0x02 through 0x05 and values of the form 0x1f * N + 0x21 are reserved."
 )]
 #[wire_transient(
     setting_val,
+    domain = Contextual,
     syntax = "7.2.4",
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_17, clause = "3.1", role = semantics),
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_07, clause = "8.2", role = value_table),
     reference(spec = media_standards::WEBTRANSPORT_HTTP3_02, clause = "8.2", role = value_table),
-    doc = "HTTP/3 SETTINGS value varint paired with setting_id."
+    doc = "The setting_id selects a boolean capability, a numeric limit or an extension-specific value."
 )]
 #[wire_transient(
     goaway_id,
+    domain = Identifier,
     syntax = "7.2.6",
     doc = "Stream ID (server-to-client) or Push ID (client-to-server) in a GOAWAY frame."
 )]

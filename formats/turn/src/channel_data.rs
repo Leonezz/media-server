@@ -28,16 +28,18 @@ pub const TURN_CHANNEL_DATA_HEADER_LEN: usize = 4;
 #[wire(name = "turn_channel_data", spec = media_standards::RFC8656, syntax = "12.4")]
 #[wire_transient(
     padding,
+    domain = Reserved,
     doc = "Up to three bytes align ChannelData to a four-byte boundary. Alignment is required over TCP or TLS over TCP and optional over UDP."
 )]
 pub struct ChannelData {
     /// TURN channel number from 0x4000 through 0x4FFF identifying the peer binding for this payload.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub channel_number: u16,
     /// Byte length of the application data, excluding the four-byte ChannelData header and any padding.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub length: u16,
     /// Raw application payload bytes of the length declared in the header, relayed over the bound channel.
+    #[wire(domain = Opaque)]
     pub application_data: Vec<u8>,
 }
 
@@ -144,6 +146,17 @@ mod tests {
     fn padded_tcp_prefix_leaves_the_next_message_intact() {
         let bytes = [0x40, 1, 0, 1, 42, 0, 0, 0, 0x40, 2, 0, 0];
         let (first, rest) = ChannelData::decode_prefix(&bytes[..]).unwrap();
+        let inspected = ChannelData::inspect_slice(&bytes[..8]);
+        assert_eq!(inspected.parsed.unwrap(), first);
+        for (path, domain) in [
+            ("channel_number", wire_codec::ValueDomain::Identifier),
+            ("length", wire_codec::ValueDomain::Numeric),
+            ("application_data", wire_codec::ValueDomain::Opaque),
+            ("padding", wire_codec::ValueDomain::Reserved),
+        ] {
+            let node = inspected.tree.find_by_path(path).unwrap();
+            assert_eq!(node.desc.semantics.domain, Some(domain), "{path}");
+        }
         assert_eq!(first.application_data, [42]);
         assert_eq!(
             ChannelData::decode_exact(rest).unwrap().channel_number,

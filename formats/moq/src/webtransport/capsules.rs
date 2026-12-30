@@ -31,16 +31,19 @@ fn reason_len(length: u64) -> MoqFormatResult<usize> {
     syntax = "6",
     reference(spec = media_standards::RFC9297, clause = "3.2", role = syntax)
 )]
-#[wire_transient(capsule_type, doc = "WT_CLOSE_SESSION capsule type (0x2843).")]
+#[wire_transient(capsule_type, domain = Fixed, doc = "WT_CLOSE_SESSION capsule type (0x2843).")]
 #[wire_transient(
     length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Length of the code and UTF-8 error message."
 )]
 pub struct WebTransportClose {
-    /// WebTransport application error code, without HTTP/3 stream-error mapping.
+    /// The WebTransport application protocol selects the error code space. HTTP/3 stream-error mapping does not apply.
+    #[wire(domain = Contextual)]
     pub code: u32,
     /// UTF-8 application error message of at most 1024 bytes.
+    #[wire(domain = Text)]
     pub reason: String,
 }
 

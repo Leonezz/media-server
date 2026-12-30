@@ -4,6 +4,7 @@
 use std::{collections::BTreeMap, fmt};
 
 use bytes::Bytes;
+use iana_formats::media_types::MediaTypeInfo;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use wire_codec::{TextCursor, WireSchema};
 
@@ -18,9 +19,18 @@ use crate::{
 };
 
 macro_rules! string_enum {
-    ($type:ident { $($variant:ident => $value:literal),+ $(,)? }) => {
-        #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-        pub enum $type { $($variant,)+ Custom(String) }
+    ($type:ident, $table:tt, $clause:tt { $(#[doc = $summary:tt] $variant:ident => $value:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
+        #[inspect(table = $table, spec = media_standards::MSF_02, clause = $clause)]
+        pub enum $type {
+            $(
+                #[doc = $summary]
+                #[inspect(value = $value, label = $value)]
+                $variant,
+            )+
+            #[inspect(none)]
+            Custom(String),
+        }
 
         impl $type {
             pub fn as_str(&self) -> &str {
@@ -49,17 +59,90 @@ macro_rules! string_enum {
     };
 }
 
-string_enum!(MsfPackaging {
-    Loc => "loc", MediaTimeline => "mediatimeline", EventTimeline => "eventtimeline",
-    Log => "moqlog", Metrics => "moqmetrics", Catalog => "catalog",
+string_enum!(MsfPackaging, "msf.02.packaging", "5.2.4" {
+    /// Low Overhead Container media objects.
+    Loc => "loc",
+    /// Time-to-location mappings for media.
+    MediaTimeline => "mediatimeline",
+    /// Timed application events.
+    EventTimeline => "eventtimeline",
+    /// MoQ log records.
+    Log => "moqlog",
+    /// MoQ metric samples.
+    Metrics => "moqmetrics",
+    /// Nested MSF catalog.
+    Catalog => "catalog",
 });
 
-string_enum!(MsfTrackRole {
-    Video => "video", Audio => "audio", AudioDescription => "audiodescription",
-    MediaTimeline => "mediatimeline", EventTimeline => "eventtimeline",
-    Caption => "caption", Subtitle => "subtitle", SignLanguage => "signlanguage",
-    Log => "log", Metrics => "metrics", Data => "data",
+string_enum!(MsfTrackRole, "msf.02.track_role", "5.2.7" {
+    /// Visual media.
+    Video => "video",
+    /// Audio media.
+    Audio => "audio",
+    /// Spoken descriptions of visual material.
+    AudioDescription => "audiodescription",
+    /// Timeline for locating media objects.
+    MediaTimeline => "mediatimeline",
+    /// Timeline for locating application events.
+    EventTimeline => "eventtimeline",
+    /// Text representation of audio content.
+    Caption => "caption",
+    /// Transcribed or translated dialogue.
+    Subtitle => "subtitle",
+    /// Sign language video.
+    SignLanguage => "signlanguage",
+    /// Logging information.
+    Log => "log",
+    /// Measurements published by the sender.
+    Metrics => "metrics",
+    /// Application-defined data.
+    Data => "data",
 });
+
+// Only complete codec strings have literal keys. Parameterized strings such
+// as avc1.PPCCLL retain the full identifier and their typed codec parameters.
+wire_codec::value_table! {
+    CodecString, "msf.codec", media_standards::WEBCODECS_REGISTRY, None,
+    [
+        (Text("alaw"), Assigned, "A-law", "A-law companded PCM audio."),
+        (Text("flac"), Assigned, "FLAC", "Lossless FLAC audio."),
+        (Text("mp3"), Assigned, "MP3", "MPEG audio layer III."),
+        (Text("opus"), Assigned, "Opus", "Opus audio."),
+        (Text("pcm"), Private, "PCM", "Unqualified PCM spelling accepted by this codec reader."),
+        (Text("pcm-f32"), Assigned, "PCM F32", "32-bit floating-point PCM samples."),
+        (Text("pcm-s16"), Assigned, "PCM S16", "Signed 16-bit PCM samples."),
+        (Text("pcm-s24"), Assigned, "PCM S24", "Signed 24-bit PCM samples."),
+        (Text("pcm-s32"), Assigned, "PCM S32", "Signed 32-bit PCM samples."),
+        (Text("pcm-u8"), Assigned, "PCM U8", "Unsigned 8-bit PCM samples."),
+        (Text("ulaw"), Assigned, "μ-law", "Mu-law companded PCM audio."),
+        (Text("vorbis"), Assigned, "Vorbis", "Vorbis audio."),
+        (Text("vp8"), Assigned, "VP8", "VP8 video."),
+    ]
+}
+
+wire_codec::value_table! {
+    EncryptionScheme, "msf.02.encryption_scheme", media_standards::MSF_02, "5.2.38",
+    [
+        (Text("moq-secure-objects"), Assigned, "moq-secure-objects", "Object protection using the Secure Objects for MoQ scheme."),
+    ]
+}
+
+wire_codec::value_table! {
+    CipherSuite, "msf.02.cipher_suite", media_standards::MSF_02, "5.2.39",
+    [
+        (Text("aes-128-ctr-hmac-sha256-80"), Assigned, "aes-128-ctr-hmac-sha256-80", "AES-128-CTR and HMAC-SHA256 with an 80-bit authentication tag."),
+        (Text("aes-128-gcm-sha256"), Assigned, "aes-128-gcm-sha256", "AES-128-GCM with SHA-256 and a 128-bit authentication tag."),
+        (Text("aes-256-gcm-sha512"), Assigned, "aes-256-gcm-sha512", "AES-256-GCM with SHA-512 and a 128-bit authentication tag."),
+    ]
+}
+
+wire_codec::value_table! {
+    AccessibilityScheme, "msf.02.accessibility_scheme", media_standards::MSF_02, "5.2.44",
+    [
+        (Text("urn:scte:dash:cc:cea-608:2015"), Assigned, "CEA-608", "CEA-608 closed caption services."),
+        (Text("urn:scte:dash:cc:cea-708:2015"), Assigned, "CEA-708", "CEA-708 closed caption services."),
+    ]
+}
 
 /// MSF-02 §4.1.1 maps objects to subgroups independently of GOP boundaries.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -83,12 +166,15 @@ impl MsfStreamMapping {
 pub struct MsfBuffers {
     /// Preferred duration of media buffered before decoding, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[wire(domain = Numeric)]
     pub target: Option<u64>,
     /// Recommended lower bound on the decoding buffer, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[wire(domain = Numeric)]
     pub min: Option<u64>,
     /// Recommended upper bound on the decoding buffer, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[wire(domain = Numeric)]
     pub max: Option<u64>,
 }
 
@@ -151,8 +237,10 @@ pub enum MsfDependency {
 #[wire(name = "msf_accessibility", spec = media_standards::MSF_02, syntax = "5.2.44")]
 pub struct MsfAccessibility {
     /// Accessibility scheme that defines how to interpret the descriptor value.
+    #[wire(values = AccessibilityScheme)]
     pub scheme: String,
     /// Accessible channels or features available under this scheme.
+    #[wire(domain = Contextual)]
     pub value: String,
 }
 
@@ -162,22 +250,22 @@ pub struct MsfAccessibility {
 #[wire(name = "msf_timeline_template", spec = media_standards::MSF_02, syntax = "7.4.1")]
 pub struct MsfTimelineTemplate {
     /// Presentation timestamp of the first media timeline entry.
-    #[wire(rename = "startMediaTime", unit = "ms")]
+    #[wire(domain = Numeric, rename = "startMediaTime", unit = "ms")]
     pub start_media_time: f64,
     /// Constant presentation time interval between successive entries.
-    #[wire(rename = "deltaMediaTime", unit = "ms")]
+    #[wire(domain = Numeric, rename = "deltaMediaTime", unit = "ms")]
     pub delta_media_time: f64,
     /// Group ID and Object ID of the first timeline entry.
-    #[wire(rename = "startLocation")]
+    #[wire(domain = Structure, rename = "startLocation")]
     pub start_location: Location,
     /// Group ID and Object ID increments applied at each timeline step.
-    #[wire(rename = "deltaLocation")]
+    #[wire(domain = Structure, rename = "deltaLocation")]
     pub delta_location: Location,
     /// Wallclock time of the first entry, normally zero for on-demand or unknown times.
-    #[wire(rename = "startWallclock", unit = "ms")]
+    #[wire(domain = Numeric, rename = "startWallclock", unit = "ms")]
     pub start_wallclock: f64,
     /// Constant wallclock interval between successive entries.
-    #[wire(rename = "deltaWallclock", unit = "ms")]
+    #[wire(domain = Numeric, rename = "deltaWallclock", unit = "ms")]
     pub delta_wallclock: f64,
 }
 
@@ -275,32 +363,32 @@ pub(super) fn check_name(
 // Generate both snapshot and partial-update members from one definition.
 // Both contexts share the same key, type, inspector, description and clause.
 macro_rules! track_fields {
-    ($(#[doc = $summary:tt] $field:ident: $ty:ty => $key:tt, $clause:tt, $reader:ident;)+) => {
+    ($(#[doc = $summary:tt] $field:ident: $ty:ty => $key:tt, $clause:tt, $reader:ident, $kind:ident = $meaning:ident;)+) => {
         #[derive(Clone, PartialEq, Serialize, WireSchema)]
         #[wire(name = "msf_track", spec = media_standards::MSF_02, syntax = "5.2")]
         pub struct MsfTrack {
             /// Track namespace, defaulting to the namespace of the catalog.
             #[serde(skip_serializing_if = "Option::is_none", serialize_with = "namespace_json")]
-            #[wire(semantics = "5.2.2")]
+            #[wire(semantics = "5.2.2", domain = Identifier)]
             pub namespace: Option<Vec<String>>,
             /// Name identifying the track within its namespace.
-            #[wire(semantics = "5.2.3")]
+            #[wire(semantics = "5.2.3", domain = Identifier)]
             pub name: String,
             /// Format used to package content into MOQT objects.
-            #[wire(semantics = "5.2.4")]
+            #[wire(semantics = "5.2.4", values = MsfPackaging)]
             pub packaging: MsfPackaging,
             /// Whether the publisher will add more objects to this track.
             #[serde(rename = "isLive")]
-            #[wire(rename = "isLive", semantics = "5.2.8")]
+            #[wire(rename = "isLive", semantics = "5.2.8", domain = Flag)]
             pub is_live: bool,
             /// Track names or render group identifiers required by this track.
             #[serde(skip_serializing_if = "Vec::is_empty")]
-            #[wire(semantics = "5.2.15")]
+            #[wire(semantics = "5.2.15", domain = Structure)]
             pub depends: Vec<MsfDependency>,
             $(
                 #[doc = $summary]
                 #[serde(rename = $key, skip_serializing_if = "Option::is_none")]
-                #[wire(rename = $key, semantics = $clause)]
+                #[wire(rename = $key, semantics = $clause, $kind = $meaning)]
                 pub $field: Option<$ty>,
             )+
         }
@@ -325,7 +413,7 @@ macro_rules! track_fields {
         pub struct MsfTrackPatch {
             /// Name of the source track to clone or update.
             #[serde(rename = "parentName", skip_serializing_if = "Option::is_none")]
-            #[wire(rename = "parentName", semantics = "5.2.34")]
+            #[wire(rename = "parentName", semantics = "5.2.34", domain = Identifier)]
             pub parent_name: Option<String>,
             /// Namespace identifying the source track to clone or update.
             #[serde(
@@ -333,32 +421,32 @@ macro_rules! track_fields {
                 skip_serializing_if = "Option::is_none",
                 serialize_with = "namespace_json"
             )]
-            #[wire(rename = "parentNamespace", semantics = "5.2.35")]
+            #[wire(rename = "parentNamespace", semantics = "5.2.35", domain = Identifier)]
             pub parent_namespace: Option<Vec<String>>,
             /// Namespace of the resulting track when explicitly supplied.
             #[serde(skip_serializing_if = "Option::is_none", serialize_with = "namespace_json")]
-            #[wire(semantics = "5.2.2")]
+            #[wire(semantics = "5.2.2", domain = Identifier)]
             pub namespace: Option<Vec<String>>,
             /// Name of the resulting track within its namespace.
             #[serde(skip_serializing_if = "Option::is_none")]
-            #[wire(semantics = "5.2.3")]
+            #[wire(semantics = "5.2.3", domain = Identifier)]
             pub name: Option<String>,
             /// Replacement format for packaging content into MOQT objects.
             #[serde(skip_serializing_if = "Option::is_none")]
-            #[wire(semantics = "5.2.4")]
+            #[wire(semantics = "5.2.4", values = MsfPackaging)]
             pub packaging: Option<MsfPackaging>,
             /// Whether the publisher will add more objects to the resulting track.
             #[serde(rename = "isLive", skip_serializing_if = "Option::is_none")]
-            #[wire(rename = "isLive", semantics = "5.2.8")]
+            #[wire(rename = "isLive", semantics = "5.2.8", domain = Flag)]
             pub is_live: Option<bool>,
             /// Replacement list of required track names or render group identifiers.
             #[serde(skip_serializing_if = "Option::is_none")]
-            #[wire(semantics = "5.2.15")]
+            #[wire(semantics = "5.2.15", domain = Structure)]
             pub depends: Option<Vec<MsfDependency>>,
             $(
                 #[doc = $summary]
                 #[serde(rename = $key, skip_serializing_if = "Option::is_none")]
-                #[wire(rename = $key, semantics = $clause)]
+                #[wire(rename = $key, semantics = $clause, $kind = $meaning)]
                 pub $field: Option<$ty>,
             )+
         }
@@ -427,79 +515,79 @@ use document::{accessibility, auth_info, buffers, group_id, template};
 
 track_fields! {
     /// Function of the track within the presentation.
-    role: MsfTrackRole => "role", "5.2.7", private;
+    role: MsfTrackRole => "role", "5.2.7", private, values = MsfTrackRole;
     /// Packaging-specific parameters such as the LOC stream mapping.
-    packaging_metadata: String => "packagingMetadata", "5.2.5", private;
+    packaging_metadata: String => "packagingMetadata", "5.2.5", private, domain = Contextual;
     /// Application-defined type and structure of event timeline data.
-    event_type: String => "eventType", "5.2.6", private;
+    event_type: String => "eventType", "5.2.6", private, domain = Text;
     /// Target delay from encoder input to live display, in milliseconds.
-    target_latency: u64 => "targetLatency", "5.2.9", uint;
+    target_latency: u64 => "targetLatency", "5.2.9", uint, domain = Numeric;
     /// Target and bounds for the amount of live media buffered before decoding.
-    buffers: MsfBuffers => "buffers", "5.2.10", buffers;
+    buffers: MsfBuffers => "buffers", "5.2.10", buffers, domain = Structure;
     /// Human-readable label for the track.
-    label: String => "label", "5.2.11", private;
+    label: String => "label", "5.2.11", private, domain = Text;
     /// Identifier shared by tracks intended to be rendered together.
-    render_group: MsfGroupId => "renderGroup", "5.2.12", group_id;
+    render_group: MsfGroupId => "renderGroup", "5.2.12", group_id, domain = Identifier;
     /// Identifier shared by alternate renditions with matching media timelines.
-    alt_group: MsfGroupId => "altGroup", "5.2.13", group_id;
+    alt_group: MsfGroupId => "altGroup", "5.2.13", group_id, domain = Identifier;
     /// Identifier of the initialization source in the catalog's initDataList.
-    init_ref: String => "initRef", "5.2.14", private;
+    init_ref: String => "initRef", "5.2.14", private, domain = Identifier;
     /// Fixed-interval mapping between media time, MOQT locations and wallclock time.
-    template: MsfTimelineTemplate => "template", "5.2.16", template;
+    template: MsfTimelineTemplate => "template", "5.2.16", template, domain = Structure;
     /// Temporal scalability layer identifier, starting at zero for the base layer.
-    temporal_id: u32 => "temporalId", "5.2.17", uint;
+    temporal_id: u32 => "temporalId", "5.2.17", uint, domain = Identifier;
     /// Spatial scalability layer identifier, starting at zero for the base layer.
-    spatial_id: u32 => "spatialId", "5.2.18", uint;
+    spatial_id: u32 => "spatialId", "5.2.18", uint, domain = Identifier;
     /// Codec identifier for the packaged content, using the WebCodecs registry for LOC.
-    codec: WebCodecsCodec => "codec", "5.2.19", private;
+    codec: WebCodecsCodec => "codec", "5.2.19", private, values = CodecString;
     /// MIME media type of the packaged content.
-    mime_type: String => "mimeType", "5.2.20", private;
+    mime_type: String => "mimeType", "5.2.20", private, values = MediaTypeInfo;
     /// Number of frames per second.
-    framerate: f64 => "framerate", "5.2.21", number;
+    framerate: f64 => "framerate", "5.2.21", number, domain = Numeric;
     /// Number of timestamp ticks per second.
-    timescale: u64 => "timescale", "5.2.22", uint;
+    timescale: u64 => "timescale", "5.2.22", uint, domain = Numeric;
     /// Maximum track bitrate in bits per second.
-    bitrate: u64 => "bitrate", "5.2.23", uint;
+    bitrate: u64 => "bitrate", "5.2.23", uint, domain = Numeric;
     /// Average bitrate over the lifetime of the track, in bits per second.
-    avg_bitrate: u64 => "avgBitrate", "5.2.24", uint;
+    avg_bitrate: u64 => "avgBitrate", "5.2.24", uint, domain = Numeric;
     /// Maximum interval between successive random access points, in milliseconds.
-    max_gop_duration: u64 => "maxGopDuration", "5.2.25", uint;
+    max_gop_duration: u64 => "maxGopDuration", "5.2.25", uint, domain = Numeric;
     /// Maximum duration of any MOQT group in the track, in milliseconds.
-    max_group_duration: u64 => "maxGroupDuration", "5.2.26", uint;
+    max_group_duration: u64 => "maxGroupDuration", "5.2.26", uint, domain = Numeric;
     /// Maximum encoded frame width in pixels.
-    width: u32 => "width", "5.2.27", uint;
+    width: u32 => "width", "5.2.27", uint, domain = Numeric;
     /// Maximum encoded frame height in pixels.
-    height: u32 => "height", "5.2.28", uint;
+    height: u32 => "height", "5.2.28", uint, domain = Numeric;
     /// Audio sampling rate in samples per second.
-    samplerate: u32 => "samplerate", "5.2.29", uint;
+    samplerate: u32 => "samplerate", "5.2.29", uint, domain = Numeric;
     /// Channel arrangement of the audio track.
-    channel_config: String => "channelConfig", "5.2.30", private;
+    channel_config: String => "channelConfig", "5.2.30", private, domain = Text;
     /// Intended display width in pixels.
-    display_width: u32 => "displayWidth", "5.2.31", uint;
+    display_width: u32 => "displayWidth", "5.2.31", uint, domain = Numeric;
     /// Intended display height in pixels.
-    display_height: u32 => "displayHeight", "5.2.32", uint;
+    display_height: u32 => "displayHeight", "5.2.32", uint, domain = Numeric;
     /// Language tag for the dominant language of the track.
-    lang: String => "lang", "5.2.33", private;
+    lang: String => "lang", "5.2.33", private, domain = Text;
     /// Duration of a non-live track in milliseconds.
-    track_duration: u64 => "trackDuration", "5.2.36", uint;
+    track_duration: u64 => "trackDuration", "5.2.36", uint, domain = Numeric;
     /// MOQT endpoint for a separate connection to publish this reverse-direction track.
-    connection_uri: String => "connectionURI", "5.2.37", private;
+    connection_uri: String => "connectionURI", "5.2.37", private, domain = Text;
     /// Encryption scheme protecting the track's objects.
-    encryption_scheme: String => "encryptionScheme", "5.2.38", private;
+    encryption_scheme: String => "encryptionScheme", "5.2.38", private, values = EncryptionScheme;
     /// AEAD cipher suite used to encrypt the track.
-    cipher_suite: String => "cipherSuite", "5.2.39", private;
+    cipher_suite: String => "cipherSuite", "5.2.39", private, values = CipherSuite;
     /// Identifier of the key material signaled in encrypted objects.
-    key_id: String => "keyId", "5.2.40", private;
+    key_id: String => "keyId", "5.2.40", private, domain = Identifier;
     /// Base64-encoded secret used to derive the track encryption keys.
-    track_base_key: String => "trackBaseKey", "5.2.41", private;
+    track_base_key: String => "trackBaseKey", "5.2.41", private, domain = Bytes;
     /// Scheme-specific information for authorizing access to the track.
-    auth_info: BTreeMap<String, serde_json::Value> => "authInfo", "5.2.42", auth_info;
+    auth_info: BTreeMap<String, serde_json::Value> => "authInfo", "5.2.42", auth_info, domain = Structure;
     /// Descriptors of accessibility features embedded in the track.
-    accessibility: Vec<MsfAccessibility> => "accessibility", "5.2.44", accessibility;
+    accessibility: Vec<MsfAccessibility> => "accessibility", "5.2.44", accessibility, domain = Structure;
     /// Duration of the accessible window behind the live edge, in wallclock milliseconds.
-    accessible_window_time: u64 => "accessibleWindowTime", "5.2.45", uint;
+    accessible_window_time: u64 => "accessibleWindowTime", "5.2.45", uint, domain = Numeric;
     /// Number of objects in a keyframe interval, including the keyframe.
-    keyframe_spacing: u64 => "keyframeSpacing", "5.2.46", uint;
+    keyframe_spacing: u64 => "keyframeSpacing", "5.2.46", uint, domain = Numeric;
 }
 
 impl MsfTrack {

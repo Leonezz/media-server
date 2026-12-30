@@ -50,6 +50,45 @@ mod sctp_dcep_tests {
         let rep = SctpPacket::inspect_bytes(raw);
         assert!(rep.parsed.is_ok());
         assert!(!format!("{:?}", rep.tree).contains("SECRET"));
+        for (path, label) in [
+            ("chunks[0].chunk_type", "INIT ACK"),
+            ("chunks[0].body.params[0].param_type", "State Cookie"),
+            (
+                "chunks[0].body.params[1].param_type",
+                "Forward TSN Supported",
+            ),
+            ("chunks[1].chunk_type", "DATA"),
+            ("chunks[1].body.ppid", "WebRTC DCEP"),
+        ] {
+            let node = rep
+                .tree
+                .find_by_path(path)
+                .unwrap_or_else(|| panic!("missing {path}"));
+            assert_eq!(node.value_info().unwrap().label, label);
+        }
+        let ppid = rep
+            .tree
+            .find_by_path("chunks[1].body.ppid")
+            .unwrap()
+            .desc
+            .semantics
+            .values
+            .unwrap();
+        assert_eq!(
+            ppid.lookup(52).unwrap().status,
+            wire_codec::ValueStatus::Deprecated
+        );
+        assert_eq!(ppid.lookup(55).unwrap().label, "3GPP PUA");
+        assert_eq!(ppid.lookup(56).unwrap().label, "WebRTC String Empty");
+        assert_eq!(
+            ppid.lookup(4242).unwrap().label,
+            "DTLS Chunk Key Management"
+        );
+        assert_eq!(
+            ppid.lookup(4243).unwrap().status,
+            wire_codec::ValueStatus::Unassigned
+        );
+        assert!(ppid.lookup(1 << 32).is_none());
         let port = rep.tree.find_by_path("src_port").unwrap();
         assert_eq!(port.span.byte_range(), 0..2);
         assert_eq!(
@@ -70,6 +109,43 @@ mod sctp_dcep_tests {
         let raw = open.encode_to_bytes().unwrap();
         let rep = DcepMessage::inspect_bytes(raw);
         assert_eq!(rep.parsed.unwrap(), open);
+        let message_type = rep.tree.find_by_path("msg_type").unwrap();
+        assert_eq!(
+            message_type.value_info().unwrap().label,
+            "DATA_CHANNEL_OPEN"
+        );
+        let channel = rep.tree.find_by_path("open.channel_type").unwrap();
+        assert_eq!(
+            channel.value_info().unwrap().label,
+            "DATA_CHANNEL_PARTIAL_RELIABLE_TIMED"
+        );
+        let table = channel.desc.semantics.values.unwrap();
+        assert_eq!(
+            table.lookup(0x7f).unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+        assert_eq!(
+            table.lookup(0x80).unwrap().label,
+            "DATA_CHANNEL_RELIABLE_UNORDERED"
+        );
+        assert_eq!(
+            table.lookup(0xfe).unwrap().status,
+            wire_codec::ValueStatus::Unassigned
+        );
+        assert_eq!(
+            table.lookup(0xff).unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+        let short = DcepMessage::inspect_slice(&[3]);
+        assert!(short.parsed.is_err());
+        assert!(
+            short
+                .tree
+                .find_by_path("open.channel_type")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
         assert_eq!(
             rep.tree
                 .find_by_path("open.label")

@@ -11,13 +11,13 @@ use crate::{
 #[wire(name = "fetch", spec = media_standards::MOQT_23, syntax = "9.11")]
 pub struct FetchRequest {
     /// Identifier that links this standalone request to its FETCH stream.
-    #[wire(semantics = "6.4.2.1")]
+    #[wire(domain = Identifier, semantics = "6.4.2.1")]
     pub request_id: RequestId,
     /// Namespace and track name of the objects to retrieve.
-    #[wire(semantics = "2.4")]
+    #[wire(domain = Structure, semantics = "2.4")]
     pub track: FullTrackName,
     /// Selection, ordering, priority and authorization for the finite response.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
@@ -25,13 +25,13 @@ pub struct FetchRequest {
 #[wire(name = "subscribe", spec = media_standards::MOQT_23, syntax = "9.6")]
 pub struct SubscribeRequest {
     /// Identifier of the subscription and any initial fill it requests.
-    #[wire(semantics = "6.4.2.1")]
+    #[wire(domain = Identifier, semantics = "6.4.2.1")]
     pub request_id: RequestId,
     /// Full name of the track to which the subscriber requests access.
-    #[wire(semantics = "2.4")]
+    #[wire(domain = Structure, semantics = "2.4")]
     pub track: FullTrackName,
     /// Initial delivery parameters and credentials, including any fill selection.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 
@@ -39,13 +39,13 @@ pub struct SubscribeRequest {
 #[wire(name = "subscribe_tracks", spec = media_standards::MOQT_23, syntax = "9.17")]
 pub struct SubscribeTracksRequest {
     /// Identifier referenced by each PUBLISH resulting from this request.
-    #[wire(semantics = "6.4.2.1")]
+    #[wire(domain = Identifier, semantics = "6.4.2.1")]
     pub request_id: RequestId,
     /// Namespace fields shared by matching tracks. An empty tuple matches all.
-    #[wire(syntax = "8.7")]
+    #[wire(domain = Structure, syntax = "8.7")]
     pub namespace_prefix: TrackNamespace,
     /// Discovery credentials and filters plus initial parameters for matching tracks.
-    #[wire(syntax = "9.19")]
+    #[wire(domain = Structure, syntax = "9.19")]
     pub parameters: Vec<MessageParameter>,
 }
 

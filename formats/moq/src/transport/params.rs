@@ -253,21 +253,24 @@ impl Scope {
 
 #[derive(WireSchema)]
 #[wire(name = "message_parameter", spec = media_standards::MOQT_23, syntax = "9.19")]
-#[wire_transient(count, doc = "Number of parameters in this independent scope.")]
+#[wire_transient(count, domain = Numeric, doc = "Number of parameters in this independent scope.")]
 #[wire_scope(parameter, doc = "A delta-encoded parameter type and its typed value.")]
 #[wire_transient(
     type_delta,
+    domain = Numeric,
     hex,
     doc = "Parameter type relative to the preceding type."
 )]
-#[wire_computed(parameter_type, hex, doc = "Absolute type resolved in this scope.")]
+#[wire_computed(parameter_type, values = ParameterType, hex, doc = "Absolute type resolved in this scope.")]
 #[wire_transient(
     length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Length for tokens and range filters only."
 )]
 struct ParameterEntry {
     /// Parameter value decoded using the resolved type and the scope of the enclosing message.
+    #[wire(domain = Contextual)]
     value: MessageParameter,
 }
 

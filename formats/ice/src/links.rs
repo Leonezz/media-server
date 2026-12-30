@@ -5,37 +5,60 @@ use wire_codec::{StructSchema, TextCursor, TextInspect, WireCodecError, WireSche
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="ice_link_header",spec=media_standards::RFC8288,syntax="3")]
-#[wire_transient(comma, doc = "Comma separating link values.")]
-#[wire_transient(padding, doc = "Optional surrounding whitespace.")]
+#[wire_transient(comma, domain = Fixed, doc = "Comma separating link values.")]
+#[wire_transient(padding, domain = Reserved, doc = "Optional surrounding whitespace.")]
 #[wire_opaque(ignored, doc = "Invalid or empty link member ignored by the caller.")]
 pub struct IceLinkHeader {
     /// Link values in field order.
+    #[wire(domain = Structure)]
     pub links: Vec<Link>,
 }
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="link",spec=media_standards::RFC8288,syntax="3.1")]
 #[wire_scope(target, doc = "Link target delimited by angle brackets.")]
-#[wire_transient(open, doc = "Opening angle bracket.")]
-#[wire_transient(close, doc = "Closing angle bracket.")]
-#[wire_transient(semicolon, doc = "Semicolon introducing a target attribute.")]
-#[wire_transient(padding, doc = "Optional surrounding whitespace.")]
+#[wire_transient(open, domain = Fixed, doc = "Opening angle bracket.")]
+#[wire_transient(close, domain = Fixed, doc = "Closing angle bracket.")]
+#[wire_transient(semicolon, domain = Fixed, doc = "Semicolon introducing a target attribute.")]
+#[wire_transient(padding, domain = Reserved, doc = "Optional surrounding whitespace.")]
 #[wire_opaque(prefix, doc = "Unrecognized input before the link target.")]
 pub struct Link {
     /// URI reference of the link target.
+    #[wire(domain = Text)]
     pub uri: String,
     /// Target attributes in source order.
+    #[wire(domain = Structure)]
     pub params: Vec<LinkParameter>,
+}
+
+// RFC 8288 allows extension attributes. RFC 9725 §4.6 defines the two
+// authentication attributes used with the ice-server relation.
+wire_codec::value_table! {
+    LinkAttribute, "ice.link_attribute", media_standards::RFC8288, "3",
+    [
+        (Text("anchor"), Assigned, "Anchor", "Overrides the link context."),
+        (Text("credential"), Assigned, "Credential", "Long-term credential of a TURN server user."),
+        (Text("hreflang"), Assigned, "Language", "Language hint for the target resource."),
+        (Text("media"), Assigned, "Media", "Media to which the link applies."),
+        (Text("rel"), Assigned, "Relation", "Relations from the link context to the target."),
+        (Text("rev"), Deprecated, "Reverse relation", "Relations from the target to the link context."),
+        (Text("title"), Assigned, "Title", "Human-readable title of the target."),
+        (Text("title*"), Assigned, "Extended title", "Title with character encoding and optional language."),
+        (Text("type"), Assigned, "Media type", "Media type hint for the target resource."),
+        (Text("username"), Assigned, "User name", "User name for TURN authentication."),
+    ]
 }
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="link_parameter",spec=media_standards::RFC8288,syntax="3.4")]
-#[wire_transient(padding, doc = "Optional surrounding whitespace.")]
-#[wire_transient(equals, doc = "Equals sign before an attribute value.")]
+#[wire_transient(padding, domain = Reserved, doc = "Optional surrounding whitespace.")]
+#[wire_transient(equals, domain = Fixed, doc = "Equals sign before an attribute value.")]
 pub struct LinkParameter {
     /// Attribute name.
+    #[wire(values = LinkAttribute, reference(spec = media_standards::RFC9725, role = semantics, clause = "4.6"))]
     pub name: String,
-    /// Token or quoted string assigned to the attribute.
+    /// Token or quoted string interpreted according to the attribute name.
+    #[wire(domain = Contextual)]
     pub value: String,
 }
 

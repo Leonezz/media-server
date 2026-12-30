@@ -45,14 +45,33 @@ impl fmt::Display for BundleOnly {
     }
 }
 
+wire_codec::value_table! {
+    GroupSemantics, "sdp.group.semantics", media_standards::IANA_SDP_PARAMETERS, None, ascii_case_insensitive,
+    [
+        (Text("ANAT"), Assigned, "ANAT", "Alternative network address types."),
+        (Text("BUNDLE"), Assigned, "BUNDLE", "Multiple media descriptions share transport."),
+        (Text("CLUE"), Assigned, "CLUE", "Media descriptions under CLUE control."),
+        (Text("CS"), Assigned, "CS", "Components of a composite session."),
+        (Text("DDP"), Assigned, "DDP", "Dependency between encoded media streams."),
+        (Text("DUP"), Assigned, "DUP", "Duplicate streams."),
+        (Text("FEC"), Deprecated, "FEC", "Original forward error correction grouping."),
+        (Text("FEC-FR"), Assigned, "FEC-FR", "Forward error correction with repair flows."),
+        (Text("FID"), Assigned, "FID", "Identifies related media flows."),
+        (Text("LS"), Assigned, "LS", "Media streams to synchronize."),
+        (Text("SPLICE"), Assigned, "SPLICE", "Media streams related by splicing."),
+        (Text("SRF"), Assigned, "SRF", "Flows sharing a resource reservation."),
+        (Text("V3C"), Assigned, "V3C", "Related volumetric video components."),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(name = "sdp_group", spec = media_standards::RFC5888, syntax = "5")]
 pub struct Group {
     /// Grouping semantics token defining how the listed media descriptions are associated (such as BUNDLE or LS).
-    #[wire(reference(spec = media_standards::RFC8843, role = informative, clause = "5"))]
+    #[wire(values = GroupSemantics, reference(spec = media_standards::RFC8843, role = informative, clause = "5"))]
     pub semantics: String,
     /// Media identification tags matching media-level "a=mid" attributes included in this session-level group.
-    #[wire(rename = "mid")]
+    #[wire(domain = Identifier, rename = "mid")]
     pub mids: Vec<String>,
 }
 
