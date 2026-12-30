@@ -304,6 +304,16 @@ impl VvcHrdClock {
     /// Returns `None` when the input has no applicable BP or PT. The caller
     /// may then supply its own clock. Do not skip AUs between calls.
     pub fn observe<T>(&mut self, unit: &VvcAccessUnit<T>) -> VvcCodecResult<Option<VvcHrdTime>> {
+        self.observe_tracked(unit, |_| {})
+    }
+
+    /// As [Self::observe], reporting the first NAL that crosses the
+    /// interval byte limit. A rejected AU does not advance the clock.
+    pub fn observe_tracked<T>(
+        &mut self,
+        unit: &VvcAccessUnit<T>,
+        at: impl FnOnce(&T),
+    ) -> VvcCodecResult<Option<VvcHrdTime>> {
         let (signal, reference) = unit.hrd_signal();
         let active = self.0.as_ref();
         let period = match &signal.bp {
@@ -433,11 +443,11 @@ impl VvcHrdClock {
             }
             // §C.1 Note 8. A subsequent BP can start a separate test,
             // but does not interrupt this clock's removal interval.
-            if current
+            if let Some(source) = current
                 .interval_bytes(ticks, num_units_in_tick, time_scale)
                 .excess(unit.units())
-                .is_some()
             {
+                at(source);
                 return Err(VvcCodecError::picture(
                     "VVC AU exceeds the HRD removal interval byte limit",
                 ));

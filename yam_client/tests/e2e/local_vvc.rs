@@ -150,6 +150,55 @@ async fn vvc_loops_round_each_boundary_from_the_original_clock() {
 }
 
 #[tokio::test]
+async fn vvc_byte_limits_report_the_crossing_nal_even_at_eof_before_opening_the_sink() {
+    // Three VTM AUs. The earlier boundary is discovered by the next
+    // prefix SEI. The third AU is committed only at EOF.
+    let data = include_bytes!("../../../codec/vvc/tests/vtm-mincr-nal.vvc");
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("limit.vvc");
+    let out = dir.path().join("out.ts");
+    let args = [
+        "--in-format",
+        "vvc",
+        "--input-rate",
+        "27000000/225052",
+        "--max-frames",
+        "1",
+    ];
+    for (suffix, size, limit, stage) in [
+        (336, 366, 3840, "raw.vvc_assemble"),
+        (827, 368, 4320, "raw.vvc_hrd"),
+    ] {
+        assert_eq!(&data[suffix..suffix + 4], &[0, 0, 1, 0]);
+        assert_eq!(data[suffix + 4] >> 3, VvcNaluType::SuffixSeiNut as u8);
+        let mut clip = data[..suffix].to_vec();
+        clip.extend_from_slice(&[0, 0, 1, 0, (VvcNaluType::FdNut as u8) << 3 | 1]);
+        clip.resize(clip.len() + limit + 1 - size - 3, 0xff);
+        clip.push(0x80);
+        let crossing = clip.len() + 3;
+        clip.extend_from_slice(&data[suffix..]);
+        fs::write(&input, &clip).unwrap();
+        fs::write(&out, b"keep").unwrap();
+        let error = pipe(&input, &out, &args)
+            .await
+            .unwrap_err()
+            .public_message();
+        assert!(
+            error.contains(stage) && error.contains(&format!("offset={crossing} ")),
+            "{error}"
+        );
+        assert_eq!(fs::read(&out).unwrap(), b"keep");
+        clip.remove(suffix + 5);
+        fs::write(&input, &clip).unwrap();
+        // Stay in the original NAL domain. The TS muxer must insert
+        // an AUD, which would push a full NAL HRD AU over its limit.
+        pipe(&input, std::path::Path::new("discard"), &args)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn vvc_picture_timing_must_match_both_clocks_before_opening_the_sink() {
     let dir = tempfile::tempdir().unwrap();
     let input = dir.path().join("in.vvc");

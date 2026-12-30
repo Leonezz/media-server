@@ -479,13 +479,16 @@ impl RtpVvcSequencer {
         }
         let mut previous_error = None;
         let unit = assembler
-            .finish_access_unit_tracked(|error| {
-                if self.pending_opi.is_none() {
-                    return Err(error);
-                }
-                previous_error = Some(error);
-                Ok(())
-            })?
+            .finish_access_unit_tracked(
+                |_| {},
+                |error| {
+                    if self.pending_opi.is_none() {
+                        return Err(error);
+                    }
+                    previous_error = Some(error);
+                    Ok(())
+                },
+            )?
             .ok_or(RtpError::VvcConfiguration("empty access unit"))?;
         if let Some(gap) = self.gap
             && !unit.can_start_stream()

@@ -26,7 +26,7 @@ fn assembled(
     for (i, n) in units.iter().enumerate() {
         assert!(assembler.push(n.clone(), i)?.is_none());
     }
-    Ok(assembler.finish_access_unit_tracked(Err)?.unwrap())
+    Ok(assembler.finish_access_unit_tracked(|_| {}, Err)?.unwrap())
 }
 
 #[test]

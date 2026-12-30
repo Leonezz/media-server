@@ -158,10 +158,12 @@ pub(super) fn read(input: &mut Input<'_>, pass: &mut Pass<'_>) -> ClientResult<b
                 .ctx(ClientError::RawInput, |e| {
                     frame!("raw.vvc_nal", offset = offset).with_reason(e.diagnostic())
                 })?;
+            let nal_offset = offset + packet.nal_range.start;
+            let mut at = nal_offset;
             let ready = assembler
-                .push(packet.nal, ())
+                .push_tracked(packet.nal, nal_offset, |&source| at = source)
                 .ctx(ClientError::RawInput, |e| {
-                    frame!("raw.vvc_assemble", offset = offset).with_reason(e.diagnostic())
+                    frame!("raw.vvc_assemble", offset = at).with_reason(e.diagnostic())
                 })?;
             if let Some(unit) = ready
                 && !state.submit(pass, unit, false)?
@@ -169,11 +171,11 @@ pub(super) fn read(input: &mut Input<'_>, pass: &mut Pass<'_>) -> ClientResult<b
                 return Ok(false);
             }
         }
-        let end = input.offset;
+        let mut end = input.offset;
         let last = if repeat {
-            assembler.finish_access_unit()
+            assembler.finish_access_unit_tracked(|&source| end = source, Err)
         } else {
-            assembler.finish()
+            assembler.finish_tracked(|&source| end = source, Err, |_| {})
         }
         .ctx(ClientError::RawInput, |e| {
             frame!("raw.vvc_eof", offset = end).with_reason(e.diagnostic())
@@ -247,7 +249,7 @@ impl Pictures {
     fn submit(
         &mut self,
         pass: &mut Pass<'_>,
-        unit: VvcAccessUnit<()>,
+        unit: VvcAccessUnit<usize>,
         last: bool,
     ) -> ClientResult<bool> {
         let index = pass.index();
@@ -277,9 +279,18 @@ impl Pictures {
                 ));
             }
         }
-        let time = self.hrd.observe(&unit).ctx(ClientError::RawInput, |e| {
-            frame!("raw.vvc_hrd", index = index).with_reason(e.diagnostic())
-        })?;
+        let mut crossing = None;
+        let time = self
+            .hrd
+            .observe_tracked(&unit, |&source| crossing = Some(source))
+            .ctx(ClientError::RawInput, |e| {
+                if let Some(offset) = crossing {
+                    frame!("raw.vvc_hrd", index = index, offset = offset)
+                        .with_reason(e.diagnostic())
+                } else {
+                    frame!("raw.vvc_hrd", index = index).with_reason(e.diagnostic())
+                }
+            })?;
         let output = Output { index, time };
         let batch = if last {
             std::mem::take(&mut self.order).observe_final(&unit, output)
@@ -300,7 +311,7 @@ impl Pictures {
         });
         if !pass.submit(
             VideoFrameUnit::Vvc {
-                unit: Box::new(unit),
+                unit: Box::new(unit.without_sources()),
             },
             configure,
         )? {

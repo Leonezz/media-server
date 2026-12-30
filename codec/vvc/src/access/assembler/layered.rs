@@ -794,7 +794,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                         au.timing.get(raw).cloned(),
                     );
                 }
-                if self.reader.push_inner(nal, tag)?.is_some() {
+                if self.reader.push_inner(nal, tag, |_| {})?.is_some() {
                     return Err(VvcCodecError::picture("extra picture within projected PU"));
                 }
             }

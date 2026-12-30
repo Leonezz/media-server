@@ -1161,7 +1161,19 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// Push a complete NAL. A new picture boundary releases the preceding AU.
     /// Discarded NALs and their tags stay outside the logical picture.
     pub fn push(&mut self, nal: VvcNalUnit, source: T) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.push_inner(nal, source).inspect_err(|_| self.reset())
+        self.push_tracked(nal, source, |_| {})
+    }
+
+    /// As [Self::push], reporting the earlier buffered NAL responsible
+    /// for a failed commit when the incoming NAL proves the AU boundary.
+    pub fn push_tracked(
+        &mut self,
+        nal: VvcNalUnit,
+        source: T,
+        at: impl FnOnce(&T),
+    ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
+        self.push_inner(nal, source, at)
+            .inspect_err(|_| self.reset())
     }
 
     /// Release a preceding AU as soon as the next NAL proves its boundary,
@@ -1221,7 +1233,7 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// Flush a trusted external AU boundary. A PES, RTP marker or container
     /// sample does not in itself terminate the current coded video sequence.
     pub fn finish_access_unit(&mut self) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.finish_access_unit_tracked(Err)
+        self.finish_access_unit_tracked(|_| {}, Err)
     }
 
     /// A new CVS can confirm an earlier unresolved OPI conflict. A
@@ -1230,9 +1242,10 @@ impl<T> VvcAccessUnitAssembler<T> {
     /// The inherited OPI itself remains applicable until superseded.
     pub fn finish_access_unit_tracked(
         &mut self,
+        at: impl FnOnce(&T),
         previous: impl FnOnce(VvcCodecError) -> VvcCodecResult<()>,
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
-        self.flush(false, |_| {}, previous, |_| {})
+        self.flush(false, at, previous, |_| {})
             .inspect_err(|_| self.reset())
     }
 
@@ -1607,6 +1620,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         &mut self,
         nal: VvcNalUnit,
         source: T,
+        at: impl FnOnce(&T),
     ) -> VvcCodecResult<Option<VvcAccessUnit<T>>> {
         use VvcNaluType::*;
         let header = nal.header();
@@ -1616,7 +1630,7 @@ impl<T> VvcAccessUnitAssembler<T> {
         if nal.must_discard() {
             return Ok(None);
         }
-        let ready = self.finish_before(&nal)?;
+        let ready = self.finish_before_tracked(&nal, at, Err, |_| {})?;
         let last = self.units.last().map(|(n, _)| n.header().nal_unit_type);
         if matches!(self.sequence, Sequence::AfterEob) || last == Some(EobNut) {
             return Err(VvcCodecError::picture("NAL after end of bitstream"));
