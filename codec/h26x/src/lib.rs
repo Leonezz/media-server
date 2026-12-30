@@ -52,6 +52,9 @@ pub use vvc::omni::{
     VvcOmniViewport, VvcOmniViewportId, VvcOmnidirectionalKind, VvcPackedRegion,
     VvcRegionGuardBand, VvcRegionTransform, VvcRegionWisePacking, VvcViewportRegion,
 };
+pub use vvc::packed_regions::{
+    VvcPackedRegionsInfo, VvcPriOrigin, VvcPriRatio, VvcPriRectangle, VvcPriRegion, VvcPriTarget,
+};
 pub use vvc::prefix::{
     VvcAlphaChannel, VvcAlphaSignal, VvcAlphaUse, VvcAlternativeTransfer, VvcAmbientViewing,
     VvcConstituentFrame, VvcContentColourVolume, VvcContentPrimary, VvcDisplayOrientation,

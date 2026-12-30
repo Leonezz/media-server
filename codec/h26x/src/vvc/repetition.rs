@@ -792,7 +792,9 @@ impl VvcSeiMessages {
     }
 
     fn keep_picture_signal(&mut self, offset: u32, data: &SeiData<VvcSeiPayload>) {
-        if let Some(info) = PictureSignal::from_data(data) {
+        if let SeiData::Codec(VvcSeiPayload::PackedRegionsInfo(info)) = data {
+            self.keep_pri(offset, info);
+        } else if let Some(info) = PictureSignal::from_data(data) {
             self.omitted_picture_signals.push((offset, info));
         } else if let Some(info) = ArraySignal::from_data(data) {
             self.omitted_arrays.push((offset, info));
@@ -898,6 +900,11 @@ impl VvcSeiMessages {
                 self.omitted_picture_signals
                     .extend_from_slice(&inner.omitted_picture_signals);
                 self.omitted_arrays.extend_from_slice(&inner.omitted_arrays);
+                if let Some(pri) = &inner.omitted_pri {
+                    for (offset, info) in &pri.entries {
+                        self.keep_pri(*offset, info);
+                    }
+                }
             } else {
                 self.keep_picture_signal(offset, data);
             }
@@ -915,6 +922,9 @@ impl VvcSeiMessages {
             });
         }
         self.duis.check_budget()?;
+        if let Some(pri) = &self.omitted_pri {
+            pri.check_budget()?;
+        }
         if let Some(targets) = &self.omitted_targets
             && targets.bp_bytes > MAX_SEI_DETAIL_HEAP_BYTES
         {

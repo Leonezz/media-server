@@ -14,6 +14,8 @@ const MAX_SUBPICTURES: usize = 1000; // MaxSlicesPerAu in Table A.2
 
 pub(super) mod acquisition;
 use acquisition::VvcMultiviewAcquisitionInfo;
+pub(super) mod packed_regions;
+use packed_regions::VvcPackedRegionsInfo;
 pub(super) mod ai_usage;
 use ai_usage::VvcAiUsageRestrictionsRequest;
 pub(super) mod annotated_regions;
@@ -115,6 +117,7 @@ pub struct VvcSeiMessages {
     // D.2.2 applies even after optional detail retention has stopped.
     pu_payload_count: usize,
     omitted_pu_payloads: Vec<(SeiPayload, u32)>,
+    omitted_pri: Option<Box<packed_regions::Omitted>>,
     omitted_picture_signals: Vec<(u32, repetition::PictureSignal)>,
     // Keep fixed arrays out of the much smaller scalar update table.
     omitted_arrays: Vec<(u32, repetition::ArraySignal)>,
@@ -218,6 +221,7 @@ impl VvcSeiMessages {
             + buffer_bytes(&self.omitted_picture_signals)
             + buffer_bytes(&self.omitted_arrays)
             + self.omitted_depth.as_ref().map_or(0, |d| d.heap_bytes())
+            + self.omitted_pri.as_ref().map_or(0, |r| r.heap_bytes())
             + self.omitted_regions.as_ref().map_or(0, |r| r.heap_bytes())
             + self.omitted_omni.as_ref().map_or(0, |t| t.heap_bytes())
             + self.declaration_bytes()
@@ -418,6 +422,8 @@ pub enum VvcSeiPayload {
     TextDescriptionInfo(VvcTextDescriptionInfo),
     /// None cancels the previous AI usage restrictions request.
     AiUsageRestrictionsRequest(Option<VvcAiUsageRestrictionsRequest>),
+    /// None cancels the previous packed regions information.
+    PackedRegionsInfo(Option<Arc<VvcPackedRegionsInfo>>),
     /// None cancels previous image format metadata in output order.
     ImageFormatMetadata(Option<VvcImageFormatMetadata>),
     ExtendedDrap(VvcExtendedDrap),
@@ -476,6 +482,7 @@ fn detail_bytes(data: &SeiData<VvcSeiPayload>) -> usize {
         SeiData::Codec(VvcSeiPayload::AiUsageRestrictionsRequest(Some(request))) => {
             size_of_val(request.restrictions.as_ref())
         }
+        SeiData::Codec(VvcSeiPayload::PackedRegionsInfo(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::ImageFormatMetadata(Some(info))) => info.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::Manifest(m)) => m.detail_bytes(),
         SeiData::Codec(VvcSeiPayload::PrefixIndication(p)) => p.detail_bytes(),
@@ -657,7 +664,6 @@ impl VvcSei {
             (Suffix, 222) => "digitally_signed_content_verification",
             (Suffix, 223) => "generative_face_video",
             (Suffix, 224) => "generative_enhancement_face_video",
-            (Prefix, 226) => "packed_regions_info",
             (Prefix, VvcImageFormatMetadata::PAYLOAD_TYPE) => {
                 return VvcPayloadSyntax::ImageFormatMetadata;
             }
@@ -968,6 +974,7 @@ prefix_syntax! {
     PhaseIndication = 212 => VvcPhaseIndication;
     ModalityInfo = 218 => VvcModalityInfo;
     AiUsageRestrictionsRequest = 225 => VvcAiUsageRestrictionsRequest;
+    PackedRegionsInfo = VvcPackedRegionsInfo::PAYLOAD_TYPE => VvcPackedRegionsInfo;
 }
 
 #[cfg(test)]
