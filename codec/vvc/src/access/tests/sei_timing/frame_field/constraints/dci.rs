@@ -5,6 +5,8 @@ use crate::access::tests::constraints::{
 };
 use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
 
+mod level;
+
 // Reuse the exact Main 12 single-sublayer PTL (incl. its sub-profile
 // count). Only the listed GCI bits differ between DCI alternatives.
 pub(super) fn capability(profiles: &[fn(&mut [u8])]) -> VvcNalUnit {

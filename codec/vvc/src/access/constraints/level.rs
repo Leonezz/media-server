@@ -2,7 +2,7 @@
 //! parameter set, not to a spare SPS/PPS or a borrowed SPS's PTL.
 use super::{MAX_TEMPORAL_ID, ProfileMode, VvcPictureParameters, VvcSequenceHeader};
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcNaluHeader,
+    VvcCodecError, VvcCodecResult, VvcNaluHeader, VvcProfileTierLevel,
     access::{
         VvcDpbParameters, VvcVideoParameters, layers,
         pps::{MAX_SLICES, MAX_TILE_COLS, MAX_TILES},
@@ -164,6 +164,72 @@ fn minimum(accepts: impl Fn(Limits) -> bool) -> Option<VvcLevelIdc> {
         .filter(|&level| level != L1)
 }
 
+/// A.4 limits are monotone. Keep two one-byte lower bounds per OLS
+/// even if the DCI has not arrived yet. Combine the DPB row with its
+/// own picture dimensions *before* accumulating requirements, or a
+/// larger picture and another layer's longer DPB could cause a false
+/// conflict. Still-picture alternatives do not test DPB capacity.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(in crate::access) struct Required {
+    layout: Option<VvcLevelIdc>,
+    video: Option<VvcLevelIdc>,
+}
+
+impl Required {
+    pub(super) fn grid(layout: Option<VvcLevelIdc>) -> Self {
+        Self {
+            layout,
+            video: None,
+        }
+    }
+
+    pub(super) fn union(self, other: Self) -> Self {
+        Self {
+            layout: self.layout.max(other.layout),
+            video: self.video.max(other.video),
+        }
+    }
+}
+
+pub(super) enum Capability {
+    Unknown,
+    InvalidTier,
+    Still(VvcLevelIdc),
+    Video(VvcLevelIdc),
+}
+
+impl Capability {
+    pub(super) fn bound(ptl: &VvcProfileTierLevel) -> Self {
+        let (Some((_, mode)), Ok(level)) =
+            (ptl.profile(), VvcLevelIdc::try_from(ptl.general_level_idc))
+        else {
+            return Self::Unknown;
+        };
+        if invalid_tier(level, ptl.general_tier_flag) {
+            Self::InvalidTier
+        } else if mode == ProfileMode::Still {
+            Self::Still(level)
+        } else {
+            Self::Video(level)
+        }
+    }
+
+    // §7.4.3.1 requires a complete PTL alternative for this OLS.
+    // Compare witnessed requirements, not two advertised maxima.
+    pub(super) fn covers(&self, required: Required) -> bool {
+        match *self {
+            Self::Unknown => true,
+            Self::InvalidTier => false,
+            Self::Still(level) => required.layout <= Some(level),
+            Self::Video(level) => required.layout.max(required.video) <= Some(level),
+        }
+    }
+}
+
+fn invalid_tier(level: VvcLevelIdc, high: bool) -> bool {
+    high && level < VvcLevelIdc::L4
+}
+
 #[derive(Clone, Copy)]
 struct Geometry {
     area: u64,
@@ -178,6 +244,29 @@ impl Geometry {
         }
     }
 
+    fn dimensions(self, limits: Limits) -> Option<Issue> {
+        if self.area > u64::from(limits.samples) {
+            Some(Issue::Area)
+        } else if self.axis * self.axis > 8 * u64::from(limits.samples) {
+            Some(Issue::Axis)
+        } else {
+            None
+        }
+    }
+
+    fn exceeds_dpb(self, limits: Limits, dpb: Option<&VvcDpbParameters>) -> bool {
+        dpb.is_some_and(|d| d.dpb_max_dec_pic_buffering_minus1 >= limits.dpb_size(self.area))
+    }
+
+    fn required(self, dpb: Option<&VvcDpbParameters>) -> Required {
+        Required {
+            layout: minimum(|limits| self.dimensions(limits).is_none()),
+            video: minimum(|limits| {
+                self.dimensions(limits).is_none() && !self.exceeds_dpb(limits, dpb)
+            }),
+        }
+    }
+
     fn check(
         self,
         level: VvcLevelIdc,
@@ -187,24 +276,16 @@ impl Geometry {
         partition: &Partition,
     ) -> Option<Issue> {
         let limits = Limits::for_level(level)?;
-        if high && level < VvcLevelIdc::L4 {
+        if invalid_tier(level, high) {
             return Some(Issue::Tier);
         }
-        if self.area > u64::from(limits.samples) {
-            return Some(Issue::Area);
-        }
-        if self.axis * self.axis > 8 * u64::from(limits.samples) {
-            return Some(Issue::Axis);
-        }
-        partition.check(limits).or_else(|| {
-            // §A.4.2 excludes Still Picture profiles. An omitted
-            // DPB row inherits the highest one per §7.4.5.
-            (mode != ProfileMode::Still
-                && dpb.is_some_and(|d| {
-                    d.dpb_max_dec_pic_buffering_minus1 >= limits.dpb_size(self.area)
-                }))
-            .then_some(Issue::Dpb)
-        })
+        self.dimensions(limits)
+            .or_else(|| partition.check(limits))
+            .or_else(|| {
+                // §A.4.2 excludes Still Picture profiles. An omitted
+                // DPB row inherits the highest one per §7.4.5.
+                (mode != ProfileMode::Still && self.exceeds_dpb(limits, dpb)).then_some(Issue::Dpb)
+            })
     }
 }
 
@@ -213,6 +294,7 @@ const TIDS: usize = MAX_TEMPORAL_ID as usize + 1;
 #[derive(Default, PartialEq, Eq)]
 pub(super) struct SingleLayer {
     by_tid: [Option<Issue>; TIDS],
+    required: [Required; TIDS],
     general: [Option<Issue>; TIDS],
     max_tid: u8,
     has_vps: bool,
@@ -221,12 +303,10 @@ pub(super) struct SingleLayer {
 impl SingleLayer {
     pub(super) fn bound(s: &VvcSequenceHeader, partition: &Partition) -> Self {
         let p = &s.prefix;
-        let Some(ptl) = p.profile_tier_level.as_deref() else {
-            return Self::default();
-        };
-        let Some((_, mode)) = ptl.profile() else {
-            return Self::default();
-        };
+        let known = p
+            .profile_tier_level
+            .as_deref()
+            .and_then(|ptl| ptl.profile().map(|(_, mode)| (ptl, mode)));
         let mut result = Self {
             max_tid: p.sps_max_sublayers_minus1,
             has_vps: p.sps_video_parameter_set_id != 0,
@@ -237,15 +317,14 @@ impl SingleLayer {
             p.sps_pic_height_max_in_luma_samples,
         );
         for tid in 0..=result.max_tid {
+            let dpb = s.dpb_for_tid(tid);
+            result.required[usize::from(tid)] = size.required(dpb);
+            let Some((ptl, mode)) = known else {
+                continue;
+            };
             let check = |code: u8| {
                 let level = VvcLevelIdc::try_from(code).ok()?;
-                size.check(
-                    level,
-                    ptl.general_tier_flag,
-                    mode,
-                    s.dpb_for_tid(tid),
-                    partition,
-                )
+                size.check(level, ptl.general_tier_flag, mode, dpb, partition)
             };
             let id = ptl.level_for_sublayer(tid);
             let problem = check(id);
@@ -257,6 +336,13 @@ impl SingleLayer {
             };
         }
         result
+    }
+
+    pub(super) fn required(&self, tid: u8) -> Required {
+        self.required
+            .get(usize::from(tid))
+            .copied()
+            .unwrap_or_default()
     }
 
     pub(super) fn witnessed(&self, tid: u8) -> Option<&'static str> {
@@ -366,7 +452,13 @@ impl Grids {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(in crate::access) struct VpsLevels([Option<Result<VvcLevelIdc, Issue>>; TIDS]);
+pub(in crate::access) struct VpsLevels([Row; TIDS]);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Row {
+    signalled: Option<Result<VvcLevelIdc, Issue>>,
+    required: Required,
+}
 
 impl VpsLevels {
     // §A.4.1. Only a multi-layer OLS takes its maximum picture
@@ -380,26 +472,30 @@ impl VpsLevels {
             return Self::default();
         };
         let p = &ptl.profile_tier_level;
-        let Some((_, mode)) = p.profile() else {
-            return Self::default();
-        };
+        let profile = p.profile();
         let table = video
             .dpb_parameters
             .get(usize::from(d.vps_ols_dpb_params_idx));
         let size = Geometry::new(d.vps_ols_dpb_pic_width, d.vps_ols_dpb_pic_height);
         Self(std::array::from_fn(|i| {
             if i > usize::from(ptl.vps_ptl_max_tid) {
-                return None;
+                return Row::default();
             }
-            let level = VvcLevelIdc::try_from(p.level_for_sublayer(i as u8)).ok()?;
             let dpb =
                 table.and_then(|v| v.sublayers.get(if v.sublayers.len() == 1 { 0 } else { i }));
-            Some(
-                match size.check(level, p.general_tier_flag, mode, dpb, &Partition::default()) {
-                    None => Ok(level),
-                    Some(problem) => Err(problem),
-                },
-            )
+            let signalled = profile.and_then(|(_, mode)| {
+                let level = VvcLevelIdc::try_from(p.level_for_sublayer(i as u8)).ok()?;
+                Some(
+                    match size.check(level, p.general_tier_flag, mode, dpb, &Partition::default()) {
+                        None => Ok(level),
+                        Some(problem) => Err(problem),
+                    },
+                )
+            });
+            Row {
+                signalled,
+                required: size.required(dpb),
+            }
         }))
     }
 
@@ -409,7 +505,8 @@ impl VpsLevels {
         layers: u64,
         ordinary: &[u64; TIDS],
         grids: &Grids,
-    ) -> VvcCodecResult<()> {
+    ) -> VvcCodecResult<Required> {
+        let mut required = Required::default();
         let mut seen = 0;
         let mut minimum = None;
         for (i, keep) in ordinary.iter().enumerate() {
@@ -418,16 +515,18 @@ impl VpsLevels {
             minimum = minimum.max(grids.0[i]);
             // §C.6 requires both an actual picture at tIdTarget and
             // a retained picture from every layer at or below it.
-            if retained != 0
-                && seen == layers
-                && let Some(row) = self.0[i]
-            {
-                let level = row.map_err(|issue| VvcCodecError::picture(issue.reason()))?;
+            if retained == 0 || seen != layers {
+                continue;
+            }
+            let row = self.0[i];
+            if let Some(result) = row.signalled {
+                let level = result.map_err(|issue| VvcCodecError::picture(issue.reason()))?;
                 if minimum > Some(level) {
                     return Err(VvcCodecError::picture(Issue::Partition.reason()));
                 }
             }
+            required = required.union(row.required).union(Required::grid(minimum));
         }
-        Ok(())
+        Ok(required)
     }
 }

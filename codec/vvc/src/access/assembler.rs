@@ -211,7 +211,10 @@ impl Picture {
             .get(*next_slice)
             .ok_or_else(|| VvcCodecError::picture("VCL without bound slice"))?;
         let ph = self.picture_header();
-        let evidence = self.config.dci_evidence(immediate).slice(ph, slice);
+        let evidence = self
+            .config
+            .dci_evidence(immediate, nal.header().temporal_id())
+            .slice(ph, slice);
         profiles.check_slice(ols, nal, *next_slice == 0, immediate, evidence)?;
         *next_slice += 1;
         Ok(Some(slice))

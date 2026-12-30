@@ -1,47 +1,10 @@
 //! VTM 24, 64×64 base and 96×96 enhancement. Only the VPS changes.
 use super::*;
-use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader};
 
 // PTL 1 is for the pair. Leave the single-layer SPS/PTL and the
 // coded pictures alone: A.4 uses the multi-layer OLS's own geometry.
 fn declaration(n: &VvcNalUnit, level: u8, width: u64, capacity: u64) -> VvcNalUnit {
-    with_capacities(n, level, width, &[capacity])
-}
-
-fn with_capacities(n: &VvcNalUnit, level: u8, width: u64, capacities: &[u64]) -> VvcNalUnit {
-    assert!(matches!(capacities.len(), 1 | 5));
-    let mut source = RbspBitReader::new(n.payload().as_ref());
-    let mut w = MsbBitWriter::new();
-    for _ in 0..112 {
-        w.write_bit(source.read_bit().unwrap());
-    }
-    assert_eq!(source.read_bits(8).unwrap(), 51);
-    w.write_bits(8, level.into()).unwrap();
-    for _ in 120..145 {
-        w.write_bit(source.read_bit().unwrap());
-    }
-    // vps_sublayer_dpb_params_present_flag is originally zero.
-    assert!(!source.read_bit().unwrap());
-    w.write_bit(capacities.len() > 1);
-    for _ in 146..149 {
-        w.write_bit(source.read_bit().unwrap());
-    }
-    assert_eq!(source.read_bits(7).unwrap(), 12);
-    assert_eq!(source.read_bits(7).unwrap(), 12);
-    assert!(source.read_bit().unwrap());
-    for capacity in capacities {
-        w.write_ue(capacity - 1).unwrap();
-        // Keep the signalled reorder bound strictly below capacity.
-        w.write_ue(capacity - 1).unwrap();
-        w.write_ue(0).unwrap();
-    }
-    assert_eq!(source.read_bits(13).unwrap(), 97);
-    w.write_ue(width).unwrap();
-    while source.more_rbsp_data() {
-        w.write_bit(source.read_bit().unwrap());
-    }
-    w.write_rbsp_trailing_bits();
-    VvcNalUnit::try_new(n.header(), w.into_ebsp_bytes()).unwrap()
+    spatial_vps(n, level, width, &[capacity])
 }
 
 #[test]
@@ -143,7 +106,7 @@ fn vps_levels_use_the_target_dpb_row_and_never_an_unseen_high_row() {
     let mut units = first_au(include_bytes!("../../../../../tests/vtm-spatial.vvc"), 19);
     let original = units[2].clone();
     for (rows, expected) in [([8, 8, 8, 12, 12], None), ([8, 8, 12, 12, 12], Some(15))] {
-        units[2] = with_capacities(&original, 16, 384, &rows);
+        units[2] = spatial_vps(&original, 16, 384, &rows);
         assert_eq!(
             second_au_error(&units),
             expected.map(|i| (i, "DPB capacity exceeds MaxDpbSize"))
@@ -216,7 +179,7 @@ fn vps_levels_retain_an_earlier_grid_for_each_ols_independently() {
                 &source[6],
                 true,
                 true,
-                grid.config().dci_evidence(true),
+                grid.config().dci_evidence(true, 0),
             )
             .unwrap();
         reader.begin_au(None, &ols, Default::default());

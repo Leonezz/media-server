@@ -489,6 +489,45 @@ fn spatial() -> Vec<VvcNalUnit> {
     first_au(include_bytes!("../../../tests/vtm-spatial.vvc"), 14)
 }
 
+// Rewrite only PTL 1's level and the associated multi-layer OLS's
+// DPB rows and width in VTM 24's spatial ILRP vector.
+pub(super) fn spatial_vps(n: &VvcNalUnit, level: u8, width: u64, capacities: &[u64]) -> VvcNalUnit {
+    assert!(matches!(capacities.len(), 1 | 5));
+    use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader};
+    let mut source = RbspBitReader::new(n.payload().as_ref());
+    let mut w = MsbBitWriter::new();
+    for _ in 0..112 {
+        w.write_bit(source.read_bit().unwrap());
+    }
+    assert_eq!(source.read_bits(8).unwrap(), 51);
+    w.write_bits(8, level.into()).unwrap();
+    for _ in 120..145 {
+        w.write_bit(source.read_bit().unwrap());
+    }
+    // vps_sublayer_dpb_params_present_flag is originally zero.
+    assert!(!source.read_bit().unwrap());
+    w.write_bit(capacities.len() > 1);
+    for _ in 146..149 {
+        w.write_bit(source.read_bit().unwrap());
+    }
+    assert_eq!(source.read_bits(7).unwrap(), 12);
+    assert_eq!(source.read_bits(7).unwrap(), 12);
+    assert!(source.read_bit().unwrap());
+    for capacity in capacities {
+        w.write_ue(capacity - 1).unwrap();
+        // Keep the signalled reorder bound strictly below capacity.
+        w.write_ue(capacity - 1).unwrap();
+        w.write_ue(0).unwrap();
+    }
+    assert_eq!(source.read_bits(13).unwrap(), 97);
+    w.write_ue(width).unwrap();
+    while source.more_rbsp_data() {
+        w.write_bit(source.read_bit().unwrap());
+    }
+    w.write_rbsp_trailing_bits();
+    VvcNalUnit::try_new(n.header(), w.into_ebsp_bytes()).unwrap()
+}
+
 #[test]
 fn physical_profile_checks_the_bound_dpb_limits_even_for_an_unselected_layer() {
     // VTM 24 spatial ILRP. The base is 64x64, the enhancement 96x96,

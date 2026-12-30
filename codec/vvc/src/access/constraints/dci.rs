@@ -53,7 +53,7 @@ pub(in crate::access) struct Evidence {
     depth_minus8: u8,
     chroma: u8,
     ctu: u8,
-    fields: bool,
+    required: level::Required,
     partition: Option<codec_h26x::VvcLevelIdc>,
     multilayer: bool,
     dependent: bool,
@@ -62,7 +62,6 @@ pub(in crate::access) struct Evidence {
     standalone: bool,
     multiple: bool,
     aps: bool,
-    inter: bool,
     count: PictureCount,
 }
 
@@ -78,10 +77,14 @@ impl Evidence {
             depth_minus8: p.sample_format.expect("bound SPS").sps_bitdepth_minus8,
             chroma: p.sps_chroma_format_idc as u8,
             ctu: p.sps_log2_ctu_size_minus5,
-            fields: s.sps_field_seq_flag,
             partition,
             ..Self::default()
         }
+    }
+
+    pub(super) fn with_level(mut self, required: level::Required) -> Self {
+        self.required = required;
+        self
     }
 
     pub(super) fn check(&self, limits: &Limits) -> Constraints {
@@ -131,7 +134,9 @@ impl Evidence {
         sh: &crate::access::VvcSliceHeader,
     ) -> Self {
         self.aps = ph.references_alf_aps(&sh.sh_alf_aps_id_luma, sh.sh_alf_aps_id_chroma);
-        self.inter = sh.slice_type() != crate::access::VvcSliceType::I;
+        if sh.slice_type() != crate::access::VvcSliceType::I {
+            self.enabled |= super::INTER;
+        }
         self
     }
 
@@ -142,7 +147,7 @@ impl Evidence {
             depth_minus8: self.depth_minus8.max(other.depth_minus8),
             chroma: self.chroma.max(other.chroma),
             ctu: self.ctu.max(other.ctu),
-            fields: self.fields || other.fields,
+            required: self.required.union(other.required),
             partition: self.partition.max(other.partition),
             multilayer: self.multilayer || other.multilayer,
             dependent: self.dependent || other.dependent,
@@ -151,7 +156,6 @@ impl Evidence {
             standalone: self.standalone || other.standalone,
             multiple: self.multiple || other.multiple,
             aps: self.aps || other.aps,
-            inter: self.inter || other.inter,
             count: self.count.max(other.count),
         }
     }
@@ -165,10 +169,12 @@ impl Evidence {
             let constraints =
                 self.check(&c.limits)
                     .for_picture(!self.dependent, Some(!self.delayed), self.mixed);
-            (!self.fields || c.fields)
+            (self.enabled & super::FIELDS == 0 || c.fields)
                 && (!self.multilayer || c.multilayer)
                 && (!self.aps || !constraints.no_aps)
-                && (!self.inter || !constraints.intra_only)
+                && (self.enabled & super::INTER == 0 || !constraints.intra_only)
+                && c.level
+                    .covers(self.required.union(level::Required::grid(self.partition)))
                 && self.count.violation(c.picture_limit).is_none()
                 && constraints.violation.is_none()
                 && constraints
@@ -181,12 +187,13 @@ impl Evidence {
         if self.covered_by(alternatives) {
             return Ok(());
         }
-        let reason = if self.fields && !alternatives.iter().any(|p| p.fields) {
+        let fields = self.enabled & super::FIELDS != 0;
+        let reason = if fields && !alternatives.iter().any(|p| p.fields) {
             "field picture excluded by every DCI profile"
         } else if self.multilayer && !alternatives.iter().any(|p| p.multilayer) {
             "multiple layers in one OLS excluded by every DCI profile"
         } else if self.multilayer
-            && self.fields
+            && fields
             && !alternatives.iter().any(|p| p.fields && p.multilayer)
         {
             "no DCI profile permits both fields and multiple layers in one OLS"
@@ -198,6 +205,7 @@ impl Evidence {
 }
 
 struct Candidate {
+    level: level::Capability,
     picture_limit: PictureLimit,
     fields: bool,
     multilayer: bool,
@@ -207,6 +215,7 @@ struct Candidate {
 impl From<&VvcProfileTierLevel> for Candidate {
     fn from(ptl: &VvcProfileTierLevel) -> Self {
         Self {
+            level: level::Capability::bound(ptl),
             picture_limit: PictureLimit::for_profile(Some(ptl)),
             fields: !ptl.ptl_frame_only_constraint_flag,
             multilayer: ptl.ptl_multilayer_enabled_flag,
@@ -574,10 +583,20 @@ impl DciProfiles {
             let layers = picture.layers | crate::access::layers::bit(layer);
             // An externally delimited AU may itself prove every layer,
             // even without any evidence from earlier CVSs.
-            let complete = ols.layers(index as u16).is_none_or(|mask| mask == layers);
-            let new_grid = picture.grids.observe(h.temporal_id(), facts.partition);
-            if complete && (new_vcl || new_grid) {
-                ols.check_levels(index, &self.vcl, &picture.grids)?;
+            let scope = ols.layers(index as u16);
+            let complete = scope.is_none_or(|mask| mask == layers);
+            let mut facts = facts;
+            if scope.is_some_and(|mask| mask.count_ones() > 1) {
+                // A.4.1 replaces the SPS bounds with this OLS's VPS
+                // geometry and DPB. A layer's actual PPS still applies.
+                let new_grid = picture
+                    .grids
+                    .observe(h.temporal_id(), facts.partition.take());
+                facts.required = if complete && (new_vcl || new_grid) {
+                    ols.check_levels(index, &self.vcl, &picture.grids)?
+                } else {
+                    level::Required::default()
+                };
             }
             if picture.limit != PictureLimit::Unlimited {
                 let witnessed = self.history.observe(picture, ols, index, h, immediate);
@@ -608,6 +627,7 @@ mod tests {
 
     fn candidate(prohibited: u64) -> Candidate {
         Candidate {
+            level: level::Capability::Unknown,
             picture_limit: PictureLimit::Unlimited,
             fields: true,
             multilayer: true,

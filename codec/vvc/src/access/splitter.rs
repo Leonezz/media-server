@@ -1432,7 +1432,7 @@ impl<T> VvcAccessUnitSplitter<T> {
         }
         Ok((
             Picture {
-                evidence: bound.constraints.evidence.picture(
+                evidence: bound.constraints.evidence(header.temporal_id()).picture(
                     rules.all_independent,
                     pps.pps_mixed_nalu_types_in_pic_flag,
                     Some(immediate),

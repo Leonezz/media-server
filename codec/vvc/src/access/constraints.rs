@@ -30,7 +30,7 @@ macro_rules! tools {
         // absence of GCI. Both checks use exactly the same enabled bits.
         #[allow(non_camel_case_types)]
         #[repr(u8)]
-        enum Tool { $($flag,)* $($extra,)* $($grid,)* SpsMultilayer }
+        enum Tool { $($flag,)* $($extra,)* $($grid,)* SpsMultilayer, FieldSequence, InterSlice }
 
         impl Tool {
             const fn bit(self, enabled: bool) -> u64 {
@@ -38,9 +38,11 @@ macro_rules! tools {
             }
         }
 
-        // The last bit records an SPS fact for profile checks, not a
-        // GCI tool. It can never be set in prohibited().
-        const _: () = assert!(NAMES.len() < u64::BITS as usize);
+        // Keep additional profile facts in the spare bits of the
+        // same word. They never occur in the GCI prohibited() mask.
+        const _: () = assert!((Tool::InterSlice as usize) < u64::BITS as usize);
+        const FIELDS: u64 = Tool::FieldSequence.bit(true);
+        const INTER: u64 = Tool::InterSlice.bit(true);
         const SPS_MULTILAYER: u64 = Tool::SpsMultilayer.bit(true);
         const PALETTE: u64 = Tool::gci_no_palette_constraint_flag.bit(true);
         const RANGE_TOOLS: u64 = 0 $(| Tool::$extra.bit(true))*;
@@ -50,6 +52,7 @@ macro_rules! tools {
             0 $(| Tool::$flag.bit($used))*
                 $(| Tool::$extra.bit($s.range_extension.as_ref().is_some_and(|$x| $extended)))*
                 $(| Tool::$grid.bit(picture.is_some_and(|$pps| $partition)))*
+                | Tool::FieldSequence.bit($s.sps_field_seq_flag)
                 | Tool::SpsMultilayer.bit($p.profile_tier_level.as_ref().is_some_and(|ptl| ptl.ptl_multilayer_enabled_flag))
         }
 
@@ -403,7 +406,7 @@ impl MultiLayerLimits {
 pub(super) struct BoundConstraints {
     pub single: Constraints,
     levels: level::SingleLayer,
-    pub evidence: dci::Evidence,
+    evidence: dci::Evidence,
 }
 
 impl BoundConstraints {
@@ -425,6 +428,10 @@ impl BoundConstraints {
             bound.single = bound.evidence.check(&limits);
         }
         bound
+    }
+
+    pub fn evidence(&self, tid: u8) -> dci::Evidence {
+        self.evidence.with_level(self.levels.required(tid))
     }
 
     pub fn check_selected_level(&self, htid: u8, external: bool) -> VvcCodecResult<()> {

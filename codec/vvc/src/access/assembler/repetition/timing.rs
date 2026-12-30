@@ -186,13 +186,13 @@ impl TimingOls {
         index: usize,
         vcl: &level::Witness,
         grids: &level::Grids,
-    ) -> VvcCodecResult<()> {
-        if let Some(entries) = &self.entries {
-            let ols = &entries[index];
-            ols.level_limits
-                .check(vcl, ols.layers, &ols.ordinary, grids)?;
-        }
-        Ok(())
+    ) -> VvcCodecResult<level::Required> {
+        let Some(entries) = &self.entries else {
+            return Ok(level::Required::default());
+        };
+        let ols = &entries[index];
+        ols.level_limits
+            .check(vcl, ols.layers, &ols.ordinary, grids)
     }
 
     /// The inferred single-layer OLS gets its PTL from the active SPS.

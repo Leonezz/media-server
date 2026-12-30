@@ -574,8 +574,12 @@ impl VvcConfig {
         Ok(())
     }
 
-    pub(super) fn dci_evidence(&self, immediate: bool) -> super::constraints::dci::Evidence {
-        self.0.constraints.evidence.picture(
+    pub(super) fn dci_evidence(
+        &self,
+        immediate: bool,
+        tid: u8,
+    ) -> super::constraints::dci::Evidence {
+        self.0.constraints.evidence(tid).picture(
             self.0.layer.all_independent,
             self.0.picture.prefix.pps_mixed_nalu_types_in_pic_flag,
             Some(immediate),
