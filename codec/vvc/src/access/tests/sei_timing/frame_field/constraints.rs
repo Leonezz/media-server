@@ -431,7 +431,7 @@ fn bitstream_profile_zero_sublayers_only_count_an_immediate_recovery() {
     let layers = bit(reference.nuh_layer_id) | bit(output.nuh_layer_id);
     let check = |history: &mut DciProfiles, header, immediate| {
         let n = VvcNalUnit::try_new(header, Bytes::from_static(&[0x40])).unwrap();
-        history.check_slice(&ols, &n, true, immediate, Default::default())
+        history.check_slice(&ols, &n, Some(1), immediate, Default::default())
     };
     let mut history = DciProfiles::default();
     history.begin_au(Some(layers), &ols, Default::default());

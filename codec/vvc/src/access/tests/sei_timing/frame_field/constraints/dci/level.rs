@@ -13,6 +13,12 @@ fn multi_one(s: &mut [u8]) {
     one(s);
 }
 
+// L3 has enough tiles for both layers. Its area limit is 960 × 576.
+fn multi_three(s: &mut [u8]) {
+    multilayer(s);
+    s[3] = 48;
+}
+
 #[test]
 fn dci_level_checks_actual_single_layer_shape_as_one_candidate() {
     let large = first(
@@ -94,19 +100,37 @@ fn dci_level_rejects_high_tier_below_four_only_as_a_candidate() {
 }
 
 #[test]
+fn a_dci_must_cover_the_tile_total_of_the_same_au() {
+    let source = first(
+        include_bytes!("../../../../../../../tests/vtm-spatial.vvc"),
+        14,
+    );
+    for (dci, fail) in [
+        (capability(&[multi_one, ten_bits]), true),
+        (capability(&[multi_one, multilayer]), false),
+    ] {
+        let mut units = source.clone();
+        units.insert(2, dci);
+        external_au(&units[3], &units[..9]).unwrap();
+        assert_eq!(physical(units.clone()).err(), fail.then_some(13));
+        assert_eq!(external_au(&units[3], &units).is_err(), fail);
+    }
+}
+
+#[test]
 fn dci_level_requires_actual_vps_layers_even_with_an_external_selection() {
     let source = first(
         include_bytes!("../../../../../../../tests/vtm-spatial.vvc"),
         14,
     );
     for (width, capacity, candidates, fail) in [
-        (384, 8, capability(&[multi_one]), false),
-        (384, 12, capability(&[multi_one, ten_bits]), true),
-        (392, 8, capability(&[multi_one, ten_bits]), true),
-        (392, 8, capability(&[multi_one, multilayer]), false),
+        (960, 8, capability(&[multi_three]), false),
+        (960, 12, capability(&[multi_three, ten_bits]), true),
+        (968, 8, capability(&[multi_three, ten_bits]), true),
+        (968, 8, capability(&[multi_three, multilayer]), false),
     ] {
         let mut units = source.clone();
-        units[2] = spatial_vps(&source[2], 51, width, &[capacity]);
+        units[2] = spatial_vps(&source[2], 51, (width, 576), &[capacity]);
         units.insert(2, candidates);
         // A raw AU with just the base does not establish this
         // multi-layer target. With both PUs the VPS alone suffices.
@@ -190,8 +214,8 @@ fn dci_level_uses_only_an_established_multilayer_target() {
     );
     for (rows, expected) in [([8, 8, 8, 12, 12], None), ([8, 8, 12, 12, 12], Some(1))] {
         let mut initial = source[..14].to_vec();
-        initial[2] = spatial_vps(&source[2], 51, 384, &rows);
-        initial.insert(2, capability(&[multi_one]));
+        initial[2] = spatial_vps(&source[2], 51, (960, 576), &rows);
+        initial.insert(2, capability(&[multi_three]));
         check_source_reason(&[(&initial, None), (&source[14..], expected)], DCI_ERROR);
     }
 }
@@ -204,17 +228,17 @@ fn dci_level_late_ols_preserves_matching_area_capacity_pairs() {
     );
     let stream = |width, capacity| {
         let mut units = source.clone();
-        units[2] = spatial_vps(&source[2], 51, width, &[capacity]);
+        units[2] = spatial_vps(&source[2], 51, (width, 576), &[capacity]);
         units
     };
-    let wide = stream(384, 8);
-    let mut deep = stream(256, 12);
-    deep.insert(2, capability(&[multi_one]));
-    // Both CVSs fit L1. A fictitious 384 × 96 with capacity 12 would
+    let wide = stream(960, 8);
+    let mut deep = stream(640, 12);
+    deep.insert(2, capability(&[multi_three]));
+    // Both CVSs fit L3. A fictitious 960 × 576 with capacity 12 would
     // not, so those maxima must not be multiplied across bindings.
     check_source_reason(&[(&wide, None), (&deep, None)], DCI_ERROR);
     check_source_reason(
-        &[(&stream(384, 12), None), (&deep, Some(2)), (&wide, None)],
+        &[(&stream(960, 12), None), (&deep, Some(2)), (&wide, None)],
         DCI_ERROR,
     );
 }

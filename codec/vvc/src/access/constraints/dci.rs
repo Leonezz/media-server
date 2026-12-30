@@ -5,7 +5,8 @@ use super::{Constraints, Limits, NAMES, PictureLimit, TimingOls, enabled, level}
 use crate::access::{MAX_OLS_INDEX, config::ProfileUpdates};
 use crate::params::SPS_VPS_ID_BITS;
 use crate::{
-    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcProfileTierLevel, VvcSyntax,
+    VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcProfileTierLevel,
+    VvcSyntax,
 };
 use bytes::Bytes;
 use std::sync::Arc;
@@ -403,6 +404,17 @@ impl PictureHistory {
     }
 }
 
+// Repeated slices of a PU have the same C.6 retention rule while
+// the header and immediate-refresh class are unchanged. Charge a run
+// together, but never defer a slice that could cross any OLS limit.
+#[derive(Clone)]
+struct SliceRun {
+    header: VvcNaluHeader,
+    immediate: bool,
+    skipped: u32,
+    room: u32,
+}
+
 /// Shared by the physical splitter, standalone assembler and external
 /// AU extractor. A declared DCI is fixed until the bitstream ends.
 #[derive(Clone, Default)]
@@ -413,6 +425,7 @@ pub(in crate::access) struct DciProfiles {
     single: OlsPictures,
     pictures: Vec<OlsPictures>,
     seen: Evidence,
+    run: Option<SliceRun>,
     vcl: level::Witness,
     aps_layers: [u64; super::MAX_TEMPORAL_ID as usize + 1],
 }
@@ -467,11 +480,13 @@ impl DciProfiles {
     /// §§7.4.3.1, 7.4.4.1 and 8.1 allow a different VPS, OLS or PTL at
     /// a CVSS. A lone CLVSS inside a multi-layer CVS does not reset it.
     pub fn begin_au(&mut self, new_cvs: Option<u64>, ols: &TimingOls, inferred: PictureLimit) {
+        self.run = None;
         let Some(layers) = new_cvs else {
             // Only VCL retained by C.6 can establish an earlier AU here.
             // In particular, an APS alone does not make an AU.
             for p in std::iter::once(&mut self.single).chain(&mut self.pictures) {
                 p.prior_au = p.layers != 0;
+                p.grids.begin_au();
             }
             return;
         };
@@ -553,28 +568,49 @@ impl DciProfiles {
         Ok(())
     }
 
+    /// The first slice carries the proven tile count or its lower bound.
+    /// A later slice must not charge the picture grid again.
     pub fn check_slice(
         &mut self,
         ols: &TimingOls,
         nal: &VvcNalUnit,
-        first: bool,
+        first_tiles: Option<u32>,
         immediate: bool,
         mut facts: Evidence,
     ) -> VvcCodecResult<()> {
         let h = nal.header();
         facts.kinds = 1 << h.nal_unit_type as u8;
         facts.standalone = nal.picture_header().is_none();
-        facts.multiple = !first;
-        // Revisit OLSs only for new facts, not once per slice.
-        if first {
-            self.seen = facts;
-        } else if self.seen.covers(facts) {
-            return Ok(());
-        } else {
-            self.seen = self.seen.union(facts);
-        }
-        let layer = h.nuh_layer_id;
         let immediate = immediate || h.nal_unit_type.is_irap();
+        facts.multiple = first_tiles.is_none();
+        if !facts.multiple {
+            self.seen = facts;
+        } else if !self.seen.covers(facts) {
+            self.seen = self.seen.union(facts);
+        } else if self.pictures.is_empty() {
+            return Ok(());
+        } else if let Some(run) = &mut self.run
+            && run.header == h
+            && run.immediate == immediate
+            && run.skipped < run.room
+        {
+            run.skipped += 1;
+            return Ok(());
+        }
+        if let Some(run) = self.run.take().filter(|run| run.skipped != 0) {
+            let prev = run.header;
+            for (index, _) in
+                ols.picture_profiles(prev.nuh_layer_id, prev.temporal_id(), run.immediate)
+            {
+                self.pictures
+                    .get_mut(index)
+                    .unwrap_or(&mut self.single)
+                    .grids
+                    .add_skipped(run.skipped);
+            }
+        }
+        let mut room = u32::MAX;
+        let layer = h.nuh_layer_id;
         let new_vcl = self.vcl.observe(h, immediate);
         let applicable = ols.picture_profiles(layer, h.temporal_id(), immediate);
         let candidates = self.declared.as_ref().map(|(_, c)| c.as_ref());
@@ -589,9 +625,11 @@ impl DciProfiles {
             if scope.is_some_and(|mask| mask.count_ones() > 1) {
                 // A.4.1 replaces the SPS bounds with this OLS's VPS
                 // geometry and DPB. A layer's actual PPS still applies.
-                let new_grid = picture
-                    .grids
-                    .observe(h.temporal_id(), facts.partition.take());
+                let (new_grid, spare) =
+                    picture
+                        .grids
+                        .observe(h, first_tiles, facts.partition.take());
+                room = room.min(spare);
                 facts.required = if complete && (new_vcl || new_grid) {
                     ols.check_levels(index, &self.vcl, &picture.grids)?
                 } else {
@@ -609,6 +647,12 @@ impl DciProfiles {
             }
             picture.include(layers, complete, allow_multilayer, facts, candidates)?;
         }
+        self.run = (!self.pictures.is_empty()).then_some(SliceRun {
+            header: h,
+            immediate,
+            skipped: 0,
+            room,
+        });
         Ok(())
     }
 }

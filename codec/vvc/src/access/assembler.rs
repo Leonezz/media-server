@@ -215,7 +215,16 @@ impl Picture {
             .config
             .dci_evidence(immediate, nal.header().temporal_id())
             .slice(ph, slice);
-        profiles.check_slice(ols, nal, *next_slice == 0, immediate, evidence)?;
+        // Count the bound PPS once. A mixed PU can lose part of its
+        // VCL under C.6, so claim only the guaranteed tile there.
+        let first_tiles = (*next_slice == 0).then(|| {
+            if self.mixed() {
+                1
+            } else {
+                self.config.picture().tile_count()
+            }
+        });
+        profiles.check_slice(ols, nal, first_tiles, immediate, evidence)?;
         *next_slice += 1;
         Ok(Some(slice))
     }

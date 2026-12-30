@@ -638,7 +638,13 @@ impl SourceSequence {
                     }
                     if let Some(profiles) = &mut profiles {
                         profiles
-                            .check_slice(&video.timing_ols, n, first_vcl, pu.immediate, pu.evidence)
+                            .check_slice(
+                                &video.timing_ols,
+                                n,
+                                first_vcl.then_some(1),
+                                pu.immediate,
+                                pu.evidence,
+                            )
                             .inspect_err(|_| at(tag))?;
                     }
                     first_vcl = false;

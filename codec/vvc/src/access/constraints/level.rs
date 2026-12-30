@@ -70,6 +70,7 @@ enum Issue {
     Width,
     Slices,
     Partition,
+    Aggregate,
     Dpb,
     VclRate,
     NalRate,
@@ -89,6 +90,7 @@ impl Issue {
             Self::Width => "tile column width exceeds level limit",
             Self::Slices => "rectangular slice count exceeds MaxSlicesPerAu",
             Self::Partition => "picture partition exceeds VPS OLS level limits",
+            Self::Aggregate => "aggregate AU partition exceeds VPS OLS level limits",
             Self::Dpb => "DPB capacity exceeds MaxDpbSize",
             Self::VclRate => "VCL HRD BitRate exceeds BrVclFactor * MaxBR",
             Self::NalRate => "NAL HRD BitRate exceeds BrNalFactor * MaxBR",
@@ -517,18 +519,59 @@ impl Witness {
     }
 }
 
-/// Each OLS needs only the strictest partition seen at each retained TID.
+/// One tally per OLS for this AU, plus the strictest witnessed
+/// requirements at each retained TID across the CVS.
 #[derive(Clone, Default)]
-pub(in crate::access) struct Grids([Option<VvcLevelIdc>; TIDS]);
+pub(in crate::access) struct Grids {
+    by_tid: [Required; TIDS],
+    au: AuGrid,
+}
+
+#[derive(Clone, Default)]
+struct AuGrid {
+    last_layer: Option<crate::VvcLayerId>,
+    tiles: u32,
+    slices: u32,
+}
 
 impl Grids {
-    pub(super) fn observe(&mut self, tid: u8, level: Option<VvcLevelIdc>) -> bool {
-        let slot = &mut self.0[usize::from(tid)];
-        if *slot >= level {
-            return false;
+    pub(super) fn begin_au(&mut self) {
+        self.au = AuGrid::default();
+    }
+
+    // The caller only skips a run up to the next level boundary.
+    pub(super) fn add_skipped(&mut self, count: u32) {
+        self.au.slices += count;
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        h: VvcNaluHeader,
+        first_tiles: Option<u32>,
+        level: Option<VvcLevelIdc>,
+    ) -> (bool, u32) {
+        // §7.4.2.2: all VCL in the AU share a TemporalId. Count only
+        // slices retained for this OLS. Even if the first slice did
+        // not survive C.6, each retained PU needs at least one tile.
+        let au = &mut self.au;
+        if au.last_layer != Some(h.nuh_layer_id) {
+            au.last_layer = Some(h.nuh_layer_id);
+            au.tiles += first_tiles.unwrap_or(1);
         }
-        *slot = level;
-        true
+        au.slices += 1;
+        // §A.4.2 c/d and i/j cap the whole AU even when the other
+        // term of Min() cannot be evaluated without removal times.
+        let video = minimum(|l| au.tiles <= l.tiles && au.slices <= l.slices);
+        let room = Limits::for_level(video.unwrap_or(VvcLevelIdc::L1))
+            .map_or(u32::MAX, |l| l.slices - au.slices);
+        let slot = &mut self.by_tid[usize::from(h.temporal_id())];
+        let next = slot.union(Required {
+            layout: level,
+            video,
+        });
+        let changed = *slot != next;
+        *slot = next;
+        (changed, room)
     }
 }
 
@@ -537,7 +580,7 @@ pub(in crate::access) struct VpsLevels([Row; TIDS]);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Row {
-    signalled: Option<Result<VvcLevelIdc, Issue>>,
+    signalled: Option<Result<(VvcLevelIdc, ProfileMode), Issue>>,
     required: Required,
 }
 
@@ -580,7 +623,7 @@ impl VpsLevels {
                         )?;
                         hrd_issue(p, level, video.general_timing_hrd.as_ref()?, row)
                     });
-                Some(problem.map_or(Ok(level), Err))
+                Some(problem.map_or(Ok((level, mode)), Err))
             });
             Row {
                 signalled,
@@ -598,11 +641,11 @@ impl VpsLevels {
     ) -> VvcCodecResult<Required> {
         let mut required = Required::default();
         let mut seen = 0;
-        let mut minimum = None;
+        let mut minimum = Required::default();
         for (i, keep) in ordinary.iter().enumerate() {
             let retained = (vcl.ordinary[i] & keep) | (vcl.refresh[i] & layers);
             seen |= retained;
-            minimum = minimum.max(grids.0[i]);
+            minimum = minimum.union(grids.by_tid[i]);
             // §C.6 requires both an actual picture at tIdTarget and
             // a retained picture from every layer at or below it.
             if retained == 0 || seen != layers {
@@ -610,12 +653,16 @@ impl VpsLevels {
             }
             let row = self.0[i];
             if let Some(result) = row.signalled {
-                let level = result.map_err(|issue| VvcCodecError::picture(issue.reason()))?;
-                if minimum > Some(level) {
+                let (level, mode) =
+                    result.map_err(|issue| VvcCodecError::picture(issue.reason()))?;
+                if minimum.layout > Some(level) {
                     return Err(VvcCodecError::picture(Issue::Partition.reason()));
                 }
+                if mode != ProfileMode::Still && minimum.video > Some(level) {
+                    return Err(VvcCodecError::picture(Issue::Aggregate.reason()));
+                }
             }
-            required = required.union(row.required).union(Required::grid(minimum));
+            required = required.union(row.required).union(minimum);
         }
         Ok(required)
     }

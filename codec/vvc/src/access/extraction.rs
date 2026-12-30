@@ -571,7 +571,13 @@ impl VvcIndependentSubBitstream {
                     same_pu.map(|vcl| vcl.nal_unit_type),
                 )?;
                 // A raw VCL header cannot prove GDR recovery or SPS usage.
-                profiles.check_slice(&self.timing_ols, nal, same_pu.is_none(), false, evidence)?;
+                profiles.check_slice(
+                    &self.timing_ols,
+                    nal,
+                    same_pu.is_none().then_some(1),
+                    false,
+                    evidence,
+                )?;
             }
             // A prefix between slices belongs to this PU; one preceding
             // a new PH does not. Only the next VCL resolves the boundary.

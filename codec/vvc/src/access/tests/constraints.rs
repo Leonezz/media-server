@@ -490,8 +490,13 @@ fn spatial() -> Vec<VvcNalUnit> {
 }
 
 // Rewrite only PTL 1's level and the associated multi-layer OLS's
-// DPB rows and width in VTM 24's spatial ILRP vector.
-pub(super) fn spatial_vps(n: &VvcNalUnit, level: u8, width: u64, capacities: &[u64]) -> VvcNalUnit {
+// DPB rows and dimensions in VTM 24's spatial ILRP vector.
+pub(super) fn spatial_vps(
+    n: &VvcNalUnit,
+    level: u8,
+    size: (u64, u64),
+    capacities: &[u64],
+) -> VvcNalUnit {
     assert!(matches!(capacities.len(), 1 | 5));
     use wire_codec::{BitRead, BitWrite, MsbBitWriter, RbspBitReader};
     let mut source = RbspBitReader::new(n.payload().as_ref());
@@ -519,8 +524,10 @@ pub(super) fn spatial_vps(n: &VvcNalUnit, level: u8, width: u64, capacities: &[u
         w.write_ue(capacity - 1).unwrap();
         w.write_ue(0).unwrap();
     }
-    assert_eq!(source.read_bits(13).unwrap(), 97);
-    w.write_ue(width).unwrap();
+    for dimension in [size.0, size.1] {
+        assert_eq!(source.read_ue().unwrap(), 96);
+        w.write_ue(dimension).unwrap();
+    }
     while source.more_rbsp_data() {
         w.write_bit(source.read_bit().unwrap());
     }
