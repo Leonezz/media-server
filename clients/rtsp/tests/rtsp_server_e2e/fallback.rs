@@ -194,6 +194,99 @@ async fn send_media(
 }
 
 #[tokio::test]
+async fn repeated_pulls_on_one_capture_keep_admissions_and_frames_in_their_own_dialog() {
+    use std::collections::HashSet;
+
+    use client_utils::tap::{
+        MemoryTap, TapDir, TapEvent, TapQosEvent, TapRtpAdmission, TapTransportKind,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("rtsp://{}/live/reconnect", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        // Same SDP, track keys, SSRCs and RTP sequence numbers on both connections.
+        serve_tracks(&listener, Tracks::Tcp).await;
+        serve_tracks(&listener, Tracks::Tcp).await;
+    });
+    let tap = MemoryTap::new();
+    let mut next_unit = 0;
+    let mut next_frame = 0;
+    let mut negotiations = HashSet::new();
+    for _ in 0..2 {
+        let start = tap.len();
+        let (stop, control) = mpsc::channel(1);
+        let (mut rx, player) = start_player(
+            &url,
+            RtspClient::default().with_tap(tap.clone()),
+            Some(control),
+        );
+        let audio = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let item = rx.next().await.expect("expected interleaved audio");
+                if matches!(item.frame, MediaFrame::Audio { .. }) {
+                    break item.frame_seq;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(ClientControl::Stop).await.unwrap();
+        finish(player).await;
+        let mut inputs = HashSet::new();
+        let mut admitted = HashSet::new();
+        let mut dialog = HashSet::new();
+        let mut linked = false;
+        for (_, event) in &tap.snapshot()[start..] {
+            match event {
+                TapEvent::TransportUnit {
+                    id,
+                    direction,
+                    kind,
+                    ..
+                } => {
+                    assert_eq!(id.0, next_unit);
+                    next_unit += 1;
+                    if matches!(
+                        (direction, kind),
+                        (TapDir::Rx, TapTransportKind::Rtp { .. })
+                    ) {
+                        inputs.insert(*id);
+                    }
+                }
+                TapEvent::Qos(TapQosEvent::RtpTrackConfigured(config)) => {
+                    dialog.insert(config.negotiation);
+                }
+                TapEvent::Qos(TapQosEvent::RtpAdmission {
+                    source,
+                    decision: TapRtpAdmission::Accepted,
+                    ..
+                }) => {
+                    assert!(dialog.contains(&source.negotiation.unwrap()));
+                    assert!(inputs.contains(&source.unit));
+                    admitted.insert(source.unit);
+                }
+                TapEvent::Qos(TapQosEvent::FrameLineage {
+                    frame_seq, units, ..
+                }) => {
+                    assert_eq!(*frame_seq, next_frame);
+                    next_frame += 1;
+                    if *frame_seq == audio {
+                        assert_eq!(units.len(), 1);
+                        assert!(admitted.contains(&units[0]));
+                        linked = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(linked);
+        assert_eq!(dialog.len(), 1);
+        assert!(negotiations.insert(dialog.into_iter().next().unwrap()));
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn test_rtsp_single_track_tcp_fallback_preserves_earlier_udp_track() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("rtsp://{}/live/mixed", listener.local_addr().unwrap());

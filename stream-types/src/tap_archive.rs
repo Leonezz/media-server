@@ -12,6 +12,13 @@ use serde::{
 };
 
 use crate::delivery::LiveQueueDecision;
+pub use crate::{
+    delivery::DeliveryStep,
+    rtp::{
+        MediaKind, RtpAdmission, RtpMapSource, RtpNegotiationId, RtpPayload, RtpRtx,
+        RtpTrackConfig, RtxSkip,
+    },
+};
 
 pub const TAP_VERSION: u16 = 1;
 pub const MAX_UNIT_IDS: usize = 4096;
@@ -52,42 +59,9 @@ pub enum UnitStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeliveryStep {
-    Offered,
-    OfferRejected,
-    SubmitFailed,
-    Submitted,
-    Flushed,
-    FlushFailed,
-    FlushTimedOut,
-    FlushCancelled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Direction {
     Tx,
     Rx,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RtpAdmission {
-    Accepted,
-    Resynchronized,
-    AlreadyBuffered,
-    BehindWindow,
-    RetiredSource,
-    UnexpectedPayloadType,
-    AuxiliaryRejected,
-    IngestFailed,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RtxSkip {
-    Malformed,
-    PaddingProbe,
 }
 
 // Existing nested MoQ records use lowercase direction labels.
@@ -166,6 +140,8 @@ pub struct MoqObject {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RtpSource {
     pub unit: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub negotiation: Option<RtpNegotiationId>,
     pub track_key: u64,
     pub media_ssrc: Option<u32>,
     pub generation: Option<u64>,
@@ -215,6 +191,8 @@ pub enum TapSummary {
         bytes: usize,
     },
     Sdp {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        negotiation: Option<RtpNegotiationId>,
         direction: Direction,
         bytes: usize,
     },
@@ -244,6 +222,7 @@ pub enum TapSummary {
         #[serde(flatten)]
         packet: PacketSummary,
     },
+    RtpTrackConfigured(RtpTrackConfig<MediaKind>),
     SequenceGap {
         #[serde(flatten)]
         source: RtpSource,
@@ -356,6 +335,7 @@ fn read_version<'de, D: Deserializer<'de>>(decoder: D) -> Result<u16, D::Error> 
 fn read_summary<'de, D: Deserializer<'de>>(decoder: D) -> Result<TapSummary, D::Error> {
     let summary = TapSummary::deserialize(decoder)?;
     let valid = match &summary {
+        TapSummary::RtpTrackConfigured(config) => config.is_consistent(),
         TapSummary::FrameLineage {
             units,
             unit_ids,
@@ -435,6 +415,14 @@ mod tests {
     #[test]
     fn archive_round_trip_preserves_wire_names_and_exact_unsigned_ids() {
         for event in [
+            json!({"event":"Sdp", "direction":"Tx", "bytes":34}),
+            json!({"event":"Sdp", "direction":"Rx", "negotiation":u64::MAX, "bytes":63}),
+            json!({"event":"RtpTrackConfigured", "negotiation":u64::MAX, "track_key":0,
+                    "media_index":2, "codec":"audio", "clock_rate":8000, "channels":1,
+                    "initial_config":false, "rtx":null, "primary":{"payload_type":0,
+                    "format_index":4, "rtpmap":{"kind":"static"}, "fmtp_index":null}}),
+            json!({"event":"SequenceGap", "unit":0, "negotiation":0, "track_key":4,
+                    "media_ssrc":15, "generation":0, "expected_seq":65535, "actual_seq":1}),
             json!({"event":"TransportUnit", "kind":"Rtp", "direction":"Rx", "id":0, "bytes":12,
                     "ssrc":15, "payload_type":96, "seq":23, "timestamp":51, "marker":true, "is_rtx":false}),
             json!({"event":"RtpAdmission", "unit":0, "track_key":4, "media_ssrc":15, "generation":0,
@@ -457,6 +445,58 @@ mod tests {
                 record
             );
         }
+    }
+
+    #[test]
+    fn selected_track_preserves_positions_and_checks_the_retransmission_binding() {
+        let original = envelope(json!({
+            "event":"RtpTrackConfigured", "negotiation":0, "track_key":u64::MAX,
+            "media_index":3, "codec":"video", "clock_rate":90000, "channels":null,
+            "initial_config":true,
+            "primary":{"payload_type":96, "format_index":1,
+                "rtpmap":{"kind":"attribute","index":6}, "fmtp_index":5},
+            "rtx":{"payload":{"payload_type":97, "format_index":0,
+                "rtpmap":{"kind":"attribute","index":0}, "fmtp_index":4},
+                "apt":96, "rtx_time_ms":0}
+        }));
+        let decoded: TapRecord = serde_json::from_value(original.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&decoded).unwrap(), original);
+        for (pointer, value) in [
+            ("/codec", json!("PRIVATE_CODEC")),
+            ("/clock_rate", json!(0)),
+            ("/channels", json!(1)),
+            ("/primary/payload_type", json!(128)),
+            ("/primary/rtpmap/index", json!(-1)),
+            ("/primary/rtpmap/kind", json!("PRIVATE_ATTRIBUTE")),
+            ("/primary/fmtp_index", json!(6)),
+            ("/rtx/payload/format_index", json!(1)),
+            ("/rtx/payload/payload_type", json!(128)),
+            ("/rtx/payload/payload_type", json!(96)),
+            ("/rtx/payload/rtpmap/index", json!(6)),
+            ("/rtx/payload/rtpmap/index", json!(5)),
+            ("/rtx/payload/fmtp_index", json!(6)),
+            ("/rtx/payload/fmtp_index", json!(5)),
+            ("/rtx/payload/fmtp_index", json!(0)),
+            ("/rtx/apt", json!(98)),
+        ] {
+            let mut invalid = original.clone();
+            *invalid.pointer_mut(pointer).unwrap() = value;
+            assert!(
+                serde_json::from_value::<TapRecord>(invalid).is_err(),
+                "{pointer}"
+            );
+        }
+
+        // The m= format list has its own index space. An implicit primary
+        // has no attribute index, and its optional fmtp may still be explicit.
+        let mut implicit = original;
+        implicit["codec"] = json!("audio");
+        implicit["clock_rate"] = json!(8000);
+        implicit["rtx"] = json!(null);
+        implicit["primary"]["payload_type"] = json!(0);
+        implicit["primary"]["rtpmap"] = json!({"kind":"static"});
+        implicit["primary"]["fmtp_index"] = json!(1);
+        assert!(serde_json::from_value::<TapRecord>(implicit).is_ok());
     }
 
     #[test]

@@ -291,7 +291,7 @@ from a workspace tab. The archive contains no payload from which to construct
 an `AnalysisSession`, `MediaFrame` or `PacketId`.
 
 [`yams-probe tap`](cli/src/tap.rs) filters by session and optionally by the
-original frame sequence, unit or event before pagination. The index preserves
+original frame sequence, unit, event or RTP negotiation before pagination. The index preserves
 the order and multiplicity of contributing units while listing a referencing
 event once per unit. Queue links use the driver's trigger and subject roles.
 A replay retains the frame sequence and receives a new submission number.
@@ -300,6 +300,24 @@ then resolves lineage across the whole archive, including late observations.
 Missing or ambiguous lineage stays explicit even after a successful flush.
 The report distinguishes producer coverage from missing references and scopes
 `--require-complete` to the requested page.
+
+### RTP negotiation and receive decisions
+
+SDP selection retains the original media, format and attribute positions as
+it chooses the primary mapping and any RTX association. The client gives the
+remote description a negotiation ID and reports the validated configuration
+only after installing the receiver. Each receive decision carries its own
+negotiation ID and track key. A receiver can reset its reorder window without
+changing the negotiation. Reconnecting may reuse the same track key and PT.
+
+The [session index](inputs/src/ingest/rtp.rs) links the signaling record and
+transport events inside one snapshot. A decision without a negotiation ID
+stays unbound. Missing or conflicting definitions remain visible. The
+reverse query uses the original event order and includes commits before the
+first packet, even for a silent track. Live inspection keeps only canonical
+codec names in the index. The archive projects the codec to its media kind,
+uses event sequence numbers and rejects conflicting definitions on import.
+Neither lookup reconstructs a match from raw SDP, a nearby packet or an SSRC.
 
 ### Identity, byte ranges and time
 

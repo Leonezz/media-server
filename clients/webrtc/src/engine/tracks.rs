@@ -16,12 +16,18 @@ use rtp_session::{
 };
 use sdp_formats::{attributes::rtpmap::RtpMap, session::SDPMediaType};
 use webrtc_proto::{
-    negotiate::{ClientNegotiatedSession, NegotiatedTrack, NegotiatedVideoFec, SessionRole},
+    negotiate::{
+        ClientNegotiatedSession, NegotiatedRtx, NegotiatedTrack, NegotiatedVideoFec,
+        RemoteRtpSource, SessionRole,
+    },
     peer::EarlyPadding,
 };
 
 use crate::errors::WebRtcClientResult;
-use client_utils::rtp::RtpReceiveTap;
+use client_utils::{
+    rtp::{RtpReceiveTap, tap_rtp_payload},
+    tap::{TapRtpNegotiationId, TapRtpRtx, WireTap},
+};
 
 const FLEXFEC_HEADER_OVERHEAD: usize = 32;
 const RED_ULPFEC_HEADER_OVERHEAD: usize = 20;
@@ -53,6 +59,52 @@ pub(super) struct RecvTrack {
     pub(super) ingest: RtpIngestTrackEngine,
     pub(super) lineage: RtpReceiveTap,
     pub(super) early_padding: EarlyPadding,
+}
+
+impl Receiver {
+    /// Called after all fallible engine setup. Each receiver was built from
+    /// the corresponding accepted track, including video-only RTX routing.
+    pub(super) fn observe_config(
+        &mut self,
+        now: Instant,
+        negotiation: TapRtpNegotiationId,
+        negotiated: &ClientNegotiatedSession,
+        tap: &mut impl WireTap,
+    ) {
+        let mut record =
+            |rx: &mut RecvTrack, source: Option<RemoteRtpSource>, rtx: Option<NegotiatedRtx>| {
+                let Some(source) = source else { return };
+                let rtx = match rtx {
+                    Some(rtx) => {
+                        let Some(remote) = rtx.remote_source else {
+                            return;
+                        };
+                        Some(TapRtpRtx {
+                            payload: tap_rtp_payload(rtx.payload_type, remote.payload),
+                            apt: remote.apt,
+                            rtx_time_ms: rtx.rtx_time_ms,
+                        })
+                    }
+                    None => None,
+                };
+                tap.on_event(
+                    now,
+                    rx.lineage.configured(
+                        negotiation,
+                        source.media_index,
+                        source.payload,
+                        rtx,
+                        &rx.ingest,
+                    ),
+                );
+            };
+        if let Some((rx, track)) = self.video.as_mut().zip(negotiated.video.as_ref()) {
+            record(rx, track.remote_source, track.rtx);
+        }
+        if let Some((rx, track)) = self.audio.as_mut().zip(negotiated.audio.as_ref()) {
+            record(rx, track.remote_source, None);
+        }
+    }
 }
 
 pub(super) struct Publisher {

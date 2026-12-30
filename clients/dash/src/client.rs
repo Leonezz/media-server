@@ -191,6 +191,7 @@ impl<B: HttpClientBackend, T: WireTap> DashClient<B, T> {
         )
         .with_require_complete(require_complete)
         .with_pull_subtitles(self.config.pull_subtitles);
+        engine.sequencer_mut().bind(&self.tap);
         if let Some(scope) = source.http_scope() {
             engine = engine.with_http_scope(scope.clone());
         }

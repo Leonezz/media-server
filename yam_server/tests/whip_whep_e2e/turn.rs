@@ -178,6 +178,7 @@ pub(super) async fn relay_only(wire: IceWireTransport) {
             kind: "whip-answer",
             direction: TapDir::Rx,
             sdp_text,
+            negotiation: None,
         }) if !sdp_text.contains("a=ice-lite")
     )));
 

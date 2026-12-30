@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use analyzer_inputs::{
-    ByteSource, PacketId, TrackId,
+    ByteSource, TrackId,
     ingest::{
         IngestDraft,
         mpegts::{ParameterPes, ParameterPublication, index_parameter_pes},
@@ -56,7 +56,7 @@ impl Lineage {
             }
         });
         for (_, id) in video.pending[..added].iter().flat_map(|pes| &pes.packets) {
-            if !self.packets.contains_key(id) {
+            if self.packet(id).is_none() {
                 self.waiting.entry(*id).or_default().push(seq);
             }
         }
@@ -111,7 +111,7 @@ impl VideoSources {
         draft: &mut IngestDraft,
         track: TrackId,
         origin: Option<TapVideoSource>,
-        packets: &HashMap<TapUnitId, PacketId>,
+        lineage: &Lineage,
         source: &ByteSource,
     ) -> ParameterPes {
         let Some(origin) = origin else {
@@ -144,7 +144,7 @@ impl VideoSources {
                 &pes.payload_slices,
                 |seq| {
                     let pos = pes.packets.binary_search_by_key(&seq, |(n, _)| *n).ok()?;
-                    packets.get(&pes.packets[pos].1).copied()
+                    lineage.packet(&pes.packets[pos].1)
                 },
                 &|range| source.slice_bytes(range),
             );

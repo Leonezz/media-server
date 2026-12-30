@@ -397,6 +397,7 @@ impl RtmpClientEngine {
                 self.pending_write_since = Some(now);
             }
             if done {
+                self.sequencer.bind(tap);
                 let mode = self
                     .handshake
                     .negotiated_mode()

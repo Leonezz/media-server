@@ -415,7 +415,7 @@ mod tests {
     use crate::pipeline::sinks::recording::publish_recordings;
     use client_utils::tap::{
         TapDeliveryStep, TapDir, TapHandshakeEvent, TapMoqDelivery, TapQosEvent,
-        TapSignalingEvent as Signal, TapTransportKind, TapUnitId,
+        TapRtpNegotiationId, TapSignalingEvent as Signal, TapTransportKind, TapUnitId,
     };
     use stream_types::tap_archive::{DeliveryStep, MAX_LINE_BYTES, MAX_UNIT_IDS, UnitStatus};
 
@@ -646,10 +646,151 @@ mod tests {
     }
 
     #[test]
+    fn partial_rtp_origins_keep_only_the_reported_contributors() {
+        use client_utils::tap::{
+            TapFrameSource, TapRtpParameter, TapRtpVideoRecord, TapRtpVideoSource,
+        };
+
+        for (incomplete, parameter, expected) in [
+            (false, TapRtpParameter::Negotiated, UnitStatus::Recorded),
+            (true, TapRtpParameter::Negotiated, UnitStatus::Partial),
+            (false, TapRtpParameter::NoUniquePacket, UnitStatus::Partial),
+            (false, TapRtpParameter::BeforeGap, UnitStatus::Partial),
+            (false, TapRtpParameter::NotCaptured, UnitStatus::Partial),
+        ] {
+            let mut event = lineage([11, 3], 0);
+            let TapEvent::Qos(TapQosEvent::FrameLineage { source, .. }) = &mut event else {
+                unreachable!()
+            };
+            *source = Some(TapFrameSource::RtpVideo(Box::new(TapRtpVideoSource {
+                table: TapUnitId(99),
+                epoch: 2,
+                revision: 3,
+                binding: 1,
+                commits: 2..2,
+                selected_after: None,
+                record: TapRtpVideoRecord::Picture {
+                    inserted_prefix: 1,
+                    incomplete,
+                },
+                changes: vec![],
+                parameters: vec![(0, parameter)],
+                omitted: false,
+            })));
+            let Summary::FrameLineage {
+                unit_ids,
+                unit_status,
+                missing_fragments,
+                ..
+            } = summarize(event)
+            else {
+                unreachable!()
+            };
+            assert_eq!(&*unit_ids, &[11, 3]);
+            assert_eq!(unit_status, expected);
+            assert_eq!(missing_fragments, 0);
+        }
+    }
+
+    #[test]
+    fn negotiated_tracks_keep_selections_without_sdp_or_codec_text() {
+        use client_utils::tap::{
+            TapRtpCodec, TapRtpMapSource, TapRtpPayload, TapRtpRtx, TapRtpTrackConfig,
+        };
+        use stream_types::tap_archive::{Direction, MediaKind};
+
+        let secret = "PRIVATE_SENTINEL";
+        let sdp = format!("v=0\r\na=ice-pwd:{secret}\r\na=fmtp:96 {secret}\r\n");
+        let negotiation = TapRtpNegotiationId(u64::MAX);
+        let round_trip = |event| {
+            let record = row(summarize(event));
+            let mut bytes = Vec::new();
+            write_record(&mut bytes, &record).unwrap();
+            let text = std::str::from_utf8(&bytes).unwrap();
+            for forbidden in [secret, "ice-pwd", "a=fmtp"] {
+                assert!(!text.contains(forbidden));
+            }
+            serde_json::from_slice::<TapRecord>(&bytes).unwrap().summary
+        };
+        assert_eq!(
+            round_trip(TapEvent::Signaling(Signal::Sdp {
+                direction: TapDir::Rx,
+                kind: secret,
+                negotiation: Some(negotiation),
+                sdp_text: sdp.clone().into(),
+            })),
+            Summary::Sdp {
+                direction: Direction::Rx,
+                negotiation: Some(negotiation),
+                bytes: sdp.len(),
+            }
+        );
+
+        let audio = TapRtpTrackConfig {
+            negotiation,
+            track_key: 0,
+            media_index: 2,
+            primary: TapRtpPayload {
+                payload_type: 0,
+                format_index: 1,
+                rtpmap: TapRtpMapSource::Static,
+                fmtp_index: None,
+            },
+            codec: TapRtpCodec::Audio(secret),
+            clock_rate: 8_000,
+            channels: Some(1),
+            initial_config: false,
+            rtx: None,
+        };
+        let video = TapRtpTrackConfig {
+            negotiation,
+            track_key: 1,
+            media_index: 4,
+            primary: TapRtpPayload {
+                payload_type: 96,
+                format_index: 3,
+                rtpmap: TapRtpMapSource::Attribute(5),
+                fmtp_index: Some(4),
+            },
+            codec: TapRtpCodec::Video(secret),
+            clock_rate: 90_000,
+            channels: None,
+            initial_config: true,
+            rtx: Some(TapRtpRtx {
+                payload: TapRtpPayload {
+                    payload_type: 97,
+                    format_index: 0,
+                    rtpmap: TapRtpMapSource::Attribute(1),
+                    fmtp_index: Some(2),
+                },
+                apt: 96,
+                rtx_time_ms: Some(0),
+            }),
+        };
+        for (config, kind) in [(audio, MediaKind::Audio), (video, MediaKind::Video)] {
+            let Summary::RtpTrackConfigured(actual) =
+                round_trip(TapEvent::Qos(TapQosEvent::RtpTrackConfigured(config)))
+            else {
+                panic!("missing track configuration")
+            };
+            assert_eq!(actual.codec, kind);
+            assert_eq!(actual.negotiation, negotiation);
+            assert_eq!(actual.track_key, config.track_key);
+            assert_eq!(actual.media_index, config.media_index);
+            assert_eq!(actual.primary, config.primary);
+            assert_eq!(actual.clock_rate, config.clock_rate);
+            assert_eq!(actual.channels, config.channels);
+            assert_eq!(actual.initial_config, config.initial_config);
+            assert_eq!(actual.rtx, config.rtx);
+        }
+    }
+
+    #[test]
     fn rejected_auxiliary_rtp_keeps_its_wire_unit_and_reason_in_the_cli() {
         use client_utils::tap::{TapRtpAdmission, TapRtpSource};
 
         let source = TapRtpSource {
+            negotiation: Some(TapRtpNegotiationId(9)),
             unit: TapUnitId(41),
             track_key: 2,
             media_ssrc: Some(123),
@@ -668,6 +809,7 @@ mod tests {
             let row = serde_json::to_value(summarize(event)).unwrap();
             assert_eq!(row["event"], "RtpAdmission");
             assert_eq!(row["unit"], 41);
+            assert_eq!(row["negotiation"], 9);
             assert_eq!(row["media_ssrc"], 123);
             assert_eq!(row.get("generation"), Some(&serde_json::Value::Null));
             assert_eq!(row["decision"], label);
@@ -720,6 +862,7 @@ mod tests {
                 bytes: wire.len(),
             },
             Signal::Sdp {
+                negotiation: None,
                 kind: secret,
                 direction: TapDir::Tx,
                 sdp_text: secret.into(),
@@ -805,6 +948,8 @@ mod tests {
         assert_eq!(rows[0]["direction"], "Tx");
         assert_eq!(rows[0]["bytes"], wire.len());
         assert_eq!(rows[2]["status_code"], 401);
+        assert_eq!(rows[3]["event"], "Sdp");
+        assert!(rows[3].get("negotiation").is_none());
         assert_eq!(rows[8]["kind"], "RtmpChunk");
         assert_eq!(rows[8]["id"], 17);
         assert_eq!(rows[10]["event"], "HlsPlaylist");

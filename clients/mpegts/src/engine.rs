@@ -144,6 +144,9 @@ impl MpegTsTapDemuxEngine {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> MpegTsClientResult<()> {
+        if self.bytes_received == 0 {
+            sequencer.bind(tap);
+        }
         self.raw_inband.clear();
         self.raw_after_discontinuity.clear();
         self.demux.set_parameter_tracing(T::ENABLED);

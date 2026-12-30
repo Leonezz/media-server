@@ -578,11 +578,12 @@ impl RtspClientEngine {
         Ok(())
     }
 
-    pub(super) fn commit_track_setup(
+    pub(super) fn commit_track_setup<T: WireTap>(
         &mut self,
         now: Instant,
         track_index: usize,
         response: &RtspResponse,
+        tap: &mut T,
     ) -> RtspClientResult<()> {
         let presentation = self
             .presentation
@@ -822,6 +823,26 @@ impl RtspClientEngine {
             remote_ssrc,
             lineage: RtpReceiveTap::new(committed_idx as u64),
         });
+        if T::ENABLED
+            && let Some(negotiation) = self.rtp_negotiation
+            && let ClientTrackState {
+                descriptor,
+                pipeline: ClientTrackPipeline::Ingest(ingest),
+                lineage,
+                ..
+            } = &mut self.tracks[committed_idx]
+        {
+            tap.on_event(
+                now,
+                lineage.configured(
+                    negotiation,
+                    descriptor.media_index,
+                    descriptor.source,
+                    None,
+                    ingest,
+                ),
+            );
+        }
         Ok(())
     }
 

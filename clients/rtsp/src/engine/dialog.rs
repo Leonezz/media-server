@@ -11,7 +11,10 @@ use crate::{
     errors::{RtspClientError, RtspClientResult},
     sdp::parse_describe_presentation,
 };
-use client_utils::tap::{TapDir, TapEvent, TapSignalingEvent, WireTap};
+use client_utils::{
+    rtp::new_rtp_negotiation,
+    tap::{TapDir, TapEvent, TapSignalingEvent, WireTap},
+};
 use iana_formats::media_types::MIME_APPLICATION_SDP;
 use rtsp_formats::{
     consts::{methods::RtspMethod, status::RtspStatus},
@@ -81,6 +84,7 @@ impl RtspClientEngine {
         now: Instant,
         tap: &mut T,
     ) -> RtspClientResult<()> {
+        self.tap_seq.bind(tap);
         if self.config.send_options {
             self.phase = RtspClientPhase::WaitingOptions;
             let uri = self.target.request_uri.clone();
@@ -121,6 +125,7 @@ impl RtspClientEngine {
                         TapEvent::Signaling(TapSignalingEvent::Sdp {
                             kind: "announce",
                             direction: TapDir::Tx,
+                            negotiation: None,
                             sdp_text: Arc::from(redacted.as_ref()),
                         }),
                     );
@@ -331,6 +336,7 @@ impl RtspClientEngine {
                 let sdp_text = response.body_text()?.ok_or_else(|| {
                     RtspClientError::Protocol("DESCRIBE 200 OK missing SDP body".to_owned())
                 })?;
+                let negotiation = new_rtp_negotiation::<T>();
                 if T::ENABLED {
                     let redacted = redact_sdes_crypto_sdp(sdp_text);
                     tap.on_event(
@@ -338,6 +344,7 @@ impl RtspClientEngine {
                         TapEvent::Signaling(TapSignalingEvent::Sdp {
                             kind: "describe",
                             direction: TapDir::Rx,
+                            negotiation,
                             sdp_text: Arc::from(redacted.as_ref()),
                         }),
                     );
@@ -345,11 +352,12 @@ impl RtspClientEngine {
                 let base_url = extract_content_base(&response, &self.target.request_uri, &uri);
                 let plan = parse_describe_presentation(sdp_text, &base_url)?;
                 self.presentation = Some(plan);
+                self.rtp_negotiation = negotiation;
                 self.begin_track_setup(now, 0, tap)
             }
             RtspClientPhase::WaitingAnnounce => self.begin_track_setup(now, 0, tap),
             RtspClientPhase::WaitingSetup { track_index } => {
-                self.commit_track_setup(now, track_index, &response)?;
+                self.commit_track_setup(now, track_index, &response, tap)?;
                 if self.queue_initial_receiver_report(now, track_index, tap)? {
                     self.phase = RtspClientPhase::WaitingInitialRtcp { track_index };
                     return Ok(());

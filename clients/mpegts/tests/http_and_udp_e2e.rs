@@ -144,6 +144,31 @@ fn video_lineage(tap: &MemoryTap) -> Vec<(Vec<TapUnitId>, Box<TapVideoSource>)> 
 }
 
 #[test]
+fn independent_demuxers_share_the_recorders_ids() {
+    let wire = mux_stream();
+    let mut tap = MemoryTap::new();
+    let mut out = Vec::new();
+    let now = std::time::Instant::now();
+    for _ in 0..2 {
+        let mut engine = MpegTsTapDemuxEngine::new(Default::default());
+        engine.push_bytes(&wire, now, &mut tap, &mut out).unwrap();
+        engine.finish_eof(now, &mut tap, &mut out).unwrap();
+    }
+    assert!(!out.is_empty());
+    assert!(out.iter().enumerate().all(|(i, f)| f.frame_seq == i as u64));
+    let units = tap
+        .snapshot()
+        .into_iter()
+        .filter_map(|(_, e)| match e {
+            TapEvent::TransportUnit { id, .. } => Some(id.0),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(units.len(), wire.len() / TS_PACKET_LEN * 2);
+    assert!(units.iter().copied().eq(0..units.len() as u64));
+}
+
+#[test]
 fn standalone_parameter_pes_survive_config_and_are_consumed_once() {
     use mpegts_formats::stream_type;
     check_standalone(stream_type::AVC, &[SPS], PPS, IDR, NON_IDR);
