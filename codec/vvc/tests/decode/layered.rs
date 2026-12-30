@@ -56,6 +56,8 @@ const AFFINE_INHERITED: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-inherit
 // and 0 below, or +14 throughout. POCs 1 and 2 copy the middle layer.
 const AFFINE_ABOVE: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-above.vvc");
 const AFFINE_PROJECTED: &[u8] = include_bytes!("../vtm-ilrp-chain-affine-projected.vvc");
+const NATIVE_FOUR_PICTURE_MIDDLE: &str =
+    "1bad6913d43a2018649acfb45ea7cb64d4cc1fb66b777715bf5c85a0484f7dba";
 const CHAIN_LOWER: [&str; 2] = [
     "0db981f9b4189d89761da697204be77b29a4fc85cb9936e9f6c7c9ecf83ee25b",
     "f6960ad7f48ae23fb5c7e88ef29d61137f7180043f2c5c4c4467efdbba434e04",
@@ -5249,9 +5251,118 @@ fn mixed_motion_without_tmvp_exports_the_ilrp_marking_to_the_next_colpic() {
 }
 
 #[test]
-fn projected_colpic_exports_the_middle_ilrp_for_a_later_same_layer_lookup() {
-    for (case, hashes) in gpm::SpatialProf::PROJECTED_EXPORT_VTM {
-        let aus = without_suffix_sei(&case.projected_export_chain());
+fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
+    for (case, hashes) in gpm::SpatialProf::DEPENDENT_MERGE_VTM {
+        let aus = without_suffix_sei(&case.dependent_merge_chain(false));
+        let steps = preflight_three_layers(&aus);
+        let refs = &steps[3][2].batch.references[0];
+        let [direct, local] = case.pair(0, 1);
+        let pu = aus[3].pictures().nth(2).unwrap();
+        assert_eq!(pu.picture_header().ph_prof_disabled_flag, Some(true));
+        assert_eq!(
+            pu.slices()[0].collocated_reference(pu.picture_header()),
+            Some((direct, 5))
+        );
+        for list in &steps[3][1].batch.references[0].lists {
+            assert_eq!(
+                list[0].source,
+                VvcReferenceSource::Picture { id: 9, poc: 3 }
+            );
+            assert!(!list[0].scale.unwrap().constraints_active);
+        }
+        let col = refs.lists[direct][5].source;
+        assert_eq!(col, VvcReferenceSource::Picture { id: 10, poc: 3 });
+        assert_eq!(refs.collocated, Some(col));
+        assert_eq!(refs.lists[local][0].source.id(), Some(8));
+        for list in &refs.lists {
+            assert_eq!(list[14].source, col);
+        }
+        assert_eq!(
+            steps[4][2].batch.references[0].collocated,
+            Some(VvcReferenceSource::Picture { id: 11, poc: 3 })
+        );
+        check_resampled_outputs(&aus, hashes, |i, _, top| {
+            if i < 3 {
+                return;
+            }
+            // VTM MotionBuf. At POC 3 the displaced centre is intra
+            // at (24,24) on L0 and inter at (24,8) on L1.
+            assert_eq!(top.at(16, 16).unwrap().motion, InterMotion::Subblock);
+            for y in 0..4 {
+                for x in 0..4 {
+                    let vectors = match (i, case) {
+                        (3, gpm::SpatialProf::L0) => [
+                            direct_vector(3)(20, 0),
+                            direct_vector(2)(-32 - 64 * x, -36 - 64 * y),
+                        ],
+                        (3, gpm::SpatialProf::L1) => [None, direct_vector(3)(16, 0)],
+                        (4, gpm::SpatialProf::L0) => {
+                            [direct_vector(3)(0, 0), direct_vector(4)(0, 0)]
+                        }
+                        (4, gpm::SpatialProf::L1) => [None, direct_vector(4)(16, x + y - 3)],
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(
+                        top.subblock_at(16 + 4 * x as u32, 16 + 4 * y as u32),
+                        Some(vectors)
+                    );
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn a_sole_dependent_colpic_can_use_zero_padding_after_the_last_affine_candidate() {
+    for (case, hash) in gpm::SpatialProf::DEPENDENT_ZERO_VTM {
+        let aus = without_suffix_sei(&case.dependent_zero_chain());
+        check_resampled_outputs(&aus, [NATIVE_FOUR_PICTURE_MIDDLE, hash], |i, _, top| {
+            if i == 3 {
+                let vectors = case.pair(direct_vector(2)(0, 0), direct_vector(3)(0, 0));
+                for y in (16..32).step_by(4) {
+                    for x in (16..32).step_by(4) {
+                        assert_eq!(top.subblock_at(x, y), Some(vectors));
+                    }
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn a_scaled_base_still_projects_sbcol_and_declines_the_native_affine_fallback() {
+    use gpm::SpatialProf;
+    let bad = without_suffix_sei(&SpatialProf::L0.dependent_merge_chain(true));
+    let good = without_suffix_sei(&SpatialProf::L1.dependent_merge_chain(true));
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for au in &bad[..3] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    assert!(matches!(
+        failure(decoder.decode(&bad[3]), Some(2)),
+        DecodeError::Unsupported("inter-layer affine merge requires native 4:2:0 ILRPs")
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&bad[4]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &good {
+        decoder.decode(au).unwrap();
+    }
+    check_resampled_outputs(
+        &good,
+        [
+            gpm::RETAINED_TMVP_HASHES[0],
+            "d9f99dccdf430f1e3df37963255beecf3382fe724014dc76fd3aa2cf7599b473",
+        ],
+        |_, _, _| {},
+    );
+}
+
+#[test]
+fn dependent_colpic_exports_the_middle_ilrp_for_a_later_same_layer_lookup() {
+    for (case, hashes) in gpm::SpatialProf::DEPENDENT_EXPORT_VTM {
+        let aus = without_suffix_sei(&case.dependent_export_chain());
         let steps = preflight_three_layers(&aus);
         let [local, direct] = case.pair(0, 1);
         let middle = &steps[3][1].batch.references[0];
@@ -5790,7 +5901,7 @@ fn a_sole_independent_colpic_supplies_only_the_matching_short_term_list() {
             // The (32, 32) affine AMVP lookup supplies (48, 0).
             // The same vector is unavailable for the long-term request.
             let [dx0, dx1] = case.pair(if enabled { 48 } else { 0 }, 0);
-            let middle = "1bad6913d43a2018649acfb45ea7cb64d4cc1fb66b777715bf5c85a0484f7dba";
+            let middle = NATIVE_FOUR_PICTURE_MIDDLE;
             check_resampled_outputs(&aus, [middle, hash], |i, _, top| {
                 if i == 1 {
                     assert_eq!(

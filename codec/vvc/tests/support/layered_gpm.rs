@@ -563,9 +563,9 @@ impl SpatialProf {
         ]);
     }
 
-    // VTM 24.0, OLS 2. POC 3 projects the middle layer's field.
+    // VTM 24.0, OLS 2. POC 3 uses the middle layer's field.
     // POC 4 uses POC 3 as ColPic on the same list as the STRP.
-    pub const PROJECTED_EXPORT_VTM: [(Self, [&str; 2]); 2] = [
+    pub const DEPENDENT_EXPORT_VTM: [(Self, [&str; 2]); 2] = [
         (
             Self::L0,
             [
@@ -582,13 +582,81 @@ impl SpatialProf {
         ),
     ];
 
-    pub fn projected_export_chain(self) -> Vec<u8> {
+    pub fn dependent_export_chain(self) -> Vec<u8> {
         let mut data = mixed_export_chain(true);
         self.dependent_colpic_header(&mut data[1482..1499]);
         data[1483] |= 0x80; // ph_prof_disabled_flag
         if self == Self::L1 {
             reverse_const4(&mut data);
         }
+        data
+    }
+
+    // VTM 24.0, OLS 2. Select layer 2 at slot 5 on the indicated
+    // list. The same merge index 0 picks Const6 on L0 (missing
+    // centre) and SbCol on L1. POC 4 uses this upper PU as ColPic.
+    pub const DEPENDENT_MERGE_VTM: [(Self, [&str; 2]); 2] = [
+        (
+            Self::L0,
+            [
+                UNSCALED_MIDDLE,
+                "74ee74628b2d720429bbc764a7582095ef6a000ab5d276448fe41ebec9f41e13",
+            ],
+        ),
+        (
+            Self::L1,
+            [
+                UNSCALED_MIDDLE,
+                "3857e5dabf25439c00c146649ddfc31034f1fcae422736557f3215b945c1a93e",
+            ],
+        ),
+    ];
+
+    pub fn dependent_merge_chain(self, scaled_base: bool) -> Vec<u8> {
+        // Change the two 15-entry lists to one STRP and 29 ILRPs
+        // naming layer 2. Keep the weighted CABAC payload intact.
+        let mut current = RepeatedIlrp::DirectSbCol.payload();
+        current.splice(
+            ..41,
+            [
+                0xd4, 0xa0, 0x85, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x04, 0x1d, 0x55, 0x55,
+                0x55, 0x55, 0x55, 0x55, 0x54, 0x78, 0xf4, 0xcd, 0xc0, 0x01, 0x80, 0x02, 0xc2, 0x48,
+                0x0c, 0xcc, 0x0b, 0xac, 0x24, 0x80, 0xcc, 0xc0, 0xbb, 0x00, 0x02, 0x00, 0x01, 0x03,
+                0xec, 0x0c, 0xa8, 0x0e, 0x46, 0xf0,
+            ],
+        );
+        if self == Self::L1 {
+            current[2] = 0x83;
+            current[3..10].fill(0xaa);
+            current[10..12].copy_from_slice(&[0x08, 0x55]);
+            current[20] = 0xf0;
+        }
+        let mut data = mixed_const4_chain(&current, false);
+        if !scaled_base {
+            unscale_base(&mut data);
+        }
+        data
+    }
+
+    // Index 4 with one entry per list selects zero padding at POC 3.
+    pub const DEPENDENT_ZERO_VTM: [(Self, &str); 2] = [
+        (
+            Self::L0,
+            "3ee75494f9d6ce4cf3662b73dc0b1f9cc281faedc93955c44c0f3cea0ec64a4d",
+        ),
+        (
+            Self::L1,
+            "7658702c83741b4919f54c220f8c8ab92e1955051aeba14294afdd12b32afc30",
+        ),
+    ];
+
+    pub fn dependent_zero_chain(self) -> Vec<u8> {
+        let mut data = self.native_mixed_chain(false);
+        let start = data.len() - if self == Self::L0 { 28 } else { 29 };
+        let ph = data[start]; // preserve ph_mvd_l1_zero_flag
+        self.dependent_colpic_header(&mut data[start..start + 17]);
+        data[start] = ph;
+        data[start + 1] |= 0x80; // ph_prof_disabled_flag
         data
     }
 

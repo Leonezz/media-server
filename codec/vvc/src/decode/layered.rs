@@ -362,8 +362,8 @@ pub(super) fn active_with_strp_tails<'a, S, T>(
 // slot zero of each list, one native STRP and one ILRP. Later
 // slots can repeat either source or select another picture. At most
 // one of the two direct layers can require resampling here.
-// The plan checks ColPic's exact source and field. A sole
-// dependent ColPic keeps the separate projection path.
+// The plan checks ColPic's exact source and field before
+// choosing native motion or the single-source projection path.
 // AMVP and weighting use each CU's actual slot (§8.5.6.6.3).
 pub(super) fn mixed_prediction_lists<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
@@ -658,24 +658,31 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // unscaled field with only real long-term references.
                     // The walker checks each selected list's marking during
                     // temporal and subblock candidate derivation.
-                    if (native || resampled || mixed)
+                    let sole = local
+                        && !multiple
+                        && decode.mixed_prediction_lists
+                        && decode.sampling.unshifted()
+                        && super::wraparound_and_prof_disabled(&pu.coded_picture());
+                    if (native || resampled || mixed || sole)
                         && lower.len() == 1
                         && picture.config().picture().tile_count() == 1
                     {
-                        // §§8.3.6 and 8.5.2.12. ColPic's active binding
-                        // must match the same PU and geometry in either
-                        // active prefix, independently of its slot.
+                        // §§8.3.3 and 8.5.2.12. All active slots of a
+                        // mixed prediction's dependent ColPic must name
+                        // one checked base ILRP. With two direct layers
+                        // the consumer must bind that base too. With only
+                        // ColPic, use its own binding and native LT marks.
                         let single = plans[source.index].1.len() == 1;
-                        let shared_base = mixed
+                        let base_ilrp = (mixed || sole)
                             && single
                             && direct_tools(&picture.coded_picture())
                             && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
                             && active().next().is_some_and(|base| {
                                 matches!(base.target, VvcReferenceTarget::InterLayer { .. })
-                                    && refs.lists.iter().any(|list| list.contains(base))
+                                    && (sole || refs.lists.iter().any(|list| list.contains(base)))
                                     && active().all(|r| r == base)
                             });
-                        let unshifted = (!mixed || shared_base)
+                        let unshifted = (!(mixed || sole) || base_ilrp)
                             && plans[source.index].0.sampling.unshifted()
                             && active().all(|r| {
                                 (r.target.long_term()
@@ -683,8 +690,10 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                                     && r.source.id().is_some()
                                     && r.scale.is_some_and(|s| !s.constraints_active)
                             });
+                        // Keep a sole scaled base on the projection path.
+                        let allow_scaled = !sole && (!multiple || resampled || base_ilrp);
                         if unshifted
-                            || ((!multiple || resampled || shared_base)
+                            || (allow_scaled
                                 && single
                                 && resampled_ilrp_field(&picture.coded_picture(), lower))
                         {
@@ -700,8 +709,8 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     if lower.len() != 1 {
                         return Err(DecodeError::Unsupported("multi-slice inter-layer ColPic"));
                     }
-                    // A dependent ColPic with a single direct source
-                    // needs the projection path's own slot correction.
+                    // Remaining dependent fields need the projection
+                    // path's own slot correction.
                     decode.mixed_prediction_lists = false;
                     source.temporal = ColMotion::Projected;
                 }

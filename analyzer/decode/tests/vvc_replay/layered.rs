@@ -1267,11 +1267,38 @@ fn native_mixed_motion_replays_both_sources_after_a_picture_without_tmvp() {
 }
 
 #[test]
-fn projected_colpic_replay_keeps_the_middle_source_distinct_from_the_base() {
-    for (case, [_, hash]) in gpm::SpatialProf::PROJECTED_EXPORT_VTM {
+fn dependent_colpic_replay_attributes_const6_and_sbcol_to_their_actual_layers() {
+    use gpm::SpatialProf;
+    for (case, [_, hash]) in SpatialProf::DEPENDENT_MERGE_VTM {
         let s = open(
-            "projected.vvc",
-            ended(&without_hashes(&case.projected_export_chain())),
+            "merge.vvc",
+            ended(&without_hashes(&case.dependent_merge_chain(false))),
+        );
+        let frames = assemblies(&s).unwrap().frames();
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
+            let mv = |j: usize, poc, x, y| spatial_vector(frames[j].record, poc, 0, x, y);
+            for (p, k) in [(16, 0), (28, 3)] {
+                let vectors = match (i, case) {
+                    (11, SpatialProf::L0) => {
+                        [mv(10, 3, 20, 0), mv(8, 2, -32 - 64 * k, -36 - 64 * k)]
+                    }
+                    (11, SpatialProf::L1) => [None, mv(10, 3, 16, 0)],
+                    (14, SpatialProf::L0) => [mv(11, 3, 0, 0), mv(12, 4, 0, 0)],
+                    (14, SpatialProf::L1) => [None, mv(12, 4, 16, 2 * k - 3)],
+                    _ => return,
+                };
+                assert_eq!(units.subblock_at(p, p).unwrap().vectors, vectors);
+            }
+        });
+    }
+}
+
+#[test]
+fn dependent_colpic_replay_keeps_the_middle_source_distinct_from_the_base() {
+    for (case, [_, hash]) in gpm::SpatialProf::DEPENDENT_EXPORT_VTM {
+        let s = open(
+            "dependent.vvc",
+            ended(&without_hashes(&case.dependent_export_chain())),
         );
         let frames = assemblies(&s).unwrap().frames();
         check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
