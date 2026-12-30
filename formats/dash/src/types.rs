@@ -1321,7 +1321,10 @@ wire_codec::value_table! {
 )]
 pub struct ContentProtection {
     /// URI identifying the content protection scheme (ContentProtection@schemeIdUri).
-    #[wire(values = ContentProtectionScheme)]
+    #[wire(
+        values = ContentProtectionScheme,
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD DescriptorType")
+    )]
     pub scheme_id_uri: String,
     /// Qualifier defined by ContentProtection@schemeIdUri, such as an MP4 scheme type (@value).
     #[wire(domain = Contextual)]
@@ -1360,7 +1363,10 @@ wire_codec::value_table! {
 )]
 pub struct Role {
     /// URI identifying the role scheme (Role@schemeIdUri).
-    #[wire(values = RoleScheme)]
+    #[wire(
+        values = RoleScheme,
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD DescriptorType")
+    )]
     pub scheme_id_uri: String,
     /// Optional role label from the vocabulary selected by Role@schemeIdUri (@value).
     #[wire(domain = Contextual)]
@@ -1471,7 +1477,10 @@ impl InspectValues for EventScheme {
 )]
 pub struct EventStream {
     /// URI identifying the event scheme (EventStream@schemeIdUri).
-    #[wire(values = EventScheme)]
+    #[wire(
+        values = EventScheme,
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD EventStreamType")
+    )]
     pub scheme_id_uri: String,
     /// Optional event qualifier defined by EventStream@schemeIdUri (@value).
     #[wire(domain = Contextual)]
@@ -1503,7 +1512,10 @@ pub struct EventStream {
 )]
 pub struct InbandEventStream {
     /// URI identifying the in-band event scheme (InbandEventStream@schemeIdUri).
-    #[wire(values = EventScheme)]
+    #[wire(
+        values = EventScheme,
+        reference(spec = media_standards::DASH_MPD_XSD_6, role = syntax, clause = "XSD EventStreamType")
+    )]
     pub scheme_id_uri: String,
     /// Optional event qualifier defined by InbandEventStream@schemeIdUri (@value).
     #[wire(domain = Contextual)]

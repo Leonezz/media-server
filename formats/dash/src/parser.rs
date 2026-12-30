@@ -1,6 +1,6 @@
 //! Single-source ISO/IEC 23009-1 MPEG-DASH MPD XML cursor parser backed by `wire_codec::TextCursor`.
 
-use std::collections::BTreeSet;
+use std::{borrow::Cow, collections::BTreeSet};
 
 use wire_codec::{
     FieldSpec, InspectLabel, ScopeTarget, TextCursor, TextInspect,
@@ -347,7 +347,7 @@ fn decode_utc_timing_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "schemeIdUri" => {
-                scheme_id_uri = Some(record_non_empty_attribute(
+                scheme_id_uri = Some(record_scheme_id_uri(
                     c,
                     f.scheme_id_uri,
                     attr,
@@ -571,7 +571,7 @@ fn decode_descriptor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "schemeIdUri" => {
-                scheme_id_uri = Some(record_non_empty_attribute(
+                scheme_id_uri = Some(record_scheme_id_uri(
                     c,
                     f.scheme_id_uri,
                     attr,
@@ -967,7 +967,7 @@ fn decode_content_protection_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "schemeIdUri" => {
-                scheme_id_uri = Some(record_non_empty_attribute(
+                scheme_id_uri = Some(record_scheme_id_uri(
                     c,
                     f.scheme_id_uri,
                     attr,
@@ -1027,7 +1027,7 @@ fn decode_role_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "schemeIdUri" => {
-                scheme_id_uri = Some(record_non_empty_attribute(
+                scheme_id_uri = Some(record_scheme_id_uri(
                     c,
                     f.scheme_id_uri,
                     attr,
@@ -1064,7 +1064,7 @@ fn decode_inband_event_stream_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "schemeIdUri" => {
-                scheme_id_uri = Some(record_non_empty_attribute(
+                scheme_id_uri = Some(record_scheme_id_uri(
                     c,
                     f.scheme_id_uri,
                     attr,
@@ -1104,7 +1104,7 @@ fn decode_event_stream_cursor<'a, C: TextCursor<'a>>(
     for attr in &tag.attrs {
         match attr.name {
             "schemeIdUri" => {
-                scheme_id_uri = Some(record_non_empty_attribute(
+                scheme_id_uri = Some(record_scheme_id_uri(
                     c,
                     f.scheme_id_uri,
                     attr,
@@ -1736,15 +1736,58 @@ fn record_non_empty_attribute<'a, C: TextCursor<'a>>(
     attr: &Attribute<'a>,
     name: &'static str,
 ) -> DashFormatResult<String> {
-    c.try_map_token(field, attr.raw, &attr.value, |token| {
-        if token.trim().is_empty() {
+    record_non_empty_token(c, field, attr, name, &attr.value)
+}
+
+fn record_scheme_id_uri<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    attr: &Attribute<'a>,
+    name: &'static str,
+) -> DashFormatResult<String> {
+    // DescriptorType and EventStreamType use xs:anyURI. Collapse XML whitespace
+    // after expanding references only for the lookup token. The MPD model and
+    // writer retain the XML-decoded spelling, including any referenced tabs.
+    let token = if C::TRACING {
+        collapse_uri_whitespace(&attr.value)
+    } else {
+        Cow::Borrowed(attr.value.as_ref())
+    };
+    record_non_empty_token(c, field, attr, name, &token)
+}
+
+fn collapse_uri_whitespace(value: &str) -> Cow<'_, str> {
+    const SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+    let trimmed = value.trim_matches(SPACE);
+    if !trimmed.contains(SPACE) {
+        return Cow::Borrowed(trimmed);
+    }
+    let mut collapsed = String::with_capacity(trimmed.len());
+    for part in trimmed.split(SPACE).filter(|part| !part.is_empty()) {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(part);
+    }
+    Cow::Owned(collapsed)
+}
+
+fn record_non_empty_token<'a, C: TextCursor<'a>>(
+    c: &mut C,
+    field: FieldSpec,
+    attr: &Attribute<'a>,
+    name: &'static str,
+    token: &str,
+) -> DashFormatResult<String> {
+    c.try_map_token(field, attr.raw, token, |_| {
+        if attr.value.trim().is_empty() {
             return Err(DashFormatError::InvalidAttribute {
                 name,
                 detail: "attribute must not be empty",
                 byte_offset: None,
             });
         }
-        Ok(token.to_owned())
+        Ok(attr.value.as_ref().to_owned())
     })
     .map_err(|e| e.at_byte(c.byte_offset_of(attr.raw)))
 }

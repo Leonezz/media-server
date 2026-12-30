@@ -1169,17 +1169,91 @@ fn content_type_assignments_use_xml_tokens_even_for_extension_variants() {
 }
 
 #[test]
+fn scheme_uri_lookup_collapses_xml_whitespace_without_rewriting_descriptor_strings() {
+    use wire_codec::{BitHit, SyntaxValue};
+
+    let xml = r#"<MPD profiles="中文" minBufferTime="PT1S"><Period><AdaptationSet>
+      <Role schemeIdUri=" urn:mpeg:dash:role:2011 " value=" main&#x9; "/>
+      <Role schemeIdUri="&#x9;urn:mpeg:dash:r&#111;le:2011&#xA;"/>
+      <Role schemeIdUri="&#xD;urn:example:&#x9;  &#xA;role "/>
+      <Role schemeIdUri="&#xA0;urn:mpeg:dash:role:2011"/>
+    </AdaptationSet></Period></MPD>"#;
+    let parsed = parse_mpd(xml).unwrap();
+    let report = Mpd::inspect_text(xml);
+    assert_eq!(report.parsed.unwrap(), parsed);
+    assert_eq!(Mpd::decode_exact(xml.as_bytes()).unwrap(), parsed);
+    assert_eq!(parse_mpd(&parsed.try_to_xml().unwrap()).unwrap(), parsed);
+    let roles = &parsed.periods[0].adaptation_sets[0].roles;
+    let field = |i, name| {
+        report
+            .tree
+            .find_by_path(&format!("period[0].adaptation_sets[0].roles[{i}].{name}"))
+            .unwrap()
+    };
+    const ROLE: &str = "urn:mpeg:dash:role:2011";
+    for (i, raw, decoded, token, registered) in [
+        (
+            0,
+            " urn:mpeg:dash:role:2011 ",
+            " urn:mpeg:dash:role:2011 ",
+            ROLE,
+            true,
+        ),
+        (
+            1,
+            "&#x9;urn:mpeg:dash:r&#111;le:2011&#xA;",
+            "\turn:mpeg:dash:role:2011\n",
+            ROLE,
+            true,
+        ),
+        (
+            2,
+            "&#xD;urn:example:&#x9;  &#xA;role ",
+            "\rurn:example:\t  \nrole ",
+            "urn:example: role",
+            false,
+        ),
+        (
+            3,
+            "&#xA0;urn:mpeg:dash:role:2011",
+            "\u{a0}urn:mpeg:dash:role:2011",
+            "\u{a0}urn:mpeg:dash:role:2011",
+            false,
+        ),
+    ] {
+        assert_eq!(roles[i].scheme_id_uri, decoded);
+        let node = field(i, "scheme_id_uri");
+        assert_eq!(&xml[node.span.byte_range()], raw);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        assert_eq!(node.value, SyntaxValue::Text(token.into()));
+        assert_eq!(
+            node.value_info().map(|v| v.key),
+            registered.then_some(ValueKey::Text(ROLE))
+        );
+    }
+    let value = field(0, "value");
+    assert_eq!(roles[0].value.as_deref(), Some(" main\t "));
+    assert_eq!(value.value, SyntaxValue::Text(" main\t ".into()));
+    assert_eq!(&xml[value.span.byte_range()], " main&#x9; ");
+}
+
+#[test]
 fn descriptor_and_mime_lookups_preserve_source_bytes_and_scheme_context() {
+    use wire_codec::RefRole;
+
     let xml = r#"<MPD profiles="p" minBufferTime="PT1S">
-      <UTCTiming schemeIdUri="urn:mpeg:dash:utc:d&#105;rect:2014" value="2026-12-24T00:00:00Z"/>
+      <UTCTiming schemeIdUri="&#xA;urn:mpeg:dash:utc:d&#105;rect:2014 " value="2026-12-24T00:00:00Z"/>
       <Period>
-        <EventStream schemeIdUri="urn:mpeg:dash:event:callback:2015"/>
+        <EventStream schemeIdUri=" urn:mpeg:dash:event:callback:2015&#x9;"/>
         <AdaptationSet id="7" mimeType="audio&#47;mp4">
-          <ContentProtection schemeIdUri="urn:mpeg:dash:mp4protection:2011" value="cenc"/>
+          <ContentProtection schemeIdUri=" urn:mpeg:dash:mp4protection:2011 " value="cenc"/>
           <Role schemeIdUri="urn:mpeg:dash:role:2011" value="main"/>
           <Role schemeIdUri="urn:test:extension" value="main"/>
-          <AudioChannelConfiguration schemeIdUri="urn:mpeg:mpegB:cicp:ChannelConfiguration" value="6"/>
-          <InbandEventStream schemeIdUri="urn:mpeg:dash:event:2012"/>
+          <AudioChannelConfiguration schemeIdUri="&#x9;urn:mpeg:mpegB:cicp:ChannelConfiguration " value="6"/>
+          <InbandEventStream schemeIdUri=" urn:mpeg:dash:event:2012&#xA;"/>
           <Representation id="a" bandwidth="1" mimeType="application/x-new"/>
         </AdaptationSet>
       </Period>
@@ -1196,16 +1270,19 @@ fn descriptor_and_mime_lookups_preserve_source_bytes_and_scheme_context() {
     let utc = node("utc_timing[0].scheme_id_uri");
     assert_eq!(
         &xml[utc.span.byte_range()],
-        "urn:mpeg:dash:utc:d&#105;rect:2014"
+        "&#xA;urn:mpeg:dash:utc:d&#105;rect:2014 "
     );
     assert_eq!(&xml[field("mime_type").span.byte_range()], "audio&#47;mp4");
+    assert_eq!(
+        field("mime_type").value_info().unwrap().key,
+        ValueKey::Text("audio/mp4")
+    );
     for (item, key) in [
         (utc, "urn:mpeg:dash:utc:direct:2014"),
         (
             node("period[0].event_streams[0].scheme_id_uri"),
             "urn:mpeg:dash:event:callback:2015",
         ),
-        (field("mime_type"), "audio/mp4"),
         (
             field("content_protections[0].scheme_id_uri"),
             "urn:mpeg:dash:mp4protection:2011",
@@ -1221,6 +1298,11 @@ fn descriptor_and_mime_lookups_preserve_source_bytes_and_scheme_context() {
         ),
     ] {
         assert_eq!(item.value_info().unwrap().key, ValueKey::Text(key));
+        assert!(item.semantics().refs().any(|r| {
+            r.spec == &media_standards::DASH_MPD_XSD_6
+                && r.role == RefRole::Syntax
+                && matches!(r.clause, Some("XSD DescriptorType" | "XSD EventStreamType"))
+        }));
     }
     assert_eq!(
         field("id").desc.semantics.domain,
@@ -1600,6 +1682,10 @@ fn empty_or_whitespace_required_attributes_rejected_symmetrically_across_plain_a
         (
             r#"<MPD profiles="p" minBufferTime="PT1S"><UTCTiming schemeIdUri="  "/></MPD>"#,
             "UTCTiming@schemeIdUri",
+        ),
+        (
+            r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Role schemeIdUri="&#x9; &#xA;"/></AdaptationSet></Period></MPD>"#,
+            "Role@schemeIdUri",
         ),
         (
             r#"<MPD profiles="p" minBufferTime="PT1S"><Period><AdaptationSet><Representation id="" bandwidth="100"/></AdaptationSet></Period></MPD>"#,
