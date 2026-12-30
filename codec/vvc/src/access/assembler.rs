@@ -55,6 +55,12 @@ pub struct VvcSuffixHistory {
 }
 
 impl VvcSuffixHistory {
+    /// Start tracing the emitted stream with the suffix APS already
+    /// delivered before the first NAL HRD schedule.
+    pub fn seed_assembler(&self) -> VvcCodecResult<VvcAccessUnitAssembler> {
+        VvcAccessUnitAssembler::try_with_parameter_sets(self.sets.as_deref().unwrap_or_default())
+    }
+
     pub fn retained_heap_bytes(&self) -> usize {
         self.sets.as_deref().map_or(0, |sets| {
             2 * size_of::<usize>() + size_of_val(sets) + sets.iter().map(nal_bytes).sum::<usize>()

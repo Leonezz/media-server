@@ -54,6 +54,113 @@ impl VvcOperatingPoint {
     }
 }
 
+/// In-band signalling needed by a single-layer receiver without the source's
+/// external selection. Keep a separate history for each output bitstream.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VvcOpiHistory {
+    selected: Option<VvcOperatingPoint>,
+    policy: OpiPolicy,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum OpiPolicy {
+    #[default]
+    Start,
+    Preserve,
+    Complete {
+        synthesized: bool,
+    },
+}
+
+impl VvcOpiHistory {
+    /// §§7.4.3.2 and 8.1.1. Return an OPI to insert or replace when the
+    /// transmitted fields would select a different point at a CVS boundary.
+    /// A later CRA or GDR does not by itself start a CVS. Repeated OPIs
+    /// must receive the same edit as the first one, including extensions.
+    pub fn advance<T>(
+        &mut self,
+        unit: &super::VvcAccessUnit<T>,
+    ) -> VvcCodecResult<Option<VvcNalUnit>> {
+        let first = matches!(self.policy, OpiPolicy::Start)
+            || unit.random_access() == crate::VvcRandomAccess::Idr;
+        let point = unit.operating_point();
+        let explicit = opi_unit(unit.units()).and_then(|(nal, _)| match nal.syntax() {
+            VvcSyntax::Opi(opi) => Some((nal, opi)),
+            _ => None,
+        });
+        let policy = if !first {
+            self.policy
+        } else if !unit.is_decoding_refresh() {
+            OpiPolicy::Preserve
+        } else {
+            let ols = explicit.and_then(|(_, opi)| opi.opi_ols_idx);
+            let htid = explicit.and_then(|(_, opi)| opi.opi_htid_plus1);
+            if ols.is_some_and(|i| i != u32::from(point.ols_index()))
+                || htid.is_some_and(|h| h != point.htid_plus1())
+            {
+                return Err(VvcCodecError::picture(
+                    "OPI conflicts with output operating point",
+                ));
+            }
+            let cfg = unit.config();
+            let need_ols = ols.is_none()
+                && (point.ols_index() != cfg.operating_points().default_index()
+                    || self
+                        .selected
+                        .is_some_and(|p| p.ols_index() != point.ols_index()));
+            let need_htid = htid.is_none()
+                && (point.htid_plus1() != cfg.independent_ols_max_tid(point.ols_index())? + 1
+                    || self
+                        .selected
+                        .is_some_and(|p| p.htid_plus1() != point.htid_plus1()));
+            if need_ols || need_htid {
+                OpiPolicy::Complete {
+                    synthesized: explicit.is_none(),
+                }
+            } else {
+                OpiPolicy::Preserve
+            }
+        };
+        let replacement = if let OpiPolicy::Complete { synthesized } = policy
+            && (first || explicit.is_some())
+        {
+            // A first, late OPI cannot change an OPI already sent. Its
+            // extension was unavailable at the start of the CVS.
+            if synthesized
+                && let Some((_, opi)) = explicit
+                && (opi.opi_extension_flag
+                    || opi
+                        .opi_ols_idx
+                        .is_some_and(|i| i != u32::from(point.ols_index()))
+                    || opi.opi_htid_plus1.is_some_and(|h| h != point.htid_plus1()))
+            {
+                return Err(VvcCodecError::picture(
+                    "late OPI conflicts with the transmitted OPI",
+                ));
+            }
+            let (header, extension) = explicit.map_or(
+                (crate::VvcNaluHeader::new(VvcNaluType::OpiNut), None),
+                |(nal, opi)| (nal.header(), opi.opi_extension_flag.then_some(nal)),
+            );
+            Some(point.encode_opi(header, extension)?)
+        } else {
+            None
+        };
+        self.selected = Some(point);
+        self.policy = if unit.units().last().is_some_and(|(n, _)| {
+            matches!(
+                n.header().nal_unit_type,
+                VvcNaluType::EosNut | VvcNaluType::EobNut
+            )
+        }) {
+            OpiPolicy::Start
+        } else {
+            policy
+        };
+        Ok(replacement)
+    }
+}
+
 impl VvcVideoParameters {
     pub(super) fn common_picture_timing(&self) -> bool {
         self.general_timing_hrd
@@ -274,7 +381,7 @@ impl ExternalSelection {
 #[derive(Clone, Default)]
 pub(super) struct OperatingState {
     pub(super) external: ExternalSelection,
-    selected: Option<VvcOperatingPoint>,
+    pub(super) selected: Option<VvcOperatingPoint>,
     info: OperatingInfo,
 }
 

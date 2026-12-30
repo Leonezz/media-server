@@ -26,7 +26,7 @@ mod constraints;
 pub use config::VvcConfig;
 mod operating_point;
 pub(crate) use operating_point::MAX_OLS_INDEX;
-pub use operating_point::VvcOperatingPoint;
+pub use operating_point::{VvcOperatingPoint, VvcOpiHistory};
 mod layers;
 pub use layers::VvcDirectReference;
 mod extraction;

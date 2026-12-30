@@ -1762,6 +1762,161 @@ fn check_nal_hrd_egress(index: usize, segment: bool) {
 }
 
 #[test]
+fn nal_hrd_keeps_a_previously_transmitted_suffix_aps() {
+    use codec_vvc::{VvcNalUnit, VvcNaluHeader};
+    let mut nals = access_units(VTM).remove(0).into_nals();
+    let mut first = nals.clone();
+    let suffix = VvcNalUnit::try_new(
+        VvcNaluHeader::new(VvcNaluType::SuffixApsNut),
+        nals.remove(3).payload().clone(),
+    )
+    .unwrap();
+    first.push(suffix.clone());
+    let first = VvcAccessUnit::try_new(None, first).unwrap();
+    set_vtm_hrd(&mut nals, &[0x83, 0x4e, 0, 0x20, 0, 0, 0x20, 0, 0x10]);
+    let second = VvcAccessUnit::try_new(Some(first.config_after_picture().unwrap()), nals).unwrap();
+    assert!(second.required_suffix_aps().next().is_some());
+    for layout in [Some(plan(&[(BASE, 0, 0)])), None] {
+        let mut mux = MpegTsMuxPlan::try_new(config(), layout).unwrap().muxer();
+        let mut out = BytesMut::new();
+        mux.push_frame(&video(&first, 0, 0), &mut out).unwrap();
+        mux.push_frame(&announce(&second), &mut out).unwrap();
+        mux.push_frame(&video(&second, 3000, 3000), &mut out)
+            .unwrap();
+        assert!(picture(demux(&out).last().unwrap()).references_aps(&suffix));
+    }
+}
+
+#[test]
+fn nal_hrd_transmits_the_external_sublayer_used_by_the_pes_clock() {
+    #[path = "../../../codec/vvc/tests/support/hrd.rs"]
+    mod hrd;
+    // VTM 24.0: remove the T2 OPI and make the selection externally.
+    // Reading the default T4 PT instead would give DTS 1 instead of 16,
+    // 8 or 4, and a four-tick output delay instead of eight for T1/T2.
+    let stream = access_units(Bytes::from(hrd::corrected_t2().to_vec()));
+    for partial in [None, Some(0xa8), Some(0xbb)] {
+        for (tid, step, lead) in [(0, 16, 4), (1, 8, 8), (2, 4, 8)] {
+            let mut asm = VvcAccessUnitAssembler::default()
+                .with_operating_limits(None, Some(tid))
+                .unwrap();
+            let units: Vec<_> = stream
+                .iter()
+                .filter(|au| au.temporal_id() <= tid)
+                .take(2)
+                .map(|src| {
+                    for (nal, ()) in src.units() {
+                        if nal.header().nal_unit_type != VvcNaluType::OpiNut {
+                            assert!(asm.push(nal.clone(), ()).unwrap().is_none());
+                        } else if let Some(payload) = partial {
+                            // OLS 0 only. 0xbb appends the extension bits 101.
+                            let opi = codec_vvc::VvcNalUnit::decode_exact(&[0, 0x61, payload][..])
+                                .unwrap();
+                            assert!(asm.push(opi, ()).unwrap().is_none());
+                        }
+                    }
+                    asm.finish_access_unit().unwrap().unwrap()
+                })
+                .collect();
+            assert!(
+                units[0]
+                    .config()
+                    .general_timing_hrd()
+                    .unwrap()
+                    .general_nal_hrd_params_present_flag
+            );
+            for layout in [None, Some(plan(&[(BASE, 0, tid)]))] {
+                let mut mux = MpegTsMuxPlan::try_new(config(), layout).unwrap().muxer();
+                let mut out = BytesMut::new();
+                mux.push_frame(&video(&units[0], lead * 3000, 0), &mut out)
+                    .unwrap();
+                let before = out.clone();
+                let pts = (16 + lead) * 3000;
+                assert!(
+                    mux.push_frame(&video(&units[1], pts, 3000), &mut out)
+                        .is_err()
+                );
+                assert_eq!(out, before);
+                mux.push_frame(&video(&units[1], pts, step * 3000), &mut out)
+                    .unwrap();
+                let decoded = demux(&out);
+                let pictures = decoded
+                    .iter()
+                    .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+                    .map(picture)
+                    .collect::<Vec<_>>();
+                assert_eq!(pictures.len(), units.len());
+                let opi = pictures[0]
+                    .units()
+                    .iter()
+                    .filter(|(n, ())| n.header().nal_unit_type == VvcNaluType::OpiNut)
+                    .map(|(n, ())| n)
+                    .collect::<Vec<_>>();
+                assert_eq!(opi.len(), 1);
+                if partial == Some(0xbb) {
+                    assert_eq!(opi[0].payload().as_ref(), &[0xe3 | ((tid + 1) << 2), 0x60]);
+                }
+                for (received, source) in pictures.into_iter().zip(&units) {
+                    assert_eq!(received.operating_point().highest_tid(), tid);
+                    assert_eq!(received.config(), source.config());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_later_cra_does_not_replace_the_first_aus_partial_opi() {
+    use codec_vvc::VvcNalUnit;
+    // OLS absent, Htid 3, with and without future extension bits.
+    for payload in [0x62, 0x67] {
+        let opi = VvcNalUnit::decode_exact(&[0, 0x61, payload][..]).unwrap();
+        let mut asm = VvcAccessUnitAssembler::default();
+        let mut mux =
+            MpegTsMuxer::new_with_vvc_temporal_plan(config(), plan(&[(BASE, 0, 3)])).unwrap();
+        let mut out = BytesMut::new();
+        let mut count = 0;
+        for (i, unit) in access_units(CRA).into_iter().take(17).enumerate() {
+            if unit.temporal_id() > 3 {
+                continue;
+            }
+            let mut nals = unit.into_nals();
+            if i == 0 {
+                let start = usize::from(nals[0].header().nal_unit_type == VvcNaluType::AudNut);
+                nals.insert(start, opi.clone());
+            }
+            for n in nals {
+                assert!(asm.push(n, ()).unwrap().is_none());
+            }
+            let pic = asm.finish_access_unit().unwrap().unwrap();
+            let t = (i as u64) * 3000;
+            assert_eq!(pic.operating_point().highest_tid(), 3);
+            mux.push_frame(&video(&pic, t, t), &mut out).unwrap();
+            count += 1;
+        }
+        let frames = demux(&out);
+        let pictures = frames
+            .iter()
+            .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+            .map(picture)
+            .collect::<Vec<_>>();
+        assert_eq!(pictures.len(), count);
+        assert_eq!(
+            pictures.last().unwrap().random_access(),
+            codec_vvc::VvcRandomAccess::Cra
+        );
+        for au in pictures {
+            assert_eq!(au.operating_point().highest_tid(), 3);
+            assert!(
+                au.units()
+                    .iter()
+                    .all(|(n, ())| n.header().nal_unit_type != VvcNaluType::OpiNut || n == &opi)
+            );
+        }
+    }
+}
+
+#[test]
 fn nal_hrd_binds_the_first_au_to_the_emitted_annex_b_bytes() {
     check_nal_hrd_egress(0, false);
 }
@@ -1782,22 +1937,25 @@ fn vtm_nal_hrd_rate_and_cpb_are_checked_before_delivery() {
     check_hrd(MpegTsMuxer::new_with_vvc_temporal_plan(config(), plan(&[(BASE, 0, 0)])).unwrap());
 }
 
-fn check_hrd(mut mux: MpegTsMuxer) {
+fn set_vtm_hrd(nals: &mut [codec_vvc::VvcNalUnit], schedule: &[u8]) {
     use codec_vvc::VvcNalUnit;
     use wire_codec::ebsp::{rbsp_vec_to_ebsp_bytes, unescape_ebsp_to_rbsp};
+    // VTM SPS timing-present flag at NAL bit 895. Fixed 30 Hz,
+    // NAL only, one AU schedule, rate/size scales 3 and 4.
+    let mut rbsp = unescape_ebsp_to_rbsp(nals[1].payload()).into_owned();
+    assert_eq!(rbsp.split_off(109), [0x88, 0x10]);
+    rbsp.push(0x89);
+    rbsp.extend(1_u32.to_be_bytes());
+    rbsp.extend(30_u32.to_be_bytes());
+    rbsp.extend_from_slice(schedule);
+    nals[1] = VvcNalUnit::try_new(nals[1].header(), rbsp_vec_to_ebsp_bytes(rbsp)).unwrap();
+}
 
+fn check_hrd(mut mux: MpegTsMuxer) {
     let units = access_units(VTM);
     let with_hrd = |schedule: &[u8]| {
         let mut nals = units[0].clone().into_nals();
-        // VTM SPS timing-present flag at NAL bit 895. Fixed 30 Hz,
-        // NAL only, one AU schedule, rate/size scales 3 and 4.
-        let mut rbsp = unescape_ebsp_to_rbsp(nals[1].payload()).into_owned();
-        assert_eq!(rbsp.split_off(109), [0x88, 0x10]);
-        rbsp.push(0x89);
-        rbsp.extend(1_u32.to_be_bytes());
-        rbsp.extend(30_u32.to_be_bytes());
-        rbsp.extend_from_slice(schedule);
-        nals[1] = VvcNalUnit::try_new(nals[1].header(), rbsp_vec_to_ebsp_bytes(rbsp)).unwrap();
+        set_vtm_hrd(&mut nals, schedule);
         VvcAccessUnit::try_new(None, nals)
     };
     let mut out = BytesMut::new();

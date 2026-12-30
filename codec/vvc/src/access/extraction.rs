@@ -682,7 +682,8 @@ impl VvcNalRewrite {
                     || opi.opi_htid_plus1 != Some(self.target.htid_plus1()) =>
             {
                 (
-                    self.rewrite_opi(&nal, opi.opi_extension_flag)?,
+                    self.target
+                        .encode_opi(nal.header(), opi.opi_extension_flag.then_some(&nal))?,
                     VvcExtractionSource::Rewritten(source),
                 )
             }
@@ -721,15 +722,21 @@ impl VvcNalRewrite {
         };
         Ok(Some(output))
     }
+}
 
-    fn rewrite_opi(&self, nal: &VvcNalUnit, extension: bool) -> VvcCodecResult<VvcNalUnit> {
+impl VvcOperatingPoint {
+    pub(super) fn encode_opi(
+        self,
+        header: VvcNaluHeader,
+        extension: Option<&VvcNalUnit>,
+    ) -> VvcCodecResult<VvcNalUnit> {
         let mut writer = MsbBitWriter::new();
         writer.write_bit(true);
         writer.write_bit(true);
-        writer.write_ue(self.target.ols_index().into())?;
-        writer.write_bits(3, self.target.htid_plus1().into())?;
-        writer.write_bit(extension);
-        if extension {
+        writer.write_ue(self.ols_index().into())?;
+        writer.write_bits(3, self.htid_plus1().into())?;
+        writer.write_bit(extension.is_some());
+        if let Some(nal) = extension {
             // Preserve future opi_extension_data_flag bits, then regenerate
             // alignment and EPBs at their new physical positions.
             let mut source = OwnedRbspBitReader::new(nal.payload().as_ref());
@@ -744,6 +751,6 @@ impl VvcNalRewrite {
             }
         }
         writer.write_rbsp_trailing_bits();
-        VvcNalUnit::try_new(nal.header(), writer.into_ebsp_bytes())
+        VvcNalUnit::try_new(header, writer.into_ebsp_bytes())
     }
 }

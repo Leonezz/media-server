@@ -857,6 +857,7 @@ impl MpegTsMuxer {
             unit,
             self.config.video_pid,
             self.vvc_temporal.as_ref(),
+            &sent_suffix_aps,
             !matches!(self.video, Some(VideoTrackState::Vvc { .. })),
         )?;
         if !sent_suffix_aps.advance(unit) {
@@ -865,7 +866,7 @@ impl MpegTsMuxer {
                 reason: "VVC picture needs a suffix APS from a preceding picture",
             });
         }
-        let prepared = prepare_vvc_au(unit, previous, pid)?;
+        let prepared = prepare_vvc_au(unit, previous, &mut self.vvc_clock.opi, pid)?;
         let next = unit
             .config_after_picture()
             .ctx(MpegTsAdapterError::EncodeVideoAccessUnit, |e| {
@@ -1238,6 +1239,7 @@ impl MpegTsMuxer {
 fn prepare_vvc_au(
     unit: &VvcAccessUnit,
     previous: Option<&VvcConfig>,
+    opi_history: &mut codec_vvc::access::VvcOpiHistory,
     pid: u16,
 ) -> MpegTsAdapterResult<Option<VideoFrameUnit>> {
     use VvcNaluType::{AudNut, DciNut, OpiNut, PpsNut, PrefixApsNut, SpsNut, SuffixApsNut, VpsNut};
@@ -1265,10 +1267,18 @@ fn prepare_vvc_au(
                 && !units.iter().any(|(n, ())| n == *set)
         })
         .collect();
-    if has_aud && missing.is_empty() {
+    let opi = opi_history
+        .advance(unit)
+        .map_err(|_| MpegTsAdapterError::UnsupportedVvc {
+            pid,
+            reason: "cannot signal the selected VVC operating point",
+        })?;
+    if has_aud && missing.is_empty() && opi.is_none() {
         return Ok(None);
     }
-    let mut nals = Vec::with_capacity(units.len() + missing.len() + usize::from(!has_aud));
+    let mut nals = Vec::with_capacity(
+        units.len() + missing.len() + usize::from(!has_aud) + usize::from(opi.is_some()),
+    );
     if !has_aud {
         nals.push(
             unit.make_aud()
@@ -1278,6 +1288,16 @@ fn prepare_vvc_au(
         );
     }
     nals.extend(units.iter().map(|(nal, ())| nal.clone()));
+    if let Some(opi) = opi {
+        if let Some(existing) = nals
+            .iter_mut()
+            .find(|n| !n.must_discard() && n.header().nal_unit_type == OpiNut)
+        {
+            *existing = opi;
+        } else {
+            nals.insert(1, opi); // The AUD is always first in a VVC PES.
+        }
+    }
     for set in missing {
         let kind = set.header().nal_unit_type;
         let index = nals

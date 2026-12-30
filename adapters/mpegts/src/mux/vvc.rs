@@ -7,7 +7,7 @@ use bytes::{Bytes, BytesMut};
 use codec_vvc::{
     VvcAccessUnit, VvcAccessUnitAssembler, VvcAnnexBUnit, VvcConfig, VvcDci, VvcLayerId,
     VvcNaluType, VvcProfileTierLevel, VvcSyntax,
-    access::{VvcHrdInput, VvcNalHrdLimits, VvcTypeIIBytes},
+    access::{VvcHrdInput, VvcNalHrdLimits, VvcOpiHistory, VvcSuffixHistory, VvcTypeIIBytes},
 };
 use mpeg2_formats::{HALF_MODULO_33, nonnegative_ticks_to_ns, signed_mod33_diff};
 use mpegts_formats::{
@@ -58,6 +58,7 @@ pub(super) struct VvcClock {
     interval: i128,
     last_dts: Option<(u64, Timestamp33, i128)>,
     pes_clock: crate::clock::VvcPesClock,
+    pub(super) opi: VvcOpiHistory,
     // The full, continuous representation on which the PES clock runs.
     // Share the highest temporal assembler until a cold segment starts.
     continuous: Option<Arc<VvcAccessUnitAssembler>>,
@@ -646,6 +647,7 @@ impl VvcClock {
             interval: clock_interval(interval_ns),
             last_dts: None,
             pes_clock: Default::default(),
+            opi: Default::default(),
             continuous: None,
             anchor: ClockAnchor::Initial,
             tail_deadline: None,
@@ -734,6 +736,7 @@ impl VvcClock {
         unit: &VvcAccessUnit,
         base: Pid,
         temporal: Option<&TemporalMux>,
+        history: &VvcSuffixHistory,
         newly_bound: bool,
     ) -> Result<()> {
         let tid = unit
@@ -743,7 +746,22 @@ impl VvcClock {
         if newly_bound || (temporal.is_none() && self.pids[0].highest_tid != tid) {
             self.configure(unit.config(), base, temporal, Some(tid))?;
         }
+        if temporal.is_none() && self.continuous.is_none() && Self::nal_hrd(unit) {
+            let seed = history
+                .seed_assembler()
+                .ctx(Error::EncodeVideoAccessUnit, |e| {
+                    frame!("mpegts.mux.vvc.suffix_seed", pid = base.get())
+                        .with_reason(e.diagnostic())
+                })?;
+            self.continuous = Some(Arc::new(seed));
+        }
         Ok(())
+    }
+
+    fn nal_hrd(unit: &VvcAccessUnit) -> bool {
+        unit.config()
+            .general_timing_hrd()
+            .is_some_and(|h| h.general_nal_hrd_params_present_flag)
     }
 
     pub(super) fn bind_output(
@@ -754,11 +772,14 @@ impl VvcClock {
         emitted: &VvcAccessUnit,
         bytes: &[u8],
     ) -> Result<Option<VvcAccessUnit>> {
-        let nal_hrd = original
-            .config()
-            .general_timing_hrd()
-            .is_some_and(|h| h.general_nal_hrd_params_present_flag);
-        let mut annex_b = nal_hrd.then_some(bytes);
+        if !Self::nal_hrd(original) {
+            if let Some(plan) = temporal {
+                plan.check_representations(index, emitted, None)?;
+            }
+            self.continuous = None;
+            return Ok(None);
+        }
+        let mut annex_b = Some(bytes);
         if let Some(plan) = temporal {
             if plan.highest_tid() != original.operating_point().highest_tid() {
                 annex_b = None;
@@ -771,14 +792,10 @@ impl VvcClock {
                 .as_ref()
                 .is_none_or(|a| Arc::ptr_eq(a, plan.highest()));
             let bound = plan.check_representations(index, emitted, annex_b.filter(|_| shared))?;
-            if nal_hrd && shared {
+            if shared {
                 self.continuous = Some(plan.highest().clone());
                 return Ok(Some(bound));
             }
-        }
-        if !nal_hrd {
-            self.continuous = None;
-            return Ok(None);
         }
         let pid = self.pids[index].pid;
         let target = self.pids.last().expect("bound VVC clock").pid;
@@ -864,6 +881,7 @@ impl VvcClock {
             self.pending = None;
             self.last_dts = None;
             self.pes_clock = Default::default();
+            self.opi = Default::default();
             self.continuous = None;
             self.audio = None;
             self.audio_free = None;
