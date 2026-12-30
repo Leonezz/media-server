@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use super::{
-    ChannelState, Division, FrameContext, FrameEnd, FrameLayout, LpcFilter, Model, Previous,
-    SbrHistory, Side, Slot, UsacConfig, UsacFrame,
+    ChannelState, Division, FrameContext, FrameEnd, FrameLayout, LpcFilter, Model, MpsHistory,
+    Previous, SbrHistory, Side, Slot, UsacConfig, UsacFrame,
 };
 use crate::usac_frame::spectral::CarriedModel;
 
@@ -24,6 +24,7 @@ pub(super) struct SavedSlot {
     first: ChannelState<CarriedModel, Box<LpcFilter>>,
     second: ChannelState<CarriedModel, Box<LpcFilter>>,
     pub(super) sbr: Option<Box<SbrHistory>>,
+    pub(super) mps: Option<Box<MpsHistory>>,
 }
 
 impl<M, L> ChannelState<M, L> {
@@ -101,6 +102,7 @@ impl UsacFrame {
                     first: save(Side::First),
                     second: save(Side::Second),
                     sbr: ctx.sbr(index).map(Box::new),
+                    mps: ctx.mps(index).map(Box::new),
                 }
             })
             .collect();

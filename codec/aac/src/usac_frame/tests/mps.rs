@@ -55,6 +55,30 @@ fn huffman_data_uses_the_cld_and_icc_alphabets_at_the_exact_sbr_boundary() {
     assert_eq!(v.paired.pairs.len(), 13);
     assert_eq!(v.paired.pairs[0].deltas(), Some([1, -4]));
     assert_eq!(v.singles[0].delta(), 0);
+    // Absolute output of the independent FDK parameter reader.
+    assert_eq!(
+        m.cld.indices[0].values().unwrap(),
+        [
+            6, 0, -3, -3, -3, -2, -2, -2, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0
+        ]
+    );
+    assert_eq!(
+        m.icc.indices[0].values().unwrap(),
+        [
+            4, 5, 1, 1, 1, 2, 4, 5, 3, 2, 2, 2, 2, 1, 1, 2, 2, 2, 2, 2, 3, 2, 3, 4, 4, 4, 5, 5
+        ]
+    );
+    for (path, end, value) in [
+        ("cld.resolved_set[0].band[2].index", 152, -3),
+        ("icc.resolved_set[0].band[27].index", 221, 5),
+    ] {
+        span(&tree, path, end, end);
+        assert_eq!(
+            tree.find_by_path(path).unwrap().value,
+            wire_codec::SyntaxValue::Int(value)
+        );
+    }
     span(&tree, "cld.set_mode[0].bs_data_mode", 95, 97);
     span(&tree, "cld.groups[0].bs_coding_scheme", 102, 103);
     span(&tree, "icc.set_mode[0].bs_data_mode", 152, 154);
@@ -88,6 +112,10 @@ fn direct_indices_use_the_signalled_quantizer_and_stride() {
             panic!()
         };
         assert_eq!(pcm.pcm_value, [vec![value]]);
+        assert_eq!(
+            p.indices[0].values().unwrap(),
+            [if coarse { 6 } else { 15 }; 28]
+        );
     }
     span(&t, "cld.groups[0].band[0].set[0].pcm_value", 102, 107);
     span(&t, "icc.groups[0].band[0].set[0].pcm_value", 114, 116);
