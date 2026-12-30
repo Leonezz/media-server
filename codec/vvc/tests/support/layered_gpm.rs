@@ -1,5 +1,11 @@
-//! Shared changes to the VTM 24.0 three-layer OLS. All ranges are in bytes.
+//! Shared VTM 24.0 layered fixtures. All ranges are in bytes.
 pub const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
+// Unmodified VTM 24.0 EncoderApp streams, two native 64×64 layers.
+// An animated texture at QPs 35/27, OLS 1. Both use the independent
+// layer as ColPic. The low-delay stream signals OLS 1 and HTid 0
+// in the OPI. The reordered stream decodes POC 2 before POC 1.
+pub const NATIVE_STRPS: &[u8] = include_bytes!("../vtm-ilrp-native-strps.vvc");
+pub const FUTURE_STRPS: &[u8] = include_bytes!("../vtm-ilrp-future-strps.vvc");
 
 const LEFT_WINDOW: [u8; 9] = [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88];
 
@@ -587,7 +593,7 @@ impl SpatialProf {
     // VTM 24.0, OLS 2. The independent layer selects the intra
     // POC 0, then the inter POC 1 on the opposite list. The latter
     // supplies a nonzero temporal AMVP and a merge candidate.
-    pub fn independent_tmvp(self) -> (Vec<u8>, Vec<u8>, &'static str) {
+    pub fn independent_tmvp(self) -> (Vec<u8>, &'static str) {
         let mut data = self.repeated_independent_colpic();
         // Enable temporal MVP and SMVD in the base SPS. Repack the
         // embedded PH and SH for POCs 1 and 2, with TMVP off at POC 3.
@@ -595,13 +601,11 @@ impl SpatialProf {
         data[696..700].copy_from_slice(&[0x54, 0x8b, self.pair(0x58, 0x5a)[0], 0x6f]);
         data.splice(1282..1286, [0x21, 0x22, 0xd6, 0x37, 0x80]);
         data.splice(988..992, [0x25, 0x22, 0xd6, self.pair(0x9b, 0x1b)[0], 0xc0]);
-        let mut split = data.clone();
-        split[990..993].copy_from_slice(&[0xd2, self.pair(0xa6, 0x86)[0], 0xf0]);
         let upper = match self {
             Self::L0 => "1e5a538bf3046026055da7398fd70a78814c5d21fdce5d25c1a5a2d4914cff87",
             Self::L1 => "b7b23fc77a46a0c1aff265a39b3d8537f3925e4eba3c1f4c834140a552aebf55",
         };
-        (data, split, upper)
+        (data, upper)
     }
 
     // Same motion and output. POC 2 selects L1[14] as ColPic while
@@ -624,12 +628,27 @@ impl SpatialProf {
         data
     }
 
-    pub fn split_independent_strps(self) -> Vec<u8> {
+    // Upper three-plane digest and its first SbCol mvX at POC 2.
+    pub fn split_independent_strps(self) -> [(Vec<u8>, &'static str, i32); 2] {
         let mut data = self.repeated_independent_colpic();
         data[136] |= 0x04; // sps_smvd_enabled_flag on layer 0
         // The producer keeps POC 1 on L0 but refers to POC 0 on L1.
         data.splice(990..992, [0xa5, 0x1b, 0xc0]);
-        data
+        let mut temporal = self.independent_tmvp().0;
+        temporal[990..993].copy_from_slice(&[0xd2, self.pair(0xa6, 0x86)[0], 0xf0]);
+        let plain = self.pair(
+            "967892be18930eb735908e6d771f509f8dfcbb4a2f709f2ba2317602a23d00a4",
+            "db9886e5381d61542936f61bb79cf2b12c142c78296215aacd0cb47b4b05dbd5",
+        )[0];
+        // L1 selects intra POC 0, so enabling TMVP adds no candidate.
+        let (digest, dx) = match self {
+            Self::L0 => (
+                "f13798816627aed9b2721bc0da82a63e308e45690a9a2e1ca5435a365e1f1648",
+                0,
+            ),
+            Self::L1 => (plain, 48),
+        };
+        [(data, plain, 48), (temporal, digest, dx)]
     }
 
     // DecoderApp 24.0, OLS 2. With each base window, compare the

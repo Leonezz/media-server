@@ -6129,58 +6129,132 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
 }
 
 #[test]
-fn an_independent_colpic_still_requires_one_shared_strp_with_smvd_enabled() {
-    let reject = |bad: &[u8], good: &[u8], base_hash: &str| {
-        let bad = without_suffix_sei(bad);
-        let mut decoder = LayeredDecoder::default();
-        let mut support = LayeredDecodeSupport::default();
-        for (i, au) in bad[..2].iter().enumerate() {
-            preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
-            decoder.decode_without_block_maps(au).unwrap();
-        }
-        let next = support
-            .advance(&bad[2], &[6, 7, 8], |_, _| unreachable!())
-            .unwrap();
-        let refs = &next.batches[0].batch.references[0];
-        assert_eq!(refs.lists[0][0].source.id(), Some(3));
-        assert_eq!(refs.lists[1][0].source.id(), Some(0));
-        assert_eq!(
-            next.batches[2].batch.references[0].collocated.unwrap().id(),
-            Some(6)
-        );
-        for err in [
-            failure(next.support, Some(2)),
-            failure(decoder.decode(&bad[2]), Some(2)),
-        ] {
-            assert!(matches!(
-                err,
-                DecodeError::Unsupported("inter-layer collocated picture")
-            ));
-        }
-        assert!(matches!(
-            failure(decoder.decode(&bad[3]), None),
-            DecodeError::MissingReference
-        ));
-        // The next CVSS restores both the hidden base and the upper references.
-        let mut hash = Sha256::new();
-        for (i, au) in without_suffix_sei(good).iter().enumerate() {
-            preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
-            let pics = decoder.decode_without_block_maps(au).unwrap();
-            hash_samples(&mut hash, pics[0].as_ref().unwrap());
-        }
-        assert_eq!(format!("{:x}", hash.finalize()), base_hash);
-    };
+fn an_independent_colpic_can_have_more_strps_than_its_consumer() {
     for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        reject(
-            &case.split_independent_strps(),
-            &case.independent_smvd().0,
-            "eb2935f1f51979e317276346790b4eb4cdd8ab97ccd07dec83693ec6627440ee",
-        );
-        let (good, split, _) = case.independent_tmvp();
-        reject(
-            &split,
-            &good,
-            "b03a043f0142f36baf37c098f665ad57adb35594d0465c4504448980b5fe6485",
+        for (data, digest, dx) in case.split_independent_strps() {
+            let aus = without_suffix_sei(&data);
+            let steps = preflight_three_layers(&aus);
+            let refs = &steps[2][0].batch.references[0];
+            assert_eq!(refs.lists[0][0].source.id(), Some(3));
+            assert_eq!(refs.lists[1][0].source.id(), Some(0));
+            assert_eq!(
+                steps[2][2].batch.references[0].collocated.unwrap().id(),
+                Some(6)
+            );
+            let mut hash = Sha256::new();
+            let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+            for (i, au) in aus.iter().enumerate() {
+                let pics = decoder.decode(au).unwrap();
+                let top = pics[2].as_ref().unwrap();
+                if i == 2 {
+                    assert_eq!(
+                        top.block_map().unwrap().subblock_at(0, 0),
+                        Some(case.pair(direct_vector(1)(dx, -16), None))
+                    );
+                }
+                hash_samples(&mut hash, top);
+            }
+            assert_eq!(format!("{:x}", hash.finalize()), digest);
+        }
+    }
+}
+
+#[test]
+fn native_colpic_scales_each_list_and_recovers_after_future_strps() {
+    let bad = without_suffix_sei(gpm::FUTURE_STRPS);
+    let mut support = LayeredDecodeSupport::default();
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for (i, au) in bad[..2].iter().enumerate() {
+        preflight(&mut support, au, &[i * 2, i * 2 + 1]);
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    let next = support
+        .advance(&bad[2], &[4, 5], |_, _| unreachable!())
+        .unwrap();
+    assert_eq!(next.batches[0].batch.poc, 1);
+    let refs = &next.batches[0].batch.references[0];
+    assert_eq!(refs.lists[0][0].source.id(), Some(0));
+    assert_eq!(refs.lists[1][0].source.id(), Some(2));
+    assert_eq!(
+        next.batches[1].batch.references[0].collocated.unwrap().id(),
+        Some(4)
+    );
+    for err in [
+        failure(next.support, Some(1)),
+        failure(decoder.decode(&bad[2]), Some(1)),
+    ] {
+        assert!(matches!(
+            err,
+            DecodeError::Unsupported("inter-layer collocated picture")
+        ));
+    }
+    let lost = support
+        .advance(&bad[3], &[6, 7], |_, _| unreachable!())
+        .unwrap();
+    for err in [
+        failure(lost.support, None),
+        failure(decoder.decode(&bad[3]), None),
+    ] {
+        assert!(matches!(err, DecodeError::MissingReference));
+    }
+
+    // POC 0 has two different retained IDs. The lower ColPic uses
+    // its own L1[2] while the consumer can still select its L1[3].
+    let ids = [[91, 5], [26, 71], [7, 13], [32, 8]];
+    for hashed in [false, true] {
+        let aus = if hashed {
+            projected(gpm::NATIVE_STRPS)
+        } else {
+            without_suffix_sei(gpm::NATIVE_STRPS)
+        };
+        let mut hashes = [Sha256::new(), Sha256::new()];
+        for (i, au) in aus.iter().enumerate() {
+            let steps = preflight(&mut support, au, &ids[i]);
+            let pics = decoder.decode(au).unwrap();
+            for (hash, pic) in hashes.iter_mut().zip(&pics) {
+                hash_samples(hash, pic.as_ref().unwrap());
+            }
+            let top = pics[1].as_ref().unwrap().block_map().unwrap();
+            let motion = |x, y| top.at(x, y).unwrap().motion;
+            let first = |slot, x, y| {
+                Some(Translation {
+                    ref_idx: slot,
+                    ..direct_vector(0)(x, y).unwrap()
+                })
+            };
+            if i == 2 {
+                // POC 2 to 0 versus 2 to 1 doubles this L0 AMVP.
+                assert_eq!(
+                    motion(12, 8),
+                    InterMotion::Translational([first(2, -64, 96), None])
+                );
+            } else if i == 3 {
+                let base = &steps[0].batch.references[0];
+                let consumer = &steps[1].batch.references[0];
+                assert_eq!(base.lists[1][2].source.id(), Some(91));
+                assert_eq!(consumer.collocated.unwrap().id(), Some(32));
+                assert_eq!(consumer.lists[1][3].source.id(), Some(5));
+                // Same lower L1[2] vector (-96,144). L1[0] scales
+                // it by 1/3. L1[3] retains it alongside an LT ILRP.
+                assert_eq!(
+                    motion(12, 8),
+                    InterMotion::Translational([None, direct_vector(2)(-32, 48)])
+                );
+                assert_eq!(
+                    motion(16, 4),
+                    InterMotion::Translational([direct_vector(3)(0, 0), first(3, -96, 144)])
+                );
+            }
+            if hashed {
+                verified(pics);
+            }
+        }
+        assert_eq!(
+            hashes.map(|h| format!("{:x}", h.finalize())),
+            [
+                "45779263cd708d05a67fa49b92b2760afa81791e817bc1048c6a2089743cab50",
+                "ef79e1f9b0b333fed5ccb59ac09191ae32b9d746e3d032289ad2396a1d373ac2",
+            ]
         );
     }
 }
@@ -6188,7 +6262,7 @@ fn an_independent_colpic_still_requires_one_shared_strp_with_smvd_enabled() {
 #[test]
 fn an_independent_colpic_exports_its_reconstructed_temporal_motion() {
     for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let (data, _, upper) = case.independent_tmvp();
+        let (data, upper) = case.independent_tmvp();
         let aus = without_suffix_sei(&data);
         let steps = preflight_three_layers(&aus);
         let [local, direct] = case.pair(0, 1);

@@ -1847,8 +1847,8 @@ fn mixed_smvd_replay_keeps_original_slots_and_collocated_frame_ids() {
 #[test]
 fn mixed_ilrp_replay_recovers_with_the_independent_colpic() {
     use codec_vvc::decode::DecodeError;
-    let recover = |bad: Vec<u8>, good: Vec<u8>, reason: &str| {
-        let bad = without_hashes(&bad);
+    let recover = |good: Vec<u8>| {
+        let bad = without_hashes(&gpm::shifted_smvd());
         let good = without_hashes(&good);
         let control = open("clean.vvc", ended(&good));
         let s = open("mixed.vvc", ended(&[bad, good].concat()));
@@ -1864,7 +1864,7 @@ fn mixed_ilrp_replay_recovers_with_the_independent_colpic() {
             assert_eq!(missing_prereq.stage(), "picture.preflight");
             assert!(matches!(
                 yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
-                Some(DecodeError::Unsupported(found)) if *found == reason
+                Some(DecodeError::Unsupported("mixed or subpicture RPR"))
             ));
         }
         for i in [11, 5] {
@@ -1876,11 +1876,7 @@ fn mixed_ilrp_replay_recovers_with_the_independent_colpic() {
         control
     };
     for (case, plain, temporal) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let control = recover(
-            gpm::shifted_smvd(),
-            case.native_mixed_chain(true),
-            "mixed or subpicture RPR",
-        );
+        let control = recover(case.native_mixed_chain(true));
         let off = open(
             "plain.vvc",
             ended(&without_hashes(&case.native_mixed_chain(false))),
@@ -1888,16 +1884,24 @@ fn mixed_ilrp_replay_recovers_with_the_independent_colpic() {
         check_mixed_amvp_replay(&off, case, plain, 3, [0, 0]);
         check_mixed_amvp_replay(&control, case, temporal, 3, case.pair(48, 0));
         let (bi, digest) = case.independent_smvd();
-        let restored = recover(
-            case.split_independent_strps(),
-            bi,
-            "inter-layer collocated picture",
-        );
+        let restored = recover(bi);
         check_mixed_amvp_replay(&restored, case, digest, 3, case.pair(48, 0));
 
-        let (good, split, digest) = case.independent_tmvp();
+        for (data, digest, dx) in case.split_independent_strps() {
+            let s = open("split.vvc", ended(&without_hashes(&data)));
+            let id = assemblies(&s).unwrap().frames()[5].record;
+            check_layered_displays(&s, digest, &[1, 2, 4, 5, 7, 8, 10, 11], |i, units| {
+                if i == 8 {
+                    assert_eq!(
+                        units.subblock_at(0, 0).unwrap().vectors,
+                        case.pair(spatial_vector(id, 1, 0, dx, -16), None)
+                    );
+                }
+            });
+        }
+        let (good, digest) = case.independent_tmvp();
         for session in [
-            recover(split, good, "inter-layer collocated picture"),
+            recover(good),
             open(
                 "last.vvc",
                 ended(&without_hashes(&case.last_independent_colpic(false))),
@@ -1920,6 +1924,63 @@ fn mixed_ilrp_replay_recovers_with_the_independent_colpic() {
                     );
                 }
             });
+        }
+    }
+}
+
+#[test]
+fn native_colpic_replay_keeps_the_layer_and_slot_after_a_future_reference() {
+    use codec_vvc::decode::DecodeError;
+    let clean = open("native.vvc", ended(gpm::NATIVE_STRPS));
+    let session = open(
+        "restart.vvc",
+        ended(
+            &[
+                without_hashes(gpm::FUTURE_STRPS),
+                without_hashes(gpm::NATIVE_STRPS),
+            ]
+            .concat(),
+        ),
+    );
+    let frames = assemblies(&session).unwrap().frames();
+    assert_eq!(frames.len(), 16);
+    let mut cursor = playback().video();
+    let _ = ready(&mut cursor, &session, 3);
+    for i in [5, 7] {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &session, i)
+        else {
+            panic!("published PU {i}")
+        };
+        assert_eq!(missing_prereq.frame_id(), frames[5].record);
+        assert_eq!(missing_prereq.stage(), "picture.preflight");
+        assert!(matches!(
+            yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
+            Some(DecodeError::Unsupported("inter-layer collocated picture"))
+        ));
+    }
+    for i in [15, 9, 11, 13, 15] {
+        let DecodeState::Ready(image) = select(&mut cursor, &session, i) else {
+            panic!("failed PU {i}")
+        };
+        assert_eq!(image.planes, ready(&mut playback().video(), &clean, i - 8));
+        let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+        let mv = |j: usize, poc, slot, x, y| spatial_vector(frames[j].record, poc, slot, x, y);
+        if i == 13 {
+            assert_eq!(
+                units.at(12, 8).unwrap().motion,
+                SpatialMotion::Translational([mv(9, 0, 2, -64, 96), None])
+            );
+        } else if i == 15 {
+            // L1[3] still names the upper POC 0 PU, never the
+            // independent layer's L1[2] at the same POC.
+            assert_eq!(
+                units.at(12, 8).unwrap().motion,
+                SpatialMotion::Translational([None, mv(13, 2, 0, -32, 48)])
+            );
+            assert_eq!(
+                units.at(16, 4).unwrap().motion,
+                SpatialMotion::Translational([mv(14, 3, 0, 0, 0), mv(9, 0, 3, -96, 144)])
+            );
         }
     }
 }

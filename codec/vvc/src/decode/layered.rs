@@ -498,25 +498,34 @@ pub(super) fn native_strps<T, R: Copy + Eq>(
 }
 
 // §§8.3.2–3. The output-order DPB resolved each same-layer ID and
-// full POC before preflight. Both layers must use the same STRP POC.
+// full POC before preflight. The same POC on two layers identifies
+// different pictures. Keep every active slot in its original list.
 fn check_mixed_strps<T: Copy + Eq>(
     earlier: &[VvcPictureOutputBatch<T>],
     consumer: &VvcPictureOutputBatch<T>,
-    base: &super::VvcReferenceBinding<T>,
+    producer: &crate::output::VvcSliceReferences<T>,
 ) -> Result<(), DecodeError> {
-    let mut local = consumer.batch.references[0]
+    let base = producer.lists.iter().flatten().filter(|r| r.active);
+    let local = consumer.batch.references[0]
         .lists
         .iter()
         .flatten()
         .filter(|r| r.active && matches!(r.target, VvcReferenceTarget::ShortTerm(_)));
-    let upper = local.next().ok_or(DecodeError::MissingReference)?;
-    if upper.target != base.target || local.any(|r| r.target != base.target) {
-        return Err(DecodeError::Unsupported("inter-layer collocated picture"));
-    }
+    let first = local.clone().next().ok_or(DecodeError::MissingReference)?;
+    let active = base.chain(local);
+    // §8.5.2.12 (598)–(605). Each distance uses its own list and
+    // index. For unequal POCs, only accept the low-delay case with
+    // NoBackwardPredFlag set on both pictures.
+    let multiple = active.clone().any(|r| r.target != first.target);
     // Use the marking immediately before this PU. At EOB the consumer's
     // transition has already drained the DPB, including the producer.
     let retained = &earlier.last().expect("earlier ColPic").retained_references;
-    for binding in [base, upper] {
+    for binding in active {
+        if multiple
+            && !matches!(binding.target, VvcReferenceTarget::ShortTerm(p) if p < consumer.batch.poc)
+        {
+            return Err(DecodeError::Unsupported("inter-layer collocated picture"));
+        }
         let id = binding.source.id().ok_or(DecodeError::MissingReference)?;
         if !retained.contains(&(id, false)) {
             return Err(DecodeError::MissingReference);
@@ -657,24 +666,20 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // supply the current STRP even though ColPic itself is
                     // an ILRP. Use the slot selected by §8.3.6, which can
                     // name the only direct layer or either of two. Check
-                    // the producer's own STRP before borrowing its grid.
-                    // §§8.3.5 and 7.3.11.5. Repeating one STRP across
-                    // both lists cannot form a symmetric pair, so the
-                    // producer never reads sym_mvd_flag.
-                    // If the producer itself used TMVP, native_strps
-                    // checks its own ColPic slot against the same binding.
+                    // the producer's own STRPs before borrowing its grid.
+                    // Repeated references and all-past lists cannot form
+                    // a symmetric pair (§8.3.5). If the producer used
+                    // TMVP, native_strps checks its own ColPic slot.
                     // Borrow its final motion field for this PU.
                     if decode.mixed_prediction_lists
                         && decode.sampling.unshifted()
                         && picture.is_independent_layer()
                         && plans[source.index].0.sampling.unshifted()
                         && direct_tools(&picture.coded_picture())
-                        && let Some(base) = active().next()
-                        && active().all(|r| r == base)
                         && let Some(pocs) =
                             native_strps(&picture.coded_picture(), &earlier[source.index].batch)
                     {
-                        check_mixed_strps(earlier, transition, base)?;
+                        check_mixed_strps(earlier, transition, &lower[0])?;
                         source.temporal = ColMotion::ShortTerm(pocs);
                         continue;
                     }
