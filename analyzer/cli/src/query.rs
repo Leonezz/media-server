@@ -12,8 +12,9 @@ use analyzer_inputs::ingest::elementary::{
     VvcFilmGrainState, VvcMaskState, VvcNeuralDeclaration, VvcNeuralEntry, VvcNeuralFilterState,
     VvcNeuralRelease, VvcNeuralUpdateKind, VvcOrigin, VvcPictureMetadata, VvcPresentation,
     VvcProcessingDeclaration, VvcProcessingUpdateKind, VvcProjection, VvcRegionsState,
-    VvcSeiSource, VvcSequenceMetadata, VvcTextDescriptionState, VvcTextOperation, VvcTextPurpose,
-    VvcTextRelease, VvcTextUpdate, assemblies,
+    VvcSeiSource, VvcSequenceMetadata, VvcSignedContentAssociation, VvcSignedContentIgnore,
+    VvcSignedContentSignal, VvcSignedDeclaration, VvcTextDescriptionState, VvcTextOperation,
+    VvcTextPurpose, VvcTextRelease, VvcTextUpdate, assemblies,
 };
 use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
 use clap::{Args, ValueEnum};
@@ -49,6 +50,8 @@ pub enum Entity {
     ProcessingOrders,
     /// VVC neural post-filter declarations and effective target IDs. No model execution.
     NeuralFilters,
+    /// VVC signed content declarations by producer picture. Does not verify signatures.
+    SignedContent,
     Gops,
     Timing,
     Issues,
@@ -208,6 +211,7 @@ impl Plan<'_> {
                     | Entity::TextDescriptions
                     | Entity::ProcessingOrders
                     | Entity::NeuralFilters
+                    | Entity::SignedContent
             ) {
                 let track = q.selection.track.or_else(|| {
                     q.selection
@@ -349,7 +353,7 @@ impl Plan<'_> {
                 let raw = f.kind == FrameKind::Config && updates.peek().is_none();
                 updates.chain(raw.then(|| json!({"record":f.id,"track":f.track_id,"unit_ids":f.sub_units})))
             })),
-            Entity::Annotations | Entity::TextDescriptions | Entity::ProcessingOrders | Entity::NeuralFilters => {
+            Entity::Annotations | Entity::TextDescriptions | Entity::ProcessingOrders | Entity::NeuralFilters | Entity::SignedContent => {
                 let index = assemblies(s);
                 // Filter by the producer, even for an implicit release. Only
                 // expand the selected page into owned JSON values.
@@ -375,6 +379,12 @@ impl Plan<'_> {
                         (count, items.map(move |item|(p,a,item)))
                     });
                     page.collect_grouped(groups, |(p,a,item)| identify(neural_row(s,item), p, a))
+                } else if q.entity == Entity::SignedContent {
+                    let groups = rows.map(|(p,a,m)| {
+                        let (count, items) = declaration_rows(m.signed_content_updates(), m.selected_signed_content_updates());
+                        (count, items.map(move |(view, item)|(p,a,view,item)))
+                    });
+                    page.collect_grouped(groups, |(p,a,view,item)| identify(signed_content_row(s,view,item), p, a))
                 } else if q.entity == Entity::ProcessingOrders {
                     let groups = rows.map(|(p,a,m)| {
                         let (count, items) = declaration_rows(m.processing_updates(), m.selected_processing_updates());
@@ -902,6 +912,46 @@ fn declaration_rows<'a, T: Eq>(
     (physical.len() + projected.len(), items)
 }
 
+fn signed_content_row(s: &AnalysisSession, view: &str, update: &VvcSignedDeclaration) -> Value {
+    use VvcSignedContentSignal as Signal;
+    let d = update.declaration;
+    let mut row = match d.signal {
+        Signal::Initialization(start) => json!({
+            "kind":"initialization", "substreams":start.substreams,
+            "implicit":start.implicit, "start":start.start, "sei_signing":start.signing,
+            "ignored_for": start.ignore_reason.map(|r| match r {
+                VvcSignedContentIgnore::HashMethod => "hash_method",
+                VvcSignedContentIgnore::RetrievalMode => "retrieval_mode",
+            }),
+        }),
+        Signal::Selection(sel) => json!({
+            "kind":"selection", "substream_id":sel.dscs_verification_substream_id,
+        }),
+        Signal::Verification(end) => json!({
+            "kind":"verification", "substream_id":end.dscv_verification_substream_id,
+            "signature_bytes":end.dscv_signature.len, "end":end.dscv_signed_content_end_flag,
+        }),
+        Signal::InvalidInitialization => json!({"kind":"invalid_initialization"}),
+        Signal::InvalidSelection => json!({"kind":"invalid_selection"}),
+        Signal::InvalidVerification => json!({"kind":"invalid_verification"}),
+    };
+    row["association"] = match d.association {
+        VvcSignedContentAssociation::Declared { aus_ago } => {
+            json!({"state":"declared","aus_ago":aus_ago})
+        }
+        VvcSignedContentAssociation::Ignored => json!({"state":"ignored"}),
+        VvcSignedContentAssociation::Unknown => json!({"state":"unknown"}),
+    };
+    row["system_id"] = json!(d.signal.id());
+    row["signature_checked"] = false.into();
+    row["view"] = view.into();
+    row["whole_picture"] = d.whole_picture.into();
+    row["nal_index"] = d.nal.into();
+    row["rbsp_byte"] = d.rbsp_offset.into();
+    row["source"] = json!(update.source.map(|src| vvc_sei_source(s, src)));
+    row
+}
+
 fn processing_row(s: &AnalysisSession, view: &str, update: &VvcProcessingDeclaration) -> Value {
     let d = update.declaration;
     let mut row = match d.kind {
@@ -1114,6 +1164,9 @@ fn vvc_imaging_fields(
         if let Some(source) = update {
             row[name] = vvc_sei_source(s, source);
         }
+    }
+    if !metadata.signed_content_updates().is_empty() {
+        row["vvc_signed_content_updates"] = metadata.signed_content_updates().len().into();
     }
     if !metadata.neural_updates().is_empty() {
         row["vvc_neural_updates"] = metadata.neural_updates().len().into();

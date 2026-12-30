@@ -2,7 +2,9 @@
 //! message. In both views the source points back into the original input.
 
 use super::{VvcPictureMetadata, VvcSeiSource};
-use codec_vvc::access::{VvcNeuralUpdate, VvcProcessingUpdate, VvcTextDescriptionUpdate};
+use codec_vvc::access::{
+    VvcNeuralUpdate, VvcProcessingUpdate, VvcSignedContentUpdate, VvcTextDescriptionUpdate,
+};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,20 +17,23 @@ pub struct VvcSeiUpdate<T> {
 
 pub type VvcTextUpdate = VvcSeiUpdate<VvcTextDescriptionUpdate>;
 pub type VvcProcessingDeclaration = VvcSeiUpdate<VvcProcessingUpdate>;
+pub type VvcSignedDeclaration = VvcSeiUpdate<VvcSignedContentUpdate>;
 pub type VvcNeuralDeclaration = VvcSeiUpdate<VvcNeuralUpdate>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Updates {
+pub(in crate::ingest::elementary) struct Updates {
     text: Box<[VvcTextUpdate]>,
     processing: Box<[VvcProcessingDeclaration]>,
     neural: Box<[VvcNeuralDeclaration]>,
+    signed: Box<[VvcSignedDeclaration]>,
 }
 
 impl Updates {
-    pub(super) fn capture(
+    pub(in crate::ingest::elementary) fn capture(
         text: impl Iterator<Item = VvcTextDescriptionUpdate>,
         processing: impl Iterator<Item = VvcProcessingUpdate>,
         neural: impl Iterator<Item = VvcNeuralUpdate>,
+        signed: impl Iterator<Item = VvcSignedContentUpdate>,
         origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
     ) -> Option<Arc<Self>> {
         fn annotated<T>(
@@ -48,13 +53,15 @@ impl Updates {
         let text = annotated(text, &origin, |d| (d.nal, d.rbsp_offset));
         let processing = annotated(processing, &origin, |d| (d.nal, d.rbsp_offset));
         let neural = annotated(neural, &origin, |d| (d.nal, d.rbsp_offset));
-        if text.is_empty() && processing.is_empty() && neural.is_empty() {
+        let signed = annotated(signed, &origin, |d| (d.nal, d.rbsp_offset));
+        if text.is_empty() && processing.is_empty() && neural.is_empty() && signed.is_empty() {
             return None;
         }
         Some(Arc::new(Self {
             text,
             processing,
             neural,
+            signed,
         }))
     }
 
@@ -92,6 +99,15 @@ impl VvcPictureMetadata {
     }
 
     /// Filter characteristics, activations and cancellations in physical NAL order.
+    /// Physical DSCI, DSCS and DSCV declarations. No signature validation is performed.
+    pub fn signed_content_updates(&self) -> &[VvcSignedDeclaration] {
+        self.updates.as_ref().map_or(&[], |g| &g.signed)
+    }
+
+    pub fn selected_signed_content_updates(&self) -> &[VvcSignedDeclaration] {
+        self.selected_updates.as_ref().map_or(&[], |g| &g.signed)
+    }
+
     pub fn neural_updates(&self) -> &[VvcNeuralDeclaration] {
         self.updates.as_ref().map_or(&[], |g| &g.neural)
     }

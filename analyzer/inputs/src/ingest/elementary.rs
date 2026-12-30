@@ -33,9 +33,14 @@ pub(super) use av2_projection::{Av2Group, Av2PointCursor};
 mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
-pub use codec_h26x::{VvcConstituentFrame, VvcTextOperation, VvcTextPurpose};
+pub use codec_h26x::{
+    VvcConstituentFrame, VvcSignedContentIgnore, VvcSignedContentSignal, VvcTextOperation,
+    VvcTextPurpose,
+};
 pub use codec_vvc::access::{VvcColourTransformState, VvcColourVolumeStatus};
-pub use codec_vvc::access::{VvcNeuralUpdateKind, VvcProcessingUpdateKind};
+pub use codec_vvc::access::{
+    VvcNeuralUpdateKind, VvcProcessingUpdateKind, VvcSignedContentAssociation,
+};
 pub use codec_vvc::output::{
     VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFilmGrainState, VvcMaskState,
     VvcNeuralFilterState, VvcRegionsState, VvcTextDescriptionState,
@@ -44,8 +49,8 @@ pub use vvc_metadata::{
     VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcColourTransform, VvcDepth,
     VvcNeuralDeclaration, VvcNeuralEntry, VvcNeuralRelease, VvcNeuralSource,
     VvcOmnidirectionalPresentation, VvcOptimization, VvcPacking, VvcPictureMetadata,
-    VvcPresentation, VvcProcessingDeclaration, VvcSeiSource, VvcSequenceMetadata, VvcTextRelease,
-    VvcTextUpdate, VvcVuiAspectRatio,
+    VvcPresentation, VvcProcessingDeclaration, VvcSeiSource, VvcSequenceMetadata,
+    VvcSignedDeclaration, VvcTextRelease, VvcTextUpdate, VvcVuiAspectRatio,
 };
 pub use vvc_projection::VvcProjection;
 

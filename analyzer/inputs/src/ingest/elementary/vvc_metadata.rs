@@ -4,8 +4,10 @@
 pub(super) mod history;
 mod updates;
 pub use history::{VvcNeuralEntry, VvcNeuralRelease, VvcNeuralSource, VvcTextRelease};
-use updates::Updates;
-pub use updates::{VvcNeuralDeclaration, VvcProcessingDeclaration, VvcTextUpdate};
+pub(super) use updates::Updates;
+pub use updates::{
+    VvcNeuralDeclaration, VvcProcessingDeclaration, VvcSignedDeclaration, VvcTextUpdate,
+};
 
 use super::{
     AuxiliaryPlane, FrameAssembly, FrameSyntax, SnapshotVec, SubUnitId, VvcAccessUnit, VvcOrigin,
@@ -712,6 +714,7 @@ impl History {
                         au.text_description_updates(layer),
                         au.processing_updates(layer),
                         au.neural_updates(layer),
+                        au.signed_content_updates(layer),
                         |at| Some(origin(at)),
                     ),
                 )
@@ -792,13 +795,11 @@ impl Default for Sources {
 pub(super) fn select_updates(
     metadata: &mut Option<Arc<VvcPictureMetadata>>,
     transforms: impl ExactSizeIterator<Item = codec_vvc::access::VvcColourTransformUpdate>,
-    text: impl Iterator<Item = codec_vvc::access::VvcTextDescriptionUpdate>,
-    processing: impl Iterator<Item = codec_vvc::access::VvcProcessingUpdate>,
-    neural: impl Iterator<Item = codec_vvc::access::VvcNeuralUpdate>,
+    declarations: Option<Arc<Updates>>,
     origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
 ) {
     TransformGroups::select(metadata, transforms, &origin);
-    Updates::select(metadata, Updates::capture(text, processing, neural, origin));
+    Updates::select(metadata, declarations);
 }
 
 impl Sources {
@@ -840,9 +841,13 @@ impl Sources {
                 select_updates(
                     &mut physical,
                     au.colour_transforms(),
-                    au.text_description_updates(),
-                    au.processing_updates(),
-                    au.neural_updates(),
+                    Updates::capture(
+                        au.text_description_updates(),
+                        au.processing_updates(),
+                        au.neural_updates(),
+                        au.signed_content_updates(),
+                        source,
+                    ),
                     source,
                 );
                 pending.retire(unit(au.units().len() - 1));
@@ -877,6 +882,7 @@ impl Sources {
                         au.text_description_updates(),
                         au.processing_updates(),
                         au.neural_updates(),
+                        au.signed_content_updates(),
                         |at| Some(origin(at)),
                     ),
                 )

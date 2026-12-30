@@ -1525,6 +1525,90 @@ fn vvc_packed_regions_follow_the_output_picture_and_the_signalling_record() {
 }
 
 #[test]
+fn vvc_signed_content_reports_associations_in_decode_order_without_checking_signatures() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("signed.vvc");
+    let path = file.to_str().unwrap();
+    // VTM 24.0 reads DSCI / DSCS / DSCV on the three pictures. The last
+    // two are reordered. The three signature octets include a start code
+    // in the RBSP, so the EBSP cannot supply their length directly.
+    let stream = include_bytes!("../../../../codec/vvc/tests/vtm-shutter-timing.vvc");
+    let write = |method: u8, substream: u8| {
+        let init = [
+            0, 0, 0, 1, 0, 0xb9, 220, 8, 7, method, 0x42, 0xa0, b'x', b':', b'z', 0, 0x80,
+        ];
+        let sel = [0, 0, 0, 1, 0, 0xbd, 221, 2, 7, substream, 0x80];
+        let verify = [
+            0, 0, 0, 1, 0, 0xc6, 222, 9, 7, 0, 0, 3, 0, 2, 0, 0, 3, 1, 0xc0, 0x80,
+        ];
+        std::fs::write(
+            &file,
+            [&init[..], &stream[..515], &sel, &stream[515..], &verify].concat(),
+        )
+        .unwrap();
+    };
+    write(2, 0);
+    let pictures = report(&["query", "pictures", path]);
+    let page = |offset: &str| {
+        report(&[
+            "query",
+            "signed-content",
+            path,
+            "--cursor",
+            offset,
+            "--limit",
+            "1",
+        ])
+    };
+    for (i, (kind, unit, nal)) in [
+        ("initialization", 0, 0),
+        ("selection", 9, 0),
+        ("verification", 14, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let result = page(&i.to_string());
+        let data = &result["data"];
+        let row = &data["rows"][0];
+        let pic = &pictures["data"]["rows"][i];
+        assert_eq!(pic["vvc_signed_content_updates"], 1);
+        assert_eq!(row["picture"], i);
+        assert_eq!(row["record"], pic["record"]);
+        assert_eq!(row["view"], "both");
+        assert_eq!(row["whole_picture"], true);
+        assert_eq!(row["kind"], kind);
+        assert_eq!(row["system_id"], 7);
+        assert_eq!(row["association"], json!({"state":"declared","aus_ago":i}));
+        assert_eq!(row["signature_checked"], false);
+        assert_eq!(row["nal_index"], nal);
+        assert_eq!(
+            row["source"],
+            json!({"unit_id":unit,"record":unit,"rbsp_byte":2})
+        );
+        assert!(!row.to_string().contains("x:z"));
+        assert_eq!(data["next_cursor"], json!((i < 2).then_some(i + 1)));
+    }
+    assert_eq!(page("0")["data"]["rows"][0]["substreams"], 2);
+    assert_eq!(page("2")["data"]["rows"][0]["signature_bytes"], 3);
+    assert_eq!(page(&usize::MAX.to_string())["data"]["rows"], json!([]));
+
+    // A reserved method cannot establish source history. A recognized
+    // declaration with an out-of-range selector identifies its own NAL.
+    write(255, 0);
+    let reserved = report(&["query", "signed-content", path]);
+    let rows = &reserved["data"]["rows"];
+    assert_eq!(rows[0]["ignored_for"], "hash_method");
+    assert_eq!(rows[0]["association"]["state"], "ignored");
+    assert_eq!(rows[2]["association"]["state"], "unknown");
+    write(2, 2);
+    let issues = report(&["query", "issues", path]);
+    let bad = &issues["data"]["rows"][0];
+    assert_eq!(bad["code"], "VVC_ASSEMBLY_INVALID");
+    assert_eq!(bad["record"], 9);
+}
+
+#[test]
 fn vvc_processing_orders_page_by_picture_without_implying_a_selected_chain() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("processing.vvc");

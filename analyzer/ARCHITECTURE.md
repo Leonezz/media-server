@@ -544,6 +544,12 @@ configuration. A citation alone says nothing about which checks ran.
   even if a later unit or end-of-stream triggered output. The paginated
   `query annotations` view follows separate origins for a label definition,
   an object's label assignment and its bounding box.
+- **VVC signed content.** `query signed-content` exposes the SEI 220–222
+  declarations and the original NAL and RBSP locations in both views. The
+  assembler tracks each system in decoding order. A declared association
+  gives the AU distance to its initialization. Missing context and a changed
+  verification scope after extraction leave the association unknown. No
+  credential lookup or signature verification runs during analysis.
 - **VVC neural post-filters.** `query neural-filters` links physical and
   selected 210 and 211 messages to each picture's effective declarations.
   Decoding order selects the first base and the most recent pre-VCL update.

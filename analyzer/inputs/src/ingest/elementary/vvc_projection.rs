@@ -419,9 +419,13 @@ impl Layered {
             super::vvc_metadata::select_updates(
                 &mut metadata,
                 pu.colour_transforms(),
-                pu.text_description_updates(),
-                pu.processing_updates(),
-                pu.neural_updates(),
+                super::vvc_metadata::Updates::capture(
+                    pu.text_description_updates(),
+                    pu.processing_updates(),
+                    pu.neural_updates(),
+                    pu.signed_content_updates(),
+                    origin,
+                ),
                 origin,
             );
             let selected = super::vvc_metadata::SelectedSequence::new(
