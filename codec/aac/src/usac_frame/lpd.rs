@@ -2,8 +2,9 @@
 //! divisions. Medium and long TCX blocks span multiple divisions.
 mod innovation;
 mod lpc;
+mod pitch;
 use super::{
-    AACCodecError, AACCodecResult, AvqIndex, CoreMode, FacData, SpectralWindow,
+    AACCodecError, AACCodecResult, AvqIndex, CoreMode, FacData, SpectralWindow, UsacConfig,
     history::Previous,
     spectral::{CarriedModel, Geometry, Model},
 };
@@ -11,6 +12,8 @@ use crate::mpeg4_configuration::usac_specific_config::FrameLength;
 use innovation::Layout;
 pub use innovation::{AcelpIndex, AcelpPulse};
 pub use lpc::{LpcFilter, LpcMode, LpcSet};
+use pitch::PitchBook;
+pub use pitch::{PitchIndex, PitchLag};
 use std::borrow::Cow;
 use wire_codec::{BitCursor, InspectLabel, MsbBitCursor, SyntaxValue, WireSchema};
 
@@ -264,7 +267,7 @@ impl LpdPrefix {
 
     pub(super) fn read(
         b: &mut impl MsbBitCursor,
-        frame: FrameLength,
+        config: &UsacConfig,
         independent: bool,
         previous: Previous<'_>,
     ) -> AACCodecResult<Self> {
@@ -298,7 +301,8 @@ impl LpdPrefix {
             Ok(present)
         })?;
         let plan = Plan {
-            frame,
+            frame: config.frame_length(),
+            pitch: PitchBook::new(config),
             divisions,
             first_lpd,
             fac_data_present,
@@ -330,6 +334,7 @@ impl LpdPrefix {
 
 struct Plan {
     frame: FrameLength,
+    pitch: PitchBook,
     divisions: [Division; 4],
     first_lpd: bool,
     fac_data_present: bool,
@@ -366,7 +371,7 @@ impl Plan {
             let count = match self.divisions[k] {
                 Division::Acelp => {
                     let acelp = b.scope_indexed(f.acelp_coding, k as u32, |b| {
-                        AcelpFrame::read(b, self.frame, self.codebook)
+                        AcelpFrame::read(b, self.frame, self.codebook, self.pitch)
                     })?;
                     blocks.push(LpdBlock {
                         fac_data,
@@ -479,16 +484,20 @@ impl AcelpFrame {
         b: &mut impl BitCursor,
         frame: FrameLength,
         codebook: Layout<()>,
+        initial: PitchBook,
     ) -> AACCodecResult<Self> {
         const DIVISIONS: u32 = 4;
         const SUBFRAME_SAMPLES: u32 = innovation::SAMPLES as u32;
         let count = frame.core_samples() / DIVISIONS / SUBFRAME_SAMPLES;
         let mean_energy = b.u8_bits(Self::F.mean_energy, 2)?;
         let mut subframes = Vec::with_capacity(count as usize);
+        let mut pitch = initial;
         for index in 0..count {
-            let absolute = index == 0 || (count == 4 && index == 2);
+            if count == 4 && index == 2 {
+                pitch = initial;
+            }
             subframes.push(b.scope_indexed(Self::F.subframes, index, |b| {
-                AcelpSubframe::read(b, codebook, absolute)
+                AcelpSubframe::read(b, codebook, &mut pitch)
             })?);
         }
         Ok(Self {
@@ -498,17 +507,23 @@ impl AcelpFrame {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PitchIndex {
-    Absolute(u16),
-    Relative(u8),
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 40", semantics = "6.2.10")]
+#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 40", semantics = "6.2.10",
+    reference(spec = media_standards::ISO_23003_3_2020, clause = "7.14.5.1", role = semantics))]
+#[wire_computed(
+    pitch_lag_quarters,
+    doc = "Adaptive codebook delay in quarter core samples."
+)]
+#[wire_computed(
+    pitch_lag_unavailable,
+    local,
+    doc = "Core rate outside the supported 6–24 kHz pitch range."
+)]
 pub struct AcelpSubframe {
     /// Absolute or differential adaptive codebook index.
-    pub acb_index: PitchIndex,
+    acb_index: PitchIndex,
+    #[wire(skip)]
+    pitch_lag: Option<PitchLag>,
     /// Long-term prediction filtering flag.
     pub ltp_filtering_flag: bool,
     /// Fixed codebook ranks and any four-pulse section assignments.
@@ -518,14 +533,32 @@ pub struct AcelpSubframe {
 }
 
 impl AcelpSubframe {
-    fn read(b: &mut impl BitCursor, codebook: Layout<()>, absolute: bool) -> AACCodecResult<Self> {
+    pub const fn acb_index(&self) -> PitchIndex {
+        self.acb_index
+    }
+
+    /// Available for core sampling rates from 6 to 24 kHz, inclusive.
+    pub const fn pitch_lag(&self) -> Option<PitchLag> {
+        self.pitch_lag
+    }
+
+    fn read(
+        b: &mut impl BitCursor,
+        codebook: Layout<()>,
+        pitch: &mut PitchBook,
+    ) -> AACCodecResult<Self> {
         let f = &Self::F;
+        let (acb_index, pitch_lag) = pitch.read(b, f.acb_index)?;
+        if let Some(lag) = pitch_lag {
+            b.computed(f.pitch_lag_quarters, || {
+                (SyntaxValue::UInt(u64::from(lag.quarters())), None)
+            });
+        } else {
+            b.computed(f.pitch_lag_unavailable, || (SyntaxValue::Bool(true), None));
+        }
         Ok(Self {
-            acb_index: if absolute {
-                PitchIndex::Absolute(b.u16_bits(f.acb_index, 9)?)
-            } else {
-                PitchIndex::Relative(b.u8_bits(f.acb_index, 6)?)
-            },
+            acb_index,
+            pitch_lag,
             ltp_filtering_flag: b.bit(f.ltp_filtering_flag)?,
             icb_index: b.scope(f.icb_index, |b| AcelpIndex::read(b, codebook))?,
             gains: b.u8_bits(f.gains, 7)?,

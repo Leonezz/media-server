@@ -1355,6 +1355,12 @@ state remains explicit when the bounded replay cannot restore it. This
 path is independent of PCM eligibility and never runs synthesis.
 The LPD reader follows all four divisions, including
 transitions, ACELP subframes, TCX spectra and LPC filter parameters.
+ACELP uses the integer core rate after SBR rate conversion for adaptive
+codebook delays. Each absolute address sets a new relative window.
+Both relative addresses in a 192-sample division use the same window.
+The raw pitch index remains available at every rate. The reader reports
+delay in quarter core samples from 6 through 24 kHz and marks the
+derivation unavailable outside that range.
 ACELP modes 0–5 expose four fixed-codebook track ranks per subframe.
 The 64-bit mode transmits all four section assignments before the ranks.
 The reader derives the complete word and signed pulse positions only

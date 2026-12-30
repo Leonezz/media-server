@@ -177,7 +177,7 @@ fn acelp_uses_each_codebook_width_and_the_core_clock() {
                 } else {
                     PitchIndex::Relative(63)
                 };
-                assert_eq!(sf.acb_index, expected);
+                assert_eq!(sf.acb_index(), expected);
                 assert!(sf.ltp_filtering_flag);
                 assert_eq!(sf.icb_index.raw(), u64::MAX >> (64 - width));
                 assert_eq!(sf.gains, 127);
@@ -372,6 +372,116 @@ fn acelp_four_pulses_in_one_half_select_either_quarter() {
         expected[pos] = amplitude;
     }
     assert_eq!(division.subframes[0].icb_index.excitation(), expected);
+}
+
+fn pitch_frame(indices: &[u16]) -> Vec<u8> {
+    let mut w = MsbBitWriter::new();
+    w.write_bits(13, 0x1805).unwrap();
+    for _ in 0..4 {
+        w.write_bits(2, 0).unwrap();
+        for (i, &index) in indices.iter().enumerate() {
+            let width = if i == 0 || (i == 2 && indices.len() == 4) {
+                9
+            } else {
+                6
+            };
+            w.write_bits(width, u64::from(index)).unwrap();
+            w.write_bits(28, 0).unwrap(); // filtering, fixed codebook and gains
+        }
+    }
+    finish_acelp(&mut w, false, indices.len());
+    w.into_vec()
+}
+
+#[test]
+fn acelp_pitch_segments_and_reference_windows_use_quarter_samples() {
+    // Explicit 6 kHz core, then the two indexed 12.8 kHz clocks and 24 kHz.
+    let low = &[0xf8, 0, 0xbb, 0x81, 0x08, 0][..];
+    let standard = &[0xd1, 0x08, 0];
+    let short = &[0xd0, 0x08, 0];
+    let high = &[0x31, 0x08, 0];
+    // The rate changes the two segment boundaries. Index 511 at 6 kHz
+    // is still in the quarter-sample segment. The relative window clips.
+    for (cfg, indices, expected) in [
+        (low, &[511, 63, 0, 63][..], &[575, 495, 64, 127][..]),
+        (standard, &[375, 0, 376, 63], &[511, 476, 512, 543]),
+        (standard, &[439, 63, 440, 0], &[638, 667, 640, 608]),
+        (standard, &[0, 1, 511, 0], &[136, 137, 924, 864]),
+        (high, &[200, 0, 511, 63], &[520, 488, 1644, 1647]),
+        // 54.75 -> 61 -> 48.5. Re-centering on 61 would give 55.5.
+        (short, &[83, 60, 10], &[219, 244, 194]),
+    ] {
+        let bytes = pitch_frame(indices);
+        let (frame, tree) = checked(cfg, &bytes);
+        let mut pos = 13;
+        for (k, block) in lpd(&frame).blocks.iter().enumerate() {
+            let LpdCoding::Acelp(division) = &block.coding else {
+                panic!()
+            };
+            pos += 2;
+            assert_eq!(division.subframes.len(), expected.len());
+            for (i, (sf, &quarters)) in division.subframes.iter().zip(expected).enumerate() {
+                let lag = sf.pitch_lag().unwrap();
+                assert_eq!(lag.quarters(), quarters);
+                assert_eq!(lag.whole_samples(), quarters / 4);
+                assert_eq!(u16::from(lag.fraction()), quarters % 4);
+                let path = format!("acelp_coding[{k}].subframe[{i}]");
+                let width = if matches!(sf.acb_index(), PitchIndex::Absolute(_)) {
+                    9
+                } else {
+                    6
+                };
+                span(&tree, &format!("{path}.acb_index"), pos, pos + width);
+                pos += width;
+                let derived = tree
+                    .find_by_path(&format!("{path}.pitch_lag_quarters"))
+                    .unwrap();
+                assert_eq!(derived.span.start.to_wire_bits(), pos as u64);
+                assert_eq!(derived.span.start, derived.span.end);
+                assert_eq!(
+                    derived.value,
+                    wire_codec::SyntaxValue::UInt(quarters.into())
+                );
+                pos += 28;
+            }
+        }
+    }
+}
+
+#[test]
+fn acelp_pitch_truncation_and_unavailable_clock_preserve_wire_evidence() {
+    let bytes = pitch_frame(&[375, 1, 376, 63]);
+    let cfg = &[0xd1, 0x08, 0];
+    for (len, complete) in [(2, 0), (7, 1)] {
+        let (_, partial) = rejected(cfg, &bytes[..len]);
+        let error = partial.get(partial.diagnostics[0].node_id).unwrap();
+        assert_eq!(error.name(), "acb_index");
+        assert_eq!(error.status, NodeStatus::Truncated);
+        assert_eq!(error.span.end.to_wire_bits(), len as u64 * 8);
+        assert_eq!(
+            partial
+                .nodes
+                .iter()
+                .filter(|n| n.name() == "pitch_lag_quarters")
+                .count(),
+            complete
+        );
+    }
+    let (frame, tree) = checked(MONO, &bytes); // 48 kHz core
+    let LpdCoding::Acelp(division) = &lpd(&frame).blocks[0].coding else {
+        panic!()
+    };
+    assert_eq!(division.subframes[0].acb_index(), PitchIndex::Absolute(375));
+    assert_eq!(division.subframes[1].acb_index(), PitchIndex::Relative(1));
+    assert!(division.subframes.iter().all(|sf| sf.pitch_lag().is_none()));
+    assert_eq!(
+        tree.nodes
+            .iter()
+            .filter(|n| n.name() == "pitch_lag_unavailable")
+            .count(),
+        16
+    );
+    assert!(!tree.nodes.iter().any(|n| n.name() == "pitch_lag_quarters"));
 }
 
 fn finish_acelp(w: &mut MsbBitWriter, short: bool, count: usize) {
