@@ -77,6 +77,9 @@ struct Update {
     whole: u64,
     before: u64,
     known: u64,
+    // Evidence that this is the first base, not a possible repeat in
+    // a cold fragment or after removal of another carrier by C.6.
+    first_base: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -94,22 +97,54 @@ impl PictureTargets {
         layer: VvcLayerId,
         physical: bool,
     ) -> impl Iterator<Item = VvcNeuralUpdate> + '_ {
-        let mask = bit(layer);
-        self.neural
+        NeuralInput {
+            updates: &self.neural,
+            layer,
+        }
+        .records(physical)
+        .map(|(event, _)| event)
+    }
+
+    pub(super) fn neural_input(&self, layer: VvcLayerId) -> Option<NeuralInput<'_>> {
+        (!self.neural.0.is_empty()).then_some(NeuralInput {
+            updates: &self.neural,
+            layer,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct NeuralInput<'a> {
+    updates: &'a Updates,
+    layer: VvcLayerId,
+}
+
+impl<'a> NeuralInput<'a> {
+    pub(crate) fn records(
+        self,
+        physical: bool,
+    ) -> impl Iterator<Item = (VvcNeuralUpdate, bool)> + 'a {
+        let mask = bit(self.layer);
+        self.updates
             .0
             .iter()
             .filter(move |u| u.layers & mask != 0)
-            .map(move |u| VvcNeuralUpdate {
-                nal: if physical {
-                    u.source.raw
-                } else {
-                    u.source.kept
-                },
-                rbsp_offset: u.source.offset,
-                kind: u.kind,
-                whole_picture: u.whole & mask != 0,
-                before_first_vcl: u.before & mask != 0,
-                target_known: u.known & mask != 0,
+            .map(move |u| {
+                (
+                    VvcNeuralUpdate {
+                        nal: if physical {
+                            u.source.raw
+                        } else {
+                            u.source.kept
+                        },
+                        rbsp_offset: u.source.offset,
+                        kind: u.kind,
+                        whole_picture: u.whole & mask != 0,
+                        before_first_vcl: u.before & mask != 0,
+                        target_known: u.known & mask != 0,
+                    },
+                    u.first_base & mask != 0,
+                )
             })
     }
 }
@@ -242,6 +277,7 @@ impl AuSei<'_> {
                 whole,
                 before: layers & !self.neural.vcl,
                 known: 0,
+                first_base: 0,
             };
             let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
             self.neural.events.push(Event {

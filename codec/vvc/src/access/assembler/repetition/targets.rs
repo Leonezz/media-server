@@ -27,6 +27,7 @@ pub(crate) struct OmniInput<'a> {
 pub(crate) struct OutputSignals<'a> {
     pub transforms: Option<&'a super::TransformGroup>,
     pub text: Option<&'a super::TextGroup>,
+    pub neural: Option<super::neural::NeuralInput<'a>>,
     pub omni: OmniInput<'a>,
     pub packed_regions: Option<super::PackedInput<'a>>,
     pub packed_list: Option<super::PackedList>,
@@ -334,6 +335,7 @@ impl PictureTargets {
             packed_list: self.packed_list(layer),
             packed_grid: Some(super::PackedGrid::from(config)),
             text: self.text.get(layer),
+            neural: self.neural_input(layer),
             omni,
             packing: self.packing.local(layer),
             source_timing: self.source_timing.local(layer),

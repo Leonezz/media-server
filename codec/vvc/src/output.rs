@@ -9,6 +9,7 @@ mod fields;
 mod film_grain;
 mod layered;
 mod masks;
+mod neural;
 mod omni;
 mod packed;
 mod phase;
@@ -32,6 +33,7 @@ pub use fields::VvcColourTransformsOutput;
 pub use film_grain::{VvcFilmGrainOutput, VvcFilmGrainState};
 pub use layered::{VvcLayeredOutputOrder, VvcPictureOutputBatch};
 pub use masks::{VvcMaskIdentity, VvcMaskOutput, VvcMaskPicture, VvcMaskState};
+pub use neural::{VvcNeuralFilterEntry, VvcNeuralFilterState, VvcNeuralFiltersOutput};
 pub use omni::VvcOmnidirectionalOutput;
 pub use packed::VvcPackedRegionsSummary;
 pub use references::{
@@ -78,6 +80,9 @@ pub enum VvcOrderSignal {
     PackedRegionsList(usize),
     /// An inherited PRI outside its source picture. The ID belongs to the target.
     PackedRegions(usize),
+    /// The earlier or current activation whose target does not cover
+    /// this output. The logical RBSP payload offset distinguishes IDs.
+    NeuralFilter { nal: usize, rbsp_offset: u32 },
 }
 
 /// A bump can diagnose an earlier AU. Carry its exact identity only as
@@ -168,6 +173,9 @@ pub struct VvcOutputBatch<T> {
     /// H.274 §8.35.2. Effective text IDs and local updates in release order.
     /// Hidden and discarded pictures do not advance this history.
     pub text_descriptions: Vec<VvcTextDescriptionsOutput<T>>,
+    /// H.274 §8.28.2.2. Signalled filters and cancellations in release order.
+    /// These records do not assert that any model was retrieved or executed.
+    pub neural_filters: Vec<VvcNeuralFiltersOutput<T>>,
     /// H.274 §8.6.2. Frame packing in release order, including
     /// cancellation, inheritance and uncertain subpicture coverage.
     /// Does not change output timing or combine the constituent views.
@@ -248,6 +256,7 @@ impl<T> VvcOutputBatch<T> {
             film_grain: Vec::new(),
             colour_transforms: Vec::new(),
             text_descriptions: Vec::new(),
+            neural_filters: Vec::new(),
             frame_packing: Vec::new(),
             omnidirectional: Vec::new(),
             packed_regions: Vec::new(),

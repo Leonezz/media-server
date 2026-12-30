@@ -540,13 +540,19 @@ impl<T: Copy> Dpb<T> {
         entry.rap = Some(current);
         if entry.latency.is_some() {
             entry.group = self.packed_group.clone();
-            entry.signals = Some(
-                self.histories
-                    .queue(picture.layer, picture.field, signals)?,
-            );
+            entry.signals = Some(self.histories.queue(
+                picture.layer,
+                picture.field,
+                signals,
+                id,
+                picture.poc,
+            )?);
             entry.alpha = alpha::Queued::capture(signals);
             // A later decoded declaration can precede this picture at output.
             entry.regions = regions::Queued::capture(signals);
+        } else if signals.neural.is_some() {
+            self.histories
+                .hidden_neural(picture.layer, signals, id, picture.poc)?;
         }
         if let Some(queued) = entry.signals.as_ref() {
             self.histories.preview_vui_colour(

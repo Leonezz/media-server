@@ -314,6 +314,9 @@ impl History {
                         u.known |= mask;
                     } else if c.nnpfc_base_flag {
                         owners |= mask;
+                        if !item.incomplete && self.complete & mask != 0 {
+                            u.first_base |= mask;
+                        }
                     } else if !item.incomplete && self.complete & mask != 0 {
                         return Err(VvcCodecError::picture("NNPFC update without base in CLVS"));
                     }
@@ -417,6 +420,7 @@ mod tests {
             whole: 9,
             before: 9,
             known: 0,
+            first_base: 0,
         };
         Event {
             update,

@@ -17,6 +17,7 @@ mod image_format;
 mod layered;
 mod masks;
 mod modality;
+mod neural;
 mod omni;
 mod packed;
 mod packing;

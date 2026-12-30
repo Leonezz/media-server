@@ -3,7 +3,7 @@
 use super::{
     OutputError, OutputResult, VvcAlphaOutput, VvcAlphaState, VvcDisplayOutput, VvcDisplayState,
     VvcFilmGrainOutput, VvcFilmGrainState, VvcFramePackingOutput, VvcOrderSignal, VvcOutputBatch,
-    VvcSeiSource, masks, omni, packed, phase, text,
+    VvcSeiSource, masks, neural, omni, packed, phase, text,
 };
 use crate::{
     VvcLayerId,
@@ -296,6 +296,7 @@ struct Clvs<T> {
     packed: Persistent<T, packed::Update>,
     transforms: Option<(T, TransformGroup)>,
     text: Option<text::History<T>>,
+    neural: Option<Box<neural::History<T>>>,
     grain: Persistent<T, VvcFilmGrainState>,
     volume: Persistent<T, VvcDisplayState<VvcContentColourVolume>>,
     source_timing: Persistent<T, VvcDisplayState<VvcSourcePictureTiming>>,
@@ -319,6 +320,7 @@ pub(super) struct Queued {
     packed: packed::Queued,
     transforms: Option<TransformGroup>,
     text: Option<crate::access::TextGroup>,
+    neural: Option<u64>,
     grain: Option<(usize, u32, VvcFilmGrainState)>,
     volume_status: VvcColourVolumeStatus,
     volume: Option<(usize, u32, VvcDisplayState<VvcContentColourVolume>)>,
@@ -348,6 +350,7 @@ pub(super) struct Histories<T> {
     packed: packed::Order<T>,
     phase_entries: usize,
     text: text::Budget,
+    neural: neural::Budget,
     budget: masks::Budget,
 }
 
@@ -359,6 +362,7 @@ impl<T> Default for Histories<T> {
             packed: packed::Order::default(),
             phase_entries: 0,
             text: text::Budget::default(),
+            neural: neural::Budget::default(),
             budget: masks::Budget::default(),
         }
     }
@@ -413,16 +417,10 @@ impl<T: Copy> Histories<T> {
         }
     }
 
-    pub(super) fn queue(
-        &mut self,
-        layer: VvcLayerId,
-        signal: Signal,
-        input: crate::access::OutputSignals<'_>,
-    ) -> crate::VvcCodecResult<Queued> {
-        self.text.queue(input.text)?;
+    fn slot(&mut self, layer: VvcLayerId) -> usize {
         // Even an unannotated frame can follow a later-decoded update
         // in output order. Pin its slot now, before a layer-only restart.
-        let slot = match self.active(layer) {
+        match self.active(layer) {
             Some(slot) => slot,
             None => {
                 let i = self
@@ -442,6 +440,7 @@ impl<T: Copy> Histories<T> {
                     packed: Persistent(None),
                     transforms: None,
                     text: None,
+                    neural: None,
                     packing: Packing {
                         active: Persistent(None),
                         previous: None,
@@ -461,13 +460,43 @@ impl<T: Copy> Histories<T> {
                 });
                 i
             }
-        };
-        self.slots[slot].as_mut().expect("active CLVS").queued += 1;
+        }
+    }
+
+    /// Non-output pictures can carry decoding-order base definitions.
+    /// There is no release timestamp on which to infer their applicability.
+    pub(super) fn hidden_neural(
+        &mut self,
+        layer: VvcLayerId,
+        input: crate::access::OutputSignals<'_>,
+        id: T,
+        poc: i32,
+    ) -> crate::VvcCodecResult<()> {
+        let slot = self.slot(layer);
+        let clvs = self.slots[slot].as_mut().expect("active CLVS");
+        self.neural.queue(&mut clvs.neural, input, id, poc, false)?;
+        Ok(())
+    }
+
+    pub(super) fn queue(
+        &mut self,
+        layer: VvcLayerId,
+        signal: Signal,
+        input: crate::access::OutputSignals<'_>,
+        id: T,
+        poc: i32,
+    ) -> crate::VvcCodecResult<Queued> {
+        self.text.queue(input.text)?;
+        let slot = self.slot(layer);
+        let clvs = self.slots[slot].as_mut().expect("active CLVS");
+        let neural = self.neural.queue(&mut clvs.neural, input, id, poc, true)?;
+        clvs.queued += 1;
         Ok(Queued {
             slot,
             signal,
             packing: input.packing,
             text: input.text.cloned(),
+            neural,
             omni: omni::Queued::capture(input.omni, &mut self.omni_ordinal),
             packed: packed::Queued::capture(layer, input),
             transforms: input.transforms.cloned(),
@@ -503,6 +532,7 @@ impl<T: Copy> Histories<T> {
             packed,
             transforms,
             text,
+            neural,
             grain,
             volume_status,
             volume,
@@ -527,6 +557,8 @@ impl<T: Copy> Histories<T> {
     ) -> OutputResult<T, ()> {
         let clvs = self.slots[slot].as_mut().expect("queued CLVS");
         clvs.previous = clvs.previous.release(id, signal)?;
+        self.neural
+            .release(&mut clvs.neural, id, neural, &mut batch.neural_filters)?;
         packed.release(
             id,
             group,
@@ -686,6 +718,7 @@ impl<T: Copy> Histories<T> {
         let clvs = self.slots[slot].take().expect("active or queued CLVS");
         clvs.previous.close()?;
         self.text.retire(clvs.text);
+        self.neural.retire(clvs.neural);
         if let Some(history) = clvs.phase {
             self.phase_entries -= history.len();
         }
@@ -706,6 +739,7 @@ impl<T: Copy> Histories<T> {
         self.packed = packed::Order::default();
         self.phase_entries = 0;
         self.text = text::Budget::default();
+        self.neural = neural::Budget::default();
         self.budget = masks::Budget::default();
         Ok(())
     }
