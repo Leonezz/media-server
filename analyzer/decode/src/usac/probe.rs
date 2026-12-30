@@ -103,10 +103,15 @@ fn fd_measurements(region: &mut AudioRegion, ch: FdEvidence) {
     ];
 
     match ch.input {
-        FdInput::Overlap { samples, .. } if !samples.is_empty() => {
+        FdInput::Overlap {
+            prior: Some(prior), ..
+        } => {
+            region
+                .fields
+                .push(("Left window shape", format!("{:?}", prior.left_shape)));
             region
                 .series
-                .push(plot("Prior overlap", "Core sample", "FS", samples));
+                .push(plot("Prior overlap", "Core sample", "FS", prior.samples));
         }
         FdInput::Lpd {
             last,
@@ -127,10 +132,14 @@ fn fd_measurements(region: &mut AudioRegion, ch: FdEvidence) {
                 .series
                 .push(plot("Transition core PCM", "Core sample", "FS", core_pcm));
         }
-        FdInput::Overlap { .. } => {}
+        FdInput::Overlap { prior: None, .. } => {}
     }
-    if ch.windowing == Windowing::StopStart {
-        region.fields.push(("Effective window", "StopStart".into()));
+    match ch.windowing {
+        Windowing::StopStart => region.fields.push(("Effective window", "StopStart".into())),
+        Windowing::Standard(seq) if seq != ch.info.window_sequence => {
+            region.fields.push(("Effective window", format!("{seq:?}")));
+        }
+        _ => {}
     }
 }
 
@@ -432,7 +441,7 @@ pub(super) fn build(
                 }
                 match &mut fd.input {
                     FdInput::Overlap {
-                        samples,
+                        prior,
                         windows: spans,
                     } if !extended => {
                         append_windows(
@@ -440,7 +449,7 @@ pub(super) fn build(
                             access,
                             channel,
                             &fd.windowed,
-                            samples,
+                            prior.as_ref().map_or(&[], |p| p.samples.as_slice()),
                             std::mem::take(spans),
                         )?;
                     }

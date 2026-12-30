@@ -171,7 +171,7 @@ fn predict(
     } else {
         None
     };
-    let sequence = left.windowing();
+    let sequence = left.coded_windowing();
     // Before the first pair the stored shape flag for the MDST is zero
     // (sine). The IMDCT separately initializes its left synthesis ramp.
     let initial_shape = match left.previous {

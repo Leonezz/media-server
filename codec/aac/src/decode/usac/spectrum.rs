@@ -1,7 +1,9 @@
 //! Frequency-domain reconstruction (ISO/IEC 23003-3:2020 §§7.1–4,
 //! 7.7–8). The parser has already deinterleaved and zero-extended each
 //! transform. Only scalefactors and noise are walked in group/band order.
-use super::{DecodeError, Previous, WindowSequence, Windowing};
+use super::{
+    DecodeError, Previous, SynthesisWindow, WindowSequence, Windowing, filterbank::WindowSlope,
+};
 use crate::{
     decode::{spectral::inverse_power, tns},
     mpeg4_configuration::audio_specific_config::sampling_frequency_index::KnownFrequencyIndex,
@@ -108,21 +110,50 @@ pub(super) struct Channel<'a> {
 }
 
 impl<'a> Channel<'a> {
-    /// The same effective sequence selects the MDST kernel and IMDCT ramps.
-    pub(super) fn windowing(&self) -> Windowing {
+    /// The MDST uses the coded sequence, including the implied STOP_START.
+    /// Recovery of a discontinuous overlap happens only at synthesis.
+    pub(super) fn coded_windowing(&self) -> Windowing {
         let switched = match self.previous {
             Previous::Lpd(_) => true,
             Previous::Fd(previous) => previous.is_some_and(|p| {
-                matches!(
-                    p.info.window_sequence,
-                    WindowSequence::LongStart | WindowSequence::EightShort
-                )
+                Windowing::Standard(p.info.window_sequence).right_slope() == WindowSlope::Short
             }),
         };
         if switched && self.info.window_sequence == WindowSequence::LongStart {
             Windowing::StopStart
         } else {
             Windowing::Standard(self.info.window_sequence)
+        }
+    }
+
+    /// ISO/IEC 23003-3:2020 Table 138 specifies matching slopes.
+    /// ISO/IEC 23003-7:2022 §4.3.4.2.2 also requires decoding other
+    /// transitions. Match both halves to the shorter slope and use
+    /// the shape of the block supplying it. Never lengthen a short
+    /// tail: it may already contain the inner eight-short overlaps.
+    pub(super) fn synthesis_window(&self) -> SynthesisWindow {
+        let mut sequence = self.coded_windowing();
+        let left_shape = match self.previous {
+            Previous::Fd(None) => self.info.window_shape,
+            // The LPD transition replaces the whole left half after the
+            // symmetric transform. Its evidence has no FD overlap.
+            Previous::Lpd(_) => super::TransformShape::Sine,
+            Previous::Fd(Some(previous)) => {
+                let last = Windowing::Standard(previous.info.window_sequence);
+                match (last.right_slope(), sequence.left_slope()) {
+                    (WindowSlope::Long, WindowSlope::Short) => self.info.window_shape,
+                    (WindowSlope::Short, WindowSlope::Long) => {
+                        // LONG_START following a short tail already selected STOP_START.
+                        sequence = Windowing::Standard(WindowSequence::LongStop);
+                        previous.info.window_shape
+                    }
+                    _ => previous.info.window_shape,
+                }
+            }
+        };
+        SynthesisWindow {
+            sequence,
+            left_shape,
         }
     }
 

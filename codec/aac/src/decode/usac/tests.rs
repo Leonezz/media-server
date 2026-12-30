@@ -120,10 +120,17 @@ fn selected_measurements_match_pcm_across_window_switches_and_failures() {
             else {
                 panic!("expected one channel")
             };
-            let FdInput::Overlap { samples, windows } = &ch.input else {
+            let FdInput::Overlap {
+                prior: overlap,
+                windows,
+            } = &ch.input
+            else {
                 panic!("expected transform overlap");
             };
-            assert_eq!(*samples, prior);
+            assert_eq!(
+                overlap.as_ref().map(|p| &p.samples),
+                (i > 0).then_some(&prior)
+            );
             assert_eq!(ch.windowing == Windowing::StopStart, i == 3);
             if i == 3 {
                 assert_eq!(ch.info.window_sequence, WindowSequence::LongStart);
@@ -159,6 +166,7 @@ fn selected_measurements_match_pcm_across_window_switches_and_failures() {
                 assert_eq!(ch.quantized[..4], [0, 1, -3, 0]);
                 assert_eq!(*bits, 1..38);
                 assert_eq!(windows[0].previous[0].bits, 1..47);
+                let samples = &overlap.as_ref().unwrap().samples;
                 for j in 0..n {
                     let a = long(n, j, power([0, 1, -3, 0]));
                     let b = long(n, n + j, power([-13, 5, 0, 2]));
@@ -225,12 +233,72 @@ fn deferred_fd_tail_reproduces_every_symmetric_window() {
                 assert_eq!(half.len(), n / 2);
                 assert!(
                     window
-                        .outgoing_samples(&half, shape)
+                        .right_slope()
+                        .tail_samples(&half, shape)
                         .eq(block[n..].iter().copied()),
                     "{n} {window:?} {shape:?}"
                 );
             }
         }
+    }
+}
+
+#[test]
+fn mismatched_fd_slopes_use_the_short_side_without_losing_the_next_tail() {
+    let start = &[0x94, 0x88, 0x10, 0x49, 0xe3, 0x6c][..];
+    let start_kbd = &[0x94, 0x8c, 0x10, 0x49, 0xe3, 0x6c][..];
+    let stop = &[0x94, 0x98, 0x10, 0x49, 0xe3, 0x6c][..];
+    let stop_kbd = &[0x94, 0x9c, 0x10, 0x49, 0xe3, 0x6c][..];
+    let short = &[0x94, 0x90, 0x3f, 0x80][..];
+    // FDK AAC checkpoints inside the ramp. Each reference run has
+    // matching slopes and the same spectra as the discontinuous run.
+    for (config, n, checkpoints) in [
+        (MONO, 1024, [363, 476, 692]),
+        (&[0x18, 8, 0][..], 768, [483, 631, 922]),
+    ] {
+        for (i, (prior, next, regular_prior, regular_next)) in [
+            (FIRST, stop_kbd, start_kbd, stop_kbd),
+            (FIRST, short, start, short),
+            (start, FIRST, start, stop),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut d = decoder(config);
+            let mut control = decoder(config);
+            decode(&mut d, prior);
+            decode(&mut control, regular_prior);
+            let output = d.decode(Bytes::copy_from_slice(next)).unwrap();
+            assert_eq!(output.pcm, decode(&mut control, regular_next));
+            check(output.pcm[n * 17 / 32], checkpoints[i]);
+            let following = if next == short { stop } else { FIRST };
+            assert_eq!(decode(&mut d, following), decode(&mut control, following));
+        }
+    }
+}
+
+#[test]
+fn eight_short_between_two_long_windows_preserves_both_kbd_joins() {
+    // A nonzero last transform and internal overlaps. The control uses
+    // LONG_START and LONG_STOP with matching slopes and the same spectra.
+    let start_kbd = &[0x94, 0x8c, 0x10, 0x49, 0xe3, 0x6c][..];
+    let short_kbd = &[
+        0x12, 0x94, 0x7b, 0xc0, 0xcc, 0xe4, 0x0f, 0x21, 0x49, 0x50, 0x95, 0xb9, 0xd9, 0xcf, 0x06,
+        0x33, 0x54,
+    ][..];
+    let stop = &[0x94, 0x98, 0x10, 0x49, 0xe3, 0x6c][..];
+    for (config, n, left, right) in [(MONO, 1024, -356, 194), (&[0x18, 8, 0][..], 768, -480, 262)] {
+        let mut d = decoder(config);
+        let mut control = decoder(config);
+        decode(&mut d, FIRST);
+        decode(&mut control, start_kbd);
+        let a = decode(&mut d, short_kbd);
+        assert_eq!(a, decode(&mut control, short_kbd));
+        check(a[n * 17 / 32], left);
+        let b = decode(&mut d, FIRST);
+        assert_eq!(b, decode(&mut control, stop));
+        check(b[n * 17 / 32], right);
+        assert_eq!(decode(&mut d, FIRST), decode(&mut control, FIRST));
     }
 }
 

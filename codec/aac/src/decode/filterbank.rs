@@ -367,13 +367,35 @@ pub enum Windowing {
     StopStart,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowSlope {
+    Long,
+    Short,
+}
+
 impl Windowing {
-    fn short_right(self) -> bool {
-        matches!(
-            self,
+    pub(super) fn left_slope(self) -> WindowSlope {
+        match self {
             Self::StopStart
-                | Self::Standard(WindowSequence::LongStart | WindowSequence::EightShort)
-        )
+            | Self::Standard(WindowSequence::LongStop | WindowSequence::EightShort) => {
+                WindowSlope::Short
+            }
+            Self::Standard(WindowSequence::OnlyLong | WindowSequence::LongStart) => {
+                WindowSlope::Long
+            }
+        }
+    }
+
+    pub(super) fn right_slope(self) -> WindowSlope {
+        match self {
+            Self::StopStart
+            | Self::Standard(WindowSequence::LongStart | WindowSequence::EightShort) => {
+                WindowSlope::Short
+            }
+            Self::Standard(WindowSequence::OnlyLong | WindowSequence::LongStop) => {
+                WindowSlope::Long
+            }
+        }
     }
 
     /// Preserve the independent half of the right IMDCT wing before
@@ -393,18 +415,33 @@ impl Windowing {
         }
     }
 
-    /// Expand the retained half with the ordinary outgoing FD window.
-    pub(super) fn outgoing_samples(
+    /// Support of the outgoing symmetric half, before zero padding.
+    pub(super) fn short_tail_len(self, n: usize) -> Option<usize> {
+        (self.right_slope() == WindowSlope::Short).then(|| WindowSlope::Short.support(n))
+    }
+}
+
+impl WindowSlope {
+    fn ramp(self, n: usize) -> std::ops::Range<usize> {
+        match self {
+            Self::Long => 0..n,
+            Self::Short => switched_ramp(n),
+        }
+    }
+
+    pub(super) fn support(self, n: usize) -> usize {
+        self.ramp(n).end
+    }
+
+    /// Mirror the retained half with the falling slope actually used
+    /// at this boundary, including a shortened overlap on recovery.
+    pub(super) fn tail_samples(
         self,
         half: &[f32],
         shape: WindowShape,
     ) -> impl Iterator<Item = f32> {
         let n = 2 * half.len();
-        let ramp = if self.short_right() {
-            switched_ramp(n)
-        } else {
-            0..n
-        };
+        let ramp = self.ramp(n);
         let slope = Transform::for_size(ramp.len()).window(shape);
         let flat = ramp.start;
         half.iter()
@@ -416,11 +453,6 @@ impl Windowing {
                     .chain(std::iter::repeat_n(0., flat)),
             )
             .map(|(v, w)| v * w)
-    }
-
-    /// Support of the outgoing symmetric half, before zero padding.
-    pub(super) fn short_tail_len(self, n: usize) -> Option<usize> {
-        self.short_right().then(|| switched_ramp(n).end)
     }
 }
 
@@ -482,11 +514,8 @@ fn window_long(
             1.
         }
     };
-    let stop = matches!(
-        windowing,
-        Windowing::StopStart | Windowing::Standard(WindowSequence::LongStop)
-    );
-    let start = windowing.short_right();
+    let stop = windowing.left_slope() == WindowSlope::Short;
+    let start = windowing.right_slope() == WindowSlope::Short;
     for i in 0..n {
         out[i] = signal(i) * rising(i, previous_shape, stop);
         let j = 2 * n - 1 - i;

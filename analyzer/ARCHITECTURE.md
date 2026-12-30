@@ -1507,6 +1507,12 @@ noise and prediction state. Only two FD channels share stereo tools
 and a previous downmix. Returning to joint prediction retains the left
 FD slope even if the right channel came from LPD. Both channels commit
 together after successful synthesis.
+For mismatched FD slopes (ISO/IEC 23003-7:2022 §4.3.4.2.2), the
+synthesis window uses the shorter overlap and its shape on both halves.
+Complex stereo prediction still uses the coded sequence and the
+previous FD frame's coded shape. The probe retains the signalled
+sequence and reports the effective window, left shape and exact
+support of the previous frame.
 Conventional eSBR uses a 1024-sample core with 32 analysis bands at 2:1
 or a 768-sample core with 24 analysis bands at 8:3. Both produce 32 QMF
 slots and 2048 samples per output channel. At 4:1 a 1024-sample core feeds
