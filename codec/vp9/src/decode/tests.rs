@@ -386,6 +386,119 @@ fn segmented_decode_and_trace_share_pixels_references_and_fields() {
 }
 
 #[test]
+fn segmented_altref_preserves_per_block_reference_decisions() {
+    // First three coded frames (key, hidden ALTREF, displayed inter) from FFmpeg 9.1,
+    // libvpx-vp9 1.17.0, two passes, 40 frames of 32x32 yuv420p at 24 fps.
+    // Left Y = 96 for t < 4, then 150. Right Y = 130 + 40 * min(t, 2). U = V = 128.
+    // -threads 1 -deadline good -cpu-used 0 -b:v 32k -g 40 -auto-alt-ref 1
+    // -lag-in-frames 25 -aq-mode 1. IVF and superframe index removed.
+    let key: &[u8] = &[
+        0x82, 0x49, 0x83, 0x42, 0x00, 0x01, 0xf0, 0x01, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x10,
+        0x34, 0x07, 0x01, 0x80, 0x80, 0xe0, 0x30, 0x0a, 0x0f, 0x10, 0x78, 0x82, 0xc0, 0x41, 0x80,
+        0x00, 0x00, 0x00, 0x60, 0x60, 0x00, 0x00, 0x50, 0x6c, 0x7f, 0xff, 0xf8, 0x50, 0x69, 0xff,
+        0x99, 0x03, 0x3e, 0x00,
+    ];
+    let altref: &[u8] = &[
+        0x84, 0x00, 0x80, 0x49, 0x7a, 0x00, 0x82, 0x06, 0x60, 0x18, 0x0c, 0x06, 0x01, 0x41, 0xe2,
+        0x0f, 0x10, 0x58, 0x08, 0x30, 0x00, 0x00, 0x00, 0x0c, 0x60, 0x00, 0x00, 0x68, 0x83, 0x7f,
+        0xff, 0xf3, 0xdc, 0xc1, 0x43, 0xff, 0xfb, 0x7c, 0x19, 0x02, 0xdc, 0xe0, 0x00,
+    ];
+    let inter: &[u8] = &[
+        0x86, 0x00, 0x40, 0x96, 0x9c, 0x00, 0x42, 0xc2, 0x00, 0x00, 0xc0, 0x23, 0xa8, 0x00, 0x75,
+        0x36, 0xf3, 0xe0,
+    ];
+
+    let mut normal = Decoder::new();
+    let mut traced = Decoder::new();
+    let mut inspect = |id, input: &[u8]| {
+        let plain = Decoded::decode_with_exact(
+            input,
+            FrameRequest {
+                capture: Capture::Off,
+                ..request(&mut normal, id, &mut || false)
+            },
+        )
+        .unwrap();
+        let report = Decoded::inspect_slice_with(input, request(&mut traced, id, &mut || false));
+        let frame = report.parsed.unwrap();
+        assert_eq!(plain.header, frame.header);
+        assert_eq!(plain.after, frame.after);
+        assert_eq!(plain.used_slots, frame.used_slots);
+        for (a, b) in plain.frame.planes.iter().zip(&frame.frame.planes) {
+            assert_eq!(a.data, b.data);
+        }
+        check_coverage(&report.tree, input.len());
+        (frame, report.tree)
+    };
+
+    let mode = "segmentation_params.segmentation_abs_or_delta_update";
+    for (id, input, pos) in [
+        (0, key, BitPos::new(22, 5)),
+        (1, altref, BitPos::new(13, 0)),
+    ] {
+        let (frame, tree) = inspect(id, input);
+        assert_eq!(frame.header.shown(), id == 0);
+        let flag = tree.find_by_path(mode).unwrap();
+        assert_eq!(flag.coding, BitCoding::Flag);
+        assert_eq!((flag.span.start, flag.span.wire_bits()), (pos, 1));
+        assert_eq!(tree.node_at_bit(pos), BitHit::Node(flag.id));
+        assert_eq!(flag.value, SyntaxValue::Bool(false));
+        assert_eq!(flag.value_info().unwrap().label, "Delta");
+        assert!(tree.find_by_path("reference_select").is_none());
+    }
+
+    let (frame, tree) = inspect(2, inter);
+    let map = frame.inspection.unwrap();
+    assert!(map.segmented && tree.find_by_path(mode).is_none());
+    assert_eq!(frame.used_slots, 0b101);
+    assert_eq!(map.block(0, 0).unwrap().1.mode.ref_frame, [1, 0]);
+    assert_eq!(map.block(16, 0).unwrap().1.mode.ref_frame, [1, 3]);
+    // The left block copies LAST. The right averages LAST and ALTREF.
+    assert!(
+        frame.frame.planes[0]
+            .visible()
+            .all(|row| row[..16] == [96; 16] && row[16..] == [170; 16])
+    );
+
+    for (path, value, label, pos, bits) in [
+        (
+            "reference_select",
+            true,
+            "REFERENCE_MODE_SELECT",
+            BitPos::new(11, 6),
+            1,
+        ),
+        (
+            "block[0].comp_mode",
+            false,
+            "SINGLE_REFERENCE",
+            BitPos::new(14, 6),
+            0,
+        ),
+        (
+            "block[2].comp_mode",
+            true,
+            "COMPOUND_REFERENCE",
+            BitPos::new(15, 1),
+            4,
+        ),
+    ] {
+        let symbol = tree.find_by_path(path).unwrap();
+        assert_eq!(symbol.coding, BitCoding::Arithmetic);
+        assert_eq!(symbol.value, SyntaxValue::Bool(value));
+        assert_eq!(symbol.value_info().unwrap().label, label);
+        assert_eq!((symbol.span.start, symbol.span.wire_bits()), (pos, bits));
+        // An interval needing no normalization leaves this bit to the next symbol.
+        let owner = if bits == 0 {
+            tree.find_by_path("block[0].single_ref_p1").unwrap()
+        } else {
+            symbol
+        };
+        assert_eq!(tree.node_at_bit(pos), BitHit::Node(owner.id));
+    }
+}
+
+#[test]
 fn four_tiles_use_big_endian_sizes_and_reset_the_boolean_interval() {
     let mut decoder = Decoder::new();
     let report = Decoded::inspect_slice_with(TILES, request(&mut decoder, 1, &mut || false));

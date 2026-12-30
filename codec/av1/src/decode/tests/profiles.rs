@@ -11,7 +11,14 @@ use crate::{
 };
 
 /// Replay the same OBUs through the syntax reader and the traced decoder.
-fn replay(mut bytes: &[u8]) -> Vec<Unit> {
+fn replay(bytes: &[u8]) -> Vec<Unit> {
+    replay_observing(bytes, |_| {})
+}
+
+fn replay_observing(
+    mut bytes: &[u8],
+    mut observe: impl FnMut(&wire_codec::SyntaxTree),
+) -> Vec<Unit> {
     let mut active = None;
     let mut pictures = Vec::new();
     while !bytes.is_empty() {
@@ -42,6 +49,7 @@ fn replay(mut bytes: &[u8]) -> Vec<Unit> {
         .unwrap();
         let unit = report.parsed.unwrap();
         assert_eq!(report.tree.nodes[0].span.byte_range(), 0..raw.len());
+        observe(&report.tree);
         assert!(!report.tree.is_partial());
         assert_eq!(parsed.picture.is_some(), unit.picture.is_some());
         if let Some(picture) = unit.picture {
@@ -78,13 +86,133 @@ fn uniform(frame: &Frame, values: [u16; 3]) {
 }
 
 // FNV-1a over the native u16 samples, excluding stride and frame padding.
-fn check_planes(frame: &Frame, expected: [u64; 3]) {
-    assert_eq!(frame.planes.len(), 3);
+fn check_planes<const N: usize>(frame: &Frame, expected: [u64; N]) {
+    assert_eq!(frame.planes.len(), N);
     for (p, hash) in frame.planes.iter().zip(expected) {
         let actual = p.rows().flatten().fold(0xcbf29ce484222325u64, |a, &v| {
             (a ^ u64::from(v)).wrapping_mul(0x100000001b3)
         });
         assert_eq!(actual, hash);
+    }
+}
+
+// aomenc 3.15.3 --monochrome --limit=1 --lag-in-frames=0 --passes=1
+// --obu --cpu-used=2 --end-usage=q
+// --cq-level=46 --enable-restoration=1 --enable-cdef=0 --loopfilter-control=0.
+// Sequence payload and frame OBU are separate, as in the other profile tests.
+fn restored_monochrome(seq: &[u8], frame: &[u8], hash: u64) -> (Unit, wire_codec::SyntaxTree) {
+    let plain = read(&mut decoder(seq), frame).unwrap().unwrap();
+    let report = DecodedObu::inspect_slice_with(frame, request(&mut decoder(seq), &mut || false));
+    let picture = report.parsed.unwrap().picture.unwrap();
+    assert!(!report.tree.is_partial());
+    assert_eq!(picture.header, plain.header);
+    assert_eq!(
+        picture.inspection.as_ref().unwrap().tiles,
+        plain.inspection.as_ref().unwrap().tiles
+    );
+    check_planes(&plain.reference, [hash]);
+    check_planes(&picture.reference, [hash]);
+    (picture, report.tree)
+}
+
+fn restoration_symbol(
+    tree: &wire_codec::SyntaxTree,
+    unit: usize,
+    field: &str,
+    value: u64,
+    label: &str,
+    bits: std::ops::Range<u64>,
+) {
+    let path = format!("restoration_unit[{unit}].{field}");
+    let node = tree.find_by_path(&path).unwrap();
+    assert_eq!(node.desc.key, format!("codec-av1/filter@1.{field}"));
+    assert_eq!(
+        node.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Code)
+    );
+    assert_eq!(node.value, SyntaxValue::UInt(value));
+    let info = node.value_info().unwrap();
+    assert_eq!(info.key, wire_codec::ValueKey::Exact(value));
+    assert_eq!(info.label, label);
+    // The range decoder may retire fewer bits than the symbol's nominal width.
+    assert_eq!(node.coding, wire_codec::BitCoding::Arithmetic);
+    assert_eq!(
+        node.span.start.to_wire_bits()..node.span.end.to_wire_bits(),
+        bits
+    );
+    assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
+}
+
+#[test]
+fn switchable_plane_and_individual_restoration_units_use_distinct_code_spaces() {
+    // 512x16. Left half: Y=163 at x=0,9,18,... and 128 elsewhere.
+    // Right half: repeat [118, 122, 127, 129, 134] on every row.
+    let (picture, tree) = restored_monochrome(
+        &[0x18, 0x20, 0xff, 0xfe, 0xca, 0x20],
+        &[
+            0x32, 0x55, 0x45, 0x70, 0x00, 0x00, 0x27, 0x80, 0x9d, 0x2d, 0x8d, 0xdc, 0x61, 0x53,
+            0x7b, 0x21, 0x29, 0x3d, 0x7a, 0xc6, 0xa8, 0xd0, 0x63, 0xd4, 0xfe, 0xf7, 0xf1, 0xd8,
+            0x3d, 0xee, 0x3e, 0x8d, 0x0e, 0xa0, 0x3c, 0x3c, 0xdd, 0x86, 0xd5, 0xa0, 0xa3, 0x1d,
+            0xab, 0x35, 0x92, 0xdb, 0xca, 0x40, 0xd7, 0x22, 0xd2, 0x35, 0xb5, 0x19, 0xa0, 0xda,
+            0xc9, 0x7c, 0x99, 0x23, 0x56, 0x3f, 0xf1, 0x1c, 0x5b, 0xd9, 0x39, 0xb0, 0x18, 0x7d,
+            0x90, 0xaa, 0x11, 0x5e, 0xea, 0x8e, 0xea, 0x31, 0x1e, 0x0f, 0xd7, 0x37, 0xd5, 0x2c,
+            0xbb, 0xb5, 0x48,
+        ],
+        0x493e2e57128606f7,
+    );
+    let plane = tree.find_by_path("lr_params.plane[0].lr_type").unwrap();
+    assert_eq!(plane.value, SyntaxValue::UInt(1));
+    assert_eq!(plane.value_info().unwrap().label, "RESTORE_SWITCHABLE");
+    restoration_symbol(&tree, 0, "restoration_type", 1, "RESTORE_WIENER", 64..66);
+    restoration_symbol(&tree, 1, "restoration_type", 2, "RESTORE_SGRPROJ", 544..545);
+    restoration_symbol(&tree, 1, "lr_sgr_set", 14, "SGR 14", 545..549);
+    let inspect = picture.inspection.unwrap();
+    let left = inspect.restoration_at(&picture.header, 0, 255, 0).unwrap();
+    let right = inspect.restoration_at(&picture.header, 0, 256, 0).unwrap();
+    assert_eq!((left.col, left.kind), (0, 1));
+    assert_eq!((right.col, right.kind, right.sgr_set), (1, 2, 14));
+    assert!(
+        tree.find_by_path("restoration_unit[0].lr_sgr_set")
+            .is_none()
+    );
+    // Set 14 disables the radius-one pass. Its second weight is inferred.
+    assert_eq!(right.sgr_xqd, [-61, 95]);
+    assert!(
+        tree.find_by_path("restoration_unit[1].sgr_xqd[0]")
+            .is_some()
+    );
+    assert!(
+        tree.find_by_path("restoration_unit[1].sgr_xqd[1]")
+            .is_none()
+    );
+}
+
+#[test]
+fn fixed_self_guided_plane_signals_a_flag_and_both_weights_for_set_seven() {
+    // 64x32, alternating 13-column stripes of Y=118 and Y=138.
+    let (picture, tree) = restored_monochrome(
+        &[0x18, 0x15, 0x3f, 0xfb, 0x28, 0x80],
+        &[
+            0x32, 0x12, 0x46, 0xe0, 0x00, 0x00, 0x5e, 0x00, 0xc1, 0xfd, 0xfa, 0xb9, 0x3b, 0x11,
+            0x91, 0x14, 0xd1, 0xbf, 0xd8, 0x14,
+        ],
+        0xe2e850d1d0c83925,
+    );
+    let plane = tree.find_by_path("lr_params.plane[0].lr_type").unwrap();
+    assert_eq!(plane.value, SyntaxValue::UInt(3));
+    assert_eq!(plane.value_info().unwrap().label, "RESTORE_SGRPROJ");
+    assert!(tree.find_by_path("restoration_type").is_none());
+    let flag = tree
+        .find_by_path("restoration_unit[0].use_sgrproj")
+        .unwrap();
+    assert_eq!(flag.value, SyntaxValue::Bool(true));
+    restoration_symbol(&tree, 0, "lr_sgr_set", 7, "SGR 7", 66..70);
+    let inspect = picture.inspection.unwrap();
+    let unit = inspect.restoration_at(&picture.header, 0, 0, 0).unwrap();
+    assert_eq!((unit.kind, unit.sgr_set), (2, 7));
+    for index in 0..2 {
+        let path = format!("restoration_unit[0].sgr_xqd[{index}]");
+        assert!(tree.find_by_path(&path).is_some());
     }
 }
 
@@ -149,6 +277,91 @@ fn monochrome_has_one_native_plane_in_every_stage() {
                 Err(crate::decode::PredictionError::OutsidePicture)
             ));
         }
+    }
+}
+
+#[test]
+fn hidden_references_preserve_inter_prediction_symbols() {
+    use wire_codec::{
+        BitCoding, SyntaxTree,
+        SyntaxValue::{Bool, UInt},
+    };
+
+    // First two temporal units of 16x16 fading quadrants and a 32x32 moving
+    // edge, encoded by aomenc at speed 1 with CQ 44 and 32 respectively.
+    // The visible inter pictures depend on the hidden references below.
+    let mut observed = Vec::new();
+    let mut check = |tree: &SyntaxTree| {
+        for n in &tree.nodes {
+            if !matches!(
+                n.name(),
+                "interintra_mode"
+                    | "interp_filter"
+                    | "compound_mode"
+                    | "compound_type"
+                    | "mask_type"
+            ) {
+                continue;
+            }
+            assert_eq!(n.coding, BitCoding::Arithmetic);
+            assert_eq!(n.status, NodeStatus::Ok);
+            assert_eq!(tree.node_at_bit(n.span.start), BitHit::Node(n.id));
+            observed.push((
+                n.name(),
+                n.value.clone(),
+                n.value_info().unwrap().label,
+                n.span.start.to_wire_bits()..n.span.end.to_wire_bits(),
+            ));
+        }
+    };
+    let fade = replay_observing(
+        &[
+            0x12, 0, 0x0a, 0x0a, 0, 0, 0, 1, 0x9f, 0xf9, 0xf5, 0xf0, 0, 0x80, 0x32, 0x10, 0x14, 0,
+            0x23, 0, 0, 0, 0xa0, 0x11, 0x7e, 6, 0x8e, 0x58, 0x54, 0x92, 0x3a, 0x20, 0x12, 0, 0x32,
+            0x1f, 0x29, 4, 0x70, 0x20, 0, 0, 1, 0xb1, 0xe0, 0, 0x20, 0, 8, 0x80, 0, 0xc9, 0x7b,
+            0x42, 0xda, 0xb5, 0xf9, 0x83, 0x5a, 0xdb, 0x78, 0xb5, 0x4b, 0x8e, 0x82, 0xa6, 0x94,
+            0x32, 0x11, 0x29, 2, 0x70, 0x40, 0, 0x10, 0x11, 0xb4, 0, 0, 0x20, 0, 9, 0xc0, 0, 0x79,
+            0x60, 0x32, 0x10, 0x29, 1, 0x40, 0x80, 0, 0x20, 0x51, 0xb5, 0, 0, 0x20, 0, 9, 0xc0, 0,
+            0x7c, 0x32, 0x11, 0x32, 1, 0xe2, 0, 0, 0x68, 0xa3, 0x6c, 0, 0, 0x40, 0, 0x13, 0x80, 0,
+            0x79, 0x60,
+        ],
+        &mut check,
+    );
+    let edge = replay_observing(
+        &[
+            0x12, 0, 0x0a, 0x0a, 0, 0, 0, 2, 0x27, 0xfe, 0x7d, 0x7c, 0, 0x20, 0x32, 0x1c, 0x14, 0,
+            0x22, 0x20, 0, 0, 0xa0, 0xb4, 0xcb, 0x51, 0xb4, 0x8f, 0x30, 0xb3, 0xca, 0xe1, 0x7b, 1,
+            0x28, 0x75, 0x5f, 0x83, 0x40, 0x76, 0x68, 0xee, 0x14, 0x80, 0x12, 0, 0x32, 0x12, 0x29,
+            3, 0xf0, 0x20, 0, 0, 0x1e, 0xb1, 0, 0, 2, 0x20, 0, 0xb4, 0x3c, 0x97, 0x75, 0x3a, 0x32,
+            0x11, 0x29, 1, 0xf0, 0x40, 0, 0x10, 0x13, 0xae, 0x20, 0, 0, 0x94, 0, 0xb4, 0xac, 0xf2,
+            0x10, 0x32, 0x0f, 0x32, 1, 0xe1, 0, 0, 0x40, 0xa3, 0x60, 0, 0, 1, 0x10, 0, 0x8e, 0x68,
+        ],
+        &mut check,
+    );
+    assert_eq!(
+        observed,
+        [
+            ("interintra_mode", UInt(0), "II_DC_PRED", 153..157),
+            ("interp_filter", UInt(2), "EIGHTTAP_SHARP", 143..151),
+            ("interp_filter", UInt(1), "EIGHTTAP_SMOOTH", 155..158),
+            ("compound_mode", UInt(0), "NEAREST_NEARESTMV", 135..137),
+            ("compound_type", Bool(true), "COMPOUND_DIFFWTD", 139..140),
+            ("mask_type", Bool(false), "UNIFORM_45", 140..141),
+        ]
+    );
+    for (pictures, expected) in [
+        (
+            fade,
+            [0x0d8bdf56b406010a, 0xf906f6dd67750825, 0xf906f6dd67750825],
+        ),
+        (
+            edge,
+            [0x78bea1255a857765, 0x8e998f63c54bb725, 0x8e998f63c54bb725],
+        ),
+    ] {
+        let mut visible = pictures.iter().filter_map(|p| p.display.as_deref());
+        assert_eq!(visible.clone().count(), 2);
+        check_planes(visible.nth(1).unwrap(), expected);
     }
 }
 
