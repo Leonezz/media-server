@@ -35,13 +35,13 @@ mod vvc_metadata;
 mod vvc_projection;
 pub use av2_metadata::{Av2FrameMetadata, Av2MetadataOrigin};
 pub use codec_h26x::{
-    VvcConstituentFrame, VvcFacePrediction, VvcFaceVideoSignal, VvcNeuralMode,
+    VvcConstituentFrame, VvcFacePrediction, VvcFaceVideoSignal, VvcHashMethod, VvcNeuralMode,
     VvcSignedContentIgnore, VvcSignedContentSignal, VvcTextOperation, VvcTextPurpose,
 };
 pub use codec_vvc::access::{VvcColourTransformState, VvcColourVolumeStatus};
 pub use codec_vvc::access::{
-    VvcFaceVideoAssociation, VvcNeuralUpdateKind, VvcProcessingUpdateKind,
-    VvcSignedContentAssociation,
+    VvcFaceVideoAssociation, VvcHashComponentCheck, VvcHashScope, VvcNeuralUpdateKind,
+    VvcProcessingUpdateKind, VvcSignedContentAssociation,
 };
 pub use codec_vvc::output::{
     VvcAlphaSampleEnd, VvcAlphaState, VvcDisplayState, VvcFaceVideoRole, VvcFilmGrainState,
@@ -49,8 +49,9 @@ pub use codec_vvc::output::{
 };
 pub use vvc_metadata::{
     VvcAlphaLifetime, VvcAnnotation, VvcAnnotationSources, VvcColourTransform, VvcDepth,
-    VvcFaceDeclaration, VvcFaceInstance, VvcFaceRelease, VvcMessageReference, VvcNeuralDeclaration,
-    VvcNeuralEntry, VvcNeuralRelease, VvcOmnidirectionalPresentation, VvcOptimization, VvcPacking,
+    VvcFaceDeclaration, VvcFaceInstance, VvcFaceRelease, VvcHashDeclaration,
+    VvcInclusionDeclaration, VvcMessageReference, VvcNeuralDeclaration, VvcNeuralEntry,
+    VvcNeuralRelease, VvcOmnidirectionalPresentation, VvcOptimization, VvcPacking,
     VvcPictureMetadata, VvcPresentation, VvcProcessingDeclaration, VvcSeiSource,
     VvcSequenceMetadata, VvcSignedDeclaration, VvcTextRelease, VvcTextUpdate, VvcVuiAspectRatio,
 };

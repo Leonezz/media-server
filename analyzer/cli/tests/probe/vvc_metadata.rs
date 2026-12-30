@@ -1794,6 +1794,200 @@ fn vvc_neural_expired_filter_attributes_the_original_or_queued_activation() {
 }
 
 #[test]
+fn vvc_picture_hashes_check_component_counts_without_decoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("declarations.vvc");
+    let path = file.to_str().unwrap();
+    // Keep VTM's three MD5s. The first picture also carries a monochrome
+    // CRC on a colour SPS and a reserved method. Neither hides the MD5.
+    let extra = [132, 4, 1, 0xff, 0x12, 0x34, 132, 2, 255, 0x80];
+    std::fs::write(
+        &file,
+        timing_with_sei(&[129, 1, 0xc0], [&extra, &[], &[]], &[129, 1, 0x40]),
+    )
+    .unwrap();
+    let query = ["query", "picture-hashes", path];
+    let all = report(&query);
+    let rows = all["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    for (i, method, check, single, offset) in [
+        (0, "crc", "mismatch", true, 2),
+        (1, "reserved", "ignored_reserved_method", true, 8),
+        (2, "md5", "matches", false, 2),
+    ] {
+        let r = &rows[i];
+        assert_eq!(r["view"], "both");
+        assert_eq!(r["record"], 7);
+        assert_eq!(r["method"], method);
+        assert_eq!(r["single_component"], single);
+        assert_eq!(r["component_check"], check);
+        assert_eq!(r["scope"], "picture");
+        assert_eq!(r["subpicture_ids"], json!([]));
+        assert_eq!(r["pixels_checked"], false);
+        assert_eq!(r["rbsp_byte"], offset);
+        assert_eq!(r["source"]["rbsp_byte"], offset);
+    }
+    assert_eq!(rows[1]["reserved_method"], 255);
+    let page = report(&[&query[..], &["--limit", "2", "--cursor", "2"]].concat());
+    assert_eq!(page["data"]["rows"], json!(rows[2..4]));
+    assert_eq!(page["data"]["next_cursor"], 4);
+    let request = json!({"id":"hash","command":"query.picture-hashes","record":7});
+    let out = super::plan::from_stdin(&["run", path, "--stdio"], format!("{request}\n"), 0);
+    let rpc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(rpc["result"]["data"]["rows"], json!(rows[..3]));
+
+    // A local zero cannot retract a prior assertion in the same CLVS.
+    let pictures = report(&["query", "pictures", path]);
+    let p = &pictures["data"]["rows"];
+    assert_eq!(p[0]["vvc_picture_hash_declarations"], 3);
+    for (i, flag, source) in [
+        (0, json!(true), json!(4)),
+        (1, Value::Null, Value::Null),
+        (2, json!(false), json!(12)),
+    ] {
+        let claim = &p[i]["vvc_parameter_sets_inclusion"];
+        assert_eq!(claim, &p[i]["vvc_selected_parameter_sets_inclusion"]);
+        assert_eq!(claim["self_contained_signalled"], true);
+        assert_eq!(claim["psii_self_contained_clvs_flag"], flag);
+        assert_eq!(claim["source"]["record"], source);
+    }
+    let displays = report(&["query", "displays", path]);
+    for (i, picture) in [0, 2, 1].into_iter().enumerate() {
+        let displayed = &displays["data"]["rows"][i];
+        assert_eq!(displayed["picture"], picture);
+        assert_eq!(
+            displayed["vvc_parameter_sets_inclusion"],
+            p[picture]["vvc_parameter_sets_inclusion"]
+        );
+    }
+}
+
+#[test]
+fn vvc_picture_hashes_keep_signalled_subpicture_ids_and_the_original_carrier() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("scope.vvc");
+    let path = file.to_str().unwrap();
+    let eob = [0, 0, 0, 1, 0, 0xb1];
+    let clip = include_bytes!("../../../../codec/vvc/tests/vtm-subpic-id31.vvc");
+    // Even when the nesting names both subpictures, this is no CLVS assertion.
+    let partial = [0, 0, 0, 1, 0, 0xb9, 133, 5, 0x54, 0xb6, 129, 1, 0xc0, 0x80];
+    let suffix = [
+        0, 0, 0, 1, 0, 0xc1, 133, 8, 0x5a, 0xe0, 132, 4, 1, 0xff, 0x12, 0x34, 133, 12, 0x54, 0xb6,
+        132, 8, 1, 0x7f, 1, 2, 3, 4, 5, 6, 0x80,
+    ];
+    std::fs::write(
+        &file,
+        [
+            &clip[..135],
+            &partial,
+            &clip[135..1830],
+            &suffix,
+            &clip[1830..],
+            &eob,
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let pictures = report(&["query", "pictures", path]);
+    let psii = &pictures["data"]["rows"][0]["vvc_parameter_sets_inclusion"];
+    assert_eq!(psii["self_contained_signalled"], false);
+    assert!(psii["psii_self_contained_clvs_flag"].is_null());
+    assert_eq!(
+        psii["source"],
+        json!({"unit_id":2,"record":2,"rbsp_byte":6})
+    );
+    let hashes = report(&["query", "picture-hashes", path]);
+    let rows = &hashes["data"]["rows"];
+    for (i, ids, offset, check) in [
+        (1, json!([3]), 6, "mismatch"),
+        (2, json!([3, 1]), 16, "matches"),
+    ] {
+        assert_eq!(rows[i]["scope"], "subpictures");
+        assert_eq!(rows[i]["subpicture_ids"], ids);
+        assert_eq!(rows[i]["rbsp_byte"], offset);
+        assert_eq!(rows[i]["component_check"], check);
+    }
+
+    // OLS 1 keeps layer 3. Its direct hash moves into NAL 8, previously
+    // occupied by a layer 0 wrapper which applied to both layers.
+    let ols = include_bytes!("../../../../codec/vvc/tests/vtm-ols.vvc");
+    let nested = [
+        0, 0, 0, 1, 0, 0xc1, 133, 8, 0x75, 0xc0, 132, 4, 1, 0xff, 0x12, 0x34, 0x80,
+    ];
+    std::fs::write(&file, [&ols[..330], &nested, &ols[330..], &eob].concat()).unwrap();
+    let query = |entity| {
+        report(&[
+            "query",
+            entity,
+            path,
+            "--vvc-operating-point",
+            "1:0",
+            "--record",
+            "14",
+        ])
+    };
+    let output = query("pictures");
+    assert_eq!(
+        output["data"]["rows"][0]["vvc_picture_hash_declarations"],
+        2
+    );
+    assert_eq!(
+        output["data"]["rows"][0]["vvc_selected_picture_hash_declarations"],
+        1
+    );
+    let output = query("picture-hashes");
+    let rows = output["data"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["scope"], "only_subpicture");
+    assert_eq!(rows[0]["spatial"], 3);
+    assert_eq!(rows[0]["source"]["record"], 8);
+    assert_eq!(rows[1]["source"]["record"], 15);
+    assert_eq!(rows[2]["source"], rows[1]["source"]);
+    for (r, (view, nal)) in rows
+        .iter()
+        .zip([("physical", 8), ("physical", 15), ("selected", 8)])
+    {
+        assert_eq!(r["view"], view);
+        assert_eq!(r["nal_index"], nal);
+    }
+}
+
+#[test]
+fn vvc_inclusion_uses_each_layer_and_maps_surviving_local_indices_to_physical_units() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("inclusion.vvc");
+    let clip = include_bytes!("../../../../codec/vvc/tests/vtm-grouped.vvc");
+    // One discardable NAL before the base-layer assertion shifts both indices.
+    let base = [0, 0, 0, 1, 64, 185, 0, 0, 0, 1, 0, 185, 129, 1, 0xc0, 128];
+    let upper = [0, 0, 0, 1, 1, 185, 129, 1, 0x40, 128];
+    std::fs::write(
+        &file,
+        [
+            &clip[..196],
+            &base,
+            &clip[196..482],
+            &upper,
+            &clip[482..],
+            &[0, 0, 0, 1, 0, 0xb1],
+        ]
+        .concat(),
+    )
+    .unwrap();
+    let pictures = report(&["query", "pictures", file.to_str().unwrap()]);
+    for (layer, nal) in [(0, 7), (1, 13)] {
+        let row = &pictures["data"]["rows"][layer];
+        let raw = &row["vvc_parameter_sets_inclusion"];
+        let selected = &row["vvc_selected_parameter_sets_inclusion"];
+        assert_eq!(row["spatial"], layer);
+        assert_eq!(raw["nal_index"], nal);
+        assert_eq!(selected["nal_index"], nal - 1);
+        assert_eq!(selected["self_contained_signalled"], layer == 0);
+        assert_eq!(selected["source"], raw["source"]);
+        assert_eq!(raw["source"]["record"], nal);
+    }
+}
+
+#[test]
 fn vvc_face_video_separates_the_decoding_predictor_from_released_sources() {
     // The decoding order is POC 0, 2, 1. The predicted point uses the
     // dimensions of the first base, but the middle POC supplies the

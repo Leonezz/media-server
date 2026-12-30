@@ -9,8 +9,8 @@ pub use history::{
 };
 pub(super) use updates::Updates;
 pub use updates::{
-    VvcFaceDeclaration, VvcNeuralDeclaration, VvcProcessingDeclaration, VvcSignedDeclaration,
-    VvcTextUpdate,
+    VvcFaceDeclaration, VvcHashDeclaration, VvcInclusionDeclaration, VvcNeuralDeclaration,
+    VvcProcessingDeclaration, VvcSignedDeclaration, VvcTextUpdate,
 };
 
 use super::{
@@ -721,6 +721,10 @@ impl History {
                         au.neural_updates(layer),
                         au.signed_content_updates(layer),
                         au.face_video_updates(layer),
+                        (
+                            au.parameter_sets_inclusion(layer),
+                            au.picture_hash_components(layer),
+                        ),
                         |at| Some(origin(at)),
                     ),
                 )
@@ -853,6 +857,7 @@ impl Sources {
                         au.neural_updates(),
                         au.signed_content_updates(),
                         au.face_video_updates(),
+                        (au.parameter_sets_inclusion(), au.picture_hash_components()),
                         source,
                     ),
                     source,
@@ -891,6 +896,7 @@ impl Sources {
                         au.neural_updates(),
                         au.signed_content_updates(),
                         au.face_video_updates(),
+                        (au.parameter_sets_inclusion(), au.picture_hash_components()),
                         |at| Some(origin(at)),
                     ),
                 )

@@ -92,11 +92,11 @@ fn picture_hash_components_preserve_multi_subpicture_ids_without_promoting_them(
         assert_eq!(found[0].scope, Picture);
         assert_eq!(
             (found[1].scope, found[1].rbsp_offset, found[1].check),
-            (Subpictures(&[3]), start + 6, Mismatch)
+            (Subpictures([3].as_slice()), start + 6, Mismatch)
         );
         assert_eq!(
             (found[2].scope, found[2].rbsp_offset, found[2].check),
-            (Subpictures(&[3, 1]), start + 16, Matches)
+            (Subpictures([3, 1].as_slice()), start + 16, Matches)
         );
         let VvcSyntax::Sei(sei) = au.units()[6].0.syntax() else {
             panic!()
@@ -137,7 +137,7 @@ fn picture_hash_components_bind_the_target_layer_and_the_actual_carrier() {
         let mut found = raw.picture_hash_components(layer);
         let nested = found.next().unwrap();
         assert_eq!((nested.nal, nested.rbsp_offset), (8, 6));
-        assert_eq!(nested.scope, OnlySubpicture(&[3]));
+        assert_eq!(nested.scope, OnlySubpicture([3].as_slice()));
         assert_eq!(
             nested.check,
             if layer == upper { Mismatch } else { Matches }
@@ -157,7 +157,7 @@ fn picture_hash_components_bind_the_target_layer_and_the_actual_carrier() {
     for layer in [VvcLayerId::BASE, upper] {
         let mut found = au.picture_hash_components(layer);
         let nested = found.next().unwrap();
-        assert_eq!(nested.scope, OnlySubpicture(&[3]));
+        assert_eq!(nested.scope, OnlySubpicture([3].as_slice()));
         assert_eq!(
             nested.check,
             if layer == upper { Mismatch } else { Matches }
@@ -198,7 +198,7 @@ fn picture_hash_components_do_not_reinstate_a_filtered_carrier() {
         if ols == 0 {
             let nested = found.next().unwrap();
             assert_eq!(nested.check, Mismatch);
-            assert_eq!(nested.scope, OnlySubpicture(&[3]));
+            assert_eq!(nested.scope, OnlySubpicture([3].as_slice()));
             assert_eq!(*au.units()[nested.nal].1.original(), 8);
         }
         let direct = found.next().unwrap();

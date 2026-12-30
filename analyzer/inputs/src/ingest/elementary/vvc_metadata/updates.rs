@@ -3,8 +3,8 @@
 
 use super::{VvcPictureMetadata, VvcSeiSource};
 use codec_vvc::access::{
-    VvcFaceVideoUpdate, VvcNeuralUpdate, VvcProcessingUpdate, VvcSignedContentUpdate,
-    VvcTextDescriptionUpdate,
+    VvcFaceVideoUpdate, VvcHashComponents, VvcNeuralUpdate, VvcParameterSetsInclusionInfo,
+    VvcProcessingUpdate, VvcSignedContentUpdate, VvcTextDescriptionUpdate,
 };
 use std::sync::Arc;
 
@@ -19,6 +19,8 @@ pub struct VvcSeiUpdate<T> {
 pub type VvcTextUpdate = VvcSeiUpdate<VvcTextDescriptionUpdate>;
 pub type VvcProcessingDeclaration = VvcSeiUpdate<VvcProcessingUpdate>;
 pub type VvcFaceDeclaration = VvcSeiUpdate<VvcFaceVideoUpdate>;
+pub type VvcHashDeclaration = VvcSeiUpdate<VvcHashComponents<Arc<[u16]>>>;
+pub type VvcInclusionDeclaration = VvcSeiUpdate<VvcParameterSetsInclusionInfo>;
 pub type VvcSignedDeclaration = VvcSeiUpdate<VvcSignedContentUpdate>;
 pub type VvcNeuralDeclaration = VvcSeiUpdate<VvcNeuralUpdate>;
 
@@ -29,15 +31,21 @@ pub(in crate::ingest::elementary) struct Updates {
     neural: Box<[VvcNeuralDeclaration]>,
     signed: Box<[VvcSignedDeclaration]>,
     face: Box<[VvcFaceDeclaration]>,
+    hashes: Box<[VvcHashDeclaration]>,
+    inclusion: Option<VvcInclusionDeclaration>,
 }
 
 impl Updates {
-    pub(in crate::ingest::elementary) fn capture(
+    pub(in crate::ingest::elementary) fn capture<'a>(
         text: impl Iterator<Item = VvcTextDescriptionUpdate>,
         processing: impl Iterator<Item = VvcProcessingUpdate>,
         neural: impl Iterator<Item = VvcNeuralUpdate>,
         signed: impl Iterator<Item = VvcSignedContentUpdate>,
         face: impl Iterator<Item = VvcFaceVideoUpdate>,
+        (inclusion, hashes): (
+            VvcParameterSetsInclusionInfo,
+            impl Iterator<Item = VvcHashComponents<&'a [u16]>>,
+        ),
         origin: impl Fn((usize, u32)) -> Option<VvcSeiSource>,
     ) -> Option<Arc<Self>> {
         fn annotated<T>(
@@ -59,11 +67,37 @@ impl Updates {
         let neural = annotated(neural, &origin, |d| (d.nal, d.rbsp_offset));
         let signed = annotated(signed, &origin, |d| (d.nal, d.rbsp_offset));
         let face = annotated(face, &origin, |d| (d.nal, d.rbsp_offset));
+        // Sibling messages in one scalable nesting envelope share the same
+        // ID slice. Keep one allocation even when the methods repeat.
+        let mut last_ids: Option<(&[u16], Arc<[u16]>)> = None;
+        let hashes = annotated(
+            hashes.map(|hash| {
+                hash.map_subpicture_ids(|ids| {
+                    if let Some((previous, saved)) = &last_ids
+                        && std::ptr::eq(*previous, ids)
+                    {
+                        return Arc::clone(saved);
+                    }
+                    let saved = Arc::from(ids);
+                    last_ids = Some((ids, Arc::clone(&saved)));
+                    saved
+                })
+            }),
+            &origin,
+            |d| (d.nal, d.rbsp_offset),
+        );
+        let inclusion =
+            (inclusion != VvcParameterSetsInclusionInfo::default()).then(|| VvcSeiUpdate {
+                source: inclusion.source.and_then(&origin),
+                declaration: inclusion,
+            });
         if text.is_empty()
             && processing.is_empty()
             && neural.is_empty()
             && signed.is_empty()
             && face.is_empty()
+            && hashes.is_empty()
+            && inclusion.is_none()
         {
             return None;
         }
@@ -73,6 +107,8 @@ impl Updates {
             neural,
             signed,
             face,
+            hashes,
+            inclusion,
         }))
     }
 
@@ -109,6 +145,25 @@ impl Updates {
 }
 
 impl VvcPictureMetadata {
+    /// H.274 §8.8 component declarations in the physical AU, without pixel verification.
+    pub fn picture_hash_declarations(&self) -> &[VvcHashDeclaration] {
+        self.updates.as_ref().map_or(&[], |g| &g.hashes)
+    }
+
+    /// Surviving declarations in selected AU coordinates.
+    pub fn selected_picture_hash_declarations(&self) -> &[VvcHashDeclaration] {
+        self.selected_updates.as_ref().map_or(&[], |g| &g.hashes)
+    }
+
+    /// Physical CLVS assertion and any local H.274 §8.7 declaration.
+    pub fn parameter_sets_inclusion(&self) -> Option<VvcInclusionDeclaration> {
+        self.updates.as_ref().and_then(|g| g.inclusion)
+    }
+
+    pub fn selected_parameter_sets_inclusion(&self) -> Option<VvcInclusionDeclaration> {
+        self.selected_updates.as_ref().and_then(|g| g.inclusion)
+    }
+
     pub fn text_description_updates(&self) -> &[VvcTextUpdate] {
         self.updates.as_ref().map_or(&[], |g| &g.text)
     }

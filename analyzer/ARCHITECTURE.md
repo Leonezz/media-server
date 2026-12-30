@@ -601,6 +601,14 @@ configuration. A citation alone says nothing about which checks ran.
   even if a later unit or end-of-stream triggered output. The paginated
   `query annotations` view follows separate origins for a label definition,
   an object's label assignment and its bounding box.
+- **VVC hash and parameter set declarations.** `query picture-hashes` pages
+  the complete H.274 §8.8 declarations attached to each producer. Physical
+  and selected AUs use their own NAL indices and retain the original source.
+  The check uses the target SPS, even for a carrier in a different layer.
+  Only reconstruction can compare the digest with the sample planes.
+  For §8.7, index each layer’s running CLVS assertion separately from the
+  current picture’s update. A scoped message may supply a source without
+  making a whole-picture assertion. A zero does not cancel a previous one.
 - **VVC signed content.** `query signed-content` exposes the SEI 220–222
   declarations and the original NAL and RBSP locations in both views. The
   assembler tracks each system in decoding order. A declared association

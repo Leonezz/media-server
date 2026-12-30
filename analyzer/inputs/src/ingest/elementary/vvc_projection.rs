@@ -426,6 +426,10 @@ impl Layered {
                     pu.neural_updates(),
                     pu.signed_content_updates(),
                     pu.face_video_updates(),
+                    (
+                        pu.parameter_sets_inclusion(),
+                        au.picture_hash_components(pu.layer_id()),
+                    ),
                     origin,
                 ),
                 origin,

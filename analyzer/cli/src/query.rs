@@ -10,13 +10,14 @@ use analyzer_inputs::ingest::elementary::{
     FrameSyntax, VvcAlphaSampleEnd, VvcAlphaState, VvcAnnotation, VvcColourTransform,
     VvcColourTransformState, VvcColourVolumeStatus, VvcConstituentFrame, VvcDisplayState,
     VvcFaceDeclaration, VvcFaceInstance, VvcFacePrediction, VvcFaceRelease,
-    VvcFaceVideoAssociation, VvcFaceVideoRole, VvcFaceVideoSignal, VvcFilmGrainState, VvcMaskState,
-    VvcNeuralDeclaration, VvcNeuralEntry, VvcNeuralFilterState, VvcNeuralMode, VvcNeuralRelease,
-    VvcNeuralUpdateKind, VvcOrigin, VvcPictureMetadata, VvcPresentation, VvcProcessingDeclaration,
-    VvcProcessingUpdateKind, VvcProjection, VvcRegionsState, VvcSeiSource, VvcSequenceMetadata,
-    VvcSignedContentAssociation, VvcSignedContentIgnore, VvcSignedContentSignal,
-    VvcSignedDeclaration, VvcTextDescriptionState, VvcTextOperation, VvcTextPurpose,
-    VvcTextRelease, VvcTextUpdate, assemblies,
+    VvcFaceVideoAssociation, VvcFaceVideoRole, VvcFaceVideoSignal, VvcFilmGrainState,
+    VvcHashComponentCheck, VvcHashDeclaration, VvcHashMethod, VvcHashScope,
+    VvcInclusionDeclaration, VvcMaskState, VvcNeuralDeclaration, VvcNeuralEntry,
+    VvcNeuralFilterState, VvcNeuralMode, VvcNeuralRelease, VvcNeuralUpdateKind, VvcOrigin,
+    VvcPictureMetadata, VvcPresentation, VvcProcessingDeclaration, VvcProcessingUpdateKind,
+    VvcProjection, VvcRegionsState, VvcSeiSource, VvcSequenceMetadata, VvcSignedContentAssociation,
+    VvcSignedContentIgnore, VvcSignedContentSignal, VvcSignedDeclaration, VvcTextDescriptionState,
+    VvcTextOperation, VvcTextPurpose, VvcTextRelease, VvcTextUpdate, assemblies,
 };
 use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
 use analyzer_inputs::{
@@ -64,6 +65,8 @@ pub enum Entity {
     NeuralFilters,
     /// VVC generative face video declarations and output associations. No model execution.
     FaceVideo,
+    /// VVC hash declarations and SPS component counts. Does not verify pixels.
+    PictureHashes,
     /// VVC signed content declarations by producer picture. Does not verify signatures.
     SignedContent,
     Gops,
@@ -267,6 +270,7 @@ impl Plan<'_> {
                     | Entity::ProcessingOrders
                     | Entity::NeuralFilters
                     | Entity::FaceVideo
+                    | Entity::PictureHashes
                     | Entity::SignedContent
             ) {
                 let track = q.selection.track.or_else(|| {
@@ -486,7 +490,7 @@ impl Plan<'_> {
                 let raw = f.kind == FrameKind::Config && updates.peek().is_none();
                 updates.chain(raw.then(|| json!({"record":f.id,"track":f.track_id,"unit_ids":f.sub_units})))
             })),
-            Entity::Annotations | Entity::TextDescriptions | Entity::ProcessingOrders | Entity::NeuralFilters | Entity::FaceVideo | Entity::SignedContent => {
+            Entity::Annotations | Entity::TextDescriptions | Entity::ProcessingOrders | Entity::NeuralFilters | Entity::FaceVideo | Entity::PictureHashes | Entity::SignedContent => {
                 let index = assemblies(s);
                 // Filter by the producer, even for an implicit release. Only
                 // expand the selected page into owned JSON values.
@@ -518,6 +522,12 @@ impl Plan<'_> {
                         (count, items.map(move |item|(p,a,item)))
                     });
                     page.collect_grouped(groups, |(p,a,item)| identify(face_row(s,item), p, a))
+                } else if q.entity == Entity::PictureHashes {
+                    let groups = rows.map(|(p,a,m)| {
+                        let (count, items) = declaration_rows(m.picture_hash_declarations(), m.selected_picture_hash_declarations());
+                        (count, items.map(move |(view, item)|(p,a,view,item)))
+                    });
+                    page.collect_grouped(groups, |(p,a,view,item)| identify(picture_hash_row(s,view,item), p, a))
                 } else if q.entity == Entity::SignedContent {
                     let groups = rows.map(|(p,a,m)| {
                         let (count, items) = declaration_rows(m.signed_content_updates(), m.selected_signed_content_updates());
@@ -1067,6 +1077,43 @@ fn declaration_rows<'a, T: Eq>(
     (physical.len() + projected.len(), items)
 }
 
+fn picture_hash_row(s: &AnalysisSession, view: &str, update: &VvcHashDeclaration) -> Value {
+    let d = &update.declaration;
+    let (method, reserved) = match d.signal.method {
+        VvcHashMethod::Md5 => ("md5", None),
+        VvcHashMethod::Crc => ("crc", None),
+        VvcHashMethod::Checksum => ("checksum", None),
+        VvcHashMethod::Reserved(id) => ("reserved", Some(id)),
+    };
+    let (scope, ids) = match &d.scope {
+        VvcHashScope::Picture => ("picture", &[][..]),
+        VvcHashScope::OnlySubpicture(ids) => ("only_subpicture", ids.as_ref()),
+        VvcHashScope::Subpictures(ids) => ("subpictures", ids.as_ref()),
+    };
+    let check = match d.check {
+        VvcHashComponentCheck::Matches => "matches",
+        VvcHashComponentCheck::Mismatch => "mismatch",
+        VvcHashComponentCheck::IgnoredReservedMethod => "ignored_reserved_method",
+    };
+    json!({
+        "view":view, "method":method, "reserved_method":reserved,
+        "scope":scope, "subpicture_ids":ids, "single_component":d.signal.single_component,
+        "component_check":check, "pixels_checked":false,
+        "nal_index":d.nal, "rbsp_byte":d.rbsp_offset,
+        "source":update.source.map(|src| vvc_sei_source(s, src)),
+    })
+}
+
+fn inclusion_row(s: &AnalysisSession, update: VvcInclusionDeclaration) -> Value {
+    let d = update.declaration;
+    json!({
+        "self_contained_signalled":d.self_contained_signalled,
+        "psii_self_contained_clvs_flag":d.update.map(|u| u.psii_self_contained_clvs_flag),
+        "nal_index":d.source.map(|at| at.0), "rbsp_byte":d.source.map(|at| at.1),
+        "source":update.source.map(|src| vvc_sei_source(s, src)),
+    })
+}
+
 fn signed_content_row(s: &AnalysisSession, view: &str, update: &VvcSignedDeclaration) -> Value {
     use VvcSignedContentSignal as Signal;
     let d = update.declaration;
@@ -1417,6 +1464,18 @@ fn vvc_imaging_fields(
         if let Some(source) = update {
             row[name] = vvc_sei_source(s, source);
         }
+    }
+    let hashes = metadata.picture_hash_declarations();
+    let selected = metadata.selected_picture_hash_declarations();
+    if !hashes.is_empty() || !selected.is_empty() {
+        row["vvc_picture_hash_declarations"] = hashes.len().into();
+        row["vvc_selected_picture_hash_declarations"] = selected.len().into();
+    }
+    let inclusion = metadata.parameter_sets_inclusion();
+    let selected = metadata.selected_parameter_sets_inclusion();
+    if inclusion.is_some() || selected.is_some() {
+        row["vvc_parameter_sets_inclusion"] = inclusion.map(|d| inclusion_row(s, d)).into();
+        row["vvc_selected_parameter_sets_inclusion"] = selected.map(|d| inclusion_row(s, d)).into();
     }
     if !metadata.signed_content_updates().is_empty() {
         row["vvc_signed_content_updates"] = metadata.signed_content_updates().len().into();
