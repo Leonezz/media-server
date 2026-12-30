@@ -138,12 +138,10 @@ impl<'a> Sampler<'a> {
                 .ok_or(DecodeError::MissingReference)?;
             let current_lt = walker.motion_field().is_long_term(current);
             let col_lt = field.is_long_term(col_poc);
-            // A same-AU ColPic has the same marked base as this PU.
-            // Never substitute a same-layer short-term field for it.
-            if matches!(target, VvcReferenceTarget::InterLayer { .. }) && !(current_lt && col_lt) {
+            mixed_prediction_lists = current_lt && (col_lt || col.native_strps.is_some());
+            if matches!(target, VvcReferenceTarget::InterLayer { .. }) && !mixed_prediction_lists {
                 return Err(DecodeError::InconsistentPicture);
             }
-            mixed_prediction_lists = current_lt && (col_lt || col.native_strps.is_some());
         }
         Ok(Self {
             pictures,

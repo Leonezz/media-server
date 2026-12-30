@@ -972,8 +972,9 @@ impl RepeatedIlrp {
 // VTM 24.0, OLS 2. POC 3 has a 16x16 GPM merge with luma and
 // joint CbCr residuals. With a local ColPic the same coded pair
 // (0, 1) yields different spatial vectors. For pair (3, 0) the local ColPic
-// supplies a temporal vector. With the direct ColPic both probes
-// are intra and candidate 3 comes from the history table.
+// supplies a temporal vector. Layer 2 gives two intra probes, leaving
+// candidate 3 to HMVP. Layer 0 supplies (48,0) at (32,32) to
+// the same-layer STRP only.
 #[derive(Clone, Copy)]
 pub enum MixedGpm {
     Horizontal,
@@ -985,10 +986,11 @@ pub enum MixedGpm {
     UnscaledDual,
     UnscaledDirectColPic,
     UnscaledBaseColPic,
+    UnscaledLateBase,
 }
 
 impl MixedGpm {
-    pub const VTM: [(Self, [&str; 2]); 4] = [
+    pub const VTM: [(Self, [&str; 2]); 5] = [
         (
             Self::Horizontal,
             [
@@ -1015,6 +1017,13 @@ impl MixedGpm {
             [
                 UNSCALED_MIDDLE,
                 "8347466f83b06d7a5ed7ca05fa29614f6c9f4643cfdddd1d3b8d4b60d0283d8f",
+            ],
+        ),
+        (
+            Self::UnscaledBaseColPic,
+            [
+                UNSCALED_MIDDLE,
+                "8184a42724a5c00151d4db7f5b479ad23aabcefe2ca6dc9cad84ea511ce9d7a2",
             ],
         ),
     ];
@@ -1070,7 +1079,8 @@ impl MixedGpm {
             | Self::UnscaledTemporal
             | Self::UnscaledDual
             | Self::UnscaledDirectColPic
-            | Self::UnscaledBaseColPic => &[
+            | Self::UnscaledBaseColPic
+            | Self::UnscaledLateBase => &[
                 0xf4, 0x00, 0x6e, 0xdb, 0x06, 0x7d, 0xf3, 0xd9, 0x7d, 0xdf, 0x6d, 0xd0, 0x41, 0xf4,
                 0xa8, 0xfd, 0xae, 0xe0,
             ],
@@ -1082,11 +1092,17 @@ impl MixedGpm {
         if matches!(self, Self::UnscaledTemporal) {
             // The single-source control disables PROF in POC 3.
             current[1] |= 0x80;
-        } else if matches!(self, Self::UnscaledBaseColPic) {
+        } else if matches!(self, Self::UnscaledBaseColPic | Self::UnscaledLateBase) {
             // Change only sh_collocated_ref_idx from L1[14] (layer 2)
             // to L1[13] (layer 0). Keep both active lists and all MVDs.
             assert_eq!(current[14], 0x7b);
             current[14] = 0x73;
+            if matches!(self, Self::UnscaledLateBase) {
+                // Swap ilrp_idx at L1[0] and L1[14]. ColPic still uses
+                // layer 0, now different from the leading direct layer.
+                assert_eq!(current[7..12], [0x87, 0xff, 0xff, 0xff, 0xd4]);
+                current[7..12].copy_from_slice(&[0x85, 0x7f, 0xff, 0xff, 0xfc]);
+            }
         }
         let mut data = mixed_const4_chain(&current, false);
         if matches!(self, Self::Vertical) {
@@ -1099,6 +1115,7 @@ impl MixedGpm {
                 | Self::UnscaledDual
                 | Self::UnscaledDirectColPic
                 | Self::UnscaledBaseColPic
+                | Self::UnscaledLateBase
         ) {
             unscale_base(&mut data);
         }

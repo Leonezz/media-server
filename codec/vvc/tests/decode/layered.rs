@@ -5322,11 +5322,71 @@ fn check_direct_colpic_bindings(case: gpm::RepeatedIlrp) {
 }
 
 #[test]
+fn a_direct_colpic_and_the_upper_layer_cannot_exchange_same_poc_strps() {
+    let aus = without_suffix_sei(&gpm::MixedGpm::UnscaledBaseColPic.chain());
+    let mut order = VvcLayeredOutputOrder::default();
+    // Decreasing opaque IDs. Only the DPB retains the decoding order.
+    let steps: Vec<_> = aus
+        .iter()
+        .enumerate()
+        .map(|(i, au)| {
+            order
+                .observe_au(au, &[14 - 3 * i, 13 - 3 * i, 12 - 3 * i])
+                .unwrap()
+        })
+        .collect();
+    let upper = &steps[3][2].batch.references[0];
+    let base = &steps[3][0].batch.references[0];
+    assert_eq!(upper.collocated, Some(upper.lists[1][13].source));
+    assert_eq!(upper.collocated.unwrap().id(), Some(steps[3][0].id));
+    assert_eq!(base.lists[0], base.lists[1]);
+    assert_eq!(
+        base.lists[0][0].source,
+        VvcReferenceSource::Picture { id: 8, poc: 2 }
+    );
+    assert_eq!(
+        upper.lists[0][0].source,
+        VvcReferenceSource::Picture { id: 6, poc: 2 }
+    );
+
+    let mut support = LayeredDecodeSupport::default();
+    // ID 7 is the previous middle layer, dropped during this AU.
+    for (lower, local) in [(6, 6), (8, 8), (6, 8), (7, 6), (8, 7)] {
+        for (au, step) in aus.iter().zip(&steps).take(3) {
+            support.advance(au, step).unwrap();
+        }
+        let mut bad = steps[3].clone();
+        for list in &mut bad[0].batch.references[0].lists {
+            list[0].source = VvcReferenceSource::Picture { id: lower, poc: 2 };
+        }
+        bad[2].batch.references[0].lists[0][0].source =
+            VvcReferenceSource::Picture { id: local, poc: 2 };
+        assert!(matches!(
+            failure(support.advance(&aus[3], &bad), Some(2)),
+            DecodeError::MissingReference
+        ));
+        assert!(matches!(
+            failure(support.advance(&aus[4], &steps[4]), None),
+            DecodeError::MissingReference
+        ));
+        for (au, step) in aus.iter().zip(&steps) {
+            support.advance(au, step).unwrap();
+        }
+    }
+}
+
+#[test]
 fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
     for (case, hashes) in gpm::MixedGpm::VTM {
+        let (short_mvp, long_mvp) = if matches!(case, gpm::MixedGpm::UnscaledBaseColPic) {
+            (-48, 0)
+        } else {
+            (0, 16)
+        };
         let (dx, dy, x, y) = match case {
             gpm::MixedGpm::Native => (16, 0, 16, -10),
             gpm::MixedGpm::UnscaledDirectColPic => (16, -4, 9, -7),
+            gpm::MixedGpm::UnscaledBaseColPic => (0, 0, -7, -10),
             _ => (12, -4, 19, -7),
         };
         let aus = without_suffix_sei(&case.chain());
@@ -5346,9 +5406,20 @@ fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
                     })
                 };
                 for (x, y, motion) in [
-                    (16, 0, [last(12, -4), last(16, 0)]),
-                    (0, 16, [direct_vector(2)(8, 0), last(16, -4)]),
-                    (0, 0, [direct_vector(2)(4, 0), direct_vector(3)(16, -4)]),
+                    (16, 0, [last(long_mvp - 4, -4), last(long_mvp, 0)]),
+                    (
+                        0,
+                        16,
+                        [direct_vector(2)(short_mvp + 8, 0), last(long_mvp, -4)],
+                    ),
+                    (
+                        0,
+                        0,
+                        [
+                            direct_vector(2)(short_mvp + 4, 0),
+                            direct_vector(3)(long_mvp, -4),
+                        ],
+                    ),
                     (32, 32, [last(dx - 4, dy), last(dx, dy + 4)]),
                 ] {
                     assert_eq!(
@@ -5364,7 +5435,10 @@ fn mixed_gpm_scales_only_the_selected_partitions_and_retains_their_motion() {
                 );
                 assert_eq!(
                     top.at(32, 32).unwrap().motion,
-                    InterMotion::Translational([direct_vector(3)(4, 0), direct_vector(4)(dx, 0)])
+                    InterMotion::Translational([
+                        direct_vector(3)(short_mvp + 4, 0),
+                        direct_vector(4)(dx, 0)
+                    ])
                 );
             }
         });
@@ -5438,7 +5512,7 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
 }
 
 #[test]
-fn mixed_ilrps_reject_a_nonleading_scaled_reference_or_the_base_as_colpic() {
+fn mixed_ilrps_reject_a_nonleading_scaled_reference_or_nonleading_base_colpic() {
     let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
         .into_iter()
         .map(|(case, _)| {
@@ -5449,9 +5523,9 @@ fn mixed_ilrps_reject_a_nonleading_scaled_reference_or_the_base_as_colpic() {
             )
         });
     for (bad, good, reason) in cases.chain([(
+        gpm::MixedGpm::UnscaledLateBase.chain(),
         gpm::MixedGpm::UnscaledBaseColPic.chain(),
-        gpm::MixedGpm::UnscaledDirectColPic.chain(),
-        "multiple inter-layer prediction tools",
+        "inter-layer collocated picture",
     )]) {
         let bad = without_suffix_sei(&bad);
         let good = without_suffix_sei(&good);

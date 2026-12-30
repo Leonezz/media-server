@@ -1336,9 +1336,15 @@ fn mixed_replay_resolves_the_direct_colpic_and_both_same_poc_references() {
 #[test]
 fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
     for (case, [_, hash]) in gpm::MixedGpm::VTM {
+        let (short_mvp, long_mvp) = if matches!(case, gpm::MixedGpm::UnscaledBaseColPic) {
+            (-48, 0)
+        } else {
+            (0, 16)
+        };
         let (dx, dy, x, y) = match case {
             gpm::MixedGpm::Native => (16, 0, 16, -10),
             gpm::MixedGpm::UnscaledDirectColPic => (16, -4, 9, -7),
+            gpm::MixedGpm::UnscaledBaseColPic => (0, 0, -7, -10),
             _ => (12, -4, 19, -7),
         };
         let s = open("mixed-gpm.vvc", ended(&without_hashes(&case.chain())));
@@ -1350,11 +1356,17 @@ fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
                     assert_eq!(units.at(16, 16).unwrap().motion, SpatialMotion::Geometric);
                     assert_eq!(
                         units.at(16, 0).unwrap().motion,
-                        SpatialMotion::Translational([mv(9, 3, 14, 12, -4), mv(10, 3, 14, 16, 0)])
+                        SpatialMotion::Translational([
+                            mv(9, 3, 14, long_mvp - 4, -4),
+                            mv(10, 3, 14, long_mvp, 0)
+                        ])
                     );
                     assert_eq!(
                         units.at(0, 16).unwrap().motion,
-                        SpatialMotion::Translational([mv(8, 2, 0, 8, 0), mv(10, 3, 14, 16, -4)])
+                        SpatialMotion::Translational([
+                            mv(8, 2, 0, short_mvp + 8, 0),
+                            mv(10, 3, 14, long_mvp, -4)
+                        ])
                     );
                     [mv(9, 3, 14, dx - 4, dy), mv(10, 3, 14, dx, dy + 4)]
                 }
@@ -1363,7 +1375,7 @@ fn mixed_gpm_replay_keeps_both_slot_14_sources_and_the_following_field() {
                         units.subblock_at(16, 16).unwrap().vectors,
                         [None, mv(12, 4, 0, x, y)]
                     );
-                    [mv(11, 3, 0, 4, 0), mv(12, 4, 0, dx, 0)]
+                    [mv(11, 3, 0, short_mvp + 4, 0), mv(12, 4, 0, dx, 0)]
                 }
                 _ => return,
             };
@@ -1431,7 +1443,7 @@ fn mixed_gpm_replay_keeps_the_local_colpic_and_both_slot_14_bindings() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_base_colpic() {
+fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_nonleading_base_colpic() {
     use codec_vvc::decode::DecodeError;
     let cases = gpm::RepeatedIlrp::DIRECT_COLPIC_VTM
         .into_iter()
@@ -1443,9 +1455,9 @@ fn mixed_ilrp_replay_recovers_after_an_unsupported_leading_slot_or_base_colpic()
             )
         });
     for (bad, good, reason) in cases.chain([(
+        gpm::MixedGpm::UnscaledLateBase.chain(),
         gpm::MixedGpm::UnscaledBaseColPic.chain(),
-        gpm::MixedGpm::UnscaledDirectColPic.chain(),
-        "multiple inter-layer prediction tools",
+        "inter-layer collocated picture",
     )]) {
         let bad = without_hashes(&bad);
         let good = without_hashes(&good);

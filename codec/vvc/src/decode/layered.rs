@@ -198,10 +198,11 @@ struct InterLayer {
     temporal: ColMotion,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 enum ColMotion {
     Unused,
     Native,
+    ShortTerm(NativeStrps),
     Projected,
 }
 
@@ -322,12 +323,16 @@ pub(super) fn mixed_prediction_lists<S, T>(
             return false;
         }
     } else if !slot.is_some_and(|(list, index)| {
-        active[list]
-            .get(index)
-            .is_some_and(|r| r.target != direct.target)
+        active[list].get(index).is_some_and(|r| {
+            r.target != direct.target
+                || active.into_iter().flatten().any(|other| {
+                    matches!(other.target, VvcReferenceTarget::InterLayer { .. })
+                        && other.target != direct.target
+                })
+        })
     }) {
-        // A native mixed ColPic is either a same-layer STRP or a
-        // distinct direct layer predicted from the leading ILRP.
+        // A native mixed ColPic is a same-layer STRP or one of
+        // two direct sources. The plan checks its original RPL.
         return false;
     }
     // §§8.3.6 and 8.5.2.12. Every active STRP contributes to
@@ -371,6 +376,85 @@ pub(super) fn consistent_sources<T: Copy + Eq>(
         }
     }
     true
+}
+
+// §7.4.8, Eq. (139). The parsed active prefixes have at most 15
+// entries each. Retain only their POCs, in the original slot order.
+pub(super) type NativeStrps = [Box<[i32]>; 2];
+
+// §§8.3.2 and 8.5.2.12. Record the producing slice's binding.
+// An absent long-term mark alone cannot identify an STRP.
+pub(super) fn native_strps<T, R: Copy + Eq>(
+    au: &crate::access::CodedPicture<'_, T>,
+    batch: &super::VvcOutputBatch<R>,
+) -> Option<NativeStrps> {
+    if !native_colpic_tools(au) {
+        return None;
+    }
+    let [refs] = batch.references.as_slice() else {
+        return None;
+    };
+    let slice = &au.slices()[0];
+    let active = active_with_strp_tails(au, refs)?;
+    // §7.4.8. The producer's ColPic index is independent of each
+    // block's ref_idx_lX. Check the selected slot with its source ID.
+    let collocated = match slice.collocated_reference(au.picture_header()) {
+        None => None,
+        Some((list, index)) => Some(active[list].get(index)?.source),
+    };
+    if refs.collocated != collocated || !consistent_sources(refs) {
+        return None;
+    }
+    for r in active.into_iter().flatten() {
+        // §8.5.2.12 (598)–(605). A decoded STRP can follow
+        // ColPic in output order. Keep its signed temporal distance.
+        super::same_layer_poc(au.config(), batch.poc, r).ok()?;
+        if !matches!(r.target, VvcReferenceTarget::ShortTerm(_))
+            || r.scale.is_none_or(|s| s.constraints_active)
+        {
+            return None;
+        }
+    }
+    let pocs = |entries: &[super::VvcReferenceBinding<R>]| {
+        entries
+            .iter()
+            .map(|r| r.source.poc())
+            .collect::<Option<_>>()
+    };
+    Some([pocs(active[0])?, pocs(active[1])?])
+}
+
+// §§7.4.2.4 and 8.3.2–3. For this native path both layers
+// reference the same earlier POC. Require the two distinct STRPs
+// in PU decoding order, still short-term at both transitions.
+// IDs are opaque. Never infer the order from their values.
+fn check_mixed_strps<T: Copy + Eq>(
+    producer: &VvcPictureOutputBatch<T>,
+    consumer: &VvcPictureOutputBatch<T>,
+    base: &super::VvcReferenceBinding<T>,
+) -> Result<(), DecodeError> {
+    let mut local = consumer.batch.references[0]
+        .lists
+        .iter()
+        .flatten()
+        .filter(|r| r.active && matches!(r.target, VvcReferenceTarget::ShortTerm(_)));
+    let upper = local.next().ok_or(DecodeError::MissingReference)?;
+    if upper.target != base.target || local.any(|r| r.target != base.target) {
+        return Err(DecodeError::Unsupported("inter-layer collocated picture"));
+    }
+    let lower_id = base.source.id().ok_or(DecodeError::MissingReference)?;
+    let upper_id = upper.source.id().ok_or(DecodeError::MissingReference)?;
+    for step in [producer, consumer] {
+        let mut retained = step.retained_references.iter();
+        if lower_id == upper_id
+            || !retained.any(|&e| e == (lower_id, false))
+            || !retained.any(|&e| e == (upper_id, false))
+            || !retained.any(|e| e.0 == producer.id)
+        {
+            return Err(DecodeError::MissingReference);
+        }
+    }
+    Ok(())
 }
 
 // §§8.3.2–3. Both lists may repeat an earlier PU or select different
@@ -500,6 +584,26 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     {
                         continue;
                     }
+                    // §§8.3.3 and 8.5.2.12. An independent ColPic can
+                    // supply the current STRP even though ColPic itself is
+                    // an ILRP. Validate its own reference before borrowing
+                    // the native grid. The current ILRPs cannot use it.
+                    if mixed
+                        && decode.sampling.unshifted()
+                        && picture.is_independent_layer()
+                        && plans[source.index].0.sampling.unshifted()
+                        && direct_tools(&picture.coded_picture())
+                        && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
+                        && refs.lists.iter().any(|list| list.first() == Some(col))
+                        && let Some(base) = active().next()
+                        && active().all(|r| r == base)
+                        && let Some(pocs) =
+                            native_strps(&picture.coded_picture(), &earlier[source.index].batch)
+                    {
+                        check_mixed_strps(&earlier[source.index], transition, base)?;
+                        source.temporal = ColMotion::ShortTerm(pocs);
+                        continue;
+                    }
                     // §§8.5.2.11–12 and 8.5.5.3–4. Require an original,
                     // unscaled field with only real long-term references.
                     // The walker checks each selected list's marking during
@@ -621,7 +725,7 @@ fn plan_inter_layer<S, T: Copy + Eq>(
 #[cfg(feature = "decode")]
 enum ColPicBindings<'a> {
     NativeStrps(&'a NativeStrps),
-    InterLayer(&'a crate::output::VvcSliceReferences<u64>, ColMotion),
+    InterLayer(&'a crate::output::VvcSliceReferences<u64>, &'a ColMotion),
 }
 
 // §§8.3.3 and 8.5.2.12. A reference at ColPic's own POC must be
@@ -688,7 +792,7 @@ fn validate_temporal_field(
                         .ok_or(DecodeError::MissingReference)?;
                     if matches!(binding.target, VvcReferenceTarget::InterLayer { .. })
                         != (poc == col_poc)
-                        || (motion == ColMotion::Native && !field.is_long_term(poc))
+                        || (*motion == ColMotion::Native && !field.is_long_term(poc))
                     {
                         return Err(DecodeError::InconsistentPicture);
                     }
@@ -738,7 +842,7 @@ fn an_inter_layer_field_must_resolve_the_blocks_own_list_and_slot() {
             &field,
             2,
             (4, 4),
-            Some(ColPicBindings::InterLayer(refs, ColMotion::Projected)),
+            Some(ColPicBindings::InterLayer(refs, &ColMotion::Projected)),
         )
     };
     check(&refs).unwrap();
@@ -752,7 +856,7 @@ fn an_inter_layer_field_must_resolve_the_blocks_own_list_and_slot() {
             &field,
             2,
             (4, 4),
-            Some(ColPicBindings::InterLayer(&long_term, ColMotion::Native))
+            Some(ColPicBindings::InterLayer(&long_term, &ColMotion::Native))
         ),
         Err(DecodeError::InconsistentPicture)
     ));
@@ -896,7 +1000,7 @@ fn temporal_motion_requires_resolved_per_cell_distances() {
 #[cfg(feature = "decode")]
 use super::{
     Picture,
-    recovery::{NativeStrps, Recovery, Stored},
+    recovery::{Recovery, Stored},
 };
 #[cfg(feature = "decode")]
 use crate::{VvcLayerId, output::VvcLayeredOutputOrder};
@@ -1040,14 +1144,18 @@ impl LayeredDecoder {
                             .filter(|r| Arc::ptr_eq(&r.picture.frame, &pic.decoded.frame))
                             .and_then(|r| r.picture.motion_field.as_ref())
                             .ok_or(DecodeError::MissingReference)?;
+                        let bindings = match &source.temporal {
+                            ColMotion::ShortTerm(pocs) => ColPicBindings::NativeStrps(pocs),
+                            _ => ColPicBindings::InterLayer(
+                                &batches[i].batch.references[0],
+                                &source.temporal,
+                            ),
+                        };
                         validate_temporal_field(
                             field,
                             pic.poc(),
                             pu.config().reference_geometry().coded_size(),
-                            Some(ColPicBindings::InterLayer(
-                                &batches[i].batch.references[0],
-                                source.temporal,
-                            )),
+                            Some(bindings),
                         )?;
                         Some(Arc::clone(field))
                     } else {
@@ -1055,7 +1163,10 @@ impl LayeredDecoder {
                     };
                     Ok::<_, DecodeError>(Stored {
                         layer_id: lower.layer_id(),
-                        native_strps: None,
+                        native_strps: match source.temporal {
+                            ColMotion::ShortTerm(pocs) => Some(pocs),
+                            _ => None,
+                        },
                         origin: lower.config().reference_geometry().scaling_origin(),
                         picture: ReferencePicture {
                             poc: pic.poc(),

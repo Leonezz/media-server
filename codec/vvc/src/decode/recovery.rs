@@ -53,59 +53,13 @@ pub(super) struct Recovery {
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
-// §7.4.8, Eq. (139). The parsed active prefixes have at most 15
-// entries each. Retain only their POCs, in the original slot order.
-pub(super) type NativeStrps = [Box<[i32]>; 2];
-
 pub(super) struct Stored {
     pub(super) layer_id: VvcLayerId,
     pub(super) picture: ReferencePicture,
     pub(super) origin: [i64; 2],
     // Original POC of each active slot, checked against the
     // exported field before this local picture is used as ColPic.
-    pub(super) native_strps: Option<NativeStrps>,
-}
-
-// §§8.3.2 and 8.5.2.12. Record the producing slice's binding.
-// An absent long-term mark alone cannot identify an STRP.
-fn native_strps<T, R: Copy + Eq>(
-    au: &CodedPicture<'_, T>,
-    batch: &VvcOutputBatch<R>,
-) -> Option<NativeStrps> {
-    if au.config().is_independent_layer() || !super::layered::native_colpic_tools(au) {
-        return None;
-    }
-    let [refs] = batch.references.as_slice() else {
-        return None;
-    };
-    let slice = &au.slices()[0];
-    let active = super::layered::active_with_strp_tails(au, refs)?;
-    // §7.4.8. The producer's ColPic index is independent of each
-    // block's ref_idx_lX. Check the selected slot with its source ID.
-    let collocated = match slice.collocated_reference(au.picture_header()) {
-        None => None,
-        Some((list, index)) => Some(active[list].get(index)?.source),
-    };
-    if refs.collocated != collocated || !super::layered::consistent_sources(refs) {
-        return None;
-    }
-    for r in active.into_iter().flatten() {
-        // §8.5.2.12 (598)–(605). A decoded STRP can follow
-        // ColPic in output order. Keep its signed temporal distance.
-        super::same_layer_poc(au.config(), batch.poc, r).ok()?;
-        if !matches!(r.target, VvcReferenceTarget::ShortTerm(_))
-            || r.scale.is_none_or(|s| s.constraints_active)
-        {
-            return None;
-        }
-    }
-    let pocs = |entries: &[VvcReferenceBinding<R>]| {
-        entries
-            .iter()
-            .map(|r| r.source.poc())
-            .collect::<Option<_>>()
-    };
-    Some([pocs(active[0])?, pocs(active[1])?])
+    pub(super) native_strps: Option<super::layered::NativeStrps>,
 }
 
 // Keep this AU's borrowed PUs out of the current layer's DPB.
@@ -821,7 +775,11 @@ impl Recovery {
             });
             self.pictures.push(Stored {
                 layer_id: config.layer_id(),
-                native_strps: native_strps(au, batch),
+                native_strps: if au.config().is_independent_layer() {
+                    None
+                } else {
+                    super::layered::native_strps(au, batch)
+                },
                 origin: config.reference_geometry().scaling_origin(),
                 picture: ReferencePicture {
                     poc: batch.poc,
