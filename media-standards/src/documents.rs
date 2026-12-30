@@ -114,6 +114,8 @@ documents! {
         Some("https://av2.aomedia.org/v1.0.0/index.html")),
     (AV1_ISOBMFF, Aomedia, Specification, "AV1-ISOBMFF", "1.2.0", "AV1 Codec ISO Media File Format Binding",
         Some("https://aomediacodec.github.io/av1-isobmff/v1.2.0.html")),
+    (AV1_ISOBMFF_V1_3, Aomedia, Specification, "AV1-ISOBMFF", "1.3.0", "AV1 Codec ISO Media File Format Binding",
+        Some("https://aomediacodec.github.io/av1-isobmff/v1.3.0.html")),
     (AV2_ISOBMFF_20261221, Aomedia, Draft, "AV2-ISOBMFF", "2026-12-21", "AV2 Codec ISO Media File Format Binding",
         Some("https://github.com/AOMediaCodec/av2-isobmff/blob/5e2d7a346571ab0474b4a8a72ceb4d7378e876a2/index.bs")),
     (MPEG_W25891, Other("MPEG"), Draft, "MPEG w25891", "153", "Potential improvement on ISO/IEC 14496-12 8th edition DAM 2 Carriage of depth and alpha",

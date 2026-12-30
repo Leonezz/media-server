@@ -1203,6 +1203,8 @@ fn av1_tiers_share_the_same_open_codec_vocabulary_in_msf_and_loc() {
 
     for (token, known) in [
         ("av01.0.08M.08", true),
+        ("av01.0.08M.08.1.110.01.01.01.0", true),
+        ("av01.0.08M.08.1.111.01.01.01.0", false),
         ("av01.0.08m.08", false),
         ("av01.0.13H.10", true),
         ("av01.0.13h.10", false),
