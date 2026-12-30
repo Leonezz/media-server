@@ -125,6 +125,7 @@ pub(super) struct Constraints {
     excluded: u16,
     independent: bool,
     no_mixed: bool,
+    no_partial_irap: bool,
     all_rap: bool,
     embedded: bool,
     pub one_slice: bool,
@@ -156,6 +157,7 @@ impl Constraints {
             excluded,
             independent: g.gci_all_layers_independent_constraint_flag,
             no_mixed: g.gci_no_mixed_nalu_types_in_pic_constraint_flag,
+            no_partial_irap: false,
             all_rap: g
                 .additional
                 .as_ref()
@@ -173,6 +175,7 @@ impl Constraints {
         self.excluded |= other.excluded;
         self.independent |= other.independent;
         self.no_mixed |= other.no_mixed;
+        self.no_partial_irap |= other.no_partial_irap;
         self.all_rap |= other.all_rap;
         self.embedded |= other.embedded;
         self.one_slice |= other.one_slice;
@@ -200,6 +203,7 @@ impl Constraints {
         if let Some(reason) = self.violation {
             return Err(VvcCodecError::picture(reason));
         }
+        check_mixed_irap(self.no_partial_irap, kind.is_irap())?;
         if self.excluded & (1 << kind as u8) != 0 {
             return Err(VvcCodecError::picture(if kind == VvcNaluType::GdrNut {
                 "gci_no_gdr_constraint_flag"
@@ -338,8 +342,18 @@ impl BoundConstraints {
                 result.combine(self.check(limits));
             }
         }
+        result.no_partial_irap = mixed && rules.no_mixed_irap;
         result.for_picture(rules.all_independent, Some(immediate), mixed)
     }
+}
+
+fn check_mixed_irap(forbidden: bool, has_irap: bool) -> VvcCodecResult<()> {
+    if forbidden && has_irap {
+        return Err(VvcCodecError::picture(
+            "mixed IRAP slice at a zero inter-layer temporal limit",
+        ));
+    }
+    Ok(())
 }
 
 // External §C.6 extraction knows the active VPS but not the referenced
@@ -348,17 +362,27 @@ impl BoundConstraints {
 #[derive(Default, Debug, Clone)]
 pub(super) struct ExternalLimits {
     profiles: Option<Arc<[Constraints]>>,
+    no_mixed_irap: u64,
     all_independent: bool,
 }
 
 impl ExternalLimits {
     pub fn new(video: &VvcVideoParameters) -> Self {
+        let mut no_mixed_irap = 0;
+        for j in 0..video.additional_layers.len() {
+            if video.forbids_mixed_irap(j) {
+                no_mixed_irap |= super::layers::bit(video.layer_id(j).expect("VPS layer index"));
+            }
+        }
         if !video
             .profiles
             .iter()
             .any(|p| p.profile_tier_level.known_constraints().is_some())
         {
-            return Self::default();
+            return Self {
+                no_mixed_irap,
+                ..Self::default()
+            };
         }
         let profiles = (0..video.output_layer_sets.len())
             .map(|i| {
@@ -371,8 +395,18 @@ impl ExternalLimits {
             .collect();
         Self {
             profiles: Some(profiles),
+            no_mixed_irap,
             all_independent: video.prefix.vps_all_independent_layers_flag.unwrap_or(true),
         }
+    }
+
+    // Without an active PPS the second distinct type is the first proof
+    // of mixing. The IRAP slice may come on either side of that boundary.
+    pub fn check_mixed(&self, h: VvcNaluHeader, other: VvcNaluType) -> VvcCodecResult<()> {
+        check_mixed_irap(
+            self.no_mixed_irap & super::layers::bit(h.nuh_layer_id) != 0,
+            h.nal_unit_type.is_irap() || other.is_irap(),
+        )
     }
 
     // Fold once per PU, even if many slices alternate between TRAIL and

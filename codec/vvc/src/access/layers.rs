@@ -176,6 +176,7 @@ pub(super) struct LayerRules {
     sources: u64,
     single_layer_sublayers: Option<u8>,
     pub(super) all_independent: bool,
+    pub(super) no_mixed_irap: bool,
     frame_only_sublayers: Option<u8>,
     pub(super) multilayer_limits: MultiLayerLimits,
 }
@@ -189,6 +190,7 @@ impl LayerRules {
             sources: bit(id),
             single_layer_sublayers: Some(crate::params::MAX_TEMPORAL_ID + 1),
             all_independent: true,
+            no_mixed_irap: false,
             frame_only_sublayers: None,
             multilayer_limits: MultiLayerLimits::default(),
         }
@@ -312,6 +314,17 @@ impl LayerBinding {
 }
 
 impl VvcVideoParameters {
+    // §7.4.2.2 uses the actual [i][j] limit on any higher layer,
+    // not the transitive or maximum sublayer count derived for an OLS.
+    // Absent limits infer vps_max_sublayers_minus1 + 1 (§7.4.3.3).
+    pub(super) fn forbids_mixed_irap(&self, j: usize) -> bool {
+        self.additional_layers[j..].iter().any(|higher| {
+            higher.references.get(j).is_some_and(|edge| {
+                edge.vps_direct_ref_layer_flag && edge.vps_max_tid_il_ref_pics_plus1 == Some(0)
+            })
+        })
+    }
+
     pub(super) fn layer_binding(&self, id: VvcLayerId) -> VvcCodecResult<LayerBinding> {
         let index = (0..=self.additional_layers.len())
             .find(|&i| self.layer_id(i) == Some(id))
@@ -397,6 +410,7 @@ impl VvcVideoParameters {
             sources,
             single_layer_sublayers,
             all_independent: self.prefix.vps_all_independent_layers_flag.unwrap_or(true),
+            no_mixed_irap: self.forbids_mixed_irap(index),
             frame_only_sublayers,
             multilayer_limits,
         };

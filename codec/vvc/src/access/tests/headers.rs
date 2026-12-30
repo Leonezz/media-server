@@ -198,8 +198,7 @@ fn an_unhinted_irap_uses_the_complete_slice_grid() {
     }
 }
 
-#[test]
-fn mixed_subpictures_never_promote_a_partial_idr_to_random_access() {
+fn mixed_subpictures(second: Option<VvcNaluType>) -> Vec<VvcNalUnit> {
     let mut nals = subpictures(false, false, 1);
     nals[1] = edited(&nals[1], |b| b[1] |= 0x20);
     nals[2] = header(PhNut, |w| {
@@ -207,10 +206,8 @@ fn mixed_subpictures_never_promote_a_partial_idr_to_random_access() {
         w.write_bits(8, 0).unwrap();
         w.write_bits(3, 1).unwrap(); // LMCS, partition override, joint sign
     });
-    // A mixed PPS requires at least two different VCL types.
-    assert!(VvcAccessUnit::try_new(None, nals.clone()).is_err());
-    let second = |kind: VvcNaluType| {
-        header(kind, |w| {
+    if let Some(kind) = second {
+        nals[4] = header(kind, |w| {
             w.write_bits(3, 1).unwrap(); // standalone PH, subpicture 1
             if kind.is_irap() {
                 w.write_bit(false);
@@ -219,11 +216,17 @@ fn mixed_subpictures_never_promote_a_partial_idr_to_random_access() {
             w.write_bits(3, 0b011).unwrap(); // local empty RPL pair
             w.write_bits(3, 0b100).unwrap(); // QP delta and SAO
             end_two_tiles(w);
-        })
-    };
-    nals[4] = second(CraNut);
-    assert!(VvcAccessUnit::try_new(None, nals.clone()).is_err());
-    nals[4] = second(TrailNut);
+        });
+    }
+    nals
+}
+
+#[test]
+fn mixed_subpictures_never_promote_a_partial_idr_to_random_access() {
+    // A mixed PPS requires at least two different VCL types.
+    assert!(VvcAccessUnit::try_new(None, mixed_subpictures(None)).is_err());
+    assert!(VvcAccessUnit::try_new(None, mixed_subpictures(Some(CraNut))).is_err());
+    let mut nals = mixed_subpictures(Some(TrailNut));
     let au = VvcAccessUnit::try_new(None, nals.clone()).unwrap();
     inspect(&au);
     assert_eq!(au.slices()[0].nal_unit_type, IdrNLp);
@@ -1012,5 +1015,163 @@ fn prediction_weight_tables_share_signed_bounds_with_distinct_header_sites() {
             .unwrap();
         assert_eq!(field.status, NodeStatus::Invalid);
         assert_eq!(tree.node_at_bit(field.span.start), BitHit::Node(field.id));
+    }
+}
+
+fn zero_reference_vps(zero: bool) -> VvcNalUnit {
+    // VTM grouped PTLs and DPB with the lower picture as the sole
+    // reference layer, vps_ols_mode_idc=0 and a 128x128 DPB bound.
+    let mut bytes = vec![
+        0x10, 0x40, 0, 0x58, 0, 0x60, 0x02, 0x33, 0x80, 0, 0x22, 0x33, 0xc0, 0, 0x8a, 0x15, 1, 2,
+        2, 5, 0x64,
+    ];
+    if !zero {
+        bytes[3] |= 1;
+    }
+    let vps = VvcNalUnit::try_new(VvcNaluHeader::new(VpsNut), bytes.into()).unwrap();
+    let video = VvcVideoParameters::inspect_bytes(vps.payload().clone())
+        .parsed
+        .unwrap();
+    assert_eq!(
+        video.additional_layers[0].references[0].vps_max_tid_il_ref_pics_plus1,
+        Some(u8::from(!zero))
+    );
+    vps
+}
+
+fn linked_subpictures(mut units: Vec<VvcNalUnit>) -> Vec<VvcNalUnit> {
+    // subpictures(false, false, 1) adds 16 bits before the IDR RPL
+    // flag compared to linked_sps. Insert the inter-layer flag there.
+    units[0] = header(SpsNut, |w| {
+        w.write_bits(8, 1).unwrap();
+        copy(w, &units[0], 24..252);
+        w.write_bit(false);
+        copy(w, &units[0], 252..915);
+    });
+    units
+}
+
+#[test]
+fn zero_reference_mixed_bound_picture_checks_the_actual_irap_slice() {
+    for zero in [false, true] {
+        let vps = zero_reference_vps(zero);
+        let mut units = linked_subpictures(mixed_subpictures(Some(TrailNut)));
+        units.insert(0, vps.clone());
+        let config =
+            VvcConfig::try_new(Some(vps.clone()), units[1].clone(), units[2].clone()).unwrap();
+        let mut selected = VvcAccessUnitAssembler::default()
+            .with_operating_point(VvcOperatingPoint::try_new(0, 0).unwrap());
+        for (i, n) in units.iter().take(4).enumerate() {
+            selected.push(n.clone(), i).unwrap();
+        }
+        let slice = selected.push(units[4].clone(), 4);
+        assert_eq!(slice.is_err(), zero, "{slice:?}");
+        if !zero {
+            selected.push(units[5].clone(), 5).unwrap();
+            selected.finish().unwrap().unwrap();
+        }
+        let ph = VvcPictureHeader::decode_wire_with(
+            &mut ByteReader::from_bytes(units[3].payload().clone()),
+            &config,
+        )
+        .unwrap();
+        for (index, n) in units[4..].iter().enumerate() {
+            let ctx = VvcSliceContext {
+                config: &config,
+                kind: n.header().nal_unit_type,
+                temporal_id: 0,
+                picture_header: Some(&ph),
+            };
+            let mut bytes = ByteReader::from_bytes(n.payload().clone());
+            let direct = VvcSliceHeader::decode_wire_with(&mut bytes, ctx);
+            let (inspected, rem) = VvcSliceHeader::inspect_prefix_with(n.payload().clone(), ctx);
+            assert_eq!(direct.is_err(), zero && index == 0);
+            assert_eq!(
+                direct.map_err(|e| e.to_string()),
+                inspected.parsed.map_err(|e| e.to_string())
+            );
+            assert_eq!(bytes.remaining(), rem.len());
+        }
+        let mut first = linked_subpictures(subpictures(false, false, 1));
+        first.insert(0, vps);
+        first.insert(0, nal(AudNut, &[0x88]));
+        let mut reader = VvcAccessUnitSplitter::default();
+        for (i, n) in first.into_iter().enumerate() {
+            reader.push(n, i).unwrap();
+        }
+        reader
+            .finish_access_unit_tracked(|_| {}, Err)
+            .unwrap()
+            .unwrap();
+        for (i, n) in units.into_iter().enumerate().skip(2) {
+            reader.push(n, i).unwrap();
+        }
+        let mut at = None;
+        let result = reader.finish_access_unit_tracked(|&tag| at = Some(tag), Err);
+        assert_eq!(result.is_err(), zero, "{:?}", result.err());
+        if zero {
+            assert_eq!(at, Some(4));
+        }
+    }
+}
+
+#[test]
+fn zero_reference_mixed_external_requires_two_distinct_slice_types() {
+    for zero in [false, true] {
+        let vps = zero_reference_vps(zero);
+        let units = mixed_subpictures(Some(TrailNut));
+        let plan = VvcIndependentSubBitstream::try_new(
+            &vps,
+            VvcOperatingPoint::try_new(0, 0).unwrap(),
+            units.iter().map(VvcNalUnit::header),
+        )
+        .unwrap();
+        for (indices, fail) in [(&[2, 3][..], false), (&[2, 3, 4], zero), (&[2, 4, 3], zero)] {
+            let input = indices
+                .iter()
+                .map(|&i: &usize| (units[i].clone(), i))
+                .collect();
+            assert_eq!(plan.extract_au(input).is_err(), fail);
+        }
+    }
+}
+
+#[test]
+fn zero_reference_mixed_only_uses_direct_edges_of_the_actual_layer() {
+    // In OLS 2, layer 0 is an indirect dependency with a zero derived
+    // count. Only layer 1 has an actual zero edge, even though OLS 1
+    // also carries it up to TemporalId 2.
+    let vps = edited(&nal(VpsNut, video::HIGHEST), |b| b[5] &= !8);
+    let v = VvcVideoParameters::inspect_bytes(vps.payload().clone())
+        .parsed
+        .unwrap();
+    assert_eq!(
+        v.output_layer_sets[2].sublayers,
+        [Some(0), Some(0), Some(3)]
+    );
+    assert_eq!(v.output_layer_sets[1].sublayers[1], Some(3));
+    let units = mixed_subpictures(Some(TrailNut));
+    for j in 0..3 {
+        let layer = v.layer_id(j).unwrap();
+        assert_eq!(v.layer_binding(layer).unwrap().rules.no_mixed_irap, j == 1);
+        for kind in [IdrWRadl, IdrNLp, CraNut] {
+            let mut nals = Vec::new();
+            if j != 0 {
+                nals.extend([units[2].clone(), units[4].clone()]);
+            }
+            for (n, ty) in units[2..].iter().zip([PhNut, kind, TrailNut]) {
+                let mut h = VvcNaluHeader::new(ty);
+                h.nuh_layer_id = layer;
+                nals.push(VvcNalUnit::try_new(h, n.payload().clone()).unwrap());
+            }
+            let plan = VvcIndependentSubBitstream::try_new(
+                &vps,
+                VvcOperatingPoint::try_new(0, 0).unwrap(),
+                nals.iter().map(VvcNalUnit::header),
+            )
+            .unwrap();
+            let result = plan.extract_au(nals.into_iter().map(|n| (n, ())).collect());
+            assert_eq!(result.is_err(), j == 1, "{j} {kind:?} {:?}", result.err());
+        }
     }
 }

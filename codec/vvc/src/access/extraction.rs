@@ -510,13 +510,15 @@ impl VvcIndependentSubBitstream {
                 && old.nal_unit_type != h.nal_unit_type
             {
                 uniform = false;
-                if old.nuh_layer_id == h.nuh_layer_id
-                    && old.nal_unit_type.is_irap()
-                    && h.nal_unit_type.is_irap()
-                {
-                    return Err(VvcCodecError::picture(
-                        "invalid combination of subpicture NAL types",
-                    ));
+                if old.nuh_layer_id == h.nuh_layer_id {
+                    if old.nal_unit_type.is_irap() && h.nal_unit_type.is_irap() {
+                        return Err(VvcCodecError::picture(
+                            "invalid combination of subpicture NAL types",
+                        ));
+                    }
+                    if profiles.is_some() {
+                        self.header_limits.check_mixed(h, old.nal_unit_type)?;
+                    }
                 }
             }
             contents.observe_vcl(h, false);
