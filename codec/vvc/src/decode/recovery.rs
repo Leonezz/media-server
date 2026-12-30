@@ -91,11 +91,13 @@ fn native_strps<T, R: Copy + Eq>(
     }
     let slots = active.into_iter().flatten();
     for (index, r) in slots.clone().enumerate() {
-        let VvcReferenceSource::Picture { id, poc } = r.source else {
+        let VvcReferenceSource::Picture { id, .. } = r.source else {
             return None;
         };
-        if poc >= batch.poc
-            || r.target != VvcReferenceTarget::ShortTerm(poc)
+        // §8.5.2.12 (598)–(605). A decoded STRP can follow
+        // ColPic in output order. Keep its signed temporal distance.
+        super::same_layer_poc(au.config(), batch.poc, r).ok()?;
+        if !matches!(r.target, VvcReferenceTarget::ShortTerm(_))
             || r.scale.is_none_or(|s| s.constraints_active)
         {
             return None;

@@ -924,6 +924,69 @@ pub fn p_colpic_chain(second: bool) -> Vec<u8> {
     data
 }
 
+// VTM 24.0, OLS 2. Upper-layer SHA-256 in decoding and output
+// order, respectively, with the final (20,24) vector in 1/16 units.
+pub const REORDERED_TMVP_VTM: [(bool, [i32; 2], &str, &str); 2] = [
+    (
+        false,
+        [-52, 60],
+        "31b06ab988a2768b9a2d284acf9b30c260d259647fae1f5455ba742970fa6af6",
+        "df334007faddc13de1eb4ce50527a9e2cd9ba660ff6868909efde70169048e13",
+    ),
+    (
+        true,
+        [28, -36],
+        "8ae11a1ad133a8d9e9b125241c63260667982723e150d77a10538a1da3ba1fc4",
+        "acee42fcbaf6faa137c5e4e585b26992318baa17d2aa046c7957594b72cea7d2",
+    ),
+];
+
+// Decode POC 0, 2, 1, 3. POC 1 uses the two earlier decoded upper
+// pictures in opposite output directions. POC 3 selects POC 1 as ColPic.
+pub fn reordered_tmvp_chain(future_l1: bool) -> Vec<u8> {
+    let mut data = shared_tmvp_chain();
+    // POC 3. Keep the scaled base on the other list.
+    let (header, slot) = if future_l1 {
+        data.splice(
+            1499..,
+            [
+                0xfa, 0xe9, 0x5f, 0x56, 0x21, 0x32, 0x6f, 0xc3, 0xcc, 0x51, 0xc0, 0xc0,
+            ],
+        );
+        ([0xd4, 0x25, 0xa2, 0x8d], [0xd2, 0x1b])
+    } else {
+        ([0xd5, 0x24, 0x55, 0xad], [0x93, 0x5b])
+    };
+    data[1482..1486].copy_from_slice(&header);
+    data[1486..1499].copy_from_slice(&[
+        0xec, 0x24, 0x80, 0xcc, 0xc0, 0xbb, 0x90, 0x3e, 0xc0, 0xca, 0x80, 0xe4, 0x6f,
+    ]);
+    data.splice(1283..1286, [0x44, 0xa9, 0x46, 0xf0]);
+    // POC 1. Reuse the four explicit bi-predicted CUs at QP 45.
+    let bi: [u8; 13] = data[901..914].try_into().unwrap();
+    data.splice(1205..1208, bi);
+    data[1190..1192].copy_from_slice(&slot);
+    data[1187] = 1;
+    data[1091] = 1;
+    data[985..991].copy_from_slice(&[0x06, 0x68, 0x84, 0x22, 0x45, 0x28]);
+    // POC 2 points at POC 0.
+    data.splice(
+        883..901,
+        [
+            0x02, 0xd0, 0x24, 0x54, 0x53, 0x7b, 0x09, 0x20, 0x33, 0x30, 0x2e, 0xe4, 0x0f, 0xb0,
+            0x32, 0xa0, 0x39, 0x1b, 0xc0,
+        ],
+    );
+    data[791] = 2;
+    data.splice(695..700, [0x0a, 0x49, 0x12, 0xa5, 0x1b, 0xc0]);
+    // One reordered picture per SPS and seven picture buffers in OLS 2.
+    for start in [517, 328, 71] {
+        data.splice(start..start + 2, [0x01, 0x11, 0x34]);
+    }
+    data[44] = 0xe6;
+    data
+}
+
 pub fn rejected_spatial_prof() -> [Vec<u8>; 2] {
     let mut smvd = SpatialProf::L0.upper(false);
     let mut shifted = smvd.clone();

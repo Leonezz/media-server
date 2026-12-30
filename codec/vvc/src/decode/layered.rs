@@ -589,7 +589,7 @@ fn validate_temporal_field(
         return Err(DecodeError::InconsistentPicture);
     }
     if let Some(ColPicBindings::NativeStrps(pocs)) = refs
-        && (pocs.iter().flatten().any(|&poc| poc >= col_poc) || !field.long_term_pocs().is_empty())
+        && (pocs.iter().any(|list| list.contains(&col_poc)) || !field.long_term_pocs().is_empty())
     {
         return Err(DecodeError::InconsistentPicture);
     }
@@ -728,10 +728,10 @@ fn each_native_colpic_slot_must_match_its_own_short_term_poc() {
     check(&field, &single).unwrap();
     check(&field, &both).unwrap();
     for list in [0, 1] {
-        let mut future = both.clone();
-        future[list][1] = 2;
+        let mut same = both.clone();
+        same[list][1] = 2;
         assert!(matches!(
-            check(&field, &future),
+            check(&field, &same),
             Err(DecodeError::InconsistentPicture)
         ));
         let cell = &mut field.field[0];
@@ -749,6 +749,23 @@ fn each_native_colpic_slot_must_match_its_own_short_term_poc() {
     field.field[0].ref_idx_l0 = 1;
     field.ref_pocs[0] = (1, 0);
     check(&field, &both).unwrap();
+    // L0[1] can lie on the other side of ColPic in output order.
+    // The exported POC must still match the slot and fit DiffPicOrderCnt.
+    let mut later = both.clone();
+    later[0][1] = 3;
+    field.ref_pocs[0].0 = 3;
+    check(&field, &later).unwrap();
+    assert!(matches!(
+        check(&field, &both),
+        Err(DecodeError::MissingReference)
+    ));
+    later[0][1] = i32::MAX;
+    field.ref_pocs[0].0 = i32::MAX;
+    assert!(matches!(
+        check(&field, &later),
+        Err(DecodeError::InconsistentPicture)
+    ));
+    field.ref_pocs[0].0 = 1;
     for invalid in [-1, 2] {
         field.field[0].ref_idx_l1 = invalid;
         assert!(matches!(

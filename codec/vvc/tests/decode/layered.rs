@@ -5060,6 +5060,85 @@ fn dropping_an_inactive_strp_fails_at_its_first_active_use_and_resets() {
 }
 
 #[test]
+fn a_native_colpic_scales_motion_from_a_later_output_picture() {
+    for (future_l1, [dx, dy], hash, _) in gpm::REORDERED_TMVP_VTM {
+        let aus = without_suffix_sei(&gpm::reordered_tmvp_chain(future_l1));
+        let list = usize::from(future_l1);
+        let mut order = VvcLayeredOutputOrder::default();
+        for (i, au) in aus.iter().enumerate() {
+            let step = order
+                .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
+                .unwrap();
+            assert!(step.iter().all(|p| p.batch.poc == [0, 2, 1, 3][i]));
+            let refs = &step[2].batch.references[0];
+            if i == 2 {
+                assert_eq!(
+                    refs.collocated,
+                    Some(VvcReferenceSource::Picture { id: 5, poc: 2 })
+                );
+                assert_eq!(refs.lists[list][0].source, refs.collocated.unwrap());
+                assert_eq!(
+                    refs.lists[1 - list][0].source,
+                    VvcReferenceSource::Picture { id: 2, poc: 0 }
+                );
+            } else if i == 3 {
+                assert_eq!(
+                    refs.collocated,
+                    Some(VvcReferenceSource::Picture { id: 8, poc: 1 })
+                );
+            }
+        }
+        check_resampled_outputs(&aus, [gpm::SHARED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 2 {
+                let [l0, l1] = if future_l1 { [0, 2] } else { [2, 0] };
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([
+                        direct_vector(l0)(36, -40),
+                        direct_vector(l1)(-24, 28)
+                    ])
+                );
+            } else if i == 3 {
+                let mut pair = [None; 2];
+                pair[list] = direct_vector(1)(dx, dy);
+                assert_eq!(top.subblock_at(20, 24), Some(pair));
+            }
+        });
+    }
+}
+
+#[test]
+fn a_later_output_picture_must_already_be_a_usable_reference() {
+    let mut data = gpm::reordered_tmvp_chain(true);
+    data[886] |= 0x20; // ph_non_ref_pic_flag on the upper POC 2.
+    let bad = without_suffix_sei(&data);
+    let upper = bad[1].pictures().nth(2).unwrap();
+    assert_eq!(upper.poc(), 2);
+    assert!(upper.picture_header().prefix.ph_non_ref_pic_flag);
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for au in &bad[..2] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    let error = failure(decoder.decode(&bad[2]), None);
+    assert!(
+        matches!(
+            error,
+            DecodeError::Syntax(VvcCodecError::InvalidPicture {
+                reason: "invalid reference picture"
+            })
+        ),
+        "{error:?}"
+    );
+    assert!(matches!(
+        failure(decoder.decode(&bad[3]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &without_suffix_sei(&gpm::reordered_tmvp_chain(true)) {
+        decoder.decode(au).unwrap();
+    }
+}
+
+#[test]
 fn a_non_reference_picture_cannot_supply_either_temporal_hop() {
     for (offset, consumer) in [(882, 2), (1186, 3)] {
         let mut data = gpm::shared_tmvp_chain();

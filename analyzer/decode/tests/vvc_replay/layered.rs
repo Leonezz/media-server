@@ -1196,6 +1196,57 @@ fn a_retained_strp_replays_from_its_original_frame_after_changing_lists() {
 }
 
 #[test]
+fn reordered_temporal_prediction_keeps_the_original_source_at_display() {
+    for (future_l1, [dx, dy], _, digest) in gpm::REORDERED_TMVP_VTM {
+        let data = gpm::reordered_tmvp_chain(future_l1);
+        let s = open("reordered.vvc", ended(&without_hashes(&data)));
+        let frames = assemblies(&s).unwrap().frames();
+        let graph = s.presentation();
+        let mut cursor = playback().video();
+        let mut hash = Sha256::new();
+        assert_eq!(graph.displays().len(), 8);
+        for (event, i) in graph.displays().iter().zip([1, 2, 7, 8, 4, 5, 10, 11]) {
+            assert_eq!(event.target, Ok(graph.pictures()[i].id));
+            let record = graph.action(event.trigger).unwrap().record;
+            let DecodeState::Ready(image) =
+                cursor.decode_selection(&s, record, VideoSelection::Display(event.id), || false)
+            else {
+                panic!("missing reordered PU {i}")
+            };
+            assert_eq!(image.planes, ready(&mut playback().video(), &s, i));
+            if i % 3 != 2 {
+                continue;
+            }
+            for plane in image.planes.as_u16().unwrap() {
+                for sample in plane {
+                    hash.update(sample.to_le_bytes());
+                }
+            }
+            let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+            if i == 8 {
+                let [(a, p), (b, q)]: [(usize, i32); 2] = if future_l1 {
+                    [(2, 0), (5, 2)]
+                } else {
+                    [(5, 2), (2, 0)]
+                };
+                assert_eq!(
+                    units.at(32, 32).unwrap().motion,
+                    SpatialMotion::Translational([
+                        spatial_vector(frames[a].record, p, 0, 36, -40),
+                        spatial_vector(frames[b].record, q, 0, -24, 28)
+                    ])
+                );
+            } else if i == 11 {
+                let mut pair = [None; 2];
+                pair[usize::from(future_l1)] = spatial_vector(frames[8].record, 1, 0, dx, dy);
+                assert_eq!(units.subblock_at(20, 24).unwrap().vectors, pair);
+            }
+        }
+        assert_eq!(format!("{:x}", hash.finalize()), digest);
+    }
+}
+
+#[test]
 fn weighted_direct_prediction_keeps_two_distinct_sources_at_the_same_poc() {
     for (data, gpm, hash) in [
         (
