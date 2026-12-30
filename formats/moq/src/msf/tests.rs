@@ -312,7 +312,20 @@ fn scope_and_mapping_are_explicit_and_round_trip() {
        {"name":"a","packaging":"loc","isLive":true,"role":"audio","codec":"opus","samplerate":48000,"channelConfig":"2","bitrate":64000,"initRef":"ac"}],
        "initDataList":[{"id":"vc","type":"object-property","data":"0x0D"},{"id":"ac","type":"track-property","data":"0x0F"}]
     }"#;
-    let catalog = snapshot(raw);
+    let report = MsfCatalog::inspect_text(raw);
+    let catalog = report.parsed.unwrap();
+    assert_eq!(catalog, snapshot(raw));
+    assert_eq!(catalog.tracks[1].role, Some(MsfTrackRole::Audio));
+    let role = report.tree.find_by_path("tracks.item[1].role").unwrap();
+    assert_eq!(role.status, NodeStatus::Ok);
+    assert_eq!(&raw[role.span.byte_range()], r#""audio""#);
+    assert_eq!(
+        role.value,
+        wire_codec::SyntaxValue::Text("[redacted]".into())
+    );
+    assert!(role.meaning.is_none() && role.value_info().is_none());
+    let roles = role.desc.semantics.values.unwrap();
+    assert_eq!(roles.lookup_text("audio").unwrap().label, "audio");
     assert_eq!(
         catalog.tracks[0].stream_mapping().unwrap(),
         MsfStreamMapping::Object

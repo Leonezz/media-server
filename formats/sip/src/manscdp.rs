@@ -648,6 +648,21 @@ mod tests {
                 .lookup_text("OFF")
                 .is_none()
         );
+        let xml = concat!(
+            "<Response><CmdType>Broadcast</CmdType><SN>4</SN>",
+            "<DeviceID>34020000001320000001</DeviceID><Result>&#79;K</Result></Response>",
+        );
+        let report = ManscdpMessage::inspect_text(xml);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, ManscdpMessage::parse(xml).unwrap());
+        assert!(
+            matches!(parsed, ManscdpMessage::BroadcastResponse { result, .. } if result == "OK")
+        );
+        let result = report.tree.find_by_path("result").unwrap();
+        assert_eq!(&xml[result.span.byte_range()], "&#79;K");
+        assert_eq!(result.value_info().unwrap().key, ValueKey::Text("OK"));
+        assert_eq!(result.desc.semantics.values, beat.desc.semantics.values);
+
         for (token, known) in [("Alarm", true), ("VendorCommand", false)] {
             let xml = format!("<Notify><CmdType>{token}</CmdType><SN>3</SN></Notify>");
             let report = ManscdpMessage::inspect_text(&xml);

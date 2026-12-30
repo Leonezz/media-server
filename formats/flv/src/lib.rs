@@ -180,6 +180,7 @@ mod tests {
         use crate::tag::{
             audio_tag_header::AudioTagHeader,
             enhanced::ex_audio::ex_audio_body::AudioMultichannelConfig,
+            video_tag_header::VideoCommand,
         };
 
         // 1. Filtered FLV video tag with full-packet AES-CBC EncryptionFilterParams
@@ -391,6 +392,17 @@ mod tests {
         assert_eq!(nano.value, SyntaxValue::UInt(5));
         assert_eq!(nano.desc.unit, Some("ns"));
         assert_eq!(nano.role(), FieldRole::Stored);
+
+        // A legacy command follows the packed FrameType and CodecID directly.
+        let legacy_cmd = VideoTagHeader::inspect_slice(&[0x52, 0x01]);
+        let VideoTagHeader::Legacy(header) = legacy_cmd.parsed.unwrap() else {
+            panic!("expected a legacy video header");
+        };
+        assert_eq!(header.frame_type, FrameTypeFLV::CommandFrame);
+        assert_eq!(header.video_command, Some(VideoCommand::EndSeek));
+        let cmd = legacy_cmd.tree.find_by_path("video_command").unwrap();
+        assert_eq!(cmd.span.byte_range(), 1..2);
+        assert_eq!(cmd.value_info().unwrap().label, "EndSeek");
 
         // Enhanced CommandFrame cites V1, V2, and FLV 10.1 Annex E.4.3.1
         let ex_cmd = VideoTagHeader::inspect_slice(&[0xd0, 0x00]);

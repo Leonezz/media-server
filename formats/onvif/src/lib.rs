@@ -414,10 +414,25 @@ mod tests {
         let report = SoapResponseEnvelope::inspect_text(&xml);
         let err = report.parsed.unwrap_err();
         assert!(!format!("{err} {err:?} {:?}", report.tree).contains("PRIVATE"));
-        assert!(
-            matches!(err,OnvifFormatError::SoapFault {subcode:Some(ref v),ref reason,..} if v=="ter:NotAuthorized" && reason=="PRIVATE")
-        );
+        let OnvifFormatError::SoapFault {
+            code,
+            subcode,
+            reason,
+        } = err
+        else {
+            panic!("expected a SOAP fault");
+        };
+        assert_eq!(code, "Sender");
+        assert_eq!(subcode.as_deref(), Some("ter:NotAuthorized"));
+        assert_eq!(reason, "PRIVATE");
+        // A complete fault is an application error even when its QName parsed successfully.
         let code = report.tree.find_by_path("fault.code").unwrap();
+        assert_eq!(code.status, wire_codec::NodeStatus::Ok);
+        assert_eq!(&xml[code.span.byte_range()], "Sender");
+        assert_eq!(
+            code.value,
+            wire_codec::SyntaxValue::Text("[redacted]".into())
+        );
         let table = code.desc.semantics.values.unwrap();
         assert_eq!(table.lookup_text("Sender").unwrap().label, "Sender");
         assert!(table.lookup_text("ter:NotAuthorized").is_none());

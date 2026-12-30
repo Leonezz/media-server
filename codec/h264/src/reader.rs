@@ -492,6 +492,43 @@ mod tests {
     }
 
     #[test]
+    fn sps_extension_auxiliary_format_selects_the_alpha_endpoints() {
+        use crate::sps_ext::AuxFormatIdcRelated;
+
+        for (code, label) in [
+            (0, "No auxiliary pictures"),
+            (1, "Alpha"),
+            (2, "Premultiplied alpha"),
+        ] {
+            let nalu = SpsExt {
+                seq_parameter_set_id: 0,
+                aux_format_idc: code,
+                aux_format_idc_related: (code != 0).then_some(AuxFormatIdcRelated {
+                    bit_depth_aux_minus8: 0,
+                    alpha_incr_flag: true,
+                    alpha_opaque_value: 256,
+                    alpha_transparent_value: 0,
+                }),
+                additional_extension_flag: false,
+            }
+            .try_to_nalu()
+            .unwrap();
+            let report = SpsExt::inspect_bytes(nalu.body.clone());
+            for ext in [SpsExt::try_from(&nalu).unwrap(), report.parsed.unwrap()] {
+                assert_eq!(ext.try_to_nalu().unwrap().body, nalu.body);
+            }
+            let node = report.tree.find_by_path("rbsp.aux_format_idc").unwrap();
+            assert_eq!(node.desc.key, "codec-h264/h264_sps_ext@1.aux_format_idc");
+            assert_eq!(node.value, UInt(code.into()));
+            assert_eq!(node.value_info().unwrap().label, label);
+            assert_eq!(
+                report.tree.find_by_path("alpha_opaque_value").is_some(),
+                code != 0
+            );
+        }
+    }
+
+    #[test]
     fn nested_ue_conversions_keep_the_failed_field_and_enum_errors_stay_distinct() {
         let bytes = [0x18, 0x04, 0x05];
         let mut reader = RbspBitReader::new(&bytes);

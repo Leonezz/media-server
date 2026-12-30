@@ -341,12 +341,13 @@ mod tests {
 
     #[test]
     fn media_local_bindings_select_the_profile_table_before_resolving_the_code() {
+        use codec_hevc::ptl::HevcProfileSpace;
         use sdp_formats::session::Sdp;
         use wire_codec::{TextInspectWith, ValueDomain};
 
         let text = concat!(
             "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n",
-            "m=video 5000 RTP/AVP 97 98\r\na=fmtp:97 profile-id=1\r\na=rtpmap:97 H265/90000\r\n",
+            "m=video 5000 RTP/AVP 97 98\r\na=fmtp:97 profile-space=0;profile-id=1\r\na=rtpmap:97 H265/90000\r\n",
             "a=fmtp:98 apt=97\r\na=rtpmap:98 rtx/90000\r\n",
             "m=video 5002 RTP/AVP 97\r\na=fmtp:97 profile-id=1\r\na=rtpmap:97 VP9/90000\r\n",
         );
@@ -368,6 +369,17 @@ mod tests {
             assert_eq!(profile.value_info().unwrap().label, label);
             assert_eq!(&text[profile.span.byte_range()], "1");
         }
+        let space = report
+            .tree
+            .find_by_path("media_description[0].attributes[0].fmtp.hevc_fmtp.profile-space")
+            .unwrap();
+        let start = text.find("profile-space=").unwrap() + "profile-space=".len();
+        assert_eq!(space.span.byte_range(), start..start + 1);
+        assert_eq!(space.value, SyntaxValue::UInt(0));
+        assert_eq!(
+            space.value_info().unwrap(),
+            HevcProfileSpace::General.value_info().unwrap()
+        );
         let apt = report
             .tree
             .find_by_path("media_description[0].attributes[2].fmtp.rtx_fmtp.apt")

@@ -1002,31 +1002,60 @@ fn open_loop_keys_and_switches_do_not_become_closed_access_points() {
     }
 }
 
-#[test]
-fn reference_derived_size_and_unresolved_grain_stay_unknown() {
+fn reference_sized_frame(primary: Option<u8>) -> Av2Obu {
     let mut inter = MsbBitWriter::new();
     inter.write_bits(3, 0b111).unwrap();
     inter.write_bit(true); // inter
     inter.write_bit(true); // immediate
     inter.write_bit(true); // size override
     inter.write_bits(7, 3).unwrap();
-    inter.write_bit(false); // signal primary ref
+    inter.write_bit(primary.is_some());
     inter.write_bit(false); // disable cross-frame CDF
+    if let Some(index) = primary {
+        inter.write_bits(3, index.into()).unwrap();
+    }
     inter.write_bit(false); // short refresh absent
     inter.write_bit(true); // explicit reference list
     inter.write_bits(3, 1).unwrap(); // one reference
     inter.write_bits(3, 2).unwrap(); // slot 2
     inter.write_bit(true); // found_ref, inherit its size
     inter.write_bits(4, 0b1011).unwrap();
-    let tu = assemble(
-        &mut Av2TemporalAssembler::default(),
-        vec![td(), seq(), obu(Kind::RegularTileGroup, inter)],
-    )
-    .unwrap();
-    let params = tu.frames()[0].info().parameters.as_ref().unwrap();
-    assert_eq!(params.ref_frame_idx.as_deref(), Some(&[2][..]));
-    assert_eq!(params.found_ref, [true]);
-    assert!(tu.display_size().is_none());
+    obu(Kind::RegularTileGroup, inter)
+}
+
+#[test]
+fn reference_derived_size_and_unresolved_grain_stay_unknown() {
+    for primary in [None, Some(0)] {
+        let frame = reference_sized_frame(primary);
+        let sequence = seq();
+        let ctx = Av2FrameContext {
+            kind: frame.header().obu_type,
+            sequence: &sequence,
+            multi_frame: None,
+        };
+        let report = Av2FrameInfo::inspect_bytes_with(frame.payload().clone(), ctx);
+        let tu = assemble(
+            &mut Av2TemporalAssembler::default(),
+            vec![td(), sequence, frame],
+        )
+        .unwrap();
+        assert_eq!(&report.parsed.unwrap(), tu.frames()[0].info());
+        let code = report.tree.find_by_path("primary_ref_frame");
+        assert_eq!(code.is_some(), primary.is_some());
+        if let Some(code) = code {
+            assert_eq!(
+                code.desc.key,
+                "codec-av2/frame_parameters@1.primary_ref_frame"
+            );
+            assert_eq!(code.value, SyntaxValue::UInt(0)); // list entry 0 points at slot 2
+            assert_eq!(code.value_info().unwrap().label, "Reference index");
+        }
+        let params = tu.frames()[0].info().parameters.as_ref().unwrap();
+        assert_eq!(params.primary_ref_frame, primary);
+        assert_eq!(params.ref_frame_idx.as_deref(), Some(&[2][..]));
+        assert_eq!(params.found_ref, [true]);
+        assert!(tu.display_size().is_none());
+    }
     let with_grain = assemble(
         &mut Av2TemporalAssembler::default(),
         vec![td(), new_layout(0xa5), clk()],

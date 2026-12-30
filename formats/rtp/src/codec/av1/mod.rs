@@ -977,6 +977,8 @@ mod tests {
 
     #[test]
     fn test_av1_fmtp_roundtrip() {
+        use wire_codec::{InspectLabel, TextInspect};
+
         let fmtp = RtpAv1Fmtp {
             profile: Some(Av1Profile::Main),
             level_idx: Some(Av1Level::LEVEL_4_0),
@@ -987,7 +989,19 @@ mod tests {
         let parsed: RtpAv1Fmtp = s.parse().unwrap();
         assert_eq!(parsed, fmtp);
 
-        let bad = <RtpAv1Fmtp as wire_codec::TextInspect>::inspect_text("profile=99");
+        let report = RtpAv1Fmtp::inspect_text(&s);
+        assert_eq!(report.parsed.unwrap(), parsed);
+        for (path, span, expected) in [
+            ("level_idx", 10..11, Av1Level::LEVEL_4_0.value_info()),
+            ("profile", 20..21, Av1Profile::Main.value_info()),
+            ("tier", 27..28, Av1Tier::Main.value_info()),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.span.byte_range(), span);
+            assert_eq!(node.value_info().unwrap(), expected.unwrap());
+        }
+
+        let bad = RtpAv1Fmtp::inspect_text("profile=99");
         assert!(bad.parsed.is_err());
         let bad_node = bad.tree.find_by_path("profile").unwrap();
         assert_eq!(bad_node.status, wire_codec::NodeStatus::Invalid);
