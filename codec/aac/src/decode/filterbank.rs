@@ -40,6 +40,12 @@ fn low_overlap_ramp(n: usize) -> std::ops::Range<usize> {
     (n - ramp) / 2..(n + ramp) / 2
 }
 
+// Increasing sine flank. A USAC domain change can require a slope
+// that differs from both the previous FD window shape and its length.
+pub(super) fn sine_slope(length: usize, index: usize) -> f32 {
+    ((index as f64 + 0.5) * (PI / length as f64) * 0.5).sin() as f32
+}
+
 struct Transform {
     rotations: Vec<Complex64>,
     fft: Fourier,
@@ -84,9 +90,7 @@ impl Transform {
         let rotations = (0..n / 2)
             .map(|i| Complex64::from_polar(1., unit * (i as f64 + 0.125)))
             .collect();
-        let sine = (0..n)
-            .map(|i| ((i as f64 + 0.5) * unit * 0.5).sin() as f32)
-            .collect();
+        let sine = (0..n).map(|i| sine_slope(n, i)).collect();
         Self {
             rotations,
             fft: Fourier::new(n / 2),
@@ -366,6 +370,48 @@ impl Windowing {
             Self::StopStart
                 | Self::Standard(WindowSequence::LongStart | WindowSequence::EightShort)
         )
+    }
+
+    /// Preserve the independent half of the right IMDCT wing before
+    /// window selection. For eight short transforms the inner overlaps
+    /// are final. Only the last right wing can still change.
+    pub(super) fn outgoing_half(self, imdct: &[f32], block: &[f32]) -> Vec<f32> {
+        let n = imdct.len() / 2;
+        if self == Self::Standard(WindowSequence::EightShort) {
+            let ramp = switched_ramp(n);
+            let mut half = Vec::with_capacity(n / 2);
+            half.extend_from_slice(&block[n..n + ramp.start]);
+            let start = imdct.len() - ramp.len();
+            half.extend_from_slice(&imdct[start..start + ramp.len() / 2]);
+            half
+        } else {
+            imdct[n..n + n / 2].to_vec()
+        }
+    }
+
+    /// Expand the retained half with the ordinary outgoing FD window.
+    pub(super) fn outgoing_samples(
+        self,
+        half: &[f32],
+        shape: WindowShape,
+    ) -> impl Iterator<Item = f32> {
+        let n = 2 * half.len();
+        let ramp = if self.short_right() {
+            switched_ramp(n)
+        } else {
+            0..n
+        };
+        let slope = Transform::for_size(ramp.len()).window(shape);
+        let flat = ramp.start;
+        half.iter()
+            .chain(half.iter().rev())
+            .copied()
+            .zip(
+                std::iter::repeat_n(1., flat)
+                    .chain(slope.iter().rev().copied())
+                    .chain(std::iter::repeat_n(0., flat)),
+            )
+            .map(|(v, w)| v * w)
     }
 
     /// Support of the outgoing symmetric half, before zero padding.

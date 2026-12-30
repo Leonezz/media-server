@@ -60,6 +60,22 @@ impl Synthesis {
     }
 }
 
+/// §7.16.3. For a transition, use the outgoing transform before
+/// applying its ordinary right ramp. The first half of the falling
+/// sine flank ends at the ACELP boundary, regardless of window shape
+/// and even if the bitstream carries no correction data.
+pub(super) fn fd_overlap(half: &[f32], length: usize) -> Vec<f32> {
+    let mut result: Vec<_> = half
+        .iter()
+        .map(|&v| v * filterbank::PCM_SCALE as f32)
+        .collect();
+    let start = half.len() - length;
+    for (i, v) in result[start..].iter_mut().enumerate() {
+        *v *= filterbank::sine_slope(2 * length, 2 * length - 1 - i);
+    }
+    result
+}
+
 /// §7.16.3. Only the final FAC-length suffix precedes the first ACELP
 /// sample. FAC has its own weighted filter and starts with zero memory.
 pub(super) fn add_fac(overlap: &mut [f32], fac: &FacData, filter: &LpCoefficients) {

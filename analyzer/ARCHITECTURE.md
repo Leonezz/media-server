@@ -1463,10 +1463,17 @@ rate. Each SCE or side of an ACELP pair keeps its own unenhanced
 excitation, gain threshold, last line spectrum, synthesis memory and bass
 post-filter delay. The signal entering LP synthesis uses the enhanced
 excitation. Even with bass enhancement disabled, core output is delayed by
-half a frame. A cold initial long overlap can include an FD-to-ACELP FAC
-residual. A short FAC or a signalled preceding LPD needs a predecessor.
-TCX, within-pair mixed domains, internal FAC and live domain changes are
-unsupported. Those checks also apply between contributing pre-roll units.
+half a frame. The transform retains half of its outgoing wing per channel.
+The next FD frame expands it with the ordinary right window. An ACELP
+successor instead applies a falling sine ramp, even if there is no FAC.
+Eight short transforms already include their internal overlaps. Only the
+last right wing remains unwindowed. A signalled FAC corrects the incoming
+overlap before LP and bass history are seeded. Analysis distinguishes
+that overlap from predictor continuation and records its physical input.
+A cold initial long overlap can include a FAC residual. A short FAC or a
+signalled preceding LPD needs a predecessor. TCX, within-pair mixed
+domains, internal FAC and switching back to FD remain unsupported.
+Those checks also apply between contributing pre-roll units.
 Conventional eSBR uses a 1024-sample core with 32 analysis bands at 2:1
 or a 768-sample core with 24 analysis bands at 8:3. Both produce 32 QMF
 slots and 2048 samples per output channel. At 4:1 a 1024-sample core feeds

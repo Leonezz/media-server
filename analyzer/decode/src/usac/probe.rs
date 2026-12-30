@@ -6,7 +6,10 @@ use analyzer_playback::{
 use codec_aac::{
     decode::{
         LowBandInput, SbrEvidence, WindowInput,
-        usac::{AcelpEvidence, ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence, Windowing},
+        usac::{
+            AcelpEvidence, AcelpInput, ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence,
+            Windowing,
+        },
     },
     mpeg4_configuration::{sbr_header::SbrPatches, usac_specific_config::UsacConfig},
 };
@@ -55,7 +58,7 @@ fn qmf_sources(
     });
     if (timing.is_none() || matches!(packet.patches, SbrPatches::Harmonic { .. }))
         && let CoreEvidence::Acelp(ac) = &ch.core
-        && let Some(previous) = &ac.previous
+        && let Some(previous) = ac.input.previous()
         && !sources.contains(previous)
     {
         sources.push(previous.clone());
@@ -103,7 +106,7 @@ fn fd_measurements(region: &mut AudioRegion, ch: FdEvidence) {
 }
 
 fn acelp_measurements(region: &mut AudioRegion, ch: AcelpEvidence) {
-    let state = match ch.previous {
+    let state = match ch.input.previous() {
         Some(previous) if previous.inputs_back == 0 => "Embedded pre-roll",
         Some(_) => "Previous access unit",
         None => "Initial overlap",
@@ -137,6 +140,19 @@ fn acelp_measurements(region: &mut AudioRegion, ch: AcelpEvidence) {
         ),
         plot("Delayed core PCM", "Core sample", "FS", ch.core_pcm),
     ];
+    if let AcelpInput::Overlap { prior, samples } = ch.input {
+        if prior.is_some() {
+            region
+                .fields
+                .push(("Previous core", "Frequency domain".into()));
+        }
+        region.series.push(plot(
+            "Overlap entering ACELP",
+            "Overlap sample",
+            "amplitude",
+            samples,
+        ));
+    }
 }
 
 pub(super) fn build(
@@ -214,7 +230,7 @@ pub(super) fn build(
                     return Err(AudioIssue::InvalidUnit);
                 }
                 acelp_channels += 1;
-                if let Some(input) = &ac.previous {
+                if let Some(input) = ac.input.previous() {
                     region.sources.extend(input_origins(access, input.clone())?);
                 }
                 acelp_measurements(&mut region, ac);

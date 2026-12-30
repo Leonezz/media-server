@@ -6,7 +6,8 @@ mod synthesis;
 
 use std::ops::Range;
 
-use super::{DecodeError, UsacConfig, filterbank};
+use super::{AcelpInput, DecodeError, Overlap, UsacConfig, filterbank};
+use crate::decode::WindowInput;
 use crate::usac_frame::{
     AcelpFrame, CoreMode, LineSpectrum, LpcBoundary, LpcSet, LpdCoding, LpdPrefix, LpdTail,
     PitchLag,
@@ -27,6 +28,22 @@ pub(super) struct State {
     bass: BassFilter,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Previous<'a> {
+    /// No previous transform at stream start.
+    Fd(Option<&'a Overlap>),
+    Acelp(&'a State),
+}
+
+impl Previous<'_> {
+    fn spectrum(self) -> Option<LineSpectrum> {
+        match self {
+            Self::Acelp(state) => Some(state.last),
+            Self::Fd(_) => None,
+        }
+    }
+}
+
 pub(super) struct Output {
     pub state: Box<State>,
     pub pcm: Vec<f32>,
@@ -34,6 +51,7 @@ pub(super) struct Output {
 }
 
 pub(super) struct Measurements {
+    pub input: AcelpInput,
     pub excitation: Vec<f32>,
     pub enhanced: Vec<f32>,
     pub synthesis: Vec<f32>,
@@ -67,10 +85,10 @@ fn stability(from: LineSpectrum, to: LineSpectrum) -> f32 {
 pub(super) fn decode(
     config: &UsacConfig,
     prefix: &LpdPrefix,
-    previous: Option<&State>,
+    previous: Previous<'_>,
     bits: &Range<usize>,
     channel: usize,
-    capture: bool,
+    inputs_back: Option<usize>,
 ) -> Result<Output, DecodeError> {
     let clock = config.frame_length();
     let n = clock.core_samples() as usize;
@@ -82,35 +100,48 @@ pub(super) fn decode(
     else {
         return Err(DecodeError::Layout);
     };
-    let spectra = lpc_data.line_spectra(previous.map(|p| p.last));
+    let spectra = lpc_data.line_spectra(previous.spectrum());
     let boundary = |set| match spectra.get(set) {
         LpcBoundary::Available(value) => Ok(value),
         LpcBoundary::MissingPrevious => Err(DecodeError::MissingHistory { bit: bits.start }),
         LpcBoundary::Omitted => Err(DecodeError::Layout),
     };
     let first = boundary(LpcSet::Lpc0)?;
-    let (mut state, lead) = match (prefix.core_mode_last, previous) {
-        (CoreMode::LinearPrediction, Some(prior)) => (Box::new(prior.clone()), 0),
-        (CoreMode::FrequencyDomain, None) => {
-            let mut overlap = vec![0.; n / 2];
+    let source = |bits: &Range<usize>, inputs_back| WindowInput {
+        bits: bits.clone(),
+        inputs_back,
+    };
+    let (mut state, lead, input) = match (prefix.core_mode_last, previous) {
+        (CoreMode::LinearPrediction, Previous::Acelp(prior)) => (
+            Box::new(prior.clone()),
+            0,
+            inputs_back.map(|back| AcelpInput::Prediction(source(&prior.bits, back))),
+        ),
+        (CoreMode::FrequencyDomain, Previous::Fd(fd)) => {
+            let short = fd.is_some_and(|fd| fd.info.is_short());
+            let length = n / if short { 16 } else { 8 };
+            let mut overlap = fd.map_or_else(
+                || vec![0.; n / 2],
+                |fd| synthesis::fd_overlap(&fd.half, length),
+            );
             if let Some(fac) = transition {
                 synthesis::add_fac(&mut overlap, &fac.fac_data, &first.lp_filter());
             }
-            let lead = if transition.as_ref().is_some_and(|t| t.short_fac_flag) {
-                1
-            } else {
-                2
-            };
             (
                 Box::new(State::initial(bits.clone(), first, &overlap)),
-                lead,
+                length.div_ceil(SAMPLES),
+                inputs_back.map(|back| AcelpInput::Overlap {
+                    prior: fd.map(|fd| source(&fd.bits, back)),
+                    samples: overlap,
+                }),
             )
         }
         _ => return Err(DecodeError::Layout),
     };
     let mut samples = Vec::with_capacity(n);
     let mut pitch = Vec::with_capacity(n / SAMPLES);
-    let mut measurements = capture.then(|| Measurements {
+    let mut measurements = input.map(|input| Measurements {
+        input,
         excitation: Vec::with_capacity(n),
         enhanced: Vec::with_capacity(n),
         synthesis: Vec::new(),

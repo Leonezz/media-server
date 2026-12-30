@@ -17,7 +17,7 @@ pub enum UnsupportedTool {
     AcelpRate,
     #[error("a pair with different core domains")]
     MixedCorePair,
-    #[error("a transition between frequency and linear prediction domains")]
+    #[error("a transition from linear prediction to frequency-domain coding")]
     CoreTransition,
     #[error("forward aliasing cancellation")]
     Fac,
@@ -233,7 +233,7 @@ impl UsacFrame {
                 };
                 core.element
                     .lpd_channels()
-                    .find(|(_, lpd)| lpd.needs_previous())
+                    .find(|lpd| lpd.needs_previous())
                     .map(|_| core.bits.start)
             })
         }
@@ -294,7 +294,7 @@ impl UsacFrame {
                     }
                 }
                 _ => {
-                    for (side, lpd) in core.element.lpd_channels() {
+                    for lpd in core.element.lpd_channels() {
                         if lpd.lpd_mode.divisions() != [Division::Acelp; 4] {
                             return Err(unsupported(UnsupportedTool::Tcx));
                         }
@@ -303,9 +303,6 @@ impl UsacFrame {
                         }
                         if lpd.blocks.iter().any(|block| block.fac_data.is_some()) {
                             return Err(unsupported(UnsupportedTool::Fac));
-                        }
-                        if prior.history(side).mode() == Some(CoreMode::FrequencyDomain) {
-                            return Err(unsupported(UnsupportedTool::CoreTransition));
                         }
                     }
                 }
@@ -316,7 +313,7 @@ impl UsacFrame {
 }
 
 impl CoreElement {
-    fn lpd_channels(&self) -> impl Iterator<Item = (Side, &LpdPrefix)> {
+    fn lpd_channels(&self) -> impl Iterator<Item = &LpdPrefix> {
         let (left, right) = match self {
             Self::Single(ch) => (Some(ch), None),
             Self::Pair {
@@ -326,12 +323,10 @@ impl CoreElement {
             Self::Pair { first, .. } => (Some(first), None),
             Self::Lfe(_) => (None, None),
         };
-        [(Side::First, left), (Side::Second, right)]
-            .into_iter()
-            .filter_map(|(side, ch)| match ch? {
-                ChannelPrefix::LinearPrediction(lpd) => Some((side, lpd.as_ref())),
-                ChannelPrefix::FrequencyDomain(_) => None,
-            })
+        [left, right].into_iter().filter_map(|ch| match ch? {
+            ChannelPrefix::LinearPrediction(lpd) => Some(lpd.as_ref()),
+            ChannelPrefix::FrequencyDomain(_) => None,
+        })
     }
 }
 

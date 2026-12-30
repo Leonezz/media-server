@@ -22,7 +22,9 @@ use crate::{
 };
 use bytes::Bytes;
 use evidence::Capture;
-pub use evidence::{AcelpEvidence, ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence};
+pub use evidence::{
+    AcelpEvidence, AcelpInput, ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence,
+};
 use spectrum::{Channel, Noise};
 use thiserror::Error;
 use wire_codec::WireDecodeWith;
@@ -138,7 +140,16 @@ struct Overlap {
     bits: std::ops::Range<usize>,
     info: IcsInfo,
     noise: Noise,
-    tail: Vec<f32>,
+    // Retain the right wing only once. Its final slope depends on
+    // whether the next channel is another transform or ACELP.
+    half: Vec<f32>,
+}
+
+impl Overlap {
+    fn fd_samples(&self) -> impl Iterator<Item = f32> {
+        Windowing::Standard(self.info.window_sequence)
+            .outgoing_samples(&self.half, self.info.window_shape.into())
+    }
 }
 
 impl Decoder {
@@ -225,8 +236,9 @@ impl Decoder {
             let single = match &core.element {
                 CoreElement::Single(ChannelPrefix::LinearPrediction(lpd)) => {
                     let previous = match prior {
-                        Some(ElementHistory::Acelp(state)) => Some(state.as_ref()),
-                        None => None,
+                        Some(ElementHistory::Acelp(state)) => acelp::Previous::Acelp(state),
+                        Some(ElementHistory::Single(fd)) => acelp::Previous::Fd(Some(fd)),
+                        None => acelp::Previous::Fd(None),
                         _ => return Err(DecodeError::Layout),
                     };
                     let state = output.push_acelp(
@@ -244,15 +256,21 @@ impl Decoder {
                     second: Some(SecondChannel::Separate(ChannelPrefix::LinearPrediction(right))),
                 } => {
                     let previous = match prior {
-                        Some(ElementHistory::AcelpPair(pair)) => Some(pair),
-                        None => None,
+                        Some(ElementHistory::AcelpPair(pair)) => {
+                            pair.each_ref().map(|state| acelp::Previous::Acelp(state))
+                        }
+                        Some(ElementHistory::Pair(pair)) => [
+                            acelp::Previous::Fd(Some(&pair.left)),
+                            acelp::Previous::Fd(Some(&pair.right)),
+                        ],
+                        None => [acelp::Previous::Fd(None); 2],
                         _ => return Err(DecodeError::Layout),
                     };
                     let mut push = |lpd, side: usize| {
                         output.push_acelp(
                             &self.config,
                             lpd,
-                            previous.map(|p| p[side].as_ref()),
+                            previous[side],
                             &core.bits,
                             capture.as_deref_mut(),
                         )
@@ -359,16 +377,22 @@ impl Output {
         &mut self,
         config: &UsacConfig,
         prefix: &LpdPrefix,
-        previous: Option<&acelp::State>,
+        previous: acelp::Previous<'_>,
         bits: &std::ops::Range<usize>,
         capture: Option<&mut Capture>,
     ) -> Result<Box<acelp::State>, DecodeError> {
-        let out = acelp::decode(config, prefix, previous, bits, self.next, capture.is_some())?;
+        let out = acelp::decode(
+            config,
+            prefix,
+            previous,
+            bits,
+            self.next,
+            capture.as_ref().map(|c| c.inputs_back),
+        )?;
         self.interleave(config.core_channels(), &out.pcm)?;
         if let Some(capture) = capture {
             capture.record_acelp(
                 bits,
-                previous,
                 prefix.bpf_control_info,
                 out.measurements.ok_or(DecodeError::Layout)?,
                 out.pcm,
@@ -395,17 +419,18 @@ impl Output {
             shape.into(),
             info.window_shape.into(),
         );
+        let half = windowing.outgoing_half(&imdct, &block);
         if let Some(capture) = capture {
             capture.record_fd(channel, previous, bits, windowing, imdct, &block);
         }
-        let tail = block.split_off(channel.values.len());
+        block.truncate(channel.values.len());
         if let Some(p) = previous {
-            for (new, old) in block.iter_mut().zip(&p.tail) {
+            for (new, old) in block.iter_mut().zip(p.fd_samples()) {
                 *new += old;
             }
         }
         let index = self.next;
-        if !block.iter().chain(&tail).all(|v| v.is_finite()) {
+        if !block.iter().chain(&half).all(|v| v.is_finite()) {
             return Err(DecodeError::NonFinite { channel: index });
         }
         self.interleave(count, &block)?;
@@ -413,7 +438,7 @@ impl Output {
             bits: bits.clone(),
             info,
             noise: channel.noise,
-            tail,
+            half,
         })
     }
 }

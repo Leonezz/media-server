@@ -835,6 +835,49 @@ fn an_unsupported_cold_pre_roll_retains_syntax_after_an_unusable_fd_run() {
 }
 
 #[test]
+fn acelp_uses_the_physical_fd_overlap_from_a_prior_packet_or_embedded_child() {
+    let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
+    let change = acelp_with_roll(None, false);
+    let entry = acelp_with_roll(Some(ROLL_FIRST), false);
+    let next = acelp_with_roll(None, true);
+    let plain = file(&[(asc, &[ROLL_FIRST, &change, &next])]);
+    let embedded = file(&[(asc, &[&entry, &next])]);
+    assert_eq!(
+        embedded.mp4_usac_pre_roll(FrameId(1)),
+        Some(Mp4UsacPreRoll::Restart)
+    );
+    let mut samples = Vec::new();
+    for (s, id, offset) in [(&plain, FrameId(2), 0), (&embedded, FrameId(1), 35)] {
+        let mut d = UsacDecoder::default();
+        let current = d.decode_audio(s, id).unwrap();
+        let probe = current.probe.unwrap();
+        assert!(probe.windows.is_empty());
+        let region = &probe.regions[0];
+        let [own, prior] = region.sources.as_slice() else {
+            panic!()
+        };
+        assert_eq!(own.frame_id, id);
+        assert_eq!(prior.frame_id, FrameId(1));
+        let base = (s.frame(prior.frame_id).unwrap().payload_range.start * 8) as u64 + offset;
+        assert_eq!(prior.bits, base + 2..base + 48);
+        assert!(
+            region
+                .fields
+                .iter()
+                .any(|(key, value)| *key == "Previous core" && value == "Frequency domain")
+        );
+        let overlap = region.series.last().unwrap();
+        assert_eq!(overlap.label, "Overlap entering ACELP");
+        assert_eq!(overlap.values.len(), 512);
+        assert!((overlap.values[0] - 1657.).abs() < 1.);
+        assert_eq!(overlap.values[0], current.samples[0] * 32768.);
+        let tail = d.decode_audio(s, FrameId(id.0 + 1)).unwrap();
+        samples.push((current.samples, tail.samples));
+    }
+    assert_eq!(samples[0], samples[1]);
+}
+
+#[test]
 fn harmonic_acelp_maps_a_delayed_predictor_once() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20];
     let [first, next] = [false, true].map(|continued| {
