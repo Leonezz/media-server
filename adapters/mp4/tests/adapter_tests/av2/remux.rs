@@ -88,6 +88,7 @@ fn copy_samples(wire: &[u8]) -> Vec<u8> {
                 };
                 let start = (reader.boxes()[item.media_box.unwrap()].start + span.offset) as usize;
                 let sample = RemuxSample {
+                    sap_groups: None,
                     visual_groups: None,
                     payload: Bytes::copy_from_slice(&wire[start..][..span.size as usize]),
                     ..raw(&[], count, unit.is_closed_random_access())
@@ -539,6 +540,7 @@ fn unselected_global_metadata_cannot_be_removed_or_added_by_a_matching_sequence(
     mux.write_sample(
         header,
         RemuxSample {
+            sap_groups: None,
             visual_groups: None,
             payload: media,
             ..raw(&[], 0, true)

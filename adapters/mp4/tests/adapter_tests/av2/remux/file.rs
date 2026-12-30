@@ -37,6 +37,7 @@ fn declaration(
 
 fn sample(payload: &[u8], i: u64, is_sync: bool) -> RemuxSample {
     RemuxSample {
+        sap_groups: None,
         visual_groups: None,
         payload: Bytes::copy_from_slice(payload),
         clock: sample_clock(i),
@@ -502,6 +503,141 @@ fn the_first_msdo_moves_an_absent_streams_reference_history_to_its_new_index() {
             &[0, 42, 93, 124],
             0,
         );
+    }
+}
+
+#[test]
+fn sap_dependency_uses_the_layer_declaration_even_in_a_sparse_clip() {
+    use super::super::sap::assignment;
+    const CLOSED: &[u8] = include_bytes!("../../../../../../codec/av2/tests/data/avm-x-closed.obu");
+    let entry =
+        Av2FileRemuxEntry::decode_exact(declaration(Au02, AU2C, (128, 96), None), 1).unwrap();
+    // Both clips show the same X0 key. Only the first includes the MSDO
+    // declaring a second independent X absent from this particular TU.
+    for (start, layered) in [(2, true), (11, false)] {
+        let mut key = sample(&CLOSED[start..49], 0, true);
+        key.sap_groups = Some(assignment(None, 0x81));
+        let mut out = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut out);
+        let mut validator = Av2FileValidator::default();
+        validator
+            .validate(&entry, None, start as u64, &key)
+            .unwrap();
+        mux.write_av2_file_sample(&entry, None, start as u64, key)
+            .unwrap();
+        for result in [validator.finish(), mux.finish().map(|_| ())] {
+            if layered {
+                result.unwrap();
+            } else {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("dependent AV2 SAP")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sap_reserved_types_and_unknown_identifiers_are_read_only() {
+    use super::super::sap::assignment;
+    let entry = Av2FileRemuxEntry::decode_exact(source(Au02, false), 1).unwrap();
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    let mut validator = Av2FileValidator::default();
+    let make_key = || sample(&IVF[46..286], 0, true);
+    for (parameter, value) in [(Some(3), 1), (None, 0), (None, 7), (None, 15)] {
+        let mut key = make_key();
+        let groups = assignment(parameter, value);
+        assert!(groups.iter().next().unwrap().unwrap().description.is_some());
+        key.sap_groups = Some(groups);
+        assert!(validator.validate(&entry, None, 46, &key).is_err());
+        assert!(mux.write_av2_file_sample(&entry, None, 46, key).is_err());
+    }
+    let mut key = make_key();
+    key.sap_groups = Some(assignment(None, 1));
+    validator.validate(&entry, None, 46, &key).unwrap();
+    validator.finish().unwrap();
+    mux.write_av2_file_sample(&entry, None, 46, key).unwrap();
+    mux.finish().unwrap();
+    let (_, movie) = init(&out.into_inner());
+    assert_eq!(
+        movie.tracks[0].mdia.minf.stbl.sbgp,
+        [super::super::sap::runs(None, &[(1, 1)])]
+    );
+}
+
+#[test]
+fn sap_copy_checks_prior_and_later_layers_and_retries_the_original_sample() {
+    use super::super::sap::{assignment, runs};
+    let entry =
+        Av2FileRemuxEntry::decode_exact(declaration(Au02, AU2C, (128, 96), None), 1).unwrap();
+    for late in [false, true] {
+        let mut out = Cursor::new(Vec::new());
+        let mut mux = Mp4Muxer::new(&mut out);
+        let mut validator = Av2FileValidator::default();
+        let push = |validator: &mut Av2FileValidator,
+                    mux: &mut Mp4Muxer<_>,
+                    s: RemuxSample,
+                    error: Option<&str>| {
+            let result = validator.validate(&entry, None, 0, &s);
+            let write = mux.write_av2_file_sample(&entry, None, 0, s);
+            for result in [result, write] {
+                if let Some(msg) = error {
+                    let e = result.unwrap_err().to_string();
+                    assert!(e.contains(msg), "{e}");
+                } else {
+                    result.unwrap();
+                }
+            }
+        };
+        let mut first = sample(&X[2..291], 0, true);
+        if !late {
+            first.sap_groups = Some(assignment(Some(1), 0x84));
+        }
+        push(&mut validator, &mut mux, first, None);
+        if late {
+            // X1 only. Introducing the X0 mapping later would also
+            // signal it on this sample in the flattened track.
+            push(
+                &mut validator,
+                &mut mux,
+                sample(&X[525..544], 1, false),
+                None,
+            );
+            let mut invalid = sample(&X[2..291], 2, true);
+            invalid.sap_groups = Some(assignment(Some(1), 1));
+            push(&mut validator, &mut mux, invalid, Some("SAP target layer"));
+            let mut valid = sample(&X[2..291], 2, true);
+            valid.sap_groups = Some(assignment(Some(0x1f001), 0x84));
+            push(&mut validator, &mut mux, valid, None);
+        } else {
+            push(
+                &mut validator,
+                &mut mux,
+                sample(&X[525..544], 1, false),
+                Some("SAP target layer"),
+            );
+            push(
+                &mut validator,
+                &mut mux,
+                sample(&X[293..523], 1, false),
+                None,
+            );
+        }
+        validator.finish().unwrap();
+        mux.finish().unwrap();
+        let (_, movie) = init(&out.into_inner());
+        let table = &movie.tracks[0].mdia.minf.stbl;
+        let expected = if late {
+            runs(Some(0x1f001), &[(2, 0), (1, 1)])
+        } else {
+            runs(Some(1), &[(1, 1), (1, 0)])
+        };
+        assert_eq!(table.sbgp, [expected]);
+        assert_eq!(table.sgpd[0].entries[0].payload[0], 0x84);
     }
 }
 

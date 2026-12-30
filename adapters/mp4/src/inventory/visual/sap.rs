@@ -65,6 +65,12 @@ impl fmt::Debug for SampleSapGroups {
 }
 
 impl SampleSapGroups {
+    // Flat output uses one selector per run. Keep the file readable under
+    // the same limits as the source, including unions of fragment targets.
+    pub(crate) fn fits_flat_table(maps: usize, runs: usize) -> bool {
+        mapping_bytes(maps, runs, runs) <= MAX_TABLE_BYTES
+    }
+
     /// Look up each mapping independently in wire order, including non-membership.
     pub fn iter(
         &self,
@@ -389,10 +395,7 @@ impl Defaults {
             }
             // Include the temporary parameter set and the mapping array
             // while transferring it to shared storage.
-            bytes = bytes
-                .saturating_add(3 * size_of::<Result<Mapping, SapGroupError>>())
-                .saturating_add(runs.saturating_mul(size_of::<End>()))
-                .saturating_add(indices.saturating_mul(size_of::<Assignment>()));
+            bytes = bytes.saturating_add(mapping_bytes(1, runs, indices));
             if bytes > MAX_TABLE_BYTES {
                 return Err(error(origin, "SAP mapping budget exceeded"));
             }
@@ -444,6 +447,12 @@ impl Defaults {
         }
         Ok(maps)
     }
+}
+
+fn mapping_bytes(maps: usize, runs: usize, indices: usize) -> usize {
+    maps.saturating_mul(3 * size_of::<Result<Mapping, SapGroupError>>())
+        .saturating_add(runs.saturating_mul(size_of::<End>()))
+        .saturating_add(indices.saturating_mul(size_of::<Assignment>()))
 }
 
 fn within_visits(count: u64, visual: usize, sap: usize) -> bool {

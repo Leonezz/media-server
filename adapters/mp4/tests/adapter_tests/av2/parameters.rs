@@ -63,6 +63,7 @@ fn unit(frame: &MediaFrame) -> &Av2TemporalUnit {
 
 fn raw_sample(records: &[&[u8]], index: u64) -> RemuxSample {
     RemuxSample {
+        sap_groups: None,
         visual_groups: None,
         payload: Bytes::from(records.concat()),
         ..raw(&[], index, index == 0)

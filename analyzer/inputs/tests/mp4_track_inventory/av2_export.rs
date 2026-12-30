@@ -657,6 +657,67 @@ fn sap_identifiers_must_resolve_even_on_unassigned_samples() {
 }
 
 #[test]
+fn sap_flattening_cannot_extend_a_fragment_target_to_a_missing_layer() {
+    use super::av2_fragments::{append_fragment, fragment};
+    use super::av2_groups::{description, init_with_table, sap_map};
+    let entry = layered_entry(None, false, None);
+    for (parameter, valid) in [(1, false), (0x1001, true), (0x1f001, true), (0x1fff1, true)] {
+        let mut bytes = init_with_table(single_stbl(entry.clone(), Vec::new(), 40, 0));
+        bytes[16..20].copy_from_slice(b"av02");
+        let key = [(&RESTART[2..291], 40)];
+        let mut first = fragment(1, 1, None, &key);
+        let traf = &mut first.trafs[0];
+        traf.sgpd.push(description(FourCC::SAP, 0));
+        traf.sbgp.push(sap_map(parameter, &[(1, 0x10001)]));
+        append_fragment(&mut bytes, first, &key);
+        let sparse = [(&RESTART[525..544], 40)];
+        let mut second = fragment(2, 1, None, &sparse);
+        second.trafs[0].truns[0].samples[0].flags = Some(SampleFlags::non_sync());
+        append_fragment(&mut bytes, second, &sparse);
+        let s = Inputs::from_bytes("sap.mp4", bytes.into(), None).unwrap();
+        assert_eq!(sample_ids(&s).len(), 2, "{:?}", s.diagnostics);
+        assert!(
+            !s.diagnostics.iter().any(|d| d.code == "MP4_AV2_SAP"),
+            "{:?}",
+            s.diagnostics
+        );
+        let all = ExportRange {
+            start_frame: 0,
+            end_frame: s.frames.len() - 1,
+            snap_to_gop_idr: true,
+        };
+        assert!(s.export_plan(all.av2_annex_b(s.tracks[0].id)).is_ok());
+        if valid {
+            assert_eq!(
+                super::av2_groups::clip_table(&s, all).sbgp,
+                [sap_map(parameter, &[(1, 1), (1, 0)])]
+            );
+        } else {
+            for error in [
+                s.export_plan(all).unwrap_err(),
+                export_sample_bytes(&s, all).unwrap_err(),
+            ] {
+                let analyzer_inputs::AnalyzerError::Container(context) = error else {
+                    panic!("expected an invalid SAP table, got {error:?}");
+                };
+                assert_eq!(
+                    context.context().reason().unwrap().code(),
+                    "mp4.invalid_sample_table"
+                );
+            }
+            let key_only = ExportRange {
+                end_frame: sample_ids(&s)[0].0 as usize,
+                ..all
+            };
+            assert_eq!(
+                super::av2_groups::clip_table(&s, key_only).sbgp,
+                [sap_map(parameter, &[(1, 1)])]
+            );
+        }
+    }
+}
+
+#[test]
 fn sap_mapping_damage_is_visible_even_when_the_sample_cannot_be_assembled() {
     use super::av2_groups::{description, sap_map};
 
@@ -731,6 +792,17 @@ fn sap_operating_point_checks_use_the_active_set_even_without_colour_or_inline_c
             }
             if !invalid {
                 assert_eq!(annex_b(&s), TIP);
+                let output = super::av2_groups::clip_table(
+                    &s,
+                    ExportRange {
+                        start_frame: 0,
+                        end_frame: s.frames.len() - 1,
+                        snap_to_gop_idr: true,
+                    },
+                );
+                assert_eq!(output.sbgp, [sap_map(param, &[(1, 1), (2, 0)])]);
+                assert_eq!(output.sgpd[0].entries[0].payload[0], 1);
+                assert_eq!(annex_b(&remux_all_layers(&s)), TIP);
             }
         }
     }

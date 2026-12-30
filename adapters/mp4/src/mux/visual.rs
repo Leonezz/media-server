@@ -7,6 +7,10 @@ use std::{
     hash::Hash,
 };
 
+mod sap;
+
+use super::RemuxSample;
+use codec_av2::assembly::{Av2TemporalAssembler, Av2TemporalUnit};
 use mp4_formats::{
     boxes::{
         CleanApertureBox, PixelAspectRatioBox, SampleEntry, SampleGroupDescriptionBox,
@@ -24,7 +28,8 @@ use crate::{
 
 #[derive(Default)]
 pub(super) struct VisualTables {
-    samples: u64,
+    samples: u32,
+    sap: sap::Tables,
     pairs: HashSet<VisualIndices>,
     ratio: Table<PixelAspectRatioBox>,
     aperture: Table<CleanApertureBox>,
@@ -37,6 +42,7 @@ pub(super) struct VisualIndices {
 }
 
 pub(super) struct PreparedVisual {
+    sap: sap::Update,
     ratio: Assignment<PixelAspectRatioBox>,
     aperture: Assignment<CleanApertureBox>,
 }
@@ -54,8 +60,14 @@ impl VisualTables {
     pub(super) fn prepare(
         &self,
         entry: &SampleEntry,
-        groups: Option<&SampleVisualGroups>,
+        sample: &RemuxSample,
+        assembler: &Av2TemporalAssembler,
+        unit: &Av2TemporalUnit,
     ) -> Mp4AdapterResult<PreparedVisual> {
+        let count = self.samples.checked_add(1).ok_or_else(|| {
+            Mp4AdapterError::InvalidSampleTable("AV2 sample count overflow".into())
+        })?;
+        let groups = sample.visual_groups.as_deref();
         let SampleEntry::Av2 {
             pasp, visual_ext, ..
         } = entry
@@ -68,6 +80,9 @@ impl VisualTables {
             )));
         }
         let update = PreparedVisual {
+            sap: self
+                .sap
+                .prepare(self.samples, sample.sap_groups.as_ref(), assembler, unit)?,
             ratio: self.ratio.prepare(
                 FourCC::PASR,
                 pasp.is_some(),
@@ -85,10 +100,12 @@ impl VisualTables {
                 + usize::from(
                     indices.aperture != 0 || matches!(self.aperture, Table::Grouped { .. }),
                 );
-        if !SampleVisualGroups::within_visit_budget(mappings, self.samples.saturating_add(1))
-            || (indices != VisualIndices::default()
-                && self.pairs.len() >= SampleVisualGroups::MAX_PAIRS
-                && !self.pairs.contains(&indices))
+        if !SampleVisualGroups::within_visit_budget(
+            mappings + update.sap.mappings,
+            u64::from(count),
+        ) || (indices != VisualIndices::default()
+            && self.pairs.len() >= SampleVisualGroups::MAX_PAIRS
+            && !self.pairs.contains(&indices))
         {
             return Err(Mp4AdapterError::InvalidSampleTable(
                 "AV2 visual group assignments exceed the flat track budget".into(),
@@ -102,16 +119,21 @@ impl VisualTables {
         if indices != VisualIndices::default() {
             self.pairs.insert(indices);
         }
+        self.sap.commit(self.samples, update.sap);
         self.samples += 1;
         self.ratio.commit(update.ratio);
         self.aperture.commit(update.aperture);
+    }
+
+    pub(super) fn check_finish(&self) -> Mp4AdapterResult<()> {
+        self.sap.check_finish()
     }
 
     pub(super) fn finish(
         self,
         indices: impl Iterator<Item = VisualIndices> + Clone,
     ) -> (Vec<SampleGroupMapping>, Vec<SampleGroupDescriptionBox>) {
-        [
+        let (mut maps, mut descriptions) = [
             self.ratio
                 .finish(FourCC::PASR, indices.clone().map(|i| i.ratio)),
             self.aperture
@@ -119,7 +141,9 @@ impl VisualTables {
         ]
         .into_iter()
         .flatten()
-        .unzip()
+        .unzip();
+        self.sap.finish(self.samples, &mut maps, &mut descriptions);
+        (maps, descriptions)
     }
 }
 
@@ -242,17 +266,7 @@ where
         };
         let mut runs: Vec<SampleToGroupEntry> = Vec::new();
         for index in indices {
-            if let Some(last) = runs.last_mut()
-                && last.group_description_index == index
-                && last.sample_count < u32::MAX
-            {
-                last.sample_count += 1;
-            } else {
-                runs.push(SampleToGroupEntry {
-                    sample_count: 1,
-                    group_description_index: index,
-                });
-            }
+            push_run(&mut runs, 1, index);
         }
         Some((
             SampleGroupMapping::Runs(SampleToGroupBox {
@@ -269,5 +283,19 @@ where
                 entries: descriptions,
             },
         ))
+    }
+}
+
+fn push_run(runs: &mut Vec<SampleToGroupEntry>, count: u32, index: u32) {
+    if let Some(last) = runs.last_mut()
+        && last.group_description_index == index
+        && let Some(merged) = last.sample_count.checked_add(count)
+    {
+        last.sample_count = merged;
+    } else {
+        runs.push(SampleToGroupEntry {
+            sample_count: count,
+            group_description_index: index,
+        });
     }
 }

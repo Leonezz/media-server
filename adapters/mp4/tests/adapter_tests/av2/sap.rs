@@ -64,6 +64,15 @@ pub(super) fn compact(raw: &[u8]) -> SampleGroupMapping {
     SampleGroupMapping::Compact(CompactSampleToGroupBox::decode_exact(raw).unwrap())
 }
 
+pub(super) fn assignment(parameter: Option<u32>, value: u8) -> SampleSapGroups {
+    let mut stbl = table(Au02);
+    let mut entries = descriptions(0);
+    entries.entries[0].payload = Bytes::copy_from_slice(&[value]);
+    stbl.sgpd = vec![entries];
+    stbl.sbgp = vec![runs(parameter, &[(1, 1)])];
+    row(&mut VisualGroupDefaults::new(&stbl).samples(&stbl))
+}
+
 fn row(groups: &mut VisualSampleGroups<'_>) -> SampleSapGroups {
     assert_eq!(groups.next_sample(), None);
     groups.sample_sap().unwrap()

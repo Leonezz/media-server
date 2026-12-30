@@ -306,6 +306,72 @@ fn append_pair(
 }
 
 #[test]
+fn sap_sample_groups_keep_fragment_indices_local_to_each_paired_track() {
+    use av2_groups::{clip_movie, sap_map};
+
+    let mut movie = fragment_init();
+    movie.tracks[0]
+        .mdia
+        .minf
+        .stbl
+        .sgpd
+        .push(description(FourCC::SAP, 1));
+    let mut wire = build_mp4(&movie, &[]).to_vec();
+    wire[16..20].copy_from_slice(b"av02");
+    for seq in 1..=3 {
+        append_pair(&mut wire, &movie, seq, |mask| {
+            if seq == 1 {
+                mask.sgpd.push(description(FourCC::SAP, 0));
+                // The unknown method has no members. There is nothing
+                // to retarget or to write into the selected track.
+                mask.sbgp.push(sap_map(3, &[(1, 0)]));
+            } else {
+                let mut local = description(FourCC::SAP, 0);
+                local.entries[0].payload = Bytes::from(vec![seq as u8]);
+                mask.sgpd.push(local);
+                mask.sbgp.push(sap_map(1, &[(1, 0x10001)]));
+            }
+        });
+    }
+    let s = Inputs::from_bytes("alpha-sap.mp4", wire.into(), None).unwrap();
+    check(&s, TrackId(1), &[None; 3]);
+    let first = s
+        .frames
+        .iter()
+        .find(|f| f.track_id == TrackId(0) && f.kind == FrameKind::VideoKey)
+        .unwrap()
+        .index;
+    for end_frame in [first, s.frames.len() - 1] {
+        let out = clip_movie(
+            &s,
+            ExportRange {
+                start_frame: first,
+                end_frame,
+                snap_to_gop_idr: false,
+            },
+        );
+        let colour = &out.tracks[0].mdia.minf.stbl;
+        let alpha = &out.tracks[1].mdia.minf.stbl;
+        let count = if end_frame == first { 1 } else { 3 };
+        assert_eq!(colour.sbgp, [runs(FourCC::SAP, &[(count, 1)])]);
+        assert_eq!(colour.sgpd[0].entries[0].payload[0], 1);
+        if count == 1 {
+            assert!(alpha.sbgp.is_empty() && alpha.sgpd.is_empty());
+        } else {
+            assert_eq!(alpha.sbgp, [sap_map(1, &[(1, 0), (1, 1), (1, 2)])]);
+            assert_eq!(
+                alpha.sgpd[0]
+                    .entries
+                    .iter()
+                    .map(|e| e.payload[0])
+                    .collect::<Vec<_>>(),
+                [2, 3]
+            );
+        }
+    }
+}
+
+#[test]
 fn an_auxiliary_fragment_can_override_the_track_default_for_one_mask() {
     let kind = FourCC::PASR;
     let mut movie = fragment_init();

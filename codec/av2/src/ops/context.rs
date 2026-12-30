@@ -235,6 +235,14 @@ impl<'a> Av2OperatingPointScope<'a> {
         lookup(self.sets, (set_xlayer_id, ops_id)).map_or(0, |set| set.points.len() as u8)
     }
 
+    /// Declared point counts by (X, OPS ID), in namespace order. Unlike the
+    /// frame mask, this includes points with no selected frame in this TU.
+    pub fn point_counts(&self) -> impl ExactSizeIterator<Item = ((u8, u8), u8)> + '_ {
+        self.sets
+            .iter()
+            .map(|set| (set.source.key(), set.points.len() as u8))
+    }
+
     /// Bit i is set if point i selects an actual frame in this TU (§§6.10.2,
     /// 6.10.7). A declared point need not select any frames. New references
     /// after random access still require an available declaration (§7.3.8.5).

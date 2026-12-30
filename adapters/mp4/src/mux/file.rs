@@ -136,6 +136,8 @@ fn rle_ctts(negative: bool, offsets: &[i64]) -> Mp4AdapterResult<CompositionOffs
 pub struct RemuxSample {
     /// Resolved, per-sample properties. Only verified AV2 file copy can carry these.
     pub visual_groups: Option<std::sync::Arc<crate::inventory::SampleVisualGroups>>,
+    /// Bound SAP memberships, independent of the closed random access flag.
+    pub sap_groups: Option<crate::inventory::SampleSapGroups>,
     pub payload: Bytes,
     pub clock: SampleClock,
     pub dts_ns: u64,
@@ -969,9 +971,9 @@ impl<W: Write + Seek> Mp4Muxer<W> {
     ) -> Mp4AdapterResult<()> {
         self.video_mode
             .check(matches!(config, MediaFrame::VideoConfig { .. }))?;
-        if sample.visual_groups.is_some() {
+        if sample.visual_groups.is_some() || sample.sap_groups.is_some() {
             return Err(Mp4AdapterError::UnsupportedCodec(
-                "visual sample groups require validated AV2 file copy".into(),
+                "sample groups require validated AV2 file copy".into(),
             ));
         }
         let missing =

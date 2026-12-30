@@ -93,6 +93,7 @@ impl Fixture {
 
     fn sample(&self, dts: u64, duration: u32) -> Av2PairSample<'_> {
         let raw = |payload, factor: u32| RemuxSample {
+            sap_groups: None,
             visual_groups: None,
             payload: Bytes::from_static(payload),
             clock: SampleClock {
@@ -254,6 +255,56 @@ fn a_single_fourth_colour_needs_a_matching_monochrome_raster() {
     mux.write_av2_pair(mono).unwrap();
     mux.finish().unwrap();
     assert_eq!(super::remux::extents(output.get_ref()), [raw]);
+}
+
+#[test]
+fn sap_tables_are_per_plane_and_a_rejected_mask_cannot_change_the_colour_runs() {
+    use super::sap::{assignment, runs};
+    let fixture = Fixture::new(Av02, Au02);
+    let mut out = Cursor::new(Vec::new());
+    let mut mux = Mp4Muxer::new(&mut out);
+    let mut preview = Av2PairValidator::default();
+    for dts in [0, 40, 80] {
+        let pair = |bad| {
+            let mut p = fixture.sample(dts, 40);
+            if dts != 40 || bad {
+                p.colour.sap_groups = Some(assignment(Some(1), if bad { 3 } else { 1 }));
+            }
+            if dts >= 40 {
+                p.alpha.sap_groups = Some(assignment(Some(if bad { 0x11 } else { 0 }), 2));
+            }
+            p
+        };
+        if dts == 40 {
+            assert!(
+                preview
+                    .validate(pair(true))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("SAP target layer")
+            );
+            assert!(
+                mux.write_av2_pair(pair(true))
+                    .unwrap_err()
+                    .to_string()
+                    .contains("SAP target layer")
+            );
+        }
+        preview.validate(pair(false)).unwrap();
+        mux.write_av2_pair(pair(false)).unwrap();
+    }
+    preview.finish_with_presentation(None).unwrap();
+    mux.finish().unwrap();
+    let (_, movie) = init(&out.into_inner());
+    let colour = &movie.tracks[0].mdia.minf.stbl;
+    let mask = &movie.tracks[1].mdia.minf.stbl;
+    assert_eq!(colour.sbgp, [runs(Some(1), &[(1, 1), (1, 0), (1, 1)])]);
+    assert_eq!(mask.sbgp, [runs(Some(0), &[(1, 0), (2, 1)])]);
+    for (table, value) in [(colour, 1), (mask, 2)] {
+        assert_eq!(table.sgpd.len(), 1);
+        assert_eq!(table.sgpd[0].entries.len(), 1);
+        assert_eq!(table.sgpd[0].entries[0].payload[0], value);
+    }
 }
 
 #[test]

@@ -397,6 +397,100 @@ fn fragment(wire: &mut Vec<u8>, seq: u32, edit: impl FnOnce(&mut TrackFragmentBo
     wire.extend(encode_raw_box(FourCC::MDAT, &[&GRAY[24..]; 2].concat()).unwrap());
 }
 
+pub(super) fn clip_table(s: &AnalysisSession, range: ExportRange) -> SampleTableBox {
+    clip_movie(s, range).tracks.remove(0).mdia.minf.stbl
+}
+
+pub(super) fn clip_movie(s: &AnalysisSession, range: ExportRange) -> MovieBox {
+    s.export_plan(range).unwrap();
+    let clip = analyzer_inputs::export_sample_bytes(s, range).unwrap();
+    let moov = mp4_formats::header::parse_child_boxes(clip)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.header.box_type == FourCC::MOOV)
+        .unwrap();
+    MovieBox::decode_exact(moov.payload).unwrap()
+}
+
+#[test]
+fn sap_clip_rebases_fragment_defaults_and_holes_without_making_them_sync_evidence() {
+    let mut table = single_stbl(entry(), vec![], 40, 0);
+    table.sgpd.push(description(FourCC::SAP, 1));
+    let mut wire = init_with_table(table);
+    fragment(&mut wire, 1, |_| {});
+    fragment(&mut wire, 2, |traf| {
+        let mut local = description(FourCC::SAP, 0x10001);
+        local.entries[0].payload = Bytes::from_static(b"\x02");
+        traf.sgpd.push(local);
+        traf.sbgp.push(sap_map(1, &[(2, 0x10001)]));
+    });
+    fragment(&mut wire, 3, |traf| {
+        traf.sbgp.push(sap_map(0, &[(1, 0), (1, 1)]));
+        traf.sbgp.push(sap_map(1, &[(2, 0)]));
+    });
+    let s = analyzer_inputs::Inputs::from_bytes("sap.mp4", wire.into(), None).unwrap();
+    let ids = samples(&s);
+    assert_eq!(ids.len(), 6, "{:?}", s.diagnostics);
+    check_selection(&s, ids[1], ids[5], None);
+    let clip = |first: usize, last: usize| {
+        clip_table(
+            &s,
+            ExportRange {
+                start_frame: ids[first].0 as usize,
+                end_frame: ids[last].0 as usize,
+                snap_to_gop_idr: false,
+            },
+        )
+    };
+    let out = clip(1, 5);
+    assert_eq!(out.sgpd.len(), 1);
+    let sgpd = &out.sgpd[0];
+    assert_eq!(sgpd.grouping_type, FourCC::SAP);
+    assert_eq!(sgpd.default_sample_description_index, None);
+    assert_eq!(
+        sgpd.entries
+            .iter()
+            .map(|e| e.payload[0])
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    assert_eq!(
+        out.sbgp,
+        [
+            sap_map(0, &[(1, 1), (3, 0), (1, 1)]),
+            sap_map(1, &[(1, 0), (2, 2), (2, 0)]),
+        ]
+    );
+    let first = clip(0, 1);
+    assert_eq!(first.sgpd[0].entries.len(), 1);
+    assert_eq!(first.sbgp, [runs(FourCC::SAP, &[(2, 1)])]);
+    let middle = clip(2, 3);
+    assert_eq!(middle.sgpd[0].entries[0].payload[0], 2);
+    assert_eq!(middle.sbgp, [sap_map(1, &[(2, 1)])]);
+}
+
+#[test]
+fn sap_clip_expands_only_selected_compact_memberships_on_a_typed_track() {
+    let s = video_file(entry(), &[&GRAY[24..]; 6], |stbl| {
+        stbl.sgpd.push(description(FourCC::SAP, 0));
+        stbl.sbgp
+            .push(compact(b"\0\0\0\x40sap \0\0\0\x01\0\0\0\x01\x26\x10"));
+    });
+    let ids = samples(&s);
+    assert_eq!(ids.len(), 6, "{:?}", s.diagnostics);
+    check_selection(&s, ids[1], ids[4], None);
+    let out = clip_table(
+        &s,
+        ExportRange {
+            start_frame: ids[1].0 as usize,
+            end_frame: ids[4].0 as usize,
+            snap_to_gop_idr: false,
+        },
+    );
+    assert_eq!(out.sbgp, [sap_map(1, &[(1, 0), (1, 1), (1, 0), (1, 1)])]);
+    assert_eq!(out.sgpd[0].entries.len(), 1);
+}
+
 #[test]
 fn clipping_rebases_local_defaults_and_deduplicates_only_equal_payloads() {
     let mut wire = init(1);
@@ -423,22 +517,14 @@ fn clipping_rebases_local_defaults_and_deduplicates_only_equal_payloads() {
     let ids = samples(&s);
     assert_eq!(ids.len(), 6);
     check_selection(&s, ids[1], ids[5], Some((ids[1], FourCC::PASR)));
-    let clip = analyzer_inputs::export_sample_bytes(
+    let out = clip_table(
         &s,
         ExportRange {
             start_frame: ids[1].0 as usize,
             end_frame: ids[5].0 as usize,
             snap_to_gop_idr: false,
         },
-    )
-    .unwrap();
-    let moov = mp4_formats::header::parse_child_boxes(clip)
-        .unwrap()
-        .into_iter()
-        .find(|b| b.header.box_type == FourCC::MOOV)
-        .unwrap();
-    let movie = MovieBox::decode_exact(moov.payload).unwrap();
-    let out = &movie.tracks[0].mdia.minf.stbl;
+    );
     assert_eq!(out.sgpd.len(), 2);
     assert_eq!(out.sgpd[0].entries.len(), 2);
     assert_eq!(out.sgpd[1].entries.len(), 1);

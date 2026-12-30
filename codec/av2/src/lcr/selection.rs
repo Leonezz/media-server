@@ -198,6 +198,15 @@ impl Av2LayerSelection {
         Ok(local.or(global).and_then(|layer| layer.lcr_auxiliary_type))
     }
 
+    /// Multiple extended layers are declared even if this temporal unit
+    /// carries only one of them. An MSDO always names at least two (§5.6).
+    pub fn declares_multiple_streams(&self) -> bool {
+        self.msdo().is_some()
+            || self
+                .global_record()
+                .is_some_and(|g| g.lcr_xlayer_map.count_ones() > 1)
+    }
+
     /// Logical sub-stream for a physical extended-layer ID (AV2 §7.6).
     /// Unlike a coded frame, an atlas input or a sparse layer may not
     /// belong to the selected MSDO.

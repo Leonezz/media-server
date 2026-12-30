@@ -401,6 +401,7 @@ fn sample_clock(index: u64) -> SampleClock {
 fn raw(payload: &'static [u8], index: u64, is_sync: bool) -> RemuxSample {
     let pts = [0, 2, 1][index as usize];
     RemuxSample {
+        sap_groups: None,
         visual_groups: None,
         payload: Bytes::from_static(payload),
         clock: SampleClock {

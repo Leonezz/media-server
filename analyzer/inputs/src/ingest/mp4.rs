@@ -34,7 +34,10 @@ use media_core::{
     MediaFrame as Encoded,
     sample::{SampleClock, SamplePayload, SampleSource, SourceSpan},
 };
-use mp4_adapter::{fragment::TrackSample, inventory::SampleVisualGroups};
+use mp4_adapter::{
+    fragment::TrackSample,
+    inventory::{SampleSapGroups, SampleVisualGroups},
+};
 use mp4_formats::fourcc::FourCC;
 use tokio_util::bytes::Bytes;
 
@@ -174,6 +177,8 @@ pub(crate) struct Mp4Records {
     // Only the original sample records have a group assignment. Keep
     // selection independent of sample-description and decoder changes.
     visual_groups: imbl::OrdMap<(TrackId, FrameId), Arc<SampleVisualGroups>>,
+    // Retain the bound sample position, not a second copy of each SAP run.
+    sap_groups: imbl::OrdMap<(TrackId, FrameId), SampleSapGroups>,
     // ISO/IEC 14496-12 §§10.9.1, 10.10.1 apply to the complete track.
     visual_group_conflicts: imbl::HashMap<TrackId, FourCC>,
     // Track IDs are local to an initialization segment. Edits remain in
@@ -340,6 +345,10 @@ pub trait Movie {
     fn mp4_av2_declaration(&self, id: FrameId) -> Option<FrameId>;
     /// Resolved group properties in this sample, including the source table and slot.
     fn mp4_visual_groups(&self, id: FrameId) -> Option<&Arc<SampleVisualGroups>>;
+    /// SAP memberships use the source track and fragment namespaces.
+    fn mp4_sap_groups(&self, id: FrameId) -> Option<&SampleSapGroups>;
+    /// Even an ordinary single-layer copy may need track-wide SAP tables.
+    fn mp4_has_sap_groups(&self, track: TrackId, first: FrameId, last: FrameId) -> bool;
     /// A static sample entry conflicts with a group anywhere on this track.
     fn mp4_visual_group_conflict(&self, track: TrackId) -> Option<FourCC>;
     /// First property that cannot be represented by a sample entry alone.
@@ -455,6 +464,25 @@ impl Movie for AnalysisSession {
             .get(&(track, id))
     }
 
+    fn mp4_sap_groups(&self, id: FrameId) -> Option<&SampleSapGroups> {
+        let track = self.frame(id)?.track_id;
+        self.builtin()?
+            .container_configs
+            .mp4
+            .sap_groups
+            .get(&(track, id))
+    }
+    fn mp4_has_sap_groups(&self, track: TrackId, first: FrameId, last: FrameId) -> bool {
+        first <= last
+            && self.builtin().is_some_and(|b| {
+                b.container_configs
+                    .mp4
+                    .sap_groups
+                    .range((track, first)..=(track, last))
+                    .next()
+                    .is_some()
+            })
+    }
     fn mp4_visual_group_conflict(&self, track: TrackId) -> Option<FourCC> {
         self.builtin()?
             .container_configs

@@ -191,6 +191,7 @@ impl Av2FileValidator {
             .active
             .as_ref()
             .ok_or(Mp4AdapterError::NoSupportedTracks)?;
+        self.visual.check_finish()?;
         active.clock.offsets.finish()
     }
 
@@ -298,7 +299,7 @@ impl Av2FileValidator {
         entry.0.validate_sample_dimensions(&unit)?;
         let visual = self
             .visual
-            .prepare(entry.0.source.entry(), sample.visual_groups.as_deref())?;
+            .prepare(entry.0.source.entry(), sample, &assembler, &unit)?;
         let direct = entry.direct(
             previous.map(|p| p.direct).unwrap_or_default(),
             &unit,

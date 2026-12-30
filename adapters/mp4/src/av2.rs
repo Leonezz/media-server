@@ -3,8 +3,10 @@
 
 mod embedded;
 mod pair;
+mod sap;
 pub use embedded::{Av2EmbeddedAlpha, Av2EmbeddedAlphaPair, Av2EmbeddedLayer};
 pub use pair::{Av2PairLayout, Av2PairTimeline, Av2PlaneMatch, Av2PlaneTime};
+pub(crate) use sap::SapScope;
 
 use bytes::Bytes;
 use codec_av2::{
@@ -20,89 +22,22 @@ use codec_av2::{
     errors::Av2CodecError,
     lcr::{Av2LayerConfigurationRecord, Av2LcrAuxiliaryType, Av2LcrLayerType},
     obu::{Av2Obu, Av2ObuType, GLOBAL_XLAYER_ID},
-    ops::{Av2OperatingPointLayers, Av2OperatingPointScope, Av2OpsIntent, Av2OpsLayerSource},
+    ops::{Av2OperatingPointLayers, Av2OpsIntent, Av2OpsLayerSource},
     seq::{Av2ChromaFormat, Av2Level, Av2Profile},
 };
 use codec_common::MediaFrameTimestamp;
 use media_core::sample::SampleClock;
 use mp4_formats::boxes::{
-    Av2AlphaRole, Av2CodecConfiguration, Av2LayerIdentifier, Av2OperatingPointIdentifier,
-    Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind, Av2SapTarget, CmafAv2Sequence,
-    ColourInformationBox, ColourType, PixelAspectRatioBox, PixelChannelId, VisualSampleExtensions,
+    Av2AlphaRole, Av2CodecConfiguration, Av2PixelInformationBox, Av2Sample, Av2SampleEntryKind,
+    CmafAv2Sequence, ColourInformationBox, ColourType, PixelAspectRatioBox, PixelChannelId,
+    VisualSampleExtensions,
 };
 use wire_codec::{
     WireDecodeWith,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
 };
 
-use crate::{
-    errors::{Mp4AdapterError, Mp4AdapterResult},
-    inventory::{SampleSapGroups, SapGroupError},
-};
-
-impl SampleSapGroups {
-    /// AV2-ISOBMFF §3.3.6. Check every identifier, even for samples
-    /// explicitly mapped to index zero. Membership does not prove sync.
-    /// With no assembled TU, only check the mapping, description indices
-    /// and identifier syntax. Missing context cannot prove a layer absent.
-    pub fn validate_av2(
-        &self,
-        scope: Option<&Av2OperatingPointScope<'_>>,
-    ) -> Result<(), SapGroupError> {
-        for mapping in self.iter() {
-            let group = mapping?;
-            let (Some((box_type, index)), Some(parameter)) = (group.mapping, group.parameter)
-            else {
-                continue;
-            };
-            let fault = |reason| SapGroupError {
-                box_type,
-                index,
-                reason,
-            };
-            let target = parameter
-                .av2_target()
-                .map_err(|_| fault("invalid AV2 SAP identifier"))?;
-            let Some(scope) = scope else {
-                continue;
-            };
-            match target {
-                None | Some(Av2SapTarget::AllLayers) => (),
-                Some(Av2SapTarget::Layer(id)) => {
-                    let mask = if id.mlayer_id() == Av2LayerIdentifier::ALL_MLAYERS {
-                        u8::MAX
-                    } else {
-                        1 << id.mlayer_id()
-                    };
-                    let matches = |x| scope.mlayer_mask(x) & mask != 0;
-                    let present = if id.xlayer_id() == GLOBAL_XLAYER_ID {
-                        (0..GLOBAL_XLAYER_ID).any(matches)
-                    } else {
-                        matches(id.xlayer_id())
-                    };
-                    if !present {
-                        return Err(fault("AV2 SAP target layer is absent from the sample"));
-                    }
-                }
-                Some(Av2SapTarget::OperatingPoint(id)) => {
-                    // An OPS is named by (X, ID), including the global namespace
-                    // (§6.10.1). A temporal filter can drop every frame in this
-                    // TU without removing a point from its active set.
-                    let count = scope.point_count(id.xlayer_id(), id.ops_id());
-                    if count == 0
-                        || (id.op_index() != Av2OperatingPointIdentifier::ALL_POINTS
-                            && id.op_index() >= count)
-                    {
-                        return Err(fault(
-                            "AV2 SAP operating point is not active for the sample",
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}
+use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
 /// AV2-ISOBMFF §§2.1 and 3.3.1. Check the original sample clock before
 /// edits or rounding. AV2 §§6.4.1 and 7.3.1 give every output of a TU

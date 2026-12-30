@@ -1666,6 +1666,15 @@ fn check_sample(
     let track_id = item.track_id;
     let file_offset = item.sample.file_offset;
     let frame = &draft.frames[frame_id.0 as usize];
+    if frame.codec == crate::codecs::AV2
+        && let Some(groups) = item.sap
+    {
+        draft
+            .container_configs
+            .mp4
+            .sap_groups
+            .insert((frame.track_id, frame_id), groups);
+    }
     if let Some(groups) = item.visual_group {
         draft
             .container_configs

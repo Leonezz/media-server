@@ -1594,6 +1594,7 @@ mod tests {
             mux.write_sample(
                 &v_header,
                 RemuxSample {
+                    sap_groups: None,
                     visual_groups: None,
                     payload: if is_sync {
                         idr_sample.clone()
@@ -1623,6 +1624,7 @@ mod tests {
                 mux.write_sample(
                     &a_header,
                     RemuxSample {
+                        sap_groups: None,
                         visual_groups: None,
                         payload: aac_sample.clone(),
                         clock: SampleClock {
@@ -1647,6 +1649,7 @@ mod tests {
             mux.write_sample(
                 &a_header,
                 RemuxSample {
+                    sap_groups: None,
                     visual_groups: None,
                     payload: aac_sample.clone(),
                     clock: SampleClock {

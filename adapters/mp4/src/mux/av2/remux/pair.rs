@@ -348,9 +348,6 @@ impl Track {
         plane: Plane<'_>,
         ticks: (u64, i64),
     ) -> Mp4AdapterResult<PreparedTrack> {
-        let visual = self
-            .visual
-            .prepare(source.source.entry(), sample.visual_groups.as_deref())?;
         let index = source.description_index;
         let slot = match self.slots.get(&index) {
             Some((slot, known)) if known == source => *slot,
@@ -402,6 +399,9 @@ impl Track {
         if unit.is_closed_random_access() != sample.is_sync {
             return Err(Mp4AdapterError::Av2SyncMismatch);
         }
+        let visual = self
+            .visual
+            .prepare(source.source.entry(), sample, &assembler, &unit)?;
         let description = source.description(&unit, changed, layer)?;
         av2::validate_av2_sample_clock(&unit, sample.clock)?;
         av2::validate_av2_frame_timestamp(
@@ -497,6 +497,8 @@ impl Av2PairValidator {
         edit: Option<VideoPresentation>,
     ) -> Mp4AdapterResult<(NonZeroU64, u32)> {
         self.timeline.finish()?;
+        self.colour.visual.check_finish()?;
+        self.alpha.visual.check_finish()?;
         self.colour.file_clock.finish()?;
         self.alpha.file_clock.finish()?;
         self.clock

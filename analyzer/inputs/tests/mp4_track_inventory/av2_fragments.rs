@@ -139,7 +139,11 @@ fn append(bytes: &mut Vec<u8>, seq: u32, slot: u32, tfdt: Option<u64>, samples: 
     append_fragment(bytes, fragment(seq, slot, tfdt, samples), samples);
 }
 
-fn append_fragment(bytes: &mut Vec<u8>, mut moof: MovieFragmentBox, samples: &[(&[u8], u32)]) {
+pub(super) fn append_fragment(
+    bytes: &mut Vec<u8>,
+    mut moof: MovieFragmentBox,
+    samples: &[(&[u8], u32)],
+) {
     if !samples.is_empty() {
         let start = encode_box(FourCC::MOOF, &moof).unwrap().len() + 8;
         moof.trafs[0].truns[0].data_offset = Some(start as i32);

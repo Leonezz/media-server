@@ -97,6 +97,7 @@ impl Source {
         let (c, a, composition) = self.samples[index];
         let i = index as u64;
         let sample = |payload, pts: u64, step: u32| RemuxSample {
+            sap_groups: None,
             visual_groups: None,
             payload: Bytes::from_static(payload),
             clock: SampleClock {

@@ -520,6 +520,7 @@ mod tests {
             mux.write_sample(
                 &header,
                 RemuxSample {
+                    sap_groups: None,
                     visual_groups: None,
                     payload: Bytes::from_static(&[0xf8, 0xff, 0xfe]),
                     clock: SampleClock {

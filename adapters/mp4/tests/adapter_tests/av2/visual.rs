@@ -72,6 +72,7 @@ fn flat_copy_validates_visual_properties_before_committing_samples_and_slots() {
     let plain = source(false);
     let fixed = source(true);
     let key = |index, mapped: bool| RemuxSample {
+        sap_groups: None,
         visual_groups: mapped.then(|| ratio.clone()),
         pts_ns: index * STEP,
         clock: sample_clock(index),

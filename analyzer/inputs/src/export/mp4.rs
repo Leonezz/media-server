@@ -857,6 +857,9 @@ pub(super) fn plan(
             ) {
                 (Some(_), _) => Av2Layout::Pair,
                 (None, Some(_)) => Av2Layout::Grouped,
+                (None, None) if session.mp4_has_sap_groups(track.id, first, last) => {
+                    Av2Layout::Grouped
+                }
                 (None, None) => Av2Layout::Single,
             };
             let (plan, count) = entries.plan_av2(session, first, last, layout, checkpoint)?;
@@ -977,6 +980,7 @@ fn video_sample(session: &AnalysisSession, id: FrameId) -> AnalyzerResult<(u32, 
         frame.payload_range.start as u64,
         RemuxSample {
             visual_groups: visual_groups.cloned(),
+            sap_groups: session.mp4_sap_groups(id).cloned(),
             payload: session.source.slice_bytes(frame.payload_range.clone())?,
             dts_ns: record.dts_ns,
             pts_ns: record.pts_ns,
@@ -1123,6 +1127,7 @@ pub(super) fn emit(
             config,
             RemuxSample {
                 visual_groups: None,
+                sap_groups: None,
                 payload: session.source.slice_bytes(frame.payload_range.clone())?,
                 dts_ns: record.dts_ns,
                 pts_ns: record.pts_ns,
