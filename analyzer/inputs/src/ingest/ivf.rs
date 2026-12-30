@@ -1,4 +1,5 @@
 use crate::index::BuiltinSession;
+use codec_av2::assembly::{Av2PresentationAnchors, Av2TemporalUnit};
 use ivf_formats::{AV2_FOURCC, IvfFrameHeader, IvfHeader, IvfHeaderError};
 use wire_codec::{ByteReader, WireCodecError, WireDecode};
 use yams_diagnostics::ResultExt;
@@ -61,6 +62,119 @@ impl IvfRecords {
                 packet_id: None,
                 frame_id: None,
                 timestamp_ms: None,
+                measured_ms: None,
+                threshold_ms: None,
+            });
+        }
+    }
+}
+
+/// A DKIF timestamp describes a record. Only compare it to an AV2
+/// presentation when the original TU occupies that entire record, even
+/// after selection. This does not bind the recording's display clock.
+#[derive(Default)]
+pub(super) struct Av2Clock(std::collections::BTreeMap<u8, Av2PresentationAnchors<Option<FrameId>>>);
+
+impl Av2Clock {
+    pub(super) fn observe(
+        &mut self,
+        draft: &mut IngestDraft,
+        id: FrameId,
+        full: &Av2TemporalUnit,
+        unit: &Av2TemporalUnit,
+    ) {
+        let ivf = &draft.container_configs.ivf;
+        let Some(header) = ivf.header.as_ref() else {
+            return;
+        };
+        let base = header.time_base();
+        let record = &draft.frames[id.0 as usize];
+        let at = (record.payload_range.start == full.obus()[0].offset
+            && record.sub_units.len() == full.obus().len()
+            && full
+                .obus()
+                .last()
+                .is_some_and(|o| o.range().end == record.payload_range.end))
+        .then_some(id);
+        if unit.ends_previous_multistream() {
+            self.0.clear();
+        }
+        // §7.6. Reassign every old physical X, including streams absent
+        // from the TU that first declares their logical identities.
+        let mut physical = unit
+            .initial_stream_assignment()
+            .map(|_| std::mem::take(&mut self.0));
+        let mut conflict = None;
+        for group in unit.extended_layers() {
+            let first = &group[0];
+            let x = first.header().xlayer_id();
+            let stream = first.stream_id();
+            let previous = match &mut physical {
+                Some(old) => old.remove(&x),
+                None => self.0.get(&stream).copied(),
+            }
+            .unwrap_or_default();
+            let Some((next, mut outputs)) = previous.advance(unit, x, at) else {
+                continue;
+            };
+            self.0.insert(stream, next);
+            if at.is_none() || conflict.is_some() {
+                continue;
+            }
+            conflict = outputs.find_map(|(frame, reference)| {
+                // §E.5.7. No prior RAP need exist for the first presentation.
+                // An incomplete RAP is an unknown anchor, not zero ticks.
+                let base = base?;
+                let anchor = reference.flatten()?;
+                frame.display_timing()?;
+                let ticks = ivf.records[id.0 as usize]
+                    .timestamp
+                    .checked_sub(ivf.records[anchor.0 as usize].timestamp);
+                // A known negative interval cannot equal an unsigned
+                // tick count. Keep it distinct from a missing anchor.
+                let source = frame.temporal_point_conflict(
+                    ticks.map(u128::from),
+                    base.numerator,
+                    base.denominator,
+                )?;
+                Some((Some(anchor), source.payload_range()?.start))
+            });
+        }
+        if let Some(old) = physical {
+            for (x, previous) in old {
+                if let Some(stream) = unit.successor_stream_id(x)
+                    && let Some((next, _)) = previous.advance(unit, x, None)
+                {
+                    self.0.insert(stream, next);
+                }
+            }
+        }
+        // Different counts from the same RAP cannot agree on a single
+        // instant, even when the unit of either clock is unknown.
+        if let Some((anchor, offset)) = conflict.or_else(|| {
+            at?;
+            let source = unit.coincident_temporal_point_conflict()?;
+            Some((None, source.payload_range()?.start))
+        }) {
+            let issues = &mut draft.container_configs.issues;
+            issues.push(crate::DiagnosticIssue {
+                evidence: None,
+                id: crate::DiagnosticId(issues.len() as u32),
+                severity: crate::DiagnosticSeverity::Warning,
+                code: "IVF_AV2_TEMPORAL_POINT".into(),
+                title: "AV2 temporal point differs from the IVF record clock".into(),
+                detail: match anchor {
+                    Some(anchor) => format!(
+                        "The temporal point at byte {offset} disagrees with the IVF presentation interval from record {} to record {}.",
+                        anchor.0, id.0,
+                    ),
+                    None => format!(
+                        "The temporal point at byte {offset} conflicts with another output at the same instant in IVF record {}.", id.0,
+                    ),
+                },
+                packet_id: record.packet_ids.first().copied(),
+                frame_id: Some(id),
+                timestamp_ms: draft.frame_times.get(&id).and_then(|time| time.checked_micros()).map(|us| us / 1000),
                 measured_ms: None,
                 threshold_ms: None,
             });

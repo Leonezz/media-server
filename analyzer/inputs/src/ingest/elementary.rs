@@ -271,6 +271,7 @@ pub struct AssemblyIndex {
 /// extended layer. A broken assembler chain invalidates both together.
 #[derive(Default)]
 pub(super) struct Av2History {
+    ivf_clock: super::ivf::Av2Clock,
     order: Av2OutputOrder<SubUnitId>,
     reconstruction: Option<codec_av2::decode::ReconstructionHistory>,
     last: Option<(Av2AssemblyPosition, SubUnitId)>,
@@ -2517,7 +2518,8 @@ fn commit_av2(
             tu.obus()[0].offset
         ))
     };
-    let last = units[first.0 as usize + input.full.obus().len() - 1].frame_id;
+    let full = input.full;
+    let last = units[first.0 as usize + full.obus().len() - 1].frame_id;
     if draft.frames[last.0 as usize].is_corrupted {
         order.reset();
         return Ok(());
@@ -2560,6 +2562,7 @@ fn commit_av2(
             };
         }
     }
+    order.ivf_clock.observe(draft, last, full, tu);
     if tu.decode_step() != Av2DecodeStep::DiscardLeading {
         dimensions(draft, tu.display_size());
     }

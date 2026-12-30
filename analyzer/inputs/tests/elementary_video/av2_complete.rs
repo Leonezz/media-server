@@ -711,3 +711,177 @@ fn av2_selected_annex_b_keeps_redisplays_and_drains_the_same_producers_at_end() 
         }
     }
 }
+
+// A 50 Hz variable display clock in AV2, independent of DKIF record ticks.
+const CI_50: &[u8] = &[11, 0x60, 4, 0, 0, 0, 1, 0, 0, 0, 50, 0x20];
+
+fn timed_records(rows: &[(u64, &[u8])]) -> Bytes {
+    let mut bytes = ivf_records(rows).to_vec();
+    bytes[16..20].copy_from_slice(&100u32.to_le_bytes());
+    bytes.into()
+}
+
+fn check_ivf_clock(data: Bytes, options: InputOptions, expected: &[(u32, usize)]) {
+    let s = options
+        .open_source(ByteSource::from_bytes("time.ivf", data), formats::IVF)
+        .unwrap();
+    let issues: Vec<_> = s
+        .diagnostics
+        .iter()
+        .filter(|i| i.code == "IVF_AV2_TEMPORAL_POINT")
+        .collect();
+    assert_eq!(issues.len(), expected.len(), "{:?}", s.diagnostics);
+    for (issue, &(id, offset)) in issues.iter().zip(expected) {
+        assert_eq!(issue.frame_id, Some(FrameId(id)));
+        assert_eq!(issue.packet_id, Some(PacketId(id)));
+        assert!(
+            issue.detail.contains(&format!("byte {offset} ")),
+            "{issue:?}"
+        );
+        assert_eq!(issue.severity, DiagnosticSeverity::Warning);
+    }
+    assert!(!s.frames.iter().any(|r| r.is_corrupted));
+    assert!(
+        s.presentation()
+            .displays()
+            .iter()
+            .all(|d| s.display_time(d.id).is_none())
+    );
+}
+
+#[test]
+fn ivf_temporal_points_conflict_with_a_negative_elapsed_interval() {
+    let b = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    let key = [&b[..42], CI_50, &b[42..86]].concat();
+    let next = [
+        &b[86..100],
+        &[6, 0xa0, 0x20, 0x22, 9, 2, 0x80],
+        &b[100..113],
+    ]
+    .concat();
+    check_ivf_clock(
+        timed_records(&[(42, &key), (41, &next)]),
+        complete(),
+        &[(1, 173)],
+    );
+}
+
+#[test]
+fn ivf_temporal_points_can_disagree_even_without_tick_units() {
+    let b = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    let next = [
+        &b[86..88],
+        &[5, 0x20, 0x22, 9, 2, 0x80],
+        &b[88..100],
+        &[6, 0xa0, 0x20, 0x22, 9, 3, 0x80],
+        &b[100..113],
+    ]
+    .concat();
+    let data = timed_records(&[(42, &b[..86]), (46, &next)]);
+    let m0 = InputOptions::parse_av2_operating_point("0:0:0").unwrap();
+    for options in [InputOptions::default(), complete()] {
+        check_ivf_clock(data.clone(), options, &[(1, 167)]);
+        check_ivf_clock(data.clone(), options.with_av2_operating_point(m0), &[]);
+        let mut invalid = data.to_vec();
+        invalid[16..20].fill(0);
+        check_ivf_clock(invalid.into(), options, &[(1, 167)]);
+    }
+}
+
+#[test]
+fn ivf_temporal_points_require_one_intact_tu_per_record_and_the_selected_layer() {
+    let b = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    let key = [&b[..42], CI_50, &b[42..86]].concat();
+    let next = [
+        &b[86..100],
+        &[6, 0xa0, 0x20, 0x22, 9, 2, 0x80],
+        &b[100..113],
+    ]
+    .concat();
+    // Only M1 supplies a time. At 100 Hz four ticks match two DispCT.
+    let bad = timed_records(&[(42, &key), (47, &next)]);
+    // A one-nanosecond mismatch is invisible in the projected time column.
+    let mut sub_us = timed_records(&[(0, &key), (40_000_001, &next)]).to_vec();
+    sub_us[16..20].copy_from_slice(&1_000_000_000u32.to_le_bytes());
+    check_ivf_clock(sub_us.into(), complete(), &[(1, 173)]);
+    for options in [InputOptions::default(), complete()] {
+        check_ivf_clock(timed_records(&[(42, &key), (46, &next)]), options, &[]);
+        check_ivf_clock(bad.clone(), options, &[(1, 173)]);
+        let m0 = InputOptions::parse_av2_operating_point("0:0:0").unwrap();
+        check_ivf_clock(bad.clone(), options.with_av2_operating_point(m0), &[]);
+        // Neither a split RAP nor a split presentation can supply an interval.
+        check_ivf_clock(
+            timed_records(&[(40, &key[..42]), (42, &key[42..]), (47, &next)]),
+            options,
+            &[],
+        );
+        check_ivf_clock(
+            timed_records(&[(42, &key), (47, &next[..14]), (48, &next[14..])]),
+            options,
+            &[],
+        );
+        check_ivf_clock(timed_records(&[(42, &b[..86]), (47, &next)]), options, &[]);
+        let mut invalid = bad.to_vec();
+        invalid[16..20].fill(0);
+        check_ivf_clock(invalid.into(), options, &[]);
+    }
+}
+
+#[test]
+fn ivf_temporal_points_use_the_implicit_picture_and_redisplay_records_before_release() {
+    let b = raw_av2();
+    let key = [&b[..24], CI_50, &b[24..242]].concat();
+    let pending = [&b[242..244], &[5, 0x20, 0x22, 9, 4, 0x80], &b[244..474]].concat();
+    let show = [1, 8, 5, 0x20, 0x22, 9, 2, 0x80, 3, 0x30, 0xc8, 0x0c];
+    // j=1 is the SEF. It displays the same producer as j=2 but owns
+    // its own metadata and timestamp, never its producer's timestamp.
+    for (second, third, issues) in [(8, 4, &[][..]), (4, 8, &[(1, 316), (2, 566)][..])] {
+        check_ivf_clock(
+            timed_records(&[(0, &key), (second, &pending), (third, &show)]),
+            complete(),
+            issues,
+        );
+    }
+    check_ivf_clock(
+        timed_records(&[(0, &key), (4, &[&pending[..], &show].concat())]),
+        complete(),
+        &[],
+    );
+}
+
+#[test]
+fn ivf_temporal_points_migrate_the_rap_of_an_absent_x_instead_of_its_new_peer() {
+    let b = include_bytes!("../../../../codec/av2/tests/data/avm-x-closed.obu");
+    // X1 starts alone. The first MSDO assigns stream 0 to X1 and
+    // stream 1 to X2. Only the latter has a new RAP in that TU.
+    let ci = [12, 0xe0, 1, 4, 0, 0, 0, 1, 0, 0, 0, 50, 0x20];
+    let key = [&b[112..114], &b[123..148], &ci, &b[148..163]].concat();
+    let peer = [&b[112..123], &b[163..203]].concat();
+    let display = [&b[203..205], &[6, 0xa0, 1, 0x22, 9, 4, 0x80], &b[205..223]].concat();
+    for (pts, issues) in [(8, &[][..]), (12, &[(2, 181)][..])] {
+        check_ivf_clock(
+            timed_records(&[(0, &key), (4, &peer), (pts, &display)]),
+            complete(),
+            issues,
+        );
+    }
+}
+
+#[test]
+fn ivf_temporal_points_distinguish_the_olk_and_leading_reference_from_the_next_rap() {
+    let b = include_bytes!("../../../../codec/av2/tests/data/avm-olk-warm.obu");
+    let tpi = |ticks| [5, 0x20, 0x22, 9, ticks, 0x80];
+    let key = [&b[..26], CI_50, &b[26..46]].concat();
+    let open = [&b[46..72], CI_50, &tpi(4), &b[72..94]].concat();
+    let leading = [&b[94..96], &tpi(2), &b[96..111]].concat();
+    let regular = [&b[111..113], &tpi(2), &b[113..]].concat();
+    // The OLK at tick 8 and its leading picture at 4 both refer to the
+    // first key at 0. Only the ordinary picture refers to the OLK.
+    for (pts, expected) in [(12, &[][..]), (16, &[(3, 233)][..])] {
+        check_ivf_clock(
+            timed_records(&[(0, &key), (8, &open), (4, &leading), (pts, &regular)]),
+            complete(),
+            expected,
+        );
+    }
+}
