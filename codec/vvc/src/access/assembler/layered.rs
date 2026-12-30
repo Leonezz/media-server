@@ -815,6 +815,11 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                     false,
                 );
             }
+            self.reader.dci.bind_ptl(
+                self.reader.sets.profile_updates,
+                picture.config.vps(),
+                picture.config.sequence().prefix.sps_seq_parameter_set_id,
+            );
             let mut next_slice = 0;
             for (nal, tag) in &self.reader.units {
                 let Some(slice) = picture

@@ -8,7 +8,7 @@ use super::{
         PictureTargets, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit, check_after_ph,
         check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
-    config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
+    config::{ParameterSets, ProfileUpdates, Slot, same_vps_content},
     constraints::{
         BoundConstraints, Constraints,
         dci::{DciProfiles, Evidence},
@@ -90,7 +90,7 @@ pub(super) struct PhysicalPu {
     pub ctbs: u64,
     pub vcl_count: u16,
     pub start: usize,
-    sps_updates: SpsUpdates,
+    profile_updates: ProfileUpdates,
     clvs_syntax: ClvsSyntax,
     pub layer: VvcLayerId,
     pub temporal_id: u8,
@@ -603,8 +603,11 @@ impl SourceSequence {
         for (i, pu) in pictures.iter().enumerate() {
             let end = pictures.get(i + 1).map_or(units.len(), |next| next.start);
             let group = &units[pu.start..end];
-            pu.sps_updates
-                .check(&mut self.sps_in_cvs, group, &mut *at)?;
+            pu.profile_updates
+                .check_sps(&mut self.sps_in_cvs, group, &mut *at)?;
+            if let Some(profiles) = &mut profiles {
+                profiles.bind_ptl(pu.profile_updates, video.vps.as_ref(), pu.references.sps);
+            }
             let mut first_vcl = true;
             let mut sei = PuSei::default();
             for (index, (n, tag)) in group.iter().enumerate() {
@@ -1156,7 +1159,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                         not_discardable: false,
                         ctbs: picture.ctbs,
                         vcl_count: 0,
-                        sps_updates: self.sets.sps_updates,
+                        profile_updates: self.sets.profile_updates,
                         clvs_syntax: self.order[usize::from(picture.layer.get())]
                             .syntax
                             .expect("active physical layer"),

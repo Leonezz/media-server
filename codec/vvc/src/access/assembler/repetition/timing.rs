@@ -182,6 +182,16 @@ impl TimingOls {
             .map_or(inferred, |v| v[index].one_au_only)
     }
 
+    /// C.6 needs actual retained VCL for every layer, including reference
+    /// layers with zero ordinary sublayers. A delayed GDR at TID 0 alone
+    /// cannot witness such a layer. The highest TID actually retained by
+    /// picture_profiles is itself a feasible tIdTarget (§7.4.3.3).
+    pub(in crate::access) fn layers_observed(&self, index: usize, tid0: u64, refresh: u64) -> bool {
+        let ols = &self.entries.as_ref().expect("explicit VPS")[index];
+        let witnessed = refresh | (tid0 & ols.ordinary[0]);
+        ols.layers & !witnessed == 0
+    }
+
     /// OLSs retaining this PU at their maximum Htid and each applicable
     /// ptl_multilayer_enabled_flag. A layer may have zero ordinary sublayers.
     pub(in crate::access) fn picture_profiles(

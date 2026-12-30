@@ -575,3 +575,241 @@ fn dci_one_au_selected_multilayer_path_counts_groups() {
     ));
     assert_eq!(at, Some(15));
 }
+
+#[test]
+fn one_au_across_cvs_tracks_the_bound_sps_not_pps_or_cvs_numbers() {
+    let limited = sample(|s| one_au(s));
+    let plain = sample(|_| {});
+    let mut other = limited[..5].to_vec();
+    other[0] = edited(&other[0], |s| s[0] |= 0x10); // SPS ID 1
+    other[1] = edited(&other[1], |p| p[1] |= 0x40); // same PPS -> SPS 1
+
+    // A CVSS may replace the SPS. Reinstalling the old bytes after
+    // a different binding is a fresh declaration, not proven reuse.
+    let mut readers = Readers::default();
+    for au in [&limited[..5], &plain[..5], &limited[..5], &other] {
+        readers.picture(au, None);
+    }
+    // But returning to the *still available* SPS 0 reuses its PTL.
+    readers.picture(&limited[1..5], Some(2));
+
+    for from in [0, 1, 3] {
+        for eos in [false, true] {
+            let mut readers = Readers::default();
+            let mut first = limited[..5].to_vec();
+            if eos {
+                first.push(nal(VvcNaluType::EosNut, &[]));
+            }
+            readers.picture(&first, None);
+            // Equal retransmission, PPS renewal or no new sets.
+            readers.picture(&limited[from..5], Some(3 - from));
+            // A failed AU must not carry a consumed scope into a restart.
+            readers.picture(&limited[..5], None);
+        }
+    }
+    // The DCI rule is different: one candidate for each OLS in each CVS.
+    let mut first = plain[..5].to_vec();
+    first.insert(0, capability(&[one_au]));
+    let mut readers = Readers::default();
+    readers.picture(&first, None);
+    readers.picture(&plain[3..5], None);
+}
+
+#[test]
+fn one_au_across_cvs_counts_independent_ols_using_one_vps_ptl_separately() {
+    // VTM 24, two independent OLSs with the same PTL. Insert the
+    // same GCI in the VPS and both matching single-layer SPSs.
+    let mut units = first(SEPARATE, 15);
+    for i in [3, 9] {
+        units[i] = constrained(&units[i], |s| one_au(s));
+    }
+    let sps = unescape_ebsp_to_rbsp(units[3].payload());
+    let mut vps = unescape_ebsp_to_rbsp(units[2].payload()).into_owned();
+    assert_eq!(vps[7], 0x80);
+    vps.splice(7..8, sps[4..15].iter().copied());
+    units[2] = VvcNalUnit::try_new(units[2].header(), rbsp_vec_to_ebsp_bytes(vps)).unwrap();
+    let plan = VvcIndependentSubBitstream::try_new(
+        &units[2],
+        VvcOperatingPoint::try_new(1, 0).unwrap(),
+        units.iter().map(VvcNalUnit::header),
+    )
+    .unwrap();
+    let mut selected = plan.assembler().unwrap();
+    for second in [false, true] {
+        let source = physical(units.clone()).unwrap();
+        for (n, tag) in plan.extract_au(source.into_units()).unwrap() {
+            assert!(selected.push(n, tag).unwrap().is_none());
+        }
+        let mut at = None;
+        let result = selected.finish_tracked(|source| at = Some(*source.original()), Err, |_| {});
+        assert_eq!(result.is_err(), second, "{:?}", result.err());
+        if second {
+            assert_eq!(at, Some(13));
+        }
+    }
+    let mut upper = vec![
+        units[0].clone(),
+        nal(VvcNaluType::OpiNut, &[0xd1, 0x40]),
+        units[2].clone(),
+    ];
+    upper.extend_from_slice(&units[9..]);
+    let mut lower = vec![units[0].clone(), nal(VvcNaluType::OpiNut, &[0xe5])];
+    lower.extend_from_slice(&units[3..9]);
+    let mut again = upper.clone();
+    // A different POC proves the boundary from layer 0 to layer 3.
+    again[7] = edited(&again[7], |v| v[1] |= 1);
+    check_source(&[(&upper, None), (&lower, None), (&again, Some(7))]);
+}
+
+#[test]
+fn one_au_across_cvs_applies_before_selection_and_in_the_layered_assembler() {
+    let mut units = first(GROUPED, 13);
+    multilayer_gci(&mut units, 12, |s| one_au(s));
+    let survey: VvcLayerSurvey = units.iter().map(VvcNalUnit::header).collect();
+    let initial = physical(units.clone()).unwrap();
+    let VvcOlsSelection::Layered(plan) = survey.select_ols(&initial, None, None).unwrap() else {
+        panic!("expected grouped OLS");
+    };
+    for omit in [false, true] {
+        let mut next = units.clone();
+        if omit {
+            next.remove(2);
+        } else {
+            let mut header = next[2].header();
+            header.nuh_layer_id = VvcLayerId::try_from(1).unwrap();
+            next[2] = VvcNalUnit::try_new(header, next[2].payload().clone()).unwrap();
+        }
+        let mut split = VvcAccessUnitSplitter::default();
+        let mut grouped = VvcLayeredAccessUnitAssembler::try_new(plan.clone()).unwrap();
+        for (i, n) in units.iter().chain(&next).enumerate() {
+            assert_eq!(split.push(n.clone(), i).unwrap().is_some(), i == 13);
+            assert_eq!(grouped.push(n.clone(), i).unwrap().is_some(), i == 13);
+        }
+        let mut at = None;
+        let err = split.finish_tracked(|&i| at = Some(i), Err, |_| {});
+        assert!(matches!(
+            err,
+            Err(VvcCodecError::InvalidPicture {
+                reason: "gci_one_au_only_constraint_flag"
+            })
+        ));
+        assert_eq!(at, Some(19 - usize::from(omit)));
+        let mut at = None;
+        let err = grouped.finish_tracked(|&i| at = Some(i));
+        assert!(matches!(
+            err,
+            Err(VvcCodecError::InvalidPicture {
+                reason: "gci_one_au_only_constraint_flag"
+            })
+        ));
+        assert_eq!(at, Some(19 - usize::from(omit)));
+    }
+}
+
+#[test]
+fn one_au_across_cvs_defers_until_every_target_layer_is_present() {
+    let mut all = first(GROUPED, 13);
+    multilayer_gci(&mut all, 12, |s| one_au(s));
+    let mut base = all[..8].to_vec();
+    base[1] = nal(VvcNaluType::OpiNut, &[0xe5]);
+    // OLS 0 is unrestricted. OLS 1 cannot prove two AUs until
+    // its second layer actually occurs (C.6).
+    check_source(&[(&base, None), (&base, None), (&all, Some(11))]);
+}
+
+fn check_source(sequence: &[(&[VvcNalUnit], Option<usize>)]) {
+    let mut reader = VvcAccessUnitSplitter::default();
+    for &(au, expected) in sequence {
+        for (i, n) in au.iter().enumerate() {
+            assert!(reader.push(n.clone(), i).unwrap().is_none());
+        }
+        let mut at = None;
+        let result = reader.finish_access_unit_tracked(|&i| at = Some(i), Err);
+        if let Some(index) = expected {
+            assert!(matches!(
+                result,
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "gci_one_au_only_constraint_flag"
+                })
+            ));
+            assert_eq!(at, Some(index));
+        } else {
+            assert!(result.unwrap().is_some());
+        }
+    }
+}
+
+#[test]
+fn one_au_across_cvs_invalidates_only_the_redefined_vps_slot() {
+    let plain = first(GROUPED, 13);
+    let mut limited = plain.clone();
+    multilayer_gci(&mut limited, 12, |s| one_au(s));
+    let mut other = limited.clone();
+    other[2] = edited(&other[2], |v| v[0] |= 0xf0); // VPS 15
+    for i in [3, 8] {
+        other[i] = edited(&other[i], |s| s[0] |= 0x0f);
+    }
+
+    // Redefining VPS 1 ends its old binding. Using VPS 15 does not.
+    check_source(&[
+        (&limited, None),
+        (&plain, None),
+        (&limited, None),
+        (&other, None),
+        (&limited, Some(6)),
+    ]);
+}
+
+#[test]
+fn one_au_across_cvs_can_witness_tid_zero_without_the_vps_maximum() {
+    for limit in [0u8, 3] {
+        let mut units = first(
+            include_bytes!("../../../../../../tests/vtm-spatial.vvc"),
+            14,
+        );
+        multilayer_gci(&mut units, 15, |s| one_au(s));
+        units[2] = edited(&units[2], |v| {
+            v[3] = (v[3] & !3) | (limit >> 1);
+            v[4] = (v[4] & 0x7f) | (limit << 7);
+        });
+        let video = VvcVideoParameters::decode_wire(&mut ByteReader::from_bytes(
+            units[2].payload().clone(),
+        ))
+        .unwrap();
+        let map = assembler::TimingOls::explicit(&video);
+        // Both layers present. A delayed GDR on layer 0 does not
+        // establish its presence if only immediate refreshes survive.
+        assert_eq!(map.layers_observed(1, 3, 2), limit > 0);
+        assert!(map.layers_observed(1, 3, 3));
+        assert!(!map.layers_observed(1, 1, 1));
+        // This stream actually supplies only IDRs (TID 0). C.6
+        // therefore has a valid tIdTarget even though MaxTid is 2.
+        check_source(&[(&units, None), (&units, Some(6))]);
+    }
+}
+
+#[test]
+fn one_au_across_cvs_uses_the_sps_bound_before_lookahead_replaces_it() {
+    let limited = sample(|s| one_au(s));
+    let plain = sample(|_| {});
+    // No AUD: the first VCL of AU 2 closes AU 1, after the splitter
+    // has already read a replacement SPS that relaxes the limit.
+    let mut reader = VvcAccessUnitSplitter::default();
+    for (i, n) in limited[..5]
+        .iter()
+        .chain(&limited[..5])
+        .chain(&plain[..3])
+        .enumerate()
+    {
+        assert_eq!(reader.push(n.clone(), i).unwrap().is_some(), i == 8);
+    }
+    let mut at = None;
+    let result = reader.push_tracked(plain[3].clone(), 13, |&i| at = Some(i), Err, |_| {});
+    assert!(matches!(
+        result,
+        Err(VvcCodecError::InvalidPicture {
+            reason: "gci_one_au_only_constraint_flag"
+        })
+    ));
+    assert_eq!(at, Some(8));
+}

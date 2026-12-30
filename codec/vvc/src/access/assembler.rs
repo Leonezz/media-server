@@ -1259,6 +1259,11 @@ impl<T> VvcAccessUnitAssembler<T> {
                 ols,
                 picture.config.inferred_one_au(),
             );
+            self.dci.bind_ptl(
+                self.sets.profile_updates,
+                picture.config.vps(),
+                picture.config.sequence().prefix.sps_seq_parameter_set_id,
+            );
             let immediate = super::layers::immediate_refresh(
                 kind,
                 picture.mixed(),
@@ -1406,8 +1411,8 @@ impl<T> VvcAccessUnitAssembler<T> {
             self.sps_in_cvs = 0;
         }
         self.sets
-            .sps_updates
-            .check(&mut self.sps_in_cvs, &self.units, at)?;
+            .profile_updates
+            .check_sps(&mut self.sps_in_cvs, &self.units, at)?;
         if end_of_input
             || self.units.last().is_some_and(|(n, _)| {
                 matches!(

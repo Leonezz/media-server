@@ -2,6 +2,8 @@
 //! satisfy one whole DCI PTL. Neither intersect the alternatives nor
 //! choose a new alternative for each picture.
 use super::{Constraints, Limits, NAMES, TimingOls, enabled};
+use crate::access::{MAX_OLS_INDEX, config::ProfileUpdates};
+use crate::params::SPS_VPS_ID_BITS;
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcProfileTierLevel, VvcSyntax,
 };
@@ -228,6 +230,7 @@ struct OlsPictures {
     active: bool,
     prior_au: bool,
     one_au_only: bool,
+    prior_cvs: bool,
 }
 
 impl OlsPictures {
@@ -247,9 +250,6 @@ impl OlsPictures {
     ) -> VvcCodecResult<()> {
         // §7.4.4.2 counts AUs of this OLS, not slices or PUs.
         facts.multiple_aus = self.prior_au;
-        if self.one_au_only && self.prior_au {
-            return Err(VvcCodecError::picture("gci_one_au_only_constraint_flag"));
-        }
         self.active = true;
         facts.multilayer = *self.first.get_or_insert(layer) != layer;
         if facts.multilayer && !allow_multilayer {
@@ -267,12 +267,88 @@ impl OlsPictures {
     }
 }
 
+// §§7.4.4.1–2. A PTL in a parameter set may still govern the same
+// OlsInScope in a later CVS. Track only its live declaration, independently
+// of DCI alternatives (one candidate per CVS and OLS, §7.4.3.1).
+#[derive(Clone, Copy)]
+enum PtlSlot {
+    Sps(u8),
+    Vps(u8),
+}
+
+const VPS_SLOTS: usize = (1 << SPS_VPS_ID_BITS) - 1;
+const OLS_WORDS: usize = MAX_OLS_INDEX as usize / u64::BITS as usize + 1;
+
+#[derive(Clone, Copy, Default)]
+struct VpsUsage {
+    used: [u64; OLS_WORDS],
+    tid0: u64,
+    refresh: u64,
+}
+
+#[derive(Clone, Default)]
+struct OneAuHistory {
+    slot: Option<PtlSlot>,
+    sps: u16,
+    vps: Option<Box<[VpsUsage; VPS_SLOTS]>>,
+}
+
+impl OneAuHistory {
+    // The first retained VCL consumes the allowance. A bare, externally
+    // delimited AU with no parameter history cannot prove earlier use.
+    fn check(
+        &mut self,
+        picture: &mut OlsPictures,
+        ols: &TimingOls,
+        index: usize,
+        header: crate::VvcNaluHeader,
+        immediate: bool,
+    ) -> VvcCodecResult<()> {
+        let covered = match self.slot {
+            Some(PtlSlot::Sps(id)) => {
+                let mask = 1 << id;
+                if picture.first.is_none() {
+                    picture.prior_cvs = self.sps & mask != 0;
+                    self.sps |= mask;
+                }
+                true
+            }
+            Some(PtlSlot::Vps(id)) => {
+                let slots = self.vps.get_or_insert_with(Box::default);
+                let slot = &mut slots[usize::from(id) - 1];
+                if picture.first.is_none() {
+                    let word = &mut slot.used[index / u64::BITS as usize];
+                    let mask = 1 << (index % u64::BITS as usize);
+                    picture.prior_cvs = *word & mask != 0;
+                    *word |= mask;
+                }
+                // §§7.4.2.2, 7.4.2.4.2: each present layer starts with
+                // an IRAP or GDR at TID 0. Do not assume omitted layers.
+                if header.temporal_id() == 0 {
+                    let bit = crate::access::layers::bit(header.nuh_layer_id);
+                    slot.tid0 |= bit;
+                    if immediate {
+                        slot.refresh |= bit;
+                    }
+                }
+                ols.layers_observed(index, slot.tid0, slot.refresh)
+            }
+            None => false,
+        };
+        if covered && (picture.prior_cvs || picture.prior_au) {
+            return Err(VvcCodecError::picture("gci_one_au_only_constraint_flag"));
+        }
+        Ok(())
+    }
+}
+
 /// Shared by the physical splitter, standalone assembler and external
 /// AU extractor. A declared DCI is fixed until the bitstream ends.
 #[derive(Clone, Default)]
 pub(in crate::access) struct DciProfiles {
     declared: Option<(Bytes, Arc<[Candidate]>)>,
     earlier: Earlier,
+    one_au: OneAuHistory,
     single: OlsPictures,
     pictures: Vec<OlsPictures>,
     seen: Evidence,
@@ -362,6 +438,27 @@ impl DciProfiles {
         }
     }
 
+    /// Use the PU snapshot: the splitter can already have read replacement
+    /// sets for a later AU. Equal retransmissions do not replace a slot.
+    /// After a redefinition even reinstalling the old bytes is a new
+    /// binding (§§7.4.3.3–4), so prior use is no longer established.
+    pub fn bind_ptl(&mut self, updates: ProfileUpdates, vps: Option<&VvcNalUnit>, sps: u8) {
+        self.one_au.sps &= !updates.changed_sps;
+        if updates.changed_vps != 0
+            && let Some(slots) = &mut self.one_au.vps
+        {
+            for (i, used) in slots.iter_mut().enumerate() {
+                if updates.changed_vps & (1 << (i + 1)) != 0 {
+                    *used = VpsUsage::default();
+                }
+            }
+        }
+        self.one_au.slot = Some(match vps {
+            Some(vps) => PtlSlot::Vps(vps.parameter_set_id().expect("bound VPS")),
+            None => PtlSlot::Sps(sps),
+        });
+    }
+
     fn check_aps_presence(
         &mut self,
         ols: &TimingOls,
@@ -414,17 +511,15 @@ impl DciProfiles {
             self.seen = self.seen.union(facts);
         }
         let layer = h.nuh_layer_id;
-        let applicable = ols.picture_profiles(
-            layer,
-            h.temporal_id(),
-            immediate || h.nal_unit_type.is_irap(),
-        );
+        let immediate = immediate || h.nal_unit_type.is_irap();
+        let applicable = ols.picture_profiles(layer, h.temporal_id(), immediate);
         let candidates = self.declared.as_ref().map(|(_, c)| c.as_ref());
         for (index, allow_multilayer) in applicable {
-            self.pictures
-                .get_mut(index)
-                .unwrap_or(&mut self.single)
-                .include(layer, allow_multilayer, facts, candidates)?;
+            let picture = self.pictures.get_mut(index).unwrap_or(&mut self.single);
+            if picture.one_au_only {
+                self.one_au.check(picture, ols, index, h, immediate)?;
+            }
+            picture.include(layer, allow_multilayer, facts, candidates)?;
         }
         Ok(())
     }
