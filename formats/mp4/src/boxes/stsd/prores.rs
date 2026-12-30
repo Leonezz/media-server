@@ -50,24 +50,31 @@ impl ProResSampleEntryKind {
 #[wire(spec = media_standards::QTFF)]
 pub struct QuickTimeImageDescription {
     /// Version of the image description format.
+    #[wire(domain = Numeric)]
     pub version: u16,
     /// Revision level of the image description, normally zero.
+    #[wire(domain = Numeric)]
     pub revision_level: u16,
     /// Four-byte identifier of the vendor that compressed the image.
+    #[wire(domain = Identifier)]
     pub vendor: [u8; 4],
     /// Requested quality of temporal compression, on a scale from 0 to 1023.
+    #[wire(domain = Numeric)]
     pub temporal_quality: u32,
     /// Requested quality of spatial compression, on a scale from 0 to 1024.
+    #[wire(domain = Numeric)]
     pub spatial_quality: u32,
     /// Compressed image size in bytes, set to zero for a movie sample description.
+    #[wire(domain = Numeric)]
     pub data_size: u32,
     /// Identifier of the colour table, with minus one selecting the default and zero indicating an appended table.
+    #[wire(domain = Identifier)]
     pub color_table_id: i16,
-    /// QuickTime alpha interpretation code, including straight and premultiplied alpha modes.
-    #[wire(direct_only, spec = media_standards::QT_CONSTANTS)]
+    /// QuickTime graphics mode for interpreting alpha, such as straight or premultiplied alpha. Track-only modes do not describe alpha.
+    #[wire(values = crate::boxes::media_header::GraphicsMode, direct_only, spec = media_standards::QT_CONSTANTS)]
     pub alpha_mode: Option<u32>,
     /// Codec initialization bytes in the glbl extension, shared by samples using the description.
-    #[wire(direct_only, spec = media_standards::FFMPEG_MOVENC_8)]
+    #[wire(domain = Opaque, direct_only, spec = media_standards::FFMPEG_MOVENC_8)]
     pub global_header: Option<Bytes>,
     #[wire(skip)]
     pub terminated: bool,

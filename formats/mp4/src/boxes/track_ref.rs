@@ -18,10 +18,11 @@ use crate::{
 #[wire(name = "tref_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.3.3.2")]
 pub struct TrackReferenceTypeBox {
     /// Four-character box type from the enclosing child box header naming the reference relation (such as 'cdsc', 'sync', 'dpnd', or 'subt').
-    #[wire(fourcc)]
+    #[wire(values = crate::box_type::TrackReferenceType, fourcc)]
     pub reference_type: FourCC,
     /// Ordered identifiers of the referenced tracks or track groups.
     #[wire(
+        domain = Identifier,
         constraint = "8.3.3.3",
         note = "Identifiers in this array must be nonzero and unique."
     )]
@@ -126,6 +127,7 @@ impl WireEncode for TrackReferenceTypeBox {
 )]
 pub struct TrackReferenceBox {
     /// Indexed parsed track reference boxes linking this track to other track IDs.
+    #[wire(domain = Structure)]
     pub references: Vec<TrackReferenceTypeBox>,
 }
 
@@ -391,6 +393,7 @@ mod tests {
             );
             assert_eq!(node.span, BitSpan::from_byte_range(16, 20));
             assert_eq!(&raw[node.span.byte_range()], b"cdsc");
+            assert_eq!(node.value_info().unwrap().label, "cdsc");
             assert_eq!(tree.node_at_bit(node.span.start), BitHit::Node(node.id));
             assert_eq!(tree.diagnostics.len(), 1);
             assert_eq!(tree.diagnostics[0].node_id, node.id);

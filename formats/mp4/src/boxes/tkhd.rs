@@ -28,59 +28,68 @@ impl TrackHeaderFlags {
 #[wire(name = "tkhd", spec = media_standards::ISO_14496_12_2026, syntax = "8.3.2.2")]
 #[wire_transient(
     reserved_32,
+    domain = Reserved,
     doc = "4-byte reserved zero field between track_id and duration."
 )]
 #[wire_transient(
     reserved_64,
+    domain = Reserved,
     doc = "8-byte reserved zero field between duration and layer."
 )]
 #[wire_transient(
     reserved_16,
+    domain = Reserved,
     doc = "2-byte reserved zero field between volume and matrix."
 )]
 #[wire_computed(
     width_px,
+    domain = Numeric,
     unit = "px",
     doc = "Integer part of the declared 16.16 display width."
 )]
 #[wire_computed(
     height_px,
+    domain = Numeric,
     unit = "px",
     doc = "Integer part of the declared 16.16 display height."
 )]
 pub struct TrackHeaderBox {
-    /// Version 0 uses 32-bit times and duration, version 1 uses 64 bits. Flags 1 and 2 mark enabled and in-movie tracks. Flag 8 makes width and height an aspect ratio.
+    /// Version 0 uses 32-bit times and duration, version 1 uses 64 bits. Flags 1 and 2 mark enabled and in-movie tracks. The former preview flag (4) is unassigned in this edition. Flag 8 makes width and height an aspect ratio.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Track creation time relative to the 1904 epoch.
-    #[wire(unit = "seconds")]
+    #[wire(domain = Numeric, unit = "seconds")]
     pub creation_time: u64,
     /// Most recent track modification relative to the 1904 epoch.
-    #[wire(unit = "seconds")]
+    #[wire(domain = Numeric, unit = "seconds")]
     pub modification_time: u64,
     /// Identifier of this track within the movie.
     #[wire(
+        domain = Identifier,
         constraint = "8.3.2.3",
         note = "Must be nonzero and unique within the movie."
     )]
     pub track_id: u32,
     /// Track presentation duration in the movie timescale, after edits.
-    #[wire(unit = "ticks", semantics = "8.3.2.3")]
+    #[wire(domain = Numeric, unit = "ticks", semantics = "8.3.2.3")]
     pub duration: u64,
     /// Front-to-back ordering of visual tracks. Lower values are closer.
+    #[wire(domain = Numeric)]
     pub layer: i16,
     /// Nonzero values group tracks that are alternatives for playback.
+    #[wire(domain = Identifier)]
     pub alternate_group: i16,
     /// Audio volume as a signed 8.8 fixed-point number.
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub volume: i16,
     /// Transformation from track coordinates to movie coordinates.
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub matrix: [i32; 9],
     /// 16.16 display width in pixels, or the horizontal aspect ratio component when flag 8 is set.
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub width_fixed: u32,
     /// 16.16 display height in pixels, or the vertical aspect ratio component when flag 8 is set.
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub height_fixed: u32,
 }
 

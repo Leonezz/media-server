@@ -1434,12 +1434,33 @@ mod tests {
                 .semantics()
         };
         let scheme = sample_field("scheme");
+        assert_eq!(scheme.value.unwrap().label, "cenc");
+        let schemes = scheme.field.semantics.values.unwrap();
+        for name in ["cbc1", "cbcs", "cenc", "cens", "sve1"] {
+            assert_eq!(schemes.lookup_text(name).unwrap().label, name);
+        }
+        assert!(schemes.lookup_text("CENC").is_none());
+        assert_eq!(
+            sample_field("iv").field.semantics.domain,
+            Some(wire_codec::ValueDomain::Bytes)
+        );
+        assert_eq!(
+            sample_field("protected_bytes").field.semantics.domain,
+            Some(wire_codec::ValueDomain::Opaque)
+        );
+        assert_eq!(
+            sample_field("sample_data").field.semantics.domain,
+            Some(wire_codec::ValueDomain::Contextual)
+        );
         assert_eq!(
             scheme
                 .refs()
                 .map(|r| (r.spec, r.clause))
                 .collect::<Vec<_>>(),
-            [(&media_standards::ISO_14496_12_2026, Some("13.4.6.3"))]
+            [
+                (&media_standards::ISO_23001_7_2023, Some("10")),
+                (&media_standards::ISO_14496_12_2026, Some("13.4.6.3")),
+            ]
         );
         assert!(
             sample_field("iv")

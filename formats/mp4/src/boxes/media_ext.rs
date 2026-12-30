@@ -34,6 +34,21 @@ pub enum ColourType {
     },
 }
 
+crate::fourcc::fourcc_table! {
+    ColourType, "mp4.colr.colour_type",
+    [
+        (media_standards::ISO_14496_12_2026, Some("12.1.5.3")),
+        (media_standards::MP4RA_COLOR_TYPES_20261120, None),
+    ],
+    [
+        FourCC::NCLX.value("Coded primaries, transfer function and matrix with an explicit range flag."),
+        FourCC::NCLC.value("QuickTime colour indices without an explicit range bit."),
+        FourCC::registered(b"full", "QuickTime full-range colour information."),
+        FourCC::RICC.value("Restricted ICC profile."),
+        FourCC::PROF.value("Unrestricted ICC profile."),
+    ]
+}
+
 // These 16-bit indices belong to the pinned QuickTime specification.
 // Do not truncate to CICP bytes or reject values assigned in later profiles.
 mod nclc {
@@ -157,6 +172,7 @@ mod nclc {
 #[wire(name = "colr", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.5.2")]
 #[wire_transient(
     colour_type,
+    values = ColourType,
     reference(spec = media_standards::QTFF, role = syntax),
     doc = "Four-character colour type selecting a coded description (`nclx` or QuickTime `nclc`) or an ICC profile (`rICC` or `prof`)."
 )]
@@ -211,18 +227,22 @@ mod nclc {
 )]
 #[wire_transient(
     full_range_flag,
+    domain = Flag,
     doc = "One-bit `nclx` flag indicating full-range luma and chroma values when set, or limited range when clear."
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Seven trailing reserved bits in the `nclx` flags byte."
 )]
 #[wire_transient(
     icc_profile,
+    domain = Opaque,
     doc = "Remaining bytes carrying the restricted (`rICC`) or unrestricted (`prof`) ICC colour profile payload."
 )]
 #[wire_transient(
     unknown_payload,
+    domain = Opaque,
     doc = "Remaining unparsed payload bytes for an unrecognized colour type."
 )]
 pub struct ColourInformationBox {
@@ -334,26 +354,28 @@ impl WireEncode for ColourInformationBox {
 #[wire(name = "clap", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.4.2", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "3.1.6"))]
 pub struct CleanApertureBox {
     /// Numerator of the rational clean aperture width in pixels.
-    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    #[wire(domain = Numeric, constraint = "12.1.4.1", note = "Must be strictly positive.")]
     pub clean_aperture_width_n: i32,
     /// Denominator of the rational clean aperture width.
-    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    #[wire(domain = Numeric, constraint = "12.1.4.1", note = "Must be strictly positive.")]
     pub clean_aperture_width_d: i32,
     /// Numerator of the rational clean aperture height in pixels.
-    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    #[wire(domain = Numeric, constraint = "12.1.4.1", note = "Must be strictly positive.")]
     pub clean_aperture_height_n: i32,
     /// Denominator of the rational clean aperture height.
-    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    #[wire(domain = Numeric, constraint = "12.1.4.1", note = "Must be strictly positive.")]
     pub clean_aperture_height_d: i32,
     /// Signed numerator of the rational horizontal offset from the image center to the clean aperture center in pixels.
+    #[wire(domain = Numeric)]
     pub horiz_off_n: i32,
     /// Denominator of the rational horizontal offset.
-    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    #[wire(domain = Numeric, constraint = "12.1.4.1", note = "Must be strictly positive.")]
     pub horiz_off_d: i32,
     /// Signed numerator of the rational vertical offset from the image center to the clean aperture center in pixels.
+    #[wire(domain = Numeric)]
     pub vert_off_n: i32,
     /// Denominator of the rational vertical offset.
-    #[wire(constraint = "12.1.4.1", note = "Must be strictly positive.")]
+    #[wire(domain = Numeric, constraint = "12.1.4.1", note = "Must be strictly positive.")]
     pub vert_off_d: i32,
 }
 
@@ -437,8 +459,10 @@ impl WireEncode for CleanApertureBox {
 #[wire(name = "clli", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.6.2")]
 pub struct ContentLightLevelBox {
     /// Maximum light level of any single pixel in the content, in candelas per square meter (cd/m2).
+    #[wire(domain = Numeric)]
     pub max_content_light_level: u16,
     /// Maximum frame-average light level across the content, in candelas per square meter (cd/m2).
+    #[wire(domain = Numeric)]
     pub max_pic_average_light_level: u16,
 }
 
@@ -479,12 +503,16 @@ impl WireEncode for ContentLightLevelBox {
 #[wire(name = "mdcv", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.7.2")]
 pub struct MasteringDisplayColourVolumeBox {
     /// Three CIE 1931 (x, y) mastering display primary coordinates, stored as six sequential values in units of 0.00002.
+    #[wire(domain = Numeric)]
     pub display_primaries: [(u16, u16); 3],
     /// Mastering display white point CIE 1931 (x, y) coordinates, stored as two sequential values in units of 0.00002.
+    #[wire(domain = Numeric)]
     pub white_point: (u16, u16),
     /// Nominal maximum display mastering luminance in units of 0.0001 cd/m2.
+    #[wire(domain = Numeric)]
     pub max_display_mastering_luminance: u32,
     /// Nominal minimum display mastering luminance in units of 0.0001 cd/m2.
+    #[wire(domain = Numeric)]
     pub min_display_mastering_luminance: u32,
 }
 
@@ -548,6 +576,27 @@ impl WireEncode for MasteringDisplayColourVolumeBox {
     }
 }
 
+// Apple TN2162, 'fiel' ImageDescription extension. Codes 1 and 6 store
+// fields in temporal order. Codes 9 and 14 store scan lines in spatial order.
+wire_codec::value_table! {
+    FieldCount, "mp4.fiel.fields", media_standards::QUICKTIME, None,
+    [
+        (Exact(1), Assigned, "Progressive", "One progressive image per frame."),
+        (Exact(2), Assigned, "Interlaced", "Two fields per frame, with order specified by detail."),
+    ]
+}
+
+wire_codec::value_table! {
+    FieldOrdering, "mp4.fiel.detail", media_standards::QUICKTIME, None,
+    [
+        (Exact(0), Assigned, "Progressive", "One progressive image, without interlaced fields."),
+        (Exact(1), Assigned, "SequentialTopFirst", "Consecutive fields in time order, with the top line in the first field."),
+        (Exact(6), Assigned, "SequentialBottomFirst", "Consecutive fields in time order, with the top line in the second field."),
+        (Exact(9), Assigned, "InterleavedTopFirst", "Interleaved lines in spatial order. The field containing the top line is earlier."),
+        (Exact(14), Assigned, "InterleavedBottomFirst", "Interleaved lines in spatial order. The field containing the top line is later."),
+    ]
+}
+
 /// Apple QuickTime File Format `fiel` (Field/Detail) video sample description extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -556,11 +605,12 @@ impl WireEncode for MasteringDisplayColourVolumeBox {
 )]
 pub struct FieldHandlingBox {
     /// Number of fields per video frame (`1` for progressive scan, `2` for interlaced two-field video).
-    #[wire(note = "1 for progressive scan; 2 for interlaced two-field video.")]
+    #[wire(values = FieldCount, note = "One denotes a progressive image and two denotes an interlaced pair.")]
     pub field_count: u8,
-    /// Interlaced field storage and display ordering detail (`0` when progressive; `1`, `6`, `9`, or `14` when interlaced).
+    /// Field storage and temporal order (0 for progressive video, 1, 6, 9 or 14 for interlaced video).
     #[wire(
-        note = "0 for progressive; for interlaced: 1 (top displayed first, top stored first), 6 (bottom displayed first, bottom stored first), 9 (bottom displayed first, top stored first), 14 (top displayed first, bottom stored first)."
+        values = FieldOrdering,
+        note = "Zero accompanies one progressive field. With two fields, 1 and 6 store fields consecutively, while 9 and 14 interleave their lines."
     )]
     pub field_ordering: u8,
 }
@@ -597,15 +647,102 @@ impl WireEncode for FieldHandlingBox {
     }
 }
 
+// OutputChannelPosition is independent of the layout index. In particular,
+// 126 introduces two angles, while 127 has no position and consumes neither.
+const EXPLICIT_POSITION: u8 = 126;
+
+wire_codec::value_table! {
+    SpeakerPosition, "mp4.chnl.speaker_position", media_standards::ISO_23091_3_2018_AMD1_2022, "Table 2",
+    [
+        (Exact(0), Assigned, "L", "Front left."),
+        (Exact(1), Assigned, "R", "Front right."),
+        (Exact(2), Assigned, "C", "Front centre."),
+        (Exact(3), Assigned, "LFE", "Low-frequency effects channel."),
+        (Exact(4), Assigned, "Ls", "Left surround."),
+        (Exact(5), Assigned, "Rs", "Right surround."),
+        (Exact(6), Assigned, "Lc", "Front left of centre."),
+        (Exact(7), Assigned, "Rc", "Front right of centre."),
+        (Exact(8), Assigned, "Lsr", "Rear surround left."),
+        (Exact(9), Assigned, "Rsr", "Rear surround right."),
+        (Exact(10), Assigned, "Cs", "Rear centre."),
+        (Exact(11), Assigned, "Lsd", "Direct surround left."),
+        (Exact(12), Assigned, "Rsd", "Direct surround right."),
+        (Exact(13), Assigned, "Lss", "Side surround left."),
+        (Exact(14), Assigned, "Rss", "Side surround right."),
+        (Exact(15), Assigned, "Lw", "Wide front left."),
+        (Exact(16), Assigned, "Rw", "Wide front right."),
+        (Exact(17), Assigned, "Lv", "Front height left."),
+        (Exact(18), Assigned, "Rv", "Front height right."),
+        (Exact(19), Assigned, "Cv", "Front height centre."),
+        (Exact(20), Assigned, "Lvr", "Rear height left."),
+        (Exact(21), Assigned, "Rvr", "Rear height right."),
+        (Exact(22), Assigned, "Cvr", "Rear height centre."),
+        (Exact(23), Assigned, "Lvss", "Side surround height left."),
+        (Exact(24), Assigned, "Rvss", "Side surround height right."),
+        (Exact(25), Assigned, "Ts", "Top centre."),
+        (Exact(26), Assigned, "LFE2", "Second low-frequency effects channel."),
+        (Exact(27), Assigned, "Lb", "Lower front left."),
+        (Exact(28), Assigned, "Rb", "Lower front right."),
+        (Exact(29), Assigned, "Cb", "Lower front centre."),
+        (Exact(30), Assigned, "Lvs", "Surround height left."),
+        (Exact(31), Assigned, "Rvs", "Surround height right."),
+        (Range(32, 35), Reserved, "Reserved", "Reserved speaker position."),
+        (Exact(36), Assigned, "LFE3", "Third low-frequency effects channel."),
+        (Exact(37), Assigned, "Leos", "Left screen edge."),
+        (Exact(38), Assigned, "Reos", "Right screen edge."),
+        (Exact(39), Assigned, "Hwbcal", "Midway between the screen centre and its left edge."),
+        (Exact(40), Assigned, "Hwbcar", "Midway between the screen centre and its right edge."),
+        (Exact(41), Assigned, "Lbs", "Back surround left."),
+        (Exact(42), Assigned, "Rbs", "Back surround right."),
+        (Exact(43), Assigned, "Lear", "Left ear of a binaural signal for headphone playback."),
+        (Exact(44), Assigned, "Rear", "Right ear of a binaural signal for headphone playback."),
+        (Range(45, 125), Reserved, "Reserved", "Reserved speaker position."),
+        (Exact(EXPLICIT_POSITION as u64), Assigned, "Explicit", "Read signed azimuth and elevation angles for this channel."),
+        (Exact(127), Unspecified, "Unknown", "No speaker position is defined."),
+    ]
+}
+
+wire_codec::value_table! {
+    DefinedLayout, "mp4.chnl.defined_layout", media_standards::ISO_23091_3_2018_AMD1_2022, "Table 3",
+    [
+        (Exact(0), Assigned, "Explicit", "The chnl box supplies one speaker_position for each channel."),
+        (Exact(1), Assigned, "Mono", "One front centre channel."),
+        (Exact(2), Assigned, "Stereo", "Left and right front channels."),
+        (Exact(3), Assigned, "3/0.0", "Left, centre and right front channels."),
+        (Exact(4), Assigned, "3/1.0", "Three front channels and a rear centre."),
+        (Exact(5), Assigned, "3/2.0", "Three front channels and two surrounds."),
+        (Exact(6), Assigned, "3/2.1", "Three front channels, two surrounds and an LFE channel."),
+        (Exact(7), Assigned, "5/2.1", "Five front channels, two surrounds and an LFE channel."),
+        (Exact(8), Assigned, "1+1", "Two independent channels without assigned speaker positions."),
+        (Exact(9), Assigned, "2/1.0", "Two front channels and a rear centre."),
+        (Exact(10), Assigned, "2/2.0", "Two front channels and two surrounds."),
+        (Exact(11), Assigned, "3/3.1", "Three front channels, three surrounds including rear centre and one LFE channel."),
+        (Exact(12), Assigned, "3/4.1", "Three front channels, four surrounds including a rear pair and one LFE channel."),
+        (Exact(13), Assigned, "11/11.2", "A 22.2 layout including height and lower front speakers."),
+        (Exact(14), Assigned, "5/2.1 with height", "A 5.1 bed plus a pair of front height speakers."),
+        (Exact(15), Assigned, "5/5.2", "Ten full-range channels including three height speakers, plus two LFE channels."),
+        (Exact(16), Assigned, "5/4.1", "A 5.1 bed plus four height speakers."),
+        (Exact(17), Assigned, "6/5.1", "A 5.1 bed plus six height speakers."),
+        (Exact(18), Assigned, "6/7.1", "A 7.1 bed plus six height speakers."),
+        (Exact(19), Assigned, "5/6.1", "A 7.1 bed plus four height speakers."),
+        (Exact(20), Assigned, "7/6.1", "A 7.1 bed with a screen-edge pair and four height speakers."),
+        (Exact(21), Assigned, "Binaural", "Left and right ear channels for headphone playback only."),
+        (Range(22, 63), Reserved, "Reserved", "Reserved channel configuration."),
+    ]
+}
+
 /// Speaker position entry inside `ChannelLayoutBox` (`chnl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "chnl_position", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.4.2")]
+#[wire(name = "chnl_position", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.4.2", semantics = "12.2.4.3")]
 pub struct ChannelPosition {
     /// CICP speaker position code. Value 126 signals explicit azimuth and elevation coordinates that follow.
+    #[wire(values = SpeakerPosition)]
     pub speaker_position: u8,
     /// Signed horizontal speaker angle in degrees, present only when `speaker_position` is 126.
+    #[wire(domain = Numeric)]
     pub azimuth: Option<i16>,
     /// Signed vertical speaker angle in degrees, present only when `speaker_position` is 126.
+    #[wire(domain = Numeric)]
     pub elevation: Option<i8>,
 }
 
@@ -616,7 +753,7 @@ impl WireInspect for ChannelPosition {
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Self::Error> {
         let f = &Self::F;
         let speaker_position = c.u8(f.speaker_position)?;
-        let (azimuth, elevation) = if speaker_position == 126 {
+        let (azimuth, elevation) = if speaker_position == EXPLICIT_POSITION {
             (Some(c.i16_be(f.azimuth)?), Some(c.i8(f.elevation)?))
         } else {
             (None, None)
@@ -631,19 +768,25 @@ impl WireInspect for ChannelPosition {
 
 /// `ChannelLayoutBox` (`chnl` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "chnl", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.4.2")]
+#[wire(name = "chnl", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.4.2", semantics = "12.2.4.3")]
 pub struct ChannelLayoutBox {
     /// Version and flags selecting the channel layout syntax.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Bitmask selecting channel layout fields when bit 0 (`0x01`) is set and object count when bit 1 (`0x02`) is set.
+    #[wire(domain = Bitmask)]
     pub stream_structure: u8,
     /// Channel layout code for a channel-based stream. Zero signals explicit positions, while a predefined layout uses a bitmap of omitted channels.
+    #[wire(values = DefinedLayout)]
     pub defined_layout: Option<u8>,
     /// Explicit speaker position entries indexed from zero, present when bit 0 of `stream_structure` is set and `defined_layout` is 0.
+    #[wire(domain = Structure)]
     pub positions: Vec<ChannelPosition>,
-    /// Bitmask of channels omitted from `defined_layout`, present when bit 0 of `stream_structure` is set and `defined_layout` is non-zero.
+    /// For a predefined layout, a set bit omits the corresponding channel of that layout. Clear bits retain the channels.
+    #[wire(domain = Bitmask)]
     pub omitted_channels_map: Option<u64>,
     /// Number of audio objects in the stream, present when bit 1 of `stream_structure` is set.
+    #[wire(domain = Numeric)]
     pub object_count: Option<u8>,
 }
 
@@ -751,11 +894,11 @@ impl WireEncode for ChannelLayoutBox {
             for pos in &self.positions {
                 writer.write_u8(pos.speaker_position);
                 match (pos.speaker_position, pos.azimuth, pos.elevation) {
-                    (126, Some(azimuth), Some(elevation)) => {
+                    (EXPLICIT_POSITION, Some(azimuth), Some(elevation)) => {
                         writer.write_i16_be(azimuth);
                         writer.write_i8(elevation);
                     }
-                    (code, None, None) if code != 126 => {}
+                    (code, None, None) if code != EXPLICIT_POSITION => {}
                     _ => return Err(invalid("positions")),
                 }
             }
@@ -880,6 +1023,109 @@ mod tests {
     }
 
     #[test]
+    fn headphone_positions_are_distinct_from_front_stereo_and_reserved_codes() {
+        use wire_codec::{RefRole, ValueStatus};
+
+        // A pair of binaural channels followed by the independent object count.
+        let raw = [0, 0, 0, 0, 3, 0, 43, 44, 5];
+        let report = ChannelLayoutBox::inspect_slice_with(&raw, 2);
+        let layout = ChannelLayoutBox::decode_with_exact(&raw[..], 2).unwrap();
+        assert_eq!(report.parsed.unwrap(), layout);
+        assert_eq!(layout.encode_to_bytes().unwrap().as_ref(), raw);
+        assert_eq!(layout.object_count, Some(5));
+        for (idx, label) in [(0, "Lear"), (1, "Rear")] {
+            let pos = layout.positions[idx];
+            assert_eq!(pos.speaker_position, raw[6 + idx]);
+            assert_eq!((pos.azimuth, pos.elevation), (None, None));
+            let node = report
+                .tree
+                .find_by_path(&format!("positions[{idx}].speaker_position"))
+                .unwrap();
+            assert_eq!(node.span.byte_range(), 6 + idx..7 + idx);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            let row = node.value_info().unwrap();
+            assert_eq!((row.status, row.label), (ValueStatus::Assigned, label));
+            assert!(
+                node.semantics()
+                    .refs()
+                    .any(|r| r.role == RefRole::ValueTable
+                        && r.spec.id == "ISO/IEC 23091-3"
+                        && r.spec.edition == "2018/Amd 1:2022"
+                        && r.clause == Some("Table 2"))
+            );
+        }
+        for (end, path) in [
+            (5, "defined_layout"),
+            (6, "positions[0].speaker_position"),
+            (7, "positions[1].speaker_position"),
+        ] {
+            let partial = ChannelLayoutBox::inspect_slice_with(&raw[..end], 2);
+            for error in [
+                partial.parsed.unwrap_err(),
+                ChannelLayoutBox::decode_with_exact(&raw[..end], 2).unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error,
+                    Mp4FormatError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+                ));
+            }
+            let field = partial.tree.find_by_path(path).unwrap();
+            assert_eq!(field.status, NodeStatus::Truncated);
+            assert_eq!(field.span.byte_range(), end..end);
+            assert!(field.value_info().is_none());
+        }
+    }
+
+    #[test]
+    fn predefined_channel_layout_uses_its_own_table_and_omission_map() {
+        use wire_codec::{RefRole, ValueStatus};
+
+        // The binaural layout uses a bitmap instead of the two explicit
+        // speaker positions. A clear bitmap retains both channels.
+        let raw = [0, 0, 0, 0, 1, 21, 0, 0, 0, 0, 0, 0, 0, 0];
+        let report = ChannelLayoutBox::inspect_slice_with(&raw, 2);
+        let layout = ChannelLayoutBox::decode_with_exact(&raw[..], 2).unwrap();
+        assert_eq!(report.parsed.unwrap(), layout);
+        assert_eq!(layout.encode_to_bytes().unwrap().as_ref(), raw);
+        assert_eq!(layout.defined_layout, Some(21));
+        assert_eq!(layout.omitted_channels_map, Some(0));
+        assert!(layout.positions.is_empty());
+        let code = report.tree.find_by_path("defined_layout").unwrap();
+        assert_eq!(code.span.byte_range(), 5..6);
+        let row = code.value_info().unwrap();
+        assert_eq!((row.status, row.label), (ValueStatus::Assigned, "Binaural"));
+        let table = code.desc.semantics.values.unwrap();
+        assert_eq!(
+            table.refs,
+            &[media_standards::ISO_23091_3_2018_AMD1_2022
+                .reference(RefRole::ValueTable, Some("Table 3"))]
+        );
+        assert!(
+            code.semantics()
+                .refs()
+                .any(|r| r.spec == &media_standards::ISO_14496_12_2026
+                    && r.role == RefRole::Semantics
+                    && r.clause == Some("12.2.4.3"))
+        );
+        assert_eq!(table.lookup(2).unwrap().label, "Stereo");
+        for layout in 22..=63 {
+            assert_eq!(table.lookup(layout).unwrap().status, ValueStatus::Reserved);
+        }
+        assert!(table.lookup(64).is_none());
+        for len in 6..raw.len() {
+            let short = ChannelLayoutBox::inspect_slice_with(&raw[..len], 2);
+            assert!(short.parsed.is_err());
+            assert!(ChannelLayoutBox::decode_with_exact(&raw[..len], 2).is_err());
+            let map = short.tree.find_by_path("omitted_channels_map").unwrap();
+            assert_eq!(map.status, NodeStatus::Truncated);
+            assert_eq!(map.span.byte_range(), 6..len);
+        }
+    }
+
+    #[test]
     fn explicit_channel_positions_use_sample_entry_count_before_object_count() {
         // Two speakers, including explicit -30 degree azimuth, followed by four objects.
         let raw = [0, 0, 0, 0, 3, 0, 1, 126, 0xff, 0xe2, 5, 4];
@@ -887,6 +1133,25 @@ mod tests {
         let layout = ChannelLayoutBox::decode_with_exact(&raw[..], 2).unwrap();
         assert_eq!(report.parsed.unwrap(), layout);
         assert_eq!(layout.positions[1].azimuth, Some(-30));
+        let layout_code = report.tree.find_by_path("defined_layout").unwrap();
+        let speaker = report
+            .tree
+            .find_by_path("positions[1].speaker_position")
+            .unwrap();
+        assert_eq!(layout_code.value_info().unwrap().label, "Explicit");
+        assert_eq!(speaker.value_info().unwrap().label, "Explicit");
+        let speakers = speaker.desc.semantics.values.unwrap();
+        for code in [32, 35, 45, 125] {
+            assert_eq!(
+                speakers.lookup(code).unwrap().status,
+                wire_codec::ValueStatus::Reserved
+            );
+        }
+        assert_eq!(
+            speakers.lookup(127).unwrap().status,
+            wire_codec::ValueStatus::Unspecified
+        );
+        assert!(speakers.lookup(128).is_none());
         assert_eq!(layout.object_count, Some(4));
         assert_eq!(layout.encode_to_bytes().unwrap().as_ref(), raw);
         let pos = report.tree.find_by_path("positions[1].azimuth").unwrap();

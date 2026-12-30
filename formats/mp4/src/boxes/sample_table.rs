@@ -16,10 +16,11 @@ use crate::{
 #[wire(name = "stts_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.6.1.2.2", semantics = "8.6.1.2.3")]
 pub struct SttsEntry {
     /// Number of consecutive samples sharing this decode duration delta.
+    #[wire(domain = Numeric)]
     pub sample_count: u32,
     /// Ticks between consecutive decode timestamps, including a successor in the next fragment.
     /// For the final sample the value can depend on the known duration and composition order.
-    #[wire(unit = "ticks")]
+    #[wire(domain = Numeric, unit = "ticks")]
     pub sample_delta: u32,
 }
 
@@ -41,12 +42,15 @@ impl WireInspect for SttsEntry {
 #[wire(name = "stts", spec = media_standards::ISO_14496_12_2026, syntax = "8.6.1.2.2", semantics = "8.6.1.2.3")]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "Number of decode-time-to-sample run entries following this count."
 )]
 pub struct TimeToSampleBox {
     /// Version and flags for the run-length table of sample decoding durations.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Run-length decode-time entries indexed from zero in sample decoding order.
+    #[wire(domain = Structure)]
     pub entries: Vec<SttsEntry>,
 }
 
@@ -107,9 +111,10 @@ impl WireEncode for TimeToSampleBox {
 #[wire(name = "ctts_entry_v0", spec = media_standards::ISO_14496_12_2026, syntax = "8.6.1.3.2", semantics = "8.6.1.3.3")]
 pub struct CttsEntryV0 {
     /// Number of consecutive samples sharing this unsigned composition offset.
+    #[wire(domain = Numeric)]
     pub sample_count: u32,
     /// Non-negative offset added to decoding time to obtain composition time (CTS - DTS) in media timescale ticks.
-    #[wire(unit = "ticks")]
+    #[wire(domain = Numeric, unit = "ticks")]
     pub sample_offset: u32,
 }
 
@@ -130,9 +135,10 @@ impl WireInspect for CttsEntryV0 {
 #[wire(name = "ctts_entry_v1", spec = media_standards::ISO_14496_12_2026, syntax = "8.6.1.3.2", semantics = "8.6.1.3.3")]
 pub struct CttsEntryV1 {
     /// Number of consecutive samples sharing this signed composition offset.
+    #[wire(domain = Numeric)]
     pub sample_count: u32,
     /// Signed offset added to decoding time to obtain composition time (CTS - DTS) in media timescale ticks.
-    #[wire(unit = "ticks")]
+    #[wire(domain = Numeric, unit = "ticks")]
     pub sample_offset: i32,
 }
 
@@ -160,12 +166,15 @@ pub enum CttsEntries {
 #[wire(name = "ctts", spec = media_standards::ISO_14496_12_2026, syntax = "8.6.1.3.2", semantics = "8.6.1.3.3", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "3.1.7"))]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "Number of composition-offset run entries following this count."
 )]
 pub struct CompositionOffsetBox {
     /// FullBox version and flags header. Version 0 selects unsigned offsets and version 1 selects signed offsets.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Run-length composition-offset entries indexed from zero, encoded as unsigned (`v0`) or signed (`v1`) according to `full_header.version`.
+    #[wire(domain = Structure)]
     pub entries: CttsEntries,
 }
 
@@ -256,10 +265,13 @@ impl WireEncode for CompositionOffsetBox {
 #[wire(name = "stsc_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.4.2", semantics = "8.7.4.3")]
 pub struct StscEntry {
     /// One-based index of the first chunk using this samples-per-chunk and sample-description run.
+    #[wire(domain = Numeric)]
     pub first_chunk: NonZeroU32,
     /// Number of consecutive samples stored in each chunk covered by this run.
+    #[wire(domain = Numeric)]
     pub samples_per_chunk: u32,
     /// One-based index into the track's `stsd` sample description table for samples in these chunks.
+    #[wire(domain = Numeric)]
     pub sample_description_index: NonZeroU32,
 }
 
@@ -297,12 +309,15 @@ impl WireInspect for StscEntry {
 #[wire(name = "stsc", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.4.2", semantics = "8.7.4.3", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "3.1.5"))]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "Number of sample-to-chunk run entries following this count."
 )]
 pub struct SampleToChunkBox {
     /// Version and flags for the table mapping chunk ranges to sample counts and description indices.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Chunk-run entries indexed from zero mapping consecutive chunks to sample counts and `stsd` descriptions.
+    #[wire(domain = Structure)]
     pub entries: Vec<StscEntry>,
 }
 
@@ -374,20 +389,24 @@ pub enum SampleSizeMode {
 #[wire(name = "stsz", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.3.2.1", semantics = "8.7.3.2.2")]
 #[wire_transient(
     sample_size,
+    domain = Numeric,
     unit = "bytes",
     doc = "Uniform byte size for every sample when non-zero, or 0 when individual sizes follow in `entry_size`."
 )]
 #[wire_transient(
     sample_count,
+    domain = Numeric,
     doc = "Number of samples in the track, also the number of per-sample entries when the common sample size is zero."
 )]
 #[wire_transient(
     entry_size,
+    domain = Numeric,
     unit = "bytes",
     doc = "Per-sample byte size table indexed from zero in sample order, present only when `sample_size` is 0."
 )]
 pub struct SampleSizeBox {
     /// Version and flags preceding the common sample size and any per-sample byte lengths.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     #[wire(skip)]
     pub mode: SampleSizeMode,
@@ -496,28 +515,49 @@ impl WireEncode for SampleSizeBox {
     }
 }
 
+wire_codec::value_table! {
+    CompactSampleWidth, "mp4.stz2.field_size", media_standards::ISO_14496_12_2026, "8.7.3.3.2",
+    [
+        (Exact(CompactSampleWidth::NIBBLE as u64), Assigned, "Nibble", "Two sizes per byte, high nibble first. An odd count leaves four padding bits."),
+        (Exact(CompactSampleWidth::BYTE as u64), Assigned, "Byte", "One unsigned byte per sample size."),
+        (Exact(CompactSampleWidth::WORD as u64), Assigned, "Word", "One big-endian 16-bit integer per sample size."),
+    ]
+}
+
+impl CompactSampleWidth {
+    const NIBBLE: u8 = 4;
+    const BYTE: u8 = 8;
+    const WORD: u8 = 16;
+}
+
 /// `CompactSampleSizeBox` (`stz2` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "stz2", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.3.3.1", semantics = "8.7.3.3.2")]
 #[wire_transient(
     padding,
+    domain = Reserved,
     doc = "Trailing 4-bit zero padding in the final byte when `field_size` is 4 and `sample_count` is odd."
 )]
-#[wire_transient(reserved, doc = "Three reserved bytes preceding `field_size`.")]
-#[wire_transient(sample_count, doc = "Number of sample size entries in the table.")]
+#[wire_transient(reserved, domain = Reserved, doc = "Three reserved bytes preceding `field_size`.")]
+#[wire_transient(sample_count, domain = Numeric, doc = "Number of sample size entries in the table.")]
 pub struct CompactSampleSizeBox {
     /// Version and flags before the compact sample size table. The field_size code selects the packing width.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Number of bits per packed sample size, restricted to 4, 8 or 16.
+    #[wire(values = CompactSampleWidth)]
     pub field_size: u8,
     /// Per-sample byte sizes indexed from zero in sample order, stored as 4-bit nibbles (high nibble first), 8-bit, or 16-bit big-endian integers according to `field_size`.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub sample_sizes: Vec<u16>,
 }
 
 impl CompactSampleSizeBox {
     fn check_field_size(field_size: u8) -> Mp4FormatResult<u8> {
-        if matches!(field_size, 4 | 8 | 16) {
+        if matches!(
+            field_size,
+            CompactSampleWidth::NIBBLE | CompactSampleWidth::BYTE | CompactSampleWidth::WORD
+        ) {
             Ok(field_size)
         } else {
             Err(Mp4FormatError::InvalidField {
@@ -558,9 +598,9 @@ impl WireInspect for CompactSampleSizeBox {
         let (full_header, field_size, sample_count) = Self::read_prefix(c)?;
         let sample_count = sample_count as usize;
         let byte_len = match field_size {
-            4 => sample_count.div_ceil(2),
-            8 => sample_count,
-            16 => sample_count
+            CompactSampleWidth::NIBBLE => sample_count.div_ceil(2),
+            CompactSampleWidth::BYTE => sample_count,
+            CompactSampleWidth::WORD => sample_count
                 .checked_mul(2)
                 .ok_or(Mp4FormatError::SizeOverflow("stz2 16-bit table"))?,
             other => {
@@ -578,7 +618,7 @@ impl WireInspect for CompactSampleSizeBox {
                 actual: c.remaining() as u64,
             });
         }
-        let sample_sizes = if field_size == 4 {
+        let sample_sizes = if field_size == CompactSampleWidth::NIBBLE {
             c.packed_u4_table(f.sample_sizes, f.padding, sample_count as u32, |pad| {
                 if pad != 0 {
                     return Err(Mp4FormatError::InvalidField {
@@ -591,7 +631,7 @@ impl WireInspect for CompactSampleSizeBox {
             })?
         } else {
             c.table_entries(f.sample_sizes, sample_count, |ec, idx| {
-                Ok::<_, Mp4FormatError>(if field_size == 8 {
+                Ok::<_, Mp4FormatError>(if field_size == CompactSampleWidth::BYTE {
                     u16::from(ec.u8_indexed(f.sample_sizes, idx)?)
                 } else {
                     ec.u16_be_indexed(f.sample_sizes, idx)?
@@ -622,7 +662,9 @@ impl WireEncode for CompactSampleSizeBox {
         let width = Self::check_field_size(self.field_size)?;
         let count = u32::try_from(self.sample_sizes.len())
             .map_err(|_| Mp4FormatError::SizeOverflow("stz2 sample count"))?;
-        if width < 16 && self.sample_sizes.iter().any(|&size| size >= 1u16 << width) {
+        if width < CompactSampleWidth::WORD
+            && self.sample_sizes.iter().any(|&size| size >= 1u16 << width)
+        {
             return Err(Mp4FormatError::InvalidField {
                 box_type: FourCC::STZ2,
                 field: "entry_size",
@@ -634,19 +676,19 @@ impl WireEncode for CompactSampleSizeBox {
         writer.write_u8(width);
         writer.write_u32_be(count);
         match width {
-            4 => {
+            CompactSampleWidth::NIBBLE => {
                 for pair in self.sample_sizes.chunks(2) {
                     let hi = pair[0] as u8;
                     let lo = pair.get(1).map_or(0, |&v| v as u8);
                     writer.write_u8((hi << 4) | lo);
                 }
             }
-            8 => {
+            CompactSampleWidth::BYTE => {
                 for &sz in &self.sample_sizes {
                     writer.write_u8(sz as u8);
                 }
             }
-            16 => {
+            CompactSampleWidth::WORD => {
                 for &sz in &self.sample_sizes {
                     writer.write_u16_be(sz);
                 }
@@ -668,13 +710,15 @@ impl WireEncode for CompactSampleSizeBox {
 #[wire(name = "chunk_offset_box", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.5.2", semantics = "8.7.5.3")]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "Number of chunk offset entries following this count."
 )]
 pub struct ChunkOffsetBox {
     /// Version and flags preceding the chunk offsets. The box type selects 32-bit stco or 64-bit co64 entries.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Byte offsets from the start of the file to each chunk, indexed from zero in chunk order, encoded as 32-bit in `stco` or 64-bit in `co64`.
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub offsets: Vec<u64>,
 }
 
@@ -758,6 +802,7 @@ impl ChunkOffsetBox {
 #[wire(name = "stss", spec = media_standards::ISO_14496_12_2026, syntax = "8.6.2.2", semantics = "8.6.2.3", constraint = "8.6.2.1")]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "A count of zero means no sync samples. When stss is absent every sample is a sync sample."
 )]
 #[wire_scope(
@@ -766,8 +811,10 @@ impl ChunkOffsetBox {
 )]
 pub struct SyncSampleBox {
     /// Version and flags preceding the list of one-based sync sample numbers.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Strictly increasing one-based sample numbers identifying sync samples.
+    #[wire(domain = Numeric)]
     pub sample_numbers: Vec<NonZeroU32>,
 }
 
@@ -898,6 +945,14 @@ mod stz2_tests {
             );
             let report = CompactSampleSizeBox::inspect_bytes(Bytes::copy_from_slice(&payload));
             assert_eq!(report.parsed.unwrap(), value);
+            let width = report.tree.find_by_path("field_size").unwrap();
+            let expected = match payload[7] {
+                4 => "Nibble",
+                8 => "Byte",
+                16 => "Word",
+                other => panic!("unexpected test width {other}"),
+            };
+            assert_eq!(width.value_info().unwrap().label, expected);
             let padding = report.tree.find_by_path("padding");
             if value.field_size == 4 && value.sample_sizes.len() == 3 {
                 let pad = padding.unwrap();
@@ -963,6 +1018,7 @@ mod stz2_tests {
         let width = report.tree.find_by_path("field_size").unwrap();
         assert_eq!(width.value, SyntaxValue::UInt(3));
         assert_eq!(width.status, NodeStatus::Invalid);
+        assert!(width.value_info().is_none());
         assert_eq!(width.span.byte_range(), 7..8);
         for (field_size, sample_sizes, field) in [
             (3, vec![], "field_size"),
