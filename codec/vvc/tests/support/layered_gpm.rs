@@ -3,6 +3,12 @@ pub const CHAIN_COL: &[u8] = include_bytes!("../vtm-ilrp-chain-col.vvc");
 
 const LEFT_WINDOW: [u8; 9] = [0x0a, 0xba, 0xe0, 0x08, 0x1e, 0xc8, 0x59, 0x65, 0x88];
 
+// Both upper POC 0 lists refer only to layer 2.
+const MIDDLE_ONLY_AT_POC_ZERO: [u8; 29] = [
+    0xd5, 0x3a, 0xaa, 0x46, 0xfd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x51, 0x98, 0x0a, 0x54, 0x07, 0xcf,
+    0x20, 0x7d, 0x81, 0x95, 0x01, 0xc8, 0xa5, 0x40, 0x6e, 0x60, 0x23, 0xc7, 0xf8,
+];
+
 pub fn scaled_gpm_chain() -> Vec<u8> {
     // Change only the base PPS left scaling offset to +1 (62×64).
     let mut data = CHAIN_COL.to_vec();
@@ -795,7 +801,21 @@ impl SpatialProf {
         ),
     ];
 
-    pub fn translated_dependent_merge_chain(
+    pub fn translated_merge_variants(
+        self,
+        offset: [i32; 2],
+        disable_prof: bool,
+    ) -> impl Iterator<Item = Vec<u8>> {
+        let original = self.translated_dependent_merge_chain(offset, disable_prof);
+        let enabled = (offset == [-2, 0]).then(|| {
+            let mut data = original.clone();
+            enable_middle_smvd(&mut data);
+            data
+        });
+        std::iter::once(original).chain(enabled)
+    }
+
+    fn translated_dependent_merge_chain(
         self,
         translation: [i32; 2],
         disable_prof: bool,
@@ -806,11 +826,7 @@ impl SpatialProf {
         }
         // POCs 0 and 4 bind only layer 2 as a direct source so that
         // the shifted base is used only by the ColPic producer.
-        data[585..614].copy_from_slice(&[
-            0xd5, 0x3a, 0xaa, 0x46, 0xfd, 0x84, 0x90, 0x19, 0x98, 0x17, 0x51, 0x98, 0x0a, 0x54,
-            0x07, 0xcf, 0x20, 0x7d, 0x81, 0x95, 0x01, 0xc8, 0xa5, 0x40, 0x6e, 0x60, 0x23, 0xc7,
-            0xf8,
-        ]);
+        data[585..614].copy_from_slice(&MIDDLE_ONLY_AT_POC_ZERO);
         let start = data.len() - 28;
         Self::L0.dependent_colpic_header(&mut data[start..start + 17]);
         data[start] |= 1; // ph_mvd_l1_zero_flag
@@ -941,12 +957,6 @@ impl SpatialProf {
         }
         header[start] = prefix | (header[start] & (one - 1));
         header[49] <<= 2;
-        data
-    }
-
-    pub fn shifted_merge_with_middle_smvd(self, disable_prof: bool) -> Vec<u8> {
-        let mut data = self.translated_dependent_merge_chain([-2, 0], disable_prof);
-        data[345] |= 0x80; // sps_smvd_enabled_flag on layer 2
         data
     }
 
@@ -1998,6 +2008,51 @@ pub fn mixed_reordered_chain(temporal: bool) -> Vec<u8> {
         ]);
         data[1218..1223].copy_from_slice(&[0xcf, 0xb9, 0x68, 0x3d, 0x40]);
     }
+    data
+}
+
+fn enable_middle_smvd(data: &mut [u8]) {
+    data[345] |= 0x80; // sps_smvd_enabled_flag on layer 2
+}
+
+pub const BI_COLPIC_VTM: [&str; 2] = [
+    "7f57c86bcdd665a8670787158fd56f1dfae996245b9b74ec487aabaa48d424ce",
+    "5ca7efe002e4f3f60ac8c1df8abdb6ee737e2c192b7a36860942be0abb2e3cf9",
+];
+
+pub fn bi_colpic(smvd: bool) -> Vec<u8> {
+    let mut data = SpatialProf::L0.shared_translated_base(-2, 14);
+    if smvd {
+        enable_middle_smvd(&mut data);
+    }
+    // VTM 24.0 BinEncoder_Std, QP 45. Middle POC 3 clears
+    // ph_mvd_l1_zero_flag and codes six explicit PRED_BI CUs.
+    // Both lists contain only the base ILRP. No sym_mvd_flag bins.
+    data.splice(
+        1386..1416,
+        [
+            0xb0, 0x4b, 0x58, 0xde, 0xfa, 0xe9, 0x5f, 0x47, 0xa7, 0x00, 0x23, 0xe9, 0xce, 0xbb,
+            0x74, 0xa0,
+        ],
+    );
+    data
+}
+
+pub fn reordered_smvd() -> Vec<u8> {
+    let mut data = mixed_reordered_chain(true);
+    data[537] |= 0x40; // sps_smvd_enabled_flag on layer 3
+    data[588..617].copy_from_slice(&MIDDLE_ONLY_AT_POC_ZERO);
+    // At POC 1 the two STRPs bracket the current picture. VTM 24.0
+    // selects L0[1] and L1[0] and reads six sym_mvd_flag bins.
+    // Only the last CU at (32,32) sets the flag.
+    data.splice(
+        1194..1222,
+        [
+            0x27, 0x95, 0x2a, 0x1b, 0xa6, 0x12, 0x40, 0x66, 0x60, 0x5d, 0xc8, 0x1f, 0x60, 0x65,
+            0x40, 0x72, 0x37, 0x80, 0xfa, 0xe9, 0x14, 0x38, 0xee, 0x07, 0xd6, 0xfd, 0x39, 0x38,
+            0x34, 0xa1,
+        ],
+    );
     data
 }
 

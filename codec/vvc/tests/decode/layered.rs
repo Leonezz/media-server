@@ -5264,18 +5264,12 @@ fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
                 hashes,
             )
         });
-    let translated =
-        SpatialProf::TRANSLATED_MERGE_VTM
-            .into_iter()
-            .map(|(case, offset, disabled, hashes)| {
-                (
-                    case,
-                    case.translated_dependent_merge_chain(offset, disabled),
-                    Some(offset),
-                    disabled,
-                    hashes,
-                )
-            });
+    let translated = SpatialProf::TRANSLATED_MERGE_VTM.into_iter().flat_map(
+        |(case, offset, disabled, hashes)| {
+            case.translated_merge_variants(offset, disabled)
+                .map(move |data| (case, data, Some(offset), disabled, hashes))
+        },
+    );
     for (case, data, translation, disabled, hashes) in original.chain(translated) {
         let aus = without_suffix_sei(&data);
         let steps = preflight_three_layers(&aus);
@@ -5456,46 +5450,52 @@ fn a_sole_dependent_colpic_can_use_zero_padding_after_the_last_affine_candidate(
 }
 
 #[test]
-fn smvd_on_the_shifted_colpic_keeps_affine_merge_on_the_projection_path() {
-    use gpm::SpatialProf;
-    let bad = without_suffix_sei(&SpatialProf::L0.shifted_merge_with_middle_smvd(true));
-    let good = without_suffix_sei(&SpatialProf::L1.translated_dependent_merge_chain([-2, 0], true));
-    assert!(
-        bad[3]
-            .pictures()
-            .nth(1)
-            .unwrap()
-            .config()
-            .sequence()
-            .sps_smvd_enabled_flag
-    );
-    let steps = preflight_three_layers(&bad);
-    let base = &steps[3][1].batch.references[0].lists[0][0];
-    assert_eq!(base.source, VvcReferenceSource::Picture { id: 9, poc: 3 });
-    assert_eq!(base.scale.unwrap().translation, Some([-2, 0]));
-    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    for au in &bad[..3] {
-        decoder.decode_without_block_maps(au).unwrap();
+fn a_colpic_with_only_ilrps_infers_zero_sym_mvd_for_explicit_bi_prediction() {
+    for enabled in [false, true] {
+        let aus = without_suffix_sei(&gpm::bi_colpic(enabled));
+        let pu = aus[3].pictures().nth(1).unwrap();
+        assert_eq!(pu.config().sequence().sps_smvd_enabled_flag, enabled);
+        assert_eq!(pu.picture_header().ph_mvd_l1_zero_flag, Some(false));
+        let steps = preflight_three_layers(&aus);
+        for list in &steps[3][1].batch.references[0].lists {
+            assert_eq!(list.len(), 1);
+            assert!(list[0].active);
+            assert_eq!(
+                list[0].source,
+                VvcReferenceSource::Picture { id: 9, poc: 3 }
+            );
+            assert_eq!(list[0].scale.unwrap().translation, Some([-2, 0]));
+        }
+        let top = &steps[3][2].batch.references[0];
+        assert_eq!(
+            top.collocated,
+            Some(VvcReferenceSource::Picture { id: 10, poc: 3 })
+        );
+        assert_eq!(top.lists[0][14].source.id(), Some(9));
+        assert_eq!(top.lists[1][14].source.id(), Some(10));
+        check_resampled_outputs(&aus, gpm::BI_COLPIC_VTM, |i, middle, top| {
+            if i == 3 {
+                let blocks = middle.block_map().unwrap();
+                for (x, y) in [(0, 0), (16, 0), (0, 16), (32, 0), (0, 32), (32, 32)] {
+                    let cu = blocks.at(x, y).unwrap();
+                    assert!(!cu.merge);
+                    assert_eq!(
+                        cu.motion,
+                        InterMotion::Translational([direct_vector(3)(0, 0); 2])
+                    );
+                }
+                assert_eq!(
+                    top.subblock_at(16, 16),
+                    Some([direct_vector(3)(0, 0), None])
+                );
+            } else if i == 4 {
+                assert_eq!(
+                    top.subblock_at(16, 16),
+                    Some([None, direct_vector(4)(0, -3)])
+                );
+            }
+        });
     }
-    assert!(matches!(
-        failure(decoder.decode(&bad[3]), Some(2)),
-        DecodeError::Unsupported("inter-layer affine merge requires native 4:2:0 ILRPs")
-    ));
-    assert!(matches!(
-        failure(decoder.decode(&bad[4]), None),
-        DecodeError::MissingReference
-    ));
-    for au in &good {
-        decoder.decode(au).unwrap();
-    }
-    check_resampled_outputs(
-        &good,
-        [
-            "2b30d0152608a33dac0adfa01265b7580be34ae834ba792119b62612b564a43c",
-            "c514158c6fd0cdc1e6b4e3fe3fa95753095eff389f2533f4a70ace51647bae22",
-        ],
-        |_, _, _| {},
-    );
 }
 
 #[test]
@@ -6146,45 +6146,53 @@ fn dependent_amvp_refines_both_native_lists_with_either_base_window() {
 }
 
 #[test]
-fn smvd_on_the_shifted_colpic_declines_prof_and_recovers_at_a_fresh_cvss() {
-    for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_suffix_sei(&case.shifted_merge_with_middle_smvd(false));
-        let good = without_suffix_sei(&case.native_mixed_chain(true));
-        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-        let mut support = LayeredDecodeSupport::default();
-        for (i, au) in bad[..3].iter().enumerate() {
-            preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
-            decoder.decode_without_block_maps(au).unwrap();
-        }
-        let status = support
-            .advance(&bad[3], &[9, 10, 11], |_, _| unreachable!())
-            .unwrap();
-        assert_eq!(
-            status.batches[2].batch.references[0].collocated,
-            Some(VvcReferenceSource::Picture { id: 10, poc: 3 })
-        );
-        for error in [
-            failure(status.support, Some(2)),
-            failure(decoder.decode(&bad[3]), Some(2)),
-        ] {
-            assert!(matches!(
-                error,
-                DecodeError::Unsupported("mixed inter-layer prediction tools")
-            ));
-        }
-        let next = support
-            .advance(&bad[4], &[12, 13, 14], |_, _| unreachable!())
-            .unwrap();
-        for error in [
-            failure(next.support, None),
-            failure(decoder.decode(&bad[4]), None),
-        ] {
-            assert!(matches!(error, DecodeError::MissingReference));
-        }
-        for (i, au) in good.iter().enumerate() {
-            preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
-            decoder.decode(au).unwrap();
-        }
+fn actual_symmetric_strps_still_fail_before_commit_and_recover_at_a_fresh_cvss() {
+    let bad = without_suffix_sei(&gpm::reordered_smvd());
+    let pu = bad[2].pictures().nth(2).unwrap();
+    assert!(pu.config().sequence().sps_smvd_enabled_flag);
+    assert_eq!(pu.picture_header().ph_mvd_l1_zero_flag, Some(false));
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    let mut support = LayeredDecodeSupport::default();
+    for (i, au) in bad[..2].iter().enumerate() {
+        preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    let status = support
+        .advance(&bad[2], &[6, 7, 8], |_, _| unreachable!())
+        .unwrap();
+    let batch = &status.batches[2].batch;
+    assert_eq!(batch.poc, 1);
+    let lists = &batch.references[0].lists;
+    assert!(lists[0][1].active && lists[1][0].active);
+    assert_eq!(
+        lists[0][1].source,
+        VvcReferenceSource::Picture { id: 2, poc: 0 }
+    );
+    assert_eq!(
+        lists[1][0].source,
+        VvcReferenceSource::Picture { id: 5, poc: 2 }
+    );
+    for error in [
+        failure(status.support, Some(2)),
+        failure(decoder.decode(&bad[2]), Some(2)),
+    ] {
+        assert!(matches!(
+            error,
+            DecodeError::Unsupported("mixed or subpicture RPR")
+        ));
+    }
+    let next = support
+        .advance(&bad[3], &[9, 10, 11], |_, _| unreachable!())
+        .unwrap();
+    for error in [
+        failure(next.support, None),
+        failure(decoder.decode(&bad[3]), None),
+    ] {
+        assert!(matches!(error, DecodeError::MissingReference));
+    }
+    for (i, au) in without_suffix_sei(&gpm::bi_colpic(true)).iter().enumerate() {
+        preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
+        decoder.decode(au).unwrap();
     }
 }
 

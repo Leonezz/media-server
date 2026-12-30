@@ -1267,33 +1267,38 @@ fn native_mixed_motion_replays_both_sources_after_a_picture_without_tmvp() {
 }
 
 #[test]
-fn shifted_colpic_with_smvd_declines_affine_and_recovers_with_sbcol() {
-    use codec_vvc::decode::DecodeError;
-    use gpm::SpatialProf;
-
-    let bad = without_hashes(&SpatialProf::L0.shifted_merge_with_middle_smvd(true));
-    let good = without_hashes(&SpatialProf::L1.translated_dependent_merge_chain([-2, 0], true));
-    let control = open("clean.vvc", ended(&good));
-    let s = open("shifted.vvc", ended(&[bad, good].concat()));
-    let frames = assemblies(&s).unwrap().frames();
-    assert_eq!(frames.len(), 30);
-    let mut cursor = playback().video();
-    let _ = ready(&mut cursor, &s, 8);
-    let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, 11) else {
-        panic!("published a partial AU with an unavailable affine candidate")
-    };
-    assert_eq!(missing_prereq.frame_id(), frames[11].record);
-    assert_eq!(missing_prereq.stage(), "picture.decode");
-    assert!(matches!(
-        yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
-        Some(DecodeError::Unsupported(
-            "inter-layer affine merge requires native 4:2:0 ILRPs"
-        ))
-    ));
-    for i in [14, 11] {
-        assert_eq!(
-            ready(&mut cursor, &s, 15 + i),
-            ready(&mut playback().video(), &control, i)
+fn inferred_zero_sym_mvd_preserves_both_same_poc_sources_at_display() {
+    for enabled in [false, true] {
+        let s = open("bi.vvc", ended(&without_hashes(&gpm::bi_colpic(enabled))));
+        let frames = assemblies(&s).unwrap().frames();
+        check_layered_displays(
+            &s,
+            gpm::BI_COLPIC_VTM[1],
+            &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14],
+            |i, units| {
+                if i == 11 {
+                    let SpatialMotion::Translational(vectors) = units.at(16, 0).unwrap().motion
+                    else {
+                        panic!("expected weighted prediction")
+                    };
+                    assert_eq!(
+                        vectors,
+                        [
+                            spatial_vector(frames[9].record, 3, 14, 0, 0),
+                            spatial_vector(frames[10].record, 3, 14, 4, 4)
+                        ]
+                    );
+                    assert_eq!(
+                        units.subblock_at(16, 16).unwrap().vectors,
+                        [spatial_vector(frames[10].record, 3, 0, 0, 0), None]
+                    );
+                } else if i == 14 {
+                    assert_eq!(
+                        units.subblock_at(16, 16).unwrap().vectors,
+                        [None, spatial_vector(frames[13].record, 4, 0, 0, -3)]
+                    );
+                }
+            },
         );
     }
 }
@@ -1304,17 +1309,12 @@ fn dependent_colpic_replay_attributes_const6_and_sbcol_to_their_actual_layers() 
     let original = SpatialProf::DEPENDENT_MERGE_VTM
         .into_iter()
         .map(|(case, scaled, [_, hash])| (case, case.dependent_merge_chain(scaled), hash, 12));
-    let translated =
-        SpatialProf::TRANSLATED_MERGE_VTM
-            .into_iter()
-            .map(|(case, offset, disabled, [_, hash])| {
-                (
-                    case,
-                    case.translated_dependent_merge_chain(offset, disabled),
-                    hash,
-                    13,
-                )
-            });
+    let translated = SpatialProf::TRANSLATED_MERGE_VTM.into_iter().flat_map(
+        |(case, offset, disabled, [_, hash])| {
+            case.translated_merge_variants(offset, disabled)
+                .map(move |data| (case, data, hash, 13))
+        },
+    );
     for (case, data, hash, direct) in original.chain(translated) {
         let s = open("merge.vvc", ended(&without_hashes(&data)));
         let frames = assemblies(&s).unwrap().frames();
@@ -1724,33 +1724,31 @@ fn a_nonleading_scaled_base_replays_without_a_colpic_at_delayed_display() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_with_the_independent_colpic_after_middle_smvd() {
+fn mixed_ilrp_replay_recovers_with_the_independent_colpic_after_symmetric_strps() {
     use codec_vvc::decode::DecodeError;
     for (case, plain, temporal) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_hashes(&case.shifted_merge_with_middle_smvd(false));
+        let bad = without_hashes(&gpm::reordered_smvd());
         let good = without_hashes(&case.native_mixed_chain(true));
         let control = open("clean.vvc", ended(&good));
         let s = open("mixed.vvc", ended(&[bad, good].concat()));
         let frames = assemblies(&s).unwrap().frames();
-        assert_eq!(frames.len(), 27);
+        assert_eq!(frames.len(), 24);
         let mut cursor = playback().video();
-        let _ = ready(&mut cursor, &s, 8);
-        for i in [11, 10, 14, 13] {
+        let _ = ready(&mut cursor, &s, 5);
+        for i in [8, 7, 11, 10] {
             let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
                 panic!("published a partial AU at PU {i}")
             };
-            assert_eq!(missing_prereq.frame_id(), frames[11].record);
+            assert_eq!(missing_prereq.frame_id(), frames[8].record);
             assert_eq!(missing_prereq.stage(), "picture.preflight");
             assert!(matches!(
                 yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
-                Some(DecodeError::Unsupported(
-                    "mixed inter-layer prediction tools"
-                ))
+                Some(DecodeError::Unsupported("mixed or subpicture RPR"))
             ));
         }
         for i in [11, 5] {
             assert_eq!(
-                ready(&mut cursor, &s, 15 + i),
+                ready(&mut cursor, &s, 12 + i),
                 ready(&mut playback().video(), &control, i)
             );
         }

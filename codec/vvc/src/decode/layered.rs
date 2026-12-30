@@ -299,12 +299,16 @@ pub(super) fn resampled_ilrp_field<S, T>(
 }
 
 pub(super) fn direct_tools<S>(pu: &crate::access::CodedPicture<'_, S>) -> bool {
-    native_colpic_tools(pu) && pu.slices()[0].slice_type() == crate::access::VvcSliceType::B
+    direct_layout(pu) && !pu.config().sequence().sps_smvd_enabled_flag
+}
+
+fn direct_layout<S>(pu: &crate::access::CodedPicture<'_, S>) -> bool {
+    colpic_layout(pu) && pu.slices()[0].slice_type() == crate::access::VvcSliceType::B
 }
 
 // The collocated picture may have been predicted using L0 alone.
 // Keep the direct and mixed RPR paths restricted to B slices.
-pub(super) fn native_colpic_tools<S>(pu: &crate::access::CodedPicture<'_, S>) -> bool {
+fn colpic_layout<S>(pu: &crate::access::CodedPicture<'_, S>) -> bool {
     use crate::access::VvcSliceType;
 
     let config = pu.config();
@@ -319,7 +323,6 @@ pub(super) fn native_colpic_tools<S>(pu: &crate::access::CodedPicture<'_, S>) ->
         )
         && !config.picture().pps_ref_wraparound_enabled_flag
         && !seq.sps_ibc_enabled_flag
-        && !seq.sps_smvd_enabled_flag
 }
 
 // §§7.4.8 (139), 8.3.2–3. An inactive STRP can preserve a DPB
@@ -458,7 +461,7 @@ pub(super) fn native_strps<T, R: Copy + Eq>(
     au: &crate::access::CodedPicture<'_, T>,
     batch: &super::VvcOutputBatch<R>,
 ) -> Option<NativeStrps> {
-    if !native_colpic_tools(au) {
+    if !colpic_layout(au) || au.config().sequence().sps_smvd_enabled_flag {
         return None;
     }
     let [refs] = batch.references.as_slice() else {
@@ -687,10 +690,13 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         // one checked base ILRP. With two direct layers
                         // the consumer must bind that base too. With only
                         // ColPic, use its own binding and native LT marks.
+                        // §§8.3.5 and 7.3.11.5. Neither list can select
+                        // a symmetric STRP, so sym_mvd_flag is absent
+                        // even when the producer enables SMVD.
                         let single = plans[source.index].1.len() == 1;
                         let base_ilrp = (mixed || sole)
                             && single
-                            && direct_tools(&picture.coded_picture())
+                            && direct_layout(&picture.coded_picture())
                             && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
                             && active().next().is_some_and(|base| {
                                 matches!(base.target, VvcReferenceTarget::InterLayer { .. })
