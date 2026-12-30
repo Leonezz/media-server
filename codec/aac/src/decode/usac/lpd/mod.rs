@@ -12,7 +12,7 @@ use crate::decode::WindowInput;
 use crate::mpeg4_configuration::usac_specific_config::FrameLength;
 use crate::usac_frame::{
     AcelpFrame, CoreMode, Division, FacData, FdTransition, LineSpectrum, LpCoefficients,
-    LpcBoundary, LpcSet, LpdCoding, LpdPrefix, LpdTail, PitchLag, Side,
+    LpcBoundary, LpcSet, LpdBlock, LpdCoding, LpdPrefix, LpdTail, PitchLag, Side,
 };
 use bass::BassFilter;
 use excitation::Excitation;
@@ -26,21 +26,40 @@ pub(super) struct State {
     pub noise: Noise,
     last: LineSpectrum,
     tail: Tail,
+    prediction: Prediction,
 }
 
-#[derive(Clone)]
+/// The pending samples are shared. A speech tail is immediately
+/// final, while a TCX flank still needs its right window or FAC.
 enum Tail {
-    Speech(Box<Speech>),
-    Transform(Vec<f32>),
+    Speech(LpCoefficients),
+    Transform(tcx::FacGains),
 }
 
 #[derive(Clone)]
-struct Speech {
-    // The last interpolated subframe and the terminal LPC use distinct filters.
-    fac_filter: LpCoefficients,
+struct Prediction {
     excitation: Excitation,
     synthesis: Synthesis,
     bass: BassFilter,
+}
+
+impl Prediction {
+    fn new(first: LineSpectrum, overlap: &[f32], pending: usize) -> Self {
+        let mut prediction = Self {
+            excitation: Excitation::new(),
+            synthesis: Synthesis::default(),
+            bass: BassFilter::new(overlap),
+        };
+        prediction.absorb(&overlap[..overlap.len() - pending], &first.lp_filter());
+        prediction
+    }
+
+    /// Advance the speech memories once, after the final contribution
+    /// to these samples. The unwindowed TCX flank stays pending.
+    fn absorb(&mut self, final_samples: &[f32], filter: &LpCoefficients) {
+        self.excitation
+            .remember(self.synthesis.residuals(final_samples, filter));
+    }
 }
 
 impl Previous<'_> {
@@ -80,43 +99,29 @@ impl State {
     }
 
     pub(super) fn finish(&self, block: &mut [f32], short: bool, fac: Option<&FacData>) {
+        let history = &self.prediction;
         match &self.tail {
-            Tail::Speech(s) => s.finish(self.last, block, short, fac),
-            Tail::Transform(pending) => tcx::finish(pending, block, short),
+            Tail::Speech(filter) => {
+                let length = FacData::length(block.len(), short);
+                let (past, next) = block.split_at_mut(block.len() / 2);
+                past.copy_from_slice(history.bass.pending());
+                for v in next.iter_mut() {
+                    *v *= filterbank::PCM_SCALE as f32;
+                }
+                history
+                    .synthesis
+                    .fade_out(&self.last.lp_filter(), past, &mut next[..length]);
+                if let Some(fac) = fac {
+                    synthesis::add_fac(&mut next[..2 * length], fac, filter);
+                }
+            }
+            Tail::Transform(_) => tcx::finish(history.bass.pending(), block, short),
         }
-    }
-}
-
-impl Speech {
-    /// Join the delayed speech signal to the already windowed FD
-    /// contribution. Keep the complete correction before post-filtering.
-    fn finish(&self, last: LineSpectrum, block: &mut [f32], short: bool, fac: Option<&FacData>) {
-        let length = FacData::length(block.len(), short);
-        let (past, next) = block.split_at_mut(block.len() / 2);
-        past.copy_from_slice(self.bass.pending());
-        for v in next.iter_mut() {
-            *v *= filterbank::PCM_SCALE as f32;
-        }
-        self.synthesis
-            .fade_out(&last.lp_filter(), past, &mut next[..length]);
-        if let Some(fac) = fac {
-            synthesis::add_fac(&mut next[..2 * length], fac, &self.fac_filter);
-        }
-        self.bass.finish(block, short);
+        // Even when the last division was TCX, the delayed output can
+        // still contain speech and its bass-filter memory.
+        history.bass.finish(block, short);
         for v in block {
             *v /= filterbank::PCM_SCALE as f32;
-        }
-    }
-
-    fn initial(first: LineSpectrum, overlap: &[f32]) -> Self {
-        let mut synthesis = Synthesis::default();
-        let fac_filter = first.lp_filter();
-        let residual = synthesis.prime(overlap, &fac_filter);
-        Self {
-            fac_filter,
-            excitation: Excitation::new(&residual),
-            synthesis,
-            bass: BassFilter::new(overlap),
         }
     }
 }
@@ -138,151 +143,206 @@ struct Superframe {
     clock: FrameLength,
     max_lag: usize,
     bass_enabled: bool,
-    lead: usize,
     samples: Vec<f32>,
-    pitch: Vec<usize>,
+    prediction: Prediction,
+    noise: Noise,
     measurements: Option<Measurements>,
 }
 
 impl Superframe {
+    fn speech(
+        &mut self,
+        division: &AcelpFrame,
+        from: LineSpectrum,
+        end: LineSpectrum,
+        preceding: usize,
+    ) -> Result<Tail, DecodeError> {
+        let stable = stability(from, end);
+        let filters = from.acelp_filters(end, self.clock);
+        if filters.len() != division.subframes.len() {
+            return Err(DecodeError::Layout);
+        }
+        let mut excitation = Vec::new();
+        let mut enhanced = Vec::new();
+        let mut final_filter = None;
+        for (i, (sf, filter)) in division.subframes.iter().zip(filters).enumerate() {
+            let lag = sf.pitch_lag().ok_or(DecodeError::Layout)?;
+            let innovation = sf
+                .innovation(division.mean_energy)
+                .ok_or(DecodeError::Layout)?;
+            let contribution = self
+                .prediction
+                .excitation
+                .generate(sf, lag, &innovation, stable);
+            let lag = self
+                .bass_enabled
+                .then(|| lag.rounded_samples().min(self.max_lag));
+            self.prediction
+                .bass
+                .speech(lag, if i == 0 { preceding } else { 0 });
+            self.prediction
+                .synthesis
+                .render(&filter, &contribution.enhanced, &mut self.samples);
+            final_filter = Some(filter);
+            if self.measurements.is_some() {
+                excitation.extend_from_slice(&contribution.raw);
+                enhanced.extend_from_slice(&contribution.enhanced);
+            }
+        }
+        if let Some(m) = &mut self.measurements {
+            m.blocks.push(LpdBlockEvidence::Acelp {
+                excitation,
+                enhanced,
+            });
+        }
+        Ok(Tail::Speech(final_filter.ok_or(DecodeError::Layout)?))
+    }
+
     fn block(
         &mut self,
-        state: &mut State,
-        coding: &LpdCoding,
+        prior: Entry<'_>,
+        block: &LpdBlock,
+        from: LineSpectrum,
         end: LineSpectrum,
-        length: usize,
-    ) -> Result<(), DecodeError> {
-        match (&mut state.tail, coding) {
-            (Tail::Speech(speech), LpdCoding::Acelp(division)) => {
-                let stable = stability(state.last, end);
-                let filters = state.last.acelp_filters(end, self.clock);
-                if filters.len() != division.subframes.len() {
-                    return Err(DecodeError::Layout);
-                }
-                let mut excitation = Vec::new();
-                let mut enhanced = Vec::new();
-                for (sf, filter) in division.subframes.iter().zip(filters) {
-                    let lag = sf.pitch_lag().ok_or(DecodeError::Layout)?;
-                    let innovation = sf
-                        .innovation(division.mean_energy)
-                        .ok_or(DecodeError::Layout)?;
-                    let contribution = speech.excitation.generate(sf, lag, &innovation, stable);
-                    self.pitch.push(lag.rounded_samples().min(self.max_lag));
-                    speech.fac_filter = filter;
-                    speech
-                        .synthesis
-                        .render(&filter, &contribution.enhanced, &mut self.samples);
-                    if self.measurements.is_some() {
-                        excitation.extend_from_slice(&contribution.raw);
-                        enhanced.extend_from_slice(&contribution.enhanced);
+    ) -> Result<Tail, DecodeError> {
+        let n = self.clock.core_samples() as usize;
+        let length = FacData::length(n, false);
+        let at = self.samples.len();
+        let fac = block.fac_data.as_deref();
+        match &block.coding {
+            LpdCoding::Acelp(division) => {
+                let preceding = match prior {
+                    Entry::Fd(width) => width.div_ceil(SAMPLES),
+                    Entry::Lpd(Tail::Speech(_)) => 0,
+                    Entry::Lpd(Tail::Transform(gains)) => {
+                        let flank = &mut self.samples[at - length..];
+                        let filter = from.lp_filter();
+                        gains.end(flank, fac, &filter);
+                        self.prediction.absorb(flank, &filter);
+                        length.div_ceil(SAMPLES)
                     }
-                }
-                if let Some(m) = &mut self.measurements {
-                    m.blocks.push(LpdBlockEvidence::Acelp {
-                        excitation,
-                        enhanced,
-                    });
-                }
+                };
+                self.speech(division, from, end, preceding)
             }
-            (Tail::Transform(signal), LpdCoding::Tcx { header, spectrum }) => {
-                let transform = tcx::Transform::new(
-                    header,
-                    spectrum,
-                    state.last,
-                    end,
-                    self.clock.core_samples() as usize,
-                    &mut state.noise,
-                );
-                transform.overlap(signal, length);
+            LpdCoding::Tcx { header, spectrum } => {
+                let transform =
+                    tcx::Transform::new(header, spectrum, from, end, n, &mut self.noise);
+                let follows_speech = matches!(prior, Entry::Lpd(Tail::Speech(_)));
+                if follows_speech {
+                    transform.after_speech(&mut self.samples, length);
+                    let (past, next) = self.samples.split_at_mut(at);
+                    let filter = from.lp_filter();
+                    self.prediction
+                        .synthesis
+                        .fade_out(&filter, past, &mut next[..length]);
+                    if let Some(fac) = fac {
+                        transform.fac.correct(&mut next[..2 * length], fac, &filter);
+                    }
+                } else {
+                    let width = match prior {
+                        Entry::Fd(width) => width,
+                        Entry::Lpd(_) => length,
+                    };
+                    transform.overlap(&mut self.samples, width);
+                    self.prediction
+                        .absorb(&self.samples[at - width..at], &from.lp_filter());
+                }
+                let ready = self.samples.len() - length;
+                self.prediction
+                    .absorb(&self.samples[at..ready], &end.lp_filter());
+                self.prediction
+                    .bass
+                    .transform(self.samples.len() - at, follows_speech);
                 if let Some(m) = &mut self.measurements {
                     m.blocks.push(LpdBlockEvidence::Tcx {
                         spectrum: transform.shaped,
                         gain: transform.gain,
                     });
                 }
+                Ok(Tail::Transform(transform.fac))
             }
-            _ => return Err(DecodeError::Layout),
         }
-
-        state.last = end;
-        Ok(())
     }
 
-    fn finish(self, mut state: Box<State>, channel: usize) -> Result<Output, DecodeError> {
+    fn finish(
+        self,
+        bits: Range<usize>,
+        last: LineSpectrum,
+        tail: Tail,
+        channel: usize,
+    ) -> Result<Output, DecodeError> {
         let Self {
             clock,
             samples,
-            pitch,
-            lead,
+            mut prediction,
+            noise,
             mut measurements,
             ..
         } = self;
         let n = clock.core_samples() as usize;
-        let mut pcm = match &mut state.tail {
-            Tail::Speech(state) => {
-                if !samples.iter().all(|x| x.is_finite()) {
-                    return Err(DecodeError::NonFinite { channel });
-                }
-                let pcm =
-                    state
-                        .bass
-                        .render(&samples, &pitch, self.bass_enabled, lead.div_ceil(SAMPLES));
-                if let Some(m) = &mut measurements {
-                    m.synthesis = samples;
-                }
-                pcm
-            }
-            Tail::Transform(signal) => {
-                if signal.len() != n + n / 2 {
-                    return Err(DecodeError::Layout);
-                }
-                if !signal.iter().all(|x| x.is_finite()) {
-                    return Err(DecodeError::NonFinite { channel });
-                }
-                if let Some(m) = &mut measurements {
-                    m.synthesis.extend_from_slice(&signal[n / 2..]);
-                }
-                signal.drain(..n).collect()
-            }
+        if samples.len() != n + n / 2 {
+            return Err(DecodeError::Layout);
+        }
+        if !samples.iter().all(|x| x.is_finite()) {
+            return Err(DecodeError::NonFinite { channel });
+        }
+        let pending = match tail {
+            Tail::Speech(_) => 0,
+            Tail::Transform(_) => FacData::length(n, false),
         };
+        let mut pcm = prediction.bass.render(&samples, pending);
+        if let Some(m) = &mut measurements {
+            m.synthesis.extend_from_slice(&samples[n / 2..]);
+        }
         for v in &mut pcm {
             *v /= filterbank::PCM_SCALE as f32;
         }
         if !pcm.iter().all(|x| x.is_finite()) {
             return Err(DecodeError::NonFinite { channel });
         }
-
         Ok(Output {
-            state,
+            state: Box::new(State {
+                bits,
+                noise,
+                last,
+                tail,
+                prediction,
+            }),
             pcm,
             measurements,
         })
     }
 }
 
-struct Start {
-    tail: Tail,
-    lead: usize,
+#[derive(Clone, Copy)]
+enum Entry<'a> {
+    Fd(usize),
+    Lpd(&'a Tail),
+}
+
+struct Start<'a> {
+    prediction: Prediction,
+    entry: Entry<'a>,
     input: Option<LpdInput>,
 }
 
-fn start(
+fn start<'a>(
     n: usize,
     first: LineSpectrum,
-    previous: Previous<'_>,
+    previous: Previous<'a>,
     prefix: &LpdPrefix,
     transition: Option<&FdTransition>,
     inputs_back: Option<usize>,
-) -> Result<Start, DecodeError> {
+) -> Result<Start<'a>, DecodeError> {
     let source = |bits: &Range<usize>, inputs_back| WindowInput {
         bits: bits.clone(),
         inputs_back,
     };
     let speech = prefix.lpd_mode.divisions()[0] == Division::Acelp;
-    let (tail, lead, input) = match (prefix.core_mode_last, previous) {
+    let (prediction, entry, input) = match (prefix.core_mode_last, previous) {
         (CoreMode::LinearPrediction, Previous::Lpd(prior)) => (
-            prior.tail.clone(),
-            0,
+            prior.prediction.clone(),
+            Entry::Lpd(&prior.tail),
             inputs_back.map(|back| LpdInput::Prediction(source(&prior.bits, back))),
         ),
         (CoreMode::FrequencyDomain, Previous::Fd(fd)) => {
@@ -312,16 +372,17 @@ fn start(
                 prior: fd.map(|fd| source(&fd.bits, back)),
                 samples: overlap.clone(),
             });
-            let tail = if speech {
-                Tail::Speech(Box::new(Speech::initial(first, &overlap)))
-            } else {
-                Tail::Transform(overlap)
-            };
-            (tail, length, input)
+            let pending = if speech { 0 } else { length };
+            let prediction = Prediction::new(first, &overlap, pending);
+            (prediction, Entry::Fd(length), input)
         }
         _ => return Err(DecodeError::Layout),
     };
-    Ok(Start { tail, lead, input })
+    Ok(Start {
+        prediction,
+        entry,
+        input,
+    })
 }
 
 pub(super) fn decode(
@@ -350,21 +411,20 @@ pub(super) fn decode(
         LpcBoundary::Omitted => Err(DecodeError::Layout),
     };
     let first = boundary(LpcSet::Lpc0)?;
-    let Start { tail, lead, input } =
-        start(n, first, previous, prefix, transition.as_ref(), inputs_back)?;
-    let mut state = Box::new(State {
-        bits: bits.clone(),
-        last: first,
-        noise: previous.noise().unwrap_or_else(|| Noise::initial(side)),
-        tail,
-    });
+    let Start {
+        prediction,
+        entry,
+        input,
+    } = start(n, first, previous, prefix, transition.as_ref(), inputs_back)?;
+    let mut samples = Vec::with_capacity(n + n / 2);
+    samples.extend_from_slice(prediction.bass.pending());
     let mut output = Superframe {
         clock,
         max_lag,
-        lead,
+        samples,
+        prediction,
+        noise: previous.noise().unwrap_or_else(|| Noise::initial(side)),
         bass_enabled: prefix.bpf_control_info,
-        samples: Vec::new(),
-        pitch: Vec::new(),
         measurements: input.map(|input| Measurements {
             input,
             blocks: Vec::with_capacity(prefix.blocks.len()),
@@ -374,19 +434,23 @@ pub(super) fn decode(
     let ends = [LpcSet::Lpc1, LpcSet::Lpc2, LpcSet::Lpc3, LpcSet::Lpc4];
     let divisions = prefix.lpd_mode.divisions();
     let mut at = 0;
+    let mut last = first;
+    let mut tail = None;
     for block in &prefix.blocks {
         let division = divisions.get(at).ok_or(DecodeError::Layout)?;
-        let length = if at == 0 && lead != 0 {
-            lead
-        } else {
-            FacData::length(n, false)
-        };
         at += division.span();
         let end = boundary(*ends.get(at - 1).ok_or(DecodeError::Layout)?)?;
-        output.block(&mut state, &block.coding, end, length)?;
+        let prior = tail.as_ref().map_or(entry, Entry::Lpd);
+        tail = Some(output.block(prior, block, last, end)?);
+        last = end;
     }
     if at != divisions.len() {
         return Err(DecodeError::Layout);
     }
-    output.finish(state, channel)
+    output.finish(
+        bits.clone(),
+        last,
+        tail.ok_or(DecodeError::Layout)?,
+        channel,
+    )
 }

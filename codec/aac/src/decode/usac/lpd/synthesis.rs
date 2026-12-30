@@ -1,9 +1,9 @@
-//! Prediction, de-emphasis and transitions between FD and ACELP. Samples stay
+//! Prediction, de-emphasis and aliasing correction for FD and LPD. Samples stay
 //! in signed 16-bit units until the core frame leaves the post-filter.
 use super::{ORDER, SAMPLES};
 use crate::{
     decode::filterbank,
-    usac_frame::{FacData, LpCoefficients},
+    usac_frame::{AvqIndex, FacData, LpCoefficients},
 };
 
 const EMPHASIS: f64 = 0.68;
@@ -29,20 +29,21 @@ impl Synthesis {
             .sum()
     }
 
-    // §7.14.4. The same half-frame seeds both synthesis and the adaptive
+    // §§7.14–7.15. Final samples seed both synthesis and the adaptive
     // codebook. Compute the residual from the *uncorrected* past of each
     // pre-emphasized sample, before inserting that sample.
-    pub(super) fn prime(&mut self, overlap: &[f32], filter: &LpCoefficients) -> Vec<f32> {
-        overlap
-            .iter()
-            .map(|&v| {
-                let current = f64::from(v) - EMPHASIS * self.last;
-                let residual = current + self.prediction(filter);
-                self.remember(current);
-                self.last = f64::from(v);
-                residual as f32
-            })
-            .collect()
+    pub(super) fn residuals(
+        &mut self,
+        overlap: &[f32],
+        filter: &LpCoefficients,
+    ) -> impl ExactSizeIterator<Item = f32> {
+        overlap.iter().map(|&v| {
+            let current = f64::from(v) - EMPHASIS * self.last;
+            let residual = current + self.prediction(filter);
+            self.remember(current);
+            self.last = f64::from(v);
+            residual as f32
+        })
     }
 
     fn sample(&mut self, filter: &LpCoefficients, excitation: f32) -> f32 {
@@ -121,14 +122,22 @@ pub(super) fn weighted(filter: &LpCoefficients) -> [f64; ORDER] {
 /// §7.16.3. Both directions use zero initial memory. When going back
 /// to FD the filter continues for a second FAC length with no excitation.
 pub(super) fn add_fac(output: &mut [f32], fac: &FacData, filter: &LpCoefficients) {
-    let spectrum: Vec<_> = fac
-        .code_book_indices
+    let spectrum = fac_lines(&fac.code_book_indices);
+    correct(output, &spectrum, gain(fac.fac_gain), filter);
+}
+
+pub(super) fn fac_lines(indices: &[AvqIndex]) -> Vec<f32> {
+    indices
         .iter()
-        .flat_map(|v| v.coefficients())
-        .map(|x| x as f32)
-        .collect();
-    let residual = filterbank::dct_iv(&spectrum, 1.);
-    let gain = gain(fac.fac_gain);
+        .flat_map(|index| index.coefficients())
+        .map(|v| v as f32)
+        .collect()
+}
+
+/// Both FAC forms use a zero-state weighted LP synthesis. The FD
+/// correction signals its own gain. LPD uses the adjacent TCX energy.
+pub(super) fn correct(output: &mut [f32], spectrum: &[f32], gain: f64, filter: &LpCoefficients) {
+    let residual = filterbank::dct_iv(spectrum, 1.);
     let taps = weighted(filter);
     debug_assert!(output.len() == residual.len() || output.len() == 2 * residual.len());
     let mut past = [0.; ORDER];

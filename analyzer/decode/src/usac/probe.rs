@@ -141,7 +141,29 @@ fn lp_name(kind: LpdKind) -> &'static str {
     }
 }
 
-fn lpd_measurements(region: &mut AudioRegion, ch: LpdEvidence) {
+fn excitation_plots(
+    region: &mut AudioRegion,
+    first: usize,
+    label: &str,
+    raw: Vec<f32>,
+    enhanced: Vec<f32>,
+) {
+    for (name, values) in [
+        ("Adaptive and fixed excitation", raw),
+        ("Enhanced excitation", enhanced),
+    ] {
+        let mut series = plot(
+            &format!("{label}{name}"),
+            "Core sample",
+            "amplitude",
+            values,
+        );
+        series.first_index = first;
+        region.series.push(series);
+    }
+}
+
+fn lpd_measurements(region: &mut AudioRegion, ch: LpdEvidence) -> Result<(), AudioIssue> {
     let state = match ch.input.previous() {
         Some(previous) if previous.inputs_back == 0 => "Embedded pre-roll",
         Some(_) => "Previous access unit",
@@ -150,32 +172,48 @@ fn lpd_measurements(region: &mut AudioRegion, ch: LpdEvidence) {
     region.fields = vec![
         ("Filter history", state.into()),
         (
-            "Bass post-filter",
-            match (ch.bpf_control_info, ch.blocks.first()) {
-                (false, _) => "Off",
-                (true, Some(LpdBlockEvidence::Tcx { .. })) => "Inactive on TCX",
-                (true, _) => "On",
-            }
-            .into(),
+            "Bass post-filter flag",
+            if ch.bpf_control_info { "On" } else { "Off" }.into(),
         ),
         ("Core delay", format!("{} samples", ch.core_pcm.len() / 2)),
     ];
-    let mut raw = Vec::new();
+    let has_tcx = ch.blocks.iter().any(|block| block.kind() == LpdKind::Tcx);
+    let mut offset = 0;
+    let mut speech = Vec::new();
     let mut processed = Vec::new();
-    let mut gains = Vec::new();
+    let mut schedule = Vec::new();
     for (index, block) in ch.blocks.into_iter().enumerate() {
+        let number = index + 1;
         match block {
             LpdBlockEvidence::Acelp {
                 excitation,
                 enhanced,
             } => {
-                raw.extend(excitation);
-                processed.extend(enhanced);
+                let n = excitation.len();
+                if n != enhanced.len() {
+                    return Err(AudioIssue::InvalidUnit);
+                }
+                if has_tcx {
+                    // Do not concatenate excitation across intervening transforms.
+                    schedule.push(format!("ACELP {n}"));
+                    excitation_plots(
+                        region,
+                        offset,
+                        &format!("Block {number} · "),
+                        excitation,
+                        enhanced,
+                    );
+                } else {
+                    speech.extend(excitation);
+                    processed.extend(enhanced);
+                }
+                offset += n;
             }
             LpdBlockEvidence::Tcx { spectrum, gain } => {
-                gains.push(format!("{} lines × {gain:.4}", spectrum.len()));
+                offset += spectrum.len();
+                schedule.push(format!("TCX {} lines × {gain:.4}", spectrum.len()));
                 region.series.push(plot(
-                    &format!("TCX {} shaped spectrum", index + 1),
+                    &format!("TCX {number} shaped spectrum"),
                     "Spectral line",
                     "coefficient",
                     spectrum,
@@ -183,28 +221,17 @@ fn lpd_measurements(region: &mut AudioRegion, ch: LpdEvidence) {
             }
         }
     }
-    let (description, overlap) = if gains.is_empty() {
-        region.series.push(plot(
-            "Adaptive and fixed excitation",
-            "Core sample",
-            "amplitude",
-            raw,
-        ));
-        region.series.push(plot(
-            "Enhanced excitation",
-            "Core sample",
-            "amplitude",
-            processed,
-        ));
-        ("LP synthesis after de-emphasis", "Overlap entering ACELP")
-    } else {
+    if offset != ch.core_pcm.len() || offset != ch.synthesis.len() {
+        return Err(AudioIssue::InvalidUnit);
+    }
+    let (description, overlap) = if has_tcx {
         region
             .fields
-            .push(("TCX blocks and gains", gains.join(", ")));
-        (
-            "TCX synthesis before the final overlap",
-            "Overlap entering TCX",
-        )
+            .push(("LPD blocks and TCX gains", schedule.join(", ")));
+        ("LPD synthesis before delay", "Overlap entering LPD")
+    } else {
+        excitation_plots(region, 0, "", speech, processed);
+        ("LP synthesis after de-emphasis", "Overlap entering ACELP")
     };
     region
         .series
@@ -222,6 +249,7 @@ fn lpd_measurements(region: &mut AudioRegion, ch: LpdEvidence) {
             .series
             .push(plot(overlap, "Overlap sample", "amplitude", samples));
     }
+    Ok(())
 }
 
 /// Active cores and incoming overlap have different meanings. In
@@ -366,12 +394,18 @@ pub(super) fn build(
         let core_name = match &ch.core {
             CoreEvidence::Fd(_) => "FD",
             CoreEvidence::Lpd(ac) => {
-                let kind = ac.blocks.first().ok_or(AudioIssue::InvalidUnit)?.kind();
-                match kind {
-                    LpdKind::Acelp => usage.acelp += 1,
-                    LpdKind::Tcx => usage.tcx += 1,
+                let first = ac.blocks.first().ok_or(AudioIssue::InvalidUnit)?.kind();
+                if ac.blocks.iter().any(|b| b.kind() != first) {
+                    usage.acelp += 1;
+                    usage.tcx += 1;
+                    "ACELP + TCX"
+                } else {
+                    match first {
+                        LpdKind::Acelp => usage.acelp += 1,
+                        LpdKind::Tcx => usage.tcx += 1,
+                    }
+                    lp_name(first)
                 }
-                lp_name(kind)
             }
         };
         let mut region = AudioRegion {
@@ -427,7 +461,7 @@ pub(super) fn build(
                 if let Some(input) = ac.input.previous() {
                     region.sources.extend(input_origins(access, input.clone())?);
                 }
-                lpd_measurements(&mut region, ac);
+                lpd_measurements(&mut region, ac)?;
             }
         }
         if let Some((input, core)) = timing {

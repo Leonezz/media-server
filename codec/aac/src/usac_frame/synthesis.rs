@@ -13,8 +13,6 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum UnsupportedTool {
-    #[error("a switch between ACELP and transform-coded excitation")]
-    MixedLpd,
     #[error("linear prediction outside the supported core clock range")]
     LpdRate,
     #[error("a pair with different core domains")]
@@ -60,7 +58,6 @@ impl Diagnostic for SynthesisLimit {
             Self::Layout => reason!("aac.usac.layout"),
             Self::Unsupported { bit, tool } => {
                 let label = match tool {
-                    UnsupportedTool::MixedLpd => "mixed_lpd",
                     UnsupportedTool::LpdRate => "lpd_rate",
                     UnsupportedTool::MixedCorePair => "mixed_core_pair",
                     UnsupportedTool::CoreTransition => "core_transition",
@@ -305,24 +302,21 @@ impl UsacFrame {
                 }
                 _ => {
                     for (side, lpd) in core.element.lpd_channels() {
-                        let divisions = lpd.lpd_mode.divisions();
-                        let speech = divisions[0] == Division::Acelp;
-                        if divisions.iter().any(|&d| (d == Division::Acelp) != speech) {
-                            return Err(unsupported(UnsupportedTool::MixedLpd));
-                        }
-                        let previous = prior.history(side);
-                        if let ChannelState::Lpd { last, .. } = previous
-                            && (last == Division::Acelp) != speech
-                        {
-                            return Err(unsupported(UnsupportedTool::MixedLpd));
-                        }
                         if PitchLag::postfilter_limit(context.config).is_none() {
                             return Err(unsupported(UnsupportedTool::LpdRate));
                         }
-                        // A mixed schedule was rejected above. A leading
-                        // LPD correction is visible even when TCX stops
-                        // before the first spectrum for lack of a model.
-                        if lpd.core_mode_last == CoreMode::LinearPrediction && lpd.fac_data_present
+                        // An internal FAC belongs to a change of coder. A
+                        // leading one on two adjacent speech blocks has no
+                        // transform from which to obtain its gain.
+                        if lpd.fac_data_present
+                            && lpd.lpd_mode.divisions()[0] == Division::Acelp
+                            && matches!(
+                                prior.history(side),
+                                ChannelState::Lpd {
+                                    last: Division::Acelp,
+                                    ..
+                                }
+                            )
                         {
                             return Err(unsupported(UnsupportedTool::Fac));
                         }

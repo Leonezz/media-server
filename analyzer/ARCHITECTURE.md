@@ -1457,9 +1457,9 @@ signalled side of M/S or complex stereo upmix. Each pair keeps its own
 last reconstructed L/R window and final group's prediction coefficients.
 Only short windows within a frame unconditionally reuse the preceding
 window for the imaginary downmix. Unsupported tools fail the whole AU.
-For an all-ACELP superframe the decoder uses the shared pitch, gain,
+For each ACELP division the decoder uses the shared pitch, gain,
 codebook and LP models. The 6–24 kHz limit applies to the integer core
-rate. Each SCE or side of an ACELP pair keeps its own unenhanced
+rate. Each SCE or side of an LPD pair keeps its own unenhanced
 excitation, gain threshold, last line spectrum, synthesis memory and bass
 post-filter delay. The signal entering LP synthesis uses the enhanced
 excitation. Even with bass enhancement disabled, core output is delayed by
@@ -1473,7 +1473,7 @@ that overlap from predictor continuation and records its physical input.
 A cold initial long overlap can include a FAC residual. A short FAC or a
 signalled preceding LPD needs a predecessor.
 
-On the return to FD the current transform selects the transition length.
+On the return from speech to FD the current transform selects the transition length.
 The decoder joins the pending half-frame of speech, the zero-input response
 of the terminal LP filter and the current sine-windowed transform. FAC,
 when present, uses the last interpolated subframe filter. The bass filter
@@ -1491,8 +1491,18 @@ LP responses. It folds the inverse transform into a delayed half-frame.
 The last unwindowed flank stays with the terminal LP state. It can feed
 another TCX block or an FD frame without FAC. Entering from FD uses the
 physical tail and the sine transition, including after eight short windows.
-Mixing FD and LPD within a pair, ACELP/TCX switches and internal FAC remain
-unsupported. The same checks apply between contributing pre-roll units.
+All 26 LPD schedules share one per-channel half-frame delay. At an
+ACELP/TCX boundary the transform supplies the gain and low-frequency
+weighting for the FAC vectors. When speech ends, its zero-input response
+and the weighted correction extend into the transform. When speech
+begins, the decoder closes the preceding transform flank and applies the
+correction before deriving the adaptive-codebook residual. Only samples
+whose overlap is complete enter the predictor. Pitch extension and bass
+filter memory can therefore cross a block, packet or pre-roll boundary.
+The final block selects the next transition, including a return to FD.
+A leading LPD correction between two speech blocks has no adjacent
+transform gain and is rejected. Mixing FD and LPD inside one channel
+pair remains unsupported.
 Conventional eSBR uses a 1024-sample core with 32 analysis bands at 2:1
 or a 768-sample core with 24 analysis bands at 8:3. Both produce 32 QMF
 slots and 2048 samples per output channel. At 4:1 a 1024-sample core feeds
@@ -1589,8 +1599,10 @@ channel mask when the layout cannot be represented in speaker-bit order.
 Only a selected analysis captures intermediate signals. ACELP shows
 the original and enhanced excitation, de-emphasized synthesis and
 delayed core PCM. TCX shows each shaped spectrum and gain, the synthesis
-signal and delayed core PCM. Both use the current and preceding elements
-for signal and state, with no FD overlap-add decomposition. FD shows quantized
+signal and delayed core PCM. Mixed frames keep each excitation interval
+at its original core sample index and each transform in its own frequency
+domain. Both use the current and preceding elements for signal and state,
+with no FD overlap-add decomposition. FD shows quantized
 lines, reconstructed spectrum, inverse transform and windowed samples.
 The overlap owner stays
 with each channel's tail, even across a PCM-only request. Its element

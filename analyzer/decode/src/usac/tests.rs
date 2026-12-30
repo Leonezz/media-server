@@ -993,6 +993,96 @@ fn sbr_summary_accounts_for_speech_and_transform_channels_together() {
 }
 
 #[test]
+fn mixed_lpd_shows_separate_excitation_intervals_and_keeps_the_delayed_source() {
+    let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
+    let mut w = roll_header(&[]);
+    // Short TCX, ACELP, short TCX, ACELP with three internal FACs.
+    w.write_bit(true);
+    w.write_bits(3, 0).unwrap();
+    w.write_bits(5, 5).unwrap();
+    w.write_bits(3, 4).unwrap();
+    for i in 0..4 {
+        if i > 0 {
+            w.write_bits(10, 0b10_00000101).unwrap();
+            w.write_bits(15, 0).unwrap();
+        }
+        if i % 2 == 1 {
+            w.write_bytes(&[0; 18]).unwrap();
+        } else {
+            w.write_bits(3, 3).unwrap();
+            w.write_bits(7, 82).unwrap();
+            if i == 0 {
+                w.write_bits(33, 0x01ed_a4d1).unwrap();
+            } else {
+                w.write_bits(20, 0x59bb).unwrap();
+            }
+        }
+    }
+    const ZERO_PAIR: u64 = 0b1111_110_110;
+    w.write_bits(18, ZERO_PAIR).unwrap();
+    for _ in 0..2 {
+        w.write_bits(11, 1024 | ZERO_PAIR).unwrap();
+    }
+    w.write_bits(5, 0b11000).unwrap();
+    let child = w.into_vec();
+    let packet = |children: &[&[u8]]| {
+        let mut w = roll_header(children);
+        returning_fd(&mut w);
+        w.into_vec()
+    };
+    let plain = file(&[(asc, &[&child, &packet(&[])])]);
+    let wrapped = file(&[(asc, &[&packet(&[&child])])]);
+    let mut d = UsacDecoder::default();
+    let first = d.decode_audio(&plain, FrameId(1)).unwrap();
+    let probe = first.probe.unwrap();
+    assert!(probe.windows.is_empty());
+    let core = &probe.regions[0];
+    assert!(core.label.starts_with("USAC ACELP + TCX"));
+    let [
+        one,
+        raw_a,
+        enhanced_a,
+        three,
+        raw_b,
+        enhanced_b,
+        synthesis,
+        pcm,
+        _,
+    ] = core.series.as_slice()
+    else {
+        panic!()
+    };
+    assert_eq!(one.label, "TCX 1 shaped spectrum");
+    assert_eq!(three.label, "TCX 3 shaped spectrum");
+    assert_eq!((one.values.len(), three.values.len()), (256, 256));
+    for (series, start) in [
+        (raw_a, 256),
+        (enhanced_a, 256),
+        (raw_b, 768),
+        (enhanced_b, 768),
+    ] {
+        assert_eq!((series.first_index, series.values.len()), (start, 256));
+    }
+    assert_eq!(synthesis.values.len(), 1024);
+    assert_eq!(pcm.values, first.samples);
+    let next = d.decode_audio(&plain, FrameId(2)).unwrap();
+    let embedded = UsacDecoder::default()
+        .decode_audio(&wrapped, FrameId(1))
+        .unwrap();
+    assert_eq!(next.samples, embedded.samples);
+    let probe = embedded.probe.unwrap();
+    let core = &probe.regions[0];
+    assert!(
+        core.fields
+            .iter()
+            .any(|(key, v)| *key == "Previous core" && v == "ACELP")
+    );
+    let start = wrapped.frame(FrameId(1)).unwrap().payload_range.start as u64 * 8 + 35;
+    assert_eq!(core.sources[1].bits.start, start + 2);
+    assert_eq!(core.sources[1].frame_id, FrameId(1));
+}
+
+#[test]
 fn tcx_seek_restores_transform_history_from_a_packet_or_embedded_pre_roll() {
     let asc = &[0xf9, 0x4c, 0x26, 0x21, 0x1c, 0xc0, 0];
     // TCX 1024, then two TCX 512 blocks. The independent outer AU

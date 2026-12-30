@@ -33,13 +33,24 @@ pub(super) struct Contribution {
 }
 
 impl Excitation {
-    pub(super) fn new(residual: &[f32]) -> Self {
-        let mut samples = [0.; PAST + SAMPLES + 1];
-        let n = PAST.min(residual.len());
-        samples[PAST - n..PAST].copy_from_slice(&residual[residual.len() - n..]);
+    pub(super) fn new() -> Self {
         Self {
-            samples,
+            samples: [0.; PAST + SAMPLES + 1],
             threshold: 0.,
+        }
+    }
+
+    /// A transform contributes the residual of its final, overlapped
+    /// samples. The adaptive codebook and gain threshold span divisions.
+    pub(super) fn remember(&mut self, residual: impl ExactSizeIterator<Item = f32>) {
+        let keep = PAST.min(residual.len());
+        let skip = residual.len() - keep;
+        self.samples.copy_within(keep..PAST, 0);
+        // Even a discarded prefix advances the pre-emphasis and LP memory.
+        for (i, sample) in residual.enumerate() {
+            if i >= skip {
+                self.samples[PAST - keep + (i - skip)] = sample;
+            }
         }
     }
 
@@ -81,8 +92,7 @@ impl Excitation {
             .map(|v| v * pitch_gain);
         let gain = innovation.gain();
         let raw = std::array::from_fn(|i| pitch[i] + gain * innovation.samples()[i]);
-        self.samples.copy_within(SAMPLES..PAST, 0);
-        self.samples[PAST - SAMPLES..PAST].copy_from_slice(&raw);
+        self.remember(raw.into_iter());
 
         let voicing = voicing(&pitch, innovation.energy, gain);
         let smoothing = 0.5 * (1. - voicing) * stability;
