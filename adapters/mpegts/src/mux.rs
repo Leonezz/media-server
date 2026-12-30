@@ -746,10 +746,15 @@ impl MpegTsMuxer {
         )?;
         let start = out.len();
         self.maybe_emit_psi(dts_ns, is_keyframe, self.config.video_pid, out)?;
-        if codec == VideoCodecCommon::VVC {
-            let decode =
-                self.vvc_clock
-                    .advance_clock(index, dts_ns, pts_ns, dts.unwrap_or(pts), pts)?;
+        if let VideoFrameUnit::Vvc { unit } = payload {
+            let decode = self.vvc_clock.advance_clock(
+                unit,
+                index,
+                dts_ns,
+                pts_ns,
+                dts.unwrap_or(pts),
+                pts,
+            )?;
             self.vvc_clock.account_other(out.len() - start)?;
             let (pid, cc, base_cc) = if let Some(temporal) = &mut self.vvc_temporal {
                 temporal.destination(index)

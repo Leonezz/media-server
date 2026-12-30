@@ -1017,6 +1017,139 @@ fn check_audio_clock(mut mux: MpegTsMuxer) {
     );
 }
 
+const VTM_HRD: &[u8] = include_bytes!("../../../codec/vvc/tests/vtm-hrd-6.vvc");
+
+// VTM 24.0 at 30 Hz, BP/PT output lead four pictures. The second
+// removal crosses the 33-bit wrap while the PTSs are reordered.
+fn timed_vvc(split: bool, retry: bool) -> BytesMut {
+    let mut mux = if split {
+        MpegTsMuxer::new_with_vvc_temporal_plan(config(), plan(&[(BASE, 0, 2), (TOP, 3, 4)]))
+            .unwrap()
+    } else {
+        MpegTsMuxer::new(config()).unwrap()
+    };
+    let mut out = BytesMut::new();
+    let units = access_units(VTM_HRD);
+    assert_eq!(units.len(), 6);
+    for (i, (unit, poc)) in units.iter().zip([0, 4, 2, 1, 3, 5]).enumerate() {
+        let (pts, dts) = ((poc + 4) * 3000, i as u64 * 3000);
+        if retry {
+            for (p, d, reason) in [(pts + 7, dts, "VVC PTS"), (pts, dts + 7, "VVC DTS")] {
+                if i == 0 && d != dts {
+                    continue;
+                }
+                let before = out.clone();
+                let err = mux.push_frame(&video(unit, p, d), &mut out).unwrap_err();
+                assert!(
+                    matches!(err,MpegTsAdapterError::UnsupportedVvc{reason: why,..} if why.contains(reason)),
+                    "{err:?}"
+                );
+                assert_eq!(out, before);
+            }
+        }
+        mux.push_frame(&video(unit, pts, dts), &mut out).unwrap();
+    }
+    out
+}
+
+#[test]
+fn au_timing_checks_the_emitted_pes_before_committing_any_pid() {
+    for split in [false, true] {
+        let clean = timed_vvc(split, false);
+        assert_eq!(
+            demux(&clean)
+                .iter()
+                .filter(|f| f.vvc_source.is_some() && matches!(f.frame, MediaFrame::Video { .. }))
+                .count(),
+            6
+        );
+        assert_eq!(clean, timed_vvc(split, true));
+    }
+}
+
+#[test]
+fn pes_clock_allows_rounding_each_stamp_but_not_incremental_drift() {
+    let units = access_units(VTM_HRD);
+    let mut mux = MpegTsMuxer::new(config()).unwrap();
+    let mut out = BytesMut::new();
+    mux.push_frame(&video(&units[0], 12_000, 0), &mut out)
+        .unwrap();
+    mux.push_frame(&video(&units[1], 24_001, 3_001), &mut out)
+        .unwrap();
+    let before = out.clone();
+    for (pts, dts) in [
+        (18_002, 6_001),
+        (18_001, 6_002),
+        (17_998, 5_999),
+        (17_999, 5_998),
+    ] {
+        assert!(matches!(
+            mux.push_frame(&video(&units[2], pts, dts), &mut out),
+            Err(MpegTsAdapterError::UnsupportedVvc { .. })
+        ));
+        assert_eq!(before, out);
+    }
+    mux.push_frame(&video(&units[2], 17_999, 5_999), &mut out)
+        .unwrap();
+    let frames = demux(&out);
+    let clocks: Vec<_> = frames
+        .iter()
+        .filter(|f| matches!(f.frame, MediaFrame::Video { .. }))
+        .map(|f| (f.pts_ticks_rel, f.dts_ticks_rel))
+        .collect();
+    assert_eq!(clocks, [(12_000, 0), (24_001, 3_001), (17_999, 5_999)]);
+}
+
+#[test]
+fn au_timing_checks_the_received_pes_in_merged_decode_order() {
+    use mpegts_formats::Timestamp33;
+    for split in [false, true] {
+        let clean = timed_vvc(split, false);
+        let (i, packet) = packets(&clean)
+            .enumerate()
+            .filter(|(_, p)| matches!(p.pid.get(), BASE | TOP) && p.payload_unit_start_indicator)
+            .nth(2)
+            .unwrap();
+        assert_eq!(packet.pid.get(), if split { TOP } else { BASE });
+        for (decode, reason) in [(true, "VVC DTS"), (false, "VVC PTS")] {
+            let mut damaged = clean.clone();
+            let mut pkt = packet.clone();
+            let (mut header, body) = PesHeader::decode_prefix(pkt.payload.clone()).unwrap();
+            let time = if decode {
+                &mut header.dts
+            } else {
+                &mut header.pts
+            };
+            *time = Some(Timestamp33::new_masked(time.unwrap().get() + 7));
+            let mut bytes = header.encode_to_bytes().unwrap().to_vec();
+            bytes.extend_from_slice(&body);
+            pkt.payload = bytes.into();
+            damaged[i * TS_PACKET_LEN..(i + 1) * TS_PACKET_LEN]
+                .copy_from_slice(&pkt.encode_to_bytes().unwrap());
+            let mut engine = MpegTsStreamDemuxEngine::new(MpegTsDemuxConfig {
+                strict_eof: true,
+                ..Default::default()
+            });
+            let mut frames = vec![];
+            let err = engine
+                .push_bytes(&damaged, &mut frames)
+                .and_then(|_| engine.finish_eof(&mut frames))
+                .unwrap_err();
+            assert!(
+                matches!(err,MpegTsAdapterError::UnsupportedVvc{pid,reason:why} if pid==pkt.pid.get() && why.contains(reason)),
+                "{err:?}"
+            );
+            assert_eq!(
+                frames
+                    .iter()
+                    .filter(|f| matches!(f, MediaFrame::Video { .. }))
+                    .count(),
+                2
+            );
+        }
+    }
+}
+
 #[test]
 fn vtm_nal_hrd_rate_and_cpb_are_checked_before_delivery() {
     check_hrd(MpegTsMuxer::new(config()).unwrap());

@@ -70,8 +70,8 @@ enum Time {
     Present {
         pts_ns: u64,
         dts_ns: u64,
-        pts_ticks_rel: u64,
-        dts_ticks_rel: u64,
+        pts_ticks_rel: i128,
+        dts_ticks_rel: i128,
     },
 }
 
@@ -84,14 +84,12 @@ impl Time {
             return Ok(Self::Preroll);
         };
         let origin = clock.origin_ticks().unwrap_or(dts);
-        let relative = |value: i128| {
-            u64::try_from((value - origin).max(0)).map_err(|_| Error::TimestampOutOfRange)
-        };
+
         Ok(Self::Present {
             pts_ns,
             dts_ns,
-            pts_ticks_rel: relative(pts)?,
-            dts_ticks_rel: relative(dts)?,
+            pts_ticks_rel: pts - origin,
+            dts_ticks_rel: dts - origin,
         })
     }
 }
@@ -679,6 +677,7 @@ pub(super) struct VvcStream {
     observations: VvcTemporalObservations,
     order: DecodeOrder,
     assembler: VvcAccessUnitAssembler,
+    pes_clock: crate::clock::VvcPesClock,
     last_config: Option<VvcConfig>,
     // H.266 V4 §7.4.3.1 compares the complete DCI content, including
     // extension data, across all CVSs of the bitstream.
@@ -755,6 +754,7 @@ impl VvcStream {
             observations: program.temporal_observations(),
             order: DecodeOrder::default(),
             assembler: VvcAccessUnitAssembler::default(),
+            pes_clock: Default::default(),
             last_config: None,
             dci: None,
             base_pps: BTreeMap::new(),
@@ -911,6 +911,7 @@ impl VvcStream {
         self.observations.reset();
         self.order = DecodeOrder::default();
         self.assembler.reset();
+        self.pes_clock = Default::default();
         self.last_config = None;
         self.dci = None;
         self.base_pps.clear();
@@ -1388,7 +1389,10 @@ impl VvcStream {
                     .unsupported("no timestamp for the start of this access unit"));
             }
             Time::Queued(_) => unreachable!("queued timestamp was resolved in decoding order"),
-            Time::Preroll => return Ok(None),
+            Time::Preroll => {
+                self.pes_clock = Default::default();
+                return Ok(None);
+            }
             Time::Present {
                 pts_ns,
                 dts_ns,
@@ -1396,6 +1400,15 @@ impl VvcStream {
                 dts_ticks_rel,
             } => (pts_ns, dts_ns, pts_ticks_rel, dts_ticks_rel),
         };
+        self.pes_clock
+            .check(&unit, dts_ticks_rel, pts_ticks_rel)
+            .map_err(|reason| self.elements[index].unsupported(reason))?;
+        // Keep signed preroll above for the HRD comparison. Public
+        // timestamps share the demuxer's non-negative timeline.
+        let relative =
+            |value: i128| u64::try_from(value.max(0)).map_err(|_| Error::TimestampOutOfRange);
+        let pts_ticks_rel = relative(pts_ticks_rel)?;
+        let dts_ticks_rel = relative(dts_ticks_rel)?;
         let after_discontinuity = std::mem::take(&mut self.recovering);
         let pes_header_ref = raw
             .pes

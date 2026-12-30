@@ -56,6 +56,7 @@ pub(super) struct VvcClock {
     pids: Arc<[ClockPid]>,
     interval: i128,
     last_dts: Option<(u64, Timestamp33, i128)>,
+    pes_clock: crate::clock::VvcPesClock,
     anchor: ClockAnchor,
     // A PCR in the last TS packet precedes the end of its PES.
     tail_deadline: Option<i128>,
@@ -580,6 +581,7 @@ impl VvcClock {
             pids: Arc::default(),
             interval: clock_interval(interval_ns),
             last_dts: None,
+            pes_clock: Default::default(),
             anchor: ClockAnchor::Initial,
             tail_deadline: None,
             audio: None,
@@ -681,6 +683,7 @@ impl VvcClock {
 
     pub(super) fn advance_clock(
         &mut self,
+        unit: &VvcAccessUnit,
         index: usize,
         dts_ns: u64,
         pts_ns: u64,
@@ -711,6 +714,13 @@ impl VvcClock {
             || i128::from(dts.get()),
             |(_, last, extended)| extended + signed_mod33_diff(dts.get(), last.get()),
         );
+        self.pes_clock
+            .check(
+                unit,
+                decoded,
+                decoded + signed_mod33_diff(pts.get(), dts.get()),
+            )
+            .map_err(|reason| unsupported(pid, reason))?;
         self.last_dts = Some((dts_ns, dts, decoded));
         Ok(DecodePosition {
             index,
@@ -744,6 +754,7 @@ impl VvcClock {
             self.pids = Arc::default();
             self.pending = None;
             self.last_dts = None;
+            self.pes_clock = Default::default();
             self.audio = None;
             self.audio_free = None;
             self.last_period = None;

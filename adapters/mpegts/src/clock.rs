@@ -1,6 +1,7 @@
 //! 33-bit 90 kHz PTS/DTS modular unwrapping, signed B-frame CTS preservation,
 //! and 27 MHz PCR conversions.
 
+use codec_vvc::{VvcAccessUnit, VvcCodecError, access::VvcHrdClock};
 use mpegts_formats::{PCR_TICKS_27MHZ_MOD, Pcr, Timestamp33};
 
 use crate::errors::{MpegTsAdapterError, MpegTsAdapterResult};
@@ -32,6 +33,68 @@ pub fn ticks_to_ns_u64(rel_ticks: i128) -> MpegTsAdapterResult<u64> {
         return Ok(0);
     }
     mpeg2_formats::nonnegative_ticks_to_ns(rel_ticks).ok_or(MpegTsAdapterError::TimestampOutOfRange)
+}
+
+/// H.222.0 §2.4.3.7 binds both PES timestamps to the same H.266
+/// Annex C clock. Keep a single origin across reordered AUs, PIDs
+/// and 33-bit wraps. Only streams with bound AU timing need state.
+#[derive(Clone, Default)]
+pub(crate) struct VvcPesClock(Option<std::sync::Arc<(VvcHrdClock, i128)>>);
+
+impl VvcPesClock {
+    pub(crate) fn check<T>(
+        &mut self,
+        unit: &VvcAccessUnit<T>,
+        dts: i128,
+        pts: i128,
+    ) -> Result<(), &'static str> {
+        let (mut clock, mut origin) = self
+            .0
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| (VvcHrdClock::default(), dts));
+        let mut time = clock.observe(unit);
+        // Joining a new independent sequence can change the HRD model,
+        // or end a previous sequence's in-band clock altogether.
+        if self.0.is_some() && time.is_err() && unit.can_start_stream() {
+            let mut fresh = VvcHrdClock::default();
+            let first = fresh.observe(unit);
+            if matches!(time, Err(VvcCodecError::Unsupported { .. })) || matches!(first, Ok(None)) {
+                time = first;
+                clock = fresh;
+                origin = dts;
+            }
+        }
+        let time = match time {
+            Ok(Some(time)) => time,
+            // External arrival schedules and a partial BP give no
+            // independent evidence against the PES clock. Never bridge
+            // the resulting gap with a stale predictor.
+            Ok(None) | Err(VvcCodecError::Unsupported { .. }) => {
+                self.0 = None;
+                return Ok(());
+            }
+            Err(VvcCodecError::InvalidPicture { reason }) => return Err(reason),
+            Err(_) => return Err("invalid VVC HRD timing"),
+        };
+
+        // The origin and each timestamp can be rounded separately.
+        // Compare in the exact common scale, allowing at most one
+        // 90 kHz tick in their difference, without accumulating drift.
+        let scale = i128::from(time.time_scale);
+        let tick = i128::from(time.num_units_in_tick) * i128::from(TIMESCALE);
+        let agrees = |stamp: i128, delay: u64| {
+            ((stamp - origin) * scale - i128::from(delay) * tick).abs() <= scale
+        };
+        if !agrees(dts, time.removal) {
+            return Err("VVC DTS conflicts with nominal CPB removal time");
+        }
+        if !agrees(pts, time.output) {
+            return Err("VVC PTS conflicts with nominal DPB output time");
+        }
+        self.0 = Some(std::sync::Arc::new((clock, origin)));
+        Ok(())
+    }
 }
 
 /// Shared timeline state unwrapping 33-bit 90 kHz timestamps across video/audio PIDs
