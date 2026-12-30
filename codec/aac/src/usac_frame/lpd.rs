@@ -1,5 +1,6 @@
 //! ISO/IEC 23003-3 Tables 35, 40, 41 and 94. A superframe has four
 //! divisions. Medium and long TCX blocks span multiple divisions.
+mod gain;
 mod innovation;
 mod lpc;
 mod lsf;
@@ -10,6 +11,7 @@ use super::{
     spectral::{CarriedModel, Geometry, Model},
 };
 use crate::mpeg4_configuration::usac_specific_config::FrameLength;
+pub use gain::{AcelpGainIndex, AcelpInnovation, AcelpMeanEnergy};
 use innovation::Layout;
 pub use innovation::{AcelpIndex, AcelpPulse};
 pub use lpc::{LpcData, LpcFilter, LpcMode, LpcSet};
@@ -478,9 +480,16 @@ impl TcxHeader {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 40", semantics = "6.2.10")]
+#[wire_computed(
+    mean_energy_db,
+    unit = "dB",
+    semantics = "7.14.5",
+    doc = "Mean excitation energy for this ACELP division."
+)]
 pub struct AcelpFrame {
     /// Mean energy classification for the division.
-    pub mean_energy: u8,
+    #[wire(semantics = "7.14.5")]
+    pub mean_energy: AcelpMeanEnergy,
     /// Three or four subframes, determined by the core frame length.
     #[wire(rename = "subframe")]
     pub subframes: Vec<AcelpSubframe>,
@@ -500,7 +509,10 @@ impl AcelpFrame {
         initial: PitchBook,
     ) -> AACCodecResult<Self> {
         let count = Self::subframe_count(frame);
-        let mean_energy = b.u8_bits(Self::F.mean_energy, 2)?;
+        let mean_energy = AcelpMeanEnergy::read(b, Self::F.mean_energy)?;
+        b.computed(Self::F.mean_energy_db, || {
+            (SyntaxValue::UInt(u64::from(mean_energy.db())), None)
+        });
         let mut subframes = Vec::with_capacity(count as usize);
         let mut pitch = initial;
         for index in 0..count {
@@ -508,7 +520,7 @@ impl AcelpFrame {
                 pitch = initial;
             }
             subframes.push(b.scope_indexed(Self::F.subframes, index, |b| {
-                AcelpSubframe::read(b, codebook, &mut pitch)
+                AcelpSubframe::read(b, codebook, &mut pitch, mean_energy)
             })?);
         }
         Ok(Self {
@@ -530,6 +542,22 @@ impl AcelpFrame {
     local,
     doc = "Core rate outside the supported 6–24 kHz pitch range."
 )]
+#[wire_computed(pitch_gain, semantics = "7.14.5", doc = "Adaptive codebook gain.")]
+#[wire_computed(
+    innovation_correction,
+    semantics = "7.14.5",
+    doc = "Multiplier for the predicted fixed codebook gain."
+)]
+#[wire_computed(
+    innovation_gain,
+    semantics = "7.14.5",
+    doc = "Fixed codebook gain before smoothing."
+)]
+#[wire_computed(
+    innovation_gain_unavailable,
+    local,
+    doc = "Pitch sharpening requires a known pitch lag."
+)]
 pub struct AcelpSubframe {
     /// Absolute or differential adaptive codebook index.
     #[wire(semantics = "7.14.5.1")]
@@ -543,7 +571,8 @@ pub struct AcelpSubframe {
     #[wire(semantics = "7.14.5.2")]
     pub icb_index: AcelpIndex,
     /// Joint gains index.
-    pub gains: u8,
+    #[wire(semantics = "7.14.5")]
+    pub gains: AcelpGainIndex,
 }
 
 impl AcelpSubframe {
@@ -556,10 +585,11 @@ impl AcelpSubframe {
         self.pitch_lag
     }
 
-    fn read(
-        b: &mut impl BitCursor,
+    fn read<C: BitCursor>(
+        b: &mut C,
         codebook: Layout<()>,
         pitch: &mut PitchBook,
+        mean: AcelpMeanEnergy,
     ) -> AACCodecResult<Self> {
         let f = &Self::F;
         let (acb_index, pitch_lag) = pitch.read(b, f.acb_index)?;
@@ -570,12 +600,36 @@ impl AcelpSubframe {
         } else {
             b.computed(f.pitch_lag_unavailable, || (SyntaxValue::Bool(true), None));
         }
-        Ok(Self {
+        let subframe = Self {
             acb_index,
             pitch_lag,
             ltp_filtering_flag: b.bit(f.ltp_filtering_flag)?,
             icb_index: b.scope(f.icb_index, |b| AcelpIndex::read(b, codebook))?,
-            gains: b.u8_bits(f.gains, 7)?,
-        })
+            gains: AcelpGainIndex::read(b, f.gains)?,
+        };
+        if C::TRACING {
+            b.computed(f.pitch_gain, || {
+                (
+                    SyntaxValue::Float(f64::from(subframe.gains.pitch_gain())),
+                    None,
+                )
+            });
+            b.computed(f.innovation_correction, || {
+                (
+                    SyntaxValue::Float(f64::from(subframe.gains.correction())),
+                    None,
+                )
+            });
+            if let Some(innovation) = subframe.innovation(mean) {
+                b.computed(f.innovation_gain, || {
+                    (SyntaxValue::Float(f64::from(innovation.gain())), None)
+                });
+            } else {
+                b.computed(f.innovation_gain_unavailable, || {
+                    (SyntaxValue::Bool(true), None)
+                });
+            }
+        }
+        Ok(subframe)
     }
 }

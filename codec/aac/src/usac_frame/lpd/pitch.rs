@@ -30,6 +30,12 @@ impl PitchLag {
     pub const fn fraction(self) -> u8 {
         (self.0 % Self::RESOLUTION) as u8
     }
+
+    /// Pitch sharpening rounds a half-sample tie toward the shorter delay.
+    pub(super) fn rounded_samples(self) -> usize {
+        usize::from(self.whole_samples())
+            + usize::from(u16::from(self.fraction()) > Self::RESOLUTION / 2)
+    }
 }
 
 // The minimum lag fixes all three quantizer segments. Only derive
