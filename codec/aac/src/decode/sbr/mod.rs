@@ -76,6 +76,8 @@ pub struct SbrEvidence {
     pub bits: Range<usize>,
     pub header: SbrHeaderSource,
     pub coupled: bool,
+    /// The effective USAC SBR info enabled low-band envelope flattening.
+    pub preprocessing: bool,
     pub low_delay_grid: Option<LowDelayGrid>,
     pub kx: u8,
     pub high_bands: Vec<u8>,
@@ -93,6 +95,7 @@ pub struct SbrEvidence {
 struct Settings {
     bands: BandParameters,
     coarse: bool,
+    preprocessing: bool,
     extra2: Option<BsHeaderExtra2>,
 }
 
@@ -101,6 +104,7 @@ impl From<SbrHeader> for Settings {
         Self {
             bands: header.band_parameters(),
             coarse: header.bs_amp_res,
+            preprocessing: false,
             extra2: header.extra2,
         }
     }
@@ -176,6 +180,7 @@ impl Packet {
             bits: self.bits.clone(),
             header: self.header,
             coupled: self.coupled,
+            preprocessing: self.settings.preprocessing,
             low_delay_grid: self.grid.ld,
             kx: self.bands.frequencies().grid(true)[0],
             high_bands: self.bands.frequencies().grid(true).to_vec(),

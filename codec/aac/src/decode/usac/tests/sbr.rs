@@ -510,7 +510,126 @@ fn shaping_modes_belong_to_each_channel_across_a_coupling_change() {
 }
 
 #[test]
-fn inactive_pvc_and_shaping_do_not_enable_preprocessing() {
+fn preprocessing_follows_info_updates_independently_of_the_header() {
+    // Identical FD cores with an arithmetic reset, constant envelope and
+    // three tones. The info-only updates do not replace the default header.
+    let mut update = [
+        0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0xa1, 0, 0, 0x32, 0x3a, 0, 0xbb, 0x29, 0, 0x20,
+    ];
+    let reuse = &[
+        0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0, 0, 0x19, 0x1d, 0, 0x5d, 0x94, 0x80, 0x10,
+    ];
+    let mut d = decoder(CONFIG);
+    let first = d.decode(Bytes::from_static(START)).unwrap();
+    assert!(!first.sbr[0].preprocessing);
+    for enabled in [true, false] {
+        if !enabled {
+            update[6] = 0xa0;
+        }
+        for (i, frame) in [update.as_slice(), reuse.as_slice()]
+            .into_iter()
+            .enumerate()
+        {
+            let output = d.decode(Bytes::copy_from_slice(frame)).unwrap();
+            let evidence = &output.sbr[0];
+            assert_eq!(evidence.header, SbrHeaderSource::PreviousFrame);
+            assert_eq!(evidence.preprocessing, enabled);
+            let (sample, expected) = if enabled {
+                [(949, 1665), (203, 1519)][i]
+            } else {
+                [(307, 1734), (189, 1490)][i]
+            };
+            check(output.pcm[sample], expected);
+        }
+    }
+}
+
+#[test]
+fn changing_preprocessing_preserves_the_six_carried_slots() {
+    // FIXVAR extends to slot 38. VARFIX starts at slot 6 of the next
+    // block. Only the second frame's SBR info differs between runs.
+    let first = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x0d, 0xc0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    let second = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x06, 0xc0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    let mut enabled = *second;
+    enabled[6] |= 0x08;
+    let mut switched = decoder(CONFIG);
+    let mut steady = decoder(CONFIG);
+    assert_eq!(decode(&mut switched, first), decode(&mut steady, first));
+    let off = decode(&mut switched, second);
+    let on = decode(&mut steady, &enabled);
+    assert_eq!(&off[..6 * 64], &on[..6 * 64]);
+    check(off[628], 1407);
+    check(off[949], 1679);
+    check(on[949], 1664);
+}
+
+#[test]
+fn coupled_preprocessing_uses_each_channels_own_low_bands() {
+    // Shared timing and balanced levels. Move the only nonzero FD core
+    // between the two channels. The other side still has noise and a tone.
+    let left = &[
+        0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0, 0, 0, 0xe0, 0, 0x40, 0, 0x02, 0x81, 0x80, 0x0c,
+        0x30, 0, 0x18, 0, 0,
+    ];
+    let right = &[
+        0x80, 0, 0x01, 0x48, 0x01, 0x04, 0x9e, 0x36, 0xc0, 0xe0, 0, 0x40, 0, 0x02, 0x81, 0x80,
+        0x0c, 0x30, 0, 0x18, 0, 0,
+    ];
+    let pair = &[0x1b, 0x10, 0x20, 0x59, 0];
+    let active = decode(&mut decoder(pair), left);
+    let swapped = decode(&mut decoder(pair), right);
+    let mut disabled = *left;
+    disabled[9] &= !0x80;
+    let bypass = decode(&mut decoder(pair), &disabled);
+    check(active[2 * 893], -30);
+    check(bypass[2 * 893], 85);
+    assert_eq!(active.len(), 2 * 2048);
+    assert_eq!(active.len(), swapped.len());
+    assert_eq!(active.len(), bypass.len());
+    let (active, _) = active.as_chunks::<2>();
+    let (swapped, _) = swapped.as_chunks::<2>();
+    let (bypass, _) = bypass.as_chunks::<2>();
+    for ((&[l, r], &other), &dry) in active.iter().zip(swapped).zip(bypass) {
+        assert_eq!(other, [r, l]);
+        assert_eq!(r, dry[1]);
+    }
+}
+
+#[test]
+fn preprocessing_combines_with_a_crossover_change_and_with_inter_tes() {
+    let mut d = decoder(CONFIG);
+    let on = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x03, 0x23, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
+    ];
+    check(decode(&mut d, on)[959], 58);
+    let raised = d
+        .decode(Bytes::from_static(&[
+            0x14, 0x80, 0x17, 0xd1, 0x72, 0x94, 0, 0x03, 0, 0x01, 0x60,
+        ]))
+        .unwrap();
+    assert_eq!(raised.sbr[0].kx, 15);
+    assert!(raised.sbr[0].preprocessing);
+    check(raised.pcm[949], 1645);
+    let both = decoder(SHAPING)
+        .decode(Bytes::from_static(&[
+            0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x03, 0x23, 0xa0, 0x1d, 0x76, 0x52, 0,
+            0x40,
+        ]))
+        .unwrap();
+    assert!(both.sbr[0].preprocessing);
+    assert_eq!(
+        both.sbr[0].envelopes[0].inter_tes,
+        Some(crate::usac_frame::InterTesMode::Gamma4)
+    );
+    check(both.pcm[959], 5);
+}
+
+#[test]
+fn inactive_pvc_and_shaping_leave_conventional_replication_unchanged() {
     let mut d = decoder(&[0x1b, 0x08, 0x03, 0x59, 0]);
     let mut reference = decoder(CONFIG);
     assert_eq!(
@@ -524,16 +643,6 @@ fn inactive_pvc_and_shaping_do_not_enable_preprocessing() {
         decode(&mut reference, START)
     );
     assert_eq!(decode(&mut d, REUSE), decode(&mut reference, REUSE));
-    let preprocessing = Bytes::from_static(&[
-        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x0b, 0x63, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
-    ]);
-    assert!(matches!(
-        decoder(CONFIG).decode_pcm(preprocessing),
-        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
-            bit: 47,
-            tool: UnsupportedTool::SbrPreprocessing
-        }))
-    ));
 }
 
 const HBE: &[u8] = &[0x1b, 0x08, 0x04, 0x59, 0];

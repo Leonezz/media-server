@@ -301,6 +301,42 @@ fn continuous_fd_history_replaces_a_bad_cold_tcx_transition() {
 }
 
 #[test]
+fn sbr_preprocessing_tracks_the_effective_selection_through_replay() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
+    let first = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
+    ];
+    let on = &[
+        0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0xa1, 0, 0, 0x32, 0x3a, 0, 0xbb, 0x29, 0, 0x20,
+    ];
+    let reuse = &[
+        0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0, 0, 0x19, 0x1d, 0, 0x5d, 0x94, 0x80, 0x10,
+    ];
+    let off = &[
+        0x14, 0x80, 0x18, 0x24, 0xf1, 0xb6, 0xa0, 0, 0, 0x32, 0x3a, 0, 0xbb, 0x29, 0, 0x20,
+    ];
+    let s = file(&[(asc, &[first, on, reuse, off, reuse])]);
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(caps.preview_compatible && caps.syntax_inspectable);
+    let mut cursor = crate::playback().audio();
+    for id in [1, 2, 3, 4, 5, 3] {
+        let chunk = cursor.decode_audio(&s, FrameId(id)).unwrap();
+        let probe = chunk.probe.unwrap();
+        let grid = probe
+            .regions
+            .iter()
+            .find(|r| r.label.starts_with("SBR · "))
+            .unwrap();
+        let selected = grid
+            .fields
+            .iter()
+            .any(|(k, v)| *k == "SBR preprocessing" && v == "Enabled");
+        assert_eq!(selected, matches!(id, 2 | 3));
+        assert_eq!(grid.sources[0].frame_id, FrameId(id));
+    }
+}
+
+#[test]
 fn inter_tes_reports_the_selected_factor_including_explicit_zero() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x4b, 0x20];
     let selected = &[
@@ -329,6 +365,39 @@ fn inter_tes_reports_the_selected_factor_including_explicit_zero() {
         assert_eq!(factor, gamma);
         assert_eq!(region.samples, 0..2048);
         assert_eq!(region.sources[0].frame_id, FrameId(id));
+    }
+}
+
+#[test]
+fn preprocessing_belongs_to_the_shared_or_individual_grids() {
+    let asc = &[0xf9, 0x46, 0x43, 0x62, 0x04, 0x0b, 0x20];
+    let coupled = &[
+        0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0, 0, 0, 0xe0, 0, 0x40, 0, 0x02, 0x81, 0x80, 0x0c,
+        0x30, 0, 0x18, 0, 0,
+    ];
+    let separate = &[
+        0x80, 0, 0x01, 0x48, 0x01, 0x04, 0x9e, 0x36, 0xc0, 0xc0, 0, 0, 0x02, 0, 0, 0x0c, 0, 0,
+        0xa0, 0xc1, 0x80, 0, 0xc0, 0, 0,
+    ];
+    let s = file(&[(asc, &[coupled, separate])]);
+    let mut cursor = crate::playback().audio();
+    for (id, expected_grids) in [(1, 1), (2, 2)] {
+        let chunk = cursor.decode_audio(&s, FrameId(id)).unwrap();
+        let probe = chunk.probe.unwrap();
+        let grids: Vec<_> = probe
+            .regions
+            .iter()
+            .filter(|r| r.label.starts_with("SBR · "))
+            .collect();
+        assert_eq!(grids.len(), expected_grids);
+        for grid in grids {
+            assert!(
+                grid.fields
+                    .iter()
+                    .any(|(key, value)| *key == "SBR preprocessing" && value == "Enabled")
+            );
+            assert_eq!(grid.sources[0].frame_id, FrameId(id));
+        }
     }
 }
 
