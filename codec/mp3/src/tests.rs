@@ -432,6 +432,93 @@ fn protected_header_and_side_information_are_checked_without_hiding_damaged_fram
 }
 
 #[test]
+fn layer_and_huffman_selectors_resolve_independently_of_decoder_support() {
+    use wire_codec::ValueStatus;
+
+    for (second, label, status) in [
+        (0xf9, "Reserved", ValueStatus::Reserved),
+        (0xfb, "Layer III", ValueStatus::Assigned),
+        (0xfd, "Layer II", ValueStatus::Assigned),
+        (0xff, "Layer I", ValueStatus::Assigned),
+    ] {
+        let report = Mp3Header::inspect_slice(&[0xff, second, 0x94, 0]);
+        assert_eq!(report.parsed.is_ok(), second == 0xfb);
+        let layer = report.tree.find_by_path("header.layer").unwrap();
+        let info = layer.value_info().unwrap();
+        assert_eq!((info.label, info.status), (label, status));
+    }
+
+    for (index, label, status) in [
+        (0, "Table 0", ValueStatus::Assigned),
+        (2, "Table 2", ValueStatus::Assigned),
+        (4, "Reserved", ValueStatus::Reserved),
+        (14, "Reserved", ValueStatus::Reserved),
+        (31, "Table 31", ValueStatus::Assigned),
+    ] {
+        // This LSF frame's first table_select occupies bits 99 through 103.
+        let mut bytes = LSF;
+        bytes[12] = (bytes[12] & 0xe0) | index;
+        let report = Mp3Frame::inspect_slice(&bytes);
+        assert!(report.parsed.is_ok());
+        let field = report
+            .tree
+            .find_by_path("side_info.granule[0].channel[0].table_select[0].index")
+            .unwrap();
+        assert_eq!(field.span.start.to_wire_bits(), 99);
+        assert_eq!(field.value, SyntaxValue::UInt(index.into()));
+        let info = field.value_info().unwrap();
+        assert_eq!((info.label, info.status), (label, status));
+        let table = field.desc.semantics.values.unwrap();
+        assert_eq!(table.refs[0].clause, Some("Table B.7"));
+        assert!(table.lookup(32).is_none());
+    }
+
+    for (flags, scale, quad) in [(0, "Half step", "Table A"), (3, "Full step", "Table B")] {
+        let mut bytes = LSF;
+        bytes[14] = (bytes[14] & !3) | flags;
+        let report = Mp3Frame::inspect_slice(&bytes);
+        assert!(report.parsed.is_ok());
+        for (path, label) in [("scalefac_scale", scale), ("count1table_select", quad)] {
+            assert_eq!(
+                report
+                    .tree
+                    .find_by_path(path)
+                    .unwrap()
+                    .value_info()
+                    .unwrap()
+                    .label,
+                label
+            );
+        }
+    }
+}
+
+#[test]
+fn identical_rate_indices_depend_on_the_mpeg_version() {
+    use wire_codec::ValueDomain;
+
+    for (second, bitrate, rate) in [
+        (0xfb, 128_000, 48_000),
+        (0xf3, 80_000, 24_000),
+        (0xe3, 80_000, 12_000),
+    ] {
+        let report = Mp3Header::inspect_slice(&[0xff, second, 0x94, 0]);
+        assert!(report.parsed.is_ok());
+        for (path, index) in [("bitrate_index", 9), ("sampling_frequency_index", 1)] {
+            let field = report.tree.find_by_path(path).unwrap();
+            assert_eq!(field.value, SyntaxValue::UInt(index));
+            assert_eq!(field.desc.semantics.domain, Some(ValueDomain::Contextual));
+            assert!(field.value_info().is_none());
+        }
+        for (path, quantity) in [("bitrate", bitrate), ("sample_rate", rate)] {
+            let field = report.tree.find_by_path(path).unwrap();
+            assert_eq!(field.value, SyntaxValue::UInt(quantity));
+            assert_eq!(field.desc.semantics.domain, Some(ValueDomain::Numeric));
+        }
+    }
+}
+
+#[test]
 fn semantics_distinguish_mpeg1_mpeg2_lsf_and_mpeg25_with_computed_values() {
     use wire_codec::{InspectLabel, InspectValues, RefOrigin, ValueStatus};
 

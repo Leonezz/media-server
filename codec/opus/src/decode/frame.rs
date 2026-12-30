@@ -30,6 +30,7 @@ use crate::toc::{OpusBandwidth, OpusFrameDuration, OpusMode, OpusToc, OpusTocCon
 )]
 #[wire_transient(
     redundancy_flag,
+    domain = Flag,
     doc = "Flag indicating whether a redundant 5 ms CELT transition frame is embedded.",
     note = "Coded with logp=12 in Hybrid mode when >= 37 bits remain; implicit in SILK-only mode when >= 17 bits remain.",
     syntax = "4.5",
@@ -37,12 +38,14 @@ use crate::toc::{OpusBandwidth, OpusFrameDuration, OpusMode, OpusToc, OpusTocCon
 )]
 #[wire_transient(
     redundancy_position,
+    values = TransitionPosition,
     doc = "1-bit position of the 5 ms redundant CELT frame (1 = beginning of frame, 0 = end of frame).",
     syntax = "4.5",
     semantics = "4.5"
 )]
 #[wire_transient(
     redundancy_size_minus_2,
+    domain = Numeric,
     unit = "bytes",
     doc = "Hybrid-mode uniform uint(256) coding the redundant CELT payload length minus 2 bytes.",
     note = "Actual redundant CELT size is redundancy_size_minus_2 + 2 (2..=257 bytes); must not overlap the decoded SILK frame.",
@@ -51,9 +54,14 @@ use crate::toc::{OpusBandwidth, OpusFrameDuration, OpusMode, OpusToc, OpusTocCon
 )]
 struct Switch;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(table = "opus.redundancy_position", spec = media_standards::RFC6716, clause = "4.5")]
 pub enum TransitionPosition {
+    /// Redundant CELT audio covers the first 5 ms.
+    #[inspect(value = 1)]
     Beginning,
+    /// Redundant CELT audio covers the last 5 ms.
+    #[inspect(value = 0)]
     End,
 }
 

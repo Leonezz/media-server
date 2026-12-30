@@ -16,17 +16,20 @@ use crate::Ac3Error;
 )]
 #[wire_transient(
     auxbits,
+    domain = Contextual,
     hex,
     semantics = "4.4.4.1",
-    doc = "Bits between the coded audio blocks and the auxiliary length or presence flag."
+    doc = "Meaning depends on the enclosing scope: user data in user_data, fill or unexpanded coded blocks in the preceding span."
 )]
 #[wire_transient(
     auxdatal,
+    domain = Numeric,
     semantics = "4.4.4.2",
     doc = "Number of user auxiliary data bits immediately preceding this length."
 )]
 #[wire_transient(
     auxdatae,
+    domain = Flag,
     semantics = "4.4.4.3",
     doc = "Indicates that the preceding fourteen bits give the auxiliary data length."
 )]

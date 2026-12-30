@@ -23,34 +23,41 @@ use crate::{Ac3Error, Eac3Feature, config::DecoderConfig};
 #[wire_scope(switch, doc = "Per-full-bandwidth-channel block switch flag entry.")]
 #[wire_transient(
     blksw,
+    domain = Flag,
     doc = "Block switch flag selecting a 256-sample short MDCT transform (1) instead of the 512-sample long transform (0)."
 )]
 #[wire_scope(noise, doc = "Per-full-bandwidth-channel dither flag entry.")]
 #[wire_transient(
     dithflag,
+    domain = Flag,
     doc = "Dither flag enabling pseudo-random noise substitution for zero-bit-allocated (bap == 0) mantissas.",
     semantics = "6.3.4"
 )]
 #[wire_transient(
     dynrnge,
+    domain = Flag,
     doc = "Dynamic range gain word exists flag for programme 1 (all channels except secondary dual mono)."
 )]
 #[wire_transient(
     dynrng,
+    domain = Numeric,
     doc = "Eight-bit line-mode dynamic range gain word (3-bit signed exponent in 6 dB steps, 5-bit mantissa; 0 implies unity gain).",
     semantics = "6.7.2.2"
 )]
 #[wire_transient(
     dynrng2e,
+    domain = Flag,
     doc = "Dynamic range gain word exists flag for programme 2, present only in 1+1 dual mono mode (acmod == 0)."
 )]
 #[wire_transient(
     dynrng2,
+    domain = Numeric,
     doc = "Eight-bit line-mode dynamic range gain word for programme 2 in 1+1 dual mono mode.",
     semantics = "6.7.2.2"
 )]
 #[wire_transient(
     spxstre,
+    domain = Flag,
     direct_only,
     syntax = "Annex E.1.2.4",
     semantics = "Annex E.1.3.3.1",
@@ -58,6 +65,7 @@ use crate::{Ac3Error, Eac3Feature, config::DecoderConfig};
 )]
 #[wire_transient(
     spxinu,
+    domain = Flag,
     direct_only,
     syntax = "Annex E.1.2.4",
     semantics = "Annex E.1.3.3.2",
@@ -70,7 +78,8 @@ use crate::{Ac3Error, Eac3Feature, config::DecoderConfig};
 )]
 #[wire_transient(
     rematstr,
-    doc = "Rematrixing strategy flag present in 2/0 stereo mode (acmod == 2); required in block 0.",
+    domain = Flag,
+    doc = "In stereo, set to read new rematrix flags, clear to reuse the preceding block.",
     constraint = "4.4.3",
     note = "Must be 1 in audblk[0] when acmod == 2."
 )]
@@ -81,6 +90,7 @@ use crate::{Ac3Error, Eac3Feature, config::DecoderConfig};
 )]
 #[wire_transient(
     rematflg,
+    domain = Flag,
     doc = "Rematrixing flag enabling mid/side sum-and-difference decoding for this frequency band."
 )]
 #[wire_scope(
@@ -95,18 +105,23 @@ use crate::{Ac3Error, Eac3Feature, config::DecoderConfig};
 )]
 #[wire_transient(
     skiple,
-    doc = "Skip length exists flag indicating presence of a byte-aligned skip field."
+    domain = Flag,
+    doc = "When set, a length and that many skip octets precede the mantissas."
 )]
 #[wire_transient(
     skipl,
+    domain = Numeric,
     unit = "bytes",
     doc = "Nine-bit length of the skip field in bytes (0..=511 bytes)."
 )]
 #[wire_scope(skip, doc = "Indexed byte container for skip field octets.")]
 #[wire_transient(
     skipfld,
+    domain = Opaque,
     hex,
-    doc = "Single ignored byte within the audio block skip field."
+    semantics = "4.4.3.60",
+    informative = "Annex H.1",
+    doc = "Octet ignored by the audio decoder. The skip field may contain an EMDF metadata container."
 )]
 #[wire_scope(
     mantissas,

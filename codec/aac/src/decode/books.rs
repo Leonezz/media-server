@@ -42,6 +42,65 @@ impl Book {
     }
 }
 
+/// Book 0 starts with the one-bit code 0. Every longer code begins with
+/// a one, so a complete numeric codeword uniquely identifies its symbol.
+/// Reconstruct the canonical codes from the same histogram and permutation
+/// used by Book::lookup, in ascending order for ValueTable::lookup.
+pub(super) struct ScalefactorCodebook;
+
+impl wire_codec::InspectValues for ScalefactorCodebook {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
+
+        const fn entries(book: &Book) -> [ValueInfo; 121] {
+            // Labels in symbol order. The bitstream order is book.indices.
+            const DELTAS: [&str; 121] = [
+                "-60", "-59", "-58", "-57", "-56", "-55", "-54", "-53", "-52", "-51", "-50", "-49",
+                "-48", "-47", "-46", "-45", "-44", "-43", "-42", "-41", "-40", "-39", "-38", "-37",
+                "-36", "-35", "-34", "-33", "-32", "-31", "-30", "-29", "-28", "-27", "-26", "-25",
+                "-24", "-23", "-22", "-21", "-20", "-19", "-18", "-17", "-16", "-15", "-14", "-13",
+                "-12", "-11", "-10", "-9", "-8", "-7", "-6", "-5", "-4", "-3", "-2", "-1", "0",
+                "+1", "+2", "+3", "+4", "+5", "+6", "+7", "+8", "+9", "+10", "+11", "+12", "+13",
+                "+14", "+15", "+16", "+17", "+18", "+19", "+20", "+21", "+22", "+23", "+24", "+25",
+                "+26", "+27", "+28", "+29", "+30", "+31", "+32", "+33", "+34", "+35", "+36", "+37",
+                "+38", "+39", "+40", "+41", "+42", "+43", "+44", "+45", "+46", "+47", "+48", "+49",
+                "+50", "+51", "+52", "+53", "+54", "+55", "+56", "+57", "+58", "+59", "+60",
+            ];
+            assert!(book.indices.len() == DELTAS.len() && book.counts[0] == 1);
+            let mut rows = [ValueInfo {
+                key: ValueKey::Exact(0),
+                label: "",
+                summary: Some("Signed scalefactor Huffman symbol (index minus 60)."),
+                status: ValueStatus::Assigned,
+                refs: &[],
+            }; DELTAS.len()];
+            let (mut code, mut index, mut length) = (0, 0, 0);
+            while length < book.counts.len() {
+                code <<= 1;
+                let end = index + book.counts[length] as usize;
+                while index < end {
+                    rows[index].key = ValueKey::Exact(code);
+                    rows[index].label = DELTAS[book.indices[index] as usize];
+                    code += 1;
+                    index += 1;
+                }
+                length += 1;
+            }
+            rows
+        }
+
+        static TABLE: ValueTable = ValueTable::new(
+            "aac.scalefactor_codeword",
+            &[
+                media_standards::ISO_14496_3_2019.reference(RefRole::ValueTable, Some("4.6.3.3")),
+                media_standards::ISO_13818_7_2004.reference(RefRole::ValueTable, Some("Table A.1")),
+            ],
+            &entries(&BOOKS[0]),
+        );
+        &TABLE
+    };
+}
+
 #[rustfmt::skip]
 pub(super) static BOOKS: [Book; 12] = [
     // Differential scalefactors

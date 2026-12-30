@@ -12,6 +12,90 @@ use super::{
 };
 use crate::{Ac3Error, config::DecoderConfig};
 
+// Tables 6.6 through 6.11 supply fixed-point decoder parameters. The last
+// floor entry is a signed 16-bit value (0xf800).
+macro_rules! parameter_table {
+    ($kind:ident, $id:literal, $clause:literal, $array:ident, $summary:literal, [$($value:expr),+]) => {
+        crate::config::indexed_codes! {
+            $kind, $id, $clause, $array: [i16; [$($value),+].len()],
+            [$(($value, stringify!($value), $summary)),+]
+        }
+    };
+}
+
+parameter_table!(
+    SlowDecay,
+    "ac3.sdcycod",
+    "Table 6.6",
+    SLOW_DECAY,
+    "Slow decay per masking band.",
+    [15, 17, 19, 21]
+);
+parameter_table!(
+    FastDecay,
+    "ac3.fdcycod",
+    "Table 6.7",
+    FAST_DECAY,
+    "Fast decay per masking band.",
+    [63, 83, 103, 123]
+);
+parameter_table!(
+    SlowGain,
+    "ac3.sgaincod",
+    "Table 6.8",
+    SLOW_GAIN,
+    "Slow excitation gain.",
+    [0x540, 0x4d8, 0x478, 0x410]
+);
+parameter_table!(
+    DbPerBit,
+    "ac3.dbpbcod",
+    "Table 6.9",
+    DB_PER_BIT,
+    "Masking curve knee.",
+    [0, 0x700, 0x900, 0xb00]
+);
+parameter_table!(
+    Floor,
+    "ac3.floorcod",
+    "Table 6.10",
+    FLOOR,
+    "Signed masking floor.",
+    [0x2f0, 0x2b0, 0x270, 0x230, 0x1f0, 0x170, 0xf0, -0x800]
+);
+parameter_table!(
+    FastGain,
+    "ac3.fgaincod",
+    "Table 6.11",
+    FAST_GAIN,
+    "Fast excitation gain.",
+    [0x080, 0x100, 0x180, 0x200, 0x280, 0x300, 0x380, 0x400]
+);
+
+wire_codec::value_table! {
+    DeltaMode, "ac3.deltbae", media_standards::ETSI_TS_102_366_V141, "Table 4.11",
+    [
+        (Exact(0), Assigned, "Reuse", "Keep the previous delta allocation."),
+        (Exact(1), Assigned, "New", "Read a new list of delta segments."),
+        (Exact(2), Assigned, "None", "Clear the delta allocation."),
+        (Exact(3), Reserved, "Reserved", "No delta allocation mode is assigned."),
+    ]
+}
+
+crate::config::indexed_codes! {
+    AllocationDelta, "ac3.deltba", "Table 4.12", DELTA_STEPS: [i16; 8],
+    [
+        (-4, "-24 dB", "Lower the masking curve by four steps."),
+        (-3, "-18 dB", "Lower the masking curve by three steps."),
+        (-2, "-12 dB", "Lower the masking curve by two steps."),
+        (-1, "-6 dB", "Lower the masking curve by one step."),
+        (1, "+6 dB", "Raise the masking curve by one step."),
+        (2, "+12 dB", "Raise the masking curve by two steps."),
+        (3, "+18 dB", "Raise the masking curve by three steps."),
+        (4, "+24 dB", "Raise the masking curve by four steps."),
+    ]
+}
+
 /// AC-3 audio block parametric bit allocation parameters, SNR offsets, coupling leak values, and delta bit allocation segments.
 #[derive(WireSchema)]
 #[wire(
@@ -23,43 +107,51 @@ use crate::{Ac3Error, config::DecoderConfig};
 )]
 #[wire_transient(
     baie,
+    domain = Flag,
     doc = "Bit allocation information exists flag; required in block 0.",
     constraint = "4.4.3",
     note = "Must be 1 in audblk[0]."
 )]
 #[wire_transient(
     sdcycod,
-    doc = "Two-bit slow decay code indexing slowdec [15, 17, 19, 21].",
+    values = SlowDecay,
+    doc = "Selects the slow decay of the masking function.",
     table = "Table 6.6"
 )]
 #[wire_transient(
     fdcycod,
-    doc = "Two-bit fast decay code indexing fastdec [63, 83, 103, 123].",
+    values = FastDecay,
+    doc = "Selects the fast decay of the masking function.",
     table = "Table 6.7"
 )]
 #[wire_transient(
     sgaincod,
-    doc = "Two-bit slow gain code indexing slowgain [0x540, 0x4d8, 0x478, 0x410].",
+    values = SlowGain,
+    doc = "Selects the gain used for slow excitation.",
     table = "Table 6.8"
 )]
 #[wire_transient(
     dbpbcod,
-    doc = "Two-bit dB-per-bit knee code indexing dbpbtab [0, 0x700, 0x900, 0xb00].",
+    values = DbPerBit,
+    doc = "Selects the knee of the masking curve.",
     table = "Table 6.9"
 )]
 #[wire_transient(
     floorcod,
-    doc = "Three-bit masking floor code indexing floortab (codes 0..=6 positive, code 7 = -0x800).",
+    values = Floor,
+    doc = "Selects the signed floor used in masking and bit allocation.",
     table = "Table 6.10"
 )]
 #[wire_transient(
     snroffste,
+    domain = Flag,
     doc = "SNR offset exists flag; required in block 0.",
     constraint = "4.4.3",
     note = "Must be 1 in audblk[0]."
 )]
 #[wire_transient(
     blkfsnroffst,
+    domain = Numeric,
     direct_only,
     syntax = "Annex E.1.2.4",
     semantics = "Annex E.1.3.3.23",
@@ -67,6 +159,7 @@ use crate::{Ac3Error, config::DecoderConfig};
 )]
 #[wire_transient(
     fgaincode,
+    domain = Flag,
     direct_only,
     syntax = "Annex E.1.2.4",
     semantics = "Annex E.1.3.3.24",
@@ -80,6 +173,7 @@ use crate::{Ac3Error, config::DecoderConfig};
 )]
 #[wire_transient(
     convsnroffste,
+    domain = Flag,
     direct_only,
     syntax = "Annex E.1.2.4",
     semantics = "Annex E.1.3.3.25",
@@ -87,6 +181,7 @@ use crate::{Ac3Error, config::DecoderConfig};
 )]
 #[wire_transient(
     convsnroffst,
+    domain = Numeric,
     direct_only,
     syntax = "Annex E.1.2.4",
     semantics = "Annex E.1.3.3.26",
@@ -94,16 +189,19 @@ use crate::{Ac3Error, config::DecoderConfig};
 )]
 #[wire_transient(
     csnroffst,
+    domain = Numeric,
     doc = "Six-bit coarse SNR offset shared across all channels; combined offset is (csnroffst - 15) * 64 + fine * 4 in 3/64 dB units, and all-zero coarse and fine forces zero BAPs.",
     semantics = "6.2"
 )]
 #[wire_transient(
     cplfsnroffst,
+    domain = Numeric,
     doc = "Four-bit coupling channel fine SNR offset in 3/16 dB steps.",
     semantics = "6.2"
 )]
 #[wire_transient(
     cplfgaincod,
+    values = FastGain,
     doc = "Three-bit coupling channel fast gain code setting gain = 128 * (1 + code).",
     semantics = "6.2"
 )]
@@ -113,43 +211,51 @@ use crate::{Ac3Error, config::DecoderConfig};
 )]
 #[wire_transient(
     fsnroffst,
+    domain = Numeric,
     doc = "Four-bit full-bandwidth channel fine SNR offset in 3/16 dB steps.",
     semantics = "6.2"
 )]
 #[wire_transient(
     fgaincod,
+    values = FastGain,
     doc = "Three-bit full-bandwidth channel fast gain code setting gain = 128 * (1 + code).",
     semantics = "6.2"
 )]
 #[wire_transient(
     lfefsnroffst,
+    domain = Numeric,
     doc = "Four-bit LFE channel fine SNR offset in 3/16 dB steps.",
     semantics = "6.2"
 )]
 #[wire_transient(
     lfefgaincod,
+    values = FastGain,
     doc = "Three-bit LFE channel fast gain code setting gain = 128 * (1 + code).",
     semantics = "6.2"
 )]
 #[wire_transient(
     cplleake,
+    domain = Flag,
     doc = "Coupling leak initialization exists flag; required when coupling newly activates.",
     constraint = "4.4.3",
     note = "Must be 1 in the first block where coupling becomes active."
 )]
 #[wire_transient(
     cplfleak,
+    domain = Numeric,
     doc = "Three-bit coupling fast leak initialization setting fast_leak = 768 + 256 * cplfleak.",
     semantics = "6.2"
 )]
 #[wire_transient(
     cplsleak,
+    domain = Numeric,
     doc = "Three-bit coupling slow leak initialization setting slow_leak = 768 + 256 * cplsleak.",
     semantics = "6.2"
 )]
-#[wire_transient(deltbaie, doc = "Delta bit allocation information exists flag.")]
+#[wire_transient(deltbaie, domain = Flag, doc = "Delta bit allocation information exists flag.")]
 #[wire_transient(
     cpldeltbae,
+    values = DeltaMode,
     doc = "Two-bit coupling delta bit allocation mode (0 = reuse, 1 = new segments follow, 2 = clear, 3 = reserved).",
     constraint = "4.4.3",
     note = "Value 3 is reserved; 0 (reuse) is invalid when coupling newly activates."
@@ -160,6 +266,7 @@ use crate::{Ac3Error, config::DecoderConfig};
 )]
 #[wire_transient(
     deltbae,
+    values = DeltaMode,
     doc = "Two-bit channel delta bit allocation mode (0 = reuse, 1 = new segments follow, 2 = clear, 3 = reserved).",
     constraint = "4.4.3",
     note = "Value 3 is reserved; 0 (reuse) is invalid in block 0."
@@ -178,10 +285,12 @@ use crate::{Ac3Error, config::DecoderConfig};
 )]
 #[wire_transient(
     cpldeltnseg,
+    domain = Numeric,
     doc = "Three-bit coupling delta segment count minus one (1..=8 segments follow)."
 )]
 #[wire_transient(
     cpldeltoffst,
+    domain = Numeric,
     doc = "Five-bit coupling delta band offset relative to the current band cursor starting at coupling's first allocation band.",
     semantics = "4.4.3.51",
     constraint = "4.4.3.51",
@@ -189,21 +298,25 @@ use crate::{Ac3Error, config::DecoderConfig};
 )]
 #[wire_transient(
     cpldeltlen,
+    domain = Numeric,
     doc = "Four-bit number of consecutive allocation bands receiving this coupling delta adjustment.",
     constraint = "4.4.3.51",
     note = "Segment end must not exceed 50 - band_for_bin(cpl.start)."
 )]
 #[wire_transient(
     cpldeltba,
-    doc = "Three-bit coupling delta bit allocation adjustment code (0..=3 map to -4..-1, 4..=7 map to +1..+4; scaled by 128 = 3 dB per step).",
+    values = AllocationDelta,
+    doc = "Three-bit coupling delta bit allocation adjustment code (0..=3 map to -4..-1, 4..=7 map to +1..+4; 128 internal units or 6 dB per step).",
     semantics = "6.2"
 )]
 #[wire_transient(
     deltnseg,
+    domain = Numeric,
     doc = "Three-bit channel delta segment count minus one (1..=8 segments follow)."
 )]
 #[wire_transient(
     deltoffst,
+    domain = Numeric,
     doc = "Five-bit channel delta band offset relative to the current band cursor.",
     semantics = "6.2",
     constraint = "6.2",
@@ -211,13 +324,15 @@ use crate::{Ac3Error, config::DecoderConfig};
 )]
 #[wire_transient(
     deltlen,
+    domain = Numeric,
     doc = "Four-bit number of consecutive allocation bands receiving this channel delta adjustment.",
     constraint = "6.2",
     note = "Segment end must not exceed 50 allocation bands."
 )]
 #[wire_transient(
     deltba,
-    doc = "Three-bit channel delta bit allocation adjustment code (0..=3 map to -4..-1, 4..=7 map to +1..+4; scaled by 128 = 3 dB per step).",
+    values = AllocationDelta,
+    doc = "Three-bit channel delta bit allocation adjustment code (0..=3 map to -4..-1, 4..=7 map to +1..+4; 128 internal units or 6 dB per step).",
     semantics = "6.2"
 )]
 struct Syntax;
@@ -311,12 +426,11 @@ impl Allocation {
 
     fn set_parameters(&mut self, codes: [u8; 5]) {
         // Tables 6.6–6.10. The last floor code is signed.
-        self.slow_decay = [15, 17, 19, 21][usize::from(codes[0])];
-        self.fast_decay = [63, 83, 103, 123][usize::from(codes[1])];
-        self.slow_gain = [0x540, 0x4d8, 0x478, 0x410][usize::from(codes[2])];
-        self.knee = [0, 0x700, 0x900, 0xb00][usize::from(codes[3])];
-        self.floor =
-            [0x2f0, 0x2b0, 0x270, 0x230, 0x1f0, 0x170, 0xf0, -0x800][usize::from(codes[4])];
+        self.slow_decay = SLOW_DECAY[usize::from(codes[0])];
+        self.fast_decay = FAST_DECAY[usize::from(codes[1])];
+        self.slow_gain = SLOW_GAIN[usize::from(codes[2])];
+        self.knee = DB_PER_BIT[usize::from(codes[3])];
+        self.floor = FLOOR[usize::from(codes[4])];
     }
 
     fn read_enhanced(
@@ -397,7 +511,7 @@ impl Allocation {
             });
         }
 
-        let gain = 128 * (1 + i16::from(spectrum.fast_gain_code));
+        let gain = FAST_GAIN[usize::from(spectrum.fast_gain_code)];
         let mut fast = self.fast_leak;
         let mut slow = self.slow_leak;
         let mut low = 0;
@@ -525,8 +639,8 @@ fn segments(
                     Ok(end as u8)
                 }
             })?;
-            let code = i16::from(b.u8_bits(delta, 3)?);
-            let adjustment = if code < 4 { code - 4 } else { code - 3 };
+            let code = b.u8_bits(delta, 3)?;
+            let adjustment = DELTA_STEPS[usize::from(code)];
             spectrum.delta[band..usize::from(end)].fill(adjustment * 128);
             band = usize::from(end);
             Ok::<_, Ac3Error>(())

@@ -9,7 +9,7 @@ use wire_codec::{
 use crate::{
     errors::{AACCodecError, AACCodecResult},
     mpeg4_configuration::audio_specific_config::{
-        AudioSpecificConfig, indexed_channels,
+        AdtsChannelConfiguration, AudioSpecificConfig, indexed_channels,
         sampling_frequency_index::{
             KnownFrequencyIndex, SamplingFrequency, SamplingFrequencyIndex,
         },
@@ -17,6 +17,14 @@ use crate::{
     mpeg4_configuration::program_config_element::ProgramConfigElement,
     raw_data_block::RawDataBlockPrefix,
 };
+
+wire_codec::value_table! {
+    AdtsMpegId, "aac.adts.id", media_standards::ISO_14496_3_2019, "Annex 1.A.4.3",
+    [
+        (Exact(0), Assigned, "MPEG-4", "Interpret profile as the MPEG-4 audio object type minus one."),
+        (Exact(1), Assigned, "MPEG-2", "Interpret profile as the MPEG-2 AAC profile."),
+    ]
+}
 
 /// ADTS fixed and variable frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -33,6 +41,7 @@ use crate::{
 )]
 #[wire_transient(
     syncword,
+    domain = Fixed,
     hex,
     clause = "6.2.1",
     constraint = "6.2.1",
@@ -41,6 +50,7 @@ use crate::{
 )]
 #[wire_transient(
     layer,
+    domain = Fixed,
     clause = "6.2.1",
     constraint = "6.2.1",
     note = "Must be 0 for AAC.",
@@ -49,45 +59,61 @@ use crate::{
 pub struct AdtsHeader {
     /// MPEG identifier: 1 for MPEG-2 AAC, 0 for MPEG-4 AAC.
     #[wire(
+        values = AdtsMpegId,
         clause = "6.2.1",
         reference(spec = media_standards::ISO_14496_3_2019, role = semantics)
     )]
     pub id: bool,
     /// 1 when no 16-bit CRC error-check words follow the header or blocks, 0 when CRC protection is present.
-    #[wire(clause = "6.2.1")]
+    #[wire(domain = Flag, clause = "6.2.1")]
     pub protection_absent: bool,
-    /// MPEG-2 AAC profile (0=Main, 1=LC, 2=SSR) or MPEG-4 audioObjectType minus 1.
+    /// ID 1 selects MPEG-2 Main/LC/SSR (3 reserved). ID 0 selects MPEG-4 Main/LC/SSR/LTP.
     #[wire(
+        domain = Contextual,
         clause = "6.2.1",
-        reference(spec = media_standards::ISO_14496_3_2019, role = semantics)
+        reference(spec = media_standards::ISO_14496_3_2019, role = semantics),
+        reference(spec = media_standards::ISO_14496_3_2019, clause = "Table 1.A.11", role = table)
     )]
     pub profile: u8,
     /// 4-bit index into the AAC sampling frequency table; escape (15) and reserved (13..=14) are invalid in ADTS.
     #[wire(clause = "6.2.1", values = SamplingFrequencyIndex)]
     pub sampling_frequency_index: KnownFrequencyIndex,
-    /// 1-bit private flag reserved for application use and ignored by decoders.
-    #[wire(clause = "6.2.1")]
+    /// One private bit. Its interpretation is left to the application.
+    #[wire(domain = Contextual, clause = "6.2.1")]
     pub private_bit: bool,
-    /// 3-bit channel layout index (1..=7), or 0 when channels are defined by an in-band PCE.
+    /// Three-bit layout index. Zero leaves the layout to the program configuration or MPEG-2 implicit signalling.
     #[wire(
+        values = AdtsChannelConfiguration,
         clause = "6.2.1",
-        reference(spec = media_standards::ISO_14496_3_2019, clause = "1.6.3.5", role = semantics)
+        reference(spec = media_standards::ISO_14496_3_2019, clause = "1.6.3.5", role = semantics),
+        reference(spec = media_standards::ISO_14496_3_2019, clause = "Annex 1.A.4.3", role = semantics)
     )]
     pub channel_configuration: u8,
-    /// 1-bit flag indicating original (0) or copy (1), carrying no decoding semantics.
-    #[wire(clause = "6.2.1")]
+    /// Set for a copyright-protected stream. ISO/IEC 13818-7 defines original_copy by the MPEG Audio copyright bit.
+    #[wire(
+        domain = Flag,
+        clause = "6.2.1",
+        semantics = "8.1.1",
+        reference(spec = media_standards::ISO_11172_3_1993, clause = "2.4.2.3", role = semantics)
+    )]
     pub original_copy: bool,
-    /// 1-bit home-use flag carrying no decoding semantics.
-    #[wire(clause = "6.2.1")]
+    /// Set for an original and clear for a copy, as specified by the MPEG Audio original/copy bit.
+    #[wire(
+        domain = Flag,
+        clause = "6.2.1",
+        semantics = "8.1.1",
+        reference(spec = media_standards::ISO_11172_3_1993, clause = "2.4.2.3", role = semantics)
+    )]
     pub home: bool,
-    /// Next serial bit of the 72-bit copyright identification message.
-    #[wire(clause = "6.2.2")]
+    /// Serial bit of the 72-bit copyright identifier. Its position depends on copyright_identification_start and the frame sequence.
+    #[wire(domain = Contextual, clause = "6.2.2")]
     pub copyright_identification_bit: bool,
     /// 1 when copyright_identification_bit is the first bit of a new copyright identification message.
-    #[wire(clause = "6.2.2")]
+    #[wire(domain = Flag, clause = "6.2.2")]
     pub copyright_identification_start: bool,
     /// 13-bit total ADTS frame length in bytes.
     #[wire(
+        domain = Numeric,
         unit = "bytes",
         clause = "6.2.2",
         constraint = "6.2.2",
@@ -95,10 +121,11 @@ pub struct AdtsHeader {
     )]
     pub aac_frame_length: usize,
     /// 11-bit decoder bit-reservoir fullness in units of 32 bits per channel.
-    #[wire(clause = "6.2.2", note = "0x7FF indicates a variable-bitrate stream.")]
+    #[wire(domain = Numeric, clause = "6.2.2", note = "0x7FF indicates a variable-bitrate stream.")]
     pub adts_buffer_fullness: u16,
     /// 2-bit count of raw_data_block() payloads in this frame minus 1.
     #[wire(
+        domain = Numeric,
         clause = "6.2.2",
         note = "Actual block count is value + 1 (1 to 4 blocks)."
     )]
@@ -419,9 +446,11 @@ impl WireEncode for AdtsHeader {
 )]
 pub struct AdtsFrame {
     /// Fixed and variable 7-byte ADTS header.
+    #[wire(domain = Structure)]
     pub header: AdtsHeader,
     /// 16-bit byte offset of each subsequent raw_data_block() relative to block 0.
     #[wire(
+        domain = Numeric,
         unit = "bytes",
         constraint = "6.2",
         note = "Cumulative byte offset from the start of block 0, including preceding block CRCs."
@@ -429,12 +458,14 @@ pub struct AdtsFrame {
     pub raw_data_block_position: [Option<u16>; 3],
     /// 16-bit ADTS error-check CRC word.
     #[wire(
+        domain = Bytes,
         hex,
         note = "16-bit CRC (generator 0x18005) protecting the ADTS header and, for single-block frames, the raw_data_block."
     )]
     pub crc_check: Option<u16>,
     /// 16-bit per-block CRC word from adts_raw_data_block_error_check().
     #[wire(
+        domain = Bytes,
         hex,
         note = "16-bit CRC (generator 0x18005) protecting the preceding raw_data_block() in a multi-block frame."
     )]
@@ -782,6 +813,59 @@ mod tests {
             assert_eq!(field.span.start.to_wire_bits(), 30);
             assert_eq!(field.span.effective_bits, 13);
         }
+    }
+
+    #[test]
+    fn mpeg_id_selects_the_profile_column_in_adts() {
+        for (second, version) in [(0xf1, "MPEG-4"), (0xf9, "MPEG-2")] {
+            let mut raw = SINGLE;
+            raw[1] = second;
+            raw[2] = 0xcc; // profile 3 is AAC LTP for MPEG-4 and reserved for MPEG-2.
+            let report = AdtsFrame::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap().header.profile, 3);
+            let id = report.tree.find_by_path("adts_fixed_header.id").unwrap();
+            assert_eq!(id.value_info().unwrap().label, version);
+            let profile = report
+                .tree
+                .find_by_path("adts_fixed_header.profile")
+                .unwrap();
+            assert_eq!(
+                profile.desc.semantics.domain,
+                Some(wire_codec::ValueDomain::Contextual)
+            );
+            assert!(profile.value_info().is_none());
+            assert!(
+                profile
+                    .semantics()
+                    .refs()
+                    .any(|r| r.clause == Some("Table 1.A.11"))
+            );
+        }
+    }
+
+    #[test]
+    fn adts_layout_codes_are_three_bits_and_a_short_read_has_no_layout() {
+        for (index, label, channels) in [
+            (0, "No header layout", None),
+            (2, "Stereo", Some(2)),
+            (7, "7.1 Front", Some(8)),
+        ] {
+            let mut raw = SINGLE;
+            raw[2] |= index >> 2;
+            raw[3] = (raw[3] & 0x3f) | (index << 6);
+            let report = AdtsFrame::inspect_slice(&raw);
+            assert_eq!(report.parsed.unwrap().header.channels(), channels);
+            let field = report.tree.find_by_path("channel_configuration").unwrap();
+            assert_eq!(field.span.start.to_wire_bits(), 23);
+            assert_eq!(field.span.wire_bits(), 3);
+            assert_eq!(field.value_info().unwrap().label, label);
+            assert!(field.desc.semantics.values.unwrap().lookup(8).is_none());
+        }
+        // The last bit of byte 2 is only the first of three layout bits.
+        let short = AdtsFrame::inspect_slice(&SINGLE[..3]);
+        let field = short.tree.find_by_path("channel_configuration").unwrap();
+        assert_eq!(field.status, NodeStatus::Truncated);
+        assert!(field.value_info().is_none());
     }
 
     #[test]

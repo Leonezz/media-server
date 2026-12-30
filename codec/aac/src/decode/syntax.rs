@@ -17,7 +17,7 @@ use super::{ChannelEvidence, DecodeError, Decoder, checksum::Checksum, sbr};
 use crate::{
     errors::AACCodecError,
     mpeg4_configuration::program_config_element::ProgramConfigElement,
-    raw_data_block::{LcConfig, RawDataBlockUnit},
+    raw_data_block::{ElementKind as Kind, LcConfig, RawDataBlockUnit},
 };
 use channel::WindowInfo;
 
@@ -127,67 +127,7 @@ impl Input<'_> {
     }
 }
 
-/// 3-bit syntactic element identifier (id_syn_ele) in raw_data_block().
-#[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
-#[inspect(
-    table = "aac.id_syn_ele",
-    spec = media_standards::ISO_14496_3_2019,
-    clause = "4.4.2.1"
-)]
-enum Kind {
-    /// Single channel element (ID_SCE).
-    #[inspect(value = 0, label = "SCE")]
-    Single,
-    /// Channel pair element (ID_CPE).
-    #[inspect(value = 1, label = "CPE")]
-    Pair,
-    /// Coupling channel element (ID_CCE).
-    #[inspect(value = 2, label = "CCE")]
-    Coupling,
-    /// Low-frequency enhancement channel element (ID_LFE).
-    #[inspect(value = 3, label = "LFE")]
-    LowFrequency,
-    /// Data stream element (ID_DSE).
-    #[inspect(value = 4, label = "DSE")]
-    Data,
-    /// Program config element (ID_PCE).
-    #[inspect(value = 5, label = "PCE")]
-    ProgramConfig,
-    /// Fill element (ID_FIL).
-    #[inspect(value = 6, label = "FIL")]
-    Fill,
-    /// Raw data block terminator (ID_END).
-    #[inspect(value = 7, label = "END")]
-    End,
-}
-
 use Kind::{LowFrequency, Pair, Single};
-
-impl Kind {
-    const ALL: [Self; 8] = [
-        Single,
-        Pair,
-        Self::Coupling,
-        LowFrequency,
-        Self::Data,
-        Self::ProgramConfig,
-        Self::Fill,
-        Self::End,
-    ];
-
-    fn name(self) -> &'static str {
-        match self {
-            Single => "SCE",
-            Pair => "CPE",
-            LowFrequency => "LFE",
-            Self::Coupling => "CCE",
-            Self::Data => "DSE",
-            Self::ProgramConfig => "PCE",
-            Self::Fill => "FIL",
-            Self::End => "END",
-        }
-    }
-}
 
 struct Element {
     kind: Kind,
@@ -249,19 +189,23 @@ struct Element {
 )]
 #[wire_transient(
     element_instance_tag,
+    domain = Identifier,
     doc = "4-bit tag uniquely identifying this element instance among elements of the same type in the block."
 )]
 #[wire_transient(
     common_window,
+    domain = Flag,
     doc = "1-bit CPE flag indicating both channels share one ics_info() and optional M/S stereo mask."
 )]
 #[wire_transient(
     byte_alignment,
+    domain = Reserved,
     binary,
     doc = "Zero-to-seven alignment bits padding raw_data_block() to an octet boundary after ID_END."
 )]
 #[wire_transient(
     trailing_data,
+    domain = Bytes,
     hex,
     constraint = "4.4.2.1",
     note = "An exact raw_data_block() must end after ID_END and byte_alignment.",

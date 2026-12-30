@@ -91,14 +91,32 @@ impl G722Config {
     }
 }
 
+wire_codec::value_table! {
+    HighBandInterval, "g722.ih", media_standards::G722_1988, "Table 21",
+    [
+        (Exact(0), Assigned, "Negative 2", "Negative high-band prediction error, outer quantizer interval."),
+        (Exact(1), Assigned, "Negative 1", "Negative high-band prediction error, inner quantizer interval."),
+        (Exact(2), Assigned, "Positive 2", "Nonnegative high-band prediction error, outer quantizer interval."),
+        (Exact(3), Assigned, "Positive 1", "Nonnegative high-band prediction error, inner quantizer interval."),
+    ]
+}
+
 /// One 8-bit ITU-T G.722 SB-ADPCM codeword.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "g722_codeword", spec = media_standards::G722_1988, syntax = "2")]
 #[wire_scope(fields, doc = "Packed 8-bit SB-ADPCM codeword bitfields.")]
 pub struct G722Codeword {
     /// Two-bit upper sub-band quantized codeword.
+    #[wire(values = HighBandInterval)]
     pub ih: u8,
-    /// Six-bit lower sub-band quantized codeword.
+    /// Low-band field. Modes 1, 2 and 3 use the top 6, 5 and 4 bits respectively for audio.
+    /// In the lower-rate modes the remaining low bits carry auxiliary data.
+    #[wire(
+        domain = Contextual,
+        reference(spec = media_standards::G722_1988, clause = "Table 18", role = table),
+        reference(spec = media_standards::G722_1988, clause = "Table 19", role = table),
+        reference(spec = media_standards::G722_1988, clause = "Table 17", role = table)
+    )]
     pub il: u8,
 }
 
@@ -146,6 +164,7 @@ impl WireEncode for G722Codeword {
 #[wire(name = "g722_frame", spec = media_standards::G722_1988, syntax = "2")]
 pub struct G722Frame {
     /// Sequence of encoded 8-bit G.722 SB-ADPCM codeword octets.
+    #[wire(domain = Bytes)]
     pub codewords: Bytes,
 }
 
@@ -190,6 +209,27 @@ mod tests {
     use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue};
 
     #[test]
+    fn high_band_intervals_are_fixed_while_low_band_precision_depends_on_mode() {
+        for (code, expected) in [
+            (0x00, "Negative 2"),
+            (0x40, "Negative 1"),
+            (0x80, "Positive 2"),
+            (0xc0, "Positive 1"),
+        ] {
+            let report = G722Codeword::inspect_slice(&[code | 0x3f]);
+            assert_eq!(report.parsed.unwrap().il, 0x3f);
+            let ih = report.tree.find_by_path("fields.ih").unwrap();
+            assert_eq!(ih.value_info().unwrap().label, expected);
+            let il = report.tree.find_by_path("fields.il").unwrap();
+            assert_eq!(
+                il.desc.semantics.domain,
+                Some(wire_codec::ValueDomain::Contextual)
+            );
+            assert!(il.value_info().is_none());
+        }
+    }
+
+    #[test]
     fn g722_rates_and_wire_inspect() {
         let cfg = G722Config::default();
         assert_eq!(cfg.sample_rate(), 16_000);
@@ -215,6 +255,13 @@ mod tests {
                 BitHit::Node(node.id)
             );
         }
+        let frame = G722Frame::inspect_slice(&[0x00, 0x40, 0x80, 0xc0]);
+        let bytes = frame.tree.find_by_path("codewords").unwrap();
+        assert_eq!(
+            bytes.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Bytes)
+        );
+        assert_eq!(bytes.span.byte_range(), 0..4);
         assert!(matches!(
             G722Frame::inspect_slice(&[]).parsed,
             Err(G722Error::EmptyPayload)

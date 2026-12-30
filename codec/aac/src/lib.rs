@@ -28,8 +28,14 @@ mod tests {
 
     #[test]
     fn core_channel_count_preserves_the_declared_configuration() {
+        use wire_codec::{SyntaxValue, ValueStatus, WireInspect};
+
         for (index, expected) in [
             (1, Some(1)),
+            (2, Some(2)),
+            (3, Some(3)),
+            (4, Some(4)),
+            (5, Some(5)),
             (6, Some(6)),
             (7, Some(8)),
             (8, None),
@@ -44,8 +50,299 @@ mod tests {
             let raw = [0x11, 0x80 | (index << 3)];
             let asc = AudioSpecificConfig::parse(&raw).unwrap();
             assert_eq!(asc.channel_configuration, index);
+            let report = AudioSpecificConfig::inspect_slice(&raw);
+            assert!(report.parsed.is_ok());
+            let field = report.tree.find_by_path("channel_configuration").unwrap();
+            assert_eq!(field.value, SyntaxValue::UInt(index.into()));
+            assert_eq!(field.span.start.to_wire_bits(), 9);
+            assert_eq!(field.span.wire_bits(), 4);
+            let info = field.value_info().unwrap();
+            let status = if expected.is_some() {
+                ValueStatus::Assigned
+            } else {
+                ValueStatus::Reserved
+            };
+            assert_eq!(info.status, status, "{index}");
+            match index {
+                7 => assert_eq!(info.label, "7.1 Front"),
+                12 => assert_eq!(info.label, "7.1 Back"),
+                13 => assert_eq!(info.label, "22.2"),
+                14 => assert_eq!(info.label, "7.1 Top"),
+                _ => {}
+            }
+            assert!(field.desc.semantics.values.unwrap().lookup(16).is_none());
             assert_eq!(asc.core_channels(), expected);
             assert_eq!(&asc.to_bytes().unwrap()[..], &raw[..]);
+        }
+    }
+
+    #[test]
+    fn channel_configuration_uses_the_same_layout_table_for_both_bsac_extensions() {
+        use wire_codec::{SyntaxValue, WireInspect};
+
+        for (raw, path, bit) in [
+            (
+                &[0x2b, 0x11, 0xd8, 0x80][..],
+                "extension_channel_configuration",
+                22,
+            ),
+            (
+                &[0x13, 0x10, 0x56, 0xf6, 0x10][..],
+                "sync_extension_22.extension_channel_configuration",
+                33,
+            ),
+        ] {
+            let report = AudioSpecificConfig::inspect_slice(raw);
+            assert!(report.parsed.is_ok());
+            let core = report.tree.find_by_path("channel_configuration").unwrap();
+            let extension = report.tree.find_by_path(path).unwrap();
+            assert_eq!(extension.span.start.to_wire_bits(), bit);
+            assert_eq!(extension.value, SyntaxValue::UInt(2));
+            assert_eq!(extension.value_info().unwrap().label, "Stereo");
+            assert!(std::ptr::eq(
+                core.desc.semantics.values.unwrap(),
+                extension.desc.semantics.values.unwrap()
+            ));
+        }
+    }
+
+    #[test]
+    fn program_config_matrix_index_selects_the_surround_coefficient() {
+        use wire_codec::{SyntaxValue, WireInspect};
+
+        // Front SCE and CPE, rear CPE, matrix present, pseudo-surround enabled.
+        for (index, coefficient) in [
+            (0, "1/sqrt(2)"),
+            (1, "1/2"),
+            (2, "1/(2 sqrt(2))"),
+            (3, "Zero"),
+        ] {
+            let raw = [
+                0x11,
+                0x80,
+                4,
+                0xc8,
+                4,
+                0,
+                0x48 | (index << 4),
+                0x21,
+                0x10,
+                0,
+            ];
+            let report = AudioSpecificConfig::inspect_slice(&raw);
+            let asc = report.parsed.unwrap();
+            assert_eq!(asc.core_channels(), Some(5));
+            assert_eq!(&asc.to_bytes().unwrap()[..], raw);
+            let field = report.tree.find_by_path("matrix_mixdown_idx").unwrap();
+            assert_eq!(field.span.start.to_wire_bits(), 50);
+            assert_eq!(field.value, SyntaxValue::UInt(index.into()));
+            assert_eq!(field.value_info().unwrap().label, coefficient);
+        }
+    }
+
+    #[test]
+    fn sync_words_identify_only_the_matching_extension_at_each_level() {
+        use wire_codec::WireInspect;
+
+        for (last, expected) in [(0x48, Some("Parametric stereo")), (0x49, None)] {
+            let raw = [0x13, 0x10, 0x56, 0xe5, 0x9d, last, 0];
+            let report = AudioSpecificConfig::inspect_slice(&raw);
+            let asc = report.parsed.unwrap();
+            let outer = report
+                .tree
+                .find_by_path("bits.sync_extension_type")
+                .unwrap();
+            let nested = report
+                .tree
+                .find_by_path("sync_extension_5.sync_extension_type")
+                .unwrap();
+            assert_eq!(outer.value_info().unwrap().label, "Extension configuration");
+            assert_eq!(nested.value_info().map(|v| v.label), expected);
+            assert_eq!(
+                asc.sync_extension_audio_object_type5
+                    .unwrap()
+                    .ps_present_flag,
+                expected.map(|_| false)
+            );
+        }
+    }
+
+    #[test]
+    fn error_protection_uses_the_class_codes_selected_by_the_ep_header() {
+        use wire_codec::{NodeStatus, SyntaxValue, WireInspect};
+
+        // ER AAC LC, 48 kHz stereo, epConfig 2. One 280-bit SRCPC class
+        // with per-class interleaving, rate index 8 and a 24-bit CRC.
+        let raw = [0x89, 0x90, 0x80, 0x62, 0x41, 0x05, 0x00, 0x8c, 0x22, 0x20];
+        let report = AudioSpecificConfig::inspect_slice(&raw);
+        for asc in [
+            AudioSpecificConfig::parse(&raw).unwrap(),
+            report.parsed.unwrap(),
+        ] {
+            assert_eq!(asc.to_bytes().unwrap().as_ref(), raw);
+        }
+        for (field, code, label) in [
+            ("fec_type", 0, "SRCPC"),
+            ("interleave_switch", 1, "Whole class"),
+            ("class_rate_5bits", 8, "SRCPC rate"),
+            ("class_crclen", 17, "24 bits"),
+        ] {
+            let path = format!("predefined_sets[0].class[0].{field}");
+            let node = report.tree.find_by_path(&path).unwrap();
+            assert_eq!(
+                node.desc.key,
+                format!("codec-aac/aac_ep_predefined_class@1.{field}")
+            );
+            assert_eq!(node.value, SyntaxValue::UInt(code));
+            assert_eq!(node.value_info().unwrap().label, label);
+        }
+        assert!(report.tree.find_by_path("class_rate_7bits").is_none());
+
+        let cut = &raw[..9];
+        let short = AudioSpecificConfig::inspect_slice(cut);
+        assert!(AudioSpecificConfig::parse(cut).is_err() && short.parsed.is_err());
+        let crc = short.tree.find_by_path("class_crclen").unwrap();
+        assert_eq!(crc.status, NodeStatus::Truncated);
+        assert!(crc.value_info().is_none());
+    }
+
+    #[test]
+    fn class_interleaving_depends_on_the_same_class_fec_type() {
+        use wire_codec::{BitHit, NodeStatus, SyntaxValue, ValueStatus, WireDecode, WireInspect};
+
+        // ER AAC LC, epConfig 2, one class. Only SRCPC has a termination bit.
+        for (class, fec, code, expected) in [
+            (0x0c, 1, 2, Some("Reserved")),
+            (0x14, 2, 2, Some("Reserved")),
+            (0x1c, 3, 2, None),
+            (0x0a, 1, 1, Some("Whole class")),
+            (0x16, 2, 3, Some("Concatenated")),
+            (0x06, 0, 2, Some("Intraclass")),
+        ] {
+            let mut raw = [0x89, 0x90, 0x80, 0x62, 0x41, class, 0x01, 0x18, 0x11, 0x10];
+            if fec == 0 {
+                raw[6..].copy_from_slice(&[0, 0x8c, 0x22, 0x20]);
+            }
+            let report = AudioSpecificConfig::inspect_slice(&raw);
+            for asc in [
+                AudioSpecificConfig::decode_exact(&raw[..]).unwrap(),
+                report.parsed.unwrap(),
+            ] {
+                assert_eq!(asc.to_bytes().unwrap().as_ref(), raw);
+            }
+            let node = report
+                .tree
+                .find_by_path("predefined_sets[0].class[0].interleave_switch")
+                .unwrap();
+            assert_eq!(
+                node.desc.key,
+                "codec-aac/aac_ep_predefined_class@1.interleave_switch"
+            );
+            assert_eq!(node.value, SyntaxValue::UInt(code));
+            assert_eq!(
+                node.span.start.to_wire_bits(),
+                if fec == 0 { 46 } else { 45 }
+            );
+            assert_eq!(node.span.wire_bits(), 2);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            assert_eq!(
+                node.value_info().map(|info| info.label),
+                expected,
+                "fec={fec}"
+            );
+            if matches!(fec, 1 | 2) && code == 2 {
+                assert_eq!(node.value_info().unwrap().status, ValueStatus::Reserved);
+            }
+        }
+        // Two adjacent classes carry the same switch, first SRCPC and then Reed-Solomon.
+        let mixed = [
+            0x89, 0x90, 0x80, 0x62, 0x42, 0x06, 0x00, 0x8c, 0x22, 0x21, 0x80, 0x23, 0x02, 0x22, 0,
+        ];
+        let report = AudioSpecificConfig::inspect_slice(&mixed);
+        assert_eq!(report.parsed.unwrap().to_bytes().unwrap().as_ref(), mixed);
+        for (index, bit, status) in [
+            (0, 46, ValueStatus::Assigned),
+            (1, 80, ValueStatus::Reserved),
+        ] {
+            let node = report
+                .tree
+                .find_by_path(&format!("class[{index}].interleave_switch"))
+                .unwrap();
+            assert_eq!(node.span.start.to_wire_bits(), bit);
+            assert_eq!(node.value, SyntaxValue::UInt(2));
+            assert_eq!(node.value_info().unwrap().status, status);
+        }
+
+        // With two concatenated frames the extra flag pushes the low switch bit past EOF.
+        let cut = [0x89, 0x90, 0x80, 0x62, 0x81, 0x03];
+        let short = AudioSpecificConfig::inspect_slice(&cut);
+        assert!(short.parsed.is_err() && AudioSpecificConfig::decode_exact(&cut[..]).is_err());
+        let node = short.tree.find_by_path("interleave_switch").unwrap();
+        assert_eq!(node.status, NodeStatus::Truncated);
+        assert_eq!(node.span.start.to_wire_bits(), 47);
+        assert_eq!(short.tree.diagnostics[0].node_id, node.id);
+        assert!(node.value_info().is_none());
+    }
+
+    #[test]
+    fn eld_configuration_round_trips_its_escaped_audio_object_type() {
+        use wire_codec::{SyntaxValue, WireInspect};
+
+        // AOT 31 + escape offset 7, 48 kHz stereo, no LD-SBR, no EP.
+        let raw = [0xf8, 0xe6, 0x40, 0x00];
+        let report = AudioSpecificConfig::inspect_slice(&raw);
+        for asc in [
+            AudioSpecificConfig::parse(&raw).unwrap(),
+            report.parsed.unwrap(),
+        ] {
+            assert_eq!(asc.audio_object_type, AudioObjectType::ERAACELD);
+            assert_eq!(asc.to_bytes().unwrap().as_ref(), raw);
+        }
+        let ext = report.tree.find_by_path("audio_object_type_ext").unwrap();
+        assert_eq!(
+            ext.desc.key,
+            "codec-aac/aac_audio_specific_config@1.audio_object_type_ext"
+        );
+        assert_eq!(ext.value, SyntaxValue::UInt(7));
+        assert_eq!(ext.value_info().unwrap().label, "ERAACELD");
+    }
+
+    #[test]
+    fn error_protection_codes_keep_reserved_and_unknown_values_distinct() {
+        use wire_codec::{NodeStatus, ValueStatus, WireInspect};
+
+        // ER AAC LC, epConfig 2, no predefined sets, interleaving off,
+        // one concatenated frame, then 5-bit header rate and CRC length.
+        for (rate, crc, rate_label, crc_label) in [
+            (0, 0, Some("8/8"), Some("No CRC")),
+            (24, 17, Some("SRCPC rate"), Some("24 bits")),
+            (25, 18, None, Some("32 bits")),
+            (31, 19, None, None),
+        ] {
+            let raw = [0x89, 0x90, 0x80, 0, 0x60 | rate, crc << 3];
+            let report = AudioSpecificConfig::inspect_slice(&raw);
+            assert_eq!(&report.parsed.unwrap().to_bytes().unwrap()[..], raw);
+            for (path, label) in [
+                ("ep_config.ep_config_val", Some("Application mapping")),
+                ("header_rate", rate_label),
+                ("header_crclen", crc_label),
+            ] {
+                let node = report.tree.find_by_path(path).unwrap();
+                assert_eq!(node.value_info().map(|v| v.label), label, "{path}");
+            }
+        }
+        for (flags, path) in [
+            (0x30, "interleave_type"),
+            (0, "number_of_concatenated_frame"),
+        ] {
+            let report = AudioSpecificConfig::inspect_slice(&[0x89, 0x90, 0x80, flags, 0]);
+            assert!(report.parsed.is_err());
+            let field = report.tree.find_by_path(path).unwrap();
+            assert_eq!(field.status, NodeStatus::Invalid);
+            assert_eq!(field.value_info().unwrap().status, ValueStatus::Reserved);
         }
     }
 
@@ -289,6 +586,16 @@ mod tests {
         // PCE inside GASpecificConfig cites §4.4.1.1 and resolves ObjectType table.
         let pce_report = AudioSpecificConfig::inspect_slice(&[0x11, 0x80, 4, 0xc4, 0, 0, 0, 0]);
         assert!(pce_report.parsed.is_ok());
+        assert_eq!(
+            pce_report
+                .tree
+                .find_by_path("channel_configuration")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "SpecificConfig"
+        );
         let pce_obj = pce_report
             .tree
             .find_by_path("program_config_element.object_type")

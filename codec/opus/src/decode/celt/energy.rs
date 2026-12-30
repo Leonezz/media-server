@@ -3,6 +3,15 @@
 
 use super::{BANDS, CeltSymbols, Geometry, RangeDecoder, Result, rate::Plan};
 
+decoder_table! {
+    SmallEnergy, "opus.celt.small_energy_index", "Appendix A", SMALL_ENERGY: [i32; 3],
+    [
+        (0, 0, "Keep the predicted coarse energy."),
+        (1, -1, "Decrease the prediction by one 6 dB step."),
+        (2, 1, "Increase the prediction by one 6 dB step."),
+    ]
+}
+
 pub(super) type Levels = [[f32; 2]; BANDS];
 
 // RFC 6716 Appendix A, coarse energy model. Rows are Bark bands, columns
@@ -109,7 +118,7 @@ pub(super) fn coarse(
                 }
                 2..=14 => {
                     rd.field(CeltSymbols::F.small_energy_index);
-                    [0, -1, 1][rd.icdf(&[2, 1, 0], 2)?]
+                    SMALL_ENERGY[rd.icdf(&[2, 1, 0], 2)?]
                 }
                 _ => {
                     rd.field(CeltSymbols::F.energy_residual);

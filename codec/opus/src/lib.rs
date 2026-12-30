@@ -559,6 +559,84 @@ mod tests {
     }
 
     #[test]
+    fn ogg_and_isobmff_share_mapping_codes_but_have_distinct_versions() {
+        use wire_codec::{NodeStatus, ValueDomain, ValueStatus};
+
+        // Two outputs, one mono stream. The second output is silent.
+        let raw = *b"OpusHead\x01\x02\x38\x01\x80\xbb\0\0\0\0\xff\x01\0\0\xff";
+        let ogg = OpusHead::inspect_slice(&raw);
+        let mp4 = OpusSpecificBox::inspect_slice(&[
+            0, 2, 1, 56, 0, 0, 0xbb, 0x80, 0, 0, 255, 1, 0, 0, 255,
+        ]);
+        assert_eq!(ogg.parsed.unwrap(), OpusHead::from(mp4.parsed.unwrap()));
+        let version = ogg.tree.find_by_path("version").unwrap();
+        assert_eq!(version.value_info().unwrap().label, "OpusHead v1");
+        assert_eq!(
+            mp4.tree
+                .find_by_path("version")
+                .unwrap()
+                .desc
+                .semantics
+                .domain,
+            Some(ValueDomain::Fixed)
+        );
+
+        let family = |tree: &wire_codec::SyntaxTree| {
+            let node = tree.find_by_path("mapping_family").unwrap();
+            assert_eq!(node.value_info().unwrap().label, "Discrete");
+            for (index, expected) in [(0, "Decoded channel"), (1, "Silence")] {
+                let entry = tree
+                    .find_by_path(&format!("channel_mapping.mapping_entry[{index}]"))
+                    .unwrap();
+                assert_eq!(entry.value_info().unwrap().label, expected);
+            }
+            node.desc.semantics.values.unwrap()
+        };
+        let table = family(&ogg.tree);
+        assert!(std::ptr::eq(table, family(&mp4.tree)));
+        for (code, expected) in [
+            (0, "Mono or stereo"),
+            (1, "Vorbis surround"),
+            (2, "Ambisonics"),
+            (3, "Projection Ambisonics"),
+            (4, "Reserved"),
+            (239, "Reserved"),
+            (240, "Experimental"),
+            (254, "Experimental"),
+            (255, "Discrete"),
+        ] {
+            assert_eq!(table.lookup(code).unwrap().label, expected);
+        }
+        assert!(table.lookup(256).is_none());
+
+        let mut experimental = raw;
+        experimental[18] = 254;
+        let report = OpusHead::inspect_slice(&experimental);
+        assert_eq!(
+            report.parsed.unwrap().encode_to_bytes().unwrap().as_ref(),
+            &experimental
+        );
+        let unknown = report.tree.find_by_path("mapping_family").unwrap();
+        assert_eq!(unknown.value_info().unwrap().status, ValueStatus::Reserved);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("channel_mapping.raw_mapping")
+                .unwrap()
+                .desc
+                .semantics
+                .domain,
+            Some(ValueDomain::Opaque)
+        );
+
+        let short = OpusHead::inspect_slice(&raw[..18]);
+        assert!(short.parsed.is_err());
+        let missing = short.tree.find_by_path("mapping_family").unwrap();
+        assert_eq!(missing.status, NodeStatus::Truncated);
+        assert!(missing.value_info().is_none());
+    }
+
+    #[test]
     fn opus_dops_packet_and_access_unit_semantics_cite_their_standards() {
         use crate::access_unit::OpusAccessUnit;
         use wire_codec::WireInspectWith;

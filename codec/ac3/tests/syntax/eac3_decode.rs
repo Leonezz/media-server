@@ -185,6 +185,27 @@ fn independent_and_converted_use_actual_block_count_and_all_snr_modes() {
 }
 
 #[test]
+fn six_block_strategy_and_allocation_codes_use_the_decoder_tables() {
+    let r = Decoder::new().inspect_eac3(Bytes::from(silent_frame(0, 3, 0)));
+    assert_eq!(r.parsed.unwrap().blocks.len(), 6);
+    for (path, expected) in [
+        ("bsi.numblkscod", "6 blocks"),
+        ("audfrm.frame_channel[0].frmchexpstr", "D15 R R R R R"),
+        ("audblk[0].bit_allocation.sdcycod", "19"),
+        ("audblk[0].bit_allocation.fdcycod", "83"),
+        ("audblk[0].bit_allocation.sgaincod", "0x4d8"),
+        ("audblk[0].bit_allocation.dbpbcod", "0x900"),
+        ("audblk[0].bit_allocation.floorcod", "-0x800"),
+    ] {
+        let node = r
+            .tree
+            .find_by_path(&format!("body.bits.{path}"))
+            .unwrap_or_else(|| panic!("{path}"));
+        assert_eq!(node.value_info().unwrap().label, expected, "{path}");
+    }
+}
+
+#[test]
 fn unsupported_tools_and_reserved_strategies_have_distinct_failures() {
     use codec_ac3::Eac3Feature;
     use wire_codec::{BitPos, NodeStatus};
@@ -201,6 +222,10 @@ fn unsupported_tools_and_reserved_strategies_have_distinct_failures() {
     let node = r.tree.find_by_path("body.bits.audfrm.snroffststr").unwrap();
     assert_eq!(node.status, NodeStatus::Invalid);
     assert_eq!(node.span.start, BitPos::from_total_bits(0, 56));
+    assert_eq!(
+        node.value_info().unwrap().status,
+        wire_codec::ValueStatus::Reserved
+    );
 
     for (kind, id, feature) in [
         (1, 0, Eac3Feature::DependentSubstream),

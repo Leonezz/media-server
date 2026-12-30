@@ -11,6 +11,38 @@ use crate::decode::{
     BandEvidence, ChannelEvidence, WindowSequence, WindowShape, bands::Bands, huffman,
 };
 
+wire_codec::value_table! {
+    MidSideMask, "aac.ms_mask_present", media_standards::ISO_14496_3_2019, "4.6.8",
+    [
+        (Exact(0), Assigned, "No mask", "No bands are marked for mid/side stereo."),
+        (Exact(1), Assigned, "Explicit mask", "Read one ms_used flag for each active band in each window group."),
+        (Exact(2), Assigned, "All bands", "All active bands have the mid/side flag set."),
+        (Exact(3), Reserved, "Reserved", "Reserved mid/side mask mode."),
+    ]
+}
+
+wire_codec::value_table! {
+    SectionCodebook, "aac.sect_cb", media_standards::ISO_14496_3_2019, "4.6.3",
+    [
+        (Exact(0), Assigned, "ZERO_HCB", "All spectral coefficients in this section are zero."),
+        (Exact(1), Assigned, "HCB 1", "Signed spectral quadruples from -1 to 1."),
+        (Exact(2), Assigned, "HCB 2", "Signed spectral quadruples from -1 to 1."),
+        (Exact(3), Assigned, "HCB 3", "Unsigned spectral quadruples up to 2, followed by sign bits."),
+        (Exact(4), Assigned, "HCB 4", "Unsigned spectral quadruples up to 2, followed by sign bits."),
+        (Exact(5), Assigned, "HCB 5", "Signed spectral pairs from -4 to 4."),
+        (Exact(6), Assigned, "HCB 6", "Signed spectral pairs from -4 to 4."),
+        (Exact(7), Assigned, "HCB 7", "Unsigned spectral pairs up to 7, followed by sign bits."),
+        (Exact(8), Assigned, "HCB 8", "Unsigned spectral pairs up to 7, followed by sign bits."),
+        (Exact(9), Assigned, "HCB 9", "Unsigned spectral pairs up to 12, followed by sign bits."),
+        (Exact(10), Assigned, "HCB 10", "Unsigned spectral pairs up to 12, followed by sign bits."),
+        (Exact(11), Assigned, "HCB 11", "Unsigned spectral pairs with sign bits and escapes for magnitudes of 16 or more."),
+        (Exact(12), Reserved, "Reserved", "Reserved section codebook."),
+        (Exact(13), Assigned, "NOISE_HCB", "Perceptual noise substitution with a coded noise energy."),
+        (Exact(14), Assigned, "INTENSITY_HCB2", "Intensity stereo with inverted phase before the mid/side mask is applied."),
+        (Exact(15), Assigned, "INTENSITY_HCB", "Intensity stereo with matching phase before the mid/side mask is applied."),
+    ]
+}
+
 /// Syntax elements of individual_channel_stream(), ics_info(), section_data(), scale_factor_data(), and spectral_data().
 #[derive(WireSchema)]
 #[wire(
@@ -25,6 +57,7 @@ use crate::decode::{
 )]
 #[wire_transient(
     ics_reserved_bit,
+    domain = Reserved,
     constraint = "4.5.2",
     note = "Must be 0.",
     doc = "1-bit reserved flag at the start of ics_info()."
@@ -41,24 +74,28 @@ use crate::decode::{
 )]
 #[wire_transient(
     max_sfb,
+    domain = Numeric,
     constraint = "4.5.2",
     note = "4 bits for EIGHT_SHORT, 6 bits otherwise; must not exceed the band table count.",
     doc = "Number of active scalefactor bands coded in each window group."
 )]
 #[wire_transient(
     scale_factor_grouping,
+    domain = Bitmask,
     binary,
     clause = "4.5.2.3",
     doc = "7-bit mask for EIGHT_SHORT grouping consecutive short windows into shared-scalefactor groups (1 merges with prior window)."
 )]
 #[wire_transient(
     predictor_data_present,
+    domain = Flag,
     constraint = "4.5.2",
     note = "Must be 0 for AAC-LC.",
     doc = "1-bit flag indicating frequency-domain prediction data follows in non-LC profiles."
 )]
 #[wire_transient(
     ms_mask_present,
+    values = MidSideMask,
     clause = "4.6.8",
     constraint = "4.6.8",
     note = "0=none, 1=per-band mask follows, 2=all bands use M/S, 3=reserved.",
@@ -71,11 +108,13 @@ use crate::decode::{
 )]
 #[wire_transient(
     ms_used,
+    domain = Flag,
     clause = "4.6.8",
     doc = "1-bit flag enabling Mid/Side stereo decoding for this (group, sfb) band."
 )]
 #[wire_transient(
     global_gain,
+    domain = Numeric,
     doc = "8-bit initial scalefactor baseline (also initializes PNS noise energy at global_gain - 90)."
 )]
 #[wire_scope(
@@ -94,6 +133,7 @@ use crate::decode::{
 )]
 #[wire_transient(
     sect_cb,
+    values = SectionCodebook,
     clause = "4.6.3",
     constraint = "4.6.3",
     note = "0=ZERO, 1..=11=spectral books, 12=reserved, 13=NOISE (PNS), 14..=15=INTENSITY (right common-window CPE only).",
@@ -106,6 +146,7 @@ use crate::decode::{
 )]
 #[wire_transient(
     sect_len_incr,
+    domain = Numeric,
     clause = "4.6.3",
     unit = "bands",
     note = "3 bits for EIGHT_SHORT (escape 7), 5 bits otherwise (escape 31); summed until a non-escape chunk.",
@@ -113,12 +154,14 @@ use crate::decode::{
 )]
 #[wire_computed(
     sect_start,
+    domain = Numeric,
     clause = "4.6.3",
     unit = "bands",
     doc = "Starting scalefactor band index of this section, equal to the previous section's sect_end (0 for the first section in a group)."
 )]
 #[wire_computed(
     sect_end,
+    domain = Numeric,
     clause = "4.6.3",
     unit = "bands",
     doc = "Exclusive ending scalefactor band index of this section, computed as sect_start plus the sum of its sect_len_incr values."
@@ -131,44 +174,52 @@ use crate::decode::{
 #[wire_scope(sfb, doc = "One scalefactor band within a window group.")]
 #[wire_transient(
     hcod_sf,
+    values = crate::decode::books::ScalefactorCodebook,
     binary,
     clause = "4.6.3",
     doc = "Huffman codeword from codebook 0 encoding a signed scalefactor delta (symbol index minus 60)."
 )]
 #[wire_transient(
     hcod_is_position,
+    values = crate::decode::books::ScalefactorCodebook,
     binary,
     clause = "4.6.8",
     doc = "Huffman codeword from codebook 0 encoding a signed intensity stereo position delta (symbol index minus 60)."
 )]
 #[wire_transient(
     dpcm_noise_nrg,
+    domain = Numeric,
     clause = "4.6.13",
     doc = "9-bit signed initial PNS noise energy offset (raw value minus 256) added to global_gain - 90 for the first noise band."
 )]
 #[wire_transient(
     hcod_noise_nrg,
+    values = crate::decode::books::ScalefactorCodebook,
     binary,
     clause = "4.6.13",
     doc = "Huffman codeword from codebook 0 encoding a signed PNS noise energy delta (symbol index minus 60) for subsequent noise bands."
 )]
 #[wire_computed(
     scalefactor,
+    domain = Numeric,
     clause = "4.6.3",
     doc = "Reconstructed band scalefactor initialized from global_gain and accumulated by adding each hcod_sf delta (valid range 0..=256)."
 )]
 #[wire_computed(
     is_position,
+    domain = Numeric,
     clause = "4.6.8",
     doc = "Reconstructed intensity stereo position initialized to 0 and accumulated by adding each hcod_is_position delta."
 )]
 #[wire_computed(
     noise_nrg,
+    domain = Numeric,
     clause = "4.6.13",
     doc = "Reconstructed PNS noise energy initialized to global_gain - 90, offset by dpcm_noise_nrg - 256 on the first noise band, then accumulated with hcod_noise_nrg deltas."
 )]
 #[wire_transient(
     pulse_data_present,
+    domain = Flag,
     clause = "4.6.3",
     constraint = "4.6.3",
     note = "Forbidden for EIGHT_SHORT windows.",
@@ -181,6 +232,7 @@ use crate::decode::{
 )]
 #[wire_transient(
     tns_data_present,
+    domain = Flag,
     clause = "4.6.9",
     doc = "1-bit flag indicating Temporal Noise Shaping filter parameters (tns_data()) follow."
 )]
@@ -191,6 +243,7 @@ use crate::decode::{
 )]
 #[wire_transient(
     gain_control_data_present,
+    domain = Flag,
     constraint = "4.5.2",
     note = "Must be 0 for AAC-LC (SSR profile only).",
     doc = "1-bit flag indicating SSR gain_control_data() follows."
@@ -206,6 +259,7 @@ use crate::decode::{
 )]
 #[wire_computed(
     codebook,
+    values = SectionCodebook,
     clause = "4.6.3",
     doc = "Effective section codebook (sect_cb) looked up from section_data for this (group, sfb) band."
 )]

@@ -16,10 +16,21 @@ pub enum Eac3StreamType {
     Converted = 2,
 }
 
+wire_codec::value_table! {
+    StreamTypeCode, "eac3.strmtyp", media_standards::ETSI_TS_102_366_V141, "Table E.1.1",
+    [
+        (Exact(Eac3StreamType::Independent as u64), Assigned, "Independent", "Independently decodable substream."),
+        (Exact(Eac3StreamType::Dependent as u64), Assigned, "Dependent", "Decode with the associated independent substream."),
+        (Exact(Eac3StreamType::Converted as u64), Assigned, "Converted", "Independent programme converted from AC-3, without dependent substreams."),
+        (Exact(3), Reserved, "Reserved", "No stream type is assigned."),
+    ]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.1", id = "eac3_header", syntax = "Annex E.1.2.2")]
 #[wire_transient(
     syncword,
+    domain = Fixed,
     hex,
     semantics = "4.4.1.1",
     doc = "Fixed 16-bit synchronization pattern 0x0B77 at the beginning of a syncframe."
@@ -30,13 +41,13 @@ pub enum Eac3StreamType {
 )]
 struct Header {
     /// Identifies an independent substream, a dependent substream or a stream converted from AC-3.
-    #[wire(semantics = "Annex E.1.3.1.1")]
+    #[wire(values = StreamTypeCode, semantics = "Annex E.1.3.1.1")]
     strmtyp: u8,
     /// Three-bit substream identifier interpreted in the context of the stream type.
-    #[wire(semantics = "Annex E.1.3.1.2")]
+    #[wire(domain = Identifier, semantics = "Annex E.1.3.1.2")]
     substreamid: u8,
     /// Syncframe size in 16-bit words minus one, including the syncword and checksum.
-    #[wire(semantics = "Annex E.1.3.1.3")]
+    #[wire(domain = Numeric, semantics = "Annex E.1.3.1.3")]
     frmsiz: u16,
 }
 
@@ -114,27 +125,28 @@ impl Header {
 )]
 #[wire_transient(
     encinfo,
+    domain = Reserved,
     syntax = "Annex E.1.2.6",
     semantics = "Annex D.1.3.12",
-    doc = "Encoder information bit immediately before the frame checksum."
+    doc = "Bit reserved for the encoder immediately before the frame checksum."
 )]
 #[wire_computed(
     crc2_valid,
+    domain = Flag,
     semantics = "Annex E.2.2",
     doc = "Whether the CRC of the entire syncframe after the syncword has a zero remainder."
 )]
 pub struct Eac3Frame {
     /// Synchronization word and initial bitstream fields identifying the substream and frame size.
-    #[wire(syntax = "Annex E.1.2.1", syntax = "Annex E.1.2.2")]
+    #[wire(domain = Structure, syntax = "Annex E.1.2.1", syntax = "Annex E.1.2.2")]
     header: Header,
     /// Stream parameters and optional metadata following the frame size.
-    #[wire(syntax = "Annex E.1.2.2", semantics = "Annex E.1.3.1")]
+    #[wire(domain = Structure, syntax = "Annex E.1.2.2", semantics = "Annex E.1.3.1")]
     bsi: EnhancedBitStreamInfo,
     #[wire(skip)]
     auxdatal: Option<u16>,
-    #[wire(hex)]
     /// Sixteen-bit error detection word covering the syncframe after the synchronization word.
-    #[wire(syntax = "Annex E.1.2.6", semantics = "Annex E.2.2")]
+    #[wire(hex, domain = Bytes, syntax = "Annex E.1.2.6", semantics = "Annex E.2.2")]
     crc2: u16,
     #[wire(skip)]
     residue: u16,

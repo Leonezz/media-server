@@ -19,6 +19,7 @@ use crate::{Mp3Config, Mp3Error, Mp3Header, SideInfo};
 )]
 #[wire_computed(
     crc_valid,
+    domain = Flag,
     doc = "Whether the transmitted 16-bit crc matches the CRC-16 (polynomial x^16 + x^15 + x^2 + 1, initial 0xffff) computed over header bytes 2..4 and side_info; emitted only when crc is present.",
     semantics = "2.4.2.4",
     reference(spec = media_standards::ISO_11172_3_1993, clause = "Table B.5", role = constraint),
@@ -34,6 +35,7 @@ pub struct Mp3Frame {
     pub header: Mp3Header,
     /// Optional 16-bit CRC present when header.protection_absent is false, protecting header bits 16..32 and side_info.
     #[wire(
+        domain = Bytes,
         hex,
         syntax = "2.4.1.4",
         semantics = "2.4.2.4",
@@ -44,6 +46,7 @@ pub struct Mp3Frame {
     calculated_crc: Option<u16>,
     /// Fixed-length Layer III side information (17/32 bytes for MPEG-1 mono/stereo; 9/17 bytes for MPEG-2 LSF and MPEG-2.5 mono/stereo).
     #[wire(
+        domain = Structure,
         syntax = "2.4.1.7",
         semantics = "2.4.2.7",
         reference(spec = media_standards::ISO_13818_3_1998, clause = "2.4.1.7", role = syntax),
@@ -51,6 +54,8 @@ pub struct Mp3Frame {
     )]
     pub side_info: SideInfo,
     /// Physical frame payload bytes following side_info (frame_length - 4 - crc_bytes - side_info_len), carrying bit-reservoir bytes and optional ancillary data.
+    /// The main_data_begin back-pointers and part2_3_length budgets across frames locate the logical audio data.
+    #[wire(domain = Contextual)]
     pub main_data_and_ancillary: Bytes,
 }
 

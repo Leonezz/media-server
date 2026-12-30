@@ -154,6 +154,7 @@ fn coupling_targets_can_follow_the_source_and_use_shared_or_signed_band_gains() 
             assert_eq!(targets[1].gains[10], -1.);
             let n = tree.find_by_path("sfb[10].dpcm_gain_element").unwrap();
             assert_eq!(n.value, SyntaxValue::UInt(10));
+            assert_eq!(n.value_info().unwrap().label, "+1");
             assert_eq!(n.span.wire_bits(), 4);
         }
         assert!((frame.pcm[246] + 0.021468453).abs() < 1e-7);

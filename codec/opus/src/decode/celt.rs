@@ -25,6 +25,22 @@ use synthesis::Synthesis;
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
+wire_codec::value_table! {
+    ShapeSign, "opus.celt.sign", media_standards::RFC6716, "4.3.4",
+    [
+        (Exact(0), Assigned, "Positive", "Use a positive unit coefficient."),
+        (Exact(1), Assigned, "Negative", "Use a negative unit coefficient."),
+    ]
+}
+
+wire_codec::value_table! {
+    FinalEnergy, "opus.celt.final_bit", media_standards::RFC6716, "4.3.2.2",
+    [
+        (Exact(0), Assigned, "Lower half", "Refine toward lower energy by a quarter of the current quantization step."),
+        (Exact(1), Assigned, "Upper half", "Refine toward higher energy by a quarter of the current quantization step."),
+    ]
+}
+
 #[derive(WireSchema)]
 #[wire(
     doc = "CELT MDCT layer entropy-coded and raw-bit syntax symbols for CELT-only and Hybrid frames.",
@@ -108,24 +124,28 @@ type Result<T> = std::result::Result<T, DecodeError>;
 )]
 #[wire_transient(
     silence,
+    domain = Flag,
     doc = "Flag indicating a silent CELT frame with zero spectral energy (logp=15 at frame start).",
     syntax = "4.3",
     semantics = "4.3"
 )]
 #[wire_transient(
     post_filter,
+    domain = Flag,
     doc = "Flag enabling the pitch-enhancing CELT post-filter (CELT-only frames with >= 16 bits remaining).",
     syntax = "4.3.7.1",
     semantics = "4.3.7.1"
 )]
 #[wire_transient(
     octave,
+    domain = Numeric,
     doc = "Post-filter pitch period octave index (uniform 0..=5).",
     syntax = "4.3.7.1",
     semantics = "4.3.7.1"
 )]
 #[wire_transient(
     fine_pitch,
+    domain = Numeric,
     unit = "samples",
     doc = "Raw (4 + octave)-bit pitch offset combined as period = (16 << octave) + fine_pitch - 1.",
     note = "Pitch period is measured in 48 kHz samples.",
@@ -134,30 +154,35 @@ type Result<T> = std::result::Result<T, DecodeError>;
 )]
 #[wire_transient(
     pitch_gain,
+    domain = Numeric,
     doc = "3-bit raw post-filter gain index (0..=7) mapping to gain = (pitch_gain + 1) * 3 / 32.",
     syntax = "4.3.7.1",
     semantics = "4.3.7.1"
 )]
 #[wire_transient(
     tapset,
-    doc = "Post-filter comb tapset index (0..=2) selecting the three-tap impulse response.",
+    values = synthesis::TapSet,
+    doc = "Selects the three coefficients of the symmetric pitch post-filter.",
     syntax = "4.3.7.1",
     semantics = "4.3.7.1"
 )]
 #[wire_transient(
     transient,
+    domain = Flag,
     doc = "Flag selecting short-block MDCT transforms for transient frames (logp=3, omitted for 2.5 ms frames).",
     syntax = "4.3.1",
     semantics = "4.3.1"
 )]
 #[wire_transient(
     intra,
+    domain = Flag,
     doc = "Flag disabling inter-frame temporal prediction for coarse energy decoding (logp=3).",
     syntax = "4.3.2.1",
     semantics = "4.3.2.1"
 )]
 #[wire_transient(
     energy_residual,
+    domain = Numeric,
     unit = "6 dB",
     doc = "Laplace-coded signed coarse band energy prediction residual in 6 dB (1 log2 unit) steps.",
     syntax = "4.3.2.1",
@@ -165,56 +190,65 @@ type Result<T> = std::result::Result<T, DecodeError>;
 )]
 #[wire_transient(
     energy_decrement,
+    domain = Flag,
     unit = "6 dB",
-    doc = "1-bit fallback coarse energy residual (0 or -1 in 6 dB steps) used when exactly 1 bit remains.",
+    doc = "With one bit left, a set bit decreases the prediction by 6 dB. A clear bit keeps it unchanged.",
     syntax = "4.3.2.1",
     semantics = "4.3.2.1"
 )]
 #[wire_transient(
     small_energy_index,
+    values = energy::SmallEnergy,
     unit = "6 dB",
-    doc = "3-symbol fallback coarse energy residual index (0 -> 0, 1 -> -1, 2 -> +1 in 6 dB steps) used when 2..=14 bits remain.",
+    doc = "Three-symbol coarse energy correction used when 2..=14 bits remain.",
     syntax = "4.3.2.1",
     semantics = "4.3.2.1"
 )]
 #[wire_transient(
     tf_change,
-    doc = "Differential bit toggling the per-band time-frequency resolution state across bands.",
+    domain = Flag,
+    doc = "A set bit toggles the time-frequency state inherited from the preceding band, initially clear.",
     syntax = "4.3.4.5",
     semantics = "4.3.4.5"
 )]
 #[wire_transient(
     tf_select,
-    doc = "Flag selecting the alternate row of the time-frequency resolution table (Tables 60-63).",
+    domain = Flag,
+    doc = "A set bit selects the alternate mapping of band state to resolution for this frame duration and transient flag (Tables 60–63).",
     syntax = "4.3.4.5",
     semantics = "4.3.4.5"
 )]
 #[wire_transient(
     spread,
-    doc = "Spreading mode (0 = none, 1 = light, 2 = normal, 3 = aggressive) controlling PVQ rotation and folding.",
+    values = resolution::Spread,
+    doc = "Selects the rotation factor for spreading a normalized PVQ vector. Zero bypasses rotation.",
     syntax = "4.3.4.3",
     semantics = "4.3.4.3"
 )]
 #[wire_transient(
     boost,
+    domain = Flag,
     doc = "Unary-coded per-band dynamic allocation boost flag adding extra bit budget to high-energy bands.",
     syntax = "4.3.3",
     semantics = "4.3.3"
 )]
 #[wire_transient(
     allocation_trim,
+    domain = Numeric,
     doc = "Spectral tilt index (0..=10, default 5) biasing bit allocation toward lower (< 5) or higher (> 5) bands.",
     syntax = "4.3.3",
     semantics = "4.3.3"
 )]
 #[wire_transient(
     stop_skipping,
+    domain = Flag,
     doc = "Flag (1 = stop skipping, 0 = skip band) determining the highest band that receives shape bits.",
     syntax = "4.3.3",
     semantics = "4.3.3"
 )]
 #[wire_transient(
     intensity_offset,
+    domain = Numeric,
     unit = "bands",
     doc = "Uniform offset from the first coded band to the starting band of intensity stereo.",
     syntax = "4.3.3",
@@ -222,78 +256,91 @@ type Result<T> = std::result::Result<T, DecodeError>;
 )]
 #[wire_transient(
     dual_stereo,
+    domain = Flag,
     doc = "Flag enabling independent left/right channel shape coding below the intensity stereo start band.",
     syntax = "4.3.3",
     semantics = "4.3.3"
 )]
 #[wire_transient(
     refinement,
-    doc = "Mono raw-bit fine energy refinement value refining the band's coarse energy.",
+    domain = Contextual,
+    doc = "Mono energy subinterval index. The band allocation determines the number of fine bits and thus the step size.",
     syntax = "4.3.2.2",
     semantics = "4.3.2.2"
 )]
 #[wire_transient(
     left_refinement,
-    doc = "Left-channel raw-bit fine energy refinement value in a stereo frame.",
+    domain = Contextual,
+    doc = "Left-channel energy subinterval index at the fine precision allocated to this band.",
     syntax = "4.3.2.2",
     semantics = "4.3.2.2"
 )]
 #[wire_transient(
     right_refinement,
-    doc = "Right-channel raw-bit fine energy refinement value in a stereo frame.",
+    domain = Contextual,
+    doc = "Right-channel energy subinterval index at the fine precision allocated to this band.",
     syntax = "4.3.2.2",
     semantics = "4.3.2.2"
 )]
 #[wire_transient(
     stereo_angle_index,
-    doc = "Quantized mid-side stereo split angle index (converted to Q14 itheta) controlling stereo gains and bit split.",
+    domain = Contextual,
+    doc = "Mid-side split angle index. The partition size and its bit budget set the number of steps in a quarter turn.",
     syntax = "4.3.4.4",
     semantics = "4.3.4.4"
 )]
 #[wire_transient(
     partition_angle_index,
-    doc = "Quantized recursive time/frequency PVQ split angle index (converted to Q14 itheta) distributing gain and budget across sub-vectors.",
+    domain = Contextual,
+    doc = "Time or frequency split angle index. The partition size and bit budget set the number of steps in a quarter turn.",
     syntax = "4.3.4.4",
     semantics = "4.3.4.4"
 )]
 #[wire_transient(
     invert_side,
+    domain = Flag,
     doc = "Flag inverting the phase of the side/right band vector in intensity or low-precision stereo coding.",
     syntax = "4.3.4.4",
     semantics = "4.3.4.4"
 )]
 #[wire_transient(
     sign,
+    values = ShapeSign,
     doc = "1-bit raw sign (0 = +1, 1 = -1) for a 1-bin band or 2-bin orthogonal stereo complement.",
     syntax = "4.3.4",
     semantics = "4.3.4"
 )]
 #[wire_transient(
     pvq_codeword,
-    doc = "Uniformly coded Pyramid Vector Quantizer (PVQ) lattice index for a spectral partition.",
+    domain = Contextual,
+    doc = "PVQ rank for the partition dimension and pulse count. Large alphabets split the rank between a range-coded prefix and a raw suffix.",
     syntax = "4.3.4.2",
     semantics = "4.3.4.2"
 )]
 #[wire_transient(
     anti_collapse,
+    domain = Flag,
     doc = "1-bit raw flag enabling anti-collapse noise injection in transient frames with short blocks.",
     syntax = "4.3.5",
     semantics = "4.3.5"
 )]
 #[wire_transient(
     final_bit,
+    values = FinalEnergy,
     doc = "Mono 1-bit raw energy finalization refinement consuming leftover frame bits.",
     syntax = "4.3.2",
     semantics = "4.3.2"
 )]
 #[wire_transient(
     left_final_bit,
+    values = FinalEnergy,
     doc = "Left-channel 1-bit raw energy finalization refinement in a stereo frame.",
     syntax = "4.3.2",
     semantics = "4.3.2"
 )]
 #[wire_transient(
     right_final_bit,
+    values = FinalEnergy,
     doc = "Right-channel 1-bit raw energy finalization refinement in a stereo frame.",
     syntax = "4.3.2",
     semantics = "4.3.2"

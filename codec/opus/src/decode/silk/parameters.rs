@@ -59,6 +59,15 @@ fn read_gains(
     Ok(())
 }
 
+decoder_table! {
+    LtpScale, "opus.silk.ltp_scale_index", "4.2.7.6.3", LTP_SCALE_Q14: [i16; 3],
+    [
+        (0, 15565, "Q14 LTP state gain of approximately 0.95, also the default."),
+        (1, 12288, "Q14 LTP state gain of 0.75."),
+        (2, 8192, "Q14 LTP state gain of 0.5."),
+    ]
+}
+
 pub(super) struct Pitch {
     base: i16,
     periodicity: u8,
@@ -120,9 +129,9 @@ impl Pitch {
         }
         let scale = if has_scale {
             rd.field(SilkSymbols::F.ltp_scale_index);
-            [15565, 12288, 8192][rd.cdf(&tables::LTP_SCALE)?]
+            LTP_SCALE_Q14[rd.cdf(&tables::LTP_SCALE)?]
         } else {
-            15565
+            LTP_SCALE_Q14[0]
         };
         Ok(Self {
             base,

@@ -160,6 +160,22 @@ impl OpusPacketSummary {
     }
 }
 
+wire_codec::value_table! {
+    SingleByteLength, "opus.frame_length", media_standards::RFC6716, "3.2.1",
+    [
+        (Exact(0), Assigned, "Missing frame", "No frame data is present, including discontinuous transmission."),
+        (Range(1, 251), Assigned, "Frame bytes", "The octet gives the complete frame length."),
+    ]
+}
+
+wire_codec::value_table! {
+    PaddingIndicator, "opus.padding_len_indicator", media_standards::RFC6716, "3.2.5",
+    [
+        (Range(0, 254), Assigned, "Final length", "Add this many padding bytes and finish reading indicators."),
+        (Exact(255), Assigned, "Continuation", "Add 254 padding bytes and read another indicator."),
+    ]
+}
+
 /// Zero-copy parsed RFC 6716 Opus packet containing `1..=48` sub-frames and explicit [`OpusFramePacking`].
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -198,6 +214,7 @@ impl OpusPacketSummary {
 )]
 #[wire_transient(
     frame_length,
+    values = SingleByteLength,
     unit = "bytes",
     doc = "Single-byte coded frame length (0..=251 bytes).",
     note = "0 indicates DTX or missing frame data; values >= 252 select 2-byte length coding.",
@@ -206,6 +223,7 @@ impl OpusPacketSummary {
 )]
 #[wire_transient(
     frame_length_b1,
+    domain = Numeric,
     doc = "First byte of a 2-byte frame length code (252..=255).",
     note = "Contributes b1 to the decoded length b1 + 4 * b2.",
     syntax = "3.2.1",
@@ -213,6 +231,7 @@ impl OpusPacketSummary {
 )]
 #[wire_transient(
     frame_length_b2,
+    domain = Numeric,
     doc = "Second byte of a 2-byte frame length code (0..=255).",
     note = "Contributes 4 * b2 to the decoded length b1 + 4 * b2 (maximum 1275 bytes).",
     syntax = "3.2.1",
@@ -220,6 +239,7 @@ impl OpusPacketSummary {
 )]
 #[wire_computed(
     frame_length_decoded,
+    domain = Numeric,
     unit = "bytes",
     doc = "Decoded frame byte length computed as frame_length_b1 + 4 * frame_length_b2.",
     note = "Derived from frame_length_b1 and frame_length_b2 (range 252..=1275 bytes); occupies zero wire bits.",
@@ -228,12 +248,14 @@ impl OpusPacketSummary {
 )]
 #[wire_transient(
     vbr,
+    domain = Flag,
     doc = "Code 3 variable-bitrate flag (0 = CBR equal frame sizes, 1 = VBR explicit lengths).",
     syntax = "3.2.5",
     semantics = "3.2.5"
 )]
 #[wire_transient(
     padding_flag,
+    domain = Flag,
     doc = "Code 3 padding presence flag (1 = padding length indicators and trailing padding follow).",
     syntax = "3.2.5",
     semantics = "3.2.5",
@@ -241,6 +263,7 @@ impl OpusPacketSummary {
 )]
 #[wire_transient(
     frame_count,
+    domain = Numeric,
     unit = "frames",
     doc = "6-bit Code 3 frame count M.",
     note = "Must be in 1..=48 and total packet duration (M * frame_duration) must not exceed 120 ms (5760 samples at 48 kHz).",
@@ -249,6 +272,7 @@ impl OpusPacketSummary {
 )]
 #[wire_transient(
     padding_len_indicator,
+    values = PaddingIndicator,
     unit = "bytes",
     doc = "Code 3 padding length indicator byte; 255 adds 254 padding bytes and continues to another indicator byte.",
     note = "Final indicator below 255 adds its literal value; total padding must not exceed remaining packet bytes.",
@@ -258,6 +282,7 @@ impl OpusPacketSummary {
 )]
 #[wire_transient(
     padding_bytes,
+    domain = Reserved,
     doc = "Trailing Opus-layer padding bytes at the end of a Code 3 packet.",
     note = "Ignored by decoders; must be zero-filled by encoders.",
     syntax = "3.2.5",
@@ -271,11 +296,11 @@ pub struct OpusPacket {
     /// 1-bit TOC stereo flag selecting mono (0) or stereo (1) for this elementary stream.
     #[wire(syntax = "3.1", semantics = "3.1", values = OpusChannelMode)]
     pub channel_mode: OpusChannelMode,
-    /// Packet frame-packing mode (Code 0..=3, CBR/VBR, and optional Code 3 padding length).
-    #[wire(syntax = "3.2", semantics = "3.2")]
+    /// Combines the TOC frame count code with the optional Code 3 VBR flag and padding length.
+    #[wire(domain = Structure, syntax = "3.2", semantics = "3.2")]
     pub packing: OpusFramePacking,
-    /// Coded Opus audio frame payloads (0..=1275 bytes each; 0 bytes signals DTX/missing audio).
-    #[wire(syntax = "3.2", constraint = "3.2.1")]
+    /// Coded frame partitions expanded into SILK or CELT symbols during decoding. Empty frames signal DTX or missing audio.
+    #[wire(domain = Structure, syntax = "3.2", constraint = "3.2.1")]
     pub frames: Vec<Bytes>,
 }
 
@@ -915,6 +940,14 @@ mod tests {
             );
             let length = report.tree.find_by_path("frame_length").unwrap();
             assert_eq!(length.value, SyntaxValue::UInt(raw[1].into()));
+            assert_eq!(
+                length.value_info().unwrap().label,
+                if len == 0 {
+                    "Missing frame"
+                } else {
+                    "Frame bytes"
+                }
+            );
             assert_eq!(length.span.byte_range(), 1..2);
             assert_eq!(
                 report.tree.node_at_bit(length.span.start),
@@ -1023,6 +1056,16 @@ mod tests {
             }
             let missing = report.tree.find_by_path(path).unwrap();
             assert_eq!(missing.status, NodeStatus::Truncated);
+            assert!(missing.value_info().is_none());
+            if path == "padding_len_indicator[1]" {
+                let first = report
+                    .tree
+                    .find_by_path("padding_len_indicator[0]")
+                    .unwrap();
+                assert_eq!(first.value_info().unwrap().label, "Continuation");
+                let table = first.desc.semantics.values.unwrap();
+                assert_eq!(table.lookup(254).unwrap().label, "Final length");
+            }
             assert_eq!(missing.span.byte_range(), data.len()..data.len());
             assert_eq!(report.tree.diagnostics[0].node_id, missing.id);
         }

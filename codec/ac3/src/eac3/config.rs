@@ -9,59 +9,70 @@ use wire_codec::{
 use super::{Eac3Packet, bitstream_id, packet::channel_locations};
 use crate::{
     Ac3Error,
-    config::{FULL_BAND_CHANNELS, SAMPLE_RATES, checked},
+    config::{
+        FULL_BAND_CHANNELS, Karaoke, SAMPLE_RATES, ServiceBindings, ServiceMode, VoiceOver, checked,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex F.6.1", semantics = "Annex F.6.2")]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     semantics = "Annex F.6.2.6",
     doc = "Reserved zero bit following the bitstream identification."
 )]
 #[wire_transient(
     reserved_2,
+    domain = Reserved,
     semantics = "Annex F.6.2.11",
     doc = "Three reserved zero bits following the LFE indication."
 )]
 #[wire_transient(
     reserved_3,
+    domain = Reserved,
     semantics = "Annex F.6.2.14",
     doc = "Reserved zero bit in place of the channel location mask when there are no dependent substreams."
 )]
 #[wire_transient(
     asvc,
+    domain = Flag,
     semantics = "Annex F.6.2.7",
-    doc = "Distinguishes an associated service intended for mixing from a standalone main service."
+    doc = "Set for an associated service to be mixed with a main service, clear for a standalone main service."
 )]
 #[wire_transient(
     num_dep_sub,
+    domain = Numeric,
     semantics = "Annex F.6.2.12",
     doc = "Number of dependent substreams associated with the independent substream."
 )]
 #[wire_transient(
     chan_loc,
+    domain = Bitmask,
     semantics = "Annex F.6.2.13",
     table = "Table F.6.1",
-    doc = "Mask of additional speaker positions beyond the standard 5.1 arrangement carried by dependent substreams."
+    doc = "Additional speaker mask from LSB to MSB: Lc/Rc, Lrs/Rrs, Cs, Ts, Lsd/Rsd, Lw/Rw, Lvh/Rvh, Cvh, LFE2."
 )]
 pub struct IndependentSubstream {
     /// Sampling frequency code of the independent substream.
-    #[wire(semantics = "Annex F.6.2.4")]
+    #[wire(values = crate::config::SampleRate, table = "Table E.1.2", semantics = "Annex F.6.2.4")]
     fscod: u8,
     /// Bitstream identification value of the independent substream.
-    #[wire(semantics = "Annex F.6.2.5")]
+    #[wire(values = crate::config::BitstreamId, semantics = "Annex F.6.2.5")]
     pub bsid: u8,
     #[wire(skip)]
     pub associated_service: bool,
-    /// Audio service mode of the independent substream.
-    #[wire(semantics = "Annex F.6.2.8")]
+    /// Service type of the independent substream. Mode 7 depends on acmod.
+    #[wire(
+        contextual_values(ServiceMode, VoiceOver, Karaoke),
+        semantics = "Annex F.6.2.8"
+    )]
     pub bsmod: u8,
     /// Full-bandwidth channel arrangement of the independent substream.
-    #[wire(semantics = "Annex F.6.2.9")]
+    #[wire(values = crate::config::AudioCodingMode, semantics = "Annex F.6.2.9")]
     acmod: u8,
     /// Indicates a low-frequency effects channel in the independent substream.
-    #[wire(semantics = "Annex F.6.2.10")]
+    #[wire(domain = Flag, semantics = "Annex F.6.2.10")]
     pub lfeon: bool,
     #[wire(skip)]
     pub dependent_substreams: u8,
@@ -101,8 +112,8 @@ impl IndependentSubstream {
         let zero = |v: u64| checked("reserved", v as u8, 0);
         b.try_map_bits(f.reserved, 1, zero)?;
         let associated_service = b.bit(f.asvc)?;
-        let bsmod = b.u8_bits(f.bsmod, 3)?;
-        let acmod = b.u8_bits(f.acmod, 3)?;
+        const SERVICE: ServiceBindings = ServiceBindings::new(IndependentSubstream::F.bsmod);
+        let (bsmod, acmod) = SERVICE.read_pair(b, f.acmod)?;
         let lfeon = b.bit(f.lfeon)?;
         b.try_map_bits(f.reserved_2, 3, zero)?;
         let dependent_substreams =
@@ -158,24 +169,25 @@ impl IndependentSubstream {
 #[wire_scope(extension, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", doc = "Extension indicator octet following all independent substream records.")]
 #[wire_transient(
     num_ind_sub,
+    domain = Numeric,
     semantics = "Annex F.6.2.3",
     doc = "Number of independent substreams minus one."
 )]
-#[wire_transient(reserved, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", doc = "Seven reserved bits preceding the Type A extension flag in the box.")]
-#[wire_transient(flag_ec3_extension_type_a, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", semantics = "Annex C.3.2.2", doc = "Indicates that the audio track carries the Enhanced AC-3 Type A object audio extension.")]
+#[wire_transient(reserved, domain = Reserved, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", doc = "Seven reserved bits preceding the Type A extension flag in the box.")]
+#[wire_transient(flag_ec3_extension_type_a, domain = Flag, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", semantics = "Annex C.3.2.2", doc = "Indicates that the audio track carries the Enhanced AC-3 Type A object audio extension.")]
 pub struct Eac3Config {
     /// Combined bit rate of all substreams in kilobits per second, using the maximum rate for variable-rate coding.
-    #[wire(semantics = "Annex F.6.2.2")]
+    #[wire(domain = Numeric, semantics = "Annex F.6.2.2")]
     data_rate: u16,
     #[wire(skip)]
     streams: Vec<IndependentSubstream>,
     #[wire(skip)]
     extension_flags: Option<u8>,
     /// Type A decoding complexity expressed as the total object count in the audio metadata.
-    #[wire(direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", semantics = "Annex C.3.2.3")]
+    #[wire(domain = Numeric, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "Annex C.3.1", semantics = "Annex C.3.2.3")]
     complexity_index_type_a: Option<u8>,
     /// Additional reserved bytes extending to the end of the EC3SpecificBox.
-    #[wire(semantics = "Annex F.6.2.14")]
+    #[wire(domain = Reserved, semantics = "Annex F.6.2.14")]
     reserved_bytes: Bytes,
 }
 

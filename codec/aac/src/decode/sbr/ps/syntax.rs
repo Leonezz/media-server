@@ -5,6 +5,48 @@ use wire_codec::{BitCursor, FieldSpec, SyntaxValue, WireSchema};
 
 use super::{Cues, Data, DecodeError, Header, Input, books};
 
+wire_codec::value_table! {
+    IidMode, "aac.ps.iid_mode", media_standards::ISO_14496_3_2019, "8.6.4",
+    [
+        (Exact(0), Assigned, "Coarse, 10 bands", "Quantize intensity differences in 10 bands using coarse steps."),
+        (Exact(1), Assigned, "Coarse, 20 bands", "Quantize intensity differences in 20 bands using coarse steps."),
+        (Exact(2), Assigned, "Coarse, 34 bands", "Quantize intensity differences in 34 bands using coarse steps."),
+        (Exact(3), Assigned, "Fine, 10 bands", "Quantize intensity differences in 10 bands using fine steps."),
+        (Exact(4), Assigned, "Fine, 20 bands", "Quantize intensity differences in 20 bands using fine steps."),
+        (Exact(5), Assigned, "Fine, 34 bands", "Quantize intensity differences in 34 bands using fine steps."),
+        (Range(6, 7), Reserved, "Reserved", "Reserved IID mode."),
+    ]
+}
+
+wire_codec::value_table! {
+    IccMode, "aac.ps.icc_mode", media_standards::ISO_14496_3_2019, "8.6.4",
+    [
+        (Exact(0), Assigned, "Mode A, 10 bands", "Apply stereo mixing mode A with 10 coherence bands."),
+        (Exact(1), Assigned, "Mode A, 20 bands", "Apply stereo mixing mode A with 20 coherence bands."),
+        (Exact(2), Assigned, "Mode A, 34 bands", "Apply stereo mixing mode A with 34 coherence bands."),
+        (Exact(3), Assigned, "Mode B, 10 bands", "Apply stereo mixing mode B with 10 coherence bands."),
+        (Exact(4), Assigned, "Mode B, 20 bands", "Apply stereo mixing mode B with 20 coherence bands."),
+        (Exact(5), Assigned, "Mode B, 34 bands", "Apply stereo mixing mode B with 34 coherence bands."),
+        (Range(6, 7), Reserved, "Reserved", "Reserved ICC mode."),
+    ]
+}
+
+wire_codec::value_table! {
+    FrameClass, "aac.ps.frame_class", media_standards::ISO_14496_3_2019, "8.6.4",
+    [
+        (Exact(0), Assigned, "Fixed", "Distribute the envelopes evenly over the frame."),
+        (Exact(1), Assigned, "Variable", "Read an explicit end border for each envelope."),
+    ]
+}
+
+wire_codec::value_table! {
+    PsExtension, "aac.ps.ps_extension_id", media_standards::ISO_14496_3_2019, "8.6.4",
+    [
+        (Exact(0), Assigned, "IPD/OPD", "Phase extension carrying the IPD and OPD enable flag and optional phase cues."),
+        (Range(1, 3), Reserved, "Reserved", "Reserved parametric stereo extension identifiers."),
+    ]
+}
+
 /// Parametric Stereo side-information payload (ps_data()) and extensions carried inside SBR.
 #[derive(WireSchema)]
 #[wire(
@@ -15,44 +57,53 @@ use super::{Cues, Data, DecodeError, Header, Input, books};
 )]
 #[wire_transient(
     enable_ps_header,
+    domain = Flag,
     doc = "1-bit flag indicating a new PS configuration header (IID/ICC modes and extension enable) follows."
 )]
 #[wire_transient(
     enable_iid,
+    domain = Flag,
     doc = "1-bit flag enabling Inter-channel Intensity Difference (IID) parameter transmission."
 )]
 #[wire_transient(
     iid_mode,
+    values = IidMode,
     constraint = "8.6.4",
     note = "Valid range 0..=5: mode % 3 selects 10/20/34 bands; modes 0..=2 use coarse quantization, 3..=5 use fine quantization.",
     doc = "3-bit IID frequency resolution and quantization step selector."
 )]
 #[wire_transient(
     enable_icc,
+    domain = Flag,
     doc = "1-bit flag enabling Inter-channel Coherence (ICC) parameter transmission."
 )]
 #[wire_transient(
     icc_mode,
+    values = IccMode,
     constraint = "8.6.4",
     note = "Valid range 0..=5: mode % 3 selects 10/20/34 bands; modes 0..=2 use mixing mode A, 3..=5 use mixing mode B.",
     doc = "3-bit ICC frequency resolution and stereo mixing mode selector."
 )]
 #[wire_transient(
     enable_ext,
+    domain = Flag,
     doc = "1-bit flag indicating a PS extension container (carrying optional IPD/OPD phase cues) follows."
 )]
 #[wire_transient(
     frame_class,
+    values = FrameClass,
     doc = "1-bit PS time-envelope framing selector: 0 for fixed equal-length envelopes, 1 for explicit variable borders."
 )]
 #[wire_transient(
     num_env_idx,
+    domain = Contextual,
     note = "Fixed class maps 0..=3 to 0, 1, 2, or 4 envelopes; variable class maps 0..=3 to 1..=4 envelopes.",
-    doc = "2-bit PS envelope count selector."
+    doc = "2-bit PS envelope count selector interpreted according to frame_class."
 )]
 #[wire_scope(border, doc = "One variable PS envelope stop-border entry.")]
 #[wire_transient(
     border_position,
+    domain = Numeric,
     unit = "slots",
     constraint = "8.6.4",
     note = "Actual stop slot is value + 1; must strictly increase and not exceed the frame's hybrid QMF slots.",
@@ -76,18 +127,22 @@ use super::{Cues, Data, DecodeError, Header, Input, books};
 )]
 #[wire_transient(
     iid_dt,
+    domain = Flag,
     doc = "1-bit differential coding direction for an IID envelope: 0 for frequency-differential, 1 for time-differential."
 )]
 #[wire_transient(
     icc_dt,
+    domain = Flag,
     doc = "1-bit differential coding direction for an ICC envelope: 0 for frequency-differential, 1 for time-differential."
 )]
 #[wire_transient(
     ipd_dt,
+    domain = Flag,
     doc = "1-bit differential coding direction for an IPD envelope: 0 for frequency-differential, 1 for time-differential."
 )]
 #[wire_transient(
     opd_dt,
+    domain = Flag,
     doc = "1-bit differential coding direction for an OPD envelope: 0 for frequency-differential, 1 for time-differential."
 )]
 #[wire_scope(
@@ -96,24 +151,29 @@ use super::{Cues, Data, DecodeError, Header, Input, books};
 )]
 #[wire_transient(
     bs_codeword,
+    domain = Contextual,
     binary,
-    doc = "Huffman codeword from the selected PS parameter (IID/ICC/IPD/OPD, df/dt) codebook."
+    doc = "The cue type (IID/ICC/IPD/OPD), IID quantization and differential direction select the Huffman book for this codeword."
 )]
 #[wire_computed(
     delta,
+    domain = Numeric,
     doc = "Signed differential step decoded from bs_codeword using the active PS parameter and coding-direction Huffman book."
 )]
 #[wire_computed(
     index,
+    domain = Contextual,
     doc = "Reconstructed quantized PS parameter index (predictor + delta; wrapped modulo 8 for IPD/OPD; checked within -7..=7 coarse IID, -15..=15 fine IID, or 0..=7 ICC/IPD/OPD)."
 )]
 #[wire_transient(
     ps_extension_size,
+    domain = Numeric,
     unit = "bytes",
     doc = "4-bit byte length of the PS extension container (15 adds an 8-bit esc_count)."
 )]
 #[wire_transient(
     esc_count,
+    domain = Numeric,
     unit = "bytes",
     doc = "8-bit escape length added to ps_extension_size when ps_extension_size equals 15."
 )]
@@ -123,26 +183,31 @@ use super::{Cues, Data, DecodeError, Header, Input, books};
 )]
 #[wire_transient(
     ps_extension_id,
+    values = PsExtension,
     note = "0 carries IPD/OPD phase parameter data; other IDs are reserved.",
     doc = "2-bit PS extension type identifier."
 )]
 #[wire_transient(
     enable_ipdopd,
+    domain = Flag,
     doc = "1-bit flag enabling IPD and OPD phase parameter vectors inside ps_extension_id == 0 (requires enable_iid)."
 )]
 #[wire_transient(
     reserved_ps,
+    domain = Reserved,
     constraint = "8.6.4",
     note = "Must be 0.",
     doc = "1-bit reserved flag trailing ps_extension_id == 0."
 )]
 #[wire_transient(
     reserved_extension,
+    domain = Reserved,
     binary,
     doc = "Reserved PS extension bits skipped to the end of the extension byte budget for ps_extension_id != 0."
 )]
 #[wire_transient(
     fill_bits,
+    domain = Reserved,
     binary,
     doc = "Trailing alignment bits padding the PS extension container to a byte boundary."
 )]
