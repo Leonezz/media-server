@@ -584,7 +584,9 @@ pub(super) fn inspect_box(
                     let span = data.span.byte_range();
                     let source = layer_range.start + span.start..layer_range.start + span.end;
                     let id = data.id;
-                    append_samples(&mut tree, id, session, source);
+                    if append_samples(&mut tree, id, session, source).is_err() {
+                        tree.output_budget_exhausted = true;
+                    }
                 }
             }
             Mp4Box::Moov(moov) => {
@@ -727,51 +729,72 @@ fn append_samples(
     parent: NodeId,
     session: &AnalysisSession,
     source: Range<usize>,
-) {
+) -> Result<bool, wire_codec::GraftError> {
     let node = &tree.nodes[parent.index()];
-    let depth = node.depth + 1;
     let base = node.span.byte_range().start;
     let mut frames = session.frames_in_bytes(source.clone()).peekable();
-    let mut page = Vec::with_capacity(PAGE);
-    let mut grouped = false;
-    while frames.peek().is_some() {
-        page.clear();
-        page.extend(frames.by_ref().take(PAGE));
-        grouped |= frames.peek().is_some();
-        let mut add = |first: &MediaFrame, end: usize, count: Option<usize>| {
-            let start = base + (first.byte_range.start - source.start);
-            let end = base + (end - source.start);
-            let desc = if count.is_some() {
-                Samples::F.sample_group
-            } else {
-                Samples::F.sample
-            };
-            let meaning = count.map_or_else(|| first.summary.clone(), |n| format!("{n} samples"));
-            tree.nodes.push(SyntaxNode {
-                id: NodeId(tree.nodes.len() as u32),
-                parent: Some(parent),
-                depth,
-                desc: desc.descriptor(),
-                index: Some(first.id.0),
-                span: BitSpan::from_byte_range(start, end),
-                coding: BitCoding::Group,
-                value: SyntaxValue::Group,
-                meaning: Some(Cow::Owned(meaning)),
-                status: NodeStatus::Ok,
-            });
-        };
-        if grouped {
-            add(
-                page[0],
-                page.last().expect("nonempty page").byte_range.end,
-                Some(page.len()),
-            );
+    let mut pending = Vec::new();
+    let capacity = SyntaxTree::MAX_NODES.saturating_sub(tree.nodes.len());
+    let mut add = |first: &MediaFrame, end: usize, count: Option<usize>| {
+        if pending.len() == capacity {
+            return Err(wire_codec::GraftError::Budget);
+        }
+        let start = base + (first.byte_range.start - source.start);
+        let end = base + (end - source.start);
+        let (desc, meaning) = if let Some(count) = count {
+            (Samples::F.sample_group, format!("{count} samples"))
         } else {
-            for sample in &page {
-                add(sample, sample.byte_range.end, None);
+            (Samples::F.sample, first.summary.clone())
+        };
+        pending.push(wire_codec::PendingNode {
+            desc: desc.descriptor(),
+            index: Some(first.id.0),
+            span: BitSpan::from_byte_range(start, end),
+            coding: BitCoding::Group,
+            value: SyntaxValue::Group,
+            meaning: Some(Cow::Owned(meaning)),
+            status: NodeStatus::Ok,
+        });
+        Ok(())
+    };
+    if node.desc == Samples::F.sample_group.descriptor() {
+        // Reopen exactly this run. Overlapping tracks may contribute other
+        // samples in the same byte range, including at either endpoint.
+        let mut next = source.start;
+        for frame in frames.skip_while(|f| Some(f.id.0) != node.index).take(PAGE) {
+            if frame.byte_range.start != next {
+                return Ok(false);
+            }
+            next = frame.byte_range.end;
+            add(frame, next, None)?;
+            if next == source.end {
+                break;
+            }
+        }
+        if next != source.end {
+            return Ok(false);
+        }
+    } else {
+        let mut page = Vec::with_capacity(PAGE);
+        let mut grouped = false;
+        while frames.peek().is_some() {
+            page.clear();
+            page.extend(frames.by_ref().take(PAGE));
+            grouped |= frames.peek().is_some();
+            // Pagination only limits the number of descriptors. Every
+            // physical span must stop at a gap or overlapping sample.
+            for run in page.chunk_by(|a, b| grouped && a.byte_range.end == b.byte_range.start) {
+                add(
+                    run[0],
+                    run[run.len() - 1].byte_range.end,
+                    (run.len() > 1).then_some(run.len()),
+                )?;
             }
         }
     }
+    // Check all budgets once for the entire batch, including sparse inputs.
+    tree.try_graft(parent, wire_codec::Graft::Nodes(&pending))
+        .map(|ids| ids.start != ids.end)
 }
 
 fn is_sample_node(n: &SyntaxNode) -> bool {
@@ -858,7 +881,7 @@ fn can_expand_node(view: &InspectView, node: NodeId) -> bool {
         return !view.range_blocked(node)
             && mp4_inspect::can_expand_omitted_range(&view.tree, &view.raw_bytes, node);
     }
-    is_sample_node(n)
+    is_sample_node(n) && !view.range_blocked(node)
 }
 
 fn can_expand_byte(view: &InspectView, byte_offset: usize) -> bool {
@@ -884,7 +907,9 @@ fn pending_sample_node(
     view: &InspectView,
     matches: impl Fn(&SyntaxNode) -> bool,
 ) -> Option<NodeId> {
-    pending_sample_in(view.tree.nodes.iter(), matches)
+    pending_sample_in(view.tree.nodes.iter(), |n| {
+        !view.range_blocked(n.id) && matches(n)
+    })
 }
 
 fn sample_path_matches(view: &InspectView, n: &SyntaxNode, path: &str) -> bool {
@@ -911,13 +936,17 @@ fn expand_node(
         )?;
         return Ok(true);
     }
-    Ok(expand_sample(view, session, node))
+    expand_sample(view, session, node)
 }
 
 /// The index and enclosing field must identify the same bytes before mounting.
-fn expand_sample(view: &mut InspectView, session: &AnalysisSession, node: NodeId) -> bool {
+fn expand_sample(
+    view: &mut InspectView,
+    session: &AnalysisSession,
+    node: NodeId,
+) -> Result<bool, Mp4ExpandError> {
     if !view.expandable(node) || view.tree.nodes.iter().any(|n| n.parent == Some(node)) {
-        return false;
+        return Ok(false);
     }
     let local = view.tree.nodes[node.index()].span.byte_range();
     let start = match &view.backing {
@@ -929,28 +958,37 @@ fn expand_sample(view: &mut InspectView, session: &AnalysisSession, node: NodeId
                 .and_then(|h| h.media_slice(local.clone()))
                 .map(|span| span.start)
             else {
-                return false;
+                return Ok(false);
             };
             offset
         }
-        _ => return false,
+        _ => return Ok(false),
     };
     let source = start..start + local.len();
-    if let Some(id) = view.sample_at(node) {
+    let result = if let Some(id) = view.sample_at(node) {
         let Some(frame) = session.frame(id).filter(|f| f.byte_range == source) else {
-            return false;
+            return Ok(false);
         };
         let Some(child) = inspect_frame(session, frame) else {
-            return false;
+            return Ok(false);
+        };
+        let Some(root) = child.tree.root() else {
+            return Ok(false);
         };
         view.tree
-            .mount_subtree(node, local.start as u32, child.tree)
-            .is_some()
+            .try_graft(
+                node,
+                wire_codec::Graft::Selected {
+                    tree: &child.tree,
+                    roots: &[root.id],
+                    byte_shift: local.start as u32,
+                },
+            )
+            .map(|_| true)
     } else {
-        let old = view.tree.nodes.len();
-        append_samples(&mut view.tree, node, session, source);
-        view.tree.nodes.len() > old
-    }
+        append_samples(&mut view.tree, node, session, source)
+    };
+    result.map_err(|source| mp4_inspect::ExpandError::Graft { node, source }.into())
 }
 
 fn expand_byte(
@@ -969,7 +1007,7 @@ fn expand_byte(
         else {
             break;
         };
-        if !expand_sample(view, session, node) {
+        if !expand_sample(view, session, node)? {
             break;
         }
         expanded = true;
@@ -1034,7 +1072,7 @@ fn expand_path(
         let Some(node) = pending_sample_node(view, |n| sample_path_matches(view, n, path)) else {
             break;
         };
-        if !expand_sample(view, session, node) {
+        if !expand_sample(view, session, node)? {
             break;
         }
     }
@@ -1088,6 +1126,138 @@ mod tests {
 
     use super::*;
     use crate::{EntityAnchor, PacketId, inspect::format_syntax_tree_text, inspect_lineage_node};
+
+    #[test]
+    fn mdat_coverage_tracks_sample_gaps_independently_of_page_boundaries() {
+        #[derive(Debug, Clone, Copy)]
+        enum Layout {
+            Adjacent,
+            Gap,
+            Overlap,
+        }
+        for video_count in [128, 129] {
+            for layout in [Layout::Adjacent, Layout::Gap, Layout::Overlap] {
+                let (bytes, _) = crate::demo::build_three_track_mp4(video_count, 3);
+                // One chunk per track, four bytes per sample, and four audio
+                // samples following the video chunk (three on the first track).
+                let mut bytes = bytes.to_vec();
+                let mdat = bytes.len() - (8 + (video_count + 4) * 4);
+                let offset = 8 + video_count * 4;
+                let audio_offsets: Vec<_> = bytes[..mdat]
+                    .windows(4)
+                    .enumerate()
+                    .filter(|(_, kind)| *kind == b"stco")
+                    .skip(1)
+                    .map(|(pos, _)| pos + 12)
+                    .collect();
+                assert_eq!(audio_offsets.len(), 2);
+                let mut shift = |pos: usize, delta: i32| {
+                    let field = &mut bytes[pos..pos + 4];
+                    let value = u32::from_be_bytes(field[..].try_into().unwrap());
+                    field.copy_from_slice(&value.checked_add_signed(delta).unwrap().to_be_bytes());
+                };
+                let hole = match layout {
+                    Layout::Adjacent => None,
+                    Layout::Gap => {
+                        // Shift the two audio tracks past a single unclaimed byte.
+                        for pos in [mdat].into_iter().chain(audio_offsets) {
+                            shift(pos, 1);
+                        }
+                        bytes.insert(mdat + offset, 0xfa);
+                        Some(offset)
+                    }
+                    Layout::Overlap => {
+                        // Reuse the final video sample for the first audio
+                        // sample, leaving one sample uncovered before track 3.
+                        shift(audio_offsets[0], -4);
+                        Some(offset + 8)
+                    }
+                };
+                let session = crate::Inputs::from_bytes("samples.mp4", bytes.into(), None).unwrap();
+                let stack = session.resolve_lineage(EntityAnchor::Packet(PacketId(2)));
+                let mut view =
+                    inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+                let data = view
+                    .tree
+                    .nodes
+                    .iter()
+                    .find(|n| n.name() == "data")
+                    .unwrap()
+                    .id;
+                let check = |view: &InspectView| {
+                    let cover = view.tree.coverage_map();
+                    assert_eq!(
+                        cover.summary.opaque_ranges,
+                        usize::from(hole.is_some()),
+                        "{video_count} video samples, {layout:?}"
+                    );
+                    assert_eq!(cover.is_opaque(data), hole.is_some());
+                    if let Some(hole) = hole {
+                        assert!(!can_expand_byte(view, hole));
+                    }
+                };
+                check(&view);
+                let groups: Vec<_> = view
+                    .tree
+                    .nodes
+                    .iter()
+                    .filter(|n| n.name() == "sample_group")
+                    .map(|n| n.id)
+                    .collect();
+                assert!(!groups.is_empty());
+                for group in groups {
+                    let before = view.tree.nodes.len();
+                    assert!(view.expand(&session, Expansion::Node(group)).unwrap());
+                    assert!((2..=PAGE).contains(&(view.tree.nodes.len() - before)));
+                    check(&view);
+                }
+                let mut samples: Vec<_> = view
+                    .tree
+                    .nodes
+                    .iter()
+                    .filter_map(|n| Some((view.sample_at(n.id)?.0, n.span.byte_range())))
+                    .collect();
+                samples.sort_unstable_by_key(|(id, _)| *id);
+                let expected: Vec<_> = session
+                    .frames
+                    .iter()
+                    .filter(|f| f.byte_range.start >= mdat + 8)
+                    .map(|f| (f.id.0, f.byte_range.start - mdat..f.byte_range.end - mdat))
+                    .collect();
+                assert_eq!(expected.len(), video_count + 4);
+                assert_eq!(samples, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn mdat_expansion_budget_rejection_blocks_only_the_failed_run() {
+        let (bytes, _) = crate::demo::build_three_track_mp4(129, 3);
+        let session = crate::Inputs::from_bytes("budget.mp4", bytes, None).unwrap();
+        let stack = session.resolve_lineage(EntityAnchor::Packet(PacketId(2)));
+        let mut view = inspect_lineage_node(&session, stack.active_node().unwrap()).unwrap();
+        let groups: Vec<_> = view
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.name() == "sample_group")
+            .map(|n| n.id)
+            .collect();
+        let [first, second] = groups[..] else {
+            panic!("expected exactly two pages")
+        };
+        let offset = view.tree.get(first).unwrap().span.byte_range().start;
+        let before = view.tree.nodes.len();
+        // Exercise the same rejection path as a full tree without allocating
+        // MAX_NODES entries in the test.
+        view.tree.nodes[first.index()].depth = u16::MAX;
+        assert!(view.expand(&session, Expansion::Node(first)).is_err());
+        assert_eq!(view.tree.nodes.len(), before);
+        assert!(view.range_blocked(first));
+        assert!(!view.expandable(first));
+        assert!(!can_expand_byte(&view, offset));
+        assert!(view.expand(&session, Expansion::Node(second)).unwrap());
+    }
 
     #[test]
     fn mdat_lookup_skips_expanded_groups_and_finds_the_first_sample_in_one_pass() {

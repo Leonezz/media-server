@@ -652,7 +652,7 @@ impl WireEncode for FieldHandlingBox {
 const EXPLICIT_POSITION: u8 = 126;
 
 wire_codec::value_table! {
-    SpeakerPosition, "mp4.chnl.speaker_position", media_standards::ISO_23001_8_2016, "8.1",
+    SpeakerPosition, "mp4.chnl.speaker_position", media_standards::ISO_23091_3_2018_AMD1_2022, "Table 2",
     [
         (Exact(0), Assigned, "L", "Front left."),
         (Exact(1), Assigned, "R", "Front right."),
@@ -694,14 +694,16 @@ wire_codec::value_table! {
         (Exact(40), Assigned, "Hwbcar", "Midway between the screen centre and its right edge."),
         (Exact(41), Assigned, "Lbs", "Back surround left."),
         (Exact(42), Assigned, "Rbs", "Back surround right."),
-        (Range(43, 125), Reserved, "Reserved", "Reserved speaker position."),
+        (Exact(43), Assigned, "Lear", "Left ear of a binaural signal for headphone playback."),
+        (Exact(44), Assigned, "Rear", "Right ear of a binaural signal for headphone playback."),
+        (Range(45, 125), Reserved, "Reserved", "Reserved speaker position."),
         (Exact(EXPLICIT_POSITION as u64), Assigned, "Explicit", "Read signed azimuth and elevation angles for this channel."),
         (Exact(127), Unspecified, "Unknown", "No speaker position is defined."),
     ]
 }
 
 wire_codec::value_table! {
-    DefinedLayout, "mp4.chnl.defined_layout", media_standards::ISO_23001_8_2016, "8.2",
+    DefinedLayout, "mp4.chnl.defined_layout", media_standards::ISO_23091_3_2018_AMD1_2022, "Table 3",
     [
         (Exact(0), Assigned, "Explicit", "The chnl box supplies one speaker_position for each channel."),
         (Exact(1), Assigned, "Mono", "One front centre channel."),
@@ -724,12 +726,14 @@ wire_codec::value_table! {
         (Exact(18), Assigned, "6/7.1", "A 7.1 bed plus six height speakers."),
         (Exact(19), Assigned, "5/6.1", "A 7.1 bed plus four height speakers."),
         (Exact(20), Assigned, "7/6.1", "A 7.1 bed with a screen-edge pair and four height speakers."),
+        (Exact(21), Assigned, "Binaural", "Left and right ear channels for headphone playback only."),
+        (Range(22, 63), Reserved, "Reserved", "Reserved channel configuration."),
     ]
 }
 
 /// Speaker position entry inside `ChannelLayoutBox` (`chnl`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "chnl_position", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.4.2")]
+#[wire(name = "chnl_position", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.4.2", semantics = "12.2.4.3")]
 pub struct ChannelPosition {
     /// CICP speaker position code. Value 126 signals explicit azimuth and elevation coordinates that follow.
     #[wire(values = SpeakerPosition)]
@@ -764,7 +768,7 @@ impl WireInspect for ChannelPosition {
 
 /// `ChannelLayoutBox` (`chnl` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "chnl", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.4.2")]
+#[wire(name = "chnl", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.4.2", semantics = "12.2.4.3")]
 pub struct ChannelLayoutBox {
     /// Version and flags selecting the channel layout syntax.
     #[wire(domain = Structure)]
@@ -1019,6 +1023,109 @@ mod tests {
     }
 
     #[test]
+    fn headphone_positions_are_distinct_from_front_stereo_and_reserved_codes() {
+        use wire_codec::{RefRole, ValueStatus};
+
+        // A pair of binaural channels followed by the independent object count.
+        let raw = [0, 0, 0, 0, 3, 0, 43, 44, 5];
+        let report = ChannelLayoutBox::inspect_slice_with(&raw, 2);
+        let layout = ChannelLayoutBox::decode_with_exact(&raw[..], 2).unwrap();
+        assert_eq!(report.parsed.unwrap(), layout);
+        assert_eq!(layout.encode_to_bytes().unwrap().as_ref(), raw);
+        assert_eq!(layout.object_count, Some(5));
+        for (idx, label) in [(0, "Lear"), (1, "Rear")] {
+            let pos = layout.positions[idx];
+            assert_eq!(pos.speaker_position, raw[6 + idx]);
+            assert_eq!((pos.azimuth, pos.elevation), (None, None));
+            let node = report
+                .tree
+                .find_by_path(&format!("positions[{idx}].speaker_position"))
+                .unwrap();
+            assert_eq!(node.span.byte_range(), 6 + idx..7 + idx);
+            assert_eq!(
+                report.tree.node_at_bit(node.span.start),
+                BitHit::Node(node.id)
+            );
+            let row = node.value_info().unwrap();
+            assert_eq!((row.status, row.label), (ValueStatus::Assigned, label));
+            assert!(
+                node.semantics()
+                    .refs()
+                    .any(|r| r.role == RefRole::ValueTable
+                        && r.spec.id == "ISO/IEC 23091-3"
+                        && r.spec.edition == "2018/Amd 1:2022"
+                        && r.clause == Some("Table 2"))
+            );
+        }
+        for (end, path) in [
+            (5, "defined_layout"),
+            (6, "positions[0].speaker_position"),
+            (7, "positions[1].speaker_position"),
+        ] {
+            let partial = ChannelLayoutBox::inspect_slice_with(&raw[..end], 2);
+            for error in [
+                partial.parsed.unwrap_err(),
+                ChannelLayoutBox::decode_with_exact(&raw[..end], 2).unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error,
+                    Mp4FormatError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+                ));
+            }
+            let field = partial.tree.find_by_path(path).unwrap();
+            assert_eq!(field.status, NodeStatus::Truncated);
+            assert_eq!(field.span.byte_range(), end..end);
+            assert!(field.value_info().is_none());
+        }
+    }
+
+    #[test]
+    fn predefined_channel_layout_uses_its_own_table_and_omission_map() {
+        use wire_codec::{RefRole, ValueStatus};
+
+        // The binaural layout uses a bitmap instead of the two explicit
+        // speaker positions. A clear bitmap retains both channels.
+        let raw = [0, 0, 0, 0, 1, 21, 0, 0, 0, 0, 0, 0, 0, 0];
+        let report = ChannelLayoutBox::inspect_slice_with(&raw, 2);
+        let layout = ChannelLayoutBox::decode_with_exact(&raw[..], 2).unwrap();
+        assert_eq!(report.parsed.unwrap(), layout);
+        assert_eq!(layout.encode_to_bytes().unwrap().as_ref(), raw);
+        assert_eq!(layout.defined_layout, Some(21));
+        assert_eq!(layout.omitted_channels_map, Some(0));
+        assert!(layout.positions.is_empty());
+        let code = report.tree.find_by_path("defined_layout").unwrap();
+        assert_eq!(code.span.byte_range(), 5..6);
+        let row = code.value_info().unwrap();
+        assert_eq!((row.status, row.label), (ValueStatus::Assigned, "Binaural"));
+        let table = code.desc.semantics.values.unwrap();
+        assert_eq!(
+            table.refs,
+            &[media_standards::ISO_23091_3_2018_AMD1_2022
+                .reference(RefRole::ValueTable, Some("Table 3"))]
+        );
+        assert!(
+            code.semantics()
+                .refs()
+                .any(|r| r.spec == &media_standards::ISO_14496_12_2026
+                    && r.role == RefRole::Semantics
+                    && r.clause == Some("12.2.4.3"))
+        );
+        assert_eq!(table.lookup(2).unwrap().label, "Stereo");
+        for layout in 22..=63 {
+            assert_eq!(table.lookup(layout).unwrap().status, ValueStatus::Reserved);
+        }
+        assert!(table.lookup(64).is_none());
+        for len in 6..raw.len() {
+            let short = ChannelLayoutBox::inspect_slice_with(&raw[..len], 2);
+            assert!(short.parsed.is_err());
+            assert!(ChannelLayoutBox::decode_with_exact(&raw[..len], 2).is_err());
+            let map = short.tree.find_by_path("omitted_channels_map").unwrap();
+            assert_eq!(map.status, NodeStatus::Truncated);
+            assert_eq!(map.span.byte_range(), 6..len);
+        }
+    }
+
+    #[test]
     fn explicit_channel_positions_use_sample_entry_count_before_object_count() {
         // Two speakers, including explicit -30 degree azimuth, followed by four objects.
         let raw = [0, 0, 0, 0, 3, 0, 1, 126, 0xff, 0xe2, 5, 4];
@@ -1034,7 +1141,7 @@ mod tests {
         assert_eq!(layout_code.value_info().unwrap().label, "Explicit");
         assert_eq!(speaker.value_info().unwrap().label, "Explicit");
         let speakers = speaker.desc.semantics.values.unwrap();
-        for code in [32, 35, 43, 125] {
+        for code in [32, 35, 45, 125] {
             assert_eq!(
                 speakers.lookup(code).unwrap().status,
                 wire_codec::ValueStatus::Reserved
@@ -1045,17 +1152,6 @@ mod tests {
             wire_codec::ValueStatus::Unspecified
         );
         assert!(speakers.lookup(128).is_none());
-        assert_eq!(
-            layout_code
-                .desc
-                .semantics
-                .values
-                .unwrap()
-                .lookup(2)
-                .unwrap()
-                .label,
-            "Stereo"
-        );
         assert_eq!(layout.object_count, Some(4));
         assert_eq!(layout.encode_to_bytes().unwrap().as_ref(), raw);
         let pos = report.tree.find_by_path("positions[1].azimuth").unwrap();
