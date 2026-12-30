@@ -577,12 +577,57 @@ impl SpatialProf {
         (data, hash)
     }
 
-    pub fn split_independent_strps(self) -> Vec<u8> {
+    fn repeated_independent_colpic(self) -> Vec<u8> {
         let mut data = self.native_mixed_chain(true);
-        data[136] |= 0x04; // sps_smvd_enabled_flag on layer 0
-        // At POC 2, select the independent ColPic again. On that
-        // producer L0 keeps POC 1, but L1 now refers to POC 0.
+        // At POC 2, select the independent ColPic again.
         data.copy_within(884..901, 1188);
+        data
+    }
+
+    // VTM 24.0, OLS 2. The independent layer selects the intra
+    // POC 0, then the inter POC 1 on the opposite list. The latter
+    // supplies a nonzero temporal AMVP and a merge candidate.
+    pub fn independent_tmvp(self) -> (Vec<u8>, Vec<u8>, &'static str) {
+        let mut data = self.repeated_independent_colpic();
+        // Enable temporal MVP and SMVD in the base SPS. Repack the
+        // embedded PH and SH for POCs 1 and 2, with TMVP off at POC 3.
+        data[136..142].copy_from_slice(&[0xaa, 0xfe, 0xfa, 0xec, 0x62, 0x04]);
+        data[696..700].copy_from_slice(&[0x54, 0x8b, self.pair(0x58, 0x5a)[0], 0x6f]);
+        data.splice(1282..1286, [0x21, 0x22, 0xd6, 0x37, 0x80]);
+        data.splice(988..992, [0x25, 0x22, 0xd6, self.pair(0x9b, 0x1b)[0], 0xc0]);
+        let mut split = data.clone();
+        split[990..993].copy_from_slice(&[0xd2, self.pair(0xa6, 0x86)[0], 0xf0]);
+        let upper = match self {
+            Self::L0 => "1e5a538bf3046026055da7398fd70a78814c5d21fdce5d25c1a5a2d4914cff87",
+            Self::L1 => "b7b23fc77a46a0c1aff265a39b3d8537f3925e4eba3c1f4c834140a552aebf55",
+        };
+        (data, split, upper)
+    }
+
+    // Same motion and output. POC 2 selects L1[14] as ColPic while
+    // the first CU uses L0[0]. Equation (150) uses the SPS flag for
+    // the repeated zero deltas even with the PPS flag clear.
+    pub fn last_independent_colpic(self, pps_weighted_pred: bool) -> Vec<u8> {
+        let mut data = self.repeated_independent_colpic();
+        if pps_weighted_pred {
+            data[154] |= 0x20;
+        }
+        // Remove the SPS RPL indices from POCs 1 and 3, with TMVP off.
+        data[696..698].copy_from_slice(&[0x44, 0x96]);
+        data[1282..1284].copy_from_slice(&[0x21, 0x25]);
+        data.splice(
+            988..992,
+            [0x25, 0x25, 0x84, 0x3f, 0xff, 0xe3, 0xc1, 0xe6, 0xf0],
+        );
+        // Enable weighted prediction and TMVP. Carry both RPLs inline.
+        data.splice(86..142, [0x7c, 0x1a, 0xaf, 0xef, 0xae, 0xc6, 0x20, 0x40]);
+        data
+    }
+
+    pub fn split_independent_strps(self) -> Vec<u8> {
+        let mut data = self.repeated_independent_colpic();
+        data[136] |= 0x04; // sps_smvd_enabled_flag on layer 0
+        // The producer keeps POC 1 on L0 but refers to POC 0 on L1.
         data.splice(990..992, [0xa5, 0x1b, 0xc0]);
         data
     }

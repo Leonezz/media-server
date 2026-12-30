@@ -6130,8 +6130,8 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
 
 #[test]
 fn an_independent_colpic_still_requires_one_shared_strp_with_smvd_enabled() {
-    for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_suffix_sei(&case.split_independent_strps());
+    let reject = |bad: &[u8], good: &[u8], base_hash: &str| {
+        let bad = without_suffix_sei(bad);
         let mut decoder = LayeredDecoder::default();
         let mut support = LayeredDecodeSupport::default();
         for (i, au) in bad[..2].iter().enumerate() {
@@ -6163,14 +6163,94 @@ fn an_independent_colpic_still_requires_one_shared_strp_with_smvd_enabled() {
         ));
         // The next CVSS restores both the hidden base and the upper references.
         let mut hash = Sha256::new();
-        for au in &without_suffix_sei(&case.independent_smvd().0) {
+        for (i, au) in without_suffix_sei(good).iter().enumerate() {
+            preflight(&mut support, au, &[3 * i, 3 * i + 1, 3 * i + 2]);
             let pics = decoder.decode_without_block_maps(au).unwrap();
             hash_samples(&mut hash, pics[0].as_ref().unwrap());
         }
-        assert_eq!(
-            format!("{:x}", hash.finalize()),
-            "eb2935f1f51979e317276346790b4eb4cdd8ab97ccd07dec83693ec6627440ee"
+        assert_eq!(format!("{:x}", hash.finalize()), base_hash);
+    };
+    for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
+        reject(
+            &case.split_independent_strps(),
+            &case.independent_smvd().0,
+            "eb2935f1f51979e317276346790b4eb4cdd8ab97ccd07dec83693ec6627440ee",
         );
+        let (good, split, _) = case.independent_tmvp();
+        reject(
+            &split,
+            &good,
+            "b03a043f0142f36baf37c098f665ad57adb35594d0465c4504448980b5fe6485",
+        );
+    }
+}
+
+#[test]
+fn an_independent_colpic_exports_its_reconstructed_temporal_motion() {
+    for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
+        let (data, _, upper) = case.independent_tmvp();
+        let aus = without_suffix_sei(&data);
+        let steps = preflight_three_layers(&aus);
+        let [local, direct] = case.pair(0, 1);
+        for (i, list) in [(1, direct), (2, local)] {
+            let base = aus[i].pictures().next().unwrap();
+            assert!(base.is_independent_layer());
+            assert_eq!(
+                base.slices()[0].collocated_reference(base.picture_header()),
+                Some((list, 0))
+            );
+            let producer = &steps[i][0].batch.references[0];
+            let consumer = &steps[i][2].batch.references[0];
+            assert_eq!(producer.collocated.unwrap().id(), Some(3 * i - 3));
+            assert_eq!(consumer.collocated.unwrap().id(), Some(3 * i));
+            assert_eq!(consumer.lists[local][0].source.id(), Some(3 * i - 1));
+        }
+        let middle = "a6b4bbacdaec8d453d9efa0b80fc9afe459d1d4c9a322111bd98c524ce2a5f84";
+        let check = |pictures: &[VvcLayeredAccessUnit]| {
+            check_resampled_outputs(pictures, [middle, upper], |i, _, top| {
+                if i == 2 {
+                    // In 1/16 units the base combines (-48, 0) from its
+                    // POC 1 at (16, 16) with the coded MVD (48, -16).
+                    // Only the STRP matches that field's short-term marking.
+                    assert_eq!(
+                        top.subblock_at(0, 0),
+                        Some(case.pair(direct_vector(1)(0, -16), None))
+                    );
+                    assert_eq!(
+                        top.subblock_at(16, 16),
+                        Some(case.pair(direct_vector(1)(-48, -16), None))
+                    );
+                } else if i == 3 {
+                    assert_eq!(
+                        top.at(0, 0).unwrap().motion,
+                        InterMotion::Translational(
+                            case.pair(direct_vector(2)(-48, -16), direct_vector(3)(0, 0))
+                        )
+                    );
+                }
+            });
+        };
+        check(&aus);
+        for weighted in [false, true] {
+            let repeated = without_suffix_sei(&case.last_independent_colpic(weighted));
+            let base = repeated[2].pictures().next().unwrap();
+            assert!(base.config().sequence().sps_weighted_pred_flag);
+            assert_eq!(base.config().picture().pps_weighted_pred_flag, weighted);
+            assert_eq!(
+                base.slices()[0].collocated_reference(base.picture_header()),
+                Some((1, 14))
+            );
+            let steps = preflight_three_layers(&repeated);
+            let refs = &steps[2][0].batch.references[0];
+            assert_eq!(refs.lists[1].len(), 15);
+            assert!(
+                refs.lists[1]
+                    .iter()
+                    .all(|r| r.active && r.source.id() == Some(3))
+            );
+            assert_eq!(refs.collocated, Some(refs.lists[1][14].source));
+            check(&repeated);
+        }
     }
 }
 

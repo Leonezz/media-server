@@ -1894,6 +1894,33 @@ fn mixed_ilrp_replay_recovers_with_the_independent_colpic() {
             "inter-layer collocated picture",
         );
         check_mixed_amvp_replay(&restored, case, digest, 3, case.pair(48, 0));
+
+        let (good, split, digest) = case.independent_tmvp();
+        for session in [
+            recover(split, good, "inter-layer collocated picture"),
+            open(
+                "last.vvc",
+                ended(&without_hashes(&case.last_independent_colpic(false))),
+            ),
+        ] {
+            let frames = assemblies(&session).unwrap().frames();
+            check_layered_displays(&session, digest, &[1, 2, 4, 5, 7, 8, 10, 11], |i, units| {
+                let mv = |j: usize, poc, x, y| spatial_vector(frames[j].record, poc, 0, x, y);
+                if i == 8 {
+                    // SbCol reads hidden PU 6. Its short-term candidate
+                    // refers to the previous upper picture at PU 5.
+                    assert_eq!(
+                        units.subblock_at(0, 0).unwrap().vectors,
+                        case.pair(mv(5, 1, 0, -16), None)
+                    );
+                } else if i == 11 {
+                    assert_eq!(
+                        units.at(0, 0).unwrap().motion,
+                        SpatialMotion::Translational(case.pair(mv(8, 2, -48, -16), mv(9, 3, 0, 0)))
+                    );
+                }
+            });
+        }
     }
 }
 

@@ -661,12 +661,14 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // §§8.3.5 and 7.3.11.5. Repeating one STRP across
                     // both lists cannot form a symmetric pair, so the
                     // producer never reads sym_mvd_flag.
+                    // If the producer itself used TMVP, native_strps
+                    // checks its own ColPic slot against the same binding.
+                    // Borrow its final motion field for this PU.
                     if decode.mixed_prediction_lists
                         && decode.sampling.unshifted()
                         && picture.is_independent_layer()
                         && plans[source.index].0.sampling.unshifted()
                         && direct_tools(&picture.coded_picture())
-                        && picture.picture_header().ph_temporal_mvp_enabled_flag != Some(true)
                         && let Some(base) = active().next()
                         && active().all(|r| r == base)
                         && let Some(pocs) =
