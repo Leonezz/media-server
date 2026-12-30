@@ -227,6 +227,7 @@ macro_rules! box_catalog {
         boxes { $($kind:ident, $cc:ident, $spec:ident, $full:literal, $container:literal, $description:literal;)+ }
         sample_entries { $($entry:ident, $format:ident, $source:ident, $is_full:literal, $is_container:literal, $meaning:literal;)+ }
         registered_entries { $($registered:expr,)+ }
+        registered_data_entries { $($data_entry:expr,)+ }
         track_references { $($reference:expr,)+ }
     ) => {
         static CATALOG: &[BoxCatalogRow] = &[
@@ -263,7 +264,7 @@ macro_rules! box_catalog {
                 (media_standards::ISO_14496_12_2026, Some("8.7.2.2")),
                 (media_standards::QTFF, None),
             ],
-            [codes::URL_, codes::URN_, codes::ALIS,]
+            [codes::URL_, codes::URN_, codes::ALIS, $($data_entry,)+]
         }
 
         crate::fourcc::fourcc_table! {
@@ -279,6 +280,7 @@ macro_rules! box_catalog {
             [
                 $(codes::$cc,)+
                 $(FourCC::$format.value($meaning),)+
+                $($data_entry,)+
                 $($reference,)+
                 codes::UUID,
                 FourCC::registered(b"pitm", "Primary item reference."),
@@ -463,6 +465,10 @@ box_catalog! {
         FourCC::registered(b"encm", "Protected metadata sample entry."),
         FourCC::registered(b"encs", "Protected Systems stream sample entry."),
         FourCC::registered(b"enct", "Protected text sample entry."),
+    }
+    registered_data_entries {
+        FourCC::registered(b"imdt", "Data reference to an imda box by its explicit identifier."),
+        FourCC::registered(b"snim", "Data reference to an imda box by the movie fragment sequence number."),
     }
     track_references {
         FourCC::registered(b"adda", "Track reference in tref. Additional audio track."),

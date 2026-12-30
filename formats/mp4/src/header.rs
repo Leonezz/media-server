@@ -479,11 +479,18 @@ pub(crate) fn decode_atom_list<C: ByteCursor>(
         c,
         (box_scope, header_scope, payload_scope),
         0,
-        terminator,
+        terminator.map(|(parent, field)| ListEnd::ZeroTerminator(parent, field)),
         BoxHeader::F.box_type,
         |_| Ok(()),
         |hdr, sub, _| on_child(hdr, sub),
     )
+}
+
+/// An earlier stopping point inside a bounded payload. Ordinary lists
+/// continue until the parent runs out of bytes.
+pub(crate) enum ListEnd {
+    EntryCount(usize),
+    ZeroTerminator(FourCC, FieldSpec),
 }
 
 /// Validate sibling types in the header scope, using the same field for the
@@ -496,7 +503,7 @@ pub(crate) fn decode_list_at<C: ByteCursor>(
         impl ScopeTarget,
     ),
     base: usize,
-    terminator: Option<(FourCC, FieldSpec)>,
+    end: Option<ListEnd>,
     type_field: FieldSpec,
     mut check_type: impl FnMut(FourCC) -> Mp4FormatResult<()>,
     mut on_child: impl FnMut(BoxHeader, &mut C::Sub, std::ops::Range<usize>) -> Mp4FormatResult<()>,
@@ -504,8 +511,11 @@ pub(crate) fn decode_list_at<C: ByteCursor>(
     let initial = c.remaining();
     let mut idx = 0u32;
     while c.has_remaining() {
+        if matches!(end, Some(ListEnd::EntryCount(count)) if idx as usize == count) {
+            break;
+        }
         if c.remaining() == 4
-            && let Some((parent, field)) = terminator
+            && let Some(ListEnd::ZeroTerminator(parent, field)) = end
         {
             return c.try_map_u32_be(field, |word| {
                 if word == 0 {

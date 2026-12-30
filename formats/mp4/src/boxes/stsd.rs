@@ -35,7 +35,7 @@ use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::{
-        BoxHeader, FullBoxHeader, RawBox, decode_child_boxes, decode_list_at, encode_box,
+        BoxHeader, FullBoxHeader, ListEnd, RawBox, decode_child_boxes, decode_list_at, encode_box,
         encode_raw_box, finish_exact_sub,
     },
 };
@@ -2400,8 +2400,8 @@ impl VisualChildren {
         mut entry: VisualEntry<'_>,
     ) -> Mp4FormatResult<()> {
         let f = &SampleEntry::F;
-        let terminator =
-            matches!(entry, VisualEntry::QuickTime(_)).then_some((parent, f.terminator));
+        let terminator = matches!(entry, VisualEntry::QuickTime(_))
+            .then_some(ListEnd::ZeroTerminator(parent, f.terminator));
         // Check the original type field while the header is still in scope,
         // including for a large-size box whose size follows the FourCC.
         let (required, is_av2) = match entry {
@@ -2536,10 +2536,16 @@ impl VisualChildren {
     syntax = "4.2.2",
     doc = "Bounded payload of each child sample entry box inside `stsd`."
 )]
-#[wire_transient(
+#[wire_opaque(
+    trailing_bytes,
+    direct_only,
+    syntax = "4.2.2",
+    doc = "Unrecognized FullBox extension bytes following the declared sample descriptions."
+)]
+#[wire_opaque(
     extra_entry,
     local,
-    doc = "Skipped bytes of a child box beyond `entry_count`, or the remainder of a malformed entry kept as an opaque placeholder during movie scanning."
+    doc = "Unparsed remainder of a malformed entry kept as a placeholder during movie scanning."
 )]
 pub struct SampleDescriptionBox {
     /// Version zero or one uses the same description table. ISO AudioSampleEntryV1 requires version one.
@@ -2588,45 +2594,41 @@ impl SampleDescriptionBox {
             c,
             (f.entries, f.box_header, f.box_payload),
             base + 8,
-            None,
+            Some(ListEnd::EntryCount(entry_count)),
             f.box_type,
             |_| Ok(()),
             |hdr, sub, payload| {
-                if entries.len() < entry_count {
-                    let parsed = SampleEntry::decode_payload(
-                        sub,
-                        hdr.box_type,
-                        full_header.version,
-                        hdr.header_size,
-                    )
-                    .and_then(|entry| {
-                        finish_exact_sub(sub)?;
-                        Ok(entry)
-                    });
-                    let Some(scan) = &mut scan else {
-                        entries.push(parsed?);
-                        return Ok(());
-                    };
-                    let mut extent = super::moov::DescriptionExtent {
-                        range: payload.start - hdr.header_size as usize..payload.end,
-                        format: hdr.box_type,
-                        error: None,
-                    };
-                    match parsed {
-                        Ok(entry) => entries.push(entry),
-                        Err(error) => {
-                            // Preserve the physical slot. Otherwise every later
-                            // stsc/tfhd index would address the wrong description.
-                            extent.error = Some(error);
-                            sub.advance(f.extra_entry, sub.remaining())?;
-                            let mut raw = ByteReader::from_bytes(scan.input.slice(payload));
-                            entries.push(SampleEntry::opaque(&mut raw, hdr.box_type)?);
-                        }
+                let parsed = SampleEntry::decode_payload(
+                    sub,
+                    hdr.box_type,
+                    full_header.version,
+                    hdr.header_size,
+                )
+                .and_then(|entry| {
+                    finish_exact_sub(sub)?;
+                    Ok(entry)
+                });
+                let Some(scan) = &mut scan else {
+                    entries.push(parsed?);
+                    return Ok(());
+                };
+                let mut extent = super::moov::DescriptionExtent {
+                    range: payload.start - hdr.header_size as usize..payload.end,
+                    format: hdr.box_type,
+                    error: None,
+                };
+                match parsed {
+                    Ok(entry) => entries.push(entry),
+                    Err(error) => {
+                        // Preserve the physical slot. Otherwise every later
+                        // stsc/tfhd index would address the wrong description.
+                        extent.error = Some(error);
+                        sub.advance(f.extra_entry, sub.remaining())?;
+                        let mut raw = ByteReader::from_bytes(scan.input.slice(payload));
+                        entries.push(SampleEntry::opaque(&mut raw, hdr.box_type)?);
                     }
-                    scan.track().entries.push(extent);
-                } else {
-                    sub.advance(f.extra_entry, sub.remaining())?;
                 }
+                scan.track().entries.push(extent);
                 Ok(())
             },
         )?;
@@ -2636,6 +2638,9 @@ impl SampleDescriptionBox {
                 expected: entry_count as u64,
                 actual: entries.len() as u64,
             });
+        }
+        if c.has_remaining() {
+            c.advance(f.trailing_bytes, c.remaining())?;
         }
         Ok(Self {
             full_header,
@@ -2932,6 +2937,95 @@ mod tests {
                 })
             ));
             assert_eq!(&buf[..], b"prefix");
+        }
+    }
+
+    #[test]
+    fn sample_description_count_ends_the_list_before_any_extension_bytes() {
+        let sample = b"\0\0\0\x10resa\0\0\0\0\0\0\0\x01";
+        let extra = b"\0\0\0\x0cavc1abc!";
+        for (count, entry) in [(0, &[][..]), (1, &sample[..])] {
+            let prefix = [&[0, 0, 0, 0, 0, 0, 0, count][..], entry].concat();
+            let expected = SampleDescriptionBox::decode_exact(prefix.as_slice()).unwrap();
+            for len in 0..=extra.len() {
+                let input = [prefix.as_slice(), &extra[..len]].concat();
+                let report = SampleDescriptionBox::inspect_slice(&input);
+                let decoded = SampleDescriptionBox::decode_exact(input.as_slice()).unwrap();
+                assert_eq!(decoded, expected);
+                assert_eq!(report.parsed.unwrap(), expected);
+                assert_eq!(decoded.entries.len(), usize::from(count));
+                assert!(report.tree.diagnostics.is_empty());
+                assert_eq!(
+                    report.tree.root().unwrap().span.byte_range(),
+                    0..input.len()
+                );
+                assert!(
+                    report
+                        .tree
+                        .find_by_path(&format!("entries[{count}]"))
+                        .is_none()
+                );
+                let tail = report.tree.find_by_path("trailing_bytes");
+                if len == 0 {
+                    assert!(tail.is_none());
+                    continue;
+                }
+                let tail = tail.unwrap();
+                assert_eq!(tail.span.byte_range(), prefix.len()..input.len());
+                assert_eq!(tail.status, NodeStatus::Ok);
+                assert!(report.tree.coverage_map().is_opaque(tail.id));
+                assert_eq!(
+                    report.tree.node_at_bit(tail.span.start),
+                    BitHit::Node(tail.id)
+                );
+                assert_eq!(&input[tail.span.byte_range()], &extra[..len]);
+            }
+            let input = [prefix.as_slice(), extra].concat();
+            for split in 1..input.len() {
+                let (a, b) = input.split_at(split);
+                let mut segmented = std::collections::VecDeque::from([b, a].concat());
+                segmented.rotate_right(split);
+                assert_eq!(segmented.as_slices(), (a, b));
+                assert_eq!(
+                    SampleDescriptionBox::decode_exact(segmented).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn declared_sample_description_still_reports_short_header_and_payload() {
+        // Leave enough bytes in the first description to pass the table's
+        // aggregate minimum size check even when the second header is short.
+        let first = b"\0\0\0\0\0\0\0\x02\0\0\0\x20resa\0\0\0\0\0\0\0\x01abcdefghijklmnop";
+        for (tail, field, start) in [
+            (&b"\0\0\0\x0cavc"[..], "box_header.box_type", 4),
+            (
+                &b"\0\0\0\x0cavc1abc!"[..],
+                "box_payload.visual.reserved_6",
+                8,
+            ),
+        ] {
+            let raw = [first.as_slice(), tail].concat();
+            let report = SampleDescriptionBox::inspect_slice(&raw);
+            for error in [
+                SampleDescriptionBox::decode_exact(raw.as_slice()).unwrap_err(),
+                report.parsed.unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error,
+                    Mp4FormatError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+                ));
+            }
+            let node = report
+                .tree
+                .find_by_path(&format!("entries[1].{field}"))
+                .unwrap();
+            assert_eq!(node.span.byte_range(), first.len() + start..raw.len());
+            assert_eq!(node.status, NodeStatus::Truncated);
+            assert!(node.value_info().is_none());
+            assert!(report.tree.find_by_path("trailing_bytes").is_none());
         }
     }
 

@@ -181,6 +181,68 @@ fn entry_headers_distinguish_sample_formats_from_data_references() {
 }
 
 #[test]
+fn identified_media_data_references_have_contextual_fourccs_and_preserve_their_payloads() {
+    use wire_codec::{BitHit, RefRole, ValueStatus};
+
+    // One self-contained URL, then references by imda identifier and by
+    // the enclosing movie fragment's sequence number, respectively.
+    let raw = b"\0\0\0\0\0\0\0\x03\0\0\0\x0curl \0\0\0\x01\
+                \0\0\0\x10imdt\0\0\0\0\x01\x23\x45\x67\0\0\0\x0csnim\0\0\0\0";
+    let report = DataReferenceBox::inspect_slice(raw);
+    let data = DataReferenceBox::decode_exact(&raw[..]).unwrap();
+    assert_eq!(report.parsed.unwrap(), data);
+    assert_eq!(data.encode_to_bytes().unwrap().as_ref(), raw);
+    for (index, code, start) in [(1, b"imdt", 24), (2, b"snim", 40)] {
+        let path = format!("entries[{index}].box_header.box_type");
+        let node = report.tree.find_by_path(&path).unwrap();
+        assert_eq!(node.desc.key, "mp4-formats/dref@1.box_type");
+        assert_eq!(node.span.byte_range(), start..start + 4);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+        let value = node.value_info().unwrap();
+        assert_eq!(value.label.as_bytes(), code);
+        assert_eq!(value.status, ValueStatus::Assigned);
+        assert!(
+            node.semantics()
+                .refs()
+                .any(|r| r.role == RefRole::ValueTable
+                    && r.spec == &media_standards::ISO_14496_12_2026
+                    && r.clause == Some("8.7.2.2"))
+        );
+        assert!(!data.entries[index].is_self_contained());
+        let header = BoxHeader::inspect_slice(&raw[start - 4..start + 4]);
+        assert_eq!(header.parsed.unwrap().box_type, FourCC::new(*code));
+        assert_eq!(
+            header.tree.find_by_path("box_type").unwrap().value_info(),
+            Some(value)
+        );
+        let format = SampleDescriptionBox::F.box_type.descriptor();
+        assert!(format.resolve(Some(&node.value)).value.is_none());
+
+        for end in start..start + 4 {
+            let mut short = raw[..end].to_vec();
+            short[7] = (index + 1) as u8;
+            let partial = DataReferenceBox::inspect_slice(&short);
+            for error in [
+                partial.parsed.unwrap_err(),
+                DataReferenceBox::decode_exact(short.as_slice()).unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error,
+                    Mp4FormatError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+                ));
+            }
+            let field = partial.tree.find_by_path(&path).unwrap();
+            assert_eq!(field.span.byte_range(), start..end);
+            assert_eq!(field.status, NodeStatus::Truncated);
+            assert!(field.value_info().is_none());
+        }
+    }
+}
+
+#[test]
 fn track_dimensions_distinguish_fixed_point_storage_from_derived_pixels() {
     let mut bytes = [0u8; 84];
     bytes[15] = 1;
@@ -1100,6 +1162,16 @@ fn check_movie_inventory(mut movie: MovieBox, other: SampleEntry) {
     };
     let config = field(intact.tracks[0].entries[0].range.clone(), b"avcC");
     let table = field(intact.tracks[1].range.clone(), b"stts");
+    // Bound the last track's description table to the first entry. The
+    // remaining bytes start with an illegal child size and must not become
+    // a recoverable slot, a rejected track, or a header in the syntax tree.
+    let last_track = &intact.tracks[2];
+    let count = last_track.stsd_range.as_ref().unwrap().start + 12;
+    let extension = last_track.entries[1].range.clone();
+    bytes[count..count + 4].copy_from_slice(&1u32.to_be_bytes());
+    bytes[extension.start..extension.start + 4].fill(0);
+    movie.tracks[2].mdia.minf.stbl.stsd.entries.truncate(1);
+    assert_eq!(MovieBox::decode_exact(bytes.as_slice()).unwrap(), movie);
     bytes[config..config + 4].copy_from_slice(b"xxxx");
     bytes[table - 4..table].copy_from_slice(&u32::MAX.to_be_bytes());
     let bytes = Bytes::from(bytes);
@@ -1120,6 +1192,18 @@ fn check_movie_inventory(mut movie: MovieBox, other: SampleEntry) {
     }
     assert!(traced.tracks[0].entries[0].error.is_some());
     assert!(traced.tracks[1].error.is_some());
+    for recovered in [&inventory, &traced] {
+        assert_eq!(recovered.tracks[2].entries.len(), 1);
+        assert!(recovered.tracks[2].error.is_none());
+    }
+    let wire_codec::BitHit::Node(tail) = report
+        .tree
+        .node_at_bit(wire_codec::BitPos::from_byte(extension.start))
+    else {
+        panic!("missing opaque stsd extension")
+    };
+    assert!(report.tree.coverage_map().is_opaque(tail));
+    assert_eq!(report.tree.nodes[tail.index()].span.byte_range(), extension);
     let last = report
         .tree
         .nodes
