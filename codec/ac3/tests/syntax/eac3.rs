@@ -77,6 +77,27 @@ fn dec3_covers_each_stream_and_preserves_unassigned_extension_bytes() {
 }
 
 #[test]
+fn dec3_service_modes_are_bound_to_their_own_substream() {
+    // Same service code in three independent streams, acmod 0, 1 and 2.
+    let raw = [0x14, 2, 0x20, 0x70, 0, 0x20, 0x72, 0, 0x20, 0x74, 0];
+    let report = Eac3Config::inspect_slice(&raw);
+    let cfg = report.parsed.unwrap();
+    assert_eq!(cfg, Eac3Config::decode_exact(&raw[..]).unwrap());
+    assert_eq!(cfg.encode_to_bytes().unwrap().as_ref(), raw);
+    coverage(&report.tree, raw.len());
+    for (i, label) in [None, Some("Voice-over"), Some("Karaoke")]
+        .into_iter()
+        .enumerate()
+    {
+        let path = format!("fields.stream[{i}].bsmod");
+        field(&report.tree, &path, 25 + i * 24, 3, SyntaxValue::UInt(7));
+        let service = report.tree.find_by_path(&path).unwrap();
+        assert_eq!(service.desc.key, "codec-ac3/independent_substream@1.bsmod");
+        assert_eq!(service.value_info().map(|info| info.label), label);
+    }
+}
+
+#[test]
 fn dec3_rejects_impossible_dependent_counts_and_mixed_clocks() {
     for (raw, path) in [
         (
@@ -233,6 +254,161 @@ fn metadata_frame(
     }
     raw.extend(check.to_be_bytes());
     raw
+}
+
+fn checked_bsi(raw: &[u8]) -> SyntaxTree {
+    use codec_ac3::Eac3Frame;
+
+    let report = Eac3Frame::inspect_slice(raw);
+    let parsed = report.parsed.unwrap();
+    assert_eq!(parsed, Eac3Frame::decode_exact(raw).unwrap());
+    parsed.validate_crc().unwrap();
+    coverage(&report.tree, raw.len());
+    report.tree
+}
+
+fn bsi_code(tree: &SyntaxTree, path: &str, label: &str) {
+    let node = tree.find_by_path(&format!("body.bits.bsi.{path}")).unwrap();
+    let schema = if path.starts_with("mixing.") {
+        "mixing"
+    } else {
+        "enhanced_bit_stream_info"
+    };
+    let name = path.rsplit('.').next().unwrap();
+    assert_eq!(node.desc.key, format!("codec-ac3/{schema}@1.{name}"));
+    assert_eq!(node.value_info().unwrap().label, label, "{path}");
+}
+
+#[test]
+fn enhanced_service_mode_uses_the_already_decoded_channel_mode() {
+    for (mode, service, label) in [
+        (0, 7, None),
+        (0, 5, Some("Commentary")),
+        (1, 7, Some("Voice-over")),
+        (2, 7, Some("Karaoke")),
+        (7, 7, Some("Karaoke")),
+    ] {
+        let raw = metadata_frame(0, 0, 3, mode, |b| {
+            if mode == 0 {
+                b.write_bits(6, 62).unwrap(); // dialnorm2, compr2e
+            }
+            b.write_bit(false); // no mixing metadata
+            b.write_bit(true); // informational metadata
+            b.write_bits(3, service).unwrap();
+            // Remaining optional metadata flags are zero in the padded frame.
+        });
+        let tree = checked_bsi(&raw);
+        let node = tree.find_by_path("body.bits.bsi.bsmod").unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(service));
+        assert_eq!(node.value_info().map(|info| info.label), label);
+        assert_eq!(tree.find_by_path("dheadphonmod").is_some(), mode == 2);
+        assert_eq!(tree.find_by_path("dsurexmod").is_some(), mode == 7);
+    }
+}
+
+#[test]
+fn multichannel_mixing_and_production_codes_keep_their_own_gain_tables() {
+    let raw = metadata_frame(0, 0, 3, 7, |b| {
+        b.write_bit(true); // mixing metadata
+        b.write_bits(2, 1).unwrap(); // Lt/Rt
+        for gain in [1, 2, 3, 4] {
+            b.write_bits(3, gain).unwrap();
+        }
+        b.write_bit(true);
+        b.write_bits(6, 51).unwrap(); // programme at unity
+        b.write_bit(true);
+        b.write_bits(6, 0).unwrap(); // external programme muted
+        b.write_bits(2, 3).unwrap(); // variable controls
+        b.write_bits(5, 5).unwrap(); // seven bytes, including three fill bits
+        b.write_bit(true); // mixdata2e
+        b.write_bits(5, 0).unwrap(); // compression
+        for gain in 0..=8 {
+            if gain == 7 {
+                b.write_bit(true); // auxiliary channels
+            }
+            b.write_bit(true);
+            b.write_bits(4, gain).unwrap();
+        }
+        b.write_bits(4, 0).unwrap(); // no mixdata3, then fill
+        b.write_bit(false); // no block mixing
+        b.write_bit(true); // informational metadata
+        b.write_bits(5, 0).unwrap(); // bsmod, copyright, original
+        b.write_bits(2, 2).unwrap(); // Surround EX
+        b.write_bit(true); // production metadata
+        b.write_bits(5, 5).unwrap();
+        b.write_bits(2, 1).unwrap(); // large room
+        b.write_bit(true); // HDCD
+        b.write_bits(2, 0).unwrap(); // sourcefscod, addbsie
+    });
+    let tree = checked_bsi(&raw);
+    for (path, label) in [
+        ("mixing.dmixmod", "Lt/Rt"),
+        ("mixing.ltrtcmixlev", "+1.5 dB"),
+        ("mixing.lorocmixlev", "0 dB"),
+        ("mixing.ltrtsurmixlev", "-1.5 dB"),
+        ("mixing.lorosurmixlev", "-3 dB"),
+        ("mixing.pgmscl", "Programme gain"),
+        ("mixing.extpgmscl", "Mute"),
+        ("mixing.extpgmlscl", "-1 dB"),
+        ("mixing.extpgmcscl", "-2 dB"),
+        ("mixing.extpgmrscl", "-3 dB"),
+        ("mixing.extpgmlsscl", "-4 dB"),
+        ("mixing.extpgmrsscl", "-5 dB"),
+        ("mixing.extpgmlfescl", "-6 dB"),
+        ("mixing.dmixscl", "-8 dB"),
+        ("mixing.extpgmaux1scl", "-10 dB"),
+        ("mixing.extpgmaux2scl", "-12 dB"),
+        ("dsurexmod", "Surround EX or Pro Logic IIx"),
+        ("production[0].roomtyp", "Large room"),
+        ("production[0].adconvtyp", "HDCD"),
+    ] {
+        bsi_code(&tree, path, label);
+    }
+    assert!(tree.find_by_path("dsurmod").is_none());
+    truncated::<codec_ac3::Eac3Frame>(&raw);
+}
+
+#[test]
+fn dual_mono_pan_and_stereo_matrix_codes_follow_the_channel_mode() {
+    let mono = metadata_frame(0, 0, 3, 0, |b| {
+        b.write_bits(5, 31).unwrap(); // second dialnorm
+        b.write_bit(false); // no second compression
+        b.write_bit(true); // mixing metadata
+        b.write_bit(false); // no first programme scale
+        b.write_bit(true);
+        b.write_bits(6, 0).unwrap(); // mute the second programme
+        b.write_bits(3, 0).unwrap(); // no external scale or extra controls
+        for angle in [239, 240] {
+            b.write_bit(true);
+            b.write_bits(8, angle).unwrap();
+            b.write_bits(6, 0).unwrap();
+        }
+        b.write_bits(3, 0).unwrap(); // no block, informational or additional metadata
+    });
+    let tree = checked_bsi(&mono);
+    bsi_code(&tree, "mixing.pgmscl2", "Mute");
+    bsi_code(&tree, "mixing.pan[0].panmean", "Clockwise angle");
+    bsi_code(&tree, "mixing.pan[1].panmean", "Reserved");
+    let reserved = tree.find_by_path("pan[1].panmean").unwrap();
+    assert_eq!(reserved.value, SyntaxValue::UInt(240));
+    assert_eq!(
+        reserved.value_info().unwrap().status,
+        wire_codec::ValueStatus::Reserved
+    );
+    assert!(tree.find_by_path("pgmscl").is_none());
+
+    let stereo = metadata_frame(0, 0, 3, 2, |b| {
+        b.write_bit(false); // no mixing metadata
+        b.write_bit(true); // informational metadata
+        b.write_bits(5, 0).unwrap();
+        b.write_bits(2, 2).unwrap(); // Dolby Surround
+        b.write_bits(2, 1).unwrap(); // no headphone processing
+        b.write_bits(3, 0).unwrap(); // audprodie, sourcefscod, addbsie
+    });
+    let tree = checked_bsi(&stereo);
+    bsi_code(&tree, "dsurmod", "Dolby Surround");
+    bsi_code(&tree, "dheadphonmod", "Not encoded");
+    assert!(tree.find_by_path("dsurexmod").is_none());
 }
 
 #[test]

@@ -3,7 +3,11 @@
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
 use super::Eac3StreamType;
-use crate::{Ac3Error, config::checked, trailer::remaining};
+use crate::{
+    Ac3Error,
+    config::{AudioCodingMode, checked},
+    trailer::remaining,
+};
 
 wire_codec::value_table! {
     ProgrammeScale, "eac3.programme_scale", media_standards::ETSI_TS_102_366_V141, "Annex E.1.3.1.13",
@@ -426,14 +430,14 @@ pub(super) fn metadata(
     blocks: u8,
 ) -> Result<(), Ac3Error> {
     let f = Mixing::F;
-    if mode > 2 {
+    if AudioCodingMode::stereo_downmix(mode) {
         b.u8_bits(f.dmixmod, 2)?;
-        if mode % 2 == 1 {
-            b.u8_bits(f.ltrtcmixlev, 3)?;
-            b.u8_bits(f.lorocmixlev, 3)?;
-        }
     }
-    if mode >= 4 {
+    if AudioCodingMode::three_front(mode) {
+        b.u8_bits(f.ltrtcmixlev, 3)?;
+        b.u8_bits(f.lorocmixlev, 3)?;
+    }
+    if AudioCodingMode::surround(mode) {
         b.u8_bits(f.ltrtsurmixlev, 3)?;
         b.u8_bits(f.lorosurmixlev, 3)?;
     }

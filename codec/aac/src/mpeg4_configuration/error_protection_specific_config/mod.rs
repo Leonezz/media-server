@@ -31,21 +31,35 @@ wire_codec::value_table! {
     ]
 }
 
+const SRCPC: u8 = 0;
+const REED_SOLOMON: u8 = 1;
+const JOINT_REED_SOLOMON: u8 = 2;
+
 wire_codec::value_table! {
     ForwardErrorCorrection, "aac.ep.fec_type", media_standards::ISO_14496_3_2019, "1.8.3.1",
     [
-        (Exact(0), Assigned, "SRCPC", "Use the rate-compatible punctured convolutional code."),
-        (Exact(1), Assigned, "Reed-Solomon", "End a Reed-Solomon group or encode this class independently."),
-        (Exact(2), Assigned, "Joint Reed-Solomon", "Combine this class with the next one for Reed-Solomon coding."),
+        (Exact(SRCPC as u64), Assigned, "SRCPC", "Use the rate-compatible punctured convolutional code."),
+        (Exact(REED_SOLOMON as u64), Assigned, "Reed-Solomon", "End a Reed-Solomon group or encode this class independently."),
+        (Exact(JOINT_REED_SOLOMON as u64), Assigned, "Joint Reed-Solomon", "Combine this class with the next one for Reed-Solomon coding."),
     ]
 }
 
 wire_codec::value_table! {
-    ClassInterleaving, "aac.ep.interleave_switch", media_standards::ISO_14496_3_2019, "1.8.3.1",
+    SrcpcInterleaving, "aac.ep.interleave_switch", media_standards::ISO_14496_3_2019, "1.8.3.1",
     [
         (Exact(0), Assigned, "Off", "Leave this class out of interleaving."),
-        (Exact(1), Assigned, "Whole class", "Use the class size in bits for SRCPC or bytes for Reed-Solomon as the width."),
-        (Exact(2), Assigned, "Intraclass", "Use a width of 28 for SRCPC. Reserved for Reed-Solomon classes."),
+        (Exact(1), Assigned, "Whole class", "Use the SRCPC class size in bits as the width."),
+        (Exact(2), Assigned, "Intraclass", "Use a width of 28 bits for SRCPC."),
+        (Exact(3), Assigned, "Concatenated", "Concatenate the class for interleaving."),
+    ]
+}
+
+wire_codec::value_table! {
+    ReedSolomonInterleaving, "aac.ep.interleave_switch.reed_solomon", media_standards::ISO_14496_3_2019, "1.8.3.1",
+    [
+        (Exact(0), Assigned, "Off", "Leave this class out of interleaving."),
+        (Exact(1), Assigned, "Whole class", "Use the Reed-Solomon class size in bytes as the width."),
+        (Exact(2), Reserved, "Reserved", "A width of 28 bits is not permitted for Reed-Solomon classes."),
         (Exact(3), Assigned, "Concatenated", "Concatenate the class for interleaving."),
     ]
 }
@@ -146,7 +160,11 @@ pub struct PredefinedSetClass {
     #[wire(domain = Flag)]
     pub termination_switch: Option<bool>,
     /// Class interleaving mode. Mode 2 requires SRCPC and is reserved for Reed-Solomon.
-    #[wire(values = ClassInterleaving)]
+    #[wire(
+        contextual_values = SrcpcInterleaving,
+        fallback_values = ReedSolomonInterleaving,
+        table = "Table 1.71"
+    )]
     pub interleave_switch: Option<u8>,
     /// Signals that this class can be omitted from an error-protected frame.
     #[wire(domain = Flag)]
@@ -209,14 +227,14 @@ impl ErrorProtectionSpecificConfig {
             }
             for class in &set.class {
                 if class.concatenate_flag.is_some() != (self.number_of_concatenated_frame != 1)
-                    || class.termination_switch.is_some() != (class.fec_type == 0)
+                    || class.termination_switch.is_some() != (class.fec_type == SRCPC)
                     || class.interleave_switch.is_some() != (self.interleave_type == 2)
                     || class.number_of_bits_for_length.is_some() != class.length_escape
                     || class.class_length.is_some() == class.length_escape
                     || class.class_rate_7bits.is_some()
-                        != (!class.rate_escape && class.fec_type != 0)
+                        != (!class.rate_escape && class.fec_type != SRCPC)
                     || class.class_rate_5bits.is_some()
-                        != (!class.rate_escape && class.fec_type == 0)
+                        != (!class.rate_escape && class.fec_type == SRCPC)
                     || class.class_crclen.is_some() == class.crclen_escape
                 {
                     return Err(AACCodecError::InvalidSyntax(

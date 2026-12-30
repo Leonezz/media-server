@@ -2,7 +2,10 @@ use wire_codec::{BitCursor, BitDecode, BitDecodeWith, BitRead, BitReadCursor};
 
 use crate::errors::AACCodecError;
 
-use super::{ErrorProtectionSpecificConfig, PredefinedSet, PredefinedSetClass};
+use super::{
+    ErrorProtectionSpecificConfig, JOINT_REED_SOLOMON, PredefinedSet, PredefinedSetClass,
+    REED_SOLOMON, SRCPC,
+};
 
 impl PredefinedSetClass {
     fn decode_bits_cursor<C: BitCursor>(
@@ -20,13 +23,18 @@ impl PredefinedSetClass {
             None
         };
         let fec_type = reader.u8_bits(f.fec_type, 2)?;
-        let termination_switch = if fec_type == 0 {
+        let termination_switch = if fec_type == SRCPC {
             Some(reader.bit(f.termination_switch)?)
         } else {
             None
         };
         let interleave_switch = if interleave_type == 2 {
-            Some(reader.u8_bits(f.interleave_switch, 2)?)
+            let field = match fec_type {
+                SRCPC => f.interleave_switch.when(true),
+                REED_SOLOMON | JOINT_REED_SOLOMON => f.interleave_switch.when(false),
+                _ => f.interleave_switch.unresolved(),
+            };
+            Some(reader.u8_bits(field, 2)?)
         } else {
             None
         };
@@ -41,12 +49,12 @@ impl PredefinedSetClass {
         } else {
             None
         };
-        let class_rate_7bits = if !rate_escape && fec_type != 0 {
+        let class_rate_7bits = if !rate_escape && fec_type != SRCPC {
             Some(reader.u8_bits(f.class_rate_7bits, 7)?)
         } else {
             None
         };
-        let class_rate_5bits = if !rate_escape && fec_type == 0 {
+        let class_rate_5bits = if !rate_escape && fec_type == SRCPC {
             Some(reader.u8_bits(f.class_rate_5bits, 5)?)
         } else {
             None

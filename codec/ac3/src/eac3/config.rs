@@ -9,7 +9,9 @@ use wire_codec::{
 use super::{Eac3Packet, bitstream_id, packet::channel_locations};
 use crate::{
     Ac3Error,
-    config::{FULL_BAND_CHANNELS, SAMPLE_RATES, checked},
+    config::{
+        FULL_BAND_CHANNELS, Karaoke, SAMPLE_RATES, ServiceBindings, ServiceMode, VoiceOver, checked,
+    },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
@@ -61,7 +63,10 @@ pub struct IndependentSubstream {
     #[wire(skip)]
     pub associated_service: bool,
     /// Service type of the independent substream. Mode 7 depends on acmod.
-    #[wire(values = crate::config::ServiceMode, semantics = "Annex F.6.2.8")]
+    #[wire(
+        contextual_values(ServiceMode, VoiceOver, Karaoke),
+        semantics = "Annex F.6.2.8"
+    )]
     pub bsmod: u8,
     /// Full-bandwidth channel arrangement of the independent substream.
     #[wire(values = crate::config::AudioCodingMode, semantics = "Annex F.6.2.9")]
@@ -107,8 +112,8 @@ impl IndependentSubstream {
         let zero = |v: u64| checked("reserved", v as u8, 0);
         b.try_map_bits(f.reserved, 1, zero)?;
         let associated_service = b.bit(f.asvc)?;
-        let bsmod = b.u8_bits(f.bsmod, 3)?;
-        let acmod = b.u8_bits(f.acmod, 3)?;
+        const SERVICE: ServiceBindings = ServiceBindings::new(IndependentSubstream::F.bsmod);
+        let (bsmod, acmod) = SERVICE.read_pair(b, f.acmod)?;
         let lfeon = b.bit(f.lfeon)?;
         b.try_map_bits(f.reserved_2, 3, zero)?;
         let dependent_substreams =

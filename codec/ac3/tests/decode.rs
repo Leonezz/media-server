@@ -141,6 +141,44 @@ fn expansion_replaces_only_the_frame_body_and_explains_every_bit() {
 }
 
 #[test]
+fn service_mode_uses_the_same_bsi_in_frame_and_block_inspection() {
+    // Existing decoder vectors with bsmod set to seven and CRC-1 recomputed.
+    let dual = dual_mono();
+    for (input, crc1, expected) in [
+        (&dual[..], 0xb5be_u16, None),
+        (&SURROUND[..], 0xce3a, Some("Karaoke")),
+    ] {
+        let mut raw = input.to_vec();
+        raw[2..4].copy_from_slice(&crc1.to_be_bytes());
+        raw[5] |= 7;
+        let light = Ac3Frame::inspect_slice(&raw);
+        let deep = Decoder::new().inspect(Bytes::copy_from_slice(&raw));
+        let pcm = deep.parsed.unwrap();
+        assert_eq!(pcm, Decoder::new().decode(&raw).unwrap());
+        assert_eq!(light.parsed.unwrap(), pcm.frame);
+        pcm.frame.validate_crc().unwrap();
+        for tree in [&light.tree, &deep.tree] {
+            field(tree, "header.codes.bsmod", 45, 3, 7);
+            let service = tree.find_by_path("header.codes.bsmod").unwrap();
+            assert_eq!(service.value_info().map(|info| info.label), expected);
+        }
+        for n in [6, 7, 10, raw.len() - 3] {
+            let cut = &raw[..n];
+            let plain = Decoder::new().decode(cut).unwrap_err();
+            let deep = Decoder::new().inspect(Bytes::copy_from_slice(cut));
+            assert_eq!(
+                plain.diagnostic().unwrap().fields(),
+                deep.parsed.unwrap_err().diagnostic().unwrap().fields()
+            );
+            let service = deep.tree.find_by_path("header.codes.bsmod").unwrap();
+            let label = if n == 6 { None } else { expected };
+            assert_eq!(service.value_info().map(|info| info.label), label, "at {n}");
+            assert_eq!(service.meaning.as_deref(), label);
+        }
+    }
+}
+
+#[test]
 fn wave_order_preserves_programmes_and_speaker_roles() {
     let expected: &[&[_]] = &[
         &[DualMono1, DualMono2, LowFrequency],

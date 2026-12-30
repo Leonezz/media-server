@@ -1,7 +1,7 @@
 use bytes::Buf;
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
-    WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, ContextualField, FieldSpec, StructSchema,
+    WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::{Ac3Error, SAMPLES_PER_FRAME};
@@ -75,6 +75,30 @@ indexed_codes! {
     ]
 }
 
+// The same channel assignments govern presence in E.1.2.2 and the meaning
+// of the fixed-width metadata groups in D.1.3, Tables D.1.1 through D.1.7.
+impl AudioCodingMode {
+    pub(crate) const fn stereo(acmod: u8) -> bool {
+        acmod == 2
+    }
+
+    pub(crate) const fn stereo_downmix(acmod: u8) -> bool {
+        acmod >= 3
+    }
+
+    pub(crate) const fn three_front(acmod: u8) -> bool {
+        matches!(acmod, 3 | 5 | 7)
+    }
+
+    pub(crate) const fn surround(acmod: u8) -> bool {
+        acmod >= 4
+    }
+
+    pub(crate) const fn stereo_surround(acmod: u8) -> bool {
+        acmod >= 6
+    }
+}
+
 // A dac3 bit_rate_code occupies the upper five bits of frmsizecod.
 macro_rules! bit_rates {
     ($($rate:literal),+ $(,)?) => {
@@ -141,8 +165,83 @@ wire_codec::value_table! {
         (Exact(4), Assigned, "Dialogue", "Associated dialogue service."),
         (Exact(5), Assigned, "Commentary", "Associated commentary service."),
         (Exact(6), Assigned, "Emergency", "Associated emergency service."),
-        (Exact(7), Assigned, "Voice-over or karaoke", "Voice-over for acmod 1, karaoke for acmod 2 through 7. No assignment for dual mono."),
     ]
+}
+
+const VOICE_OVER_OR_KARAOKE: u8 = 7;
+
+wire_codec::value_table! {
+    pub(crate) VoiceOver, "ac3.bsmod.voice_over", media_standards::ETSI_TS_102_366_V141, "Table 4.2",
+    [(Exact(VOICE_OVER_OR_KARAOKE as u64), Assigned, "Voice-over", "Associated voice-over service for acmod 1.")]
+}
+
+wire_codec::value_table! {
+    pub(crate) Karaoke, "ac3.bsmod.karaoke", media_standards::ETSI_TS_102_366_V141, "Table 4.2",
+    [(Exact(VOICE_OVER_OR_KARAOKE as u64), Assigned, "Karaoke", "Main karaoke service for acmod 2 through 7.")]
+}
+
+/// Table 4.2 applies to both kinds of syncframe and both configuration boxes.
+/// In an AC-3 syncframe acmod arrives in the body, after the header has closed.
+pub(crate) struct ServiceBindings {
+    raw: FieldSpec,
+    common: [(FieldSpec, FieldSpec); 1],
+    voice_over: [(FieldSpec, FieldSpec); 1],
+    karaoke: [(FieldSpec, FieldSpec); 1],
+}
+
+impl ServiceBindings {
+    pub(crate) const fn new(field: ContextualField<3>) -> Self {
+        let raw = field.unresolved();
+        let [common, voice_over, karaoke] = field.variants();
+        Self {
+            raw,
+            common: [(raw, common)],
+            voice_over: [(raw, voice_over)],
+            karaoke: [(raw, karaoke)],
+        }
+    }
+
+    fn select(&'static self, bsmod: u8, acmod: Option<u8>) -> &'static [(FieldSpec, FieldSpec)] {
+        match (bsmod, acmod) {
+            (VOICE_OVER_OR_KARAOKE, Some(1)) => &self.voice_over,
+            (VOICE_OVER_OR_KARAOKE, Some(2..=7)) => &self.karaoke,
+            (VOICE_OVER_OR_KARAOKE, _) => &[],
+            _ => &self.common,
+        }
+    }
+
+    /// Common modes were already resolved in the header, even if the body
+    /// was truncated. Avoid revisiting every audio block for those modes.
+    pub(crate) fn complete_header(
+        &'static self,
+        bsmod: u8,
+        acmod: Option<u8>,
+    ) -> &'static [(FieldSpec, FieldSpec)] {
+        if bsmod == VOICE_OVER_OR_KARAOKE {
+            self.select(bsmod, acmod)
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn read(
+        &'static self,
+        b: &mut impl BitCursor,
+        acmod: Option<u8>,
+    ) -> Result<u8, Ac3Error> {
+        Ok(b.select_fields(|b| b.u8_bits(self.raw, 3), |&mode| self.select(mode, acmod))?)
+    }
+
+    pub(crate) fn read_pair(
+        &'static self,
+        b: &mut impl BitCursor,
+        acmod: FieldSpec,
+    ) -> Result<(u8, u8), Ac3Error> {
+        b.select_fields(
+            |b| Ok((b.u8_bits(self.raw, 3)?, b.u8_bits(acmod, 3)?)),
+            |&(service, channels)| self.select(service, Some(channels)),
+        )
+    }
 }
 
 /// Only these fields affect window history and speaker ordering. Bit rates,
@@ -199,7 +298,10 @@ pub struct Ac3Config {
     )]
     bsid: u8,
     /// Service type, with mode 7 distinguished by acmod (1 for voice-over, 2 through 7 for karaoke).
-    #[wire(values = ServiceMode, semantics = "4.4.2")]
+    #[wire(
+        contextual_values(ServiceMode, VoiceOver, Karaoke),
+        semantics = "4.4.2"
+    )]
     bsmod: u8,
     /// Audio coding mode specifying the full-bandwidth channel arrangement (0 = 1+1, 1 = 1/0, 2 = 2/0, 3 = 3/0, 4 = 2/1, 5 = 3/1, 6 = 2/2, 7 = 3/2).
     #[wire(values = AudioCodingMode, semantics = "4.4.2", table = "Table 4.3")]
@@ -309,8 +411,8 @@ impl WireInspect for Ac3Config {
         c.msb_bits(f.dac3, c.remaining().min(3), |b| {
             let fscod = b.try_map_bits(f.fscod, 2, |v| checked("fscod", v as u8, 2))?;
             let bsid = b.try_map_bits(f.bsid, 5, |v| check_bsid(v as u8))?;
-            let bsmod = b.u8_bits(f.bsmod, 3)?;
-            let acmod = b.u8_bits(f.acmod, 3)?;
+            const SERVICE: ServiceBindings = ServiceBindings::new(Ac3Config::F.bsmod);
+            let (bsmod, acmod) = SERVICE.read_pair(b, f.acmod)?;
             let lfeon = b.bit(f.lfeon)?;
             let bit_rate_code = b.try_map_bits(f.bit_rate_code, 5, |v| {
                 checked("bit_rate_code", v as u8, 18)

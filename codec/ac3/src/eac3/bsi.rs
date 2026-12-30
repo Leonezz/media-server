@@ -5,7 +5,10 @@ use wire_codec::{BitCursor, WireSchema};
 use super::{Eac3StreamType, bitstream_id, mixing};
 use crate::{
     Ac3Error,
-    config::{FULL_BAND_CHANNELS, SAMPLE_RATES, checked},
+    config::{
+        AudioCodingMode, FULL_BAND_CHANNELS, Karaoke, SAMPLE_RATES, ServiceBindings, ServiceMode,
+        VoiceOver, checked,
+    },
 };
 
 crate::config::indexed_codes! {
@@ -186,7 +189,7 @@ pub struct EnhancedBitStreamInfo {
     #[wire(values = BlockCount, semantics = "Annex E.1.3.1.5")]
     numblkscod: u8,
     /// Channel configuration of the full-bandwidth channels, including dual mono.
-    #[wire(values = crate::config::AudioCodingMode, semantics = "4.4.2.3")]
+    #[wire(values = AudioCodingMode, semantics = "4.4.2.3")]
     acmod: u8,
     /// Signals a low-frequency effects channel in addition to the full-bandwidth channels.
     #[wire(domain = Flag, semantics = "4.4.2.7")]
@@ -210,7 +213,10 @@ pub struct EnhancedBitStreamInfo {
     #[wire(domain = Bitmask, semantics = "Annex E.1.3.1.8", table = "Table E.1.4")]
     pub chanmap: Option<u16>,
     /// Service type, with mode 7 distinguished by acmod (1 for voice-over, 2 through 7 for karaoke).
-    #[wire(values = crate::config::ServiceMode, semantics = "4.4.2.2")]
+    #[wire(
+        contextual_values(ServiceMode, VoiceOver, Karaoke),
+        semantics = "4.4.2.2"
+    )]
     pub bsmod: Option<u8>,
     /// Marks a synchronization point for combining short frames during conversion to AC-3.
     #[wire(domain = Flag, semantics = "Annex E.1.3.1.64")]
@@ -310,14 +316,15 @@ impl EnhancedBitStreamInfo {
             })?;
         }
         let bsmod = if b.bit(f.infomdate)? {
-            let mode = b.u8_bits(f.bsmod, 3)?;
+            const SERVICE: ServiceBindings = ServiceBindings::new(EnhancedBitStreamInfo::F.bsmod);
+            let mode = SERVICE.read(b, Some(acmod))?;
             b.bit(f.copyrightb)?;
             b.bit(f.origbs)?;
-            if acmod == 2 {
+            if AudioCodingMode::stereo(acmod) {
                 b.u8_bits(f.dsurmod, 2)?;
                 b.u8_bits(f.dheadphonmod, 2)?;
             }
-            if acmod >= 6 {
+            if AudioCodingMode::stereo_surround(acmod) {
                 b.u8_bits(f.dsurexmod, 2)?;
             }
             for i in 0..=u32::from(acmod == 0) {

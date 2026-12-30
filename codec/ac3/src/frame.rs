@@ -7,7 +7,7 @@ use wire_codec::{
 
 use crate::{
     Ac3Config, Ac3Error, BitStreamInfo,
-    config::{KBPS, check_bsid, checked},
+    config::{KBPS, Karaoke, ServiceBindings, ServiceMode, VoiceOver, check_bsid, checked},
 };
 
 /// AC-3 syncinfo header plus the fixed-width leading BSI byte (bsid and bsmod).
@@ -64,11 +64,18 @@ pub(crate) struct Header {
     )]
     pub(crate) bsid: u8,
     /// Service type, with mode 7 distinguished by acmod (1 for voice-over, 2 through 7 for karaoke).
-    #[wire(values = crate::config::ServiceMode, direct_only, syntax = "4.3.2", semantics = "4.4.2")]
+    #[wire(
+        contextual_values(ServiceMode, VoiceOver, Karaoke),
+        direct_only,
+        syntax = "4.3.2",
+        semantics = "4.4.2"
+    )]
     bsmod: u8,
 }
 
 impl Header {
+    const SERVICE: ServiceBindings = ServiceBindings::new(Self::F.bsmod);
+
     fn read<C: ByteCursor>(c: &mut C) -> Result<Self, Ac3Error> {
         let f = Self::F;
         c.try_map_u16_be(f.syncword, |value| match value {
@@ -82,7 +89,7 @@ impl Header {
             let bsid = b.try_map_bits(f.bsid, 5, |v| check_bsid(v as u8))?;
             checked("fscod", fscod, 2).map_err(|e| b.field_error(f.fscod, e))?;
             checked("frmsizecod", frmsizecod, 37).map_err(|e| b.field_error(f.frmsizecod, e))?;
-            let bsmod = b.u8_bits(f.bsmod, 3)?;
+            let bsmod = Self::SERVICE.read(b, None)?;
             Ok(Self {
                 crc1,
                 fscod,
@@ -274,7 +281,7 @@ impl WireInspect for Ac3Frame {
 
     fn decode_wire<C: ByteCursor>(c: &mut C) -> Result<Self, Ac3Error> {
         let f = Self::F;
-        let (frame, ()) = Self::read_with(c, |c, header| {
+        let (frame, ()) = Self::read_with(c, |c, header, observed_acmod| {
             let frame_size = header.frame_size();
             // BSI has no byte count. Probe its extent with the same grammar on
             // a bounded prefix (two programmes, two time codes, up to 64 extra
@@ -283,7 +290,7 @@ impl WireInspect for Ac3Frame {
             let mut prefix = [0u8; 80];
             let available = c.peek_up_to(&mut prefix);
             let mut probe = MsbBitReader::new(&prefix[..available]);
-            let complete = BitStreamInfo::read(&mut probe, header.bsid).is_ok();
+            let complete = BitStreamInfo::read(&mut probe, header.bsid, &mut None).is_ok();
             let bsi_bits = probe.position_bits();
             let bsi_bytes = if complete {
                 bsi_bits.div_ceil(8)
@@ -292,7 +299,9 @@ impl WireInspect for Ac3Frame {
             };
             let audio_start_bits = bsi_bytes * 8 - bsi_bits;
             let bsi = c.msb_bits(f.bsi_bytes, bsi_bytes, |b| {
-                let bsi = b.scope(f.bsi, |b| BitStreamInfo::read(b, header.bsid))?;
+                let bsi = b.scope(f.bsi, |b| {
+                    BitStreamInfo::read(b, header.bsid, observed_acmod)
+                })?;
                 if audio_start_bits != 0 {
                     b.u8_bits(f.audio_start, audio_start_bits as u32)?;
                 }
@@ -335,14 +344,28 @@ impl Ac3Frame {
     /// and auxiliary fill, without moving the adjacent header or CRC nodes.
     pub(crate) fn read_with<C: ByteCursor, T>(
         c: &mut C,
-        read_body: impl FnOnce(&mut C::Sub, Header) -> Result<(BitStreamInfo, Option<u16>, T), Ac3Error>,
+        read_body: impl FnOnce(
+            &mut C::Sub,
+            Header,
+            &mut Option<u8>,
+        ) -> Result<(BitStreamInfo, Option<u16>, T), Ac3Error>,
     ) -> Result<(Self, T), Ac3Error> {
         let f = Self::F;
-        let header = c.scope(f.header, Header::read)?;
-        // Preserve complete fields from short inputs for the diagnostic tree.
-        let len = (header.frame_size() - 8).min(c.remaining());
-        let (raw, (bsi, auxdatal, value)) =
-            c.sub_bytes_with_raw(f.body, len, |body| read_body(body, header))?;
+        let (header, _, body) = c.select_fields(
+            |c| {
+                let header = c.scope(f.header, Header::read)?;
+                // Preserve complete fields from short inputs for the diagnostic tree.
+                let len = (header.frame_size() - 8).min(c.remaining());
+                // Resolve the header from the actual BSI read before propagating
+                // any later body error. The child scope still sees that error.
+                let mut acmod = None;
+                let body =
+                    c.sub_bytes_with_raw(f.body, len, |body| read_body(body, header, &mut acmod));
+                Ok::<_, Ac3Error>((header, acmod, body))
+            },
+            |(header, acmod, _)| Header::SERVICE.complete_header(header.bsmod, *acmod),
+        )?;
+        let (raw, (bsi, auxdatal, value)) = body?;
         let crc2 = c.u16_be(f.crc2)?;
         let config = header.config(&bsi)?;
 

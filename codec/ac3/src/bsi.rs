@@ -1,6 +1,6 @@
 use wire_codec::{BitCursor, WireSchema};
 
-use crate::Ac3Error;
+use crate::{Ac3Error, config::AudioCodingMode};
 
 wire_codec::value_table! {
     pub(crate) DialogueLevel, "ac3.dialnorm", media_standards::ETSI_TS_102_366_V141, "4.4.2.8",
@@ -225,7 +225,7 @@ impl ProgramInfo {
 )]
 #[wire_transient(
     dmixmod,
-    values = DownmixMode,
+    contextual_values = DownmixMode,
     direct_only,
     doc = "Preferred stereo downmix for acmod 3 through 7. Reserved for other channel modes.",
     syntax = "Annex D.1",
@@ -233,7 +233,7 @@ impl ProgramInfo {
 )]
 #[wire_transient(
     ltrtcmixlev,
-    values = ExtendedCentreLevel,
+    contextual_values = ExtendedCentreLevel,
     direct_only,
     doc = "Lt/Rt centre gain for acmod 3, 5 or 7. Reserved for other channel modes.",
     syntax = "Annex D.1",
@@ -241,7 +241,7 @@ impl ProgramInfo {
 )]
 #[wire_transient(
     ltrtsurmixlev,
-    values = ExtendedSurroundLevel,
+    contextual_values = ExtendedSurroundLevel,
     direct_only,
     doc = "Lt/Rt surround gain for acmod 4 through 7. Reserved for other channel modes.",
     syntax = "Annex D.1",
@@ -249,7 +249,7 @@ impl ProgramInfo {
 )]
 #[wire_transient(
     lorocmixlev,
-    values = ExtendedCentreLevel,
+    contextual_values = ExtendedCentreLevel,
     table = "Table D.1.4",
     direct_only,
     doc = "Lo/Ro centre gain for acmod 3, 5 or 7. Reserved for other channel modes.",
@@ -258,7 +258,7 @@ impl ProgramInfo {
 )]
 #[wire_transient(
     lorosurmixlev,
-    values = ExtendedSurroundLevel,
+    contextual_values = ExtendedSurroundLevel,
     table = "Table D.1.5",
     direct_only,
     doc = "Lo/Ro surround gain for acmod 4 through 7. Reserved for other channel modes.",
@@ -275,7 +275,7 @@ impl ProgramInfo {
 )]
 #[wire_transient(
     dsurexmod,
-    values = SurroundExMode,
+    contextual_values = SurroundExMode,
     direct_only,
     doc = "Surround EX or Pro Logic extension for acmod 6 or 7. Reserved for other channel modes.",
     syntax = "Annex D.1",
@@ -283,7 +283,7 @@ impl ProgramInfo {
 )]
 #[wire_transient(
     dheadphonmod,
-    values = HeadphoneMode,
+    contextual_values = HeadphoneMode,
     direct_only,
     doc = "Dolby Headphone mode for acmod 2. Reserved for other channel modes.",
     syntax = "Annex D.1",
@@ -331,7 +331,7 @@ impl ProgramInfo {
 )]
 pub struct BitStreamInfo {
     /// Audio coding mode specifying the full-bandwidth channel arrangement (0 = 1+1, 1 = 1/0, 2 = 2/0, 3 = 3/0, 4 = 2/1, 5 = 3/1, 6 = 2/2, 7 = 3/2).
-    #[wire(values = crate::config::AudioCodingMode, table = "Table 4.3")]
+    #[wire(values = AudioCodingMode, table = "Table 4.3")]
     pub acmod: u8,
     /// Centre channel downmix level code, present when three front channels are active (acmod in {3, 5, 7}).
     #[wire(values = CentreLevel)]
@@ -352,16 +352,23 @@ pub struct BitStreamInfo {
 }
 
 impl BitStreamInfo {
-    pub(crate) fn read<B: BitCursor>(b: &mut B, bsid: u8) -> Result<Self, Ac3Error> {
+    pub(crate) fn read<B: BitCursor>(
+        b: &mut B,
+        bsid: u8,
+        observed_acmod: &mut Option<u8>,
+    ) -> Result<Self, Ac3Error> {
         let f = Self::F;
         let acmod = b.u8_bits(f.acmod, 3)?;
-        let cmixlev = matches!(acmod, 3 | 5 | 7)
-            .then(|| b.u8_bits(f.cmixlev, 2))
-            .transpose()?;
-        let surmixlev = (acmod >= 4)
-            .then(|| b.u8_bits(f.surmixlev, 2))
-            .transpose()?;
-        let dsurmod = (acmod == 2).then(|| b.u8_bits(f.dsurmod, 2)).transpose()?;
+        // This already determines bsmod 7, even if the next field fails.
+        if B::TRACING {
+            *observed_acmod = Some(acmod);
+        }
+        let centre = AudioCodingMode::three_front(acmod);
+        let surround = AudioCodingMode::surround(acmod);
+        let stereo = AudioCodingMode::stereo(acmod);
+        let cmixlev = centre.then(|| b.u8_bits(f.cmixlev, 2)).transpose()?;
+        let surmixlev = surround.then(|| b.u8_bits(f.surmixlev, 2)).transpose()?;
+        let dsurmod = stereo.then(|| b.u8_bits(f.dsurmod, 2)).transpose()?;
         let lfeon = b.bit(f.lfeon)?;
         let primary = b.scope_indexed(f.program, 0, ProgramInfo::read)?;
         let secondary = (acmod == 0)
@@ -372,15 +379,15 @@ impl BitStreamInfo {
         if bsid == 6 {
             // Annex D replaces the two time codes by two 14-bit metadata groups.
             if b.bit(f.xbsi1e)? {
-                b.u8_bits(f.dmixmod, 2)?;
-                b.u8_bits(f.ltrtcmixlev, 3)?;
-                b.u8_bits(f.ltrtsurmixlev, 3)?;
-                b.u8_bits(f.lorocmixlev, 3)?;
-                b.u8_bits(f.lorosurmixlev, 3)?;
+                b.u8_bits(f.dmixmod.when(AudioCodingMode::stereo_downmix(acmod)), 2)?;
+                b.u8_bits(f.ltrtcmixlev.when(centre), 3)?;
+                b.u8_bits(f.ltrtsurmixlev.when(surround), 3)?;
+                b.u8_bits(f.lorocmixlev.when(centre), 3)?;
+                b.u8_bits(f.lorosurmixlev.when(surround), 3)?;
             }
             if b.bit(f.xbsi2e)? {
-                b.u8_bits(f.dsurexmod, 2)?;
-                b.u8_bits(f.dheadphonmod, 2)?;
+                b.u8_bits(f.dsurexmod.when(AudioCodingMode::stereo_surround(acmod)), 2)?;
+                b.u8_bits(f.dheadphonmod.when(stereo), 2)?;
                 b.bit(f.adconvtyp)?;
                 b.u8_bits(f.xbsi2, 8)?;
                 b.bit(f.encinfo)?;
