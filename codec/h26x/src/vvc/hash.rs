@@ -5,7 +5,7 @@ use wire_codec::{BitCursor, InspectLabel, WireCodecResult, WireSchema};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, InspectLabel)]
 #[inspect(table = "h274.dph_sei_hash_type", spec = media_standards::H274_V4, clause = "Table 9")]
-enum HashMethod {
+pub enum HashMethod {
     /// MD5 digest of one decoded colour component.
     #[inspect(value = 0, label = "MD5")]
     Md5,
@@ -29,6 +29,14 @@ impl From<u8> for HashMethod {
             code => Self::Reserved(code),
         }
     }
+}
+
+/// The component-count declaration from a complete H.274 §8.8 message.
+/// This never retains the component digests or the owning NAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VvcHashSignal {
+    pub method: HashMethod,
+    pub single_component: bool,
 }
 
 /// Values in decoded component order. The active SPS determines whether
@@ -199,16 +207,28 @@ impl VvcDecodedPictureHash {
 
     /// Original dph_sei_single_component_flag, including for reserved methods.
     pub fn single_component(&self) -> bool {
-        match self.hash {
-            VvcPictureHash::Md5(v) => matches!(v, VvcComponents::Monochrome(_)),
-            VvcPictureHash::Crc(v) => matches!(v, VvcComponents::Monochrome(_)),
-            VvcPictureHash::Checksum(v) => matches!(v, VvcComponents::Monochrome(_)),
+        self.signal().single_component
+    }
+
+    pub(super) fn signal(&self) -> VvcHashSignal {
+        let (method, single_component) = match self.hash {
+            VvcPictureHash::Md5(v) => (HashMethod::Md5, matches!(v, VvcComponents::Monochrome(_))),
+            VvcPictureHash::Crc(v) => (HashMethod::Crc, matches!(v, VvcComponents::Monochrome(_))),
+            VvcPictureHash::Checksum(v) => (
+                HashMethod::Checksum,
+                matches!(v, VvcComponents::Monochrome(_)),
+            ),
             VvcPictureHash::Reserved {
-                single_component, ..
-            } => single_component,
+                hash_type,
+                single_component,
+            } => (HashMethod::Reserved(hash_type), single_component),
             VvcPictureHash::Invalid | VvcPictureHash::Conflicting => {
                 unreachable!("not a declaration")
             }
+        };
+        VvcHashSignal {
+            method,
+            single_component,
         }
     }
 

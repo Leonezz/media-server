@@ -210,6 +210,62 @@ fn md5_octets_are_indexed_and_the_flag_is_not_inferred_from_length() {
 }
 
 #[test]
+fn hash_component_signals_keep_each_target_and_logical_offset_after_epbs_and_omission() {
+    for lead in [0, MAX_SEI_MESSAGES] {
+        let mut rbsp = [42, 1, 0x5a].repeat(lead);
+        rbsp.extend([42, 4, 0, 0, 1, 2]);
+        let start = rbsp.len() as u32;
+        // All layers from 0, subpicture 3, then a direct reserved method.
+        rbsp.extend([133, 8, 0x75, 0xc0, 132, 4, 1, 0xff, 0x12, 0x34]);
+        rbsp.extend([132, 2, 0x91, 0, 0x80]);
+        let ebsp = rbsp_vec_to_ebsp_bytes(rbsp);
+        let report = inspect(Suffix, &ebsp);
+        let sei = report.parsed.unwrap();
+        if lead == 0 {
+            let flag = node(
+                &report.tree,
+                "message[0].payload.decoded_picture_hash.dph_sei_single_component_flag",
+            );
+            assert_eq!(
+                flag.span.start,
+                BitPos {
+                    byte: start + 8,
+                    bit: 0
+                }
+            );
+            assert_eq!(flag.span.effective_bits, 1);
+        } else {
+            assert_eq!(sei.omitted_messages, 3);
+        }
+        assert!(sei.picture_hash_signals(0).eq([
+            (
+                start + 6,
+                u64::MAX,
+                &[3][..],
+                VvcHashSignal {
+                    method: VvcHashMethod::Crc,
+                    single_component: true
+                }
+            ),
+            (
+                start + 12,
+                1,
+                &[][..],
+                VvcHashSignal {
+                    method: VvcHashMethod::Reserved(0x91),
+                    single_component: false
+                }
+            ),
+        ]));
+    }
+    let prefix = plain(Prefix, &[132, 4, 1, 0x80, 0x12, 0x34, 0x80]).unwrap();
+    assert!(prefix.picture_hash_signals(0).next().is_none());
+    let suffix = plain(Suffix, &[132, 3, 1, 0x80, 0xab, 0x80]).unwrap();
+    assert!(suffix.picture_hash_signals(0).next().is_none());
+    assert!(suffix.picture_hashes().iter().eq([Invalid]));
+}
+
+#[test]
 fn hash_placement_reserved_codes_and_ignored_bits_do_not_replace_known_methods() {
     let bytes = [132, 4, 1, 0x80, 0x12, 0x34, 0x80];
     let (prefix, tree) = valid(Prefix, &bytes);
@@ -448,12 +504,21 @@ fn late_hashes_and_framing_are_checked_after_detail_and_tree_omission() {
         sei.retained_heap_bytes(),
         MAX_SEI_MESSAGES * size_of::<SeiMessage<VvcSeiPayload>>()
             + sei.omitted_pu_payloads.capacity() * size_of::<(SeiPayload, u32)>()
+            + sei.omitted_picture_signals.capacity()
+                * size_of::<(u32, repetition::PictureSignal)>()
     );
+    assert_eq!(sei.omitted_picture_signals.len(), 1);
     assert!(sei.picture_hashes().iter().eq([Crc(Monochrome(0xa1b2))]));
     raw.pop();
     raw.extend([132, 4, 1, 0x80, 0xa1, 0xb3, 132, 1, 0, 0x80]);
     let parsed = plain(Suffix, &raw).unwrap();
     assert!(parsed.picture_hashes().iter().eq([Conflicting, Invalid]));
+    assert!(
+        parsed
+            .picture_hash_signals(0)
+            .map(|(offset, ..)| offset)
+            .eq([3 * n as u32 + 2, 3 * n as u32 + 8])
+    );
     raw.pop();
     raw.extend([42, 3, 0x80]);
     assert!(matches!(
@@ -600,6 +665,52 @@ fn prefix_colour_fields_are_typed_cited_and_never_dispatched_in_suffix_nals() {
         node(&tree, "message[1].payload_type").meaning.as_deref(),
         Some("reserved_message")
     );
+}
+
+#[test]
+fn parameter_sets_inclusion_at_keeps_nested_and_omitted_payload_positions() {
+    for skip in [0, 4096] {
+        let mut rbsp = [42, 1, 0x59].repeat(skip);
+        rbsp.extend([42, 3, 0, 0, 1, 133, 4, 0x30, 129, 1, 0xc0, 0x80]);
+        let report = inspect(Prefix, &rbsp_vec_to_ebsp_bytes(rbsp));
+        let messages = report.parsed.unwrap();
+        let (header, offset, ..) = messages
+            .layer_payloads(0)
+            .find(|(h, ..)| h.kind == 129)
+            .unwrap();
+        assert_eq!(offset, (3 * skip + 10) as u32);
+        assert!(
+            messages
+                .parameter_sets_inclusion_at(header, offset)
+                .unwrap()
+                .psii_self_contained_clvs_flag
+        );
+        assert!(
+            messages
+                .parameter_sets_inclusion_at(header, offset + 1)
+                .is_none()
+        );
+        if skip == 0 {
+            let field = node(&report.tree, "psii_self_contained_clvs_flag");
+            assert_eq!(field.span.byte_range(), 11..12);
+            assert_eq!(
+                report.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+        }
+    }
+    for (placement, raw) in [
+        (Suffix, &[129, 1, 0xc0, 0x80][..]),
+        (Prefix, &[129, 0, 0x80]),
+    ] {
+        let messages = inspect(placement, raw).parsed.unwrap();
+        let (header, offset, ..) = messages.layer_payloads(0).next().unwrap();
+        assert!(
+            messages
+                .parameter_sets_inclusion_at(header, offset)
+                .is_none()
+        );
+    }
 }
 
 #[test]
@@ -1082,7 +1193,10 @@ fn nested_hdr_heap_limit_does_not_hide_late_hash_declarations() {
         sei.messages.capacity() * size_of::<SeiMessage<VvcSeiPayload>>()
             + limit * cost
             + sei.omitted_pu_payloads.capacity() * size_of::<(SeiPayload, u32)>()
+            + sei.omitted_picture_signals.capacity()
+                * size_of::<(u32, repetition::PictureSignal)>()
     );
+    assert_eq!(sei.omitted_picture_signals.len(), 1);
     assert!(sei.picture_hashes().iter().eq([Crc(Monochrome(0x1234))]));
 }
 

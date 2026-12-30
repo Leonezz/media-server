@@ -144,6 +144,8 @@ pub(super) enum PictureSignal {
     Transform(u32, VvcDisplayUpdate<bool>),
     AmbientViewing(super::VvcAmbientViewing),
     ContentLight(crate::ContentLight),
+    Inclusion(super::VvcParameterSetsInclusion),
+    Hash(super::VvcHashSignal),
     Transfer(VvcAlternativeTransfer),
     Field(VvcFrameFieldInfo),
     Grain(VvcFilmGrainSignal),
@@ -161,6 +163,9 @@ pub(super) enum PictureSignal {
 impl PictureSignal {
     fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
         match data {
+            SeiData::Codec(VvcSeiPayload::DecodedPictureHash(dph)) => {
+                Some(Self::Hash(dph.signal()))
+            }
             SeiData::Codec(VvcSeiPayload::ColourTransformInfo(info)) if !info.ignored() => {
                 Some(Self::Transform(
                     info.colour_transform_id,
@@ -175,6 +180,9 @@ impl PictureSignal {
                 Some(Self::AmbientViewing(*value))
             }
             SeiData::ContentLight(value) => Some(Self::ContentLight(*value)),
+            SeiData::Codec(VvcSeiPayload::ParameterSetsInclusion(info)) => {
+                Some(Self::Inclusion(*info))
+            }
             SeiData::Codec(VvcSeiPayload::AlternativeTransfer(info)) => Some(Self::Transfer(*info)),
             SeiData::Codec(VvcSeiPayload::FrameFieldInfo(info)) => Some(Self::Field(*info)),
             SeiData::Codec(VvcSeiPayload::AiUsageRestrictionsRequest(info)) => {
@@ -347,6 +355,45 @@ impl VvcSeiMessages {
         }
         match self.picture_signal_at(offset)? {
             PictureSignal::AmbientViewing(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// Complete suffix DPH declarations in message order, before merging
+    /// by method. Each has its logical RBSP payload offset, target layer
+    /// mask and subpicture IDs (empty for a direct declaration). This
+    /// includes omitted details and reserved methods. A malformed payload
+    /// or wrapper does not establish a component count.
+    pub fn picture_hash_signals(
+        &self,
+        nal_layer_id: u8,
+    ) -> impl Iterator<Item = (u32, u64, &[u16], super::VvcHashSignal)> + '_ {
+        // H.266 D.2.2 explicitly excludes 132 from the AU-wide equality
+        // rule. Reuse the layer selections without joining layer_payloads.
+        self.layer_records(nal_layer_id, |kind| kind == nesting::DECODED_PICTURE_HASH)
+            .filter_map(|(_, offset, mask, ids)| {
+                let PictureSignal::Hash(signal) = self.picture_signal_at(offset)? else {
+                    return None;
+                };
+                Some((offset, mask, ids, signal))
+            })
+    }
+
+    /// A complete H.274 §8.7 prefix declaration, including nested and
+    /// detail-omitted messages. The offset comes from [`Self::layer_payloads`].
+    pub fn parameter_sets_inclusion_at(
+        &self,
+        header: SeiPayload,
+        offset: u32,
+    ) -> Option<super::VvcParameterSetsInclusion> {
+        if !matches!(
+            PrefixSyntax::from_code(header.kind),
+            Some(PrefixSyntax::ParameterSetsInclusion)
+        ) {
+            return None;
+        }
+        match self.picture_signal_at(offset)? {
+            PictureSignal::Inclusion(update) => Some(update),
             _ => None,
         }
     }

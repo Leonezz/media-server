@@ -11,8 +11,8 @@ pub use assembler::{
     VvcColourTransformUpdate, VvcFaceVideoAssociation, VvcFaceVideoBaseSource, VvcFaceVideoContext,
     VvcFaceVideoUpdate, VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcLighting,
     VvcLightingSignal, VvcNeuralUpdate, VvcNeuralUpdateKind, VvcOmnidirectionalSources,
-    VvcPictureUnit, VvcProcessingUpdate, VvcProcessingUpdateKind, VvcRandomAccess,
-    VvcSignedContentAssociation, VvcSignedContentUpdate, VvcSuffixHistory,
+    VvcParameterSetsInclusionInfo, VvcPictureUnit, VvcProcessingUpdate, VvcProcessingUpdateKind,
+    VvcRandomAccess, VvcSignedContentAssociation, VvcSignedContentUpdate, VvcSuffixHistory,
     VvcTextDescriptionUpdate,
 };
 mod picture;
@@ -35,6 +35,8 @@ pub use extraction::{
 };
 mod splitter;
 pub use splitter::{VvcAccessUnitSplitter, VvcPhysicalAccessUnit};
+pub(crate) mod hash;
+pub use hash::{VvcHashComponentCheck, VvcHashComponents, VvcHashScope};
 mod geometry;
 pub use geometry::{VvcReferenceGeometry, VvcReferenceScale};
 mod pps;

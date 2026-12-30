@@ -120,7 +120,7 @@ impl MaskPicture {
         self.pending = None;
     }
 
-    pub(super) fn sample_format(&self) -> (VvcChromaFormat, u8) {
+    pub(in crate::access) fn sample_format(&self) -> (VvcChromaFormat, u8) {
         (self.geometry.chroma, self.geometry.depth)
     }
 

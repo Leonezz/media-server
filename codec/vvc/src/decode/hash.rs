@@ -71,7 +71,7 @@ fn compare<T: Copy>(
     value: impl Fn(T) -> PictureHashValue,
 ) -> HashCheck {
     let expected = values.as_slice();
-    if (expected.len() == 1) != (pic.chroma_format_idc == 0) {
+    if !crate::access::hash::components_match(expected.len() == 1, pic.chroma_format_idc) {
         return HashCheck::Invalid(HashError::Components);
     }
     let actual = picture_hash(

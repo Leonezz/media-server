@@ -5,6 +5,8 @@ use codec_h26x::{VvcAuxiliaryId, VvcLayerRole};
 mod alpha;
 mod face;
 mod film_grain;
+mod hash;
+mod inclusion;
 mod masks;
 mod neural;
 mod processing;

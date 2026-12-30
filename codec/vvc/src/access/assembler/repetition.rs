@@ -8,6 +8,7 @@ mod face;
 pub use face::{
     VvcFaceVideoAssociation, VvcFaceVideoBaseSource, VvcFaceVideoContext, VvcFaceVideoUpdate,
 };
+mod inclusion;
 mod lighting;
 mod masks;
 mod neural;
@@ -29,6 +30,10 @@ mod transforms;
 pub(in crate::access) use alpha::ActivePictures;
 pub(in crate::access) use declarations::{CvsDeclarations, SdiBinding};
 pub(in crate::access) use depth::DepthBindings;
+pub use inclusion::VvcParameterSetsInclusionInfo;
+pub(in crate::access) use inclusion::{
+    History as InclusionHistory, References as InclusionReferences,
+};
 use lighting::Declaration;
 pub use lighting::{VvcLighting, VvcLightingSignal};
 pub(in crate::access) use masks::MaskPicture;
@@ -955,6 +960,9 @@ impl<'a> AuSei<'a> {
             }
             // Content::add has bounded expansion. A lone pending message
             // has at most 56 assigned layers and 1000 subpicture IDs.
+            if let Some(info) = messages.parameter_sets_inclusion_at(header, offset) {
+                self.targets.inclusion.insert(layers, whole, source, info);
+            }
             if let Some(info) = messages.dependent_rap_at(header, offset) {
                 self.drap.insert(layers, whole, ids, index, info);
             }

@@ -135,6 +135,112 @@ fn physical_slice_order_is_checked_before_ols_filtering() {
 }
 
 #[test]
+fn physical_clvs_checks_referenced_sps_before_ols_selection() {
+    let stream = VvcAnnexB::decode_exact(GROUPED).unwrap();
+    let units = stream.units();
+    // OLS 0 would discard layer 1. Its second picture can activate the
+    // spare SPS 2 only when that layer itself starts a new CLVS.
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for (selects_new, idr) in [(false, false), (true, false), (true, true)] {
+        for (i, unit) in units[..16].iter().enumerate() {
+            let ready = splitter.push(unit.nal.clone(), i).unwrap();
+            assert_eq!(ready.is_some(), i == 13);
+        }
+        let spare = edited(&units[8].nal, |v| v[0] = 0x21);
+        splitter.push(spare, 40).unwrap();
+        if selects_new {
+            splitter
+                .push(edited(&units[9].nal, |v| v[1] = 0x80), 41)
+                .unwrap();
+        }
+        let upper = if idr {
+            edited(&units[11].nal, |v| v[1] = 1)
+        } else {
+            units[16].nal.clone()
+        };
+        splitter.push(upper, 42).unwrap();
+        let mut at = None;
+        let result = splitter.finish_tracked(|&id| at = Some(id), Err, |_| {});
+        if selects_new && !idr {
+            assert!(matches!(
+                result,
+                Err(VvcCodecError::InvalidPicture {
+                    reason: "SPS identifier changed within a CLVS"
+                })
+            ));
+            assert_eq!(at, Some(42));
+        } else {
+            let au = result.unwrap().unwrap();
+            assert!(!au.starts_cvs());
+            assert_eq!(au.pictures[1].clvss, idr);
+        }
+    }
+}
+
+#[test]
+fn physical_clvs_checks_each_slice_and_preserves_the_preceding_au() {
+    use VvcNaluType::*;
+    let units = vtm();
+    let mut extra = units[..6].to_vec();
+    extra.push(edited(&units[5], |v| v[0] &= 0x7f));
+    assert_eq!(super::physical(extra).err(), Some(6));
+
+    // Standalone IDR PH followed by an embedded CRA PH (POC 1).
+    // Only the prefix is consumed by the physical splitter.
+    let mut splitter = VvcAccessUnitSplitter::default();
+    for (i, unit) in two_slices().into_iter().enumerate() {
+        assert!(splitter.push(unit, i).unwrap().is_none());
+    }
+    let first = splitter
+        .push(nal(CraNut, &[0xc4, 0x04, 0xc0]), 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.units().len(), 5);
+    let mut at = None;
+    let result = splitter.finish_tracked(|&id| at = Some(id), Err, |_| {});
+    assert!(matches!(
+        result,
+        Err(VvcCodecError::InvalidPicture {
+            reason: "PH placement changed within a CLVS"
+        })
+    ));
+    assert_eq!(at, Some(5));
+}
+
+#[test]
+fn physical_clvs_resets_the_active_sps_on_eos_not_an_in_stream_cra_or_gdr() {
+    use VvcNaluType::*;
+    for kind in [CraNut, GdrNut] {
+        for eos in [false, true] {
+            let mut first = two_slices();
+            if eos {
+                first.push(nal(EosNut, &[]));
+            }
+            let mut second = two_slice_refresh(kind);
+            second[0] = edited(&second[0], |v| v[0] |= 0x10);
+            second[1] = edited(&second[1], |v| v[1] |= 0x40);
+            let mut splitter = VvcAccessUnitSplitter::default();
+            for (i, unit) in first.into_iter().chain(second).enumerate() {
+                splitter.push(unit, i).unwrap();
+            }
+            let mut at = None;
+            let result = splitter.finish_tracked(|&id| at = Some(id), Err, |_| {});
+            if eos {
+                assert!(result.unwrap().unwrap().starts_cvs());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(VvcCodecError::InvalidPicture {
+                        reason: "SPS identifier changed within a CLVS"
+                    })
+                ));
+                assert_eq!(at, Some(8));
+            }
+        }
+    }
+}
+
+#[test]
 fn all_layers_share_sps_ids_until_an_entire_au_starts_a_cvs() {
     let stream = VvcAnnexB::decode_exact(GROUPED).unwrap();
     let units = stream.units();

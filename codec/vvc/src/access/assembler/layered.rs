@@ -153,6 +153,13 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn lighting(&self, layer: VvcLayerId) -> crate::access::VvcLighting {
         self.targets.lighting.get(layer, false)
     }
+    /// H.274 §8.7.2 for this layer. Local coordinates address the entire AU.
+    pub fn parameter_sets_inclusion(
+        &self,
+        layer: VvcLayerId,
+    ) -> crate::access::VvcParameterSetsInclusionInfo {
+        self.targets.parameter_sets_inclusion(layer, false)
+    }
     /// Whole-picture shutter interval in decoding order (H.274 §8.27.2).
     /// May be inherited. Use the target picture’s temporal ID for ticks().
     pub fn shutter_interval(&self, layer: VvcLayerId) -> Option<codec_h26x::VvcShutterInterval> {
@@ -492,6 +499,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     pub fn lighting(&self) -> crate::access::VvcLighting {
         self.targets.lighting.get(self.layer_id(), false)
     }
+    /// H.274 §8.7.2 for this layer. Local coordinates address the entire AU.
+    pub fn parameter_sets_inclusion(&self) -> crate::access::VvcParameterSetsInclusionInfo {
+        self.targets
+            .parameter_sets_inclusion(self.layer_id(), false)
+    }
     /// Whole-picture shutter interval in decoding order (H.274 §8.27.2).
     /// May be inherited. Use the target picture’s temporal ID for ticks().
     pub fn shutter_interval(&self) -> Option<codec_h26x::VvcShutterInterval> {
@@ -745,7 +757,7 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
 
     fn assemble(
         &mut self,
-        au: VvcPhysicalAccessUnit<T>,
+        mut au: VvcPhysicalAccessUnit<T>,
         mut at: impl FnMut(&T),
     ) -> VvcCodecResult<VvcLayeredAccessUnit<T>> {
         use VvcNaluType::*;
@@ -855,6 +867,17 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
             });
         }
         for entry in &mut entries {
+            if let Err((index, error)) = self.reader.inclusion.coded(
+                &mut au.targets,
+                entry.range.start,
+                super::CodedPicture {
+                    picture: &entry.picture,
+                    units: &units[entry.range.clone()],
+                },
+            ) {
+                at(&units[index].1);
+                return Err(error);
+            }
             if let Err((index, error)) = au.targets.check_optimization(&entry.picture) {
                 at(&units[index].1);
                 return Err(error);

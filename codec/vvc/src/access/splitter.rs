@@ -4,9 +4,9 @@ use super::{
     VvcOperatingPoint, VvcSequenceHeader, VvcTimingHrd, VvcVideoParameters,
     assembler::{
         ActivePictures, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting,
-        DepthBindings, DrapTargets, MaskPicture, PictureTargets, PuSei, SdiBinding, SliLayer,
-        TimingOls, aud_unit, check_after_ph, check_au_size, check_aud, check_non_vcl_header,
-        check_pu_order, pic_size_in_ctbs,
+        DepthBindings, DrapTargets, InclusionHistory, InclusionReferences, MaskPicture,
+        PictureTargets, PuSei, SdiBinding, SliLayer, TimingOls, aud_unit, check_after_ph,
+        check_au_size, check_aud, check_non_vcl_header, check_pu_order, pic_size_in_ctbs,
     },
     config::{ParameterSets, Slot, SpsUpdates, same_vps_content},
     inspection::{TimingIndex, VvcTimingContext},
@@ -22,14 +22,23 @@ use crate::{
 use std::sync::Arc;
 use wire_codec::{BitRead, ByteReader, RbspBitCursor, WireInspect, inspect::OwnedRbspBitReader};
 
+// §§7.4.3.5 and 7.4.8 constrain the referenced SPS identifier and
+// the PH placement for a CLVS. An unreferenced PPS or SPS changes neither.
+#[derive(Clone, Copy)]
+struct ClvsSyntax {
+    sps: u8,
+    embedded: bool,
+}
+
 #[derive(Default, Clone, Copy)]
 struct LayerOrder {
-    active: bool,
+    syntax: Option<ClvsSyntax>,
     previous_tid0: Option<i32>,
 }
 
 #[derive(Clone, Copy)]
 struct Picture {
+    references: InclusionReferences,
     ctbs: u64,
     layer: VvcLayerId,
     lsb: u16,
@@ -60,6 +69,7 @@ struct SpsSyntax {
 }
 
 pub(super) struct PhysicalPu {
+    pub references: InclusionReferences,
     pub timing: SpsTiming,
     pub mask: MaskPicture,
     /// Source in the layered AU after removing must_discard NALs.
@@ -70,6 +80,7 @@ pub(super) struct PhysicalPu {
     pub vcl_count: u16,
     pub start: usize,
     sps_updates: SpsUpdates,
+    clvs_syntax: ClvsSyntax,
     pub layer: VvcLayerId,
     pub temporal_id: u8,
     pub kind: VvcNaluType,
@@ -219,6 +230,13 @@ impl<T> VvcPhysicalAccessUnit<T> {
     /// Local sources address the entire AU, including other carrier layers.
     pub fn lighting(&self, layer: VvcLayerId) -> crate::access::VvcLighting {
         self.targets.lighting.get(layer, true)
+    }
+    /// H.274 §8.7.2 for this layer. Local coordinates address the entire AU.
+    pub fn parameter_sets_inclusion(
+        &self,
+        layer: VvcLayerId,
+    ) -> crate::access::VvcParameterSetsInclusionInfo {
+        self.targets.parameter_sets_inclusion(layer, true)
     }
     /// Whole-picture shutter interval in decoding order (H.274 §8.27.2).
     /// May be inherited. Use the target picture’s temporal ID for ticks().
@@ -425,6 +443,7 @@ struct SourceSequence {
     sps_in_cvs: u16,
     buffering: CvsBuffering,
     declarations: CvsDeclarations,
+    inclusion: InclusionHistory,
     layers: u64,
     nesting: CvsNesting,
     require_clvss: u64,
@@ -541,6 +560,18 @@ impl SourceSequence {
                 }
                 let kind = n.header().nal_unit_type;
                 if kind.is_vcl() {
+                    // The lookahead may already have started a new CLVS or
+                    // encountered EOS. Use this PU's snapshot, before pruning.
+                    if pu.clvs_syntax.sps != pu.references.sps {
+                        at(tag);
+                        return Err(VvcCodecError::picture(
+                            "SPS identifier changed within a CLVS",
+                        ));
+                    }
+                    if pu.clvs_syntax.embedded != n.picture_header().is_some() {
+                        at(tag);
+                        return Err(VvcCodecError::picture("PH placement changed within a CLVS"));
+                    }
                     if first_vcl {
                         self.profiles
                             .check_picture(
@@ -603,7 +634,7 @@ impl SourceSequence {
             at(&units[index].1);
             return Err(error);
         }
-        let checked_sei = contents.finish(&units).map_err(|(tag, error)| {
+        let mut checked_sei = contents.finish(&units).map_err(|(tag, error)| {
             at(tag);
             error
         })?;
@@ -616,6 +647,13 @@ impl SourceSequence {
                     .targets
                     .check_optimization_physical(&mut pictures)
             })
+        {
+            at(&units[i].1);
+            return Err(error);
+        }
+        if let Err((i, error)) =
+            self.inclusion
+                .physical(&mut checked_sei.targets, &pictures, &units)
         {
             at(&units[i].1);
             return Err(error);
@@ -1044,6 +1082,7 @@ impl<T> VvcAccessUnitSplitter<T> {
                     }
                     let layer = bit(picture.layer);
                     let pu = PhysicalPu {
+                        references: picture.references,
                         timing,
                         mask,
                         field: None,
@@ -1052,6 +1091,9 @@ impl<T> VvcAccessUnitSplitter<T> {
                         ctbs: picture.ctbs,
                         vcl_count: 0,
                         sps_updates: self.sets.sps_updates,
+                        clvs_syntax: self.order[usize::from(picture.layer.get())]
+                            .syntax
+                            .expect("active physical layer"),
                         start: if self.pictures.is_some() {
                             self.candidate
                                 .map_or(self.pending.len(), |(index, _)| index)
@@ -1264,7 +1306,8 @@ impl<T> VvcAccessUnitSplitter<T> {
             nal_unit_type: kind,
             ..
         } = header;
-        let clvss = !state.active || (!pps.pps_mixed_nalu_types_in_pic_flag && kind.is_idr());
+        let clvss =
+            state.syntax.is_none() || (!pps.pps_mixed_nalu_types_in_pic_flag && kind.is_idr());
         if clvss {
             // §7.4.3.8 permits ph_gdr_or_irap_pic_flag = 0 on IRAP.
             if pps.pps_mixed_nalu_types_in_pic_flag
@@ -1275,7 +1318,10 @@ impl<T> VvcAccessUnitSplitter<T> {
                 ));
             }
             state.previous_tid0 = None;
-            state.active = true;
+            state.syntax = Some(ClvsSyntax {
+                sps: pps.pps_seq_parameter_set_id,
+                embedded: standalone.is_none(),
+            });
         }
         let lsb = order.ph_pic_order_cnt_lsb;
         let poc = if let Some(prev) = self.previous
@@ -1307,6 +1353,7 @@ impl<T> VvcAccessUnitSplitter<T> {
         }
         Ok((
             Picture {
+                references: InclusionReferences::new(prefix, pps),
                 ctbs: pic_size_in_ctbs(prefix, pps),
                 layer,
                 lsb,

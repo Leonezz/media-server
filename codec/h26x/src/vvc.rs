@@ -89,7 +89,10 @@ pub use nesting::{Timing as VvcSeiTiming, VvcScalableNesting};
 pub use repetition::{VvcDependentRap, VvcDisplayUpdate, VvcNestingTargets, VvcSeiTimingGroup};
 use text_description::VvcTextDescriptionInfo;
 pub(super) mod prefix;
-pub use hash::{VvcComponents, VvcDecodedPictureHash, VvcPictureHash, VvcPictureHashes};
+pub use hash::{
+    HashMethod as VvcHashMethod, VvcComponents, VvcDecodedPictureHash, VvcHashSignal,
+    VvcPictureHash, VvcPictureHashes,
+};
 use prefix::*;
 
 use codec_video_metadata::{ProviderData, RegisteredData, hdr10plus::Application4};

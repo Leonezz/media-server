@@ -18,8 +18,8 @@ mod repetition;
 pub use layered::{VvcLayeredAccessUnit, VvcLayeredAccessUnitAssembler, VvcPictureUnit};
 pub(super) use repetition::{
     ActivePictures, AuSei, BpLimits, BpPictures, CvsBuffering, CvsDeclarations, CvsNesting,
-    DepthBindings, DrapTargets, MaskPicture, PictureTargets, PuSei, SdiBinding, SliLayer,
-    TimingOls,
+    DepthBindings, DrapTargets, InclusionHistory, InclusionReferences, MaskPicture, PictureTargets,
+    PuSei, SdiBinding, SliLayer, TimingOls,
 };
 pub(crate) use repetition::{
     MaskGeometry, MaskInput, OmniGrid, OmniInput, OptimizationInput, OutputSignals, PackedGrid,
@@ -31,7 +31,9 @@ pub use repetition::{
     VvcNeuralUpdateKind, VvcProcessingUpdate, VvcProcessingUpdateKind, VvcSignedContentAssociation,
     VvcSignedContentUpdate, VvcTextDescriptionUpdate,
 };
-pub use repetition::{VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources};
+pub use repetition::{
+    VvcLighting, VvcLightingSignal, VvcOmnidirectionalSources, VvcParameterSetsInclusionInfo,
+};
 
 /// Coded refresh class. CRA and GDR require leading-picture/recovery policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,11 +354,15 @@ impl<'a, T> CodedPicture<'a, T> {
     /// Test an APS from the activated configuration, after the assembler
     /// has restricted its layer and TemporalId (§7.4.3.6).
     pub(crate) fn references_aps(&self, nal: &VvcNalUnit) -> bool {
+        self.aps_reference_slice(nal).is_some()
+    }
+
+    fn aps_reference_slice(&self, nal: &VvcNalUnit) -> Option<usize> {
         let VvcSyntax::Aps(aps) = nal.syntax() else {
-            return false;
+            return None;
         };
         let id = aps.aps_adaptation_parameter_set_id;
-        match aps.aps_params_type {
+        let in_ph = match aps.aps_params_type {
             VvcApsType::Lmcs => self.picture_header().ph_lmcs_aps_id == Some(id),
             VvcApsType::Scaling => self.picture_header().ph_scaling_list_aps_id == Some(id),
             VvcApsType::Alf => {
@@ -365,15 +371,21 @@ impl<'a, T> CodedPicture<'a, T> {
                     || ph.ph_alf_aps_id_chroma == Some(id)
                     || ph.ph_alf_cc_cb_aps_id == Some(id)
                     || ph.ph_alf_cc_cr_aps_id == Some(id)
-                    || self.slices().iter().any(|slice| {
-                        slice.sh_alf_aps_id_luma.contains(&id)
-                            || slice.sh_alf_aps_id_chroma == Some(id)
-                            || slice.sh_alf_cc_cb_aps_id == Some(id)
-                            || slice.sh_alf_cc_cr_aps_id == Some(id)
-                    })
             }
-            VvcApsType::Reserved(_) => false,
+            VvcApsType::Reserved(_) => return None,
+        };
+        if in_ph {
+            return Some(0);
         }
+        if aps.aps_params_type != VvcApsType::Alf {
+            return None;
+        }
+        self.slices().iter().position(|slice| {
+            slice.sh_alf_aps_id_luma.contains(&id)
+                || slice.sh_alf_aps_id_chroma == Some(id)
+                || slice.sh_alf_cc_cb_aps_id == Some(id)
+                || slice.sh_alf_cc_cr_aps_id == Some(id)
+        })
     }
 }
 
@@ -550,6 +562,11 @@ impl<T> VvcAccessUnit<T> {
         self.targets
             .lighting
             .get(self.picture.header.nuh_layer_id, false)
+    }
+    /// H.274 §8.7.2 for this layer. Local coordinates address the entire AU.
+    pub fn parameter_sets_inclusion(&self) -> crate::access::VvcParameterSetsInclusionInfo {
+        self.targets
+            .parameter_sets_inclusion(self.layer_id(), false)
     }
     /// Whole-picture shutter interval in decoding order (H.274 §8.27.2).
     /// May be inherited. Use the target picture’s temporal ID for ticks().
@@ -953,6 +970,7 @@ pub struct VvcAccessUnitAssembler<T = ()> {
     sps_in_cvs: u16,
     buffering: CvsBuffering,
     declarations: CvsDeclarations,
+    inclusion: InclusionHistory,
     nesting: CvsNesting,
     same_timing: bool,
     last: Option<VvcAssemblyPosition>,
@@ -975,6 +993,7 @@ impl<T> Default for VvcAccessUnitAssembler<T> {
             sps_in_cvs: 0,
             buffering: CvsBuffering::default(),
             declarations: CvsDeclarations::default(),
+            inclusion: InclusionHistory::default(),
             nesting: CvsNesting::default(),
             same_timing: false,
             last: None,
@@ -1311,6 +1330,17 @@ impl<T> VvcAccessUnitAssembler<T> {
                     return Err(error);
                 }
             };
+            if let Err((i, error)) = self.inclusion.coded(
+                &mut targets,
+                0,
+                CodedPicture {
+                    picture: &picture,
+                    units: &self.units,
+                },
+            ) {
+                at(&self.units[i].1);
+                return Err(error);
+            }
             picture.field = field;
             if let Err((i, error)) = self.declarations.check(
                 &self.units,

@@ -74,6 +74,8 @@ pub(in crate::access) struct PictureTargets {
     pub(super) face: super::face::Updates,
     pub(super) neural: super::neural::Updates,
     pub(super) omni: Option<Box<super::omni::OmniTargets>>,
+    pub(super) inclusion: Targets<codec_h26x::VvcParameterSetsInclusion>,
+    pub(super) self_contained: u64,
     pub(in crate::access) lighting: super::lighting::Lighting,
     pub(in crate::access) packing: Targets<codec_h26x::VvcFramePacking>,
     pub(in crate::access) source_timing: Targets<VvcDisplayUpdate<VvcSourcePictureTiming>>,
@@ -127,6 +129,8 @@ impl PictureTargets {
             face: super::face::Updates::default(),
             neural: super::neural::Updates::default(),
             omni: None,
+            inclusion: Targets::new(present),
+            self_contained: 0,
             lighting: super::lighting::Lighting::new(present),
             packing: Targets::new(present),
             source_timing: Targets::new(present),
@@ -170,6 +174,7 @@ impl PictureTargets {
 
     pub(in crate::access) fn retained_heap_bytes(&self) -> usize {
         self.lighting.heap_bytes()
+            + self.inclusion.retained_heap_bytes()
             + self.text.heap_bytes()
             + self.transforms.heap_bytes()
             + self.processing.heap_bytes()

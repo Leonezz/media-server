@@ -114,6 +114,7 @@ pub use vvc::{
     VvcSourceCharacteristic, VvcSourceIntervals, VvcSourcePictureTiming, VvcSourceSublayer,
     VvcSubpictureLevel, VvcSubpictureLevelInfo, VvcSubpictureLevelSummary, VvcTimingLayout,
 };
+pub use vvc::{VvcHashMethod, VvcHashSignal};
 
 use std::{borrow::Cow, ops::Range};
 
