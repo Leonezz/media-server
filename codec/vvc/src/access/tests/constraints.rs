@@ -180,7 +180,7 @@ fn gci_rap_scope_keeps_wire_coordinates_and_recovers_after_a_failed_group() {
 
 // Insert the same GCI layout into the original Main 10 two-slice stream.
 // Both PTLs start immediately after the fixed 16-bit SPS preamble.
-fn constrained(source: &VvcNalUnit, change: impl FnOnce(&mut Vec<u8>)) -> VvcNalUnit {
+pub(super) fn constrained(source: &VvcNalUnit, change: impl FnOnce(&mut Vec<u8>)) -> VvcNalUnit {
     let template = sample(change);
     let gci = unescape_ebsp_to_rbsp(template[0].payload());
     let mut rbsp = unescape_ebsp_to_rbsp(source.payload()).into_owned();
@@ -613,7 +613,11 @@ fn physical_profile_compares_gci_extension_length_and_known_flags_but_not_reserv
 
 // Replace only the second VPS PTL's empty GCI. Both VTM 24 streams
 // keep the base SPS PTL and OLS 0 unchanged (Main 10).
-fn multilayer_gci(units: &mut [VvcNalUnit], at: usize, change: impl FnOnce(&mut Vec<u8>)) {
+pub(super) fn multilayer_gci(
+    units: &mut [VvcNalUnit],
+    at: usize,
+    change: impl FnOnce(&mut Vec<u8>),
+) {
     let template = sample(|s| {
         s[4] |= 0x40; // preserve ptl_multilayer_enabled_flag
         change(s);

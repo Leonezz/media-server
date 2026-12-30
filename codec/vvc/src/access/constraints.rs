@@ -129,6 +129,7 @@ pub(super) struct Constraints {
     no_partial_irap: bool,
     all_rap: bool,
     embedded: bool,
+    pub one_au: bool,
     pub one_slice: bool,
     pub intra_only: bool,
     pub no_aps: bool,
@@ -164,6 +165,7 @@ impl Constraints {
                 .as_ref()
                 .is_some_and(|x| x.gci_all_rap_pictures_constraint_flag),
             embedded: g.gci_pic_header_in_slice_header_constraint_flag,
+            one_au: g.gci_one_au_only_constraint_flag,
             one_slice: g.gci_one_slice_per_pic_constraint_flag
                 || g.gci_pic_header_in_slice_header_constraint_flag,
             intra_only: g.gci_intra_only_constraint_flag,
@@ -179,6 +181,7 @@ impl Constraints {
         self.no_partial_irap |= other.no_partial_irap;
         self.all_rap |= other.all_rap;
         self.embedded |= other.embedded;
+        self.one_au |= other.one_au;
         self.one_slice |= other.one_slice;
         self.intra_only |= other.intra_only;
         self.no_aps |= other.no_aps;

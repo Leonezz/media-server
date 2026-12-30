@@ -553,9 +553,6 @@ impl SourceSequence {
         if starts_cvs {
             self.sps_in_cvs = 0;
             self.formats = LayerFormats::default();
-            if let Some(profiles) = &mut profiles {
-                profiles.start_cvs(layers, &video.timing_ols);
-            }
         } else if layers & !self.layers != 0
             || !same_vps_content(self.vps.as_ref(), video.vps.as_ref())
         {
@@ -563,6 +560,13 @@ impl SourceSequence {
                 at(vcl(pu.layer));
             }
             return Err(VvcCodecError::picture("new layer or VPS within a CVS"));
+        }
+        if let Some(profiles) = &mut profiles {
+            profiles.begin_au(
+                starts_cvs.then_some(layers),
+                &video.timing_ols,
+                pictures[0].constraints.one_au,
+            );
         }
         let refresh = same_refresh_class && (starts_cvs || layers == self.layers);
         let aud = aud_unit(&units);

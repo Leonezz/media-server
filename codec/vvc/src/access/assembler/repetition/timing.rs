@@ -28,6 +28,7 @@ struct Ols {
     layers: u64,
     outputs: u64,
     multilayer_enabled: bool,
+    one_au_only: bool,
     level: Option<u8>,
     ordinary: SublayerMasks,
     class: u16,
@@ -86,10 +87,8 @@ impl TimingOls {
                 // §§7.4.4.1–2, C.6 steps 2–4. An APS is forbidden if ANY
                 // restricted OLS retains it, even in an AU without a VCL
                 // picture of its layer. Cache the union once per VPS.
-                if profile
-                    .and_then(|p| p.known_constraints())
-                    .is_some_and(|g| g.gci_no_aps_constraint_flag)
-                {
+                let limits = profile.and_then(|p| p.known_constraints());
+                if limits.is_some_and(|g| g.gci_no_aps_constraint_flag) {
                     for (mask, layers) in no_aps.iter_mut().zip(ordinary) {
                         *mask |= layers;
                     }
@@ -98,6 +97,7 @@ impl TimingOls {
                     layers,
                     outputs,
                     multilayer_enabled: profile.is_none_or(|p| p.ptl_multilayer_enabled_flag),
+                    one_au_only: limits.is_some_and(|g| g.gci_one_au_only_constraint_flag),
                     level: profile.map(|p| p.general_level_idc),
                     ordinary,
                     class,
@@ -173,6 +173,13 @@ impl TimingOls {
             .as_ref()?
             .get(usize::from(index))
             .map(|o| o.layers)
+    }
+
+    /// The inferred single-layer OLS gets its PTL from the active SPS.
+    pub(in crate::access) fn one_au_only(&self, index: usize, inferred: bool) -> bool {
+        self.entries
+            .as_ref()
+            .map_or(inferred, |v| v[index].one_au_only)
     }
 
     /// OLSs retaining this PU at their maximum Htid and each applicable

@@ -26,6 +26,7 @@ pub(in crate::access) struct Evidence {
     multiple: bool,
     aps: bool,
     inter: bool,
+    multiple_aus: bool,
 }
 
 impl Evidence {
@@ -99,6 +100,7 @@ impl Evidence {
             multiple: self.multiple || other.multiple,
             aps: self.aps || other.aps,
             inter: self.inter || other.inter,
+            multiple_aus: self.multiple_aus || other.multiple_aus,
         }
     }
 
@@ -115,6 +117,7 @@ impl Evidence {
                 && (!self.multilayer || c.multilayer)
                 && (!self.aps || !constraints.no_aps)
                 && (!self.inter || !constraints.intra_only)
+                && (!self.multiple_aus || !constraints.one_au)
                 && constraints.violation.is_none()
                 && constraints
                     .check_types(self.kinds, !self.standalone, !self.multiple)
@@ -223,6 +226,8 @@ struct OlsPictures {
     facts: Evidence,
     // A known active OLS can reject a prefix APS before its first VCL.
     active: bool,
+    prior_au: bool,
+    one_au_only: bool,
 }
 
 impl OlsPictures {
@@ -240,6 +245,11 @@ impl OlsPictures {
         mut facts: Evidence,
         candidates: Option<&[Candidate]>,
     ) -> VvcCodecResult<()> {
+        // §7.4.4.2 counts AUs of this OLS, not slices or PUs.
+        facts.multiple_aus = self.prior_au;
+        if self.one_au_only && self.prior_au {
+            return Err(VvcCodecError::picture("gci_one_au_only_constraint_flag"));
+        }
         self.active = true;
         facts.multilayer = *self.first.get_or_insert(layer) != layer;
         if facts.multilayer && !allow_multilayer {
@@ -315,7 +325,18 @@ impl DciProfiles {
         Ok(())
     }
 
-    pub fn start_cvs(&mut self, layers: u64, ols: &TimingOls) {
+    /// Begin one complete AU. A new CVS supplies its own layer set.
+    /// §§7.4.3.1, 7.4.4.1 and 8.1 allow a different VPS, OLS or PTL at
+    /// a CVSS. A lone CLVSS inside a multi-layer CVS does not reset it.
+    pub fn begin_au(&mut self, new_cvs: Option<u64>, ols: &TimingOls, inferred_one_au: bool) {
+        let Some(layers) = new_cvs else {
+            // Only VCL retained by C.6 can establish an earlier AU here.
+            // In particular, an APS alone does not make an AU.
+            for p in std::iter::once(&mut self.single).chain(&mut self.pictures) {
+                p.prior_au = p.first.is_some();
+            }
+            return;
+        };
         if self.declared.is_none() {
             self.earlier.remember(self.single.facts);
             for p in &self.pictures {
@@ -327,9 +348,11 @@ impl DciProfiles {
         self.pictures.clear();
         if ols.count() == 1 {
             self.single.active = layers != 0;
+            self.single.one_au_only = ols.one_au_only(0, inferred_one_au);
         } else {
             self.pictures.extend((0..ols.count()).map(|i| {
                 OlsPictures {
+                    one_au_only: ols.one_au_only(i, false),
                     active: ols
                         .layers(i as u16)
                         .is_some_and(|mask| mask & layers == mask),

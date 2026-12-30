@@ -570,6 +570,10 @@ impl VvcConfig {
         )
     }
 
+    pub(super) fn inferred_one_au(&self) -> bool {
+        self.0.constraints.single.one_au
+    }
+
     pub(super) fn inferred_aps_scope(&self) -> (VvcLayerId, u8, bool) {
         (
             self.layer_id(),

@@ -808,10 +808,11 @@ impl<T> VvcLayeredAccessUnitAssembler<T> {
                 at(&self.reader.units[index].1);
                 return Err(error);
             }
-            if starts_cvs && i == 0 {
-                self.reader.dci.start_cvs(
-                    au.cvs_layers,
+            if i == 0 {
+                self.reader.dci.begin_au(
+                    starts_cvs.then_some(au.cvs_layers),
                     picture.config.operating_points().timing_ols(),
+                    false,
                 );
             }
             let mut next_slice = 0;

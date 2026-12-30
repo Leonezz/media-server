@@ -1254,9 +1254,11 @@ impl<T> VvcAccessUnitAssembler<T> {
         if !self.layered {
             let layer = super::layers::bit(picture.header.nuh_layer_id);
             let ols = picture.config.operating_points().timing_ols();
-            if start {
-                self.dci.start_cvs(layer, ols);
-            }
+            self.dci.begin_au(
+                start.then_some(layer),
+                ols,
+                picture.config.inferred_one_au(),
+            );
             let immediate = super::layers::immediate_refresh(
                 kind,
                 picture.mixed(),
