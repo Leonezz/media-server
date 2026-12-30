@@ -508,10 +508,10 @@ impl AcelpFrame {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 40", semantics = "6.2.10",
-    reference(spec = media_standards::ISO_23003_3_2020, clause = "7.14.5.1", role = semantics))]
+#[wire(spec = media_standards::ISO_23003_3_2020, syntax = "Table 40", semantics = "6.2.10")]
 #[wire_computed(
     pitch_lag_quarters,
+    semantics = "7.14.5.1",
     doc = "Adaptive codebook delay in quarter core samples."
 )]
 #[wire_computed(
@@ -521,12 +521,15 @@ impl AcelpFrame {
 )]
 pub struct AcelpSubframe {
     /// Absolute or differential adaptive codebook index.
+    #[wire(semantics = "7.14.5.1")]
     acb_index: PitchIndex,
     #[wire(skip)]
     pitch_lag: Option<PitchLag>,
     /// Long-term prediction filtering flag.
+    #[wire(semantics = "7.14.5.1")]
     pub ltp_filtering_flag: bool,
     /// Fixed codebook ranks and any four-pulse section assignments.
+    #[wire(semantics = "7.14.5.2")]
     pub icb_index: AcelpIndex,
     /// Joint gains index.
     pub gains: u8,

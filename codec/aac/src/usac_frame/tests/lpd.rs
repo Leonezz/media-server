@@ -374,9 +374,7 @@ fn acelp_four_pulses_in_one_half_select_either_quarter() {
     assert_eq!(division.subframes[0].icb_index.excitation(), expected);
 }
 
-fn pitch_frame(indices: &[u16]) -> Vec<u8> {
-    let mut w = MsbBitWriter::new();
-    w.write_bits(13, 0x1805).unwrap();
+fn pitch_divisions(w: &mut MsbBitWriter, indices: &[u16]) {
     for _ in 0..4 {
         w.write_bits(2, 0).unwrap();
         for (i, &index) in indices.iter().enumerate() {
@@ -389,8 +387,96 @@ fn pitch_frame(indices: &[u16]) -> Vec<u8> {
             w.write_bits(28, 0).unwrap(); // filtering, fixed codebook and gains
         }
     }
-    finish_acelp(&mut w, false, indices.len());
+}
+
+fn pitch_channel(w: &mut MsbBitWriter, indices: &[u16]) {
+    w.write_bits(11, 5).unwrap(); // previous FD, leading FAC
+    pitch_divisions(w, indices);
+    finish_acelp(w, false, indices.len());
+}
+
+fn pitch_frame(indices: &[u16]) -> Vec<u8> {
+    let mut w = MsbBitWriter::new();
+    w.write_bits(2, 3).unwrap();
+    pitch_channel(&mut w, indices);
     w.into_vec()
+}
+
+#[test]
+fn acelp_channels_and_pre_roll_follow_their_own_pitch_windows() {
+    let left = &[375, 0, 376, 63];
+    let right = &[0, 1, 511, 0];
+    let lags = |lp: &LpdPrefix| {
+        let LpdCoding::Acelp(div) = &lp.blocks[0].coding else {
+            panic!()
+        };
+        div.subframes
+            .iter()
+            .map(|s| s.pitch_lag().unwrap().quarters())
+            .collect::<Vec<_>>()
+    };
+    let mut pair = MsbBitWriter::new();
+    pair.write_bits(3, 0b111).unwrap(); // independent CPE, two LPD channels
+    pitch_channel(&mut pair, left);
+    pitch_channel(&mut pair, right);
+    let (frame, _) = checked(&[0xd1, 0x10, 0x20], &pair.into_vec());
+    let CoreElement::Pair {
+        first: ChannelPrefix::LinearPrediction(first),
+        second: Some(SecondChannel::Separate(ChannelPrefix::LinearPrediction(second))),
+    } = leading_core(&frame)
+    else {
+        panic!()
+    };
+    assert_eq!(lags(first), [511, 476, 512, 543]);
+    assert_eq!(lags(second), [136, 137, 924, 864]);
+
+    // Replace the 48 kHz layout with the same slots at 12.8 kHz.
+    let mut child = MsbBitWriter::new();
+    child.write_bits(3, 0b101).unwrap(); // independent, absent extension, LPD
+    pitch_channel(&mut child, left);
+    let child = child.into_vec();
+    let mut outer = MsbBitWriter::new();
+    outer.write_bits(3, 0b110).unwrap(); // independent, explicit length
+    outer.write_bits(8, (8 + child.len()) as u64).unwrap();
+    outer.write_bits(4, 5).unwrap();
+    outer.write_bytes(&[0xd1, 0x08, 0xe6, 0, 0]).unwrap();
+    outer.write_bits(4, 1).unwrap(); // no crossfade, one child
+    outer.write_bits(16, child.len() as u64).unwrap();
+    outer.write_bytes(&child).unwrap();
+    outer.write_bits(12, 0x806).unwrap(); // LPD after ACELP, no FAC
+    pitch_divisions(&mut outer, right);
+    outer.write_bits(18, ZERO_PAIR).unwrap(); // LPC4
+    outer.write_bits(11, (1 << 10) | ZERO_PAIR).unwrap(); // LPC2
+    outer.write_bits(5, 0b11000).unwrap(); // LPC1 and LPC3
+    let (frame, _) = checked(&[0x19, 0x08, 0xe6, 0, 0], &outer.into_vec());
+    assert_eq!(
+        lags(lpd(&pre_roll(&frame).access_units[0])),
+        [511, 476, 512, 543]
+    );
+    assert_eq!(lags(lpd(&frame)), [136, 137, 924, 864]);
+}
+
+#[test]
+fn pitch_references_are_local_to_the_adaptive_codebook() {
+    let (_, tree) = checked(&[0xd1, 0x08, 0], &pitch_frame(&[375, 0, 376, 63]));
+    for (field, expected) in [
+        ("acb_index", true),
+        ("pitch_lag_quarters", true),
+        ("ltp_filtering_flag", true),
+        ("icb_index", false),
+        ("gains", false),
+    ] {
+        let node = tree
+            .find_by_path(&format!("acelp_coding[0].subframe[0].{field}"))
+            .unwrap();
+        assert_eq!(
+            node.semantics()
+                .refs()
+                .any(|r| r.clause == Some("7.14.5.1")),
+            expected,
+            "{field}"
+        );
+    }
 }
 
 #[test]
