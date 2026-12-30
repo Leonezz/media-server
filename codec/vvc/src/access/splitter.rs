@@ -270,6 +270,11 @@ impl<T> VvcPhysicalAccessUnit<T> {
     pub fn ai_usage_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.ai_usage.source(layer, true)
     }
+    /// Local packed regions update, including cancellation and partial scope.
+    /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
+    pub fn packed_regions_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.packed_regions.source(layer, true)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in this physical AU before extraction or rewriting and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -545,6 +550,7 @@ impl SourceSequence {
         if let Err((i, error)) = checked_sei
             .targets
             .check_omni_physical(&mut pictures, &units)
+            .and_then(|()| checked_sei.packed.check_physical(&mut pictures))
             .and_then(|()| {
                 checked_sei
                     .targets

@@ -200,6 +200,11 @@ impl<T> VvcLayeredAccessUnit<T> {
     pub fn ai_usage_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
         self.targets.ai_usage.source(layer, false)
     }
+    /// Local packed regions update, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn packed_regions_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
+        self.targets.packed_regions.source(layer, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self, layer: VvcLayerId) -> Option<(usize, u32)> {
@@ -484,6 +489,11 @@ impl<'a, T> VvcPictureUnit<'a, T> {
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn ai_usage_update(&self) -> Option<(usize, u32)> {
         self.targets.ai_usage.source(self.layer_id(), false)
+    }
+    /// Local packed regions update, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn packed_regions_update(&self) -> Option<(usize, u32)> {
+        self.targets.packed_regions.source(self.layer_id(), false)
     }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.

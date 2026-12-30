@@ -93,6 +93,7 @@ struct Geometry {
 /// Keep the active bytes only for a size change and only until AU close.
 pub(in crate::access) struct MaskPicture {
     geometry: Geometry,
+    maximum: (u32, u32),
     pending: Option<(VvcPpsPrefix, Bytes)>,
 }
 
@@ -105,6 +106,7 @@ impl MaskPicture {
     ) -> Self {
         let chroma = sps.sps_chroma_format_idc;
         Self {
+            maximum: super::packed::maximum(sps),
             geometry: Geometry {
                 size: pps.cropped_size(chroma, pps.inferred_offsets(sps)),
                 chroma,
@@ -120,6 +122,15 @@ impl MaskPicture {
 
     pub(super) fn sample_format(&self) -> (VvcChromaFormat, u8) {
         (self.geometry.chroma, self.geometry.depth)
+    }
+
+    pub(super) fn packed_grid(&mut self) -> VvcCodecResult<super::packed::Grid> {
+        let geometry = self.resolve()?;
+        Ok(super::packed::Grid {
+            size: geometry.size,
+            maximum: self.maximum,
+            chroma: geometry.chroma,
+        })
     }
 
     fn resolve(&mut self) -> VvcCodecResult<Geometry> {

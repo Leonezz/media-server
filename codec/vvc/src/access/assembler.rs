@@ -615,6 +615,13 @@ impl<T> VvcAccessUnit<T> {
             .ai_usage
             .source(self.picture.header.nuh_layer_id, false)
     }
+    /// Local packed regions update, including cancellation and partial scope.
+    /// Index in the complete AU's units() and logical RBSP payload byte offset.
+    pub fn packed_regions_update(&self) -> Option<(usize, u32)> {
+        self.targets
+            .packed_regions
+            .source(self.picture.header.nuh_layer_id, false)
+    }
     /// Local orientation update, including cancellation and partial scope.
     /// Index in the complete AU's units() and logical RBSP payload byte offset.
     pub fn display_orientation_update(&self) -> Option<(usize, u32)> {
@@ -1209,6 +1216,7 @@ impl<T> VvcAccessUnitAssembler<T> {
                         .targets
                         .check_omni_single(&picture.config, &self.units)
                         .and_then(|()| checked.targets.check_optimization(&picture))
+                        .and_then(|()| checked.packed.check_single(&picture.config))
                     {
                         at(&self.units[i].1);
                         return Err(error);

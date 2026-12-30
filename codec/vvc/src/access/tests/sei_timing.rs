@@ -10,6 +10,7 @@ mod drap;
 mod frame_field;
 mod lighting;
 mod omni;
+mod packed_regions;
 mod packing;
 mod picture_timing;
 mod shutter;

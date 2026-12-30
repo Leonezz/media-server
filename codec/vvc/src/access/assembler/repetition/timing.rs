@@ -105,6 +105,15 @@ impl TimingOls {
         }
     }
 
+    /// D.12.20 requires one OLS exposing the complete set, not merely
+    /// an OLS decoding the listed layers as dependencies.
+    pub(super) fn outputs_together(&self, layers: u64) -> bool {
+        self.entries.as_ref().map_or_else(
+            || layers.is_power_of_two(),
+            |entries| entries.iter().any(|o| o.outputs & layers == layers),
+        )
+    }
+
     pub(in crate::access) fn layers(&self, index: u16) -> Option<u64> {
         self.entries
             .as_ref()?

@@ -79,6 +79,7 @@ pub(in crate::access) struct PictureTargets {
     pub(in crate::access) grain: Targets<VvcFilmGrainSignal>,
     pub(in crate::access) modality: Targets<VvcDisplayUpdate<VvcModalityInfo>>,
     pub(in crate::access) image_format: Targets<VvcDisplayUpdate<VvcImageFormatSummary>>,
+    pub(in crate::access) packed_regions: Targets<(SeiPayload, VvcLayerId)>,
     pub(in crate::access) ai_usage: Targets<VvcDisplayUpdate<VvcAiUsageSummary>>,
     partial_modality_persistent: u64,
     partial_image_format_persistent: u64,
@@ -120,6 +121,7 @@ impl PictureTargets {
             modality: Targets::new(present),
             image_format: Targets::new(present),
             ai_usage: Targets::new(present),
+            packed_regions: Targets::new(present),
             partial_modality_persistent: 0,
             partial_image_format_persistent: 0,
             partial_ai_usage_persistent: 0,
@@ -161,6 +163,7 @@ impl PictureTargets {
             + self.modality.retained_heap_bytes()
             + self.image_format.retained_heap_bytes()
             + self.ai_usage.retained_heap_bytes()
+            + self.packed_regions.retained_heap_bytes()
             + self.orientation.retained_heap_bytes()
             + self.phase.retained_heap_bytes()
             + self.optimization.retained_heap_bytes()

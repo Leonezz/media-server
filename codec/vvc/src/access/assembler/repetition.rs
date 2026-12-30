@@ -8,6 +8,7 @@ mod lighting;
 mod masks;
 mod omni;
 mod optimization;
+mod packed;
 pub use omni::VvcOmnidirectionalSources;
 mod regions;
 mod targets;
@@ -237,7 +238,7 @@ impl Content {
         single: u64,
         ids: &[u16],
         transform_id: Option<u32>,
-    ) -> VvcCodecResult<()> {
+    ) -> VvcCodecResult<usize> {
         self.charge_layers(layers, single, ids)?;
         let value = self.intern(kind, bytes);
         while layers != 0 {
@@ -256,7 +257,7 @@ impl Content {
                 ));
             }
         }
-        Ok(())
+        Ok(value)
     }
 }
 
@@ -279,6 +280,7 @@ pub(in crate::access) struct CvsNesting {
     pub(in crate::access) depth: DepthBindings,
     transfer: transfer::History,
     region_format: Option<codec_h26x::VvcRegionFormat>,
+    packed_formats: packed::Formats,
     ended_layers: u64,
     id_bits: Option<u8>,
     counts: Option<Arc<[u16; VvcLayerId::MAX_ASSIGNED as usize + 1]>>,
@@ -529,6 +531,7 @@ pub(in crate::access) struct AuSei<'a> {
     first_irap: u64,
     targets: PictureTargets,
     regions: regions::RegionBounds,
+    packed: packed::Pending<'a>,
     depth: depth::Updates,
     same_timing: bool,
     timing: timing::AuTiming<'a>,
@@ -546,6 +549,7 @@ pub(in crate::access) struct CheckedSei {
     pub drap: DrapTargets,
     pub targets: PictureTargets,
     pub regions: regions::RegionBounds,
+    pub packed: packed::Bounds,
 }
 
 // H.266 D.12.2 and H.274 §§8.5.2, 8.30.3.1. Unwrapped messages
@@ -603,6 +607,7 @@ impl<'a> AuSei<'a> {
             first_irap: 0,
             targets: PictureTargets::default(),
             regions: regions::RegionBounds::default(),
+            packed: packed::Pending::default(),
             depth: depth::Updates::default(),
             timing: timing::AuTiming::new(map, cvs_layers, single),
             layers,
@@ -665,6 +670,9 @@ impl<'a> AuSei<'a> {
                 .expect("borrowed SEI in AU");
             return Err((tag, error));
         }
+        let packed = self
+            .check_packed(units)
+            .map_err(|(raw, e)| (&units[raw].1, e))?;
         self.timing.finish().map_err(|(layer, error)| {
             let (_, tag) = units
                 .iter()
@@ -689,6 +697,7 @@ impl<'a> AuSei<'a> {
             drap: self.drap,
             targets: self.targets,
             regions: self.regions,
+            packed,
         })
     }
 
@@ -696,6 +705,7 @@ impl<'a> AuSei<'a> {
         if h.nal_unit_type != VvcNaluType::TrailNut || h.temporal_id() != 0 {
             self.drap.ineligible |= bit(h.nuh_layer_id);
         }
+        self.packed.vcl(h.nuh_layer_id);
         self.timing.vcl(h, delayed_gdr);
     }
 
@@ -765,8 +775,17 @@ impl<'a> AuSei<'a> {
             } else {
                 None
             };
+            let pri = if header.kind == codec_h26x::VvcPackedRegionsInfo::PAYLOAD_TYPE {
+                // Reserved layer codes discard the whole message (D.12.20).
+                let Some(update) = messages.packed_regions_at(header, offset) else {
+                    continue;
+                };
+                Some(update)
+            } else {
+                None
+            };
             let transform_id = transform.map(|(id, _)| id);
-            if layers == 0 {
+            if layers == 0 && pri.is_none() {
                 continue;
             }
             let whole = if ids.is_empty() {
@@ -804,8 +823,11 @@ impl<'a> AuSei<'a> {
                         .ambient_viewing_at(header, offset)
                         .map(Declaration::Ambient)
                 });
-            let needs_identity =
-                extended || shutter.is_some() || lighting.is_some() || text.is_some();
+            let needs_identity = extended
+                || shutter.is_some()
+                || lighting.is_some()
+                || text.is_some()
+                || pri.is_some();
             if let Some(first) = self.pending.take() {
                 let first_rbsp = rbsp(first.nal);
                 self.content.add(
@@ -852,8 +874,25 @@ impl<'a> AuSei<'a> {
             }
             if self.pending.is_none() {
                 let data = payload(bytes.get_or_insert_with(|| rbsp(nal)), header, offset)?;
-                self.content
-                    .add(header.kind, data, layers, self.single, ids, transform_id)?;
+                let identity =
+                    self.content
+                        .add(header.kind, data, layers, self.single, ids, transform_id)?;
+                if let Some(update) = pri {
+                    // Charge even a target outside this CVS. The PU rules
+                    // compare declarations independently of target coverage.
+                    if layers == 0 {
+                        self.content.charge(1)?;
+                    }
+                    self.packed.observe(packed::Message {
+                        source,
+                        header,
+                        identity,
+                        layers,
+                        whole,
+                        update,
+                    });
+                    continue;
+                }
             }
             // Content::add has bounded expansion. A lone pending message
             // has at most 56 assigned layers and 1000 subpicture IDs.
