@@ -400,7 +400,9 @@ configuration. A citation alone says nothing about which checks ran.
   this test, even when its POC matches that of another layer.
   For an unscaled collocated picture with a single slice of resolved
   long-term or inter-layer references, the native path checks the original
-  slots, POCs and long-term marks before using the field. Subblock motion
+  slots, POCs and long-term marks before using the field. An inter-layer-only
+  source has no symmetric short-term pair, so enabling SMVD on that source
+  does not introduce a coded `sym_mvd_flag` (§8.3.5). Subblock motion
   may vary across the CU even when the selected slots stay the same.
   [`VvcOutputOrder`](../codec/vvc/src/output.rs) consumes committed access units,
   derives signed picture order counts, binds each slice's short- and long-term
@@ -1407,13 +1409,17 @@ and preserves a missing or unverifiable dependency at the requested depth.
   with all required headers and an empty long-term reference list (§§7.4.4–5).
   A declared key must be available even if only a later picture uses it.
   A RAS may follow ordinary pictures in its temporal unit, including
-  inter predictions and lower-layer outputs (§§7.3.6 and 7.4.1).
+  inter predictions, Bridge, regular TIP and lower-layer redisplays
+  (§§7.3.3–6 and 7.4.1).
   Replay starts with empty reference slots. All inputs to size derivation,
   reference ordering and prediction must resolve within that unit.
   Hidden pictures contribute references without becoming preview outputs.
   Only the open key starts leading-picture suppression. Neither entry
   promotes the sample to a closed key.
   The assembler tracks entry per logical stream across X identifier changes.
+  Independent streams can replay local operating point updates and parentless
+  layer configurations on their own branch. Shared declarations and explicit
+  selection still require the physical assembly order.
   A new stream can skip its leading pictures while an existing stream uses
   its references. A shared restart requires every active stream to restart
   in the same temporal unit (§7.4.6). Discarded leading instructions still
