@@ -641,6 +641,57 @@ fn sequential(data: &[u8]) -> Vec<VideoPlanes> {
 }
 
 #[test]
+fn rpr_with_prof_replays_both_slots_after_an_unsupported_affine_picture() {
+    use analyzer_core::ReferenceSource;
+    use analyzer_playback::model::SpatialMotion;
+    use codec_vvc::decode::DecodeError;
+
+    let bad = include_bytes!("../../../codec/vvc/tests/vtm-rpr-prof-affine.vvc");
+    let good = include_bytes!("../../../codec/vvc/tests/vtm-rpr-prof-p.vvc");
+    let s = open("rpr-prof.vvc", [bad.as_slice(), good.as_slice()].concat());
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 8);
+    let expected = sequential(good);
+    let mut cursor = playback().video();
+    for i in [2, 3] {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
+            panic!("decoded the unsupported affine reference");
+        };
+        assert_eq!(missing_prereq.stage(), "picture.decode");
+        assert_eq!(missing_prereq.frame_id(), frames[2].record);
+        assert!(matches!(
+            yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
+            Some(DecodeError::Unsupported(
+                "RPR subblock, geometric or combined prediction"
+            ))
+        ));
+    }
+
+    for i in [7, 4, 5, 6, 7, 6] {
+        let DecodeState::Ready(image) = select(&mut cursor, &s, i) else {
+            panic!("picture {i}");
+        };
+        assert_eq!(image.planes, expected[i - 4]);
+        assert_eq!(image.planes, ready(&mut playback().video(), &s, i));
+        assert!(image.picture_hash.as_ref().is_some_and(|h| h.is_verified()));
+        if i == 6 {
+            let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+            for (x, slot, source) in [(0, 1, 4), (64, 0, 5)] {
+                let block = units
+                    .visible()
+                    .find(|cu| (cu.coded_rect.x, cu.coded_rect.y) == (x, 0))
+                    .unwrap();
+                let SpatialMotion::Translational([Some(mv), None]) = block.motion else {
+                    panic!("missing prediction at x={x}");
+                };
+                assert_eq!(mv.slot, slot);
+                assert_eq!(mv.source, ReferenceSource::Coded(frames[source].record));
+            }
+        }
+    }
+}
+
+#[test]
 fn long_term_reference_survives_a_matching_lsb_and_reverse_seek() {
     use analyzer_core::ReferenceSource;
     use analyzer_playback::model::SpatialMotion;

@@ -1171,11 +1171,35 @@ fn mixed_references_supported<S, T>(
         && au.config().sequence().prefix.sample_format
             .is_some_and(|f| f.sps_bitdepth_minus8 <= MAX_PROF_BIT_DEPTH - 8)
         && (mixed_prediction_lists
+            || (sampled && resampled_p_strps(au, refs))
             || (sampled && layered::direct_tools(au)
                 && refs.lists.iter().flatten().filter(|r| r.active).all(|r| {
                     matches!(r.target, VvcReferenceTarget::InterLayer { .. })
                         && matches!(r.source, VvcReferenceSource::Picture { .. })
                 })))
+}
+
+// §§8.5.1 and 8.5.5.9. PROF refines affine luma blocks, never
+// regular P prediction. The per-sample walker rejects unhandled
+// subblock modes before the picture can enter the DPB.
+fn resampled_p_strps<S, T>(
+    au: &CodedPicture<'_, S>,
+    refs: &crate::output::VvcSliceReferences<T>,
+) -> bool {
+    let config = au.config();
+    config.is_independent_layer()
+        && config.picture().tile_count() == 1
+        && !config.picture().pps_ref_wraparound_enabled_flag
+        && config.sequence().prefix.sps_chroma_format_idc == VvcChromaFormat::Yuv420
+        && matches!(au.slices(), [s] if s.slice_type() == crate::access::VvcSliceType::P)
+        && layered::active_with_strp_tails(au, refs).is_some_and(|[l0, _]| {
+            l0.iter().all(|r| {
+                matches!(r.target, VvcReferenceTarget::ShortTerm(_))
+                    && matches!(r.source, VvcReferenceSource::Picture { .. })
+                    && r.scale
+                        .is_some_and(|s| !s.constraints_active || s.translation.is_none())
+            })
+        })
 }
 
 fn wraparound_and_prof_disabled<S>(au: &CodedPicture<'_, S>) -> bool {

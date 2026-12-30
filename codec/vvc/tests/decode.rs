@@ -659,6 +659,85 @@ fn vtm_switches_resolution_and_uses_both_sizes_in_the_same_picture() {
     }
 }
 
+// VTM 24.0 low-delay P, four synthetic 128x96 pictures, QP 31,
+// RPR switching order 0,2,0,0, ALF and CCALF off. POC 1 is cropped
+// to 86x64. Both streams signal PROF, only the rotating texture uses it.
+const RPR_PROF_P: &[u8] = include_bytes!("vtm-rpr-prof-p.vvc");
+const RPR_PROF_AFFINE: &[u8] = include_bytes!("vtm-rpr-prof-affine.vvc");
+
+#[test]
+fn mixed_strps_preserve_the_selected_slots_when_prof_is_signalled() {
+    let pictures = reference_output(
+        RPR_PROF_P,
+        4,
+        "d574d3318e433af0609cbe00e22acf35ed49ee2f0925122af2574f5e63d5ff47",
+    );
+    // DecoderApp D_BLOCK_STATISTICS_ALL. The left side uses the native
+    // ColPic. The right side uses the smaller picture. Both feed POC 3.
+    assert_motion(&pictures[2], (0, 0), 1, 0, [-32, 32]);
+    assert_motion(&pictures[2], (64, 0), 0, 1, [0, 0]);
+    assert_motion(&pictures[3], (0, 0), 0, 2, [64, 0]);
+
+    let mut order = VvcOutputOrder::default();
+    let mut support = DecodeSupport::default();
+    for (i, au) in assemble(RPR_PROF_P).iter().enumerate() {
+        let batch = order.observe(au, i).unwrap();
+        support.advance(au, &batch).unwrap();
+        if i == 2 {
+            let ph = au.picture_header();
+            assert_eq!(
+                au.config().sequence().sps_affine_prof_enabled_flag,
+                Some(true)
+            );
+            assert_eq!(ph.ph_prof_disabled_flag, Some(false));
+            assert_eq!(au.slices()[0].collocated_reference(ph), Some((0, 1)));
+            for (slot, source, ratio) in [(0, 1, [11008, 10923]), (1, 0, [16384, 16384])] {
+                let r = &batch.references[0].lists[0][slot];
+                assert!(r.active);
+                assert_eq!(
+                    r.source,
+                    VvcReferenceSource::Picture {
+                        id: source,
+                        poc: source as i32
+                    }
+                );
+                let scale = r.scale.unwrap();
+                assert_eq!([scale.x, scale.y], ratio);
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_strps_reject_actual_affine_without_relying_on_picture_hashes() {
+    let bad = blocks::without_suffix_sei_from(RPR_PROF_AFFINE, 0);
+    let good = blocks::without_suffix_sei_from(RPR_PROF_P, 0);
+    for mut decoder in [Decoder::default(), Decoder::with_block_maps(128 * 1024)] {
+        for au in &bad[..2] {
+            decoder.decode(au).unwrap().unwrap();
+        }
+        // Same two active slots, but the native slot carries an affine
+        // 32x16 block at (0,8). No picture or history may be committed.
+        assert!(matches!(
+            decoder.decode(&bad[2]),
+            Err(DecodeError::Unsupported(
+                "RPR subblock, geometric or combined prediction"
+            ))
+        ));
+        assert!(matches!(
+            decoder.decode(&bad[3]),
+            Err(DecodeError::MissingReference)
+        ));
+        for au in &good[..3] {
+            decoder.decode(au).unwrap().unwrap();
+        }
+        assert_eq!(
+            native_sha256(&decoder.decode(&good[3]).unwrap().unwrap()),
+            "52969c9290f2da4b4effa016f68e6e4d223b0433578a2aaf66ab1df4f2b699a9"
+        );
+    }
+}
+
 #[test]
 fn stream_preflight_checks_only_active_resampled_references() {
     let native = assemble(include_bytes!("vtm-cu-rows.vvc"));
