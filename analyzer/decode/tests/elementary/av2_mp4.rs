@@ -26,6 +26,14 @@ fn movie_with(
     switch: bool,
     customize: impl FnOnce(&mut SampleEntry),
 ) -> AnalysisSession {
+    open("color.mp4", movie_bytes(samples, switch, customize))
+}
+
+fn movie_bytes(
+    samples: [&[u8]; 3],
+    switch: bool,
+    customize: impl FnOnce(&mut SampleEntry),
+) -> Vec<u8> {
     // Keep the original brands and 40 ms clock. Give each sample a chunk.
     let (input, mut movie) = template();
     let table = &mut movie.tracks[0].mdia.minf.stbl;
@@ -67,7 +75,7 @@ fn movie_with(
             sample_numbers: [1, 3].map(|i| NonZeroU32::new(i).unwrap()).to_vec(),
         });
     }
-    sample_file(input, movie, &[&samples])
+    sample_bytes(input, movie, &[&samples])
 }
 
 fn template() -> (Bytes, MovieBox) {
@@ -104,9 +112,20 @@ fn sample_bytes(input: Bytes, mut movie: MovieBox, tracks: &[&[&[u8]]]) -> Vec<u
     [ftyp.as_ref(), &mdat, &moov].concat()
 }
 
+fn point_movie(bytes: Vec<u8>, point: &str) -> AnalysisSession {
+    use analyzer_inputs::{ByteSource, InputOptions, formats};
+    InputOptions::default()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point(point).unwrap())
+        .with_av2_complete_stream()
+        .open_source(
+            ByteSource::from_bytes("point.mp4", bytes.into()),
+            formats::MP4,
+        )
+        .unwrap()
+}
+
 #[test]
 fn av2_mp4_point_replays_across_an_excluded_sample_and_rebinds_on_slot_changes() {
-    use analyzer_inputs::{ByteSource, InputOptions, formats};
     use mp4_formats::boxes::{Av2PixelInformationBox, TrackHeaderBox, VisualSampleEntryHeader};
     const SCALED: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-scaled.obu");
     const DUAL: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-global-ops.obu");
@@ -172,14 +191,7 @@ fn av2_mp4_point_replays_across_an_excluded_sample_and_rebinds_on_slot_changes()
                 }));
         }
         let bytes = sample_bytes(input, movie, &[&samples]);
-        let session = InputOptions::default()
-            .with_av2_operating_point(InputOptions::parse_av2_operating_point(point).unwrap())
-            .with_av2_complete_stream()
-            .open_source(
-                ByteSource::from_bytes("point.mp4", bytes.into()),
-                formats::MP4,
-            )
-            .unwrap();
+        let session = point_movie(bytes, point);
         super::verify_av2_point(&session, count, sha);
         if !switch {
             // T0 → T1 → T0. The second selected picture uses only the
@@ -669,10 +681,7 @@ fn embedded_alpha_uses_each_display_instruction_and_preserves_raw_layers() {
     }
 }
 
-#[test]
-fn embedded_alpha_resolves_sparse_outputs_without_guessing_between_two_masks() {
-    use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane, presentation::AuxiliaryPlane};
-    use analyzer_playback::DecodeState;
+fn sparse_alpha_file(mask: Option<u8>, external: bool, copies: bool) -> Vec<u8> {
     use mp4_formats::boxes::Av2PixelInformationBox;
     // Three independent streams in one MSDO. AVM 1.0.0 --num-streams=3
     // --all-layers --rawvideo gives two constant 8-bit opacity streams,
@@ -684,45 +693,66 @@ fn embedded_alpha_resolves_sparse_outputs_without_guessing_between_two_masks() {
         [&b[43..261], &b[298..]].concat(),
         [&c[43..261], &c[298..]].concat(),
     ];
-    for external in [false, true] {
-        let samples = if external {
-            out.each_ref().map(Vec::as_slice)
-        } else {
-            [a, b, c]
+    // Global OPS 1, point 0. Only X varies, with T0/M0 in each stream.
+    let x = mask.unwrap_or_default();
+    let set = [12, 0xc8, 31, 9, 0, 0, 5, 0, 0, 0, x >> 1, x << 7, 0x40];
+    let ops = if mask.is_some() { &set[..] } else { &[] };
+    let samples = if external && !copies {
+        out
+    } else {
+        [a, b, c].map(|s| [&s[..11], ops, &s[11..]].concat())
+    };
+    movie_bytes(samples.each_ref().map(Vec::as_slice), false, |entry| {
+        let SampleEntry::Av2 {
+            config,
+            pixi,
+            visual_ext,
+            ..
+        } = entry
+        else {
+            unreachable!()
         };
-        let s = movie_with(samples, false, |entry| {
-            let SampleEntry::Av2 {
-                config,
-                pixi,
-                visual_ext,
-                ..
-            } = entry
-            else {
-                unreachable!()
-            };
-            if external {
-                // Move the MSDO and three LCR/SH pairs to av2C.
-                *config = Av2CodecConfiguration::decode_with_exact(
-                    Bytes::from([&[0, 6][..], &a[..43], &a[261..298], &a[313..350]].concat()),
-                    Av2SampleEntryKind::Av02,
-                )
-                .unwrap();
-            }
-            *pixi = Some(
-                Av2PixelInformationBox::decode_exact(Bytes::from_static(&[
-                    0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0x80,
-                ]))
-                .unwrap(),
-            );
-            visual_ext.colr = Some(ColourInformationBox {
-                colour_type: ColourType::Nclx {
-                    colour_primaries: 2,
-                    transfer_characteristics: 2,
-                    matrix_coefficients: 2,
-                    full_range_flag: false,
-                },
-            });
+        if external {
+            // Store the MSDO, optional OPS and three LCR/SH pairs in av2C.
+            *config = Av2CodecConfiguration::decode_with_exact(
+                Bytes::from(
+                    [
+                        &[0, 6 + u8::from(mask.is_some())][..],
+                        &a[..11],
+                        ops,
+                        &a[11..43],
+                        &a[261..298],
+                        &a[313..350],
+                    ]
+                    .concat(),
+                ),
+                Av2SampleEntryKind::Av02,
+            )
+            .unwrap();
+        }
+        *pixi = Some(
+            Av2PixelInformationBox::decode_exact(Bytes::from_static(&[
+                0, 0, 0, 1, 3, 8, 8, 8, 0x40, 0x60, 0x80,
+            ]))
+            .unwrap(),
+        );
+        visual_ext.colr = Some(ColourInformationBox {
+            colour_type: ColourType::Nclx {
+                colour_primaries: 2,
+                transfer_characteristics: 2,
+                matrix_coefficients: 2,
+                full_range_flag: false,
+            },
         });
+    })
+}
+
+#[test]
+fn embedded_alpha_resolves_sparse_outputs_without_guessing_between_two_masks() {
+    use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane, presentation::AuxiliaryPlane};
+    use analyzer_playback::DecodeState;
+    for external in [false, true] {
+        let s = open("color.mp4", sparse_alpha_file(None, external, false));
         let g = s.presentation();
         let d = g.displays();
         assert_eq!(d.len(), 7, "{:?}", s.diagnostics);
@@ -766,6 +796,80 @@ fn embedded_alpha_resolves_sparse_outputs_without_guessing_between_two_masks() {
             decoder.decode_selection(&s, first, VideoSelection::Default, || false),
             DecodeState::Undecodable { .. }
         ));
+    }
+}
+
+#[test]
+fn a_global_point_can_select_one_of_two_embedded_alpha_layers() {
+    use analyzer_inputs::{MovieInventory, ingest::mp4::Mp4Av2Plane};
+    use analyzer_playback::DecodeState;
+    const POINT: &str = "31:1:0";
+
+    for (external, copies) in [(false, false), (true, false), (true, true)] {
+        // AVM 1.0.0 --select-ops=1,0. Each point keeps X0 and exactly one
+        // mask. The other mask is the only opacity in one later sample.
+        for (x, kept, value, later, hole) in [(3, 0, 0, 2, 4), (5, 1, 191, 3, 2)] {
+            let bytes = sparse_alpha_file(Some(x), external, copies);
+            let original = open("color.mp4", bytes.clone());
+            assert_eq!(
+                original.mp4_av2_plane(original.presentation().displays()[0].id),
+                Mp4Av2Plane::MissingOrAmbiguousOpacity
+            );
+            let s = point_movie(bytes, POINT);
+            let g = s.presentation();
+            let d = g.displays();
+            assert_eq!(d.len(), 5, "{:?}", s.diagnostics);
+            let record = |i: usize| g.action(d[i].trigger).unwrap().record;
+            let binding = s.mp4_av2_embedded_alpha(record(0)).unwrap();
+            assert_eq!((binding.pairs.len(), binding.opacity.len()), (2, 2));
+            assert_eq!(
+                g.action_for_unit(binding.opacity[kept]).unwrap().id,
+                d[1].trigger
+            );
+            assert!(g.action_for_unit(binding.opacity[1 - kept]).is_none());
+            let mut cursor = playback().video();
+            assert_eq!(
+                s.mp4_av2_plane(d[hole].id),
+                Mp4Av2Plane::MissingOrAmbiguousOpacity
+            );
+            assert!(matches!(
+                cursor.decode_thumbnail(&s, record(hole), || false),
+                DecodeState::Undecodable { .. }
+            ));
+            for i in [0, later, 0] {
+                assert!(analyzer_inputs::record_preview_compatible(
+                    &s,
+                    s.frame(record(i)).unwrap()
+                ));
+                assert_eq!(
+                    s.mp4_av2_plane(d[i].id),
+                    Mp4Av2Plane::Colour {
+                        opacity: d[i + 1].id
+                    }
+                );
+                for image in [
+                    ready(cursor.decode_selection(
+                        &s,
+                        record(i),
+                        VideoSelection::Display(d[i].id),
+                        || false,
+                    )),
+                    ready(playback().video().decode_thumbnail(&s, record(i), || false)),
+                ] {
+                    let (depth, alpha) = image.planes.alpha().unwrap();
+                    assert_eq!((depth, alpha.len()), (8, 128 * 96));
+                    assert!(alpha.iter().all(|&v| v == value));
+                }
+            }
+        }
+    }
+    // Zero or two retained masks still cannot identify one opacity.
+    for x in [1, 7] {
+        let s = point_movie(sparse_alpha_file(Some(x), true, false), POINT);
+        assert_eq!(
+            s.mp4_av2_plane(s.presentation().displays()[0].id),
+            Mp4Av2Plane::MissingOrAmbiguousOpacity
+        );
     }
 }
 

@@ -31,6 +31,7 @@ struct OriginalFrame {
     sequence: SubUnitId,
     multi_frame: Option<SubUnitId>,
     first: bool,
+    retained: bool,
     snapshot: Av2ReferenceSnapshot,
 }
 
@@ -71,13 +72,19 @@ impl AssemblyIndex {
             && self.for_record(frame.id).next().is_none()
     }
 
+    /// A missing action alone cannot prove exclusion. Match the exact
+    /// original frame start, including show-existing instructions.
+    pub(in crate::ingest) fn av2_point_excludes(&self, first: SubUnitId) -> bool {
+        let position = first.0 as usize;
+        self.av2_point
+            .as_deref()
+            .and_then(|view| view.original(position))
+            .is_some_and(|f| f.coded.start == position && !f.retained)
+    }
+
     pub(crate) fn av2_wire_context(&self, position: usize) -> Option<Av2WireContext<'_>> {
         if let Some(view) = self.av2_point.as_deref() {
-            let at = view.originals.partition_point(|f| f.coded.end <= position);
-            let frame = view
-                .originals
-                .get(at)
-                .filter(|f| f.coded.contains(&position))?;
+            let frame = view.original(position)?;
             return Some(Av2WireContext {
                 coded: frame.coded.clone(),
                 header: frame.header,
@@ -123,6 +130,13 @@ impl Av2PointView {
             originals: SnapshotVec::default(),
             bindings: imbl::HashMap::new(),
         }
+    }
+
+    fn original(&self, position: usize) -> Option<&OriginalFrame> {
+        let at = self.originals.partition_point(|f| f.coded.end <= position);
+        self.originals
+            .get(at)
+            .filter(|f| f.coded.contains(&position))
     }
 
     fn record(
@@ -177,10 +191,12 @@ impl Av2PointView {
             },
         );
         let mut previous = None;
-        for (frame, snapshot) in original
+        let mut retained = selection.frame_indices.iter().copied().peekable();
+        for (index, (frame, snapshot)) in original
             .frames()
             .iter()
             .zip(selection.original_snapshots.drain(..))
+            .enumerate()
         {
             let range = frame.obu_range();
             let config = frame.config();
@@ -194,11 +210,12 @@ impl Av2PointView {
                     None => None,
                 },
                 first: previous != Some(header.xlayer_id()),
+                retained: retained.next_if_eq(&index).is_some(),
                 snapshot,
             });
             previous = Some(header.xlayer_id());
         }
-        Some(first)
+        retained.next().is_none().then_some(first)
     }
 }
 

@@ -35,8 +35,8 @@ use super::{
 use crate::{
     AnalysisSession, AnalyzerResult, ByteSource, CodecKind, DiagnosticId, DiagnosticIssue,
     DiagnosticSeverity, FrameId, FrameKind, IndexObserver, IndexPhase, MediaFrame, MediaTrack,
-    PacketId, TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags, TrackId,
-    TrackKind, ingest::IngestDraft,
+    PacketId, SubUnitId, TrackCapabilities, TrackCapabilityReason, TrackContainerInfo, TrackFlags,
+    TrackId, TrackKind, ingest::IngestDraft,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,11 +149,22 @@ impl MovieInventory for AnalysisSession {
         if !binding.colour.contains(first) {
             return Independent;
         }
+        // The physical association covers the complete sample. Only an explicit
+        // AV2 §F.3.2 exclusion can remove a candidate from this presentation.
+        let assembly = crate::ingest::elementary::assemblies(self);
+        let unique = |members: &[SubUnitId]| {
+            let mut kept = members
+                .iter()
+                .copied()
+                .filter(|&id| !assembly.is_some_and(|index| index.av2_point_excludes(id)));
+            let first = kept.next()?;
+            kept.next().is_none().then_some(first)
+        };
         if !binding.aligned_raster
             || self
                 .mp4_record(action.record)
                 .is_none_or(|r| r.status != Mp4DescriptionStatus::Supported)
-            || binding.colour.len() != 1
+            || unique(&binding.colour) != Some(*first)
             || self.mp4_av2_alpha(action.track).is_some()
             || matches!(
                 self.track_capabilities(action.track)
@@ -172,16 +183,15 @@ impl MovieInventory for AnalysisSession {
         }
         // §3.5.1.2 may identify multiple ALPHA_AUX layers for one view.
         // Only this sample's output instructions can resolve a sparse mask.
-        let [alpha] = &*binding.opacity else {
+        let Some(alpha) = unique(&binding.opacity) else {
             return MissingOrAmbiguousOpacity;
         };
         // ISO/IEC 14496-12 §§10.9–10.10 assign pasr and casg to the
         // sample. A differently sized mask cannot be aligned by changing
         // the aspect ratio or cropping the composed picture.
-        let assembly = crate::ingest::elementary::assemblies(self);
         let size = |a| assembly?.for_action(a)?.display_size;
         graph
-            .action_for_unit(*alpha)
+            .action_for_unit(alpha)
             .filter(|mask| {
                 mask.record == action.record && size(action).is_some_and(|s| size(mask) == Some(s))
             })
