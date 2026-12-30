@@ -5,6 +5,7 @@
 mod grid;
 mod hf;
 mod ps;
+mod pvc;
 mod scale;
 mod syntax;
 mod tables;
@@ -13,12 +14,12 @@ mod usac;
 use std::ops::Range;
 
 use crate::mpeg4_configuration::sbr_header::{BandParameters, BsHeaderExtra2, SbrBands, SbrHeader};
-use crate::sbr::{InverseFilterMode, MAX_FIXED};
-use crate::usac_frame::InterTesMode;
+use crate::sbr::InverseFilterMode;
+use crate::usac_frame::{InterTesMode, PvcMode};
 
 use super::{DecodeError, qmf, syntax::Input};
-use grid::Grid;
 pub use grid::LowDelayGrid;
+use grid::{EnvelopeCoding, Grid};
 pub use ps::{PsEnvelope, PsEvidence};
 pub(super) use syntax::{read, read_low_delay};
 pub(super) use usac::render_usac;
@@ -49,14 +50,37 @@ pub(super) enum Payload {
     Pending(PendingSbr),
 }
 
+/// A transmitted scale-factor band and a predicted QMF bin have
+/// different frequency grids and cannot carry the same control fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeSource {
+    Bands {
+        high_resolution: bool,
+        /// Explicit gamma zero and absent shaping have distinct syntax.
+        inter_tes: Option<InterTesMode>,
+    },
+    Pvc {
+        mode: PvcMode,
+        id: u8,
+        smoothing_slots: usize,
+    },
+}
+
+impl EnvelopeSource {
+    pub fn inter_tes(self) -> Option<InterTesMode> {
+        match self {
+            Self::Bands { inter_tes, .. } => inter_tes,
+            Self::Pvc { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Envelope {
     /// Time in QMF slots. A variable grid can extend past the output frame.
     pub slots: Range<usize>,
-    pub high_resolution: bool,
-    /// Explicit gamma zero and absent shaping have distinct syntax.
-    pub inter_tes: Option<InterTesMode>,
-    /// Dequantized target energy in each transmitted frequency interval.
+    pub source: EnvelopeSource,
+    /// Target energy by scale-factor band or by QMF bin starting at kx.
     pub energy: Vec<f32>,
     /// Noise-to-signal ratios per noise band (QOrig), before limiting.
     pub noise: Vec<f32>,
@@ -123,7 +147,6 @@ pub(super) struct Packet {
     grid: Grid,
     invf: Vec<InverseFilterMode>,
     harmonics: Vec<bool>,
-    inter_tes: [Option<InterTesMode>; MAX_FIXED],
     // Quantized values remain available as temporal predictors even after
     // a coupled level/balance pair has been converted to left and right.
     levels: Vec<Vec<i16>>,
@@ -153,7 +176,6 @@ impl Packet {
             grid,
             invf: Vec::new(),
             harmonics: Vec::new(),
-            inter_tes: [None; MAX_FIXED],
             levels: Vec::new(),
             floors: Vec::new(),
             energy: Vec::new(),
@@ -195,8 +217,7 @@ impl Packet {
                 .enumerate()
                 .map(|(i, values)| Envelope {
                     slots: self.grid.borders[i]..self.grid.borders[i + 1],
-                    high_resolution: self.grid.high[i],
-                    inter_tes: self.inter_tes[i],
+                    source: self.grid.source(i),
                     energy: values.iter().map(|&x| x as f32).collect(),
                     noise: self.noise[usize::from(i >= self.grid.middle)]
                         .iter()
@@ -317,7 +338,7 @@ impl Channel {
         frame_index: u64,
     ) -> Vec<qmf::Row> {
         let low = self.analysis.split(core, channels, i, bank);
-        if let Some(p) = &self.last {
+        if let Some(p) = &mut self.last {
             self.adjustment.process(
                 &low,
                 bank,
@@ -493,10 +514,16 @@ impl Synthesis {
         for (i, packet) in channel_packets(packets, channels).enumerate() {
             let old = previous.get(i);
             let mut next = Channel::stage(old, packet, ps_active);
-            if evidence && let Some(p) = &next.last {
-                output.evidence.push(p.evidence(slots));
-            }
             let rows = next.subbands(old, core, channels, i, bank, frame_index);
+            // PVC obtains target energies from the actual analysis samples.
+            if let Some(p) = &mut next.last {
+                if evidence {
+                    output.evidence.push(p.evidence(slots));
+                }
+                // Only quantized levels and the grouped PVC history are
+                // predictors. Release per-bin targets before retaining the AU.
+                p.energy.clear();
+            }
             let mut write = |index: usize, samples: Vec<f32>| {
                 for (j, sample) in samples.into_iter().enumerate() {
                     if !sample.is_finite() {

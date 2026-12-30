@@ -755,14 +755,95 @@ fn a_seventh_quad_rate_patch_fails_only_during_rendering() {
 }
 
 #[test]
+fn pvc_evidence_follows_reused_ids_and_the_output_clock() {
+    let first = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x05, 0x80, 0, 0x09, 0xa8, 0x08, 0x62, 0, 0xc0,
+    ][..];
+    let reuse = &[
+        0x14, 0x80, 0x17, 0xd1, 0x71, 0, 0, 0x2a, 0x02, 0x18, 0x80, 0x30,
+    ][..];
+    for (asc, step) in [
+        (&[0xf9, 0x46, 0x23, 0x61, 0, 0x2b, 0x20][..], 2),
+        (&[0xf9, 0x46, 0x23, 0x41, 0, 0x2b, 0x20], 2),
+        (&[0xf9, 0x42, 0x21, 0x81, 0, 0x31, 0x20], 4),
+    ] {
+        let s = file(&[(asc, &[first, reuse])]);
+        let caps = s.track_capabilities(TrackId(0)).unwrap();
+        assert!(
+            caps.preview_compatible && caps.syntax_inspectable,
+            "{:?}",
+            s.diagnostics
+        );
+        let mut cursor = crate::playback().audio();
+        let id = FrameId(2);
+        let cold = cursor.decode_audio(&s, id).unwrap();
+        cursor.decode_audio(&s, FrameId(1)).unwrap();
+        let next = cursor.decode_audio(&s, id).unwrap();
+        assert_eq!(cold.samples, next.samples);
+        assert_eq!(next.samples.len(), step * 16 * 64);
+        let probe = next.probe.unwrap();
+        let rows = probe
+            .regions
+            .iter()
+            .filter(|region| region.series.iter().any(|s| s.label == "Envelope energy"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 16);
+        for (i, row) in rows.into_iter().enumerate() {
+            assert_eq!(row.samples, i * step * 64..(i + 1) * step * 64);
+            assert_eq!(row.sources[0].frame_id, id);
+            for field in [
+                ("Resolution", "QMF"),
+                ("PVC mode", "2"),
+                ("pvcID", "19"),
+                ("Smoothing slots", "12"),
+            ] {
+                assert!(
+                    row.fields
+                        .iter()
+                        .any(|(k, v)| *k == field.0 && v == field.1)
+                );
+            }
+            let series = &row.series;
+            assert_eq!(series[0].values.len(), series[1].values.len());
+            assert!(
+                series[1]
+                    .values
+                    .iter()
+                    .zip(&series[2].values)
+                    .all(|(&a, &b)| a + next.sample_rate as f32 / 128.0 == b)
+            );
+            assert_eq!(series[3].values[0], if i < 8 { 0.0625 } else { 16. });
+        }
+    }
+}
+
+#[test]
+fn active_pvc_mode_uses_the_in_band_frequency_table() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x3b, 0x60];
+    let au = &[0x80, 0, 0x04, 0x13, 0x6e, 0x70, 0x02, 0x43, 0x76, 0xb8];
+    let s = file(&[(asc, &[au])]);
+    let id = FrameId(1);
+    assert!(record_preview_compatible(&s, s.frame(id).unwrap()));
+    let view = crate::audio::expanded_unit(&s, id);
+    assert!(view.tree.find_by_path("sbr_info.bs_pvc_mode").is_some());
+    assert!(view.tree.find_by_path("sbr_header.bs_start_freq").is_some());
+    let decoded = UsacDecoder::default().decode_audio(&s, id).unwrap();
+    assert_eq!(decoded.samples.len(), 2048);
+}
+
+#[test]
 fn active_sbr_tools_report_a_sample_limit_and_keep_the_selected_syntax() {
     for (asc, sample, path, bit, tool) in [
         (
-            [0xf9, 0x46, 0x23, 0x61, 0, 0x3b, 0x60].as_slice(),
-            [0x80, 0, 0x04, 0x13, 0x6e, 0x70, 0x02, 0x43, 0x76, 0xb8].as_slice(),
-            "sbr_info.bs_pvc_mode",
-            21,
-            UnsupportedTool::Pvc,
+            [0xf9, 0x46, 0x23, 0x61, 0, 0x2b, 0x20].as_slice(),
+            [
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x03, 0x8c, 0, 0x08, 0x67, 0x04, 0x18, 0, 0x4c,
+                0x40,
+            ]
+            .as_slice(),
+            "sbr_grid[0].bs_var_len_hf",
+            47,
+            UnsupportedTool::PvcVariableBorder,
         ),
         (
             &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20],

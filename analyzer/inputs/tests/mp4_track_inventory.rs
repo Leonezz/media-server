@@ -3038,8 +3038,8 @@ fn usac_sbr_payload_keeps_sample_offsets_and_isolates_a_bad_pvc_mode() {
         matches!(&caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
         if limit.kind().as_str() == "unsupported_usac_sample")
     );
-    // PVC is selected by the good sample. The malformed mode stays a
-    // syntax failure and does not generate another unsupported-tool event.
+    // The good sample selects harmonic transposition as well as PVC.
+    // The malformed mode remains a syntax failure, not a second tool event.
     assert_eq!(
         s.diagnostics
             .iter()

@@ -289,12 +289,7 @@ fn read_payload(
             ch.grid.ld.is_none().then_some(ch.grid.coarse),
         );
         flags.push(b.scope_indexed(f.sbr_dtdf, i as u32, |b| {
-            DifferentialCoding::read(
-                b,
-                r,
-                DifferentialLayout::Envelopes(ch.grid.high.len()),
-                start,
-            )
+            DifferentialCoding::read(b, r, DifferentialLayout::Envelopes(ch.grid.count()), start)
         })?);
     }
     for i in 0..count {

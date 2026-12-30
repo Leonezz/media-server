@@ -5,7 +5,7 @@ use analyzer_playback::{
     AudioChannels, AudioOrigin, AudioRegion, AudioSeries, AudioSharing, AudioTerm, AudioWindow,
     AudioWindowKind, AudioWindowValues, ChannelLayout,
 };
-use codec_aac::decode::{SbrEvidence, SbrHeaderSource, WindowInput, WindowSpan};
+use codec_aac::decode::{EnvelopeSource, SbrEvidence, SbrHeaderSource, WindowInput, WindowSpan};
 use std::ops::Range;
 
 use crate::{audio::Access, errors::AudioIssue};
@@ -246,29 +246,50 @@ impl<'a> RenderedPcm<'a> {
                         .collect(),
                 )],
             });
+            let mut bins = Vec::new();
             for (i, e) in ext.envelopes.into_iter().enumerate() {
                 let samples = interval(&e.slots);
                 if samples.is_empty() {
                     continue;
                 }
-                let bands = if e.high_resolution {
-                    &ext.high_bands
-                } else {
-                    &ext.low_bands
+                let mut fields = vec![("QMF slots", format!("{}..{}", e.slots.start, e.slots.end))];
+                let (bands, axis) = match e.source {
+                    EnvelopeSource::Bands {
+                        high_resolution,
+                        inter_tes,
+                    } => {
+                        let (bands, resolution) = if high_resolution {
+                            (&ext.high_bands, "High")
+                        } else {
+                            (&ext.low_bands, "Low")
+                        };
+                        fields.push(("Resolution", resolution.into()));
+                        if let Some(mode) = inter_tes {
+                            fields.push(("inter-TES γ", mode.gamma().to_string()));
+                        }
+                        (bands, "SBR band")
+                    }
+                    EnvelopeSource::Pvc {
+                        mode,
+                        id,
+                        smoothing_slots,
+                    } => {
+                        fields.extend([
+                            ("Resolution", "QMF".into()),
+                            ("PVC mode", u8::from(mode).to_string()),
+                            ("pvcID", id.to_string()),
+                            ("Smoothing slots", smoothing_slots.to_string()),
+                        ]);
+                        if bins.is_empty() {
+                            let end = *ext.high_bands.last().ok_or(AudioIssue::Configuration)?;
+                            bins.extend(ext.kx..=end);
+                        }
+                        (&bins, "QMF band")
+                    }
                 };
                 let count = e.energy.len();
                 if bands.len() != count + 1 {
                     return Err(AudioIssue::Configuration);
-                }
-                let mut fields = vec![
-                    ("QMF slots", format!("{}..{}", e.slots.start, e.slots.end)),
-                    (
-                        "Resolution",
-                        if e.high_resolution { "High" } else { "Low" }.into(),
-                    ),
-                ];
-                if let Some(mode) = e.inter_tes {
-                    fields.push(("inter-TES γ", mode.gamma().to_string()));
                 }
                 regions.push(AudioRegion {
                     sample_codes: None,
@@ -278,9 +299,9 @@ impl<'a> RenderedPcm<'a> {
                     sources: extension_sources.clone(),
                     fields,
                     series: vec![
-                        plot("Envelope energy", "SBR band", "energy", e.energy),
-                        edges("Lower edge", "SBR band", &bands[..count]),
-                        edges("Upper edge", "SBR band", &bands[1..]),
+                        plot("Envelope energy", axis, "energy", e.energy),
+                        edges("Lower edge", axis, &bands[..count]),
+                        edges("Upper edge", axis, &bands[1..]),
                         plot("Noise-to-signal ratio", "Noise band", "×", e.noise),
                     ],
                 });
