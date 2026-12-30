@@ -2,13 +2,10 @@
 //! preserve its reference POCs for long-term inter-layer marking.
 use super::{
     DecodeError, Projection, Result, Sampler, SliceType, VvcChromaFormat, VvcReferenceSource,
-    VvcReferenceTarget, VvcSliceReferences, mmvd, subblock,
+    VvcReferenceTarget, VvcSliceReferences, backend, mmvd, subblock,
 };
 use oxideav_h266::{
-    amvp::{
-        AmvpRefContext, MAX_MVP_CAND, RefList, derive_hmvp_mvp_candidates,
-        derive_spatial_mvp_candidates,
-    },
+    amvp::{AmvpRefContext, MAX_MVP_CAND, RefList, derive_spatial_mvp_candidates},
     amvr::AmvrShift,
     coding_tree::TreeType,
     ctu::CtuWalker,
@@ -334,7 +331,9 @@ impl<'a, R: Copy> Temporal<'a, R> {
             &ctx,
         );
         // Either list construction takes its needed prefix of the same history.
-        let history = derive_hmvp_mvp_candidates(walker.hmvp_table(), &ctx, shift, MAX_MVP_CAND);
+        let history = walker
+            .history_mvp_candidates(ctx.list, idx, shift, MAX_MVP_CAND)
+            .map_err(backend)?;
         Ok(mmvd::select_pair(
             spatial,
             self.motion(list, idx)?,

@@ -725,9 +725,10 @@ fn leaf<R: Copy>(
 }
 
 // §§8.5.5.2–4, 8.5.5.7 and 8.5.5.9. A merge can select SbCol
-// before the affine candidates. All active references are long-term
-// at the same POC, so both SbCol lists can use either collocated list.
-// Only motion varies per cell. Explicit affine uses the coded slots.
+// before the affine candidates. With a same-layer ColPic the two
+// lists may have different LT markings. Use the derived selection
+// for a merge and the coded slots for explicit affine. Only the
+// vectors may vary across the cells of the subblock prediction.
 fn check_multi_ilrp_subblock<R: Copy>(
     walker: &CtuWalker<'_, '_>,
     info: &LeafCuInfo,

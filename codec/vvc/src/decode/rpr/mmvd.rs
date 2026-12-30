@@ -1,12 +1,12 @@
 //! H.266 V4 §§8.3.3, 8.5.2.2–7 and 8.5.2.9–10. The prediction walker
 //! treats inter-layer pictures as short-term references.
 //! Derive the actual motion before updating the motion field, HMVP and DBF.
-use super::{DecodeError, Result, Sampler, VvcReferenceTarget, VvcSliceReferences};
+use super::{DecodeError, Result, Sampler, VvcReferenceTarget, VvcSliceReferences, backend};
 use crate::{decode::diff_pic_order_cnt, output::VvcReferenceBinding};
 use oxideav_h266::{
     amvp::{
         AmvpRefContext, RefList, SpatialMvpCandidate, build_mvp_cand_list, derive_final_mv,
-        derive_hmvp_mvp_candidates, derive_spatial_mvp_candidates, round_mv_amvr, select_mvp,
+        derive_spatial_mvp_candidates, round_mv_amvr, select_mvp,
     },
     amvr::AmvrShift,
     coding_tree::TreeType,
@@ -175,7 +175,7 @@ fn project<R: Copy>(
             poc_of_l0_ref: &|i| poc(0, i),
             poc_of_l1_ref: &|i| poc(1, i),
         };
-        difference(walker, info, &ctx, shift, mv, precision)
+        difference(walker, info, &ctx, index, shift, mv, precision)
     };
     dispatch(info, field, shift, mvd)
 }
@@ -349,6 +349,7 @@ fn difference(
     walker: &CtuWalker<'_, '_>,
     info: &LeafCuInfo,
     ctx: &AmvpRefContext<'_>,
+    index: i32,
     shift: AmvrShift,
     mv: MotionVector,
     precision: &'static str,
@@ -361,16 +362,15 @@ fn difference(
         walker.motion_field(),
         ctx,
     );
-    let mvp = spatial
-        .into_iter()
-        .find(|e| e.available)
-        .map(|e| round_mv_amvr(e.mv, shift))
-        .or_else(|| {
-            derive_hmvp_mvp_candidates(walker.hmvp_table(), ctx, shift, 1)
-                .first()
-                .copied()
-        })
-        .unwrap_or(MotionVector::ZERO);
+    let mvp = match spatial.into_iter().find(|e| e.available) {
+        Some(entry) => round_mv_amvr(entry.mv, shift),
+        None => walker
+            .history_mvp_candidates(ctx.list, index, shift, 1)
+            .map_err(backend)?
+            .first()
+            .copied()
+            .unwrap_or(MotionVector::ZERO),
+    };
     checked_delta(mv, mvp, shift, precision)
 }
 

@@ -5148,55 +5148,113 @@ fn repeated_ilrp_slots_keep_their_own_motion_and_weights() {
 }
 
 #[test]
-fn repeated_ilrp_slots_reject_a_second_source_before_publishing_the_au() {
-    let bad = without_suffix_sei(&gpm::RepeatedIlrp::OtherLayer.chain());
-    let good = without_suffix_sei(&gpm::RepeatedIlrp::WeightLast.chain());
-    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
-    for au in &bad[..3] {
-        decoder.decode_without_block_maps(au).unwrap();
-    }
-    assert!(matches!(
-        failure(decoder.decode(&bad[3]), Some(2)),
-        DecodeError::Unsupported("mixed or subpicture RPR")
-    ));
-    assert!(matches!(
-        failure(decoder.decode(&bad[4]), None),
-        DecodeError::MissingReference
-    ));
-    for au in &good {
-        decoder.decode(au).unwrap();
+fn mixed_ilrps_keep_distinct_picture_identity_in_history_and_deblocking() {
+    for (second, hash) in gpm::MIXED_HISTORY_VTM {
+        let aus = without_suffix_sei(&gpm::mixed_history_chain(second));
+        let last = |poc, x, y| {
+            Some(Translation {
+                ref_idx: 14,
+                ..direct_vector(poc)(x, y).unwrap()
+            })
+        };
+        check_resampled_outputs(&aus, [gpm::RETAINED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 3 {
+                let (left, right) = if second {
+                    // The spatial vector from layer 0 is valid for
+                    // layer 2. Neither history entry matches MVP 1.
+                    (
+                        [direct_vector(2)(4, 0), direct_vector(3)(0, -4)],
+                        [last(1, -4, 0), last(3, 0, 4)],
+                    )
+                } else {
+                    let st = direct_vector(2)(12, -16);
+                    ([st, direct_vector(3)(0, 0)], [st, last(3, 0, 0)])
+                };
+                assert_eq!(
+                    top.at(0, 0).unwrap().motion,
+                    InterMotion::Translational(left)
+                );
+                assert_eq!(
+                    top.at(16, 0).unwrap().motion,
+                    InterMotion::Translational(right)
+                );
+            } else if i == 4 {
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([
+                        direct_vector(3)(16, -20),
+                        direct_vector(4)(0, if second { 8 } else { 0 })
+                    ])
+                );
+            }
+        });
     }
 }
 
 #[test]
-fn mixed_repeated_strps_cannot_substitute_another_layer_or_the_current_picture() {
-    let aus = without_suffix_sei(&gpm::mixed_slot_chain(true));
-    let mut order = VvcLayeredOutputOrder::default();
-    let steps: Vec<_> = aus
-        .iter()
-        .enumerate()
-        .map(|(i, au)| {
-            order
-                .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
-                .unwrap()
-        })
-        .collect();
-    let mut support = LayeredDecodeSupport::default();
-    for same_poc in [true, false] {
+fn mixed_ilrps_require_a_scaled_leading_ilrp_and_a_same_layer_colpic() {
+    for case in [
+        gpm::RepeatedIlrp::NativeFirst,
+        gpm::RepeatedIlrp::DirectColPic,
+    ] {
+        let bad = without_suffix_sei(&case.chain());
+        let good = without_suffix_sei(&gpm::RepeatedIlrp::OtherLayer.chain());
+        let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+        for au in &bad[..3] {
+            decoder.decode_without_block_maps(au).unwrap();
+        }
+        assert!(matches!(
+            failure(decoder.decode(&bad[3]), Some(2)),
+            DecodeError::Unsupported("mixed or subpicture RPR")
+        ));
+        assert!(matches!(
+            failure(decoder.decode(&bad[4]), None),
+            DecodeError::MissingReference
+        ));
+        for au in &good {
+            decoder.decode(au).unwrap();
+        }
+    }
+}
+
+#[test]
+fn mixed_slots_cannot_substitute_another_layer_or_the_current_picture() {
+    let strps = gpm::mixed_slot_chain(true);
+    let ilrps = gpm::RepeatedIlrp::OtherLayer.chain();
+    for (data, index, id, poc) in [
+        // The other STRP repetitions still identify upper picture 5.
+        (&strps, 14, 3, 1),
+        (&strps, 14, 11, 3),
+        // Slots 1 (unused) and 14 (used) must resolve to layers 0
+        // and 2 respectively, even though both are at POC 3.
+        (&ilrps, 1, 10, 3),
+        (&ilrps, 14, 9, 3),
+    ] {
+        let aus = without_suffix_sei(data);
+        let mut order = VvcLayeredOutputOrder::default();
+        let steps: Vec<_> = aus
+            .iter()
+            .enumerate()
+            .map(|(i, au)| {
+                order
+                    .observe_au(au, &[3 * i, 3 * i + 1, 3 * i + 2])
+                    .unwrap()
+            })
+            .collect();
+        let mut support = LayeredDecodeSupport::default();
+
         for (au, step) in aus.iter().zip(&steps).take(3) {
             support.advance(au, step).unwrap();
         }
         let mut bad = steps[3].clone();
-        let slot = &mut bad[2].batch.references[0].lists[1][14];
-        if same_poc {
-            // The remaining repetitions still identify upper picture 5.
-            slot.source = VvcReferenceSource::Picture { id: 3, poc: 1 };
-        } else {
-            slot.target = VvcReferenceTarget::ShortTerm(3);
-            slot.source = VvcReferenceSource::Picture { id: 11, poc: 3 };
+        let self_reference = id == bad[2].id;
+        let slot = &mut bad[2].batch.references[0].lists[1][index];
+        if self_reference {
+            slot.target = VvcReferenceTarget::ShortTerm(poc);
         }
+        slot.source = VvcReferenceSource::Picture { id, poc };
         let err = failure(support.advance(&aus[3], &bad), Some(2));
-        if same_poc {
+        if !self_reference {
             assert!(matches!(err, DecodeError::MissingReference));
         } else {
             assert!(matches!(

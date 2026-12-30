@@ -131,12 +131,13 @@ impl<'a> PredictionSources<'a> {
 // §§8.5.2.9 and 8.8.3.5 compare the actual reference pictures. Pass
 // their layer IDs in the same order as the active RPL, including repeats.
 // The walker still uses the original POCs for §8.5.2.10 and temporal export.
-fn inter_layer_ids<T>(entries: &[VvcReferenceBinding<T>]) -> Result<Vec<u8>> {
+fn reference_layers<T>(entries: &[VvcReferenceBinding<T>], current_layer: u8) -> Result<Vec<u8>> {
     entries
         .iter()
         .filter(|r| r.active)
         .map(|r| match r.target {
             VvcReferenceTarget::InterLayer { layer_id, .. } => Ok(layer_id.get()),
+            VvcReferenceTarget::ShortTerm(_) => Ok(current_layer),
             _ => Err(DecodeError::InconsistentPicture),
         })
         .collect()
@@ -652,8 +653,13 @@ impl Recovery {
                     col.map_or(0, |(_, index)| index as u32),
                 );
                 if inter_layer.len() > 1 {
+                    let current_layer = config.layer_id().get();
                     walker
-                        .set_inter_layer_reference_ids(&inter_layer_ids(l0)?, &inter_layer_ids(l1)?)
+                        .set_reference_layer_ids(
+                            current_layer,
+                            &reference_layers(l0, current_layer)?,
+                            &reference_layers(l1, current_layer)?,
+                        )
                         .map_err(backend)?;
                 }
             }
@@ -800,8 +806,8 @@ impl Recovery {
             let field = temporal.unwrap_or_else(|| {
                 // §§8.3.3 and 8.5.2.12. With TMVP off, defer the ILRP
                 // marking until export. The native STRPs in a mixed RPL
-                // have different POCs from the ILRP and remain short-term.
-                if inter_layer.len() == 1
+                // have different POCs from all ILRPs and stay short-term.
+                if !inter_layer.is_empty()
                     && !sampling.unshifted()
                     && let [refs] = batch.references.as_slice()
                     && refs.collocated.is_none()

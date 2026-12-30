@@ -112,7 +112,12 @@ impl SubblockEdges {
     ) -> Result<()> {
         if let Self::Required(leaves) = self {
             let sampler = sampler.ok_or(DecodeError::InconsistentPicture)?;
-            let grid = motion_grid(walker.motion_field(), leaves, refs)?;
+            let grid = motion_grid(
+                walker.motion_field(),
+                leaves,
+                refs,
+                walker.reference_layer_ids(),
+            )?;
             sampler.inverse_luma(&mut frame.luma);
             uniform::apply(walker, frame, leaves, None, &grid);
             *self = Self::Applied;
@@ -155,12 +160,13 @@ fn coded_leaf(
 }
 
 // §8.8.3.5 uses every unrefined 4×4 vector. Use the raw field, not
-// the spatial-neighbour view clipped to the last CTU. Layered preflight
-// ensures a single ILRP with a POC distinct from all active STRPs.
+// the spatial-neighbour view clipped to the last CTU. The original
+// list and slot identify the layer for references with equal POCs.
 fn motion_grid<R: Copy>(
     field: &MotionField,
     leaves: &[DeblockCu],
     refs: &VvcSliceReferences<R>,
+    layers: Option<[&[u8]; 2]>,
 ) -> Result<DeblockMvGrid> {
     let w = field.blocks_w as usize;
     let h = field.blocks_h as usize;
@@ -176,7 +182,21 @@ fn motion_grid<R: Copy>(
                 }
                 let i = y as usize * w + x as usize;
                 let motion = inter_motion(field.field[i], refs)?;
-                cells[i] = uniform::motion_cell(motion).ok_or(DecodeError::Unsupported(FILTER))?;
+                let mut cell =
+                    uniform::motion_cell(motion).ok_or(DecodeError::Unsupported(FILTER))?;
+                if let Some([l0, l1]) = layers {
+                    if let Some(mv) = motion[0] {
+                        cell.layer_id_l0 = *l0
+                            .get(usize::from(mv.ref_idx))
+                            .ok_or(DecodeError::InconsistentPicture)?;
+                    }
+                    if let Some(mv) = motion[1] {
+                        cell.layer_id_l1 = *l1
+                            .get(usize::from(mv.ref_idx))
+                            .ok_or(DecodeError::InconsistentPicture)?;
+                    }
+                }
+                cells[i] = cell;
             }
         }
     }
@@ -244,7 +264,7 @@ mod tests {
             ..Default::default()
         };
         let leaves = [uniform::record(&cu, 54, [51; 3], Layout::Single)];
-        let grid = motion_grid(&field, &leaves, &refs).unwrap();
+        let grid = motion_grid(&field, &leaves, &refs, None).unwrap();
         for y in [0, 4] {
             let p = grid.at_luma(7, y);
             let q = grid.at_luma(8, y);
@@ -252,20 +272,52 @@ mod tests {
             assert_eq!((p.poc_l1, q.poc_l0, q.poc_l1), (2, 0, 2));
             assert_eq!((p.mv_l1, q.mv_l0, q.mv_l1), ((-24, 0), (-144, 0), (-16, 0)));
         }
+        // A later active slot names a different direct layer at the
+        // same POC. A per-cell deblocking pass needs both identities.
+        refs.lists[0].push(VvcReferenceBinding {
+            target: VvcReferenceTarget::InterLayer {
+                layer_id: VvcLayerId::try_from(2).unwrap(),
+                poc: 2,
+            },
+            source: VvcReferenceSource::Picture { id: 5, poc: 2 },
+            ..st
+        });
+        field.write_block(
+            12,
+            4,
+            4,
+            4,
+            MvField {
+                ref_idx_l0: 1,
+                ..right
+            },
+        );
+        let grid = motion_grid(&field, &leaves, &refs, Some([&[3, 2], &[0]])).unwrap();
+        let p = grid.at_luma(8, 4);
+        let q = grid.at_luma(12, 4);
+        assert_eq!((p.poc_l0, p.layer_id_l0), (0, 3));
+        assert_eq!(
+            (q.poc_l0, q.poc_l1, q.layer_id_l0, q.layer_id_l1),
+            (2, 2, 2, 0)
+        );
+        assert!(matches!(
+            motion_grid(&field, &leaves, &refs, Some([&[3], &[0]])),
+            Err(DecodeError::InconsistentPicture)
+        ));
         refs.lists[0][0].active = false;
-        assert!(motion_grid(&field, &leaves, &refs).is_err());
+        assert!(motion_grid(&field, &leaves, &refs, None).is_err());
         refs.lists[0][0] = VvcReferenceBinding {
             source: VvcReferenceSource::Generated { poc: 0 },
             ..st
         };
         assert!(matches!(
-            motion_grid(&field, &leaves, &refs),
+            motion_grid(&field, &leaves, &refs, None),
             Err(DecodeError::Unsupported(FILTER))
         ));
         refs.lists[0][0] = st;
         field.write_block(12, 4, 4, 4, MvField::UNAVAILABLE);
         assert!(matches!(
-            motion_grid(&field, &leaves, &refs),
+            motion_grid(&field, &leaves, &refs, None),
             Err(DecodeError::InconsistentPicture)
         ));
     }

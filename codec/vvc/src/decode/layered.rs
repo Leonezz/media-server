@@ -298,8 +298,9 @@ pub(super) fn active_with_strp_tails<'a, S, T>(
 
 // §§8.3.2, 8.5.2.11 and 8.5.5.3. Temporal merge and SbCol use
 // slot zero of each list, one native STRP and one scaled ILRP.
-// Additional slots may repeat the same ILRP. AMVP and weighting
-// still use each CU's actual list and index (§8.5.6.6.3).
+// Other slots can repeat the scaled picture or select a native
+// direct layer. ColPic must remain a same-layer STRP. AMVP and
+// weighting use each CU's actual list and index (§8.5.6.6.3).
 pub(super) fn mixed_rpr_lists<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
     refs: &crate::output::VvcSliceReferences<T>,
@@ -314,14 +315,16 @@ pub(super) fn mixed_rpr_lists<S, T>(
     };
     let slot = picture.slices()[0].collocated_reference(picture.picture_header());
     // §§8.3.6 and 8.5.2.12. Every active STRP contributes to
-    // NoBackwardPredFlag. Only slots for this ILRP share the AU's
-    // POC and LT marking. Layered preflight checks exact source IDs.
+    // NoBackwardPredFlag. All ILRPs share the AU's POC and LT
+    // marking. Layered preflight checks their distinct source IDs.
     active.into_iter().flatten().all(|r| {
         let VvcReferenceSource::Picture { poc: actual, .. } = r.source else {
             return false;
         };
         if r.target == direct.target {
             actual == poc && r.scale == direct.scale
+        } else if let VvcReferenceTarget::InterLayer { poc: lower, .. } = r.target {
+            actual == poc && lower == poc && r.scale.is_some_and(|s| !s.constraints_active)
         } else {
             matches!(r.target, VvcReferenceTarget::ShortTerm(_))
                 && super::same_layer_poc(picture.config(), poc, r).is_ok()
@@ -332,7 +335,7 @@ pub(super) fn mixed_rpr_lists<S, T>(
         .is_some_and(|s| s.constraints_active && s.translation.is_none())
         && direct_tools(picture)
         && (slot.is_none() || picture.config().sequence().sps_affine_enabled_flag)
-        && super::check_collocated_reference(slot, refs).is_ok()
+        && super::check_collocated_reference(slot, refs).is_ok_and(|col| col != Some(poc))
 }
 
 // §8.3.2, Note 2. Within and across lists, repeated active targets
@@ -410,12 +413,13 @@ fn plan_inter_layer<S, T: Copy + Eq>(
     // and POC. Never share adjusted planes keyed only by POC, or admit
     // a shifted unit-ratio slot alongside a scaled one. With TMVP,
     // §7.4.8 still requires the selected ColPic to be native below.
-    let resampled = direct
-        && pair
+    let sampled_pair = pair
         && matches!(
             decode.sampling,
             super::Sampling::PerSample(super::RowSyntax::Walker)
-        )
+        );
+    let resampled = direct
+        && sampled_pair
         && batch.references[0]
             .lists
             .iter()
@@ -425,7 +429,8 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                 r.scale
                     .is_some_and(|s| !s.constraints_active || s.translation.is_none())
             });
-    if multiple && !native && !resampled {
+    let mixed = local && sampled_pair && mixed_rpr_lists(&pu.coded_picture(), &batch.references[0]);
+    if multiple && !native && !resampled && !mixed {
         return Err(DecodeError::Unsupported(
             "multiple inter-layer prediction tools",
         ));
@@ -533,8 +538,8 @@ fn plan_inter_layer<S, T: Copy + Eq>(
             }
         }
     }
-    if let [source] = selected.as_slice()
-        && (local || source.temporal == ColMotion::Projected)
+    if (!selected.is_empty() && local)
+        || matches!(selected.as_slice(), [source] if source.temporal == ColMotion::Projected)
     {
         if local
             && batch
@@ -544,9 +549,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
         {
             return Err(DecodeError::MissingReference);
         }
-        // A sole ILRP cannot form the opposite-side STRP pair needed
-        // by DMVR or BDOF. The sampler checks actual affine and subblock
-        // modes before dispatch. Never disable wraparound on a native PU.
+        // A mixed RPL can contain opposite-side STRPs. Keep the
+        // DMVR/BDOF checks even when two ILRPs are also active.
+        // Never disable wraparound on a native PU.
         if pu.config().picture().pps_ref_wraparound_enabled_flag
             || (local
                 && !super::mixed_references_supported(&pu.coded_picture(), batch, &decode.sampling))

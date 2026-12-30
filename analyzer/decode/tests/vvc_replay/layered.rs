@@ -1236,10 +1236,15 @@ fn mixed_temporal_replay_resolves_each_active_slot_before_the_next_colpic() {
 }
 
 #[test]
-fn repeated_ilrp_slots_replay_the_original_base_at_delayed_display() {
+fn repeated_ilrp_slots_replay_the_selected_layers_at_delayed_display() {
     for (case, hash) in gpm::RepeatedIlrp::VTM {
         let s = open("slots.vvc", ended(&without_hashes(&case.chain())));
         let frames = assemblies(&s).unwrap().frames();
+        let second = if matches!(case, gpm::RepeatedIlrp::OtherLayer) {
+            10
+        } else {
+            9
+        };
         let graph = s.presentation();
         // The next upper picture triggers display of POC 3.
         assert_eq!(
@@ -1250,7 +1255,7 @@ fn repeated_ilrp_slots_replay_the_original_base_at_delayed_display() {
             let expected = match i {
                 11 => [
                     spatial_vector(frames[9].record, 3, 14, -4, 0),
-                    spatial_vector(frames[9].record, 3, 14, 0, 4),
+                    spatial_vector(frames[second].record, 3, 14, 0, 4),
                 ],
                 14 => [
                     spatial_vector(frames[11].record, 3, 0, 0, 0),
@@ -1267,32 +1272,64 @@ fn repeated_ilrp_slots_replay_the_original_base_at_delayed_display() {
 }
 
 #[test]
-fn repeated_ilrp_replay_recovers_at_the_next_cvss_after_a_different_source() {
-    use codec_vvc::decode::DecodeError;
-    let bad = without_hashes(&gpm::RepeatedIlrp::OtherLayer.chain());
-    let good = without_hashes(&gpm::RepeatedIlrp::WeightLast.chain());
-    let control = open("clean.vvc", ended(&good));
-    let s = open("two-sources.vvc", ended(&[bad, good].concat()));
-    let frames = assemblies(&s).unwrap().frames();
-    assert_eq!(frames.len(), 30);
-    let mut cursor = playback().video();
-    let _ = ready(&mut cursor, &s, 8);
-    for i in [11, 10, 14, 13] {
-        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
-            panic!("published a partial AU at PU {i}")
-        };
-        assert_eq!(missing_prereq.frame_id(), frames[11].record);
-        assert_eq!(missing_prereq.stage(), "picture.preflight");
-        assert!(matches!(
-            yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
-            Some(DecodeError::Unsupported("mixed or subpicture RPR"))
-        ));
-    }
-    for i in [14, 11] {
-        assert_eq!(
-            ready(&mut cursor, &s, 15 + i),
-            ready(&mut playback().video(), &control, i)
+fn mixed_history_replays_the_two_layers_and_the_following_colpic() {
+    for (second, hash) in gpm::MIXED_HISTORY_VTM {
+        let s = open(
+            "history.vvc",
+            ended(&without_hashes(&gpm::mixed_history_chain(second))),
         );
+        let frames = assemblies(&s).unwrap().frames();
+        let mv = |id: usize, poc, slot, x, y| spatial_vector(frames[id].record, poc, slot, x, y);
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
+            let expected = match (i, second) {
+                (11, false) => [mv(8, 2, 0, 20, -24), mv(10, 3, 14, 0, 0)],
+                (11, true) => [mv(5, 1, 14, 44, -56), mv(10, 3, 14, 0, 12)],
+                (14, _) => [
+                    mv(11, 3, 0, 16, -20),
+                    mv(12, 4, 0, 0, if second { 8 } else { 0 }),
+                ],
+                _ => return,
+            };
+            assert_eq!(
+                units.at(32, 32).unwrap().motion,
+                SpatialMotion::Translational(expected)
+            );
+        });
+    }
+}
+
+#[test]
+fn mixed_ilrp_replay_recovers_after_an_unsupported_slot_or_colpic() {
+    use codec_vvc::decode::DecodeError;
+    for case in [
+        gpm::RepeatedIlrp::NativeFirst,
+        gpm::RepeatedIlrp::DirectColPic,
+    ] {
+        let bad = without_hashes(&case.chain());
+        let good = without_hashes(&gpm::RepeatedIlrp::OtherLayer.chain());
+        let control = open("clean.vvc", ended(&good));
+        let s = open("two-sources.vvc", ended(&[bad, good].concat()));
+        let frames = assemblies(&s).unwrap().frames();
+        assert_eq!(frames.len(), 30);
+        let mut cursor = playback().video();
+        let _ = ready(&mut cursor, &s, 8);
+        for i in [11, 10, 14, 13] {
+            let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
+                panic!("published a partial AU at PU {i}")
+            };
+            assert_eq!(missing_prereq.frame_id(), frames[11].record);
+            assert_eq!(missing_prereq.stage(), "picture.preflight");
+            assert!(matches!(
+                yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
+                Some(DecodeError::Unsupported("mixed or subpicture RPR"))
+            ));
+        }
+        for i in [14, 11] {
+            assert_eq!(
+                ready(&mut cursor, &s, 15 + i),
+                ready(&mut playback().video(), &control, i)
+            );
+        }
     }
 }
 
