@@ -3156,31 +3156,58 @@ mod duration_evidence {
         audio.data_reference_index = 2;
         minf.stbl.stsd.entries.push(external);
 
-        let mut wire = build_mp4(&movie, &[]).to_vec();
         let mut remote = moof.trafs[0].clone();
         remote.tfhd.sample_description_index = Some(2);
         remote.truns = vec![run(0, &[None])];
-        // The first local sample belongs to the second mdat. The second
-        // shares a byte coordinate with the excluded external sample.
+        moof.trafs[0].tfdt.as_mut().unwrap().base_media_decode_time = 1024;
         moof.trafs[0].truns = vec![run(12, &[None]), run(0, &[None])];
         moof.trafs.insert(0, remote);
-        append(&mut wire, moof, 1);
-        wire.extend(encode_raw_box(FourCC::MDAT, &[0x21, 0x10, 0x04, 0x60]).unwrap());
-        let session = analyzer_inputs::Inputs::from_bytes("split.mp4", wire.into(), None).unwrap();
-        let index = session.mp4_durations().unwrap();
-        let rows: Vec<_> = index.rows().collect();
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].file_offset, rows[2].file_offset);
-        assert_eq!(rows[0].layout_error, None);
-        assert_eq!(rows[0].frame, None);
-        let first = rows[1].frame.unwrap();
-        let second = rows[2].frame.unwrap();
-        assert!(second < first);
-        assert_eq!(index.sample(first), Some(rows[1]));
-        assert_eq!(index.sample(second), Some(rows[2]));
-        let source = rows[0].source.unwrap();
-        assert_eq!(index.uses(source).count(), 3);
-        assert_eq!(index.users(source).collect::<Vec<_>>(), [first, second]);
+        for split in [false, true] {
+            let mut fragment = moof.clone();
+            if split {
+                // Keep both local intervals [1024, 2048) and [2048, 3072)
+                // in one moof, but list the later traf first in syntax order.
+                let mut early = fragment.trafs[1].clone();
+                early.truns = fragment.trafs[1].truns.split_off(1);
+                fragment.trafs[1]
+                    .tfdt
+                    .as_mut()
+                    .unwrap()
+                    .base_media_decode_time = 2048;
+                fragment.trafs.push(early);
+            }
+            let mut wire = build_mp4(&movie, &[]).to_vec();
+            append(&mut wire, fragment, 1);
+            wire.extend(encode_raw_box(FourCC::MDAT, &[0x21, 0x10, 0x04, 0x60]).unwrap());
+            let session =
+                analyzer_inputs::Inputs::from_bytes("split.mp4", wire.into(), None).unwrap();
+            let index = session.mp4_durations().unwrap();
+            let rows: Vec<_> = index.rows().collect();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].file_offset, rows[2].file_offset);
+            assert_eq!(rows[0].layout_error, None);
+            assert_eq!(rows[0].frame, None);
+            let first = rows[1].frame.unwrap();
+            let second = rows[2].frame.unwrap();
+            // The second local row is in the earlier mdat in both cases.
+            // Publish in decode order, but retain syntax order for trex users.
+            let a = session.frame(first).unwrap();
+            let b = session.frame(second).unwrap();
+            assert_eq!(rows[1].file_offset, Some(a.payload_range.start as u64));
+            assert_eq!(rows[2].file_offset, Some(b.payload_range.start as u64));
+            assert!(b.payload_range.start < a.payload_range.start);
+            assert!(b.packet_ids.last().unwrap() < a.packet_ids.last().unwrap());
+            if split {
+                assert!(second < first);
+            } else {
+                assert!(first < second);
+            }
+            assert_eq!(index.sample(first), Some(rows[1]));
+            assert_eq!(index.sample(second), Some(rows[2]));
+            let source = rows[0].source.unwrap();
+            assert_eq!(index.uses(source).count(), 3);
+            assert_eq!(index.users(source).collect::<Vec<_>>(), [first, second]);
+        }
     }
 
     #[test]
