@@ -196,6 +196,9 @@ impl ReferenceShift {
 struct DecodePlan {
     sampling: Sampling,
     filters: FilterPlan,
+    // Layered preflight binds the selected ColPic before the walker
+    // and sampler use this decision for the entire picture.
+    mixed_prediction_lists: bool,
 }
 
 enum Sampling {
@@ -572,11 +575,15 @@ impl DecodePlan {
             }
             filters = deblocking::plan(au, batch, tiles, slice_regions, &sampling)?;
         }
+        let mixed_prediction_lists = !batch.skipped_rasl
+            && !au.config().is_independent_layer()
+            && matches!(batch.references.as_slice(), [refs] if layered::mixed_prediction_lists(au, refs));
         if !sampling.unshifted() {
             // The walker's wraparound and optical-flow gates apply to
             // all active references. Never suppress a native entry's tools.
             if au.config().sequence().subpictures.is_some()
-                || (native && !mixed_references_supported(au, batch, &sampling))
+                || (native
+                    && !mixed_references_supported(au, batch, &sampling, mixed_prediction_lists))
             {
                 return Err(DecodeError::Unsupported("mixed or subpicture RPR"));
             }
@@ -605,7 +612,11 @@ impl DecodePlan {
         {
             check_independent_references(au, batch)?;
         }
-        Ok(Self { sampling, filters })
+        Ok(Self {
+            sampling,
+            filters,
+            mixed_prediction_lists,
+        })
     }
 }
 
@@ -1119,6 +1130,7 @@ fn mixed_references_supported<S, T>(
     au: &CodedPicture<'_, S>,
     batch: &VvcOutputBatch<T>,
     sampling: &Sampling,
+    mixed_prediction_lists: bool,
 ) -> bool {
     const MAX_PROF_BIT_DEPTH: u8 = 12;
     if !bdof_and_dmvr_disabled(au) {
@@ -1135,14 +1147,14 @@ fn mixed_references_supported<S, T>(
         return false;
     };
     // The layered plan also selects the per-sample walker for
-    // native mixed lists with a same-layer ColPic (§8.5.2.12).
+    // native mixed lists with a verified ColPic (§8.5.2.12).
     let sampled = matches!(sampling, Sampling::PerSample(RowSyntax::Walker));
     (sampled || sampling.unshifted())
         // §8.5.6.3.3. The backend lifts the integer halo by 14 − BitDepth.
         // The required minimum shift of 2 holds through 12 bits.
         && au.config().sequence().prefix.sample_format
             .is_some_and(|f| f.sps_bitdepth_minus8 <= MAX_PROF_BIT_DEPTH - 8)
-        && (layered::mixed_prediction_lists(au, refs)
+        && (mixed_prediction_lists
             || (sampled && layered::direct_tools(au)
                 && refs.lists.iter().flatten().filter(|r| r.active).all(|r| {
                     matches!(r.target, VvcReferenceTarget::InterLayer { .. })

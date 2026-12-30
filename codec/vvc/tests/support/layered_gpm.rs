@@ -507,23 +507,26 @@ impl SpatialProf {
         data
     }
 
-    // VTM 24.0, OLS 2. An upper POC 1 without TMVP uses PROF
-    // on both native lists. POC 2 selects SbCol and POC 3 Const4.
-    pub const NATIVE_MIXED_VTM: [(Self, &str); 2] = [
+    // VTM 24.0, OLS 2. POC 1 uses PROF on both native lists,
+    // first without TMVP, then with the independent base as ColPic.
+    // POC 2 selects SbCol and POC 3 Const4.
+    pub const NATIVE_MIXED_VTM: [(Self, &str, &str); 2] = [
         (
             Self::L0,
             "fb141326a9dc392c27bd0515eb5ee0d9a2651d64484332d873b3724bfac83d96",
+            "255ea035567679f8c02f4915b88fc5173342f935af13b712636531a3d77864b3",
         ),
         (
             Self::L1,
             "7e9535c210a3dcf3ba6e0f4b8762c09c3b1ab5d8664028311a2df9c20610c6fd",
+            "3a522ea9e6e5420ecfdc619b12711ef4ad602cce6502a698b59c2ddcaff907d0",
         ),
     ];
 
     pub fn native_mixed_chain(self, direct_colpic: bool) -> Vec<u8> {
         let mut data = shared_tmvp_chain();
         unscale_base(&mut data);
-        // Restore POC 1's mixed RPLs, retaining all the CABAC bytes.
+        // Restore POC 1's mixed RPLs.
         data[884..901].copy_from_slice(&self.exported_upper(false)[884..901]);
         if self == Self::L1 {
             reverse_const4(&mut data);
@@ -532,7 +535,27 @@ impl SpatialProf {
             // Enable TMVP and select the only ILRP instead of the STRP.
             let [_, direct] = self.pair(Self::L0, Self::L1);
             direct.enable_tmvp_header(&mut data[884..901]);
+            if self == Self::L1 {
+                // BinEncoder_Std QP 45. Change only the first affine
+                // mvp_l1_flag to select candidate zero on the ST list.
+                data[908..914].copy_from_slice(&[0xaa, 0xf7, 0x78, 0x1e, 0xf7, 0xe0]);
+            }
         }
+        data
+    }
+
+    // Select the dependent layer at the same POC and list index.
+    // Its field references the base as an ILRP instead of an STRP.
+    pub fn dependent_colpic_chain(self) -> Vec<u8> {
+        let mut data = self.native_mixed_chain(false);
+        let prefix = match self {
+            Self::L0 => [0xd4, 0x24, 0xd5, 0x0d],
+            Self::L1 => [0xd4, 0x25, 0x49, 0xad],
+        };
+        data[884..888].copy_from_slice(&prefix);
+        data[888..901].copy_from_slice(&[
+            0xec, 0x24, 0x80, 0xcc, 0xc0, 0xbb, 0x90, 0x3e, 0xc0, 0xca, 0x80, 0xe4, 0x6f,
+        ]);
         data
     }
 

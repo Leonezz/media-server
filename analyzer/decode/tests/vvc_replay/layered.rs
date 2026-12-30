@@ -1573,11 +1573,11 @@ fn a_nonleading_scaled_base_replays_without_a_colpic_at_delayed_display() {
 }
 
 #[test]
-fn mixed_ilrp_replay_recovers_after_the_only_direct_source_is_selected_as_colpic() {
+fn mixed_ilrp_replay_recovers_with_the_independent_colpic_at_the_same_poc() {
     use codec_vvc::decode::DecodeError;
-    for (case, hash) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_hashes(&case.native_mixed_chain(true));
-        let good = without_hashes(&case.native_mixed_chain(false));
+    for (case, plain, temporal) in gpm::SpatialProf::NATIVE_MIXED_VTM {
+        let bad = without_hashes(&case.dependent_colpic_chain());
+        let good = without_hashes(&case.native_mixed_chain(true));
         let control = open("clean.vvc", ended(&good));
         let s = open("mixed.vvc", ended(&[bad, good].concat()));
         let frames = assemblies(&s).unwrap().frames();
@@ -1592,7 +1592,9 @@ fn mixed_ilrp_replay_recovers_after_the_only_direct_source_is_selected_as_colpic
             assert_eq!(missing_prereq.stage(), "picture.preflight");
             assert!(matches!(
                 yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
-                Some(DecodeError::Unsupported("inter-layer collocated picture"))
+                Some(DecodeError::Unsupported(
+                    "mixed inter-layer prediction tools"
+                ))
             ));
         }
         for i in [11, 5] {
@@ -1601,19 +1603,30 @@ fn mixed_ilrp_replay_recovers_after_the_only_direct_source_is_selected_as_colpic
                 ready(&mut playback().video(), &control, i)
             );
         }
-        check_layered_displays(&control, hash, &[1, 2, 4, 5, 7, 8, 10, 11], |i, units| {
-            if i == 5 {
-                let frames = assemblies(&control).unwrap().frames();
-                let [(a, pa), (b, pb)] = case.pair((frames[2].record, 0), (frames[3].record, 1));
-                assert_eq!(
-                    units.subblock_at(0, 0).unwrap().vectors,
-                    [
-                        spatial_vector(a, pa, 0, -2, -2),
-                        spatial_vector(b, pb, 0, 2, 2),
-                    ]
-                );
-            }
-        });
+        let off = open(
+            "plain.vvc",
+            ended(&without_hashes(&case.native_mixed_chain(false))),
+        );
+        for (session, hash, dx) in [(&off, plain, 0), (&control, temporal, 48)] {
+            let frames = assemblies(session).unwrap().frames();
+            let [dx0, dx1] = case.pair(dx, 0);
+            check_layered_displays(session, hash, &[1, 2, 4, 5, 7, 8, 10, 11], |i, units| {
+                let mv = |j: usize, poc, x, y| spatial_vector(frames[j].record, poc, 0, x, y);
+                if i == 5 {
+                    let [(a, pa), (b, pb)] = case.pair((2, 0), (3, 1));
+                    assert_eq!(
+                        units.subblock_at(0, 0).unwrap().vectors,
+                        [mv(a, pa, dx0 - 2, -2), mv(b, pb, dx1 + 2, 2)]
+                    );
+                } else if i == 8 {
+                    let [first, _] = case.pair(mv(5, 1, dx0 - 2, -2), mv(5, 1, dx1 + 2, 2));
+                    assert_eq!(
+                        units.subblock_at(0, 0).unwrap().vectors,
+                        case.pair(first, None)
+                    );
+                }
+            });
+        }
     }
 }
 

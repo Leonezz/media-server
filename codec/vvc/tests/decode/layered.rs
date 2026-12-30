@@ -5722,27 +5722,41 @@ fn mixed_gpm_uses_the_same_layer_colpic_and_exports_the_selected_partition() {
 }
 
 #[test]
-fn native_mixed_prof_without_tmvp_feeds_sbcol_on_the_matching_short_term_list() {
-    for (case, hash) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let aus = without_suffix_sei(&case.native_mixed_chain(false));
-        let steps = preflight_three_layers(&aus);
-        let refs = &steps[1][2].batch.references[0];
-        assert_eq!(refs.collocated, None);
-        let [a, b] = case.pair(0, 1);
-        assert_eq!(refs.lists[a][0].source.id(), Some(2));
-        assert_eq!(refs.lists[b][0].source.id(), Some(3));
-        let middle = "1bad6913d43a2018649acfb45ea7cb64d4cc1fb66b777715bf5c85a0484f7dba";
-        check_resampled_outputs(&aus, [middle, hash], |i, _, top| {
-            if i == 1 {
+fn a_sole_independent_colpic_supplies_only_the_matching_short_term_list() {
+    for (case, plain, temporal) in gpm::SpatialProf::NATIVE_MIXED_VTM {
+        for (enabled, hash) in [(false, plain), (true, temporal)] {
+            let aus = without_suffix_sei(&case.native_mixed_chain(enabled));
+            let steps = preflight_three_layers(&aus);
+            let refs = &steps[1][2].batch.references[0];
+            let [a, b] = case.pair(0, 1);
+            assert_eq!(refs.lists[a][0].source.id(), Some(2));
+            assert_eq!(refs.lists[b][0].source.id(), Some(3));
+            assert_eq!(refs.collocated, enabled.then_some(refs.lists[b][0].source));
+            // The independent base and the upper layer each have their
+            // own native STRP at POC 0. Only the latter is PU 2.
+            for list in &steps[1][0].batch.references[0].lists {
                 assert_eq!(
-                    top.subblock_at(0, 0),
-                    Some([direct_vector(a)(-2, -2), direct_vector(b)(2, 2)])
+                    list[0].source,
+                    VvcReferenceSource::Picture { id: 0, poc: 0 }
                 );
-            } else if i == 2 {
-                let vectors = [direct_vector(1)(-2, -2), direct_vector(1)(2, 2)];
-                assert_eq!(top.subblock_at(0, 0), Some(case.pair(vectors[a], None)));
+                assert!(!list[0].scale.unwrap().constraints_active);
             }
-        });
+            // The (32, 32) affine AMVP lookup supplies (48, 0).
+            // The same vector is unavailable for the long-term request.
+            let [dx0, dx1] = case.pair(if enabled { 48 } else { 0 }, 0);
+            let middle = "1bad6913d43a2018649acfb45ea7cb64d4cc1fb66b777715bf5c85a0484f7dba";
+            check_resampled_outputs(&aus, [middle, hash], |i, _, top| {
+                if i == 1 {
+                    assert_eq!(
+                        top.subblock_at(0, 0),
+                        Some([direct_vector(a)(dx0 - 2, -2), direct_vector(b)(dx1 + 2, 2)])
+                    );
+                } else if i == 2 {
+                    let vectors = [direct_vector(1)(dx0 - 2, -2), direct_vector(1)(dx1 + 2, 2)];
+                    assert_eq!(top.subblock_at(0, 0), Some(case.pair(vectors[a], None)));
+                }
+            });
+        }
     }
 }
 
@@ -5793,10 +5807,10 @@ fn a_nonleading_scaled_ilrp_without_tmvp_keeps_its_motion_and_layer() {
 }
 
 #[test]
-fn a_sole_native_ilrp_still_cannot_supply_mixed_colpic() {
-    for (case, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
-        let bad = without_suffix_sei(&case.native_mixed_chain(true));
-        let good = without_suffix_sei(&case.native_mixed_chain(false));
+fn a_dependent_colpic_cannot_replace_the_independent_strp_field() {
+    for (case, _, _) in gpm::SpatialProf::NATIVE_MIXED_VTM {
+        let bad = without_suffix_sei(&case.dependent_colpic_chain());
+        let good = without_suffix_sei(&case.native_mixed_chain(true));
         let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
         let mut support = LayeredDecodeSupport::default();
         preflight(&mut support, &bad[0], &[0, 1, 2]);
@@ -5806,7 +5820,7 @@ fn a_sole_native_ilrp_still_cannot_supply_mixed_colpic() {
             .unwrap();
         assert_eq!(
             status.batches[2].batch.references[0].collocated,
-            Some(VvcReferenceSource::Picture { id: 3, poc: 1 })
+            Some(VvcReferenceSource::Picture { id: 4, poc: 1 })
         );
         for error in [
             failure(status.support, Some(2)),
@@ -5814,7 +5828,7 @@ fn a_sole_native_ilrp_still_cannot_supply_mixed_colpic() {
         ] {
             assert!(matches!(
                 error,
-                DecodeError::Unsupported("inter-layer collocated picture")
+                DecodeError::Unsupported("mixed inter-layer prediction tools")
             ));
         }
         let next = support

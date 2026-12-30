@@ -362,7 +362,8 @@ pub(super) fn active_with_strp_tails<'a, S, T>(
 // slot zero of each list, one native STRP and one ILRP. Later
 // slots can repeat either source or select another picture. At most
 // one of the two direct layers can require resampling here.
-// The plan checks ColPic's exact source and field.
+// The plan checks ColPic's exact source and field. A sole
+// dependent ColPic keeps the separate projection path.
 // AMVP and weighting use each CU's actual slot (§8.5.6.6.3).
 pub(super) fn mixed_prediction_lists<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
@@ -380,22 +381,7 @@ pub(super) fn mixed_prediction_lists<S, T>(
     let Some(leading_scale) = direct.scale else {
         return false;
     };
-    if leading_scale.constraints_active {
-        if leading_scale.translation.is_some() {
-            return false;
-        }
-    } else if !slot.is_none_or(|(list, index)| {
-        active[list].get(index).is_some_and(|r| {
-            r.target != direct.target
-                || active.into_iter().flatten().any(|other| {
-                    matches!(other.target, VvcReferenceTarget::InterLayer { .. })
-                        && other.target != direct.target
-                })
-        })
-    }) {
-        // Without TMVP there is no ColPic. Otherwise native mixed
-        // lists require a same-layer STRP or one of two direct sources.
-        // The plan checks the selected picture's own RPL.
+    if leading_scale.constraints_active && leading_scale.translation.is_some() {
         return false;
     }
     // §§8.3.6 and 8.5.2.12. Every active STRP contributes to
@@ -592,10 +578,8 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                 r.scale
                     .is_some_and(|s| !s.constraints_active || s.translation.is_none())
             });
-    let mixed = local
-        && pair
-        && (sampled || decode.sampling.unshifted())
-        && mixed_prediction_lists(&pu.coded_picture(), &batch.references[0]);
+    let mixed =
+        local && pair && (sampled || decode.sampling.unshifted()) && decode.mixed_prediction_lists;
     if multiple && !native && !resampled && !mixed {
         return Err(DecodeError::Unsupported(
             "multiple inter-layer prediction tools",
@@ -653,9 +637,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     // §§8.3.3 and 8.5.2.12. An independent ColPic can
                     // supply the current STRP even though ColPic itself is
                     // an ILRP. Use the slot selected by §8.3.6, which can
-                    // name a different layer from the leading ILRP. Check
+                    // name the only direct layer or either of two. Check
                     // the producer's own STRP before borrowing its grid.
-                    if mixed
+                    if decode.mixed_prediction_lists
                         && decode.sampling.unshifted()
                         && picture.is_independent_layer()
                         && plans[source.index].0.sampling.unshifted()
@@ -716,6 +700,9 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                     if lower.len() != 1 {
                         return Err(DecodeError::Unsupported("multi-slice inter-layer ColPic"));
                     }
+                    // A dependent ColPic with a single direct source
+                    // needs the projection path's own slot correction.
+                    decode.mixed_prediction_lists = false;
                     source.temporal = ColMotion::Projected;
                 }
                 if seq.subpictures.is_some()
@@ -751,7 +738,12 @@ fn plan_inter_layer<S, T: Copy + Eq>(
         // Never disable wraparound on a native PU.
         if pu.config().picture().pps_ref_wraparound_enabled_flag
             || (local
-                && !super::mixed_references_supported(&pu.coded_picture(), batch, &decode.sampling))
+                && !super::mixed_references_supported(
+                    &pu.coded_picture(),
+                    batch,
+                    &decode.sampling,
+                    decode.mixed_prediction_lists,
+                ))
         {
             return Err(DecodeError::Unsupported(
                 "mixed inter-layer prediction tools",

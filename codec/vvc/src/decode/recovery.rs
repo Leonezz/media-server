@@ -434,10 +434,7 @@ impl Recovery {
                         .flatten()
                         .filter(|r| r.active)
                         .all(|r| matches!(r.target, VvcReferenceTarget::InterLayer { .. }));
-                if direct
-                    || (refs.collocated.is_some()
-                        && super::layered::mixed_prediction_lists(au, refs))
-                {
+                if direct || (refs.collocated.is_some() && plan.mixed_prediction_lists) {
                     walker.mark_long_term_reference(batch.poc);
                 }
             }
@@ -656,7 +653,12 @@ impl Recovery {
             };
             let mut sampler = if sample_cus {
                 Some(Sampler::new(
-                    (au, &au.slices()[i], &batch.references[i]),
+                    (
+                        au,
+                        &au.slices()[i],
+                        &batch.references[i],
+                        plan.mixed_prediction_lists,
+                    ),
                     &walker,
                     self.active_sources(inter_layer),
                     self.unavailable.as_deref(),

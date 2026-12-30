@@ -87,10 +87,11 @@ pub(super) struct Sampler<'a> {
 
 impl<'a> Sampler<'a> {
     pub(super) fn new<S, R>(
-        (au, slice, refs): (
+        (au, slice, refs, mut mixed_prediction_lists): (
             &CodedPicture<'_, S>,
             &VvcSliceHeader,
             &VvcSliceReferences<R>,
+            bool,
         ),
         walker: &CtuWalker<'_, '_>,
         pictures: PredictionSources<'a>,
@@ -117,7 +118,6 @@ impl<'a> Sampler<'a> {
             .map(|table| table.build(6 * sps.sps_bitdepth_minus8 as i32))
             .collect();
         let col_slot = slice.collocated_reference(au.picture_header());
-        let mut mixed_prediction_lists = super::layered::mixed_prediction_lists(au, refs);
         if mixed_prediction_lists && let Some((list, index)) = col_slot {
             // §§8.3.3 and 8.5.2.12. The plan bound the native slot and
             // checked ColPic's field. Require the current ILRP marking
