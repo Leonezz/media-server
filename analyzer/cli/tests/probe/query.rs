@@ -639,8 +639,15 @@ fn discovery_matches_the_installed_registries_and_source_inventory() {
             expected
         );
     }
-    for entry in data["protocols"].as_array().unwrap() {
+    for (entry, protocol) in data["protocols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(analyzer_live::available_protocols())
+    {
         assert_eq!(entry["cert_sha256"], entry["id"] == "moq");
+        assert_eq!(entry["live_delivery"], protocol.live_delivery);
+        assert_eq!(entry["request_keyframe"], protocol.request_keyframe);
     }
     let installed: Vec<_> = analyzer_inputs::codecs::available().collect();
     let entries = data["codecs"].as_array().unwrap();

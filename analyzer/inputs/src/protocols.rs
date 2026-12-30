@@ -7,6 +7,7 @@ pub const HTTP_FLV: LiveProtocol = LiveProtocol {
     schemes: &["http", "https"],
     format: formats::FLV,
     strip_transport: true,
+    live_delivery: false,
     request_keyframe: false,
 };
 pub const HTTP_FMP4: LiveProtocol = LiveProtocol {
@@ -15,6 +16,7 @@ pub const HTTP_FMP4: LiveProtocol = LiveProtocol {
     schemes: &["http", "https"],
     format: formats::MP4,
     strip_transport: true,
+    live_delivery: false,
     request_keyframe: false,
 };
 pub const HTTP_TS: LiveProtocol = LiveProtocol {
@@ -23,6 +25,7 @@ pub const HTTP_TS: LiveProtocol = LiveProtocol {
     schemes: &["http", "https"],
     format: formats::MPEG_TS,
     strip_transport: true,
+    live_delivery: false,
     request_keyframe: false,
 };
 pub const HLS: LiveProtocol = LiveProtocol {
@@ -31,6 +34,7 @@ pub const HLS: LiveProtocol = LiveProtocol {
     schemes: &["http", "https"],
     format: formats::MP4,
     strip_transport: true,
+    live_delivery: false,
     request_keyframe: false,
 };
 pub const DASH: LiveProtocol = LiveProtocol {
@@ -39,6 +43,7 @@ pub const DASH: LiveProtocol = LiveProtocol {
     schemes: &["http", "https"],
     format: formats::MP4,
     strip_transport: true,
+    live_delivery: false,
     request_keyframe: false,
 };
 pub const RTMP: LiveProtocol = LiveProtocol {
@@ -47,6 +52,7 @@ pub const RTMP: LiveProtocol = LiveProtocol {
     schemes: &["rtmp", "rtmps"],
     format: InputFormat::UNKNOWN,
     strip_transport: false,
+    live_delivery: false,
     request_keyframe: false,
 };
 pub const RTSP: LiveProtocol = LiveProtocol {
@@ -55,6 +61,7 @@ pub const RTSP: LiveProtocol = LiveProtocol {
     schemes: &["rtsp", "rtsps"],
     format: formats::RTSP,
     strip_transport: false,
+    live_delivery: true,
     request_keyframe: true,
 };
 pub const MOQ: LiveProtocol = LiveProtocol {
@@ -63,6 +70,7 @@ pub const MOQ: LiveProtocol = LiveProtocol {
     schemes: &["https", "moq", "moqt", "quic", "wt"],
     format: InputFormat::UNKNOWN,
     strip_transport: false,
+    live_delivery: false,
     request_keyframe: true,
 };
 pub const SRT: LiveProtocol = LiveProtocol {
@@ -71,6 +79,7 @@ pub const SRT: LiveProtocol = LiveProtocol {
     schemes: &["srt"],
     format: formats::MPEG_TS,
     strip_transport: true,
+    live_delivery: false,
     request_keyframe: false,
 };
 pub const RIST: LiveProtocol = LiveProtocol {
@@ -79,6 +88,7 @@ pub const RIST: LiveProtocol = LiveProtocol {
     schemes: &["rist"],
     format: formats::MPEG_TS,
     strip_transport: true,
+    live_delivery: false,
     request_keyframe: false,
 };
 pub const WHEP: LiveProtocol = LiveProtocol {
@@ -87,5 +97,6 @@ pub const WHEP: LiveProtocol = LiveProtocol {
     schemes: &["http", "https"],
     format: InputFormat::UNKNOWN,
     strip_transport: false,
+    live_delivery: true,
     request_keyframe: true,
 };

@@ -542,6 +542,7 @@ impl LiveSessionAccumulator {
         name: impl Into<String>,
         protocol: analyzer_core::LiveProtocol,
         transport: analyzer_core::CaptureTransport,
+        delivery: analyzer_core::CaptureDelivery,
     ) -> Self {
         use analyzer_inputs::formats::{FLV, MP4, MPEG_TS};
 
@@ -550,6 +551,7 @@ impl LiveSessionAccumulator {
         live.draft.live_source = Some(analyzer_core::LiveSource {
             protocol,
             transport,
+            delivery,
             // HLS chooses between ISO BMFF and TS once media arrives.
             container: (protocol != analyzer_inputs::protocols::HLS
                 && [FLV, MP4, MPEG_TS].contains(&format))

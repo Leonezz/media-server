@@ -10,8 +10,8 @@ use std::{
 
 use analyzer_core::{AnalysisSession, SnapshotRef};
 use analyzer_live::{
-    CaptureFailure, CaptureLimits, CaptureOptions, LiveCaptureError, LiveCaptureHandle,
-    LiveProtocol,
+    CaptureDelivery, CaptureFailure, CaptureLimits, CaptureOptions, LiveCaptureError,
+    LiveCaptureHandle, LiveProtocol,
 };
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
@@ -24,6 +24,9 @@ pub(super) struct CaptureArgs {
     /// Required for HTTP(S). Other protocols can be derived from the scheme.
     #[arg(long, value_parser = parse_protocol)]
     pub protocol: Option<LiveProtocol>,
+    /// Preserve the ordered prefix (default), or recover after loss with live delivery (RTSP/WHEP).
+    #[arg(long, value_name = "ordered|live", value_parser = parse_delivery)]
+    delivery: Option<CaptureDelivery>,
     /// Pin a MoQ leaf certificate (64 hex digits). Repeat for rotation. Defaults to system roots.
     #[arg(long = "cert-sha256", value_name = "HEX")]
     cert_sha256: Vec<String>,
@@ -45,6 +48,7 @@ impl CaptureArgs {
     #[cfg(feature = "tui")]
     pub(super) fn specified(&self) -> bool {
         self.protocol.is_some()
+            || self.delivery.is_some()
             || self.strip_transport
             || !self.cert_sha256.is_empty()
             || !self.ice_servers.is_empty()
@@ -62,6 +66,7 @@ impl CaptureArgs {
         }
         CaptureOptions {
             protocol: self.protocol,
+            delivery: self.delivery.unwrap_or_default(),
             strip_transport: self.strip_transport,
             moq_cert_sha256: self.cert_sha256,
             ice_servers: self.ice_servers,
@@ -115,6 +120,14 @@ impl Stop {
             Self::Limit => "limit",
             Self::Failed => "failed",
         }
+    }
+}
+
+fn parse_delivery(value: &str) -> Result<CaptureDelivery, &'static str> {
+    match value {
+        "ordered" => Ok(CaptureDelivery::Ordered),
+        "live" => Ok(CaptureDelivery::Live),
+        _ => Err("expected ordered or live"),
     }
 }
 

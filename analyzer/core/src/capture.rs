@@ -35,12 +35,23 @@ impl CaptureTransport {
     }
 }
 
+/// Loss policy selected before the client starts. A successful live capture
+/// can contain recoveries, while ordered delivery preserves a complete prefix.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureDelivery {
+    #[default]
+    Ordered,
+    Live,
+}
+
 /// Driver and framing of a live input. A protocol can deliver media objects
 /// or packets directly, with no file container to identify.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct LiveSource {
     pub protocol: LiveProtocol,
     pub transport: CaptureTransport,
+    pub delivery: CaptureDelivery,
     pub container: Option<InputFormat>,
 }
 

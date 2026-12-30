@@ -3,8 +3,8 @@ pub mod capture;
 pub mod errors;
 
 pub use capture::{
-    CaptureLimits, CaptureOptions, CaptureUsage, LiveCaptureHandle, LiveProtocol, LiveStatus,
-    LiveUrlResolution, available_protocols, choices_for_scheme, open_recording,
+    CaptureDelivery, CaptureLimits, CaptureOptions, CaptureUsage, LiveCaptureHandle, LiveProtocol,
+    LiveStatus, LiveUrlResolution, available_protocols, choices_for_scheme, open_recording,
     open_recording_observed, redact_url, resolve_protocol, resolve_url_for_ui,
 };
 pub use errors::{CaptureFailure, CaptureIssue, LiveCaptureError, LiveCaptureResult};
@@ -38,6 +38,8 @@ mod tests {
     mod mp4_inventory;
     mod mpegts;
     mod rtp_parameters;
+    mod rtsp_fixture;
+    use rtsp_fixture::interleaved_peer;
     mod whep;
     use std::{
         sync::Arc,
@@ -542,57 +544,6 @@ mod tests {
             assert_eq!(handle.display_name(), format!("{scheme}://{address}"));
             handle.stop_and_wait(Duration::from_secs(3)).unwrap();
         }
-    }
-
-    fn interleaved_peer(
-        sdp: &'static str,
-        tracks: u8,
-        send: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
-    ) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{BufRead, BufReader, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("rtsp://{}/tracks", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
-            socket.set_nodelay(true).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut rtsp = BufReader::new(socket);
-            for seq in 1..=3 + tracks {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    assert_ne!(rtsp.read_line(&mut line).unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let socket = rtsp.get_mut();
-                write!(socket, "RTSP/1.0 200 OK\r\nCSeq: {seq}\r\n").unwrap();
-                match seq {
-                    1 => write!(socket, "\r\n"),
-                    2 => write!(
-                        socket,
-                        "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
-                        sdp.len()
-                    ),
-                    seq if seq <= tracks + 2 => {
-                        let ch = (seq - 3) * 2;
-                        write!(
-                            socket,
-                            "Session: live\r\nTransport: RTP/AVP/TCP;unicast;interleaved={ch}-{}\r\n\r\n",
-                            ch + 1
-                        )
-                    }
-                    _ => write!(socket, "Session: live\r\n\r\n"),
-                }
-                .unwrap();
-            }
-            send(rtsp.get_mut());
-        });
-        (url, server)
     }
 
     fn capture_interleaved(

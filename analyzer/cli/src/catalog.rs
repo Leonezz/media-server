@@ -374,6 +374,7 @@ pub fn capabilities(
                 json!({
                     "id": p.id, "label": p.label(), "schemes": p.schemes,
                     "strip_transport": p.supports_strip(), "format": p.input_format(),
+                    "live_delivery": p.live_delivery, "request_keyframe": p.request_keyframe,
                     "cert_sha256": analyzer_live::capture::supports_certificate_pins(p),
                 })
             })

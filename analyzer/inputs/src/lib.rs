@@ -39,7 +39,7 @@ pub use index::analyzers;
 pub use index::parameters::{ParameterChange, ParameterOutcome, ParameterPhase};
 pub use index::references::{
     DecoderParameters, ParameterActivation, ParameterCoverage, ParameterDeclaration, ParameterKind,
-    RtpParameterRecord, RtpParameterSource, RtpRecordKind,
+    RtpParameterDelivery, RtpParameterRecord, RtpParameterSource, RtpRecordKind,
 };
 pub use index::video::record_preview_compatible;
 pub use ingest::SampleFraming;
