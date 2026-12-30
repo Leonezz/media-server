@@ -1,0 +1,249 @@
+//! Hand-packed 2:1 conventional SBR. PCM checkpoints are from FDK AAC
+//! 2.0.3, signed 16-bit output with DRC, limiter and concealment disabled.
+use super::*;
+use crate::{decode::SbrHeaderSource, mpeg4_configuration::usac_specific_config::StereoConfig};
+
+const CONFIG: &[u8] = &[0x1b, 0x08, 0, 0x59, 0];
+// Nonzero FD core, default header, FIXFIX, absolute level 12 and three tones.
+const START: &[u8] = &[
+    0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
+];
+// Inherit the header. Increase frequency resolution and reuse levels in time.
+const REUSE: &[u8] = &[0x14, 0x80, 0x17, 0xd1, 0x70, 0x1c, 0, 0, 0, 0, 0, 0];
+
+#[test]
+fn changing_resolution_preserves_predictors_across_both_decode_paths() {
+    let mut d = decoder(CONFIG);
+    let mut pcm = decoder(CONFIG);
+    let first = d.decode(Bytes::from_static(START)).unwrap();
+    assert_eq!(first.pcm, decode(&mut pcm, START));
+    assert_eq!(first.pcm.len(), 2048);
+    assert_eq!(first.channels[0].spectrum.len(), 1024);
+    let a = &first.sbr[0];
+    assert_eq!(a.header, SbrHeaderSource::Configuration);
+    assert_eq!(a.bits, 47..119);
+    assert_eq!(a.kx, 13);
+    assert_eq!(a.envelopes[0].slots, 0..32);
+    assert_eq!(a.envelopes[0].energy[0], 4096.);
+    assert_eq!(a.envelopes[0].noise[0], 0.03125);
+    assert_eq!(a.harmonic.iter().filter(|&&x| x).count(), 3);
+    let second = d.decode(Bytes::from_static(REUSE)).unwrap();
+    assert_eq!(second.pcm, decode(&mut pcm, REUSE));
+    let b = &second.sbr[0];
+    assert_eq!(b.header, SbrHeaderSource::PreviousFrame);
+    assert_eq!(b.bits, 38..91);
+    assert_eq!(b.envelopes[0].noise, a.envelopes[0].noise);
+    let high = &b.envelopes[0].energy;
+    let low = &a.envelopes[0].energy;
+    assert_eq!((high.len(), low.len()), (16, 8));
+    for (&pair, &v) in high.as_chunks::<2>().0.iter().zip(low) {
+        assert_eq!(pair, [v, v]);
+    }
+    for (index, expected) in [(1023, -77), (1477, -512), (2047, 163)] {
+        check(first.pcm[index], expected);
+    }
+    check(second.pcm[1023], 1706);
+
+    // The same effective grid from an in-band header, followed by an
+    // info-only update with a low-resolution envelope.
+    let mut alt = decoder(CONFIG);
+    let other = alt
+        .decode(Bytes::from_static(&[
+            0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x01, 0x64, 0, 0, 0xc8, 0xe8, 0x02, 0xec, 0xa4, 0,
+            0x80,
+        ]))
+        .unwrap();
+    assert_eq!(other.sbr[0].header, SbrHeaderSource::InBand);
+    assert_eq!(other.pcm, first.pcm);
+    let carry = alt
+        .decode(Bytes::from_static(&[
+            0x14, 0x80, 0x17, 0xd1, 0x72, 0x80, 0x18, 0, 0, 0, 0,
+        ]))
+        .unwrap();
+    assert_eq!(carry.sbr[0].header, SbrHeaderSource::PreviousFrame);
+    assert_eq!(carry.sbr[0].envelopes[0].energy, *low);
+    assert_eq!(carry.pcm, second.pcm);
+}
+
+#[test]
+fn silent_core_still_renders_noise_and_tones() {
+    let mut d = decoder(CONFIG);
+    let first = d
+        .decode(Bytes::from_static(&[
+            0x80, 0, 0x04, 0x10, 0, 0x28, 0x8e, 0x80, 0x2e, 0xca, 0x40, 0x08,
+        ]))
+        .unwrap();
+    assert!(first.channels[0].spectrum.iter().all(|&v| v == 0.));
+    for (i, v) in [
+        (318, -108),
+        (577, -345),
+        (1023, -469),
+        (1477, -796),
+        (1796, 606),
+        (2047, -469),
+    ] {
+        check(first.pcm[i], v);
+    }
+    let second = decode(&mut d, &[0, 0, 0, 0x18, 0, 0, 0, 0, 0, 0]);
+    for (i, v) in [(0, -943), (765, -983), (1384, 999), (2022, -198)] {
+        check(second[i], v);
+    }
+}
+
+#[test]
+fn coupled_pair_shares_timing_and_keeps_two_signal_histories() {
+    let mut d = decoder(&[0x1b, 0x10, 0x20, 0x59, 0]);
+    let packet: &'static [u8] = &[
+        0x80, 0, 0, 0, 0, 0x01, 0x80, 0x01, 0x48, 0, 0x0d, 0x09, 0x68, 0x03, 0xb2, 0x08, 0x01,
+        0x01, 0,
+    ];
+    let first = d.decode(Bytes::from_static(packet)).unwrap();
+    assert_eq!(first.channels.len(), 2);
+    let [a, b] = first.sbr.as_slice() else {
+        panic!()
+    };
+    assert!(a.coupled && b.coupled);
+    assert_eq!(a.bits, 41..152);
+    assert_eq!(a.bits, b.bits);
+    assert_eq!(a.inverse_filter, b.inverse_filter);
+    assert_eq!((a.channel, b.channel), (0, 1));
+    assert_ne!(a.harmonic, b.harmonic);
+    assert_eq!(a.envelopes[0].energy[0] / b.envelopes[0].energy[0], 64.);
+    assert_eq!(first.pcm.len(), 4096);
+    for (i, v) in [
+        (318, 15),
+        (577, 47),
+        (1796, -283),
+        (2048, -447),
+        (3432, -456),
+    ] {
+        check(first.pcm[i], v);
+    }
+    let second = decode(&mut d, packet);
+    for (i, v) in [(0, -447), (1, -63), (2996, 437), (2997, 36)] {
+        check(second[i], v);
+    }
+}
+
+#[test]
+fn an_invalid_scale_cannot_commit_a_new_core_or_change_the_qmf_state() {
+    let mut d = decoder(CONFIG);
+    let mut reference = decoder(CONFIG);
+    let initial = decode(&mut d, START);
+    assert_eq!(initial, decode(&mut reference, START));
+    let err = d
+        .decode(Bytes::from_static(&[
+            0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x1f, 0xe3, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
+        ]))
+        .err()
+        .unwrap();
+    assert!(matches!(
+        err,
+        DecodeError::SbrScale {
+            bit: 47,
+            channel: 0,
+            kind: SbrScaleKind::Envelope,
+            row: 0,
+            band: 1,
+            value: 128
+        }
+    ));
+    assert!(err.diagnostic().is_some());
+    assert_eq!(decode(&mut d, REUSE), decode(&mut reference, REUSE));
+    d.reset();
+    assert!(matches!(
+        d.decode_pcm(Bytes::from_static(REUSE)),
+        Err(DecodeError::MissingHistory { .. })
+    ));
+    assert_eq!(decode(&mut d, START), initial);
+}
+
+#[test]
+fn embedded_frames_prime_the_qmf_bank_and_rollback_with_the_outer_frame() {
+    let mut d = decoder(&[0x1b, 0x08, 0xe6, 0, 0x05, 0x90]);
+    let mut reference = decoder(CONFIG);
+    decode(&mut reference, START);
+    let expected = decode(&mut reference, REUSE);
+    let bad = Bytes::from_static(&[
+        0xc2, 0x40, 0x20, 0x01, 0xf1, 0x48, 0x01, 0x04, 0x9e, 0x36, 0xd0, 0x40, 0, 0x32, 0x3a, 0,
+        0xbb, 0x29, 0, 0x25, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x41, 0, 0x07, 0xf8, 0xe8, 0x02, 0xec,
+        0xa4, 0, 0x80,
+    ]);
+    assert!(matches!(
+        d.decode_pcm(bad),
+        Err(DecodeError::SbrScale { bit: 201, .. })
+    ));
+    assert!(d.history.is_none());
+    let bytes = Bytes::from_static(&[
+        0x42, 0x40, 0x20, 0x01, 0xf1, 0x48, 0x01, 0x04, 0x9e, 0x36, 0xd0, 0x40, 0, 0x32, 0x3a, 0,
+        0xbb, 0x29, 0, 0x25, 0x20, 0x05, 0xf4, 0x5c, 0x07, 0, 0, 0, 0, 0, 0,
+    ]);
+    let output = d.decode(bytes.clone()).unwrap();
+    assert_eq!(output.pcm, expected);
+    assert_eq!(output.sbr.len(), 1);
+    assert_eq!(output.sbr[0].bits, 192..245);
+    assert_eq!(output.sbr[0].header, SbrHeaderSource::PreviousFrame);
+    d.reset();
+    assert_eq!(d.decode_pcm(bytes).unwrap(), expected);
+}
+
+#[test]
+fn only_active_pvc_or_inter_tes_block_the_conventional_path() {
+    let mut d = decoder(&[0x1b, 0x08, 0x03, 0x59, 0]);
+    let mut reference = decoder(CONFIG);
+    assert_eq!(
+        decode(
+            &mut d,
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x01, 0, 0, 0xc8, 0xe8, 0x01, 0x76, 0x52, 0,
+                0x40
+            ]
+        ),
+        decode(&mut reference, START)
+    );
+    assert_eq!(decode(&mut d, REUSE), decode(&mut reference, REUSE));
+    for (config, packet, tool) in [
+        (
+            CONFIG,
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x0b, 0x63, 0xa0, 0x0b, 0xb2, 0x90,
+                0x02,
+            ][..],
+            UnsupportedTool::SbrPreprocessing,
+        ),
+        (
+            &[0x1b, 8, 2, 0x59, 0],
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x0b, 0x63, 0xa0, 0x1d, 0x76, 0x52, 0,
+                0x40,
+            ][..],
+            UnsupportedTool::InterTes,
+        ),
+    ] {
+        assert!(matches!(
+            decoder(config).decode_pcm(Bytes::copy_from_slice(packet)),
+            Err(DecodeError::Limit(SynthesisLimit::Unsupported { bit: 47, tool: actual })) if actual == tool
+        ));
+    }
+}
+
+#[test]
+fn configuration_gates_reject_unavailable_filterbanks_before_decoding() {
+    for (config, expected) in [
+        (&[0x1b, 8, 4, 0x59, 0][..], SynthesisLimit::HarmonicSbr),
+        (
+            &[0x1c, 8, 0, 0x59, 0],
+            SynthesisLimit::Sbr(FrameLength::Sbr4To1),
+        ),
+        (
+            &[0x1b, 0x10, 0x24, 0x59, 0x22, 0, 4],
+            SynthesisLimit::Mps(StereoConfig::ResidualMonoSbr),
+        ),
+    ] {
+        let cfg = UsacConfig::decode_exact(config).unwrap();
+        assert_eq!(cfg.check_fd_synthesis(), Err(expected));
+        assert!(
+            matches!(Decoder::try_new(&cfg), Err(DecodeError::Limit(limit)) if limit == expected)
+        );
+    }
+}

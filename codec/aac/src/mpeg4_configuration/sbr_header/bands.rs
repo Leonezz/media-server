@@ -358,7 +358,7 @@ fn logarithmic(k0: u8, k2: u8, per_octave: u8, alter: bool) -> Option<Vec<u8>> {
 fn patches(master: &[u8], kx: u8, rate: u32) -> Option<Vec<std::ops::Range<usize>>> {
     let k0 = master[0];
     let end = *master.last()?;
-    let goal = (((2_048_000 + rate / 2) / rate) as u8).min(end);
+    let goal = ((2_048_000 + rate / 2) / rate).min(u32::from(end)) as u8;
     let mut target = master.partition_point(|&b| b < goal);
     let mut output = Vec::new();
     let mut dest = kx;

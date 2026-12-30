@@ -6,7 +6,7 @@ use std::ops::Range;
 use bytes::Bytes;
 
 use super::{Channel, DecodeError, Decoder, IcsInfo, Overlap};
-use crate::decode::{WindowInput, WindowSpan, filterbank::Windowing};
+use crate::decode::{SbrEvidence, WindowInput, WindowSpan, filterbank::Windowing};
 
 /// One outer access unit. Embedded pre-roll never emits a second frame.
 pub struct DecodedFrame {
@@ -14,6 +14,8 @@ pub struct DecodedFrame {
     pub pcm: Vec<f32>,
     /// One entry per output channel, in the same order as the PCM.
     pub channels: Vec<ChannelEvidence>,
+    /// Resolved high-band evidence for this AU only, indexed by core channel.
+    pub sbr: Vec<SbrEvidence>,
 }
 
 pub struct ChannelEvidence {
@@ -34,7 +36,8 @@ pub struct ChannelEvidence {
     pub windowed: Vec<f32>,
     /// Incoming N-sample tail. Empty at startup without pre-roll.
     pub overlap: Vec<f32>,
-    /// Coded transform owners of each interval in the final overlap-add.
+    /// Coded transform owners in the core overlap-add, before any QMF
+    /// filtering. These are not output sample ranges when SBR is present.
     /// Earlier predictors, noise and window selectors can also affect a
     /// term. The ranges are not a transitive bit dependency graph.
     pub windows: Vec<WindowSpan>,
@@ -46,6 +49,7 @@ impl Decoder {
     pub fn decode(&mut self, bytes: Bytes) -> Result<DecodedFrame, DecodeError> {
         let mut capture = Capture {
             channels: Vec::with_capacity(self.config.core_channels()),
+            sbr: Vec::new(),
             // Without committed state, any measured tail can only come
             // from a child of this very same physical access unit.
             inputs_back: usize::from(self.history.is_some()),
@@ -54,11 +58,13 @@ impl Decoder {
         Ok(DecodedFrame {
             pcm,
             channels: capture.channels,
+            sbr: capture.sbr,
         })
     }
 }
 
 pub(super) struct Capture {
+    pub(super) sbr: Vec<SbrEvidence>,
     channels: Vec<ChannelEvidence>,
     inputs_back: usize,
 }

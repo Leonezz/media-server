@@ -1,10 +1,13 @@
 //! Configuration and per-access-unit limits of the native FD synthesis
 //! path. Syntax inspection can use these without linking the filterbank.
 use super::{
-    ChannelPrefix, CoreElement, CoreMode, Extension, FdChannel, FrameContext, FrameElement,
-    FrameEnd, SecondChannel, UsacConfig, UsacFrame, extension::PreRoll,
+    ChannelPrefix, CoreElement, CoreMode, EnvelopeData, Extension, FdChannel, FrameContext,
+    FrameElement, FrameEnd, InterTesMode, PvcMode, SbrPrefix, SecondChannel, UsacConfig, UsacFrame,
+    extension::PreRoll,
 };
-use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType, FrameLength};
+use crate::mpeg4_configuration::usac_specific_config::{
+    Element, ExtensionType, FrameLength, StereoConfig,
+};
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
@@ -20,6 +23,12 @@ pub enum UnsupportedTool {
     ConfigurationChange,
     #[error("pre-roll crossfade")]
     Crossfade,
+    #[error("predictive vector coding")]
+    Pvc,
+    #[error("SBR pre-processing")]
+    SbrPreprocessing,
+    #[error("inter-frame temporal envelope shaping")]
+    InterTes,
 }
 
 /// A recognized coding choice. Damaged data and missing references are
@@ -28,6 +37,12 @@ pub enum UnsupportedTool {
 pub enum SynthesisLimit {
     #[error("USAC eSBR synthesis unavailable for {0:?}")]
     Sbr(FrameLength),
+    #[error("USAC stereo synthesis unavailable for {0:?}")]
+    Mps(StereoConfig),
+    #[error("USAC harmonic SBR requires a delayed analysis filterbank")]
+    HarmonicSbr,
+    #[error("USAC SBR with LFE is unsupported")]
+    SbrLfe,
     #[error("USAC time-warped MDCT is unsupported")]
     TimeWarp,
     #[error("USAC extension {0:?} is unsupported")]
@@ -42,6 +57,9 @@ impl Diagnostic for SynthesisLimit {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
             Self::Sbr(frame) => reason!("aac.usac.sbr", index = u8::from(frame)),
+            Self::Mps(mode) => reason!("aac.usac.mps", index = u8::from(mode)),
+            Self::HarmonicSbr => reason!("aac.usac.harmonic_sbr"),
+            Self::SbrLfe => reason!("aac.usac.sbr_lfe"),
             Self::TimeWarp => reason!("aac.usac.time_warp"),
             Self::Extension(kind) => reason!("aac.usac.extension", kind = u32::from(kind)),
             Self::Layout => reason!("aac.usac.layout"),
@@ -52,6 +70,9 @@ impl Diagnostic for SynthesisLimit {
                     UnsupportedTool::FragmentedPreRoll => "fragmented_pre_roll",
                     UnsupportedTool::ConfigurationChange => "configuration_change",
                     UnsupportedTool::Crossfade => "crossfade",
+                    UnsupportedTool::Pvc => "pvc",
+                    UnsupportedTool::SbrPreprocessing => "sbr_preprocessing",
+                    UnsupportedTool::InterTes => "inter_tes",
                 };
                 reason!("aac.usac.unsupported_tool", bit, tool = label)
             }
@@ -63,20 +84,38 @@ impl UsacConfig {
     /// Configuration-only gate. The core domain and transitions can still
     /// change per access unit, even for an unchanged sample description.
     pub fn check_fd_synthesis(&self) -> Result<(), SynthesisLimit> {
-        if self.frame_length().has_sbr() {
+        if matches!(
+            self.frame_length(),
+            FrameLength::Sbr8To3 | FrameLength::Sbr4To1
+        ) {
             return Err(SynthesisLimit::Sbr(self.frame_length()));
         }
         for element in self.elements() {
-            let core = match element {
-                Element::Single(ch) => ch.usac_core_config,
-                Element::Pair(pair) => pair.channel.usac_core_config,
+            let channel = match element {
+                Element::Single(ch) => ch,
+                Element::Pair(pair) => {
+                    if let Some(mode) = pair.stereo_config_index
+                        && mode != StereoConfig::Regular
+                    {
+                        return Err(SynthesisLimit::Mps(mode));
+                    }
+                    &pair.channel
+                }
+                Element::Lfe if self.frame_length().has_sbr() => {
+                    return Err(SynthesisLimit::SbrLfe);
+                }
                 Element::Lfe => continue,
                 Element::Extension(ext) => match ext.usac_ext_element_type {
                     ExtensionType::Fill | ExtensionType::AudioPreRoll => continue,
                     kind => return Err(SynthesisLimit::Extension(kind)),
                 },
             };
-            if core.tw_mdct {
+            // The HBE flag shifts the QMF input by one core frame even
+            // when this AU explicitly selects conventional patching.
+            if channel.sbr_config.is_some_and(|sbr| sbr.harmonic_sbr) {
+                return Err(SynthesisLimit::HarmonicSbr);
+            }
+            if channel.usac_core_config.tw_mdct {
                 return Err(SynthesisLimit::TimeWarp);
             }
         }
@@ -97,6 +136,26 @@ pub enum FdEntry {
     Initial,
     /// Includes an independent pre-roll usable after interrupted playback.
     PreRoll,
+}
+
+impl SbrPrefix {
+    // Configuration enables optional tools. Only the AU selects
+    // preprocessing, PVC mode and temporal shaping.
+    fn unsupported_tool(&self) -> Option<UnsupportedTool> {
+        let info = self.update.parameters().map(|p| p.info);
+        if info.is_some_and(|i| matches!(i.bs_pvc_mode, Some(PvcMode::Mode1 | PvcMode::Mode2))) {
+            return Some(UnsupportedTool::Pvc);
+        }
+        if info.is_some_and(|i| i.bs_sbr_preprocessing) {
+            return Some(UnsupportedTool::SbrPreprocessing);
+        }
+        let shaped = self.spectrum()?.payload.envelopes.iter().any(|data| {
+            matches!(data, EnvelopeData::Bands(rows) if rows.iter().any(|row| {
+                row.bs_inter_temp_shape_mode.is_some_and(|mode| mode != InterTesMode::Gamma0)
+            }))
+        });
+        shaped.then_some(UnsupportedTool::InterTes)
+    }
 }
 
 impl UsacFrame {
@@ -172,9 +231,17 @@ impl UsacFrame {
 
     fn check_fd_tools(&self) -> Result<(), SynthesisLimit> {
         for element in &self.elements {
-            let FrameElement::Channel { core, .. } = element else {
+            let FrameElement::Channel { core, sbr, .. } = element else {
                 continue;
             };
+            if let Some(prefix) = sbr
+                && let Some(tool) = prefix.unsupported_tool()
+            {
+                return Err(SynthesisLimit::Unsupported {
+                    bit: prefix.bits.start,
+                    tool,
+                });
+            }
             let bit = core.bits.start;
             let check = |channel: &FdChannel| {
                 if channel.fac_data.is_some() {

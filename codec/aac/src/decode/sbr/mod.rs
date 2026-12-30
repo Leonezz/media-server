@@ -8,6 +8,7 @@ mod ps;
 mod scale;
 mod syntax;
 mod tables;
+mod usac;
 
 use std::ops::Range;
 
@@ -19,6 +20,7 @@ use grid::Grid;
 pub use grid::LowDelayGrid;
 pub use ps::{PsEnvelope, PsEvidence};
 pub(super) use syntax::{read, read_low_delay};
+pub(super) use usac::render_usac;
 
 /// A seek needs an independent starting point. A continuous decoder can
 /// already render the LC core when the ASC specifies the output rate.

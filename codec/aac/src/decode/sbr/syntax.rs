@@ -412,7 +412,10 @@ impl Coding {
         let f = &Fields::F;
         let mut rows: Vec<Vec<i16>> = Vec::with_capacity(flags.len());
         let sf = &SbrScaleFactors::F;
-        let scope = if self.noise { f.noise } else { f.envelope };
+        let scope = match self.kind() {
+            ScaleKind::Noise => f.noise,
+            ScaleKind::Envelope => f.envelope,
+        };
         for (i, &time) in flags.iter().enumerate() {
             let grid = self.borders(current, i);
             let row = b.scope_indexed(scope, i as u32, |b| {

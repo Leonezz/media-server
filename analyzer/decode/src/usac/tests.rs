@@ -301,6 +301,96 @@ fn continuous_fd_history_replaces_a_bad_cold_tcx_transition() {
 }
 
 #[test]
+fn sbr_replay_maps_full_rate_samples_without_half_rate_window_ownership() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
+    // Zero-band FD, conventional 2:1 SBR with three added tones.
+    let start = &[
+        0x80, 0, 0x04, 0x10, 0, 0x28, 0x8e, 0x80, 0x2e, 0xca, 0x40, 0x08,
+    ][..];
+    let reuse = &[0, 0, 0, 0x18, 0, 0, 0, 0, 0, 0][..];
+    let s = file(&[(asc, &[start, reuse])]);
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(caps.preview_compatible && caps.syntax_inspectable);
+    let mut cursor = crate::playback().audio();
+    let second = cursor.decode_audio(&s, FrameId(2)).unwrap();
+    let first = cursor
+        .decode_request(&s, FrameId(1), AudioPurpose::Pcm, &mut || false)
+        .unwrap();
+    assert!(first.probe.is_none());
+    assert_eq!((first.sample_rate, first.samples.len()), (48_000, 2048));
+    assert!((first.samples[1477] * 32768. + 796.).abs() < 1.);
+    let continued = cursor.decode_audio(&s, FrameId(2)).unwrap();
+    assert_eq!(continued.samples, second.samples);
+    assert_eq!(second.samples.len(), 2048);
+    assert!((second.samples[1384] * 32768. - 999.).abs() < 1.);
+    let id = FrameId(2);
+    let base = (s.frame(id).unwrap().payload_range.start * 8) as u64;
+    let probe = second.probe.as_ref().unwrap();
+    assert!(probe.windows.is_empty());
+    let [core, grid, tones, envelope, output] = probe.regions.as_slice() else {
+        panic!("expected core, grid, tones, envelope and output");
+    };
+    assert_eq!(core.series[0].values.len(), 1024);
+    assert_eq!(core.sources[0].bits, base + 1..base + 22);
+    assert_eq!(grid.sources[0].bits, base + 22..base + 79);
+    assert_eq!(grid.series[0].values[0], 4875.);
+    assert_eq!(grid.sources, tones.sources);
+    assert_eq!(grid.sources, envelope.sources);
+    assert_eq!(envelope.samples, 0..2048);
+    assert_eq!(
+        output.sources,
+        [core.sources[0].clone(), grid.sources[0].clone()]
+    );
+    assert_eq!(output.series[0].values, second.samples);
+    assert!(
+        probe
+            .regions
+            .iter()
+            .all(|r| r.sources.iter().all(|o| o.frame_id == id))
+    );
+    assert!(
+        second
+            .analysis()
+            .region_page(Some(0), Some(1384), 0, 4)
+            .window
+            .is_none()
+    );
+}
+
+#[test]
+fn active_pvc_reports_a_sample_limit_and_keeps_the_selected_syntax() {
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x3b, 0x60];
+    let sample = &[0x80, 0, 0x04, 0x13, 0x6e, 0x70, 0x02, 0x43, 0x76, 0xb8][..];
+    let s = file(&[(asc, &[sample])]);
+    let id = FrameId(1);
+    let frame = s.frame(id).unwrap();
+    assert!(!frame.is_corrupted, "{:?}", s.diagnostics);
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(!caps.preview_compatible && caps.syntax_inspectable);
+    assert_eq!(
+        s.diagnostics
+            .iter()
+            .filter(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+            .count(),
+        1
+    );
+    assert!(!record_preview_compatible(&s, frame));
+    let tree = crate::audio::expanded_unit(&s, id);
+    assert!(tree.tree.find_by_path("sbr_info.bs_pvc_mode").is_some());
+    let err = UsacDecoder::default().decode_audio(&s, id).unwrap_err();
+    let DecodeError::UnsupportedTrack(failure) = err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(
+        find_source::<SynthesisLimit>(&failure),
+        Some(&SynthesisLimit::Unsupported {
+            bit: 21,
+            tool: UnsupportedTool::Pvc
+        })
+    );
+}
+
+#[test]
 fn unsupported_synthesis_does_not_block_tcx_or_sbr_syntax() {
     use crate::audio::expanded_unit;
 

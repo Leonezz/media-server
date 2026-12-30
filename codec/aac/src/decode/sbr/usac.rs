@@ -1,0 +1,176 @@
+//! USAC already has a complete, typed parse for both inspection and
+//! synthesis. Reconstruct levels here without consuming a second bitstream.
+//! ISO/IEC 23003-3:2020 §§7.5–7.6, conventional 2:1 transposition.
+use super::{
+    Channel, ChannelMode, Grid, Output, Packet, SbrHeaderSource, Settings, Synthesis, qmf,
+    scale::{Coding, PredictionError},
+};
+use crate::{
+    decode::usac::DecodeError,
+    mpeg4_configuration::usac_specific_config::UsacConfig,
+    sbr::ScaleKind,
+    usac_frame::{
+        EnvelopeData, FrameElement, HeaderSource, SbrChannels, SbrGrid, SbrPrefix, SbrScaleFactors,
+        SbrUpdate, UsacFrame,
+    },
+};
+
+pub(in crate::decode) fn render_usac(
+    config: &UsacConfig,
+    frame: &UsacFrame,
+    previous: &[Channel],
+    core: &[f32],
+    evidence: bool,
+) -> Result<Output, DecodeError> {
+    let channels = config.core_channels();
+    let mut packets = Vec::with_capacity(channels);
+    for element in &frame.elements {
+        let FrameElement::Channel { sbr, .. } = element else {
+            continue;
+        };
+        let prefix = sbr.as_deref().ok_or(DecodeError::Layout)?;
+        append_element(prefix, config.frequency().hz(), previous, &mut packets)?;
+    }
+    if packets.len() != channels {
+        return Err(DecodeError::Layout);
+    }
+    Synthesis {
+        channels,
+        bank: qmf::Bank::Standard,
+        double: true,
+        mode: ChannelMode::Elements,
+        // Only the LD grid uses a startup frame index.
+        frame_index: 0,
+    }
+    .render(previous, packets, core, evidence)
+    .map_err(|super::NonFinite(channel)| DecodeError::NonFinite { channel })
+}
+
+fn append_element(
+    prefix: &SbrPrefix,
+    rate: u32,
+    previous: &[Channel],
+    packets: &mut Vec<Packet>,
+) -> Result<(), DecodeError> {
+    let bit = prefix.bits.start;
+    let missing = || DecodeError::MissingHistory { bit };
+    let info = prefix.update.parameters().ok_or_else(missing)?.info;
+    let header = prefix.effective_header().ok_or_else(missing)?;
+    let source = match prefix.update {
+        SbrUpdate::Both {
+            header: HeaderSource::Configured,
+            ..
+        } => SbrHeaderSource::Configuration,
+        SbrUpdate::Both {
+            header: HeaderSource::InBand(_),
+            ..
+        } => SbrHeaderSource::InBand,
+        SbrUpdate::Reuse(_) | SbrUpdate::Info { .. } => SbrHeaderSource::PreviousFrame,
+    };
+    let settings = Settings {
+        bands: header.band_parameters(info),
+        coarse: info.bs_amp_res,
+        extra2: header.extra2,
+    };
+    let data = prefix.spectrum().ok_or_else(missing)?;
+    let bands = data
+        .frequencies
+        .as_ref()
+        .clone()
+        .synthesis_bands(rate, header.extra2)
+        .ok_or(DecodeError::SbrPatches { bit })?;
+    let payload = &data.payload;
+    let coupled = matches!(prefix.channels, SbrChannels::Coupled(_));
+    let first = packets.len();
+    for (side, envelopes) in payload.envelopes.iter().enumerate() {
+        // The balance channel shares timing and inverse filtering, but
+        // retains its own differential predictors and sinusoidal flags.
+        let grid_index = if coupled { 0 } else { side };
+        let (SbrGrid::Envelope(raw), EnvelopeData::Bands(rows)) =
+            (&data.timing.grids[grid_index], envelopes)
+        else {
+            return Err(DecodeError::Layout);
+        };
+        let index = packets.len();
+        let mut packet = Packet::new(
+            u8::try_from(index).map_err(|_| DecodeError::Layout)?,
+            prefix.bits.clone(),
+            source,
+            coupled,
+            settings,
+            bands.clone(),
+            Grid::from_envelope(raw, settings.coarse),
+        );
+        packet
+            .invf
+            .clone_from(&data.inverse_filtering[grid_index].bs_invf_mode);
+        packet.harmonics = payload.sinusoids[side].as_ref().map_or_else(
+            || vec![false; data.frequencies.grid(true).len() - 1],
+            |s| s.harmonics.bs_add_harmonic.clone(),
+        );
+        let prior = previous.get(index).and_then(|ch| ch.last.as_ref());
+        let coding = |kind| Coding::new(packet.grid.coarse, coupled && side != 0, kind);
+        packet.levels = reconstruct(
+            coding(ScaleKind::Envelope),
+            &packet,
+            prior,
+            rows.iter().map(|e| &e.levels),
+        )?;
+        packet.floors = reconstruct(
+            coding(ScaleKind::Noise),
+            &packet,
+            prior,
+            payload.noise[side].iter(),
+        )?;
+        packets.push(packet);
+    }
+    Packet::dequantize_element(&mut packets[first..]);
+    Ok(())
+}
+
+fn reconstruct<'a>(
+    coding: Coding,
+    packet: &Packet,
+    previous: Option<&Packet>,
+    input: impl ExactSizeIterator<Item = &'a SbrScaleFactors>,
+) -> Result<Vec<Vec<i16>>, DecodeError> {
+    let bit = packet.bits.start;
+    let channel = packet.channel;
+    let mut rows = Vec::with_capacity(input.len());
+    for (row, levels) in input.enumerate() {
+        let edges = coding.borders(packet, row);
+        let mut values = Vec::with_capacity(edges.len() - 1);
+        let symbols = levels
+            .start
+            .map(|v| i16::from(v.value()))
+            .into_iter()
+            .chain(levels.bs_codeword.iter().copied());
+        for (band, symbol) in symbols.enumerate() {
+            let base = if levels.start.is_some() {
+                values.last().copied().unwrap_or(0)
+            } else {
+                coding
+                    .predict(packet, previous, &rows, edges[band])
+                    .map_err(|err| match err {
+                        PredictionError::Missing => DecodeError::MissingHistory { bit },
+                        PredictionError::OutsideGrid(edge) => {
+                            DecodeError::SbrPrediction { bit, channel, edge }
+                        }
+                    })?
+            };
+            let value = coding
+                .resolve(base, symbol)
+                .map_err(|value| DecodeError::SbrScale {
+                    bit,
+                    channel,
+                    row,
+                    band,
+                    value,
+                    kind: coding.kind(),
+                })?;
+            values.push(value);
+        }
+        rows.push(values);
+    }
+    Ok(rows)
+}

@@ -12,12 +12,10 @@ pub(super) struct Coding {
     pub(super) syntax: BandCoding,
     multiplier: i16,
     max: i16,
-    pub(super) noise: bool,
 }
 
 impl Coding {
     pub(super) fn new(coarse: bool, balance: bool, kind: ScaleKind) -> Self {
-        let noise = kind == ScaleKind::Noise;
         Self {
             syntax: BandCoding::new(kind, balance, coarse),
             multiplier: if balance { 2 } else { 1 },
@@ -27,13 +25,21 @@ impl Coding {
                 ScaleKind::Envelope if coarse => 63,
                 ScaleKind::Envelope => 127,
             },
-            noise,
+        }
+    }
+
+    pub(super) fn kind(&self) -> ScaleKind {
+        match self.syntax {
+            BandCoding::EnvelopeLevel { .. } | BandCoding::EnvelopeBalance { .. } => {
+                ScaleKind::Envelope
+            }
+            BandCoding::NoiseLevel | BandCoding::NoiseBalance => ScaleKind::Noise,
         }
     }
 
     pub(super) fn borders<'a>(&self, packet: &'a Packet, index: usize) -> &'a [u8] {
         let frequencies = packet.bands.frequencies();
-        if self.noise {
+        if self.kind() == ScaleKind::Noise {
             frequencies.noise_borders()
         } else {
             frequencies.grid(packet.grid.high[index])
@@ -51,7 +57,7 @@ impl Coding {
     ) -> Result<i16, PredictionError> {
         let (packet, prior) = if rows.is_empty() {
             let packet = previous.ok_or(PredictionError::Missing)?;
-            let prior = if self.noise {
+            let prior = if self.kind() == ScaleKind::Noise {
                 &packet.floors
             } else {
                 &packet.levels

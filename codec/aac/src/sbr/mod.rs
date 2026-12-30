@@ -4,10 +4,10 @@ mod books;
 mod coding;
 mod grid;
 
-pub(crate) use coding::{BandCoding, ScaleKind, scale_order};
+pub(crate) use coding::{BandCoding, scale_order};
 pub use coding::{
     EnvelopeBalance, EnvelopeLevel, Harmonics, NoiseBalance, NoiseLevel,
-    ScaleFactors as SbrScaleFactors, Start as SbrStart,
+    ScaleFactors as SbrScaleFactors, ScaleKind, Start as SbrStart,
 };
 
 pub use grid::{EnvelopeGrid, FrameClass};
