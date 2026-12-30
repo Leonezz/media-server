@@ -34,6 +34,9 @@ pub(in crate::decode) struct Critical {
 impl Critical {
     pub(in crate::decode) fn new(kx: usize, bank: Bank) -> Self {
         let m = 4 * ((kx + 4) / 8 + 1);
+        // Table 120 selects the nominal start. Keep the entire synthesis
+        // window inside the 16/24 actual analysis bands at higher ratios,
+        // as in the QMF transposers in FDK AAC and libxaac.
         let start = START[kx].min(bank.analysis_bands() - m);
         let rotation = (start..start + m)
             .map(|k| {
