@@ -169,6 +169,12 @@ struct SbrContext<'a> {
 }
 
 impl SbrPrefix {
+    /// HBE reserves one frame of lookahead even on a conventional AU.
+    #[cfg(feature = "decode")]
+    pub(crate) fn delays_core(&self) -> bool {
+        self.slot.config().harmonic_sbr
+    }
+
     pub(super) fn history(&self) -> SbrHistory {
         let spectral = self.spectrum();
         let grid = self.timing().and_then(|t| {

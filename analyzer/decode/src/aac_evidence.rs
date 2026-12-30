@@ -55,6 +55,16 @@ pub(super) fn append_windows(
 
 // An earlier block may belong to this very same packet (multi-block
 // ADTS or USAC pre-roll). Apply the owning sample's offset only once.
+pub(super) fn input_origins(
+    access: &Access<'_>,
+    input: WindowInput,
+) -> Result<Vec<AudioOrigin>, AudioIssue> {
+    access
+        .prior(input.inputs_back)?
+        .ok_or(AudioIssue::InvalidUnit)?
+        .origins(input.bits)
+}
+
 fn window_term(
     access: &Access<'_>,
     values: &[f32],
@@ -62,10 +72,7 @@ fn window_term(
 ) -> Result<AudioTerm<AudioWindowValues>, AudioIssue> {
     let mut sources = Vec::new();
     for input in inputs {
-        let owner = access
-            .prior(input.inputs_back)?
-            .ok_or(AudioIssue::InvalidUnit)?;
-        sources.extend(owner.origins(input.bits)?);
+        sources.extend(input_origins(access, input)?);
     }
     Ok(AudioTerm {
         value: AudioWindowValues::F32(values.into()),
@@ -287,11 +294,11 @@ impl QmfFrame<'_> {
         Ok(())
     }
 
-    pub(super) fn append_pcm(
+    pub(super) fn append_pcm<Input: Clone>(
         &self,
         regions: &mut Vec<AudioRegion>,
-        inputs: &[Vec<Range<usize>>],
-        origins: impl Fn(Range<usize>) -> Result<Vec<AudioOrigin>, AudioIssue>,
+        inputs: &[Vec<Input>],
+        origins: impl Fn(Input) -> Result<Vec<AudioOrigin>, AudioIssue>,
     ) -> Result<(), AudioIssue> {
         let layout = self.layout;
         let n = self.pcm.len() / layout.len();
@@ -301,8 +308,8 @@ impl QmfFrame<'_> {
         for i in 0..layout.len() {
             let channel = if expanded { 0 } else { i };
             let mut sources = Vec::new();
-            for bits in inputs.get(channel).ok_or(AudioIssue::Configuration)? {
-                sources.extend(origins(bits.clone())?);
+            for input in inputs.get(channel).ok_or(AudioIssue::Configuration)? {
+                sources.extend(origins(input.clone())?);
             }
             regions.push(AudioRegion {
                 sample_codes: None,

@@ -1,10 +1,13 @@
 //! Selected-sample evidence. Clock edits and speaker order stay with the
 //! playback layer. Each region covers one output of its coded element.
 use analyzer_playback::{AudioChannels, AudioProbe, AudioRegion, AudioSynthesis, ChannelLayout};
-use codec_aac::decode::usac::{DecodedFrame, Windowing};
+use codec_aac::decode::{
+    WindowInput,
+    usac::{CoreInput, DecodedFrame, Windowing},
+};
 
 use crate::{
-    aac_evidence::{QmfFrame, append_windows, plot},
+    aac_evidence::{QmfFrame, append_windows, input_origins, plot},
     audio::Access,
     errors::AudioIssue,
 };
@@ -30,6 +33,7 @@ pub(super) fn build(
     let mut regions = Vec::with_capacity(channels.len());
     let mut windows = Vec::with_capacity(channels.len());
     for (channel, ch) in channels.into_iter().enumerate() {
+        let mut timing = None;
         if extended {
             // The post-QMF output is not a pointwise sum of core windows.
             // Keep core plots and attribute the PCM to both coded elements.
@@ -37,8 +41,29 @@ pub(super) fn build(
             if usize::from(packet.channel) != channel {
                 return Err(AudioIssue::InvalidUnit);
             }
-            inputs.push(vec![ch.bits.clone(), packet.bits.clone()]);
+            let current = |bits| WindowInput {
+                inputs_back: 0,
+                bits,
+            };
+            let mut sources = Vec::with_capacity(2);
+            match ch.core_input {
+                CoreInput::Current => sources.push(current(ch.bits.clone())),
+                CoreInput::StartupSilence => timing = Some("Startup silence"),
+                CoreInput::Delayed(input) => {
+                    timing = Some(if input.inputs_back == 0 {
+                        "Embedded pre-roll"
+                    } else {
+                        "Previous access unit"
+                    });
+                    sources.push(input);
+                }
+            }
+            sources.push(current(packet.bits.clone()));
+            inputs.push(sources);
         } else {
+            if ch.core_input != CoreInput::Current {
+                return Err(AudioIssue::InvalidUnit);
+            }
             append_windows(
                 &mut windows,
                 access,
@@ -74,6 +99,10 @@ pub(super) fn build(
             ("Maximum SFB", ch.info.max_sfb.to_string()),
             ("Global gain", ch.global_gain.to_string()),
         ];
+        if let Some(input) = timing {
+            fields.push(("QMF input", input.into()));
+            fields.push(("Current core", "Held for the next frame".into()));
+        }
         if ch.windowing == Windowing::StopStart {
             fields.push(("Effective window", "StopStart".into()));
         }
@@ -98,13 +127,13 @@ pub(super) fn build(
         };
         let origins = |bits| access.origins(bits);
         qmf.append_sbr(&mut regions, sbr, origins, AudioChannels::Output)?;
-        qmf.append_pcm(&mut regions, &inputs, origins)?;
+        qmf.append_pcm(&mut regions, &inputs, |input| input_origins(access, input))?;
         fields.push(("Core samples", core_samples.to_string()));
         fields.push(("Output samples", n.to_string()));
         fields.push(("Sampling rate", format!("{rate} Hz")));
         AudioSynthesis {
             transform: "Inverse MDCT, overlap-add, spectral band replication and QMF synthesis",
-            history: "The core overlap, SBR predictors and QMF filter state can span earlier inputs or embedded pre-roll. Output ranges identify current coded elements.",
+            history: "The core overlap, SBR predictors and QMF filter state can span earlier inputs or embedded pre-roll. Output ranges identify the current extension and the core block supplied to the filterbank, if present.",
         }
     } else {
         AudioSynthesis {

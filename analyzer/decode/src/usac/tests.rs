@@ -357,37 +357,162 @@ fn sbr_replay_maps_full_rate_samples_without_half_rate_window_ownership() {
     );
 }
 
+const DELAYED_ASC: &[u8] = &[0xf9, 0x46, 0x23, 0x61, 0x1c, 0xc0, 0x08, 0xb2, 0];
+const DELAYED_START: &[u8] = &[
+    0x8a, 0x40, 0x08, 0x24, 0xf1, 0xb6, 0x83, 0, 0, 0xc8, 0xe8, 0x02, 0xec, 0xa4, 0, 0x80,
+];
+
 #[test]
-fn active_pvc_reports_a_sample_limit_and_keeps_the_selected_syntax() {
-    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x3b, 0x60];
-    let sample = &[0x80, 0, 0x04, 0x13, 0x6e, 0x70, 0x02, 0x43, 0x76, 0xb8][..];
-    let s = file(&[(asc, &[sample])]);
-    let id = FrameId(1);
-    let frame = s.frame(id).unwrap();
-    assert!(!frame.is_corrupted, "{:?}", s.diagnostics);
-    let caps = s.track_capabilities(TrackId(0)).unwrap();
-    assert!(!caps.preview_compatible && caps.syntax_inspectable);
-    assert_eq!(
-        s.diagnostics
-            .iter()
-            .filter(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
-            .count(),
-        1
-    );
-    assert!(!record_preview_compatible(&s, frame));
-    let tree = crate::audio::expanded_unit(&s, id);
-    assert!(tree.tree.find_by_path("sbr_info.bs_pvc_mode").is_some());
-    let err = UsacDecoder::default().decode_audio(&s, id).unwrap_err();
-    let DecodeError::UnsupportedTrack(failure) = err else {
-        panic!("{err:?}")
+fn delayed_analysis_maps_the_held_core_and_current_extension_to_their_owners() {
+    let asc = DELAYED_ASC;
+    let start = DELAYED_START;
+    let next = &[0x0a, 0x40, 0x0b, 0xe8, 0xb8, 0x87, 0, 0, 0, 0, 0, 0];
+    let ipf = &[
+        0x42, 0x60, 0x20, 0x02, 0x11, 0x48, 0x01, 0x04, 0x9e, 0x36, 0xd0, 0x60, 0, 0x19, 0x1d, 0,
+        0x5d, 0x94, 0x80, 0x10, 0x05, 0x20, 0x05, 0xf4, 0x5c, 0x43, 0x80, 0, 0, 0, 0, 0,
+    ];
+    let session = file(&[(asc, &[start, next])]);
+    let embedded = file(&[(asc, &[ipf])]);
+    let mut cursor = crate::playback().audio();
+    let first = cursor.decode_audio(&session, FrameId(1)).unwrap();
+    let first_probe = first.probe.as_ref().unwrap();
+    let timing = |probe: &analyzer_playback::AudioProbe, value: &str| {
+        let fields = &probe.regions[0].fields;
+        assert!(fields.iter().any(|(k, v)| *k == "QMF input" && v == value));
+        assert!(
+            fields
+                .iter()
+                .any(|(k, v)| *k == "Current core" && v == "Held for the next frame")
+        );
     };
-    assert_eq!(
-        find_source::<SynthesisLimit>(&failure),
-        Some(&SynthesisLimit::Unsupported {
-            bit: 21,
-            tool: UnsupportedTool::Pvc
-        })
-    );
+    timing(first_probe, "Startup silence");
+    let first_output = first_probe.regions.last().unwrap();
+    assert_eq!(first_output.sources.len(), 1);
+    let base =
+        |s: &AnalysisSession, id| (s.frame(FrameId(id)).unwrap().payload_range.start * 8) as u64;
+    let a = base(&session, 1);
+    assert_eq!(first_output.sources[0].bits, a + 48..a + 121);
+    assert!(first_probe.windows.is_empty());
+    let primed = cursor.decode_audio(&embedded, FrameId(1)).unwrap();
+    let b = base(&embedded, 1);
+    let data = primed.probe.as_ref().unwrap();
+    timing(data, "Embedded pre-roll");
+    let [child, extension] = data.regions.last().unwrap().sources.as_slice() else {
+        panic!()
+    };
+    assert_eq!(child.frame_id, FrameId(1));
+    assert_eq!(child.bits, b + 37..b + 83);
+    assert_eq!(extension.bits, b + 200..b + 254);
+    assert_eq!(data.regions[0].sources[0].bits, b + 163..b + 200);
+    for purpose in [AudioPurpose::Pcm, AudioPurpose::Verify] {
+        let mut run = UsacDecoder::default();
+        let plain = run
+            .decode_request(&session, FrameId(1), purpose, &mut || false)
+            .unwrap();
+        assert!(plain.probe.is_none());
+        assert_eq!(plain.samples, first.samples);
+        let second = run.decode_audio(&session, FrameId(2)).unwrap();
+        assert_eq!(second.samples, primed.samples);
+        let c = base(&session, 2);
+        let measured = second.probe.as_ref().unwrap();
+        timing(measured, "Previous access unit");
+        let output = measured.regions.last().unwrap();
+        let [previous, current] = output.sources.as_slice() else {
+            panic!()
+        };
+        assert_eq!(previous.frame_id, FrameId(1));
+        assert_eq!(previous.bits, a + 2..a + 48);
+        assert_eq!(current.frame_id, FrameId(2));
+        assert_eq!(current.bits, c + 39..c + 93);
+        assert_eq!(output.series[0].values, second.samples);
+        assert_eq!(measured.regions[0].sources[0].bits, c + 2..c + 39);
+    }
+}
+
+#[test]
+fn replay_recovers_the_delayed_core_from_the_last_embedded_unit() {
+    let harmonic = &[
+        0x8a, 0x40, 0x08, 0x24, 0xf1, 0xb6, 0x82, 0, 0, 0x32, 0x3a, 0, 0xbb, 0x29, 0, 0x20,
+    ];
+    // Two embedded copies of DELAYED_START followed by an independent core.
+    let entry = &[
+        0xc4, 0xa0, 0x40, 0x02, 0x11, 0x48, 0x01, 0x04, 0x9e, 0x36, 0xd0, 0x60, 0, 0x19, 0x1d, 0,
+        0x5d, 0x94, 0x80, 0x10, 0, 0x02, 0x11, 0x48, 0x01, 0x04, 0x9e, 0x36, 0xd0, 0x60, 0, 0x19,
+        0x1d, 0, 0x5d, 0x94, 0x80, 0x10, 0x05, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x41, 0x80, 0, 0x64,
+        0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    let session = file(&[(DELAYED_ASC, &[DELAYED_START, harmonic, entry])]);
+    let failed = session.frame(FrameId(2)).unwrap();
+    assert!(!failed.is_corrupted && !record_preview_compatible(&session, failed));
+    let id = FrameId(3);
+    let frame = session.frame(id).unwrap();
+    assert!(record_preview_compatible(&session, frame));
+    assert!(session.mp4_usac_pre_roll(id));
+    let mut run = UsacDecoder::default();
+    run.decode_audio(&session, FrameId(1)).unwrap();
+    let recovered = run.decode_audio(&session, id).unwrap();
+    let cold = UsacDecoder::default().decode_audio(&session, id).unwrap();
+    assert_eq!(recovered.samples, cold.samples);
+    // FDK AAC 2.0.3 with both pre-roll units present.
+    assert!((cold.samples[1477] * 32768. - 1097.).abs() < 1.2);
+    let probe = recovered.probe.unwrap();
+    let [previous, current] = probe.regions.last().unwrap().sources.as_slice() else {
+        panic!()
+    };
+    let base = (frame.payload_range.start * 8) as u64;
+    assert_eq!(previous.frame_id, id);
+    assert_eq!(previous.bits, base + 181..base + 227);
+    assert_eq!(current.frame_id, id);
+    assert_eq!(current.bits, base + 353..base + 426);
+    assert_eq!(probe.regions[0].sources[0].bits, base + 307..base + 353);
+}
+
+#[test]
+fn active_sbr_tools_report_a_sample_limit_and_keep_the_selected_syntax() {
+    for (asc, sample, path, bit, tool) in [
+        (
+            [0xf9, 0x46, 0x23, 0x61, 0, 0x3b, 0x60].as_slice(),
+            [0x80, 0, 0x04, 0x13, 0x6e, 0x70, 0x02, 0x43, 0x76, 0xb8].as_slice(),
+            "sbr_info.bs_pvc_mode",
+            21,
+            UnsupportedTool::Pvc,
+        ),
+        (
+            &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20],
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0,
+                0x40,
+            ],
+            "patching[0].sbr_patching_mode",
+            47,
+            UnsupportedTool::HarmonicSbr,
+        ),
+    ] {
+        let s = file(&[(asc, &[sample])]);
+        let id = FrameId(1);
+        let frame = s.frame(id).unwrap();
+        assert!(!frame.is_corrupted, "{:?}", s.diagnostics);
+        let caps = s.track_capabilities(TrackId(0)).unwrap();
+        assert!(!caps.preview_compatible && caps.syntax_inspectable);
+        assert_eq!(
+            s.diagnostics
+                .iter()
+                .filter(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+                .count(),
+            1
+        );
+        assert!(!record_preview_compatible(&s, frame));
+        let tree = crate::audio::expanded_unit(&s, id);
+        assert!(tree.tree.find_by_path(path).is_some());
+        let err = UsacDecoder::default().decode_audio(&s, id).unwrap_err();
+        let DecodeError::UnsupportedTrack(failure) = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(
+            find_source::<SynthesisLimit>(&failure),
+            Some(&SynthesisLimit::Unsupported { bit, tool })
+        );
+    }
 }
 
 #[test]

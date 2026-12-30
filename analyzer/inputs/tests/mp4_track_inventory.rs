@@ -2981,12 +2981,16 @@ fn usac_sbr_payload_keeps_sample_offsets_and_isolates_a_bad_pvc_mode() {
     assert!(!caps.preview_compatible && caps.syntax_inspectable);
     assert!(
         matches!(&caps.reason, Some(TrackCapabilityReason::PreviewLimit(limit))
-        if limit.kind().as_str() == "unsupported_usac_configuration")
+        if limit.kind().as_str() == "unsupported_usac_sample")
     );
-    assert!(
-        !s.diagnostics
+    // PVC is selected by the good sample. The malformed mode stays a
+    // syntax failure and does not generate another unsupported-tool event.
+    assert_eq!(
+        s.diagnostics
             .iter()
-            .any(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+            .filter(|d| d.code == "MP4_UNSUPPORTED_USAC_SAMPLE")
+            .count(),
+        1
     );
     let ids = s.track_frames(TrackId(0));
     let damaged = s.frame(ids[1]).unwrap();

@@ -374,12 +374,148 @@ fn only_active_pvc_or_inter_tes_block_the_conventional_path() {
     }
 }
 
+const HBE: &[u8] = &[0x1b, 0x08, 0x04, 0x59, 0];
+const HELD: &[u8] = &[
+    0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x06, 0, 0x01, 0x91, 0xd0, 0x05, 0xd9, 0x48, 0x01,
+];
+const FOLLOW: &[u8] = &[0x14, 0x80, 0x17, 0xd1, 0x71, 0x0e, 0, 0, 0, 0, 0, 0];
+
+#[test]
+fn conventional_patching_with_hbe_uses_the_previous_overlapped_core() {
+    let mut d = decoder(HBE);
+    let mut plain = decoder(HBE);
+    let first = d.decode(Bytes::from_static(HELD)).unwrap();
+    assert_eq!(first.channels[0].core_input, CoreInput::StartupSilence);
+    // The low bands start silent. Tones and noise still come from this AU.
+    check(first.pcm[1477], -6);
+    assert_eq!(first.pcm, decode(&mut plain, HELD));
+    let second = d.decode(Bytes::from_static(FOLLOW)).unwrap();
+    let CoreInput::Delayed(ref owner) = second.channels[0].core_input else {
+        panic!()
+    };
+    assert_eq!(owner.inputs_back, 1);
+    assert_eq!(owner.bits, first.channels[0].bits);
+    assert_eq!(second.sbr[0].bits, 38..92);
+    assert_eq!(second.pcm, decode(&mut plain, FOLLOW));
+    check(second.pcm[1477], -509);
+    check(second.pcm[2047], 169);
+    // Independence resets arithmetic coding, not the filterbank delay.
+    check(decode(&mut d, HELD)[1023], 1701);
+    check(decode(&mut d, FOLLOW)[1477], -626);
+    d.reset();
+    assert_eq!(decode(&mut d, HELD), first.pcm);
+}
+
+#[test]
+fn only_the_element_declaring_harmonic_sbr_delays_its_core() {
+    // The SCE declares HBE. Its neighbouring CPE uses ordinary SBR.
+    let mut group = decoder(&[0x1b, 0x18, 0x84, 0x59, 0x10, 0x2c, 0x80]);
+    let mut mono = decoder(HBE);
+    let mut stereo = decoder(&[0x1b, 0x10, 0x20, 0x59, 0]);
+    let packet = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x06, 0, 0x01, 0x91, 0xd0, 0x05, 0xd9, 0x48, 0x01, 0,
+        0, 0, 0, 0, 0x03, 0, 0x02, 0, 0, 0x14, 0x0c, 0, 0x61, 0x80, 0, 0xc0, 0, 0,
+    ];
+    let pair = &[
+        0x80, 0, 0, 0, 0, 0x01, 0x80, 0x01, 0, 0, 0x0a, 0x06, 0, 0x30, 0xc0, 0, 0x60, 0, 0,
+    ];
+    for index in 0..2 {
+        let output = group.decode(Bytes::from_static(packet)).unwrap();
+        let single = mono.decode(Bytes::from_static(HELD)).unwrap();
+        let channels = decode(&mut stereo, pair);
+        assert_eq!(output.channels.len(), 3);
+        assert_eq!(output.channels[0].core_input, single.channels[0].core_input);
+        assert!(
+            output.channels[1..]
+                .iter()
+                .all(|ch| ch.core_input == CoreInput::Current)
+        );
+        assert_eq!(output.pcm.len(), 2048 * 3);
+        for (i, frame) in output.pcm.as_chunks::<3>().0.iter().enumerate() {
+            assert_eq!(frame[0], single.pcm[i], "AU {index}, sample {i}");
+            assert_eq!(&frame[1..], &channels[2 * i..2 * i + 2]);
+        }
+    }
+}
+
+#[test]
+fn failed_extension_cannot_replace_the_held_input() {
+    let mut d = decoder(HBE);
+    let mut reference = decoder(HBE);
+    assert_eq!(decode(&mut d, HELD), decode(&mut reference, HELD));
+    let harmonic = Bytes::from_static(&[0x14, 0x80, 0x17, 0xd1, 0x70, 0x03, 0x80, 0, 0, 0, 0, 0]);
+    assert!(matches!(
+        d.decode_pcm(harmonic),
+        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
+            bit: 38,
+            tool: UnsupportedTool::HarmonicSbr
+        }))
+    ));
+    let bad_scale = Bytes::from_static(&[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x06, 0, 0x0f, 0xf1, 0xd0, 0x05, 0xd9, 0x48, 0x01,
+    ]);
+    assert!(matches!(
+        d.decode(bad_scale),
+        Err(DecodeError::SbrScale { bit: 47, .. })
+    ));
+    assert_eq!(decode(&mut d, FOLLOW), decode(&mut reference, FOLLOW));
+}
+
+#[test]
+fn both_patching_choices_in_a_pair_must_be_conventional() {
+    let pair = &[0x1b, 0x10, 0x24, 0x59, 0];
+    for packet in [
+        [
+            0x80, 0, 0, 0, 0, 0x01, 0x80, 0, 0x29, 0, 0x01, 0xa1, 0x2d, 0, 0x76, 0x41, 0, 0x20,
+            0x20, 0,
+        ]
+        .as_slice(), // coupled
+        &[
+            0x80, 0, 0, 0, 0, 0x01, 0x40, 0, 0, 0, 0x80, 0, 0x03, 0, 0, 0x28, 0x30, 0x60, 0, 0x30,
+            0, 0,
+        ], // right
+        &[
+            0x80, 0, 0, 0, 0, 0x01, 0x08, 0, 0, 0, 0x80, 0, 0x03, 0, 0, 0x28, 0x30, 0x60, 0, 0x30,
+            0, 0,
+        ], // left
+    ] {
+        let mut d = decoder(pair);
+        let error = d.decode_pcm(Bytes::copy_from_slice(packet)).unwrap_err();
+        assert!(matches!(
+            error,
+            DecodeError::Limit(SynthesisLimit::Unsupported {
+                bit: 41,
+                tool: UnsupportedTool::HarmonicSbr
+            })
+        ));
+        assert!(error.diagnostic().is_some());
+        assert!(d.history.is_none());
+    }
+    let coupled = decode(
+        &mut decoder(pair),
+        &[
+            0x80, 0, 0, 0, 0, 0x01, 0xc0, 0, 0xa4, 0, 0x06, 0x84, 0xb4, 0x01, 0xd9, 0x04, 0, 0x80,
+            0x80, 0,
+        ],
+    );
+    check(coupled[577], 47);
+    check(coupled[1796], -283);
+    let separate = decode(
+        &mut decoder(pair),
+        &[
+            0x80, 0, 0, 0, 0, 0x01, 0x60, 0, 0, 0x02, 0, 0, 0x0c, 0, 0, 0xa0, 0xc1, 0x80, 0, 0xc0,
+            0, 0,
+        ],
+    );
+    check(separate[577], 13);
+    check(separate[1796], 56);
+}
+
 #[test]
 fn configuration_gates_reject_unavailable_filterbanks_before_decoding() {
     for (config, expected) in [
-        (&[0x1b, 8, 4, 0x59, 0][..], SynthesisLimit::HarmonicSbr),
         (
-            &[0x1c, 8, 0, 0x59, 0],
+            &[0x1c, 8, 0, 0x59, 0][..],
             SynthesisLimit::Sbr(FrameLength::Sbr4To1),
         ),
         (
