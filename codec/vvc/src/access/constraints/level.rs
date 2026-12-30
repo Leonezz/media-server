@@ -1,7 +1,13 @@
 //! H.266 V4 Annex A.1 and A.4. Apply level limits to a referenced
 //! parameter set, not to a spare SPS/PPS or a borrowed SPS's PTL.
 use super::{MAX_TEMPORAL_ID, ProfileMode, VvcPictureParameters, VvcSequenceHeader};
-use crate::access::pps::{MAX_SLICES, MAX_TILE_COLS, MAX_TILES};
+use crate::{
+    VvcCodecError, VvcCodecResult, VvcNaluHeader,
+    access::{
+        VvcDpbParameters, VvcVideoParameters, layers,
+        pps::{MAX_SLICES, MAX_TILE_COLS, MAX_TILES},
+    },
+};
 use codec_h26x::VvcLevelIdc;
 
 const LEVEL_4_SAMPLES: u32 = 2_228_224;
@@ -53,7 +59,7 @@ impl Limits {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Issue {
     Tier,
     Area,
@@ -63,6 +69,7 @@ enum Issue {
     Tiles,
     Width,
     Slices,
+    Partition,
     Dpb,
 }
 
@@ -77,13 +84,14 @@ impl Issue {
             Self::Tiles => "NumTilesInPic exceeds MaxTilesPerAu",
             Self::Width => "tile column width exceeds level limit",
             Self::Slices => "rectangular slice count exceeds MaxSlicesPerAu",
+            Self::Partition => "picture partition exceeds VPS OLS level limits",
             Self::Dpb => "DPB capacity exceeds MaxDpbSize",
         }
     }
 }
 
 #[derive(Default)]
-struct Partition {
+pub(super) struct Partition {
     subpictures: usize,
     columns: u32,
     tiles: u32,
@@ -92,7 +100,7 @@ struct Partition {
 }
 
 impl Partition {
-    fn bound(s: &VvcSequenceHeader, pps: Option<&VvcPictureParameters>) -> Self {
+    pub(super) fn bound(s: &VvcSequenceHeader, pps: Option<&VvcPictureParameters>) -> Self {
         // §§7.4.3.4–5. The physical splitter knows the SPS, but the
         // tile grid and slice layout need a complete PPS binding.
         let mut result = Self {
@@ -122,6 +130,10 @@ impl Partition {
         result
     }
 
+    pub(super) fn minimum(&self) -> Option<VvcLevelIdc> {
+        minimum(|limits| self.check(limits).is_none())
+    }
+
     fn check(&self, limits: Limits) -> Option<Issue> {
         // §A.4.1 e) limits the full CTU width including padding.
         // floor(0.5 * sqrt(8m)) = floor(sqrt(2m)).
@@ -142,6 +154,60 @@ impl Partition {
     }
 }
 
+// Reduce monotonic geometry and partition bounds to a single byte.
+// None also meets level 1. Levels with identical limits need one test.
+fn minimum(accepts: impl Fn(Limits) -> bool) -> Option<VvcLevelIdc> {
+    use VvcLevelIdc::*;
+    [L1, L2, L2_1, L3, L3_1, L4, L5, L6, L6_3, L15_5]
+        .into_iter()
+        .find(|&level| Limits::for_level(level).is_none_or(&accepts))
+        .filter(|&level| level != L1)
+}
+
+#[derive(Clone, Copy)]
+struct Geometry {
+    area: u64,
+    axis: u64,
+}
+impl Geometry {
+    fn new(width: u32, height: u32) -> Self {
+        let (w, h) = (u64::from(width), u64::from(height));
+        Self {
+            area: w * h,
+            axis: w.max(h),
+        }
+    }
+
+    fn check(
+        self,
+        level: VvcLevelIdc,
+        high: bool,
+        mode: ProfileMode,
+        dpb: Option<&VvcDpbParameters>,
+        partition: &Partition,
+    ) -> Option<Issue> {
+        let limits = Limits::for_level(level)?;
+        if high && level < VvcLevelIdc::L4 {
+            return Some(Issue::Tier);
+        }
+        if self.area > u64::from(limits.samples) {
+            return Some(Issue::Area);
+        }
+        if self.axis * self.axis > 8 * u64::from(limits.samples) {
+            return Some(Issue::Axis);
+        }
+        partition.check(limits).or_else(|| {
+            // §A.4.2 excludes Still Picture profiles. An omitted
+            // DPB row inherits the highest one per §7.4.5.
+            (mode != ProfileMode::Still
+                && dpb.is_some_and(|d| {
+                    d.dpb_max_dec_pic_buffering_minus1 >= limits.dpb_size(self.area)
+                }))
+            .then_some(Issue::Dpb)
+        })
+    }
+}
+
 const TIDS: usize = MAX_TEMPORAL_ID as usize + 1;
 
 #[derive(Default, PartialEq, Eq)]
@@ -153,7 +219,7 @@ pub(super) struct SingleLayer {
 }
 
 impl SingleLayer {
-    pub(super) fn bound(s: &VvcSequenceHeader, pps: Option<&VvcPictureParameters>) -> Self {
+    pub(super) fn bound(s: &VvcSequenceHeader, partition: &Partition) -> Self {
         let p = &s.prefix;
         let Some(ptl) = p.profile_tier_level.as_deref() else {
             return Self::default();
@@ -161,38 +227,25 @@ impl SingleLayer {
         let Some((_, mode)) = ptl.profile() else {
             return Self::default();
         };
-        let partition = Partition::bound(s, pps);
         let mut result = Self {
             max_tid: p.sps_max_sublayers_minus1,
             has_vps: p.sps_video_parameter_set_id != 0,
             ..Self::default()
         };
-        let width = u64::from(p.sps_pic_width_max_in_luma_samples);
-        let height = u64::from(p.sps_pic_height_max_in_luma_samples);
-        let area = width * height;
-        let axis = width.max(height);
+        let size = Geometry::new(
+            p.sps_pic_width_max_in_luma_samples,
+            p.sps_pic_height_max_in_luma_samples,
+        );
         for tid in 0..=result.max_tid {
             let check = |code: u8| {
                 let level = VvcLevelIdc::try_from(code).ok()?;
-                let limits = Limits::for_level(level)?;
-                if ptl.general_tier_flag && code < u8::from(VvcLevelIdc::L4) {
-                    return Some(Issue::Tier);
-                }
-                if area > u64::from(limits.samples) {
-                    return Some(Issue::Area);
-                }
-                if axis * axis > 8 * u64::from(limits.samples) {
-                    return Some(Issue::Axis);
-                }
-                partition.check(limits).or_else(|| {
-                    // §A.4.2 excludes Still Picture profiles. An omitted
-                    // DPB row inherits the highest one per §7.4.5.
-                    (mode != ProfileMode::Still
-                        && s.dpb_for_tid(tid).is_some_and(|d| {
-                            d.dpb_max_dec_pic_buffering_minus1 >= limits.dpb_size(area)
-                        }))
-                    .then_some(Issue::Dpb)
-                })
+                size.check(
+                    level,
+                    ptl.general_tier_flag,
+                    mode,
+                    s.dpb_for_tid(tid),
+                    partition,
+                )
             };
             let id = ptl.level_for_sublayer(tid);
             let problem = check(id);
@@ -272,4 +325,109 @@ fn table_a2_separates_tiles_slices_subpictures_and_width() {
             .check(Limits::for_level(VvcLevelIdc::L5).unwrap())
             .is_none()
     );
+}
+
+/// One census for the whole CVS. C.6 step 4 always keeps an IRAP or
+/// zero-recovery GDR, even for a layer with no ordinary sublayers.
+#[derive(Clone, Default)]
+pub(in crate::access) struct Witness {
+    ordinary: [u64; TIDS],
+    refresh: [u64; TIDS],
+}
+
+impl Witness {
+    pub(super) fn observe(&mut self, header: VvcNaluHeader, immediate: bool) -> bool {
+        let layers = if immediate {
+            &mut self.refresh
+        } else {
+            &mut self.ordinary
+        };
+        let row = &mut layers[usize::from(header.temporal_id())];
+        let bit = layers::bit(header.nuh_layer_id);
+        let fresh = *row & bit == 0;
+        *row |= bit;
+        fresh
+    }
+}
+
+/// Each OLS needs only the strictest partition seen at each retained TID.
+#[derive(Clone, Default)]
+pub(in crate::access) struct Grids([Option<VvcLevelIdc>; TIDS]);
+
+impl Grids {
+    pub(super) fn observe(&mut self, tid: u8, level: Option<VvcLevelIdc>) -> bool {
+        let slot = &mut self.0[usize::from(tid)];
+        if *slot >= level {
+            return false;
+        }
+        *slot = level;
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::access) struct VpsLevels([Option<Result<VvcLevelIdc, Issue>>; TIDS]);
+
+impl VpsLevels {
+    // §A.4.1. Only a multi-layer OLS takes its maximum picture
+    // dimensions and DPB rows from the VPS. Cache no picture grids here.
+    pub(in crate::access) fn bound(video: &VvcVideoParameters, index: usize) -> Self {
+        let ols = &video.output_layer_sets[index];
+        let Some(d) = ols.dpb else {
+            return Self::default();
+        };
+        let Some(ptl) = video.profiles.get(usize::from(ols.vps_ols_ptl_idx)) else {
+            return Self::default();
+        };
+        let p = &ptl.profile_tier_level;
+        let Some((_, mode)) = p.profile() else {
+            return Self::default();
+        };
+        let table = video
+            .dpb_parameters
+            .get(usize::from(d.vps_ols_dpb_params_idx));
+        let size = Geometry::new(d.vps_ols_dpb_pic_width, d.vps_ols_dpb_pic_height);
+        Self(std::array::from_fn(|i| {
+            if i > usize::from(ptl.vps_ptl_max_tid) {
+                return None;
+            }
+            let level = VvcLevelIdc::try_from(p.level_for_sublayer(i as u8)).ok()?;
+            let dpb =
+                table.and_then(|v| v.sublayers.get(if v.sublayers.len() == 1 { 0 } else { i }));
+            Some(
+                match size.check(level, p.general_tier_flag, mode, dpb, &Partition::default()) {
+                    None => Ok(level),
+                    Some(problem) => Err(problem),
+                },
+            )
+        }))
+    }
+
+    pub(in crate::access) fn check(
+        &self,
+        vcl: &Witness,
+        layers: u64,
+        ordinary: &[u64; TIDS],
+        grids: &Grids,
+    ) -> VvcCodecResult<()> {
+        let mut seen = 0;
+        let mut minimum = None;
+        for (i, keep) in ordinary.iter().enumerate() {
+            let retained = (vcl.ordinary[i] & keep) | (vcl.refresh[i] & layers);
+            seen |= retained;
+            minimum = minimum.max(grids.0[i]);
+            // §C.6 requires both an actual picture at tIdTarget and
+            // a retained picture from every layer at or below it.
+            if retained != 0
+                && seen == layers
+                && let Some(row) = self.0[i]
+            {
+                let level = row.map_err(|issue| VvcCodecError::picture(issue.reason()))?;
+                if minimum > Some(level) {
+                    return Err(VvcCodecError::picture(Issue::Partition.reason()));
+                }
+            }
+        }
+        Ok(())
+    }
 }

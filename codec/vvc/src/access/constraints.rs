@@ -13,7 +13,7 @@ use crate::{
 };
 use std::sync::Arc;
 pub(super) mod dci;
-mod level;
+pub(super) mod level;
 
 // One bit per enabled SPS/PPS tool, paired with its prohibiting GCI flag.
 // Keep the mapping in one place. An SPS can be borrowed by several layers
@@ -30,7 +30,7 @@ macro_rules! tools {
         // absence of GCI. Both checks use exactly the same enabled bits.
         #[allow(non_camel_case_types)]
         #[repr(u8)]
-        enum Tool { $($flag,)* $($extra,)* $($grid,)* }
+        enum Tool { $($flag,)* $($extra,)* $($grid,)* SpsMultilayer }
 
         impl Tool {
             const fn bit(self, enabled: bool) -> u64 {
@@ -38,7 +38,10 @@ macro_rules! tools {
             }
         }
 
-        const _: () = assert!(NAMES.len() <= u64::BITS as usize);
+        // The last bit records an SPS fact for profile checks, not a
+        // GCI tool. It can never be set in prohibited().
+        const _: () = assert!(NAMES.len() < u64::BITS as usize);
+        const SPS_MULTILAYER: u64 = Tool::SpsMultilayer.bit(true);
         const PALETTE: u64 = Tool::gci_no_palette_constraint_flag.bit(true);
         const RANGE_TOOLS: u64 = 0 $(| Tool::$extra.bit(true))*;
 
@@ -47,6 +50,7 @@ macro_rules! tools {
             0 $(| Tool::$flag.bit($used))*
                 $(| Tool::$extra.bit($s.range_extension.as_ref().is_some_and(|$x| $extended)))*
                 $(| Tool::$grid.bit(picture.is_some_and(|$pps| $partition)))*
+                | Tool::SpsMultilayer.bit($p.profile_tier_level.as_ref().is_some_and(|ptl| ptl.ptl_multilayer_enabled_flag))
         }
 
         fn prohibited(g: &VvcGeneralConstraints) -> u64 {
@@ -411,10 +415,11 @@ impl BoundConstraints {
             .and_then(Limits::for_profile);
         // A DCI may arrive after this SPS is first used, even in a
         // single-layer stream without a VPS or explicit SPS constraints.
+        let partition = level::Partition::bound(s, pps);
         let mut bound = Self {
             single: Constraints::default(),
-            levels: level::SingleLayer::bound(s, pps),
-            evidence: dci::Evidence::bound(s, pps),
+            levels: level::SingleLayer::bound(s, &partition),
+            evidence: dci::Evidence::bound(s, pps, partition.minimum()),
         };
         if let Some(limits) = own {
             bound.single = bound.evidence.check(&limits);

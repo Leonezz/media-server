@@ -15,7 +15,9 @@ use super::{Content, MAX_IDENTICAL, Scope, payload, rbsp};
 use crate::{
     VvcCodecError, VvcCodecResult, VvcLayerId, VvcNalUnit, VvcNaluHeader, VvcNaluType,
     access::{
-        VvcTimingContext, VvcVideoParameters, constraints::PictureLimit, inspection::TimingBindings,
+        VvcTimingContext, VvcVideoParameters,
+        constraints::{PictureLimit, level},
+        inspection::TimingBindings,
     },
     params::MAX_TEMPORAL_ID,
 };
@@ -32,6 +34,7 @@ struct Ols {
     multilayer_enabled: bool,
     picture_limit: PictureLimit,
     level: Option<u8>,
+    level_limits: level::VpsLevels,
     ordinary: SublayerMasks,
     class: u16,
     hrd_index: Option<u8>,
@@ -101,6 +104,7 @@ impl TimingOls {
                     multilayer_enabled: profile.is_none_or(|p| p.ptl_multilayer_enabled_flag),
                     picture_limit: PictureLimit::for_profile(profile),
                     level: profile.map(|p| p.general_level_idc),
+                    level_limits: level::VpsLevels::bound(video, index),
                     ordinary,
                     class,
                     hrd_index: ols.vps_ols_timing_hrd_idx,
@@ -175,6 +179,20 @@ impl TimingOls {
             .as_ref()?
             .get(usize::from(index))
             .map(|o| o.layers)
+    }
+
+    pub(in crate::access) fn check_levels(
+        &self,
+        index: usize,
+        vcl: &level::Witness,
+        grids: &level::Grids,
+    ) -> VvcCodecResult<()> {
+        if let Some(entries) = &self.entries {
+            let ols = &entries[index];
+            ols.level_limits
+                .check(vcl, ols.layers, &ols.ordinary, grids)?;
+        }
+        Ok(())
     }
 
     /// The inferred single-layer OLS gets its PTL from the active SPS.

@@ -1,7 +1,7 @@
 //! H.266 §§7.4.3.1, 7.4.4.1–2. Each actual OLS in each CVS must
 //! satisfy one whole DCI PTL. Neither intersect the alternatives nor
 //! choose a new alternative for each picture.
-use super::{Constraints, Limits, NAMES, PictureLimit, TimingOls, enabled};
+use super::{Constraints, Limits, NAMES, PictureLimit, TimingOls, enabled, level};
 use crate::access::{MAX_OLS_INDEX, config::ProfileUpdates};
 use crate::params::SPS_VPS_ID_BITS;
 use crate::{
@@ -54,7 +54,7 @@ pub(in crate::access) struct Evidence {
     chroma: u8,
     ctu: u8,
     fields: bool,
-    sps_multilayer: bool,
+    partition: Option<codec_h26x::VvcLevelIdc>,
     multilayer: bool,
     dependent: bool,
     mixed: bool,
@@ -70,6 +70,7 @@ impl Evidence {
     pub(super) fn bound(
         s: &super::VvcSequenceHeader,
         pps: Option<&super::VvcPictureParameters>,
+        partition: Option<codec_h26x::VvcLevelIdc>,
     ) -> Self {
         let p = &s.prefix;
         Self {
@@ -78,10 +79,7 @@ impl Evidence {
             chroma: p.sps_chroma_format_idc as u8,
             ctu: p.sps_log2_ctu_size_minus5,
             fields: s.sps_field_seq_flag,
-            sps_multilayer: p
-                .profile_tier_level
-                .as_ref()
-                .is_some_and(|ptl| ptl.ptl_multilayer_enabled_flag),
+            partition,
             ..Self::default()
         }
     }
@@ -96,7 +94,7 @@ impl Evidence {
         } else if self.enabled & limits.prohibited != 0 {
             let conflicts = self.enabled & limits.prohibited;
             Some(NAMES[conflicts.trailing_zeros() as usize])
-        } else if limits.single_layer_sps && self.sps_multilayer {
+        } else if limits.single_layer_sps && self.enabled & super::SPS_MULTILAYER != 0 {
             Some("profile excludes ptl_multilayer_enabled_flag in referenced SPS")
         } else if self.depth_minus8 + limits.profile_depth > 8 {
             Some("sps_bitdepth_minus8 exceeds profile limit")
@@ -145,7 +143,7 @@ impl Evidence {
             chroma: self.chroma.max(other.chroma),
             ctu: self.ctu.max(other.ctu),
             fields: self.fields || other.fields,
-            sps_multilayer: self.sps_multilayer || other.sps_multilayer,
+            partition: self.partition.max(other.partition),
             multilayer: self.multilayer || other.multilayer,
             dependent: self.dependent || other.dependent,
             mixed: self.mixed || other.mixed,
@@ -280,6 +278,7 @@ impl Earlier {
 struct OlsPictures {
     layers: u64,
     facts: Evidence,
+    grids: level::Grids,
     // A known active OLS can reject a prefix APS before its first VCL.
     active: bool,
     prior_au: bool,
@@ -405,6 +404,7 @@ pub(in crate::access) struct DciProfiles {
     single: OlsPictures,
     pictures: Vec<OlsPictures>,
     seen: Evidence,
+    vcl: level::Witness,
     aps_layers: [u64; super::MAX_TEMPORAL_ID as usize + 1],
 }
 
@@ -473,6 +473,7 @@ impl DciProfiles {
             }
         }
         self.aps_layers.fill(0);
+        self.vcl = level::Witness::default();
         self.single = OlsPictures::default();
         self.pictures.clear();
         if ols.count() == 1 {
@@ -565,6 +566,7 @@ impl DciProfiles {
         }
         let layer = h.nuh_layer_id;
         let immediate = immediate || h.nal_unit_type.is_irap();
+        let new_vcl = self.vcl.observe(h, immediate);
         let applicable = ols.picture_profiles(layer, h.temporal_id(), immediate);
         let candidates = self.declared.as_ref().map(|(_, c)| c.as_ref());
         for (index, allow_multilayer) in applicable {
@@ -573,6 +575,10 @@ impl DciProfiles {
             // An externally delimited AU may itself prove every layer,
             // even without any evidence from earlier CVSs.
             let complete = ols.layers(index as u16).is_none_or(|mask| mask == layers);
+            let new_grid = picture.grids.observe(h.temporal_id(), facts.partition);
+            if complete && (new_vcl || new_grid) {
+                ols.check_levels(index, &self.vcl, &picture.grids)?;
+            }
             if picture.limit != PictureLimit::Unlimited {
                 let witnessed = self.history.observe(picture, ols, index, h, immediate);
                 let count = PictureCount::observed(picture.prior_cvs || picture.prior_au, layers);

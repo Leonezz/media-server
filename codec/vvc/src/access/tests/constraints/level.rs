@@ -1,6 +1,7 @@
 //! Annex A.4, Tables A.2–3. Keep the VCL, APS and suffixes from VTM 24.
 use super::*;
 
+mod vps;
 #[path = "../../../../tests/support/wpp.rs"]
 mod wpp;
 
