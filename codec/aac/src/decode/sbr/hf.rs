@@ -6,7 +6,11 @@ use std::ops::Range;
 
 use num::complex::Complex64 as C;
 
-use super::{Packet, qmf::Row, tables::NOISE};
+use super::{
+    Packet,
+    qmf::{Bank, Row},
+    tables::NOISE,
+};
 use crate::{sbr::InverseFilterMode, usac_frame::InterTesMode};
 
 fn predictor(low: &[Row], band: usize) -> (C, C) {
@@ -40,9 +44,12 @@ fn predictor(low: &[Row], band: usize) -> (C, C) {
 
 // ISO/IEC 23003-3:2020, 7.5.2.2 and Table 117. Fit the low-band
 // log-power envelope up to the first master border, before the crossover.
-fn pre_gains(rows: &[Row], k0: usize) -> [f64; 32] {
-    let mut gains = [1.; 32];
-    let levels = &mut gains[..k0];
+fn pre_gains(rows: &[Row], k0: usize, bank: Bank) -> [f64; 32] {
+    // A USAC master border may exceed the analysis bandwidth. These
+    // missing bins carry no signal. Keep their neutral 0 dB entries in
+    // the k0-point fit instead of treating them as measured amplitudes.
+    let mut gains = [0.; 32];
+    let levels = &mut gains[..k0.min(bank.analysis_bands())];
     for (band, power) in levels.iter_mut().enumerate() {
         *power = rows.iter().map(|row| row[band].norm_sqr()).sum::<f64>() / rows.len() as f64;
     }
@@ -57,7 +64,12 @@ fn pre_gains(rows: &[Row], k0: usize) -> [f64; 32] {
     for power in &mut *levels {
         *power = 10. * (*power / peak).max(MIN_RELATIVE_POWER).log10();
     }
-    flatten(levels);
+    // The measured levels above are relative to the peak. Express
+    // the unpopulated part of the fit in exactly the same coordinates.
+    if k0 > bank.analysis_bands() {
+        gains[bank.analysis_bands()..k0].fill(-10. * peak.log10());
+    }
+    flatten(&mut gains[..k0]);
     gains
 }
 
@@ -195,13 +207,14 @@ impl Adjustment {
     pub fn process(
         &mut self,
         low: &[Row],
-        slots: usize,
+        bank: Bank,
         packet: &Packet,
         previous: Option<&Packet>,
         frame_index: u64,
     ) -> Vec<Row> {
+        let slots = low.len() - bank.history();
         self.prepare(slots, packet, previous, frame_index);
-        let mut rows = self.generate(low, packet);
+        let mut rows = self.generate(low, bank, packet);
         let previous_attack = previous.is_some_and(|p| p.grid.attack == Some(p.grid.high.len()));
         let signalled = signalled_tones(packet);
         let onset = packet.grid.attack.unwrap_or(0);
@@ -236,7 +249,7 @@ impl Adjustment {
         rows
     }
 
-    fn generate(&self, low: &[Row], p: &Packet) -> Vec<Row> {
+    fn generate(&self, low: &[Row], bank: Bank, p: &Packet) -> Vec<Row> {
         let mut rows = low[2..].to_vec();
         let start = p.bands.range().start;
         for row in &mut rows {
@@ -246,7 +259,7 @@ impl Adjustment {
         let time = p.grid.borders[0]..p.grid.borders[p.grid.high.len()];
         let gains = p.settings.preprocessing.then(|| {
             let k0 = usize::from(p.bands.frequencies().master()[0]);
-            pre_gains(&rows[time.clone()], k0)
+            pre_gains(&rows[time.clone()], k0, bank)
         });
         for (m, source) in p.bands.patches().iter().cloned().flatten().enumerate() {
             let k = start + m;
@@ -483,7 +496,7 @@ mod tests {
     #[test]
     fn preprocessing_uses_complex_power_and_stays_finite_on_silence() {
         let mut rows = [[C::default(); 64]; 2];
-        assert_eq!(pre_gains(&rows, 32), [1.; 32]);
+        assert_eq!(pre_gains(&rows, 32, Bank::Standard), [1.; 32]);
         // Four points interpolate exactly. The large fifth band is outside k0.
         for row in &mut rows {
             row[0] = C::new(3., 4.);
@@ -492,7 +505,7 @@ mod tests {
             row[3] = C::new(20., 0.);
             row[4] = C::new(1000., 0.);
         }
-        let gains = pre_gains(&rows, 4);
+        let gains = pre_gains(&rows, 4, Bank::Standard);
         for (gain, expected) in gains.into_iter().zip([2., 2., 0.5, 0.5]) {
             assert!((gain - expected).abs() < 1e-12);
         }
@@ -506,26 +519,42 @@ mod tests {
             row[2] = C::new(0., 0.25);
             row[3] = C::new(0., 0.5);
         }
-        let gains = pre_gains(&rows, 4);
+        let gains = pre_gains(&rows, 4, Bank::Standard);
         assert!(gains[..4].windows(2).all(|pair| pair[0] > pair[1]));
         for row in &mut rows {
             row[0] = C::new(1e-150, 0.);
         }
-        assert_eq!(pre_gains(&rows, 4), gains);
+        assert_eq!(pre_gains(&rows, 4, Bank::Standard), gains);
         for row in &mut rows {
             for sample in &mut row[..4] {
                 *sample *= 32768.;
             }
         }
-        assert_eq!(pre_gains(&rows, 4), gains);
+        assert_eq!(pre_gains(&rows, 4, Bank::Standard), gains);
         let mut zero = rows;
         for row in &mut zero {
             row[0] = C::default();
         }
         for bands in 5..=32 {
-            let curve = pre_gains(&rows, bands);
+            let curve = pre_gains(&rows, bands, Bank::Standard);
             assert!(curve[..bands].iter().all(|v| v.is_finite() && *v > 0.));
-            assert_eq!(pre_gains(&zero, bands), curve);
+            assert_eq!(pre_gains(&zero, bands, Bank::Standard), curve);
+        }
+    }
+
+    #[test]
+    fn preprocessing_keeps_the_master_grid_above_the_analysis_bandwidth() {
+        // 24 measured bands at 20 dB and a neutral 25th point. Reference
+        // values from a direct cubic least-squares fit in monomial form.
+        let mut row = [C::new(10., 0.); 64];
+        row[24] = C::new(1e6, 0.);
+        let curve = pre_gains(&[row], 25, Bank::Usac8To3);
+        for (k, expected) in [
+            (0, 0.7473159878245553),
+            (7, 1.011878119850451),
+            (23, 2.0229395533427037),
+        ] {
+            assert!((curve[k] - expected).abs() < 1e-12);
         }
     }
 

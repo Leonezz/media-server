@@ -1,7 +1,10 @@
-//! Hand-packed 2:1 conventional SBR. PCM checkpoints are from FDK AAC
+//! Hand-packed conventional SBR. PCM checkpoints are from FDK AAC
 //! 2.0.3, signed 16-bit output with DRC, limiter and concealment disabled.
 use super::*;
-use crate::{decode::SbrHeaderSource, mpeg4_configuration::usac_specific_config::StereoConfig};
+use crate::{
+    decode::SbrHeaderSource,
+    mpeg4_configuration::usac_specific_config::{FrameLength, StereoConfig},
+};
 
 const CONFIG: &[u8] = &[0x1b, 0x08, 0, 0x59, 0];
 // Nonzero FD core, default header, FIXFIX, absolute level 12 and three tones.
@@ -10,6 +13,48 @@ const START: &[u8] = &[
 ];
 // Inherit the header. Increase frequency resolution and reuse levels in time.
 const REUSE: &[u8] = &[0x14, 0x80, 0x17, 0xd1, 0x70, 0x1c, 0, 0, 0, 0, 0, 0];
+
+#[test]
+fn eight_to_three_uses_768_core_samples_and_keeps_a_full_synthesis_block() {
+    let config = &[0x1a, 0x08, 0, 0x59, 0];
+    let mut d = decoder(config);
+    let mut plain = decoder(config);
+    let first = d.decode(Bytes::from_static(START)).unwrap();
+    assert_eq!(first.channels[0].spectrum.len(), 768);
+    assert_eq!(first.pcm.len(), 2048);
+    assert_eq!(first.pcm, decode(&mut plain, START));
+    assert_eq!(first.sbr[0].frame_slots, 32);
+    assert_eq!(first.sbr[0].envelopes[0].slots, 0..32);
+    check(first.pcm[959], 51);
+    check(first.pcm[1477], -680);
+    assert!(d.decode_pcm(Bytes::from_static(&REUSE[..6])).is_err());
+    let second = d.decode(Bytes::from_static(REUSE)).unwrap();
+    assert_eq!(second.pcm, decode(&mut plain, REUSE));
+    check(second.pcm[577], 1806);
+    check(second.pcm[953], 2199);
+    check(second.pcm[2047], 1202);
+    d.reset();
+    assert_eq!(decode(&mut d, START), first.pcm);
+}
+
+#[test]
+fn eight_to_three_preprocessing_can_patch_from_above_the_analysis_bank() {
+    // k0 = kx = 27. The first patch reaches past the 24 measured bins.
+    let config = &[0x1a, 0x08, 0, 0xee, 0];
+    let au = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x0c, 0, 0x58, 0x01, 0x60,
+    ];
+    let mut d = decoder(config);
+    let mut plain = decoder(config);
+    for _ in 0..2 {
+        let frame = d.decode(Bytes::from_static(au)).unwrap();
+        assert_eq!(frame.sbr[0].kx, 27);
+        assert!(frame.sbr[0].preprocessing);
+        assert_eq!(frame.pcm, decode(&mut plain, au));
+        assert!(frame.pcm.iter().all(|x| x.is_finite()));
+        assert!(frame.pcm.iter().any(|x| x.abs() > 0.01));
+    }
+}
 
 #[test]
 fn changing_resolution_preserves_predictors_across_both_decode_paths() {
@@ -675,6 +720,23 @@ fn conventional_patching_with_hbe_uses_the_previous_overlapped_core() {
     check(decode(&mut d, FOLLOW)[1477], -626);
     d.reset();
     assert_eq!(decode(&mut d, HELD), first.pcm);
+}
+
+#[test]
+fn eight_to_three_delays_the_768_sample_core_for_conventional_hbe_patches() {
+    let mut d = decoder(&[0x1a, 0x08, 0x04, 0x59, 0]);
+    let first = d.decode(Bytes::from_static(HELD)).unwrap();
+    assert_eq!(first.channels[0].core_input, CoreInput::StartupSilence);
+    assert_eq!(first.channels[0].spectrum.len(), 768);
+    check(first.pcm[1477], -6);
+    let second = d.decode(Bytes::from_static(FOLLOW)).unwrap();
+    let CoreInput::Delayed(ref owner) = second.channels[0].core_input else {
+        panic!()
+    };
+    assert_eq!(owner.inputs_back, 1);
+    assert_eq!(owner.bits, first.channels[0].bits);
+    check(second.pcm[1477], -676);
+    check(decode(&mut d, HELD)[1477], 1977);
 }
 
 #[test]

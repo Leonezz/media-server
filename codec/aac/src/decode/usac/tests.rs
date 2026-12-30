@@ -6,8 +6,7 @@ mod stereo;
 
 use super::*;
 use crate::{
-    mpeg4_configuration::usac_specific_config::{ExtensionType, FrameLength},
-    usac_frame::UnsupportedTool,
+    mpeg4_configuration::usac_specific_config::ExtensionType, usac_frame::UnsupportedTool,
 };
 use std::{error::Error as _, f64::consts::PI};
 use wire_codec::WireDecode;
@@ -528,13 +527,7 @@ fn unsupported_transitions_and_configurations_do_not_return_partial_pcm() {
             ExtensionType::UniDrc
         )))
     ));
-    let cfg = UsacConfig::decode_exact(&[0x1a, 8, 5, 0x59, 0][..]).unwrap();
-    assert!(matches!(
-        Decoder::try_new(&cfg),
-        Err(DecodeError::Limit(SynthesisLimit::Sbr(
-            FrameLength::Sbr8To3
-        )))
-    ));
+
     let cfg = UsacConfig::decode_exact(&[0x19, 8, 0x18][..]).unwrap();
     assert!(matches!(
         Decoder::try_new(&cfg),

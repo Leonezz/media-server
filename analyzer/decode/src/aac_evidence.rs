@@ -82,15 +82,38 @@ fn window_term(
 
 /// The core and rendered clocks can differ. QMF slot ranges are expressed
 /// in output samples, while the core transform stays on its own grid.
-pub(super) struct QmfFrame<'a> {
-    pub core: &'a ChannelLayout,
-    pub layout: &'a ChannelLayout,
-    pub core_samples: usize,
-    pub rate: u32,
-    pub pcm: &'a [f32],
+pub(super) struct RenderedPcm<'a> {
+    core: &'a ChannelLayout,
+    layout: &'a ChannelLayout,
+    rate: u32,
+    pcm: &'a [f32],
 }
 
-impl QmfFrame<'_> {
+impl<'a> RenderedPcm<'a> {
+    pub(super) fn try_new(
+        core: &'a ChannelLayout,
+        layout: &'a ChannelLayout,
+        rate: u32,
+        pcm: &'a [f32],
+    ) -> Result<Self, AudioIssue> {
+        if core.is_empty() || layout.is_empty() || rate == 0 {
+            return Err(AudioIssue::Configuration);
+        }
+        if pcm.is_empty() || !pcm.len().is_multiple_of(layout.len()) {
+            return Err(AudioIssue::InvalidUnit);
+        }
+        Ok(Self {
+            core,
+            layout,
+            rate,
+            pcm,
+        })
+    }
+
+    pub(super) fn samples_per_channel(&self) -> usize {
+        self.pcm.len() / self.layout.len()
+    }
+
     pub(super) fn append_sbr(
         &self,
         regions: &mut Vec<AudioRegion>,
@@ -98,11 +121,19 @@ impl QmfFrame<'_> {
         origins: impl Fn(Range<usize>) -> Result<Vec<AudioOrigin>, AudioIssue>,
         output: impl Fn(usize) -> AudioChannels,
     ) -> Result<(), AudioIssue> {
-        let n = self.pcm.len() / self.layout.len();
+        let n = self.samples_per_channel();
         let core = self.core;
-        // Each QMF time slot spans 32 core samples. A variable-resolution
-        // grid can extend beyond the end of the current output block.
-        let slot = 32 * n / self.core_samples;
+        // Use the renderer's nominal grid, not the final variable border
+        // or a fixed number of core samples per QMF slot.
+        let Some(first) = packets.first() else {
+            return Ok(());
+        };
+        let slots = first.frame_slots;
+        if slots == 0 || !n.is_multiple_of(slots) || packets.iter().any(|p| p.frame_slots != slots)
+        {
+            return Err(AudioIssue::InvalidUnit);
+        }
+        let slot = n / slots;
         let interval =
             |slots: &std::ops::Range<usize>| (slots.start * slot).min(n)..(slots.end * slot).min(n);
         // A coupled element shares the grid and inverse filtering. Harmonics
@@ -308,7 +339,7 @@ impl QmfFrame<'_> {
         origins: impl Fn(Input) -> Result<Vec<AudioOrigin>, AudioIssue>,
     ) -> Result<(), AudioIssue> {
         let layout = self.layout;
-        let n = self.pcm.len() / layout.len();
+        let n = self.samples_per_channel();
         let expanded = self.core.len() == 1 && layout.len() == 2;
         let rate = self.rate;
 
@@ -340,5 +371,35 @@ impl QmfFrame<'_> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rendered_pcm_requires_complete_nonempty_channel_frames() {
+        let mono = ChannelLayout::mono();
+        let stereo = ChannelLayout::stereo();
+        let empty = ChannelLayout::discrete(0);
+        for (core, layout, rate) in [
+            (&empty, &mono, 48000),
+            (&mono, &empty, 48000),
+            (&mono, &mono, 0),
+        ] {
+            assert!(matches!(
+                RenderedPcm::try_new(core, layout, rate, &[0.]),
+                Err(AudioIssue::Configuration)
+            ));
+        }
+        for pcm in [&[][..], &[0.], &[0., 0., 0.]] {
+            assert!(matches!(
+                RenderedPcm::try_new(&mono, &stereo, 48000, pcm),
+                Err(AudioIssue::InvalidUnit)
+            ));
+        }
+        let frame = RenderedPcm::try_new(&mono, &stereo, 48000, &[0.; 8]).unwrap();
+        assert_eq!(frame.samples_per_channel(), 4);
     }
 }

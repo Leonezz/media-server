@@ -78,10 +78,7 @@ impl UsacConfig {
     /// Configuration-only gate. The core domain and transitions can still
     /// change per access unit, even for an unchanged sample description.
     pub fn check_fd_synthesis(&self) -> Result<(), SynthesisLimit> {
-        if matches!(
-            self.frame_length(),
-            FrameLength::Sbr8To3 | FrameLength::Sbr4To1
-        ) {
+        if self.frame_length() == FrameLength::Sbr4To1 {
             return Err(SynthesisLimit::Sbr(self.frame_length()));
         }
         for element in self.elements() {

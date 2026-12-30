@@ -1,13 +1,13 @@
 //! USAC already has a complete, typed parse for both inspection and
 //! synthesis. Reconstruct levels here without consuming a second bitstream.
-//! ISO/IEC 23003-3:2020 §§7.5–7.6, conventional 2:1 transposition.
+//! ISO/IEC 23003-3:2020 §§7.5–7.6, conventional transposition.
 use super::{
     Channel, ChannelMode, Grid, Output, Packet, SbrHeaderSource, Settings, Synthesis, qmf,
     scale::{Coding, PredictionError},
 };
 use crate::{
     decode::usac::DecodeError,
-    mpeg4_configuration::usac_specific_config::UsacConfig,
+    mpeg4_configuration::usac_specific_config::{FrameLength, UsacConfig},
     sbr::ScaleKind,
     usac_frame::{
         EnvelopeData, FrameElement, HeaderSource, SbrChannels, SbrGrid, SbrPrefix, SbrScaleFactors,
@@ -22,6 +22,13 @@ pub(in crate::decode) fn render_usac(
     core: &[f32],
     evidence: bool,
 ) -> Result<Output, DecodeError> {
+    let bank = match config.frame_length() {
+        FrameLength::Sbr2To1 => qmf::Bank::Standard,
+        FrameLength::Sbr8To3 => qmf::Bank::Usac8To3,
+        FrameLength::Core768 | FrameLength::Core1024 | FrameLength::Sbr4To1 => {
+            return Err(DecodeError::Layout);
+        }
+    };
     let channels = config.core_channels();
     let mut packets = Vec::with_capacity(channels);
     for element in &frame.elements {
@@ -36,8 +43,8 @@ pub(in crate::decode) fn render_usac(
     }
     Synthesis {
         channels,
-        bank: qmf::Bank::Standard,
-        double: true,
+        bank,
+        full_width: true,
         mode: ChannelMode::Elements,
         // Only the LD grid uses a startup frame index.
         frame_index: 0,
