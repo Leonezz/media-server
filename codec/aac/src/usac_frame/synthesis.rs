@@ -33,8 +33,6 @@ pub enum UnsupportedTool {
 pub enum SynthesisLimit {
     #[error("USAC stereo synthesis unavailable for {0:?}")]
     Mps(StereoConfig),
-    #[error("USAC SBR with LFE is unsupported")]
-    SbrLfe,
     #[error("USAC time-warped MDCT is unsupported")]
     TimeWarp,
     #[error("USAC extension {0:?} is unsupported")]
@@ -49,7 +47,6 @@ impl Diagnostic for SynthesisLimit {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
             Self::Mps(mode) => reason!("aac.usac.mps", index = u8::from(mode)),
-            Self::SbrLfe => reason!("aac.usac.sbr_lfe"),
             Self::TimeWarp => reason!("aac.usac.time_warp"),
             Self::Extension(kind) => reason!("aac.usac.extension", kind = u32::from(kind)),
             Self::Layout => reason!("aac.usac.layout"),
@@ -85,9 +82,6 @@ impl UsacConfig {
                         return Err(SynthesisLimit::Mps(mode));
                     }
                     &pair.channel
-                }
-                Element::Lfe if self.frame_length().has_sbr() => {
-                    return Err(SynthesisLimit::SbrLfe);
                 }
                 Element::Lfe => continue,
                 Element::Extension(ext) => match ext.usac_ext_element_type {

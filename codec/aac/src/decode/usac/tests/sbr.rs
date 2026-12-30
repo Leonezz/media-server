@@ -12,6 +12,33 @@ const START: &[u8] = &[
 const REUSE: &[u8] = &[0x14, 0x80, 0x17, 0xd1, 0x70, 0x1c, 0, 0, 0, 0, 0, 0];
 
 #[test]
+fn lfe_upsamples_only_the_low_bands_at_each_usac_clock() {
+    // LFE from a hand-packed 5.1 stream. Reference checkpoints use
+    // FDK 2.0.3 with only the layout check relaxed to admit index 6.
+    // The last AU is silent, but both filterbanks still carry a tail.
+    for (clock, n, checkpoints) in [
+        (0x1a, 2048, [(1499, -22), (1584, -653), (1231, 2383)]),
+        (0x1b, 2048, [(1533, -17), (1586, -490), (1215, 1787)]),
+        (0x0c, 4096, [(4081, 29), (4095, 952), (1881, 1788)]),
+    ] {
+        let mut d = decoder(&[clock, 0, 0x46, 0x10]);
+        let frames = [
+            [0xc8, 0, 0x41, 0x27, 0x8d, 0xb0].as_slice(),
+            &[0xd2, 0, 0x41, 0x27, 0x8d, 0xb0],
+            &[0x80, 0, 0],
+        ];
+        for (au, (at, expected)) in frames.into_iter().zip(checkpoints) {
+            let frame = d.decode(Bytes::copy_from_slice(au)).unwrap();
+            assert!(frame.sbr.is_empty());
+            assert_eq!(frame.pcm.len(), n);
+            check(frame.pcm[at], expected);
+        }
+        d.reset();
+        assert!(decode(&mut d, frames[2]).iter().all(|&x| x == 0.));
+    }
+}
+
+#[test]
 fn eight_to_three_uses_768_core_samples_and_keeps_a_full_synthesis_block() {
     let config = &[0x1a, 0x08, 0, 0x59, 0];
     let mut d = decoder(config);

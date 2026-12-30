@@ -10,8 +10,8 @@ use crate::{
     mpeg4_configuration::usac_specific_config::{FrameLength, UsacConfig},
     sbr::ScaleKind,
     usac_frame::{
-        EnvelopeData, FrameElement, HeaderSource, SbrChannels, SbrGrid, SbrPrefix, SbrScaleFactors,
-        SbrUpdate, UsacFrame,
+        CoreElement, EnvelopeData, FrameElement, HeaderSource, SbrChannels, SbrGrid, SbrPrefix,
+        SbrScaleFactors, SbrUpdate, UsacFrame,
     },
 };
 
@@ -32,14 +32,22 @@ pub(in crate::decode) fn render_usac(
     };
     let channels = config.core_channels();
     let mut packets = Vec::with_capacity(channels);
+    // An LFE (6.2.6) occupies a filterbank and a PCM channel but has
+    // no SBR payload. Predictor indices must follow the core, not packets.
+    let mut next = 0;
     for element in &frame.elements {
-        let FrameElement::Channel { sbr, .. } = element else {
+        let FrameElement::Channel { core, sbr, .. } = element else {
             continue;
         };
-        let prefix = sbr.as_deref().ok_or(DecodeError::Layout)?;
-        append_element(prefix, bank, previous, &mut packets)?;
+        next += match (&core.element, sbr.as_deref()) {
+            (CoreElement::Lfe(_), None) => 1,
+            (CoreElement::Single(_) | CoreElement::Pair { .. }, Some(prefix)) => {
+                append_element(prefix, bank, previous, next, &mut packets)?
+            }
+            _ => return Err(DecodeError::Layout),
+        };
     }
-    if packets.len() != channels {
+    if next != channels {
         return Err(DecodeError::Layout);
     }
     Synthesis {
@@ -58,8 +66,9 @@ fn append_element(
     prefix: &SbrPrefix,
     bank: qmf::Bank,
     previous: &[Channel],
+    first_channel: usize,
     packets: &mut Vec<Packet>,
-) -> Result<(), DecodeError> {
+) -> Result<usize, DecodeError> {
     let bit = prefix.bits.start;
     let missing = || DecodeError::MissingHistory { bit };
     let info = prefix.update.parameters().ok_or_else(missing)?.info;
@@ -88,11 +97,11 @@ fn append_element(
         .ok_or(DecodeError::SbrPatches { bit })?;
     let payload = &data.payload;
     let coupled = matches!(prefix.channels, SbrChannels::Coupled(_));
-    let first = packets.len();
+    let packet_start = packets.len();
     for (side, envelopes) in payload.envelopes.iter().enumerate() {
         // The balance channel shares timing and inverse filtering, but
         // retains its own differential predictors and sinusoidal flags.
-        let index = packets.len();
+        let index = first_channel + side;
         let prior = previous.get(index).and_then(|ch| ch.last.as_ref());
         let grid_index = if coupled { 0 } else { side };
         let (grid, rows) = match (&data.timing.grids[grid_index], envelopes) {
@@ -151,17 +160,17 @@ fn append_element(
         )?;
         packets.push(packet);
     }
-    let element = &mut packets[first..];
+    let element = &mut packets[packet_start..];
     Packet::dequantize_element(element);
     // Only the single-channel syntax can switch to PVC (Table 47).
     if let [packet] = element
         && info.bs_pvc_mode.is_some()
     {
-        let prior = previous.get(first).and_then(|c| c.last.as_ref());
+        let prior = previous.get(first_channel).and_then(|c| c.last.as_ref());
         packet.envelope_memory = Some(EnvelopeMemory::after(packet, prior));
         packet.levels.clear();
     }
-    Ok(())
+    Ok(element.len())
 }
 
 fn reconstruct<'a>(

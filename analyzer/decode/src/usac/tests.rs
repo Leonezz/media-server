@@ -559,6 +559,83 @@ fn assert_variable_grid(
 }
 
 #[test]
+fn two_lfe_outputs_keep_their_core_ranges_without_sbr_packets() {
+    // Explicit LFE and LFE2 with a 768-sample core and an 8:3 clock.
+    let asc = &[0xf9, 0x46, 0x03, 0x40, 0x10, 0xf4, 0x34];
+    let frame = &[
+        0xd2, 0, 0x41, 0x27, 0x8d, 0xb5, 0, 0x04, 0x12, 0x78, 0xdb, 0,
+    ];
+    let s = file(&[(asc, &[frame, frame])]);
+    let id = FrameId(2);
+    let decoded = crate::playback().audio().decode_audio(&s, id).unwrap();
+    assert_eq!(decoded.layout.speakers(), &[Speaker::Lfe, Speaker::Lfe2]);
+    assert_eq!(decoded.samples.len(), 2 * 2048);
+    let probe = decoded.probe.unwrap();
+    assert!(probe.windows.is_empty());
+    assert_eq!(
+        probe.synthesis.as_ref().unwrap().transform,
+        "Inverse MDCT, overlap-add and QMF upsampling"
+    );
+    let [first, second, a, b] = probe.regions.as_slice() else {
+        panic!()
+    };
+    let base = (s.frame(id).unwrap().payload_range.start * 8) as u64;
+    assert_eq!(first.sources[0].bits, base + 1..base + 45);
+    assert_eq!(second.sources[0].bits, base + 45..base + 89);
+    for (i, (core, output)) in [(first, a), (second, b)].into_iter().enumerate() {
+        assert_eq!(core.series[0].values.len(), 768);
+        assert!(
+            core.fields
+                .iter()
+                .any(|(k, v)| *k == "QMF input" && v == "LFE core only")
+        );
+        assert_eq!(output.sources, core.sources);
+        assert!(output.label.starts_with("Output PCM"));
+        assert_eq!(output.samples, 0..2048);
+        assert!(
+            output.series[0]
+                .values
+                .iter()
+                .eq(decoded.samples.iter().skip(i).step_by(2))
+        );
+    }
+}
+
+#[test]
+fn a_leading_lfe_does_not_claim_the_following_sbr_data() {
+    let asc = &[0xf9, 0x42, 0x01, 0x80, 0x10, 0xc4, 0x30, 0x08, 0x90];
+    let frame = &[
+        0xd2, 0, 0x41, 0x27, 0x8d, 0xb1, 0x40, 0x01, 0x04, 0x9e, 0x36, 0xd0, 0x40, 0, 0x32, 0x3a,
+        0, 0xbb, 0x29, 0, 0x20,
+    ];
+    let s = file(&[(asc, &[frame])]);
+    assert!(s.track_capabilities(TrackId(0)).unwrap().preview_compatible);
+    let id = FrameId(1);
+    let decoded = crate::playback().audio().decode_audio(&s, id).unwrap();
+    assert_eq!(
+        decoded.layout.speakers(),
+        &[Speaker::Lfe, Speaker::FrontCenter]
+    );
+    let probe = decoded.probe.unwrap();
+    let [lfe, center, grid, _, _, a, b] = probe.regions.as_slice() else {
+        panic!()
+    };
+    let base = (s.frame(id).unwrap().payload_range.start * 8) as u64;
+    assert_eq!(grid.sources[0].bits, base + 91..base + 163);
+    assert_eq!(a.samples, 0..4096);
+    assert_eq!(a.sources, lfe.sources);
+    assert_eq!(
+        b.sources,
+        [center.sources[0].clone(), grid.sources[0].clone()]
+    );
+    assert!(
+        lfe.fields
+            .iter()
+            .any(|(k, v)| *k == "QMF input" && v == "LFE core only")
+    );
+}
+
+#[test]
 fn sbr_replay_maps_full_rate_samples_without_half_rate_window_ownership() {
     let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x0b, 0x20];
     // Zero-band FD, conventional 2:1 SBR with three added tones.
