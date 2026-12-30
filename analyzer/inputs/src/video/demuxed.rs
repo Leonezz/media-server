@@ -369,9 +369,9 @@ impl DemuxedVideo {
                     |i| unit.timing(i),
                     |i| unit.face_video_context(i),
                 );
-                if let Err(failure) = assembly.bind_vvc_origins(&mut origins, unit, |i| units[i]) {
-                    failure.report(draft);
-                }
+                assembly
+                    .bind_vvc_origins(&mut origins, unit, |i| units[i])
+                    .report(draft);
                 self.vvc = Some(VvcHistory {
                     origins,
                     binding: VvcBinding::Active(unit.config().clone()),

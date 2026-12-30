@@ -724,7 +724,7 @@ impl<'a> AuSei<'a> {
                 .expect("borrowed SEI in AU");
             return Err((tag, error));
         }
-        self.targets.hrd = std::mem::take(&mut self.timing.signal);
+        self.targets.hrd = self.timing.take_signal();
         self.targets.output_periods = self
             .timing
             .pictures

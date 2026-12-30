@@ -189,6 +189,10 @@ fn clipped_bp_never_reads_the_following_pt() {
             codec(&sei, 0),
             VvcSeiPayload::Invalid(VvcSeiIssue::Truncated)
         );
+        assert_eq!(
+            sei.timing_groups().next().unwrap().buffering_period_issue,
+            Some((2, VvcSeiIssue::Truncated))
+        );
         assert_eq!(report.tree.diagnostics.len(), 1);
         assert!(
             report.tree.diagnostics[0].span.end
@@ -286,6 +290,31 @@ fn maximum_tables_preserve_domain_order_and_count_towards_detail_budget() {
         sei.retained_heap_bytes(),
         buffer_bytes(&sei.messages) + retained * cost + buffer_bytes(&sei.omitted_pu_payloads)
     );
+}
+
+#[test]
+fn truncated_bp_origins_survive_the_direct_and_nested_detail_limits() {
+    for nested in [false, true] {
+        let mut body = [203, 1, 0x80].repeat(MAX_SEI_MESSAGES);
+        let start = body.len();
+        if nested {
+            body.extend([133, 4, 0xb8]);
+        }
+        body.extend([0, 1, 0x80, 0x80]);
+        let sei = plain(Prefix, &rbsp_vec_to_ebsp_bytes(body)).unwrap();
+        assert_eq!(sei.omitted_messages, 1);
+        let group = sei
+            .timing_groups()
+            .find(|g| g.timing.has_buffering_period())
+            .unwrap();
+        assert_eq!(
+            group.buffering_period_issue,
+            Some((
+                start as u32 + if nested { 5 } else { 2 },
+                VvcSeiIssue::Truncated
+            ))
+        );
+    }
 }
 
 #[test]

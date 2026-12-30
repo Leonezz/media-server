@@ -4,8 +4,8 @@
 use super::{
     MAX_SEI_DETAIL_HEAP_BYTES, PrefixSyntax, VvcAlternativeTransfer, VvcBufferingPeriod,
     VvcDecodingUnitPrefix, VvcDisplayOrientation, VvcExtendedDrap, VvcFrameFieldInfo,
-    VvcPayloadSyntax, VvcSampleAspectRatio, VvcScalableNesting, VvcSei, VvcSeiMessages,
-    VvcSeiPayload, buffer_bytes, dui, film_grain::VvcFilmGrainSignal, nesting,
+    VvcPayloadSyntax, VvcSampleAspectRatio, VvcScalableNesting, VvcSei, VvcSeiIssue,
+    VvcSeiMessages, VvcSeiPayload, buffer_bytes, dui, film_grain::VvcFilmGrainSignal, nesting,
 };
 use crate::{SeiData, SeiPayload};
 use std::{ops::Range, sync::Arc};
@@ -76,12 +76,13 @@ fn records(
 pub(super) enum Period {
     Kept(usize),
     Omitted(Box<VvcBufferingPeriod>),
+    Invalid(u32, VvcSeiIssue),
 }
 
 impl Period {
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
-            Self::Kept(_) => 0,
+            Self::Kept(_) | Self::Invalid(..) => 0,
             Self::Omitted(bp) => bp.heap_bytes(),
         }
     }
@@ -235,6 +236,13 @@ impl PictureSignal {
 }
 
 impl VvcSeiMessages {
+    fn bp_issue(&self) -> Option<(u32, VvcSeiIssue)> {
+        match self.first_bp {
+            Some(Period::Invalid(at, issue)) => Some((at, issue)),
+            _ => None,
+        }
+    }
+
     fn buffering_period(&self) -> Option<&VvcBufferingPeriod> {
         match self.first_bp.as_ref()? {
             Period::Kept(i) => match &self.messages.get(*i)?.data {
@@ -242,6 +250,7 @@ impl VvcSeiMessages {
                 _ => None,
             },
             Period::Omitted(bp) => Some(bp),
+            Period::Invalid(..) => None,
         }
     }
 
@@ -905,14 +914,18 @@ impl VvcSeiMessages {
                 self.fillers[0] = Some((header, offset));
             }
         }
-        if let SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) = data
-            && self.first_bp.is_none()
-        {
-            self.first_bp = Some(if omitted {
-                Period::Omitted(bp.clone())
-            } else {
-                Period::Kept(self.messages.len())
-            });
+        if header.kind == nesting::BUFFERING_PERIOD && self.first_bp.is_none() {
+            self.first_bp = match data {
+                SeiData::Codec(VvcSeiPayload::BufferingPeriod(bp)) => Some(if omitted {
+                    Period::Omitted(bp.clone())
+                } else {
+                    Period::Kept(self.messages.len())
+                }),
+                SeiData::Codec(VvcSeiPayload::Invalid(issue)) => {
+                    Some(Period::Invalid(offset, *issue))
+                }
+                _ => None,
+            };
         }
         // An invalid first SLI must not borrow the next message's fields.
         if header.kind == nesting::SUBPICTURE_LEVEL_INFO
@@ -1099,6 +1112,7 @@ struct Selection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OlsSelection {
     bp: Option<Arc<VvcBufferingPeriod>>,
+    bp_issue: Option<(u32, VvcSeiIssue)>,
     pt: Option<super::VvcPictureTimingPayload>,
     sli: Option<(u32, Option<super::VvcSubpictureLevelSummary>)>,
     duis: Range<u32>,
@@ -1141,6 +1155,7 @@ impl Selections {
             });
             self.ols.push(OlsSelection {
                 bp,
+                bp_issue: sn.nested.bp_issue(),
                 pt: sn.nested.first_pt,
                 sli: sn.nested.first_sli,
                 duis,
@@ -1182,6 +1197,9 @@ pub struct VvcSeiTimingGroup<'a> {
     /// First readable BP in this group, including omitted details.
     /// Compare all payloads for agreement before using these fields.
     pub buffering_period: Option<&'a VvcBufferingPeriod>,
+    /// An invalid BP inside a complete message, with its original payload
+    /// offset in RBSP bytes. Unavailable details are not syntax failures.
+    pub buffering_period_issue: Option<(u32, VvcSeiIssue)>,
     /// First PT payload, including details past the retention budget.
     /// Check D.2.2 byte agreement before interpreting it for the group.
     pub picture_timing: Option<super::VvcPictureTimingPayload>,
@@ -1297,6 +1315,7 @@ impl VvcSeiMessages {
             .filter(|(placement, _)| *placement == super::VvcSei::Prefix)
             .map(|(_, timing)| VvcSeiTimingGroup {
                 buffering_period: self.buffering_period(),
+                buffering_period_issue: self.bp_issue(),
                 picture_timing: self.first_pt,
                 subpicture_level: self.first_sli,
                 timing,
@@ -1312,6 +1331,7 @@ impl VvcSeiMessages {
             };
             Some(VvcSeiTimingGroup {
                 buffering_period: sn.nested.buffering_period(),
+                buffering_period_issue: sn.nested.bp_issue(),
                 picture_timing: sn.nested.first_pt,
                 subpicture_level: sn.nested.first_sli,
                 timing: sn.nested.timing_codes(),
@@ -1347,6 +1367,7 @@ impl VvcSeiMessages {
                 let ids = &all[s.ids.start as usize..s.ids.end as usize];
                 VvcSeiTimingGroup {
                     buffering_period: s.bp.as_deref(),
+                    buffering_period_issue: s.bp_issue,
                     picture_timing: s.pt,
                     subpicture_level: s.sli,
                     timing: s.timing,

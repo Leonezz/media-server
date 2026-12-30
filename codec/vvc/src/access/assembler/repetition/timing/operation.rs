@@ -375,6 +375,10 @@ impl<'a> BpPictures<'a> {
         Ok(())
     }
 
+    pub(super) fn has_single_hrd(&self) -> bool {
+        matches!(&self.source, Source::Single(pic) if pic.config.sequence().timing_hrd.is_some())
+    }
+
     pub(super) fn require_frame_fields(&self) -> Result<(), (VvcLayerId, VvcCodecError)> {
         // §7.4.3.4 and D.12.6 require an FFI on every such picture,
         // independently of whether it is an output picture.

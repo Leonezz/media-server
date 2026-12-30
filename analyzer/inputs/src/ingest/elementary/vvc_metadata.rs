@@ -781,7 +781,7 @@ pub(super) struct Projected {
 impl Projected {
     pub(super) fn origin(&self, unit: SubUnitId, offset: u32) -> Option<VvcSeiSource> {
         let rbsp_byte = match self.promotions.get(&unit) {
-            Some(map) => map.original_byte(offset)?,
+            Some(map) => map.original_payload_start(offset)?,
             None => offset,
         };
         Some(VvcSeiSource { unit, rbsp_byte })
@@ -816,6 +816,13 @@ pub(super) fn select_updates(
 }
 
 impl Sources {
+    pub(super) fn origin(&self, unit: SubUnitId, rbsp_byte: u32) -> Option<VvcSeiSource> {
+        match self {
+            Self::Direct(_) => Some(VvcSeiSource { unit, rbsp_byte }),
+            Self::Projected(pending) => pending.origin(unit, rbsp_byte),
+        }
+    }
+
     pub(super) fn bind<T>(
         &mut self,
         au: &VvcAccessUnit<T>,
@@ -826,13 +833,7 @@ impl Sources {
         VvcAnnotationSources,
         SelectedSequence,
     ) {
-        let origin = |(i, rbsp_byte)| match &*self {
-            Self::Direct(_) => Some(VvcSeiSource {
-                unit: unit(i),
-                rbsp_byte,
-            }),
-            Self::Projected(pending) => pending.origin(unit(i), rbsp_byte),
-        };
+        let origin = |(i, rbsp_byte)| self.origin(unit(i), rbsp_byte);
         let layer = au.layer_id();
         let local = VvcAnnotationSources::in_au(au, origin);
         let transfer = au.alternative_transfer().map(|state| VvcPresentation {

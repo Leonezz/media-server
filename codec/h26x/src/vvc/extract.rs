@@ -41,6 +41,14 @@ pub struct VvcSeiOrigins {
 }
 
 impl VvcSeiOrigins {
+    /// Translate a promoted SEI payload offset, including a zero-length
+    /// payload at the end of a wrapper.
+    pub fn original_payload_start(&self, offset: u32) -> Option<u32> {
+        // A payload may start exactly at the next run. Its last size byte
+        // always belongs to the same promoted message, even when empty.
+        self.original_byte(offset.checked_sub(1)?)?.checked_add(1)
+    }
+
     /// Translate a promoted byte, excluding the regenerated trailing bits.
     pub fn original_byte(&self, byte: u32) -> Option<u32> {
         let i = self.runs.partition_point(|&(end, _)| end <= byte);

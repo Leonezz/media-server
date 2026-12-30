@@ -862,7 +862,7 @@ impl AssemblyIndex {
         origins: &mut VvcOrigins,
         au: &VvcAccessUnit<T>,
         origin: impl Fn(usize) -> SubUnitId,
-    ) -> Result<(), VvcOrderFailure> {
+    ) -> VvcIssues {
         let Some(FrameAssembly {
             record,
             group,
@@ -877,7 +877,7 @@ impl AssemblyIndex {
             ..
         }) = self.frames.last_mut()
         else {
-            return Ok(());
+            return VvcIssues::default();
         };
         origins.check_continuity(au);
         origins.position = Some(au.position());
@@ -886,6 +886,11 @@ impl AssemblyIndex {
             .iter()
             .position(|(n, _)| n.header().nal_unit_type.is_vcl())
             .expect("assembled picture has a slice");
+        let period = au
+            .buffering_period_issue()
+            .and_then(|(nal, offset, issue)| {
+                Some((origins.sei.origin(origin(nal), offset)?, issue))
+            });
         let (physical, local, selected) = origins.sei.bind(au, slice, &origin);
         *metadata = physical;
         let (prefix, rest) = au.units().split_at(slice);
@@ -957,8 +962,14 @@ impl AssemblyIndex {
         origins
             .sequence
             .attach(au.layer_id(), &mut self.frames, index, selected);
-        self.apply_vvc_output(index, batch?);
-        Ok(())
+        let failure = match batch {
+            Ok(batch) => {
+                self.apply_vvc_output(index, batch);
+                None
+            }
+            Err(error) => Some(error),
+        };
+        VvcIssues { period, failure }
     }
 
     /// Publish only after attaching every projected PU and its physical
@@ -2044,6 +2055,50 @@ pub(super) fn av2_unresolved(error: &(dyn std::error::Error + 'static)) -> bool 
     })
 }
 
+/// Report after attaching the transport's physical NAL origins. An unusable
+/// buffering period need not invalidate an otherwise decodable picture.
+#[derive(Default)]
+#[must_use]
+pub(crate) struct VvcIssues {
+    period: Option<(VvcSeiSource, codec_h26x::VvcSeiIssue)>,
+    failure: Option<VvcOrderFailure>,
+}
+
+impl VvcIssues {
+    pub(crate) fn report(self, draft: &mut IngestDraft) {
+        use crate::{DiagnosticId, DiagnosticIssue, DiagnosticSeverity};
+        use codec_h26x::VvcSeiIssue;
+        if let Some((source, issue)) = self.period {
+            let unit = &draft.sub_units[source.unit.0 as usize];
+            let reason = match issue {
+                VvcSeiIssue::Truncated => "truncated payload",
+                VvcSeiIssue::Invalid(reason) => reason,
+            };
+            let packet_id = assembly_packet(draft, source.unit);
+            let issues = &mut draft.container_configs.issues;
+            issues.push(DiagnosticIssue {
+                evidence: None,
+                id: DiagnosticId(issues.len() as u32),
+                severity: DiagnosticSeverity::Warning,
+                code: "VVC_BUFFERING_PERIOD_INVALID".into(),
+                title: "Invalid VVC buffering period".into(),
+                detail: format!(
+                    "VVC buffering period at NAL bytes {}..{}, RBSP byte {} ({reason})",
+                    unit.byte_range.start, unit.byte_range.end, source.rbsp_byte
+                ),
+                frame_id: Some(unit.frame_id),
+                packet_id,
+                timestamp_ms: None,
+                measured_ms: None,
+                threshold_ms: None,
+            });
+        }
+        if let Some(failure) = self.failure {
+            failure.report(draft);
+        }
+    }
+}
+
 impl VvcOrderFailure {
     pub(crate) fn report(self, draft: &mut IngestDraft) {
         // The reference index retains every failure. Only a known physical
@@ -2070,6 +2125,21 @@ fn unresolved(
     );
 }
 
+fn assembly_packet(draft: &IngestDraft, id: SubUnitId) -> Option<PacketId> {
+    let frame = draft.sub_units[id.0 as usize].frame_id;
+    draft.container_configs.mpegts.unit(frame, id).map_or_else(
+        || {
+            draft
+                .frames
+                .get(frame.0 as usize)?
+                .packet_ids
+                .first()
+                .copied()
+        },
+        |nal| nal.packet,
+    )
+}
+
 fn assembly_issue(
     draft: &mut IngestDraft,
     id: SubUnitId,
@@ -2078,6 +2148,7 @@ fn assembly_issue(
 ) {
     use crate::{DiagnosticId, DiagnosticIssue, DiagnosticSeverity};
     use codec_vvc::VvcCodecError;
+    let packet_id = assembly_packet(draft, id);
     let unit = &mut draft.sub_units[id.0 as usize];
     let reason = error
         .diagnostic()
@@ -2086,7 +2157,6 @@ fn assembly_issue(
     // Live and transport readers index NALs before appending the media
     // frame. Its ID is already stable, packet and clock bindings may not be.
     let index = unit.frame_id.0 as usize;
-    let mut packet_id = None;
     let mut timestamp_ms = None;
     if index < draft.frames.len() {
         let frame = &mut draft.frames[index];
@@ -2097,11 +2167,7 @@ fn assembly_issue(
             // The record integrity check already reports the framing failure.
             return;
         }
-        packet_id = draft
-            .container_configs
-            .mpegts
-            .unit(frame.id, id)
-            .map_or_else(|| frame.packet_ids.first().copied(), |nal| nal.packet);
+
         timestamp_ms = draft
             .container_configs
             .ivf
@@ -2331,7 +2397,7 @@ fn commit_vvc_group(
         }
         return;
     }
-    let order = assembly.bind_vvc_origins(origins, &au, |i| units[i].1);
+    let issues = assembly.bind_vvc_origins(origins, &au, |i| units[i].1);
     let picture = assembly.frames.last().expect("attached VVC picture");
     let frame = &mut draft.frames[picture.record.0 as usize];
     frame.kind = if au.can_start_stream() {
@@ -2340,9 +2406,7 @@ fn commit_vvc_group(
         FrameKind::VideoDelta
     };
     let size = picture.display_size;
-    if let Err(failure) = order {
-        failure.report(draft);
-    }
+    issues.report(draft);
     dimensions(draft, size);
 }
 

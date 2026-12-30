@@ -308,6 +308,16 @@ impl VvcReferenceIndex {
                     nal_index = nal
                 ),
             )
+        } else if let Some((id, VvcOrderSignal::MissingPictureTiming)) = signal {
+            source = Some(id.unit);
+            (
+                "Missing VVC picture timing in an active buffering period",
+                yams_diagnostics::frame!(
+                    "references.vvc_missing_picture_timing",
+                    frame_id = id.frame.0,
+                    unit_id = id.unit.0
+                ),
+            )
         } else if let Some((id, VvcOrderSignal::HrdBytes(nal))) = signal {
             let unit = origin(nal);
             source = Some(unit);

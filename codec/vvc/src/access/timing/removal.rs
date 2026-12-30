@@ -9,7 +9,7 @@ use crate::{
     access::constraints::level::{AuByteLimit, InitialDelay, RemovalRate, nal_bytes},
     params::MAX_TEMPORAL_ID,
 };
-use codec_h26x::{VvcBufferingPeriod, VvcPtSublayer, VvcSeiTiming};
+use codec_h26x::{VvcPtSublayer, VvcSeiIssue, VvcSeiTimingGroup};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,19 +44,27 @@ struct Delays {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
-enum Binding<T> {
+enum Binding<T, E> {
     #[default]
     Absent,
-    Unresolved,
+    Unresolved(E),
     Bound(T),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimingIssue {
+    UnknownLayout,
+    Missing,
+}
+
+const MISSING_PT: &str = "missing PT in an active buffering period";
 
 // Retain only the chosen OLS's complete-picture evidence, never a subpicture
 // layout or an unparsed payload. A present PT without a BP is not an absent PT.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(in crate::access) struct Signal {
-    bp: Binding<Period>,
-    pt: Binding<Delays>,
+    bp: Binding<Period, Option<(usize, u32, VvcSeiIssue)>>,
+    pt: Binding<Delays, TimingIssue>,
     rate: Option<RemovalRate>,
 }
 
@@ -105,35 +113,47 @@ impl Signal {
         Ok(Some((rate, delay)))
     }
 
+    pub(in crate::access) fn require_pt(&mut self) {
+        if matches!(self.pt, Binding::Absent) {
+            self.pt = Binding::Unresolved(TimingIssue::Missing);
+        }
+    }
+
     pub(in crate::access) fn note(
         &mut self,
-        timing: VvcSeiTiming,
-        bp: Option<&VvcBufferingPeriod>,
+        nal: usize,
+        group: &VvcSeiTimingGroup<'_>,
         selected: u8,
     ) {
+        let timing = group.timing;
         if timing.has_buffering_period() {
-            self.bp = bp.map_or(Binding::Unresolved, |bp| {
-                let table = &bp.bp_cpb_removal_delay_delta_val;
-                Binding::Bound(Period {
-                    initial: low_delay::Initial::from_bp(bp),
-                    width: bp.bp_cpb_removal_delay_length_minus1 + 1,
-                    increment_minus1: bp.bp_cpb_removal_delay_delta_minus1,
-                    highest: bp.bp_max_sublayers_minus1,
-                    selected,
-                    concatenation: bp.bp_concatenation_flag,
-                    alternative: bp.bp_use_alt_cpb_params_flag == Some(true),
-                    offset: bp
-                        .bp_dpb_output_tid_offset
-                        .get(usize::from(selected))
-                        .copied()
-                        .unwrap_or(0),
-                    deltas: (selected < bp.bp_max_sublayers_minus1 && !table.is_empty())
-                        .then(|| Arc::from(table.as_slice())),
-                })
-            });
+            let issue = group
+                .buffering_period_issue
+                .map(|(at, problem)| (nal, at, problem));
+            self.bp = group
+                .buffering_period
+                .map_or(Binding::Unresolved(issue), |bp| {
+                    let table = &bp.bp_cpb_removal_delay_delta_val;
+                    Binding::Bound(Period {
+                        initial: low_delay::Initial::from_bp(bp),
+                        width: bp.bp_cpb_removal_delay_length_minus1 + 1,
+                        increment_minus1: bp.bp_cpb_removal_delay_delta_minus1,
+                        highest: bp.bp_max_sublayers_minus1,
+                        selected,
+                        concatenation: bp.bp_concatenation_flag,
+                        alternative: bp.bp_use_alt_cpb_params_flag == Some(true),
+                        offset: bp
+                            .bp_dpb_output_tid_offset
+                            .get(usize::from(selected))
+                            .copied()
+                            .unwrap_or(0),
+                        deltas: (selected < bp.bp_max_sublayers_minus1 && !table.is_empty())
+                            .then(|| Arc::from(table.as_slice())),
+                    })
+                });
         }
         if timing.has_picture_timing() && matches!(self.pt, Binding::Absent) {
-            self.pt = Binding::Unresolved;
+            self.pt = Binding::Unresolved(TimingIssue::UnknownLayout);
         }
     }
 
@@ -172,6 +192,23 @@ impl Signal {
 }
 
 impl<T> VvcAccessUnit<T> {
+    /// Invalid whole-AU BP for the selected OLS. The location is the
+    /// retained NAL index and the payload byte within its RBSP.
+    pub fn buffering_period_issue(&self) -> Option<(usize, u32, VvcSeiIssue)> {
+        match self.hrd_signal().0.bp {
+            Binding::Unresolved(issue) => issue,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn missing_picture_timing(&self) -> Option<&'static str> {
+        matches!(
+            self.hrd_signal().0.pt,
+            Binding::Unresolved(TimingIssue::Missing)
+        )
+        .then_some(MISSING_PT)
+    }
+
     /// First applicable whole-OLS picture timing payload, as a retained
     /// NAL index and byte offset in its unescaped RBSP.
     pub fn picture_timing_source(&self) -> Option<(usize, u32)> {
@@ -500,7 +537,7 @@ impl VvcHrdClock {
         let period = match &signal.bp {
             Binding::Absent => active.map(|a| &a.period),
             Binding::Bound(bp) => Some(bp),
-            Binding::Unresolved => {
+            Binding::Unresolved(_) => {
                 return Err(VvcCodecError::unsupported(
                     "unresolved VVC buffering period",
                 ));
@@ -508,12 +545,10 @@ impl VvcHrdClock {
         };
         let pt = match &signal.pt {
             Binding::Absent if period.is_none() => return Ok(None),
-            Binding::Absent => {
-                return Err(VvcCodecError::picture(
-                    "missing PT in an active buffering period",
-                ));
+            Binding::Absent | Binding::Unresolved(TimingIssue::Missing) => {
+                return Err(VvcCodecError::picture(MISSING_PT));
             }
-            Binding::Unresolved => {
+            Binding::Unresolved(TimingIssue::UnknownLayout) => {
                 return Err(VvcCodecError::unsupported("PT without an applicable BP"));
             }
             Binding::Bound(pt) => pt,

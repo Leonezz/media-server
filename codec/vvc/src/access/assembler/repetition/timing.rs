@@ -400,6 +400,27 @@ impl<'a> AuTiming<'a> {
         }
     }
 
+    pub(super) fn take_signal(&mut self) -> crate::access::timing::removal::Signal {
+        let mut signal = std::mem::take(&mut self.signal);
+        // D.4.2. Preserve the assembled picture for inspection. Only a
+        // consumer of the selected HRD or output process needs this error.
+        // Order::all also includes subpicture PTs. Only evidence bound to
+        // this whole picture can satisfy the selected BP.
+        if let Some(point) = self.selected
+            && self
+                .pictures
+                .as_ref()
+                .is_some_and(BpPictures::has_single_hrd)
+            && self
+                .cvs
+                .as_ref()
+                .is_some_and(|c| c.timing.covers_whole(point.ols_index()))
+        {
+            signal.require_pt();
+        }
+        signal
+    }
+
     pub(super) fn finish(mut self) -> Result<(), (crate::VvcLayerId, VvcCodecError)> {
         if let Some(pictures) = &self.pictures {
             pictures.require_frame_fields()?;
@@ -603,8 +624,7 @@ impl<'a> AuTiming<'a> {
                 && ids.contains(&point.ols_index())
                 && targets(point.ols_index()).is_empty()
             {
-                self.signal
-                    .note(group.timing, group.buffering_period, point.highest_tid());
+                self.signal.note(nal_index, &group, point.highest_tid());
             }
             if let Some(bp) = group.buffering_period {
                 if let Some(limits) = self.limits {
@@ -716,5 +736,53 @@ impl<'a> AuTiming<'a> {
             bindings.end_group(pending.iter().map(|du| du.offset));
         }
         Ok(bindings.finish())
+    }
+}
+
+#[test]
+fn a_subpicture_pt_does_not_cover_the_selected_whole_picture() {
+    use crate::{VvcAccessUnitAssembler, VvcAnnexB, VvcSyntax, access::VvcOperatingPoint};
+    use wire_codec::WireDecode;
+
+    // Reuse the active whole-picture BP and PT layout from the first VTM AU.
+    let annex =
+        VvcAnnexB::decode_exact(&include_bytes!("../../../../tests/vtm-hrd-low-delay.vvc")[..])
+            .unwrap();
+    let mut reader = VvcAccessUnitAssembler::default();
+    let mut pictures = 0;
+    for unit in annex.units() {
+        if reader.push(unit.nal.clone(), ()).unwrap().is_some() {
+            pictures += 1;
+        }
+        if pictures == 1 && reader.picture.as_ref().is_some_and(|p| p.complete()) {
+            break;
+        }
+    }
+    let picture = reader.take_picture().unwrap();
+    // Apply that layout to subpicture 0 alone, then to the complete OLS.
+    let map = picture.config.operating_points().timing_ols();
+    for (prefix, missing) in [(vec![133, 7, 0xfa, 0x60], true), (vec![], false)] {
+        let mut bytes = prefix;
+        bytes.extend([1, 3, 0, 0, 8, 0x80]);
+        let nal = VvcNalUnit::try_new(VvcNaluHeader::new(VvcNaluType::PrefixSeiNut), bytes.into())
+            .unwrap();
+        let VvcSyntax::Sei(messages) = nal.syntax() else {
+            panic!()
+        };
+        let mut au = AuTiming::new(map, Some(1), 0);
+        au.bind(
+            &mut reader.buffering,
+            false,
+            BpLimits::sequence(picture.config.sequence()),
+        );
+        au.selected = Some(VvcOperatingPoint::try_new(0, 0).unwrap());
+        au.pictures = Some(BpPictures::single(&picture));
+        au.observe(0, &nal, messages, false, &mut Content::default(), &mut None)
+            .unwrap();
+        assert!(au.order[&0].all.has_picture_timing());
+        let mut required = au.signal.clone();
+        required.require_pt();
+        assert_eq!(au.signal != required, missing);
+        assert_eq!(au.take_signal(), required);
     }
 }

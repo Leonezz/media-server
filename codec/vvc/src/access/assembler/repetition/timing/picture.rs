@@ -55,6 +55,15 @@ struct Layouts {
 pub(super) struct History(Option<Arc<Layouts>>);
 
 impl History {
+    // D.4.2. A decoded BP always enables NAL or VCL HRD. A partial
+    // replacement or an unknown BP cannot prove a whole-AU obligation.
+    pub(super) fn covers_whole(&self, id: u16) -> bool {
+        self.0
+            .as_ref()
+            .and_then(|s| s.targets.get(&id))
+            .is_some_and(|p| p.whole.is_some() && p.parts.is_empty())
+    }
+
     pub(super) fn set(
         &mut self,
         id: u16,

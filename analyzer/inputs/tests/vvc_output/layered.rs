@@ -284,6 +284,49 @@ fn sole_assembly_error(s: &AnalysisSession, record: usize, range: &str) {
 const LOW_DELAY: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-hrd-low-delay.vvc");
 
 #[test]
+fn unusable_bp_keeps_the_picture_and_reports_its_original_payload() {
+    let mut bytes = LOW_DELAY.to_vec();
+    // Set the initial CPB removal delay to zero, escaping the new zero run.
+    bytes.splice(161..163, [0, 0, 3]);
+    let s = raw(bytes);
+    assert_eq!(s.presentation().displays().len(), 7);
+    assert_eq!(s.diagnostics.len(), 1, "{:?}", s.diagnostics);
+    let issue = &s.diagnostics[0];
+    assert_eq!(issue.code, "VVC_BUFFERING_PERIOD_INVALID");
+    assert_eq!(issue.severity, analyzer_inputs::DiagnosticSeverity::Warning);
+    assert_eq!(issue.frame_id, Some(s.frames[2].id));
+    assert_eq!(issue.packet_id, Some(s.packets[2].id));
+    assert!(
+        issue.detail.contains("153..167, RBSP byte 2"),
+        "{}",
+        issue.detail
+    );
+    assert!(
+        issue.detail.contains("initial CPB removal delay"),
+        "{}",
+        issue.detail
+    );
+    assert!(!s.sub_units[2].label.contains("(assembly:"));
+}
+
+#[test]
+fn missing_picture_timing_in_a_valid_period_points_at_the_first_slice() {
+    let mut bytes = LOW_DELAY.to_vec();
+    bytes.drain(693..704);
+    let s = raw(bytes);
+    sole_assembly_error(&s, 15, "696..721");
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 7);
+    let error = s.reference_error(frames[3].record).unwrap();
+    assert!(matches!(
+        yams_diagnostics::find_source::<VvcCodecError>(error),
+        Some(VvcCodecError::InvalidPicture {
+            reason: "missing PT in an active buffering period"
+        })
+    ));
+}
+
+#[test]
 fn one_late_vcl_byte_changes_the_following_removal_and_output_constraints() {
     assert_eq!(raw(LOW_DELAY.to_vec()).presentation().displays().len(), 7);
     for (byte, mask, reason) in [

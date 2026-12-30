@@ -357,6 +357,34 @@ fn c6_replaces_the_whole_nal_and_reescapes_new_message_boundaries() {
     }
 }
 
+#[test]
+fn an_empty_promoted_payload_belongs_to_its_size_field() {
+    for following in [&[][..], &[133, 4, 0xb8, 1, 1, 0x80]] {
+        let raw = [&[133, 3, 0xb8, 0, 0][..], following, &[0x80]].concat();
+        let sei = plain(Prefix, &raw).unwrap();
+        let Some(VvcSeiProjection::Promoted { ebsp, origins }) =
+            sei.extract_ols(&raw, 0, 0, &[0], true, false).unwrap()
+        else {
+            panic!("expected OLS 0 promotion")
+        };
+        let promoted = plain(Prefix, &ebsp).unwrap();
+        let (at, issue) = promoted
+            .timing_groups()
+            .next()
+            .unwrap()
+            .buffering_period_issue
+            .unwrap();
+        assert_eq!((at, issue), (2, VvcSeiIssue::Truncated));
+        assert_eq!(
+            origins.original_byte(at),
+            (!following.is_empty()).then_some(8)
+        );
+        assert_eq!(origins.original_payload_start(at), Some(5));
+        assert_eq!(origins.original_payload_start(0), None);
+        assert_eq!(origins.original_payload_start(u32::MAX), None);
+    }
+}
+
 fn invalid_wrapper(placement: VvcSei, payload: &[u8], field: &str) {
     let rbsp = [&[133, payload.len() as u8], payload, &[42, 1, 0x59, 0x80]].concat();
     let raw = rbsp_vec_to_ebsp_bytes(rbsp);

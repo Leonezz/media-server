@@ -60,12 +60,14 @@ pub struct VvcSeiSource<T> {
     pub rbsp_offset: u32,
 }
 
-/// The NAL responsible for a picture-order failure. Each index is relative
+/// The signal responsible for a picture-order failure. Each index is relative
 /// to the complete `units()` of the picture's original access unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcOrderSignal {
     /// The PT at the later removal or display endpoint, even on a delayed release.
     PictureTiming(usize),
+    /// The current picture is missing a mandatory PT. No SEI index exists.
+    MissingPictureTiming,
     /// The first NAL crossing the current removal interval or CPB byte limit.
     HrdBytes(usize),
     /// The first field can belong to an earlier access unit.
@@ -378,9 +380,9 @@ impl<T: Copy> VvcOutputOrder<T> {
         Ok(batch)
     }
 
-    /// As [Self::observe], reporting a proven SEI
-    /// violation at its original picture ID and SEI. Other failures do not
-    /// invent a source or invoke the callback.
+    /// As [Self::observe], reporting a proven violation at its original
+    /// picture ID and signal. A missing PT identifies only the picture.
+    /// Failures with no attributable source do not invoke the callback.
     pub fn observe_tracked<S>(
         &mut self,
         au: &VvcAccessUnit<S>,
@@ -391,6 +393,13 @@ impl<T: Copy> VvcOutputOrder<T> {
             self.reset();
         }
         let result = (|| {
+            if let Some(reason) = au.missing_picture_timing() {
+                return Err(OutputError::Signal {
+                    id,
+                    signal: VvcOrderSignal::MissingPictureTiming,
+                    reason,
+                });
+            }
             let time = if let Some((nal, _)) = au.picture_timing_source() {
                 self.clock
                     .get_or_insert_with(Default::default)
