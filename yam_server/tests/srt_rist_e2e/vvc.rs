@@ -813,10 +813,13 @@ async fn rtsp_record_reordered(
             for f in frames {
                 tx.send(f).await.unwrap();
             }
-            let mut mux = MpegTsMuxer::new(Default::default()).unwrap();
+            let config = mpegts_adapter::MpegTsMuxConfig::default();
+            let mut mux = MpegTsMuxer::new(config).unwrap();
             let mut bytes = BytesMut::new();
+            let mut timestamps = Vec::new();
             let mut last = None;
             let mut anchor = None;
+            let mut audio_origin = None;
             let mut count = 0;
             let mut audio_count = 0;
             let mut audio_config = false;
@@ -827,6 +830,17 @@ async fn rtsp_record_reordered(
                     let dts = frame.get_decode_timestamp_ns();
                     assert!(dts >= program_dts, "DTS {dts} after {program_dts}");
                     program_dts = dts;
+                    let ticks =
+                        |ns| mpegts_adapter::ns_to_ticks_mod33(ns, config.base_timestamp_ticks);
+                    timestamps.push((
+                        if frame.is_video() {
+                            config.video_pid
+                        } else {
+                            config.audio_pid
+                        },
+                        ticks(frame.get_presentation_timestamp_ns()),
+                        ticks(dts),
+                    ));
                 }
                 mux.push_frame(&frame, &mut bytes).unwrap();
                 if let MediaFrame::AudioConfig { config, .. } = &frame {
@@ -836,8 +850,13 @@ async fn rtsp_record_reordered(
                 }
                 if let MediaFrame::Audio { .. } = &frame {
                     assert!(audio_config && count > 0);
-                    let expected = audio_count * 1024 * 1_000_000_000 / 48_000;
-                    assert!(frame.get_decode_timestamp_ns().abs_diff(expected) <= 1);
+                    let dts = frame.get_decode_timestamp_ns();
+                    let expected = *audio_origin.get_or_insert(dts)
+                        + audio_count * 1024 * 1_000_000_000 / 48_000;
+                    assert!(
+                        dts.abs_diff(expected) <= 1,
+                        "{transport:?} AAC packet {audio_count} after {count} video packets, expected {expected} ns, got {dts} ns"
+                    );
                     audio_count += 1;
                     continue;
                 }
@@ -874,7 +893,35 @@ async fn rtsp_record_reordered(
                 );
                 count += 1;
             }
-            assert!(!bytes.is_empty());
+            if audio {
+                // Audio starts at the presentation of POC 0. The first decoded
+                // picture is POC 7, so a zero DTS is not a shared PTS origin.
+                // RECORD and PLAY each project one SR per clock, with half a
+                // tick of rounding and three ns for fixed-point conversions.
+                let per_hop =
+                    500_000_000_u64.div_ceil(90_000) + 500_000_000_u64.div_ceil(48_000) + 3;
+                let video = anchor.unwrap();
+                let first_audio = audio_origin.unwrap();
+                assert!(
+                    video.abs_diff(i128::from(first_audio)) <= u128::from(2 * per_hop),
+                    "{transport:?} POC 0 at {video} ns, first AAC at {first_audio} ns"
+                );
+            }
+            let packets = bytes.chunks_exact(mpegts_formats::TS_PACKET_LEN);
+            assert!(packets.remainder().is_empty());
+            let pts_dts: Vec<_> = packets
+                .map(|packet| TsPacket::decode_exact(packet).unwrap())
+                .filter(|p| {
+                    p.payload_unit_start_indicator
+                        && (p.pid == config.video_pid || p.pid == config.audio_pid)
+                })
+                .map(|p| {
+                    let (pes, _) = PesHeader::decode_prefix(p.payload.as_ref()).unwrap();
+                    let pts = pes.pts.unwrap();
+                    (p.pid, pts, pes.dts.unwrap_or(pts))
+                })
+                .collect();
+            assert_eq!(pts_dts, timestamps);
             ctl.send(ClientControl::Stop).await.unwrap();
             drop(tx);
         };
