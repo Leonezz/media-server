@@ -58,8 +58,8 @@ pub enum Operation {
     /// Cb/Cr). Chroma needs a single owning luma block. Fractional and scaled
     /// translation use regular, smooth, sharp or bilinear filters. Scaling
     /// reports the reference grid in 1/1024 component samples. Translation
-    /// supports luma leaves up to 256x256. Wedge and difference masks
-    /// require luma leaves up to 64x64.
+    /// supports luma leaves up to 256x256, including difference masks.
+    /// Wedge masks require luma leaves up to 64x64.
     /// All AV2 modes require visible
     /// source samples and an output without display grain. VVC
     /// supports unfiltered translational Skip or AMVP

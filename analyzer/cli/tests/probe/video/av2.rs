@@ -1357,6 +1357,36 @@ fn difference_masks_use_unrounded_luma_with_independent_reference_grids() {
     }
 }
 
+// AVM 1.0.0. Same 192x128 signal as avm-scaled-large-pair, with
+// masked and difference-weighted prediction enabled. avmdec raw SHA-256
+// 81033a61a578a3f973eff1f5fb69ded7e058ef77e7f191f616bf1db072a1e64f.
+const SPLIT_DIFFERENCE: &str = "../../codec/av2/tests/data/avm-difference-split-scaled.obu";
+
+#[test]
+fn split_difference_keeps_each_reference_across_kernel_boundaries() {
+    for (picture, xy, values, first, output, slots) in [
+        ("2", "63,63", [9136, 7344], 25, 503, [1, 0]),
+        ("2", "64,63", [9216, 7310], 25, 503, [1, 0]),
+        ("3", "64,64", [7259, 8032], 26, 482, [0, 2]),
+    ] {
+        let node = scaled_pair(SPLIT_DIFFERENCE, picture, xy, "y");
+        assert_eq!(node["blend"], "difference_mask");
+        assert_eq!(node["value"], output);
+        for i in [0, 1] {
+            let op = &node["operations"][i];
+            assert_eq!(op["picture"], slots[i]);
+            assert_eq!(op["slot"], slots[i]);
+            assert_eq!(op.get("scale").is_some(), slots[i] == 0);
+            assert_eq!(op["interpolated"], values[i]);
+            let weight = [first, 64 - first][i];
+            assert_eq!(
+                op["difference_mask"],
+                json!({"weight":weight,"denominator":64,"inverted":true})
+            );
+        }
+    }
+}
+
 #[test]
 fn chroma_difference_masks_keep_the_complete_luma_footprint() {
     // AVM 1.0.0. I420 and I444 are the streams above. For I422 use the
@@ -1367,6 +1397,11 @@ fn chroma_difference_masks_keep_the_complete_luma_footprint() {
     let high = "../../codec/av2/tests/data/avm-difference-420-10.obu";
     let middle = "../../codec/av2/tests/data/avm-difference-422-8.obu";
     let full = "../../codec/av2/tests/data/avm-difference-444-8.obu";
+    // AVM 1.0.0 lossless 191x191 I420 and 128x128 I422. Raw SHA-256
+    // b8ac634e160c15c2a04cded83be664e9dc54a59f43733825ea0170a5ff4e5ea4
+    // 490962de2d65be0f260dc2ecf2894d9c6b8f64fafa4d420b89544c544e08908e
+    let odd = "../../codec/av2/tests/data/avm-difference-lossless-420.obu";
+    let half = "../../codec/av2/tests/data/avm-difference-lossless-422.obu";
     // Rounding the positive masks before inversion gives 442, 345, 97
     // and 104 on the subsampled points. Even 4:4:4 uses a luma mask.
     for (file, picture, xy, plane, [x, y], weights, first, raw, output) in [
@@ -1416,6 +1451,61 @@ fn chroma_difference_masks_keep_the_complete_luma_footprint() {
         ),
         (full, "3", "0,0", "cb", [0, 0], &[43], 43, [2795, 3223], 183),
         (full, "3", "0,0", "cr", [0, 0], &[43], 43, [2967, 2025], 166),
+        (
+            odd,
+            "2",
+            "0,2",
+            "cb",
+            [0, 2],
+            &[39; 4],
+            39,
+            [1632, 2400],
+            121,
+        ),
+        (
+            half,
+            "2",
+            "64,65",
+            "cr",
+            [64, 65],
+            &[42; 2],
+            42,
+            [1344, 2688],
+            113,
+        ),
+        (
+            SPLIT_DIFFERENCE,
+            "2",
+            "64,64",
+            "cr",
+            [64, 64],
+            &[25, 24, 24, 24],
+            24,
+            [8272, 8924],
+            542,
+        ),
+        (
+            SPLIT_DIFFERENCE,
+            "2",
+            "150,60",
+            "cb",
+            [150, 60],
+            &[25, 25, 26, 26],
+            26,
+            [8464, 8577],
+            533,
+        ),
+        (
+            SPLIT_DIFFERENCE,
+            "3",
+            "128,64",
+            "cb",
+            [128, 64],
+            &[26; 4],
+            26,
+            [9882, 9312],
+            596,
+        ),
     ] {
         let r = report(&[
             "video",
@@ -1455,19 +1545,19 @@ fn chroma_difference_masks_keep_the_complete_luma_footprint() {
             let weight = [weight, 64 - weight][slot];
             assert_eq!(
                 op["difference_mask"],
-                json!({"weight":weight,"denominator":64,"inverted":file != full})
+                json!({"weight":weight,"denominator":64,"inverted":first < 32})
             );
         }
     }
     // The rightmost chroma cell in the odd-width picture has no full
     // luma mask. A missing root and an incomplete frontier stay distinct.
-    let trace = |xy| {
+    let trace = |file, picture, xy| {
         [
             "video",
             "trace",
-            high,
+            file,
             "--picture",
-            "4",
+            picture,
             "--component",
             "cb",
             "--xy",
@@ -1475,8 +1565,9 @@ fn chroma_difference_masks_keep_the_complete_luma_footprint() {
             "--require-complete",
         ]
     };
-    probe(&trace("36,16"), 4);
-    let mut args = trace("7,7").to_vec();
+    probe(&trace(high, "4", "36,16"), 4);
+    probe(&trace(odd, "2", "190,0"), 4);
+    let mut args = trace(high, "4", "7,7").to_vec();
     args.extend(["--depth", "1"]);
     let partial = json_status(&args, 5);
     assert_eq!(partial["status"], "partial");

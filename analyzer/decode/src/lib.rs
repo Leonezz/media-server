@@ -45,9 +45,9 @@ pub use elementary::native_samples;
 pub const AV2_TRACE_FRACTIONAL_MAX_SIDE: u32 =
     codec_av2::decode::block_map::SamplePlan::MAX_FRACTIONAL_LUMA_SIDE;
 
-/// Largest AV2 leaf with a verified explicit wedge or difference mask.
-pub const AV2_TRACE_EXPLICIT_MASK_MAX_SIDE: u32 =
-    codec_av2::decode::block_map::SamplePlan::MAX_EXPLICIT_MASK_LUMA_SIDE;
+/// Largest AV2 luma leaf with a wedge mask.
+pub const AV2_TRACE_WEDGE_MAX_SIDE: u32 =
+    codec_av2::decode::block_map::SamplePlan::MAX_WEDGE_LUMA_SIDE;
 
 /// VVC deblocking exclusion distances in luma and chroma samples respectively.
 pub const VVC_TRACE_DEBLOCKING_MARGINS: (u32, u32) = (
