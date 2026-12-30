@@ -7,7 +7,7 @@ use codec_h26x::{SeiPayload, VvcNeuralSignal as Signal, VvcSeiMessages};
 use std::collections::BTreeMap;
 
 mod history;
-pub(super) use history::History;
+pub(super) use history::{History, layers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcNeuralUpdateKind {
@@ -293,6 +293,7 @@ impl AuSei<'_> {
         &mut self,
         actual: u64,
     ) -> Result<(), (usize, VvcCodecError)> {
+        let linked = self.processing.has_orders(&self.nesting.processing);
         let declarations = &mut self.nesting.neural;
         if !self.neural.projected {
             declarations.start(self.targets.lighting.starts);
@@ -307,6 +308,48 @@ impl AuSei<'_> {
             declarations
                 .observe(&mut checks, &mut event)
                 .map_err(|error| (raw, error))?;
+            let u = &event.update;
+            let whole = u.whole & u.layers;
+            if linked && whole != 0 {
+                use codec_h26x::VvcProcessingNeural as Filter;
+                match &event.signal {
+                    Signal::Characteristics(c) if !c.ignored() => self.processing.direct(
+                        u.source,
+                        whole,
+                        u.before,
+                        &event.data,
+                        Filter::Characteristics {
+                            id: c.nnpfc_id,
+                            base: c.nnpfc_base_flag,
+                            suitability: c
+                                .properties
+                                .as_ref()
+                                .and_then(|p| p.explicit_suitability()),
+                        },
+                        None,
+                    ),
+                    Signal::Activation(a) if let Some(active) = &a.activation => {
+                        let id = a.nnpfa_target_id;
+                        let base = active.nnpfa_target_base_flag;
+                        for l in layers(whole & u.known) {
+                            if let Some(values) = declarations.suitability(&checks, l, id, base) {
+                                self.processing.direct(
+                                    u.source,
+                                    1u64 << l,
+                                    u.before,
+                                    &event.data,
+                                    Filter::Activation {
+                                        target_id: id,
+                                        base,
+                                    },
+                                    Some(values),
+                                );
+                            }
+                        }
+                    }
+                    _ => (),
+                }
+            }
             self.targets.neural.0.push(event.update);
         }
         Ok(())

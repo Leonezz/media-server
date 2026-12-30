@@ -11,6 +11,8 @@ use std::{
 };
 use wire_codec::WireCodecError;
 
+mod filters;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VvcProcessingUpdateKind {
     Order {
@@ -235,6 +237,9 @@ struct Layer {
     prefixed: [u64; 4],
     partial: [u64; 4],
     chains: BTreeMap<u8, Arc<Chain>>,
+    // A fixed 8-bit ID space, pruned separately for the two selectors.
+    direct_filters: BTreeSet<u8>,
+    wrapped_filters: BTreeSet<u8>,
     retained: usize,
 }
 
@@ -253,7 +258,21 @@ impl Layer {
                 "processing order ID absent from first PU of CLVS",
             ));
         }
-        for entry in order.entries.iter().filter(|e| !e.po_sei_wrapping_flag) {
+        for entry in &order.entries {
+            if matches!(
+                entry.po_sei_payload_type,
+                VvcProcessingType::NeuralFilterCharacteristics
+                    | VvcProcessingType::NeuralFilterActivation
+            ) {
+                if entry.po_sei_wrapping_flag {
+                    self.wrapped_filters.insert(id);
+                } else {
+                    self.direct_filters.insert(id);
+                }
+            }
+            if entry.po_sei_wrapping_flag {
+                continue;
+            }
             let kind = entry.po_sei_payload_type as usize;
             let (current, other) = if entry.prefix.is_some() {
                 (&mut self.prefixed, &self.direct)
@@ -331,6 +350,7 @@ pub(super) struct Pending {
     incomplete: u64,
     orders: Vec<(usize, u64, Arc<VvcSeiProcessingOrder>)>,
     containers: Vec<Container>,
+    filters: Vec<filters::Fact>,
 }
 
 impl Pending {
@@ -341,10 +361,10 @@ impl Pending {
         starts: u64,
     ) -> Result<(), (usize, VvcCodecError)> {
         let mut work = ChainBudget::default();
-        for (raw, layers, order) in self.orders {
+        for &(raw, layers, ref order) in &self.orders {
             history
                 .change(layers & actual, |layer, known| {
-                    layer.order(&order, known, &mut work)
+                    layer.order(order, known, &mut work)
                 })
                 .map_err(|e| (raw, e))?;
         }
@@ -355,7 +375,7 @@ impl Pending {
         }
         // PON may precede its SPO in the same PU. All order declarations
         // have been seen before any association is tested here.
-        for item in self.containers {
+        for item in &self.containers {
             history
                 .change(item.layers & actual, |layer, known| {
                     let mut used = 0;
@@ -376,7 +396,7 @@ impl Pending {
                 })
                 .map_err(|e| (item.raw, e))?;
         }
-        Ok(())
+        self.check_filters(actual, history)
     }
 }
 
@@ -468,6 +488,21 @@ impl AuSei<'_> {
                                 m.header,
                                 m.rbsp_offset,
                             )?;
+                            if let Some(signal) = m.neural() {
+                                self.processing.filters.push(filters::Fact::wrapped(
+                                    Source {
+                                        raw,
+                                        kept,
+                                        offset: m.rbsp_offset,
+                                    },
+                                    whole,
+                                    !self.neural.vcl,
+                                    &data,
+                                    signal,
+                                    entry.pon_processing_order,
+                                    self.processing.containers.len(),
+                                ));
+                            }
                             children.push(Child {
                                 kind: kind as u16,
                                 stage: entry.pon_processing_order,

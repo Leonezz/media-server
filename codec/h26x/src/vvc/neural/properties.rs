@@ -111,6 +111,17 @@ pub struct VvcNeuralMetadata {
 }
 
 impl VvcNeuralProperties {
+    /// Explicit human-viewing and machine-analysis values, respectively.
+    /// §8.30.1.2 tests presence, so an absent extension is not [0, 0].
+    pub fn explicit_suitability(&self) -> Option<[Suitability; 2]> {
+        self.metadata.as_ref().map(|m| {
+            [
+                m.nnpfc_for_human_viewing_idc,
+                m.nnpfc_for_machine_analysis_idc,
+            ]
+        })
+    }
+
     pub(super) fn ignored(&self) -> bool {
         self.format.ignored()
             || self

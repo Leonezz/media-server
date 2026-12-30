@@ -79,9 +79,20 @@ fn message(kind: u8, data: Vec<u8>) -> Vec<u8> {
 // §8.28.1.1, a real-valued luma tensor. The last two bytes stand in for
 // an ISO/IEC 15938-17 payload. They are deliberately not executable.
 fn inline(base: bool, prompt: Option<&[u8]>, width: u64, cost: Option<[u64; 5]>) -> Vec<u8> {
+    inline_metadata(7, base, prompt, width, cost, None)
+}
+
+fn inline_metadata(
+    id: u64,
+    base: bool,
+    prompt: Option<&[u8]>,
+    width: u64,
+    cost: Option<[u64; 5]>,
+    usage: Option<u8>,
+) -> Vec<u8> {
     let mut b = MsbBitWriter::new();
     b.write_bits(16, 1).unwrap();
-    b.write_ue(7).unwrap();
+    b.write_ue(id).unwrap();
     b.write_bit(base);
     b.write_ue(0).unwrap();
     b.write_bit(true);
@@ -114,7 +125,12 @@ fn inline(base: bool, prompt: Option<&[u8]>, width: u64, cost: Option<[u64; 5]>)
         b.write_ue(k).unwrap();
         b.write_ue(size).unwrap();
     }
-    b.write_ue(0).unwrap();
+    if let Some(n) = usage {
+        b.write_ue(4).unwrap();
+        b.write_bits(4, n.into()).unwrap();
+    } else {
+        b.write_ue(0).unwrap();
+    }
     b.byte_align_zero();
     b.write_bytes(&[0x70, 0x1a]).unwrap();
     message(210, b.into_vec())
@@ -416,4 +432,224 @@ fn neural_removed_carrier_does_not_turn_a_valid_target_into_a_missing_base() {
             assert_eq!(chosen.units()[local.nal].1.original(), &19);
         }
     }
+}
+
+// H.274 §8.30.1.2. A prefix below includes its length and alignment;
+// the last significant bit of the ID distinguishes 7 from 8.
+const ID7: &[u8] = &[6, 0x11];
+const ID8: &[u8] = &[6, 0x13];
+
+fn chain(id: u8, usage: u8, entries: &[(u16, u8, bool, &[u8])]) -> Vec<u8> {
+    let mut body = vec![id, usage << 4, ((entries.len() - 1) * 2) as u8];
+    for &(kind, stage, wrapped, prefix) in entries {
+        body.extend(
+            ((u16::from(wrapped) << 15) | (kind << 1) | u16::from(!prefix.is_empty()))
+                .to_be_bytes(),
+        );
+        body.push(stage);
+    }
+    for &(_, _, _, prefix) in entries {
+        body.extend_from_slice(prefix);
+    }
+    body.push(0x40);
+    message(213, body)
+}
+
+fn pon(entries: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut body = vec![0, 7, (entries.len() - 1) as u8];
+    for &(stage, data) in entries {
+        body.push(stage);
+        body.extend_from_slice(data);
+    }
+    message(214, body)
+}
+
+#[test]
+fn neural_actual_characteristics_qualify_the_spo_id_only_in_matching_stages() {
+    let order = |wrapped, prefix: &[u8], target: &[u8]| {
+        chain(
+            7,
+            8,
+            &[(210, 0, wrapped, prefix), (211, 1, wrapped, target)],
+        )
+    };
+    for prefix in [&[][..], &[15, 0, 1]] {
+        for wrapped in [false, true] {
+            let data = if wrapped {
+                pon(&[(0, BASE)])
+            } else {
+                BASE.to_vec()
+            };
+            let good = order(wrapped, prefix, ID7);
+            let bad = order(wrapped, prefix, ID8);
+            physical(picture(0, &[&data, &good])).unwrap();
+            assert_eq!(physical(picture(0, &[&data, &bad])).err(), Some(5));
+            assert_eq!(
+                single(
+                    &mut VvcAccessUnitAssembler::default(),
+                    &picture(0, &[&bad, &data])
+                ),
+                Err(6)
+            );
+            // Both the PON-target association and whether the step
+            // actually accepts a wrapped 210 must be considered.
+            physical(picture(0, &[&data, &order(!wrapped, prefix, ID8)])).unwrap();
+        }
+    }
+    physical(picture(0, &[BASE, &order(false, &[15, 0, 2], ID8)])).unwrap();
+    // An unprefixed later stage could activate ID 7.
+    let free = chain(
+        7,
+        8,
+        &[
+            (210, 0, false, &[]),
+            (211, 1, false, ID8),
+            (211, 2, true, &[]),
+        ],
+    );
+    physical(picture(0, &[BASE, &free])).unwrap();
+}
+
+#[test]
+fn neural_spo_last_process_uses_the_selected_explicit_suitability_pair() {
+    let base = inline_metadata(7, true, None, 15, None, Some(14));
+    let change = inline_metadata(7, false, None, 15, None, Some(8));
+    let pair = [&base[..], &change].concat();
+    let wrong = chain(7, 8, &[(211, 1, false, ID7)]);
+    let ok = chain(7, 14, &[(211, 1, false, ID7)]);
+    physical(picture(0, &[&ok, &pair, ACTIVE])).unwrap();
+    physical(picture(0, &[&wrong, &pair, UPDATED])).unwrap();
+    assert_eq!(physical(picture(0, &[&ok, &pair, UPDATED])).err(), Some(7));
+    assert_eq!(
+        physical(picture(0, &[&wrong, &pair, ACTIVE])).err(),
+        Some(7)
+    );
+    // A missing extension does not signal an explicit pair of zeroes.
+    physical(picture(0, &[&wrong, BASE, ACTIVE])).unwrap();
+    // A property following the last process does not change that process.
+    let property = chain(7, 8, &[(211, 1, false, &[]), (144, 2, false, &[])]);
+    assert_eq!(
+        physical(picture(0, &[&property, &base, ACTIVE])).err(),
+        Some(7)
+    );
+    for unrelated in [
+        chain(7, 8, &[(211, 1, false, ID8)]),
+        chain(7, 8, &[(211, 1, true, ID7)]),
+        chain(7, 8, &[(211, 1, false, ID7), (19, 2, false, &[])]),
+    ] {
+        physical(picture(0, &[&unrelated, &base, ACTIVE])).unwrap();
+    }
+    let mut reader = VvcAccessUnitAssembler::default();
+    single(&mut reader, &picture(0, &[&wrong, &base])).unwrap();
+    assert_eq!(single(&mut reader.clone(), &picture(1, &[ACTIVE])), Err(1));
+    single(&mut reader, &picture(1, &[&change, UPDATED])).unwrap();
+    single(&mut reader, &picture(2, &[UPDATED])).unwrap();
+}
+
+#[test]
+fn neural_spo_uses_the_pre_vcl_update_even_for_a_suffix_activation() {
+    for (first, next, ok) in [(14, 8, true), (8, 14, false)] {
+        let first = inline_metadata(7, false, None, 15, None, Some(first));
+        let next = inline_metadata(7, false, None, 15, None, Some(next));
+        let order = chain(7, 14, &[(211, 1, false, ID7)]);
+        let mut r = VvcAccessUnitAssembler::default();
+        let pair = [&inline(true, None, 15, None)[..], &first].concat();
+        single(&mut r, &picture(0, &[&order, &pair])).unwrap();
+        let mut units = picture(1, &[]);
+        let payload = prefix(0, [&next[..], UPDATED].concat());
+        units.insert(
+            2,
+            VvcNalUnit::try_new(
+                VvcNaluHeader::new(VvcNaluType::SuffixSeiNut),
+                payload.payload().clone(),
+            )
+            .unwrap(),
+        );
+        assert_eq!(single(&mut r, &units), if ok { Ok(()) } else { Err(2) });
+    }
+}
+
+#[test]
+fn neural_spo_wrapped_use_is_checked_across_containers_without_escaping_the_chain() {
+    let base = inline_metadata(7, true, None, 15, None, Some(14));
+    let c = pon(&[(0, &base)]);
+    let a = pon(&[(1, ACTIVE)]);
+    let good = chain(7, 14, &[(210, 0, true, &[]), (211, 1, true, ID7)]);
+    let wrong = chain(7, 8, &[(210, 0, true, &[]), (211, 1, true, ID7)]);
+    for skip in [0, 4096] {
+        let mut data = [42, 1, 0x55].repeat(skip);
+        data.extend(nested(&c));
+        let mut second = [42, 1, 0x55].repeat(skip);
+        second.extend(nested(&a));
+        let au = VvcAccessUnit::try_new(None, picture(0, &[&data, &second, &good])).unwrap();
+        assert_eq!(au.neural_updates().count(), 0);
+        assert_eq!(
+            physical(picture(0, &[&data, &second, &wrong])).err(),
+            Some(6)
+        );
+    }
+    // Chain 8 or an unwrapped final entry does not consume chain 7's activation.
+    let mut other = a.clone();
+    other[3] = 8;
+    physical(picture(0, &[&c, &other, &wrong])).unwrap();
+    let direct = chain(7, 8, &[(210, 0, true, &[]), (211, 1, false, ID7)]);
+    physical(picture(0, &[&c, &a, &direct])).unwrap();
+    // The PON can match one stage without all of its children applying.
+    let selected = chain(7, 8, &[(210, 0, true, &[]), (211, 1, true, &[7, 0x11])]);
+    physical(picture(0, &[&pon(&[(0, &base), (1, ACTIVE)]), &selected])).unwrap();
+}
+
+#[test]
+fn neural_spo_matching_respects_whole_picture_and_layer_coverage() {
+    let base = inline_metadata(7, true, None, 15, None, Some(14));
+    let wrong = chain(7, 8, &[(211, 1, false, ID7)]);
+    let stream =
+        VvcAnnexB::decode_exact(include_bytes!("../../../../tests/vtm-ilrp.vvc").as_slice())
+            .unwrap();
+    let mut units: Vec<_> = stream.units()[..13].iter().map(|u| u.nal.clone()).collect();
+    units.insert(11, prefix(1, ACTIVE.to_vec()));
+    units.insert(6, prefix(0, [&nested(&base)[..], &wrong].concat()));
+    physical(units.clone()).unwrap();
+    units[6] = prefix(0, [nested(&base), nested(&wrong)].concat());
+    assert_eq!(physical(units).err(), Some(12));
+
+    let stream =
+        VvcAnnexB::decode_exact(include_bytes!("../../../../tests/vtm-subpic-id31.vvc").as_slice())
+            .unwrap();
+    let mut units: Vec<_> = stream.units()[..6].iter().map(|u| u.nal.clone()).collect();
+    let part = |m: &[u8]| [&[133, (m.len() + 2) as u8, 0x5a, 0xe0][..], m].concat();
+    for ms in [
+        [&base[..], &wrong, &part(ACTIVE)].concat(),
+        [&base[..], &part(&wrong), ACTIVE].concat(),
+    ] {
+        let mut pu = units.clone();
+        pu.insert(2, prefix(0, ms));
+        physical(pu).unwrap();
+    }
+    units.insert(2, prefix(0, [&base[..], &wrong, ACTIVE].concat()));
+    assert_eq!(physical(units).err(), Some(2));
+}
+
+#[test]
+fn neural_spo_full_product_and_limit_share_only_prefix_evidence() {
+    // 256 chains × 128 entries and 256 actual PON children. Include
+    // an unwrapped stage to test the last two available direct records.
+    let mut steps = vec![(210, 0, true, &[][..]); 126];
+    steps.extend([(210, 0, false, &[][..]), (211, 1, true, &[][..])]);
+    let orders: Vec<_> = (0..=u8::MAX).flat_map(|id| chain(id, 8, &steps)).collect();
+    let mut body = vec![255];
+    body.extend(0..=u8::MAX);
+    body.push(255);
+    for id in 0..256 {
+        body.push(0);
+        body.extend(inline_metadata(id, true, None, 15, None, None));
+    }
+    let container = message(214, body);
+    let mut direct = Vec::new();
+    for id in 512..514 {
+        direct.extend(inline_metadata(id, true, None, 15, None, None));
+    }
+    physical(picture(0, &[&orders, &container, &direct])).unwrap();
+    direct.extend(inline_metadata(514, true, None, 15, None, None));
+    assert!(physical(picture(0, &[&orders, &container, &direct])).is_err());
 }

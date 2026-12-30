@@ -544,3 +544,48 @@ fn processing_order_requires_a_later_activation_for_each_explicit_filter_id() {
     let v = valid_order(&[(210, 0, 0, Some(max)), (211, 255, 0, Some(max))]);
     assert_eq!(ids(&v), [Some(max), Some(max)]);
 }
+
+#[test]
+fn processing_order_omitted_neural_children_keep_only_chain_local_identity() {
+    use crate::{VvcProcessingDetail, VvcProcessingNeural as Neural, VvcProcessingSignal};
+    let mut body = vec![0, 7, 2, 0, 210, 5, 0, 1, 0x10, 0x80, 0xad];
+    body.extend([1, 211, 3, 0x10, 0x85, 0x10, 1, 211, 1, 0x11]);
+    for skip in [0, MAX_SEI_MESSAGES] {
+        let mut raw = [42, 1, 0x55].repeat(skip);
+        let start = raw.len() as u32;
+        raw.extend([133, (body.len() + 3) as u8, 0x30, 214, body.len() as u8]);
+        raw.extend_from_slice(&body);
+        raw.push(0x80);
+        let m = plain(Prefix, &rbsp_vec_to_ebsp_bytes(raw)).unwrap();
+        assert_eq!(m.neural_payloads(0).count(), 0);
+        let (_, _, _, _, VvcProcessingSignal::Nesting(pon)) =
+            m.processing_payloads(0).next().unwrap()
+        else {
+            panic!()
+        };
+        let entry = |i: usize| &pon.entries[i].message;
+        assert_eq!(
+            entry(0).neural(),
+            Some(Neural::Characteristics {
+                id: 7,
+                base: false,
+                suitability: None
+            })
+        );
+        assert_eq!(
+            entry(1).neural(),
+            Some(Neural::Activation {
+                target_id: 7,
+                base: false
+            })
+        );
+        assert_eq!(entry(2).neural(), None);
+        for (i, offset) in [11, 19, 25].into_iter().enumerate() {
+            assert_eq!(entry(i).rbsp_offset, start + offset);
+            assert_eq!(
+                matches!(entry(i).detail, VvcProcessingDetail::Omitted),
+                skip != 0
+            );
+        }
+    }
+}

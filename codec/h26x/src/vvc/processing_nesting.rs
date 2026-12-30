@@ -39,6 +39,8 @@ pub struct VvcProcessingMessage {
     /// Known syntax before any extensions or uninterpreted tail.
     pub interpreted_bits: u32,
     pub detail: VvcProcessingDetail,
+    // Only needed when the detailed child was omitted.
+    omitted_neural: Option<VvcProcessingNeural>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +54,49 @@ pub enum VvcProcessingDetail {
     Omitted,
 }
 
+/// Minimal chain-local evidence for §8.30.1.2, even after omission of
+/// child detail. No model, URI, prompt or activation extension is retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VvcProcessingNeural {
+    Characteristics {
+        id: u32,
+        base: bool,
+        /// Explicit values only, in human and machine order.
+        suitability: Option<[super::processing::VvcProcessingSuitability; 2]>,
+    },
+    /// An actual activation. A cancellation does not target a model.
+    Activation { target_id: u32, base: bool },
+}
+
+impl VvcProcessingNeural {
+    fn from_data(data: &SeiData<VvcSeiPayload>) -> Option<Self> {
+        match data {
+            SeiData::Codec(VvcSeiPayload::NeuralFilterCharacteristics(c)) if !c.ignored() => {
+                Some(Self::Characteristics {
+                    id: c.nnpfc_id,
+                    base: c.nnpfc_base_flag,
+                    suitability: c.properties.as_ref().and_then(|p| p.explicit_suitability()),
+                })
+            }
+            SeiData::Codec(VvcSeiPayload::NeuralFilterActivation(a)) => Some(Self::Activation {
+                target_id: a.nnpfa_target_id,
+                base: a.activation.as_ref()?.nnpfa_target_base_flag,
+            }),
+            _ => None,
+        }
+    }
+}
+
 impl VvcProcessingMessage {
+    /// The child is usable only in a matching PON stage, never as an
+    /// activation in the enclosing picture's ordinary NNPF catalogue.
+    pub fn neural(&self) -> Option<VvcProcessingNeural> {
+        match &self.detail {
+            VvcProcessingDetail::Parsed(data) => VvcProcessingNeural::from_data(data),
+            _ => self.omitted_neural,
+        }
+    }
+
     fn detail_bytes(&self) -> usize {
         match &self.detail {
             VvcProcessingDetail::Parsed(data) => size_of_val(data.as_ref()) + detail_bytes(data),
@@ -119,15 +163,18 @@ impl VvcProcessingMessage {
                 Ok(message)
             })
         })?;
+        let mut omitted_neural = None;
         let detail = if envelope {
             VvcProcessingDetail::UnsupportedContainer
         } else if let Some(remaining) = left.checked_sub(size_of_val(&data) + detail_bytes(&data)) {
             *left = remaining;
             VvcProcessingDetail::Parsed(Box::new(data))
         } else {
+            omitted_neural = VvcProcessingNeural::from_data(&data);
             VvcProcessingDetail::Omitted
         };
         Ok(Self {
+            omitted_neural,
             header,
             rbsp_offset,
             interpreted_bits,
@@ -250,6 +297,7 @@ impl VvcProcessingSignal {
                         pon_processing_order: e.pon_processing_order,
                         message: VvcProcessingMessage {
                             header: m.header,
+                            omitted_neural: m.neural(),
                             rbsp_offset: m.rbsp_offset,
                             interpreted_bits: m.interpreted_bits,
                             detail: if matches!(m.detail, VvcProcessingDetail::UnsupportedContainer)

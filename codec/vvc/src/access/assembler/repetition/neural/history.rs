@@ -48,8 +48,11 @@ fn fits(value: VvcNeuralComplexity, base: VvcNeuralComplexity) -> bool {
         )
 }
 
+type Suitability = [codec_h26x::VvcProcessingSuitability; 2];
+
 struct Fields {
     format: VvcNeuralFormat,
+    suitability: Option<Suitability>,
     prompt: Option<Range<usize>>,
     complexity: Option<VvcNeuralComplexity>,
 }
@@ -62,6 +65,7 @@ impl Fields {
             format,
             prompt,
             complexity: p.complexity,
+            suitability: p.explicit_suitability(),
         })
     }
 
@@ -170,7 +174,7 @@ enum Update {
     #[default]
     None,
     Partial,
-    Known,
+    Known(Option<Suitability>),
 }
 
 #[derive(Clone, Default)]
@@ -234,7 +238,7 @@ impl Table {
     }
 }
 
-fn layers(mut bits: u64) -> impl Iterator<Item = u8> {
+pub(in crate::access::assembler::repetition) fn layers(mut bits: u64) -> impl Iterator<Item = u8> {
     std::iter::from_fn(move || {
         if bits == 0 {
             return None;
@@ -261,6 +265,12 @@ pub(super) struct Checks {
     work: usize,
 }
 
+impl Checks {
+    fn selected(&self, l: u8, id: u32, item: &Item) -> Update {
+        self.prior.get(&(l, id)).copied().unwrap_or(item.update)
+    }
+}
+
 impl History {
     pub(in crate::access::assembler::repetition) fn end(&mut self, ended: u64) {
         self.complete &= !ended;
@@ -273,6 +283,26 @@ impl History {
             if table.count == 0 {
                 self.table = None;
             }
+        }
+    }
+
+    /// Reuse the very same pre-VCL update selection as the activation.
+    /// The SPO constraint only refers to explicitly present syntax.
+    pub(super) fn suitability(
+        &self,
+        checks: &Checks,
+        l: u8,
+        id: u32,
+        base: bool,
+    ) -> Option<Suitability> {
+        let item = self.table.as_ref()?.get(l, id)?;
+        if base {
+            return item.base.as_ref()?.fields.suitability;
+        }
+        if let Update::Known(value) = checks.selected(l, id, item) {
+            value
+        } else {
+            None
         }
     }
 
@@ -324,7 +354,7 @@ impl History {
                         if u.before & mask == 0 {
                             checks.prior.entry((l, id)).or_insert(item.update);
                         }
-                        item.update = Update::Known;
+                        item.update = Update::Known(fields.as_ref().and_then(|f| f.suitability));
                     }
                 }
                 if owners != 0 {
@@ -375,9 +405,7 @@ impl History {
                             if item.update == Update::None && complete {
                                 return Err(VvcCodecError::picture("NNPFA targets absent update"));
                             }
-                            if checks.prior.get(&(l, id)).copied().unwrap_or(item.update)
-                                != Update::Known
-                            {
+                            if !matches!(checks.selected(l, id, item), Update::Known(_)) {
                                 continue;
                             }
                         }

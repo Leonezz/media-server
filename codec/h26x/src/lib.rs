@@ -77,8 +77,8 @@ pub use vvc::processing::{
     VvcProcessingSuitability, VvcProcessingType, VvcSeiProcessingOrder,
 };
 pub use vvc::processing_nesting::{
-    VvcProcessingChild, VvcProcessingDetail, VvcProcessingMessage, VvcProcessingOrderNesting,
-    VvcProcessingSignal,
+    VvcProcessingChild, VvcProcessingDetail, VvcProcessingMessage, VvcProcessingNeural,
+    VvcProcessingOrderNesting, VvcProcessingSignal,
 };
 pub use vvc::text_description::{
     VvcDescriptionString, VvcTextContent, VvcTextDescriptionInfo, VvcTextDescriptionRef,
