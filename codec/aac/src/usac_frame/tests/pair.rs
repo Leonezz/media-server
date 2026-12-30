@@ -414,17 +414,20 @@ fn pending_right_domain_and_final_fac_have_distinct_synthesis_limits() {
     );
     assert_eq!(unknown.end, FrameEnd::NeedsPreviousWindow);
     assert!(unknown.synthesis_priming(context).unwrap().is_empty());
-    let (mixed, _) = checked(PAIR, MIXED);
-    // The left spectrum is unresolved but both mode bits were read.
-    // Only the pending right side has an LPD predecessor.
-    let history = mixed.syntax_history(&config).unwrap();
-    assert_eq!(
-        unknown.synthesis_priming(context.with_history(&history)),
-        Err(SynthesisLimit::Unsupported {
-            bit: 1,
-            tool: UnsupportedTool::CoreTransition
-        })
-    );
+    // The current left spectrum is unresolved but both mode bits
+    // were read. The right predecessor may itself be short of a model
+    // or a complete TCX at an unsupported core rate.
+    for (prior, tool) in [
+        (&[0x26, 0x40, 0x08][..], UnsupportedTool::CoreTransition),
+        (MIXED, UnsupportedTool::LpdRate),
+    ] {
+        let (frame, _) = checked(PAIR, prior);
+        let history = frame.syntax_history(&config).unwrap();
+        assert_eq!(
+            unknown.synthesis_priming(context.with_history(&history)),
+            Err(SynthesisLimit::Unsupported { bit: 1, tool })
+        );
+    }
     for (bytes, tool) in [
         (&[0x26, 0x40, 0x08][..], UnsupportedTool::MixedCorePair),
         (MIXED, UnsupportedTool::MixedCorePair),

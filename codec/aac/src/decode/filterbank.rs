@@ -59,6 +59,8 @@ impl Transform {
         static SHORT: OnceLock<Transform> = OnceLock::new();
         static LONG_960: OnceLock<Transform> = OnceLock::new();
         static SHORT_120: OnceLock<Transform> = OnceLock::new();
+        static TCX_192: OnceLock<Transform> = OnceLock::new();
+        static TCX_384: OnceLock<Transform> = OnceLock::new();
         static USAC_LONG: OnceLock<Transform> = OnceLock::new();
         static USAC_SHORT: OnceLock<Transform> = OnceLock::new();
         static FAC_48: OnceLock<Transform> = OnceLock::new();
@@ -73,6 +75,8 @@ impl Transform {
             960 => &LONG_960,
             120 => &SHORT_120,
             768 => &USAC_LONG,
+            384 => &TCX_384,
+            192 => &TCX_192,
             96 => &USAC_SHORT,
             48 => &FAC_48,
             64 => &FAC_64,
@@ -195,13 +199,13 @@ impl Transform {
     }
 }
 
-/// USAC FAC uses the unscaled DCT-IV in signed sample units, before
-/// applying the gain and the weighted LPC synthesis filter (§7.16.3).
-pub(super) fn fac_transform(spectrum: &[f32]) -> Vec<f32> {
+/// USAC FAC and TCX operate in signed sample units, with their own
+/// synthesis factors and folding rules.
+pub(super) fn dct_iv(spectrum: &[f32], scale: f64) -> Vec<f32> {
     let n = spectrum.len();
     let mut out = vec![0.; n];
     let mut scratch = vec![Complex64::default(); n];
-    Transform::for_size(n).scaled_dct_iv(spectrum, &mut scratch, 1., |i, x| out[i] = x);
+    Transform::for_size(n).scaled_dct_iv(spectrum, &mut scratch, scale, |i, x| out[i] = x);
     out
 }
 

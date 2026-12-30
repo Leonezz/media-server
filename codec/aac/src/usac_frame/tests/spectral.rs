@@ -622,7 +622,7 @@ fn only_contributing_pre_roll_children_restrict_synthesis() {
         frame.synthesis_priming(cold),
         Err(SynthesisLimit::Unsupported {
             bit: 37,
-            tool: UnsupportedTool::Tcx
+            tool: UnsupportedTool::LpdRate
         })
     );
     let (frame, _) = after(ROLL_MONO, &first, lpd);

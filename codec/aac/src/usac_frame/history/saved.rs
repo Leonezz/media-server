@@ -47,11 +47,15 @@ impl<M, L> ChannelState<M, L> {
         }
     }
 
-    fn complete_core(&self) -> bool {
+    pub(in crate::usac_frame) fn complete_core(&self) -> bool {
         matches!(
             self,
             Self::Fd {
                 window: Some(_),
+                ..
+            } | Self::Lpd {
+                window: Some(_),
+                lpc4: Some(_),
                 ..
             } | Self::Lpd {
                 last: Division::Acelp,
@@ -107,14 +111,15 @@ impl UsacFrame {
         })
     }
 
-    /// FD requires an arithmetic model, ACELP a terminal LPC filter.
+    /// FD and TCX require the last arithmetic model. All LPD endings
+    /// also require a terminal LPC filter.
     /// The caller checks transitions and owns the signal history.
     pub fn synthesis_history(&self, config: &UsacConfig) -> Option<SynthesisHistory> {
         if self.end != FrameEnd::Aligned {
             return None;
         }
-        // A final ACELP division does not prove the entire superframe
-        // was ACELP, or that both sides of a pair used the same domain.
+        // An intact tail cannot certify earlier blocks or the other
+        // side of a pair. Check the entire frame before saving it.
         config.check_synthesis().ok()?;
         self.check_tools(FrameContext::new(config)).ok()?;
         let saved = self.syntax_history(config)?;

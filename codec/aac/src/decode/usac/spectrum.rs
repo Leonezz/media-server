@@ -19,14 +19,14 @@ use std::ops::Range;
 pub(super) struct Noise(u32);
 
 impl Noise {
-    fn initial(side: Side) -> Self {
+    pub(super) fn initial(side: Side) -> Self {
         match side {
             Side::First => Self(0x3039),
             Side::Second => Self(0x10932),
         }
     }
 
-    fn sample(&mut self, amplitude: f32) -> f32 {
+    pub(super) fn sample(&mut self, amplitude: f32) -> f32 {
         self.0 = self.0.wrapping_mul(69069).wrapping_add(5);
         if self.0 & 0x10000 != 0 {
             -amplitude
@@ -111,7 +111,7 @@ impl<'a> Channel<'a> {
     /// The same effective sequence selects the MDST kernel and IMDCT ramps.
     pub(super) fn windowing(&self) -> Windowing {
         let switched = match self.previous {
-            Previous::Acelp(_) => true,
+            Previous::Lpd(_) => true,
             Previous::Fd(previous) => previous.is_some_and(|p| {
                 matches!(
                     p.info.window_sequence,

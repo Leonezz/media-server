@@ -7,8 +7,8 @@ use codec_aac::{
     decode::{
         LowBandInput, SbrEvidence, WindowInput,
         usac::{
-            AcelpEvidence, AcelpInput, ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence,
-            FdInput, Windowing,
+            ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence, FdInput, LpdBlockEvidence,
+            LpdEvidence, LpdInput, LpdKind, Windowing,
         },
     },
     mpeg4_configuration::{sbr_header::SbrPatches, usac_specific_config::UsacConfig},
@@ -57,9 +57,9 @@ fn qmf_sources(
         (input, core)
     });
     let predecessor = match &ch.core {
-        CoreEvidence::Acelp(ac) => ac.input.previous(),
+        CoreEvidence::Lpd(ac) => ac.input.previous(),
         CoreEvidence::Fd(FdEvidence {
-            input: FdInput::Acelp { prior, .. },
+            input: FdInput::Lpd { prior, .. },
             ..
         }) => Some(prior),
         CoreEvidence::Fd(_) => None,
@@ -108,8 +108,12 @@ fn fd_measurements(region: &mut AudioRegion, ch: FdEvidence) {
                 .series
                 .push(plot("Prior overlap", "Core sample", "FS", samples));
         }
-        FdInput::Acelp { prior, core_pcm } => {
-            region.fields.push(("Previous core", "ACELP".into()));
+        FdInput::Lpd {
+            last,
+            prior,
+            core_pcm,
+        } => {
+            region.fields.push(("Previous core", lp_name(last).into()));
             region.fields.push((
                 "Filter history",
                 if prior.inputs_back == 0 {
@@ -130,7 +134,14 @@ fn fd_measurements(region: &mut AudioRegion, ch: FdEvidence) {
     }
 }
 
-fn acelp_measurements(region: &mut AudioRegion, ch: AcelpEvidence) {
+fn lp_name(kind: LpdKind) -> &'static str {
+    match kind {
+        LpdKind::Acelp => "ACELP",
+        LpdKind::Tcx => "TCX",
+    }
+}
+
+fn lpd_measurements(region: &mut AudioRegion, ch: LpdEvidence) {
     let state = match ch.input.previous() {
         Some(previous) if previous.inputs_back == 0 => "Embedded pre-roll",
         Some(_) => "Previous access unit",
@@ -140,43 +151,76 @@ fn acelp_measurements(region: &mut AudioRegion, ch: AcelpEvidence) {
         ("Filter history", state.into()),
         (
             "Bass post-filter",
-            if ch.bpf_control_info { "On" } else { "Off" }.into(),
+            match (ch.bpf_control_info, ch.blocks.first()) {
+                (false, _) => "Off",
+                (true, Some(LpdBlockEvidence::Tcx { .. })) => "Inactive on TCX",
+                (true, _) => "On",
+            }
+            .into(),
         ),
         ("Core delay", format!("{} samples", ch.core_pcm.len() / 2)),
     ];
-    region.series = vec![
-        plot(
+    let mut raw = Vec::new();
+    let mut processed = Vec::new();
+    let mut gains = Vec::new();
+    for (index, block) in ch.blocks.into_iter().enumerate() {
+        match block {
+            LpdBlockEvidence::Acelp {
+                excitation,
+                enhanced,
+            } => {
+                raw.extend(excitation);
+                processed.extend(enhanced);
+            }
+            LpdBlockEvidence::Tcx { spectrum, gain } => {
+                gains.push(format!("{} lines × {gain:.4}", spectrum.len()));
+                region.series.push(plot(
+                    &format!("TCX {} shaped spectrum", index + 1),
+                    "Spectral line",
+                    "coefficient",
+                    spectrum,
+                ));
+            }
+        }
+    }
+    let (description, overlap) = if gains.is_empty() {
+        region.series.push(plot(
             "Adaptive and fixed excitation",
             "Core sample",
             "amplitude",
-            ch.excitation,
-        ),
-        plot(
+            raw,
+        ));
+        region.series.push(plot(
             "Enhanced excitation",
             "Core sample",
             "amplitude",
-            ch.enhanced,
-        ),
-        plot(
-            "LP synthesis after de-emphasis",
-            "Core sample",
-            "amplitude",
-            ch.synthesis,
-        ),
-        plot("Delayed core PCM", "Core sample", "FS", ch.core_pcm),
-    ];
-    if let AcelpInput::Overlap { prior, samples } = ch.input {
+            processed,
+        ));
+        ("LP synthesis after de-emphasis", "Overlap entering ACELP")
+    } else {
+        region
+            .fields
+            .push(("TCX blocks and gains", gains.join(", ")));
+        (
+            "TCX synthesis before the final overlap",
+            "Overlap entering TCX",
+        )
+    };
+    region
+        .series
+        .push(plot(description, "Core sample", "amplitude", ch.synthesis));
+    region
+        .series
+        .push(plot("Delayed core PCM", "Core sample", "FS", ch.core_pcm));
+    if let LpdInput::Overlap { prior, samples } = ch.input {
         if prior.is_some() {
             region
                 .fields
                 .push(("Previous core", "Frequency domain".into()));
         }
-        region.series.push(plot(
-            "Overlap entering ACELP",
-            "Overlap sample",
-            "amplitude",
-            samples,
-        ));
+        region
+            .series
+            .push(plot(overlap, "Overlap sample", "amplitude", samples));
     }
 }
 
@@ -197,6 +241,7 @@ pub(super) fn build(
         return Err(AudioIssue::InvalidUnit);
     }
     let mut acelp_channels = 0;
+    let mut tcx_channels = 0;
     let mut transitions = 0;
     let mut packets = sbr.iter();
     let mut inputs = Vec::new();
@@ -218,17 +263,21 @@ pub(super) fn build(
         } else if extended {
             inputs.push(vec![current(ch.bits.clone())]);
         }
+        let core_name = match &ch.core {
+            CoreEvidence::Fd(_) => "FD",
+            CoreEvidence::Lpd(ac) => {
+                let kind = ac.blocks.first().ok_or(AudioIssue::InvalidUnit)?.kind();
+                match kind {
+                    LpdKind::Acelp => acelp_channels += 1,
+                    LpdKind::Tcx => tcx_channels += 1,
+                }
+                lp_name(kind)
+            }
+        };
         let mut region = AudioRegion {
             sample_codes: None,
             channels: AudioChannels::Output(channel),
-            label: format!(
-                "USAC {} · {}",
-                match &ch.core {
-                    CoreEvidence::Fd(_) => "FD",
-                    CoreEvidence::Acelp(_) => "ACELP",
-                },
-                layout.label(channel)
-            ),
+            label: format!("USAC {core_name} · {}", layout.label(channel)),
             samples: 0..n,
             sources: access.origins(ch.bits)?,
             fields: Vec::new(),
@@ -253,26 +302,33 @@ pub(super) fn build(
                             std::mem::take(spans),
                         )?;
                     }
-                    FdInput::Acelp { prior, core_pcm } => {
+                    FdInput::Lpd {
+                        last,
+                        prior,
+                        core_pcm,
+                    } => {
                         if lfe || core_pcm.len() != core_samples {
                             return Err(AudioIssue::InvalidUnit);
                         }
-                        transitions += 1;
+                        if *last == LpdKind::Tcx {
+                            tcx_channels += 1;
+                        } else {
+                            transitions += 1;
+                        }
                         region.sources.extend(input_origins(access, prior.clone())?);
                     }
                     FdInput::Overlap { .. } => {}
                 }
                 fd_measurements(&mut region, fd);
             }
-            CoreEvidence::Acelp(ac) => {
+            CoreEvidence::Lpd(ac) => {
                 if lfe || ac.core_pcm.len() != core_samples {
                     return Err(AudioIssue::InvalidUnit);
                 }
-                acelp_channels += 1;
                 if let Some(input) = ac.input.previous() {
                     region.sources.extend(input_origins(access, input.clone())?);
                 }
-                acelp_measurements(&mut region, ac);
+                lpd_measurements(&mut region, ac);
             }
         }
         if let Some((input, core)) = timing {
@@ -295,7 +351,12 @@ pub(super) fn build(
         fields.push(("Core samples", core_samples.to_string()));
         fields.push(("Output samples", n.to_string()));
         fields.push(("Sampling rate", format!("{rate} Hz")));
-        if acelp_channels + transitions > 0 {
+        if tcx_channels > 0 {
+            AudioSynthesis {
+                transform: "Core synthesis including TCX, spectral band replication and QMF synthesis",
+                history: "Transform channels use their own pending samples and prediction filters. QMF sources identify the selected low bands and extension controls.",
+            }
+        } else if acelp_channels + transitions > 0 {
             AudioSynthesis {
                 transform: "Core synthesis including ACELP, spectral band replication and QMF synthesis",
                 history: "The delayed ACELP core uses prior excitation and filter memory. QMF sources identify the selected low bands and extension controls. Predictors and filter state can span earlier access units.",
@@ -310,6 +371,15 @@ pub(super) fn build(
                 transform: "Inverse MDCT, overlap-add and QMF upsampling",
                 history: "Core overlap and QMF filter state can span earlier inputs or embedded pre-roll. Each LFE output uses the current core without high-band replication.",
             }
+        }
+    } else if tcx_channels > 0 {
+        AudioSynthesis {
+            transform: if acelp_channels + transitions > 0 {
+                "Core synthesis including ACELP and TCX"
+            } else {
+                "Core synthesis including TCX and transform overlap"
+            },
+            history: "TCX uses weighted LPC responses and delayed transform overlap. Each channel identifies its own input. Noise and prediction can depend on earlier frames.",
         }
     } else if transitions > 0 && transitions < layout.len() {
         AudioSynthesis {

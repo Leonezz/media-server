@@ -108,22 +108,28 @@ pub(super) fn fd_overlap(half: &[f32], length: usize) -> Vec<f32> {
     result
 }
 
+pub(super) fn gain(index: u8) -> f64 {
+    const GAIN_DIVISOR: f64 = 28.;
+    10.0_f64.powf(f64::from(index) / GAIN_DIVISOR)
+}
+
+pub(super) fn weighted(filter: &LpCoefficients) -> [f64; ORDER] {
+    const WEIGHT: f64 = 0.92;
+    std::array::from_fn(|i| filter.coefficients()[i + 1] * WEIGHT.powi((i + 1) as i32))
+}
+
 /// §7.16.3. Both directions use zero initial memory. When going back
 /// to FD the filter continues for a second FAC length with no excitation.
 pub(super) fn add_fac(output: &mut [f32], fac: &FacData, filter: &LpCoefficients) {
-    const WEIGHT: f64 = 0.92;
-    const GAIN_DIVISOR: f64 = 28.;
     let spectrum: Vec<_> = fac
         .code_book_indices
         .iter()
         .flat_map(|v| v.coefficients())
         .map(|x| x as f32)
         .collect();
-    let residual = filterbank::fac_transform(&spectrum);
-    let gain = 10.0_f64.powf(f64::from(fac.fac_gain) / GAIN_DIVISOR);
-    let taps = std::array::from_fn::<_, ORDER, _>(|i| {
-        filter.coefficients()[i + 1] * WEIGHT.powi((i + 1) as i32)
-    });
+    let residual = filterbank::dct_iv(&spectrum, 1.);
+    let gain = gain(fac.fac_gain);
+    let taps = weighted(filter);
     debug_assert!(output.len() == residual.len() || output.len() == 2 * residual.len());
     let mut past = [0.; ORDER];
     for (dest, value) in output

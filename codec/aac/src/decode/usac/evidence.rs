@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use super::{Channel, DecodeError, Decoder, IcsInfo, Previous, acelp};
+use super::{Channel, DecodeError, Decoder, IcsInfo, Previous, lpd};
 use crate::decode::{SbrEvidence, WindowInput, WindowSpan, filterbank::Windowing};
 
 /// One outer access unit. Embedded pre-roll never emits a second frame.
@@ -25,25 +25,25 @@ pub struct ChannelEvidence {
     pub core: CoreEvidence,
 }
 
-/// A predictive channel has no FD spectrum or overlap-add decomposition.
+/// LPD transform boundaries are independent of the FD window sequence.
 pub enum CoreEvidence {
     Fd(FdEvidence),
-    Acelp(AcelpEvidence),
+    Lpd(LpdEvidence),
 }
 
 /// Input actually used at the first LP boundary, including any FAC.
-pub enum AcelpInput {
+pub enum LpdInput {
     /// Half a frame in 16-bit units before the bass post-filter.
     /// At stream start the transform contribution is silent.
     Overlap {
         prior: Option<WindowInput>,
         samples: Vec<f32>,
     },
-    /// The previous predictor supplies excitation, synthesis and delay memory.
+    /// The previous LPD core supplies its terminal prediction and pending signal.
     Prediction(WindowInput),
 }
 
-impl AcelpInput {
+impl LpdInput {
     pub fn previous(&self) -> Option<&WindowInput> {
         match self {
             Self::Overlap { prior, .. } => prior.as_ref(),
@@ -52,17 +52,45 @@ impl AcelpInput {
     }
 }
 
-pub struct AcelpEvidence {
-    pub input: AcelpInput,
+pub struct LpdEvidence {
+    pub input: LpdInput,
     pub bpf_control_info: bool,
-    /// Raw adaptive and fixed codebook sum retained for future prediction.
-    pub excitation: Vec<f32>,
-    /// Input to LP synthesis after gain smoothing and pitch enhancement.
-    pub enhanced: Vec<f32>,
-    /// De-emphasized samples before the bass post-filter, in 16-bit units.
+    /// One entry per actual block, regardless of its duration.
+    pub blocks: Vec<LpdBlockEvidence>,
+    /// Current superframe before the delay and any post-filter. The
+    /// outgoing transform flank remains unfolded until its successor.
     pub synthesis: Vec<f32>,
     /// Delayed and normalized signal supplied to the output or QMF bank.
     pub core_pcm: Vec<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LpdKind {
+    Acelp,
+    Tcx,
+}
+
+pub enum LpdBlockEvidence {
+    Acelp {
+        /// Raw adaptive and fixed codebook sum retained for future prediction.
+        excitation: Vec<f32>,
+        /// Input to LP synthesis after gain smoothing and pitch enhancement.
+        enhanced: Vec<f32>,
+    },
+    Tcx {
+        /// Shaped spectral lines in natural order, before the transform gain.
+        spectrum: Vec<f32>,
+        gain: f64,
+    },
+}
+
+impl LpdBlockEvidence {
+    pub fn kind(&self) -> LpdKind {
+        match self {
+            Self::Acelp { .. } => LpdKind::Acelp,
+            Self::Tcx { .. } => LpdKind::Tcx,
+        }
+    }
 }
 
 pub struct FdEvidence {
@@ -91,9 +119,10 @@ pub enum FdInput {
         /// can also depend on earlier inputs.
         windows: Vec<WindowSpan>,
     },
-    Acelp {
+    Lpd {
+        last: LpdKind,
         prior: WindowInput,
-        /// The joined signal after draining the bass post-filter.
+        /// The joined signal, including any remaining bass post-filter delay.
         core_pcm: Vec<f32>,
     },
 }
@@ -125,20 +154,19 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub(super) fn record_acelp(
+    pub(super) fn record_lpd(
         &mut self,
         bits: &Range<usize>,
         bpf_control_info: bool,
-        measurements: acelp::Measurements,
+        measurements: lpd::Measurements,
         core_pcm: Vec<f32>,
     ) {
         self.channels.push(ChannelEvidence {
             bits: bits.clone(),
-            core: CoreEvidence::Acelp(AcelpEvidence {
+            core: CoreEvidence::Lpd(LpdEvidence {
                 input: measurements.input,
                 bpf_control_info,
-                excitation: measurements.excitation,
-                enhanced: measurements.enhanced,
+                blocks: measurements.blocks,
                 synthesis: measurements.synthesis,
                 core_pcm,
             }),
@@ -157,8 +185,9 @@ impl Capture {
             bits: bits.clone(),
         };
         let previous = match previous {
-            Previous::Acelp(s) => {
-                return FdInput::Acelp {
+            Previous::Lpd(s) => {
+                return FdInput::Lpd {
+                    last: s.kind(),
                     prior: prior_input(&s.bits),
                     core_pcm: block.to_vec(),
                 };

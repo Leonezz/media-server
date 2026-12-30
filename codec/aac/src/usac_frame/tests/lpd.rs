@@ -88,7 +88,7 @@ fn a_terminal_acelp_filter_does_not_admit_earlier_tcx_divisions() {
         assert!(matches!(
             frame.check_tools(FrameContext::new(&config)),
             Err(SynthesisLimit::Unsupported {
-                tool: UnsupportedTool::Tcx,
+                tool: UnsupportedTool::MixedLpd,
                 ..
             })
         ));

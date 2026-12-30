@@ -82,7 +82,7 @@ fn fac_spectra_use_an_unscaled_cosine_transform_for_both_window_lengths() {
         let mut input = vec![0.; n];
         input[1] = -4.;
         input[n - 1] = 3.;
-        for (i, sample) in filterbank::fac_transform(&input).into_iter().enumerate() {
+        for (i, sample) in filterbank::dct_iv(&input, 1.).into_iter().enumerate() {
             let a = PI * (i as f64 + 0.5) / n as f64;
             let expected = -4. * (a * 1.5).cos() + 3. * (a * (n as f64 - 0.5)).cos();
             assert!((f64::from(sample) - expected).abs() < 1e-6);
@@ -110,17 +110,24 @@ fn fac_residual_seeds_excitation_and_synthesis_at_both_frame_lengths() {
         let next = d.decode(mono(n, Start::Continued)).unwrap();
         check(next.pcm[half], 66);
         check(next.pcm[half + 1], 136);
-        let CoreEvidence::Acelp(ac) = &next.channels[0].core else {
+        let CoreEvidence::Lpd(ac) = &next.channels[0].core else {
             panic!()
         };
-        let AcelpInput::Prediction(prior) = &ac.input else {
+        let LpdInput::Prediction(prior) = &ac.input else {
             panic!()
         };
         assert_eq!(prior.inputs_back, 1);
         assert_eq!(prior.bits, first.channels[0].bits);
         assert!(ac.bpf_control_info);
         assert_eq!(ac.core_pcm, next.pcm);
-        assert_ne!(ac.excitation, ac.enhanced);
+        let LpdBlockEvidence::Acelp {
+            excitation,
+            enhanced,
+        } = &ac.blocks[0]
+        else {
+            panic!()
+        };
+        assert_ne!(excitation, enhanced);
         assert_eq!(ac.synthesis.len(), n);
     }
 }
@@ -252,7 +259,7 @@ fn separate_predictors_survive_pcm_only_reads_and_late_parse_failure() {
             }
         }
         for (side, channel) in output.channels.iter().enumerate() {
-            let CoreEvidence::Acelp(ac) = &channel.core else {
+            let CoreEvidence::Lpd(ac) = &channel.core else {
                 panic!()
             };
             assert!(
@@ -292,7 +299,7 @@ fn esbr_consumes_the_delayed_core_at_each_output_ratio() {
                 w.write_bits(53, 0xe000_0000_0000).unwrap();
             }
             let output = d.decode(w.into_bytes()).unwrap();
-            let CoreEvidence::Acelp(ac) = &output.channels[0].core else {
+            let CoreEvidence::Lpd(ac) = &output.channels[0].core else {
                 panic!()
             };
             assert_eq!(ac.core_pcm.len(), n);
@@ -301,6 +308,23 @@ fn esbr_consumes_the_delayed_core_at_each_output_ratio() {
             check(output.pcm[index], expected);
         }
     }
+}
+
+#[test]
+fn an_unsupported_change_of_lpd_coder_preserves_the_transform_for_retry() {
+    use super::tcx::{LONG, TWO_MEDIUM};
+
+    let mut d = decoder(SCE);
+    let mut plain = decoder(SCE);
+    assert_eq!(decode(&mut d, LONG), decode(&mut plain, LONG));
+    assert!(matches!(
+        d.decode_pcm(mono(1024, Start::Continued)),
+        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
+            bit: 1,
+            tool: UnsupportedTool::MixedLpd
+        }))
+    ));
+    assert_eq!(decode(&mut d, TWO_MEDIUM), decode(&mut plain, TWO_MEDIUM));
 }
 
 // FDK AAC, cross-checked with libxaac. The short spectrum has energy
@@ -390,10 +414,10 @@ fn switching_from_fd_uses_the_unwindowed_tail_and_the_actual_fac_length() {
         {
             check(current.pcm[i], sample);
         }
-        let CoreEvidence::Acelp(ac) = &current.channels[0].core else {
+        let CoreEvidence::Lpd(ac) = &current.channels[0].core else {
             panic!()
         };
-        let AcelpInput::Overlap {
+        let LpdInput::Overlap {
             prior: Some(prior),
             samples,
         } = &ac.input
@@ -434,10 +458,10 @@ fn stereo_transition_uses_each_reconstructed_channel_after_upmix() {
         let output = d.decode(switch.clone()).unwrap();
         assert_eq!(output.pcm, plain.decode_pcm(switch).unwrap());
         for (side, ch) in output.channels.iter().enumerate() {
-            let CoreEvidence::Acelp(ac) = &ch.core else {
+            let CoreEvidence::Lpd(ac) = &ch.core else {
                 panic!()
             };
-            let AcelpInput::Overlap {
+            let LpdInput::Overlap {
                 prior: Some(prior),
                 samples,
             } = &ac.input
@@ -482,10 +506,10 @@ fn separate_windows_select_the_fac_length_per_channel_and_retry_atomically() {
     let frame = d.decode(switch(Start::LongFac)).unwrap();
     assert_eq!(frame.pcm, plain.decode_pcm(switch(Start::LongFac)).unwrap());
     for (side, ch) in frame.channels.iter().enumerate() {
-        let CoreEvidence::Acelp(ac) = &ch.core else {
+        let CoreEvidence::Lpd(ac) = &ch.core else {
             panic!()
         };
-        let AcelpInput::Overlap { samples, .. } = &ac.input else {
+        let LpdInput::Overlap { samples, .. } = &ac.input else {
             panic!()
         };
         if side == 0 {
@@ -541,7 +565,12 @@ fn returning_to_fd_drains_the_delayed_half_frame_and_preserves_the_next_overlap(
         let out = d.decode(Bytes::from_static(packet)).unwrap();
         assert_eq!(out.pcm, decode(&mut plain, packet));
         let evidence = fd_evidence(&out.channels[0]);
-        let FdInput::Acelp { prior, core_pcm } = &evidence.input else {
+        let FdInput::Lpd {
+            last: LpdKind::Acelp,
+            prior,
+            core_pcm,
+        } = &evidence.input
+        else {
             panic!()
         };
         assert_eq!(prior.inputs_back, 1);
@@ -646,7 +675,7 @@ fn each_side_of_the_pair_returns_with_its_own_duration() {
         for (side, ch) in out.channels.iter().enumerate() {
             let fd = fd_evidence(ch);
             assert_eq!(fd.info.is_short(), side == 0);
-            let FdInput::Acelp { core_pcm, .. } = &fd.input else {
+            let FdInput::Lpd { core_pcm, .. } = &fd.input else {
                 panic!()
             };
             assert!(core_pcm.iter().eq(out.pcm[side..].iter().step_by(2)));
@@ -691,7 +720,7 @@ fn syntax_only_speech_outside_the_supported_clock_cannot_prime_fd() {
         fd.synthesis_priming(context),
         Err(SynthesisLimit::Unsupported {
             bit: 1,
-            tool: UnsupportedTool::AcelpRate
+            tool: UnsupportedTool::LpdRate
         })
     ));
 }
@@ -717,7 +746,7 @@ fn entropy_reset_does_not_replace_excitation_or_short_window_history() {
         decoder(MONO).decode_pcm(start.clone()),
         Err(DecodeError::Limit(SynthesisLimit::Unsupported {
             bit: 1,
-            tool: UnsupportedTool::AcelpRate
+            tool: UnsupportedTool::LpdRate
         }))
     ));
     d.decode_pcm(start).unwrap();
@@ -767,10 +796,10 @@ fn embedded_acelp_primes_once_and_retains_physical_child_offsets() {
             measured.pcm,
             plain.decode_pcm(mono(1024, Start::Continued)).unwrap()
         );
-        let CoreEvidence::Acelp(ac) = &measured.channels[0].core else {
+        let CoreEvidence::Lpd(ac) = &measured.channels[0].core else {
             panic!()
         };
-        let AcelpInput::Prediction(prior) = &ac.input else {
+        let LpdInput::Prediction(prior) = &ac.input else {
             panic!()
         };
         assert_eq!(prior.inputs_back, back);

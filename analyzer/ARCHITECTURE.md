@@ -1439,7 +1439,7 @@ configuration gate and the per-AU synthesis checks. Only pre-roll children
 needed for a cold start contribute tool restrictions. Missing history is
 a decode failure, not evidence of an unsupported tool. The decoder owns
 one continuous stream. Arithmetic contexts, noise seeds, tails, pair
-prediction, ACELP state and QMF state commit together. The compact
+prediction, LPD state and QMF state commit together. The compact
 syntax history preserves each slot and channel without
 retaining a parsed frame, pre-roll children or their spectral pairs. A cold
 start uses embedded pre-roll without emitting child audio. An independent
@@ -1480,9 +1480,19 @@ when present, uses the last interpolated subframe filter. The bass filter
 drains across this join. An FD correction needs an ACELP predecessor even
 on an entropy-independent frame. The analyzer records the speech source
 and the actual filtered core PCM for this frame. Ordinary overlap-add
-measurements resume on the next FD frame. TCX, mixed domains within a pair
-and internal FAC remain unsupported. The same checks apply between
-contributing pre-roll units.
+measurements resume on the next FD frame.
+
+Pure TCX uses the same 6–24 kHz core and LP history. One full block, two
+half blocks, four quarter blocks or a half block before or after two
+quarter blocks span 768 or 1024 samples. Each channel can choose its own
+partition. The decoder fills spectral holes, applies adaptive low-frequency
+de-emphasis, scales the gain and shapes the spectrum using both weighted
+LP responses. It folds the inverse transform into a delayed half-frame.
+The last unwindowed flank stays with the terminal LP state. It can feed
+another TCX block or an FD frame without FAC. Entering from FD uses the
+physical tail and the sine transition, including after eight short windows.
+Mixing FD and LPD within a pair, ACELP/TCX switches and internal FAC remain
+unsupported. The same checks apply between contributing pre-roll units.
 Conventional eSBR uses a 1024-sample core with 32 analysis bands at 2:1
 or a 768-sample core with 24 analysis bands at 8:3. Both produce 32 QMF
 slots and 2048 samples per output channel. At 4:1 a 1024-sample core feeds
@@ -1578,8 +1588,9 @@ and float WAV export keep the original element order. WAVE uses a zero
 channel mask when the layout cannot be represented in speaker-bit order.
 Only a selected analysis captures intermediate signals. ACELP shows
 the original and enhanced excitation, de-emphasized synthesis and
-delayed core PCM. Its current and preceding elements supply the signal
-and state. It has no FD overlap-add decomposition. FD shows quantized
+delayed core PCM. TCX shows each shaped spectrum and gain, the synthesis
+signal and delayed core PCM. Both use the current and preceding elements
+for signal and state, with no FD overlap-add decomposition. FD shows quantized
 lines, reconstructed spectrum, inverse transform and windowed samples.
 The overlap owner stays
 with each channel's tail, even across a PCM-only request. Its element
