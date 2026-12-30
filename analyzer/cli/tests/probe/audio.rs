@@ -1116,6 +1116,61 @@ fn packet_start_bit(source: &[u8], packet: &[u8]) -> usize {
 }
 
 #[cfg(feature = "deep-analysis")]
+fn audio_row<'a>(data: &'a Value, name: &str) -> &'a Value {
+    data["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["label"].as_str().unwrap().starts_with(name))
+        .unwrap()
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn usac_mps_output_keeps_both_sets_of_spatial_parameters_on_seek() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usac-mps.m4a");
+    let file = path.to_str().unwrap();
+    let asc = &[0xf9, 0x46, 0x43, 0x62, 0x04, 0x0b, 0x22, 0x40, 0];
+    let first = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x0b, 0xb2, 0x90, 0x03,
+        0x9d, 0xd9, 0xf0,
+    ][..];
+    let held = &[0x14, 0x80, 0x17, 0xd1, 0x70, 0x1c, 0, 0, 0, 0, 0, 0x05][..];
+    let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, held])], None);
+    let a = packet_start_bit(&source, first);
+    let b = packet_start_bit(&source, held);
+    std::fs::write(file, source).unwrap();
+    let doctor = report(&["doctor", file, "--decode", "--require-complete"]);
+    assert_eq!(doctor["coverage"]["decode"]["checked"], 2);
+    let sample = report(&[
+        "audio",
+        "sample",
+        file,
+        "--record",
+        "2",
+        "--sample",
+        "1495",
+        "--channel",
+        "1",
+    ]);
+    let data = &sample["data"];
+    assert!((data["value"].as_f64().unwrap() * 32768. - 1686.).abs() < 1.2);
+    let parameters = &audio_row(data, "MPEG Surround 2-1-2")["sources"];
+    assert_eq!(
+        *parameters,
+        json!([
+            {"record":2, "media_bits":{"start":b + 91,"end":b + 96}},
+            {"record":1, "media_bits":{"start":a + 119,"end":a + 141}}
+        ])
+    );
+    let output = &audio_row(data, "Output PCM")["sources"];
+    for source in parameters.as_array().unwrap() {
+        assert!(output.as_array().unwrap().contains(source));
+    }
+}
+
+#[cfg(feature = "deep-analysis")]
 #[test]
 fn usac_delayed_qmf_distinguishes_the_two_records_and_the_active_tool() {
     let dir = tempfile::tempdir().unwrap();
@@ -1140,22 +1195,14 @@ fn usac_delayed_qmf_distinguishes_the_two_records_and_the_active_tool() {
     assert_eq!(sample["status"], "partial");
     let data = &sample["data"];
     assert!((data["value"].as_f64().unwrap() * 32768. + 509.).abs() < 1.2);
-    fn row<'a>(data: &'a Value, name: &str) -> &'a Value {
-        data["rows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["label"].as_str().unwrap().starts_with(name))
-            .unwrap()
-    }
     assert!(
-        row(data, "USAC FD")["fields"]
+        audio_row(data, "USAC FD")["fields"]
             .as_array()
             .unwrap()
             .contains(&json!(["QMF input", "Previous access unit"]))
     );
     assert_eq!(
-        row(data, "Output PCM")["sources"],
+        audio_row(data, "Output PCM")["sources"],
         json!([
             {"record":1, "media_bits":{"start":a + 1,"end":a + 47}},
             {"record":2, "media_bits":{"start":b + 38,"end":b + 92}}
@@ -1179,11 +1226,11 @@ fn usac_delayed_qmf_distinguishes_the_two_records_and_the_active_tool() {
     let data = &sample["data"];
     // libxaac S16. The same input under conventional patching yields 148.
     assert!((data["value"].as_f64().unwrap() * 32768. - 26.).abs() < 1.2);
-    let grid = row(data, "SBR ·");
+    let grid = audio_row(data, "SBR ·");
     let fields = grid["fields"].as_array().unwrap();
     assert!(fields.contains(&json!(["Transposition", "QMF harmonic"])));
     assert!(fields.contains(&json!(["Pitch in bins", "36"])));
-    let output = row(data, "Output PCM");
+    let output = audio_row(data, "Output PCM");
     assert_eq!(
         output["sources"],
         json!([

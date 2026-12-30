@@ -125,6 +125,17 @@ impl<'a> RenderedPcm<'a> {
     ) -> Result<(), AudioIssue> {
         let n = self.samples_per_channel();
         let core = self.core;
+        let label = |channel| {
+            if output(channel).sharing() == Some(AudioSharing::MpegSurround) {
+                format!(
+                    "Downmix · {} + {}",
+                    core.label(channel),
+                    core.label(channel + 1)
+                )
+            } else {
+                core.label(channel)
+            }
+        };
         // Use the renderer's nominal grid, not the final variable border
         // or a fixed number of core samples per QMF slot.
         let Some(first) = packets.first() else {
@@ -181,7 +192,7 @@ impl<'a> RenderedPcm<'a> {
                     format!("{} + {}", core.label(channel), core.label(peer)),
                 )
             } else {
-                (output(channel), core.label(channel))
+                (output(channel), label(channel))
             };
             let mut fields = vec![
                 (
@@ -259,7 +270,7 @@ impl<'a> RenderedPcm<'a> {
         }
         for ext in packets {
             let channel = usize::from(ext.channel);
-            let speaker = core.label(channel);
+            let speaker = label(channel);
             let extension_sources = current(ext.bits)?;
             let previous = if let Some(o) = &ext.pvc_overlap {
                 let sources = origins(o.input.clone())?;

@@ -11,6 +11,7 @@ mod checksum;
 mod filterbank;
 mod huffman;
 mod ld_mps;
+mod mps;
 mod prediction;
 mod qmf;
 mod sbr;

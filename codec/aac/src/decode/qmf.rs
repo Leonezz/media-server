@@ -15,6 +15,7 @@ pub(super) const SILENCE: Row = [C::new(0., 0.); BANDS];
 
 mod cldfb;
 pub(super) mod critical;
+pub(super) mod hybrid;
 mod mps;
 mod prototype;
 

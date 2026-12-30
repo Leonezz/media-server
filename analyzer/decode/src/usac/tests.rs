@@ -1,3 +1,5 @@
+mod spatial;
+
 use super::*;
 use analyzer_core::TrackId;
 use analyzer_inputs::{Inputs, demo, record_preview_compatible};

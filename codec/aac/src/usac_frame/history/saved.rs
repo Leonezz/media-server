@@ -6,7 +6,9 @@ use super::{
     ChannelState, Division, FrameContext, FrameEnd, FrameLayout, LpcFilter, Model, MpsHistory,
     Previous, SbrHistory, Side, Slot, UsacConfig, UsacFrame,
 };
-use crate::usac_frame::spectral::CarriedModel;
+use crate::{
+    mpeg4_configuration::usac_specific_config::StereoConfig, usac_frame::spectral::CarriedModel,
+};
 
 /// Retained syntax for the next access unit. Known modes and individual
 /// channels survive partial reads, without promoting an AU to a reset point.
@@ -76,11 +78,16 @@ impl SavedSlot {
         .map_models(Model::Carried, Box::as_ref)
     }
 
-    fn complete_core(&self, slot: &Slot) -> bool {
+    fn complete(&self, slot: &Slot) -> bool {
         match slot {
             Slot::Extension { .. } => true,
             Slot::Single(_) | Slot::Lfe => self.first.complete_core(),
-            Slot::Pair(_) => self.first.complete_core() && self.second.complete_core(),
+            Slot::Pair(pair) => {
+                self.first.complete_core()
+                    && (pair.mps212_config.is_none() || self.mps.is_some())
+                    && (pair.stereo_config_index == Some(StereoConfig::MonoMps)
+                        || self.second.complete_core())
+            }
         }
     }
 }
@@ -117,7 +124,7 @@ impl UsacFrame {
     /// also require a terminal LPC filter.
     /// The caller checks transitions and owns the signal history.
     pub fn synthesis_history(&self, config: &UsacConfig) -> Option<SynthesisHistory> {
-        if self.end != FrameEnd::Aligned {
+        if self.missing_synthesis_history(true).is_some() {
             return None;
         }
         // An intact tail cannot certify earlier blocks or the other
@@ -129,7 +136,7 @@ impl UsacFrame {
             .slots
             .iter()
             .zip(&self.layout.slots)
-            .all(|(state, slot)| state.complete_core(slot))
+            .all(|(state, slot)| state.complete(slot))
             .then_some(SynthesisHistory(saved))
     }
 }

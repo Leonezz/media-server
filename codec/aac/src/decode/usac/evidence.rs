@@ -3,6 +3,7 @@
 //! source even when its two reconstructed spectra differ.
 use std::ops::Range;
 
+use crate::mpeg4_configuration::usac_specific_config::Mps212Config;
 use bytes::Bytes;
 
 use super::{
@@ -14,13 +15,28 @@ use crate::decode::{SbrEvidence, WindowInput, WindowSpan, filterbank::Windowing}
 pub struct DecodedFrame {
     /// Interleaved in configured element order, with no presentation edits.
     pub pcm: Vec<f32>,
-    /// One entry per output channel, in the same order as the PCM.
+    /// One entry per coded channel. A spatial downmix can feed two outputs.
     pub channels: Vec<ChannelEvidence>,
     /// Transmitted SBR data in output order. Use `SbrEvidence::channel`
-    /// for the PCM index, since LFE channels carry no SBR data.
+    /// for the first output index. LFE and unsampled residuals carry no SBR.
     pub sbr: Vec<SbrEvidence>,
+    /// One entry per spatial element, in element order.
+    pub spatial: Vec<SpatialEvidence>,
     /// Final output transition. Core and QMF measurements precede it.
     pub fade_in: Option<FadeIn>,
+}
+
+/// Routes actually used by 2-1-2 synthesis. A residual configuration
+/// can consume two cores but use the downmix alone at zero residual bands.
+pub struct SpatialEvidence {
+    pub first_core: usize,
+    pub first_output: usize,
+    pub config: Mps212Config,
+    /// Range of the current spatial parameters in the outer AU.
+    pub bits: Range<usize>,
+    /// Previous matrix and filter state, including embedded pre-roll.
+    pub previous: Option<WindowInput>,
+    pub sets: usize,
 }
 
 /// Startup gain applied on the output clock, after channel interleaving.
@@ -154,6 +170,7 @@ impl Decoder {
         let mut capture = Capture {
             channels: Vec::with_capacity(self.config.core_channels()),
             sbr: Vec::new(),
+            spatial: Vec::new(),
             fade_in: None,
             // Without committed state, any measured tail can only come
             // from a child of this very same physical access unit.
@@ -164,6 +181,7 @@ impl Decoder {
             pcm,
             channels: capture.channels,
             sbr: capture.sbr,
+            spatial: capture.spatial,
             fade_in: capture.fade_in,
         })
     }
@@ -171,6 +189,7 @@ impl Decoder {
 
 pub(super) struct Capture {
     pub(super) sbr: Vec<SbrEvidence>,
+    pub(super) spatial: Vec<SpatialEvidence>,
     pub(super) fade_in: Option<FadeIn>,
     channels: Vec<ChannelEvidence>,
     pub(super) inputs_back: usize,

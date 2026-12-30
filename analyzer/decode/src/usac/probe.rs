@@ -1,5 +1,6 @@
 //! Selected-sample evidence. Clock edits and speaker order stay with the
-//! playback layer. Each region covers one output of its coded element.
+//! playback layer. Spatial regions can contribute to both outputs.
+mod spatial;
 use analyzer_playback::{
     AudioChannels, AudioOrigin, AudioProbe, AudioRegion, AudioSynthesis, ChannelLayout, Speaker,
 };
@@ -13,6 +14,7 @@ use codec_aac::{
     },
     mpeg4_configuration::{sbr_header::SbrPatches, usac_specific_config::UsacConfig},
 };
+use spatial::Route;
 
 use crate::{
     aac_evidence::{RenderedPcm, append_windows, input_origins, plot},
@@ -434,6 +436,7 @@ pub(super) fn build(
     let DecodedFrame {
         channels,
         sbr,
+        spatial,
         pcm,
         fade_in,
     } = decoded;
@@ -443,7 +446,8 @@ pub(super) fn build(
     let rendered = RenderedPcm::try_new(layout, layout, rate, &pcm)?;
     let n = rendered.samples_per_channel();
     let core_samples = clock.core_samples() as usize;
-    if channels.len() != layout.len() || n != clock.output_samples() as usize {
+    let core_count = channels.len();
+    if core_count != config.core_channels() || n != clock.output_samples() as usize {
         return Err(AudioIssue::InvalidUnit);
     }
     let mut sources = access.origins(0..1)?; // outer independence flag
@@ -462,21 +466,32 @@ pub(super) fn build(
     let mut inputs = Vec::new();
     let mut regions = Vec::with_capacity(channels.len());
     let mut windows = Vec::with_capacity(channels.len());
-    for (channel, ch) in channels.into_iter().enumerate() {
-        // ChannelOrder validates the LFE positions and the decoder
-        // requires a fully mapped layout in the same order as the PCM.
-        let lfe = matches!(layout.speakers()[channel], Speaker::Lfe | Speaker::Lfe2);
+    let routes = spatial::routes(&spatial, core_count, layout.len())?;
+    for (route, ch) in routes.into_iter().zip(channels) {
+        let (target, speaker) = match route {
+            Route::Direct(channel) => (AudioChannels::Output(channel), layout.label(channel)),
+            Route::Downmix(pair) => (spatial::shared(pair.first_output), "Downmix".to_owned()),
+            Route::UnusedResidual => (
+                AudioChannels::Unmapped,
+                "Residual · no active bands".to_owned(),
+            ),
+        };
+        let lfe = matches!(route, Route::Direct(i) if matches!(layout.speakers()[i], Speaker::Lfe | Speaker::Lfe2));
         let mut timing = None;
-        if extended && !lfe {
+        if extended && lfe {
+            inputs.push(vec![current(ch.bits.clone())]);
+        } else if extended && !matches!(route, Route::UnusedResidual) {
             let packet = packets
                 .next()
-                .filter(|p| usize::from(p.channel) == channel)
+                .filter(|p| usize::from(p.channel) == inputs.len())
                 .ok_or(AudioIssue::InvalidUnit)?;
-            let (sources, input) = qmf_sources(&ch, packet);
+            let (mut sources, input) = qmf_sources(&ch, packet);
             timing = input;
+            if let Route::Downmix(pair) = route {
+                regions.push(spatial::region(access, layout, pair, n, &mut sources)?);
+                inputs.push(sources.clone());
+            }
             inputs.push(sources);
-        } else if extended {
-            inputs.push(vec![current(ch.bits.clone())]);
         }
         let core_name = match &ch.core {
             CoreEvidence::Fd(_) => "FD",
@@ -497,8 +512,8 @@ pub(super) fn build(
         };
         let mut region = AudioRegion {
             sample_codes: None,
-            channels: AudioChannels::Output(channel),
-            label: format!("USAC {core_name} · {}", layout.label(channel)),
+            channels: target,
+            label: format!("USAC {core_name} · {speaker}"),
             samples: 0..n,
             sources: access.origins(ch.bits)?,
             fields: Vec::new(),
@@ -514,6 +529,9 @@ pub(super) fn build(
                         prior,
                         windows: spans,
                     } if !extended => {
+                        let Route::Direct(channel) = route else {
+                            return Err(AudioIssue::InvalidUnit);
+                        };
                         if let Some(prefix) = fades.get_mut(channel) {
                             after_fade_in(spans, prefix, access)?;
                         }
@@ -565,20 +583,29 @@ pub(super) fn build(
     if packets.next().is_some() {
         return Err(AudioIssue::InvalidUnit);
     }
-    let mut fields = vec![("Core channels", layout.len().to_string())];
+    let mut fields = vec![("Core channels", core_count.to_string())];
     let (synthesis, outputs) = if extended {
         let has_packets = !sbr.is_empty();
         let origins = |input| input_origins(access, input);
-        rendered.append_sbr(&mut regions, sbr, origins, AudioChannels::Output)?;
+        rendered.append_sbr(&mut regions, sbr, origins, |i| {
+            if spatial.iter().any(|p| p.first_output == i) {
+                spatial::shared(i)
+            } else {
+                AudioChannels::Output(i)
+            }
+        })?;
         let output_start = regions.len();
         rendered.append_pcm(&mut regions, &inputs, origins)?;
         fields.push(("Core samples", core_samples.to_string()));
         fields.push(("Output samples", n.to_string()));
         fields.push(("Sampling rate", format!("{rate} Hz")));
-        (
-            usage.extended(layout.len(), has_packets),
-            &regions[output_start..],
-        )
+        let synthesis = if spatial.is_empty() {
+            usage.extended(core_count, has_packets)
+        } else {
+            fields.push(("MPEG Surround pairs", spatial.len().to_string()));
+            spatial::SYNTHESIS
+        };
+        (synthesis, &regions[output_start..])
     } else {
         (usage.native(layout.len()), regions.as_slice())
     };

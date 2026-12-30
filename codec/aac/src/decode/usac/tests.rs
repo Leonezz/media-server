@@ -3,6 +3,7 @@
 //! itself retains floating-point precision and returns the untrimmed frame.
 mod acelp;
 mod mixed;
+mod mps;
 mod pvc;
 mod sbr;
 mod stereo;

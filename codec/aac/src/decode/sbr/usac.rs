@@ -2,26 +2,118 @@
 //! synthesis. Reconstruct levels here without consuming a second bitstream.
 //! ISO/IEC 23003-3:2020 §§7.5–7.6.
 use super::{
-    Channel, ChannelMode, Grid, Output, Packet, SbrHeaderSource, Settings, Synthesis, pvc, qmf,
+    Channel, Grid, NonFinite, Output, Packet, SbrEvidence, SbrHeaderSource, Settings, WindowInput,
+    channel_packets, pvc, qmf,
     scale::{Coding, EnvelopeMemory, PredictionError},
 };
 use crate::{
-    decode::usac::DecodeError,
-    mpeg4_configuration::usac_specific_config::{FrameLength, UsacConfig},
+    decode::{
+        mps::UsacState as UsacMps,
+        usac::{DecodeError, SpatialEvidence},
+    },
+    mpeg4_configuration::usac_specific_config::{Element, FrameLength, Mps212Config, UsacConfig},
     sbr::ScaleKind,
     usac_frame::{
-        CoreElement, EnvelopeData, FrameElement, HeaderSource, Patching, SbrChannels, SbrGrid,
-        SbrPrefix, SbrScaleFactors, SbrUpdate, UsacFrame,
+        CoreElement, EnvelopeData, FrameElement, HeaderSource, Mps212Data, Patching, SbrChannels,
+        SbrGrid, SbrPrefix, SbrScaleFactors, SbrUpdate, UsacFrame,
     },
 };
+
+#[derive(Default)]
+pub(in crate::decode) struct UsacState {
+    // Indexed by output, including LFE and the right synthesis bank
+    // of a downmix. Only channels with a packet carry SBR predictors.
+    channels: Vec<Channel>,
+    spatial: Vec<SpatialState>,
+}
+
+struct SpatialState {
+    filters: UsacMps,
+    bits: std::ops::Range<usize>,
+}
+
+pub(in crate::decode) struct Rendered {
+    pub state: UsacState,
+    pub pcm: Vec<f32>,
+    pub sbr: Vec<SbrEvidence>,
+    pub spatial: Vec<SpatialEvidence>,
+}
+
+struct Downmix<'a> {
+    config: &'a Mps212Config,
+    data: &'a Mps212Data,
+}
+
+/// Each route consumes one QMF analysis input, then produces either
+/// one output or a spatial pair. The optional second core of a pair
+/// is still decoded and committed even with zero residual bands.
+struct Route<'a> {
+    core: usize,
+    spatial: Option<Downmix<'a>>,
+}
+
+fn prepare<'a>(
+    config: &'a UsacConfig,
+    frame: &'a UsacFrame,
+    bank: qmf::Bank,
+    previous: &UsacState,
+) -> Result<(Vec<Route<'a>>, Vec<Packet>), DecodeError> {
+    let mut routes = Vec::new();
+    let mut packets = Vec::new();
+    let mut input = 0;
+    let mut output = 0;
+    for (element, syntax) in config.elements().iter().zip(&frame.elements) {
+        let FrameElement::Channel { core, sbr, mps } = syntax else {
+            continue;
+        };
+        let count = usize::from(element.core_channels());
+        let spatial = match (element, mps.as_deref()) {
+            (Element::Pair(pair), Some(data)) => Some(Downmix {
+                config: pair.mps212_config.as_ref().ok_or(DecodeError::Layout)?,
+                data,
+            }),
+            (_, None) => None,
+            _ => return Err(DecodeError::Layout),
+        };
+        let analyses = match (&core.element, sbr.as_deref()) {
+            (CoreElement::Lfe(_), None) => 1,
+            (CoreElement::Single(_) | CoreElement::Pair { .. }, Some(prefix)) => append_element(
+                prefix,
+                &core.bits,
+                bank,
+                &previous.channels,
+                output,
+                &mut packets,
+            )?,
+            _ => return Err(DecodeError::Layout),
+        };
+        match spatial {
+            Some(downmix) if analyses == 1 => routes.push(Route {
+                core: input,
+                spatial: Some(downmix),
+            }),
+            None if analyses == count => routes.extend((input..input + count).map(|core| Route {
+                core,
+                spatial: None,
+            })),
+            _ => return Err(DecodeError::Layout),
+        }
+        input += count;
+        output += usize::from(element.kind().channels());
+    }
+    if input != config.core_channels() || output != config.element_channels() {
+        return Err(DecodeError::Layout);
+    }
+    Ok((routes, packets))
+}
 
 pub(in crate::decode) fn render_usac(
     config: &UsacConfig,
     frame: &UsacFrame,
-    previous: &[Channel],
+    previous: &UsacState,
     core: &[f32],
     evidence_inputs_back: Option<usize>,
-) -> Result<Output, DecodeError> {
+) -> Result<Rendered, DecodeError> {
     let bank = match config.frame_length() {
         FrameLength::Sbr2To1 => qmf::Bank::Standard,
         FrameLength::Sbr8To3 => qmf::Bank::Usac8To3,
@@ -30,36 +122,74 @@ pub(in crate::decode) fn render_usac(
             return Err(DecodeError::Layout);
         }
     };
+
+    let width = config.element_channels();
     let channels = config.core_channels();
-    let mut packets = Vec::with_capacity(channels);
-    // An LFE (6.2.6) occupies a filterbank and a PCM channel but has
-    // no SBR payload. Predictor indices must follow the core, not packets.
-    let mut next = 0;
-    for element in &frame.elements {
-        let FrameElement::Channel { core, sbr, .. } = element else {
-            continue;
-        };
-        next += match (&core.element, sbr.as_deref()) {
-            (CoreElement::Lfe(_), None) => 1,
-            (CoreElement::Single(_) | CoreElement::Pair { .. }, Some(prefix)) => {
-                append_element(prefix, &core.bits, bank, previous, next, &mut packets)?
+    let slots = bank.slots(core.len() / channels);
+    let (routes, packets) = prepare(config, frame, bank, previous)?;
+    let mut output = Output::new(width, slots * width * qmf::BANDS);
+    let mut filters = Vec::new();
+    let mut spatial = Vec::new();
+    let mut packets = channel_packets(packets, width);
+    let non_finite = |NonFinite(channel)| DecodeError::NonFinite { channel };
+    for route in routes {
+        let i = output.channels.len();
+        let old = previous.channels.get(i);
+        let packet = packets.next().ok_or(DecodeError::Layout)?;
+        let mut next = Channel::stage(old, packet, false);
+        let rows = next.subbands(old, core, channels, route.core, bank, 0);
+        next.finish(old, slots, evidence_inputs_back, &mut output.evidence);
+        if let Some(Downmix { config, data }) = route.spatial {
+            if !matches!(packets.next(), Some(None)) {
+                return Err(DecodeError::Layout);
             }
-            _ => return Err(DecodeError::Layout),
-        };
+            let prior = previous.spatial.get(filters.len());
+            let mut state = prior.map_or_else(|| UsacMps::new(config), |s| s.filters.clone());
+            let [left, right] = state.stereo(config, data, &rows, slots)?;
+            let mut other = Channel::stage(previous.channels.get(i + 1), None, false);
+            output
+                .write(i, width, next.synthesis.join(&left, true, bank))
+                .map_err(non_finite)?;
+            output
+                .write(i + 1, width, other.synthesis.join(&right, true, bank))
+                .map_err(non_finite)?;
+            if let Some(inputs_back) = evidence_inputs_back {
+                spatial.push(SpatialEvidence {
+                    first_core: route.core,
+                    first_output: i,
+                    config: *config,
+                    bits: data.bits.clone(),
+                    previous: prior.map(|p| WindowInput {
+                        bits: p.bits.clone(),
+                        inputs_back,
+                    }),
+                    sets: data.framing.bs_param_slot.len(),
+                });
+            }
+            filters.push(SpatialState {
+                filters: state,
+                bits: data.bits.clone(),
+            });
+            output.channels.extend([next, other]);
+        } else {
+            output
+                .write(i, width, next.synthesis.join(&rows[..slots], true, bank))
+                .map_err(non_finite)?;
+            output.channels.push(next);
+        }
     }
-    if next != channels {
+    if output.channels.len() != width {
         return Err(DecodeError::Layout);
     }
-    Synthesis {
-        channels,
-        bank,
-        full_width: true,
-        mode: ChannelMode::Elements,
-        // Only the LD grid uses a startup frame index.
-        frame_index: 0,
-    }
-    .render(previous, packets, core, evidence_inputs_back)
-    .map_err(|super::NonFinite(channel)| DecodeError::NonFinite { channel })
+    Ok(Rendered {
+        state: UsacState {
+            channels: output.channels,
+            spatial: filters,
+        },
+        pcm: output.pcm,
+        sbr: output.evidence,
+        spatial,
+    })
 }
 
 fn append_element(

@@ -1,6 +1,28 @@
 //! ISO/IEC 23003-1 §6.1. Convert one-to-two (OTT) parameters to
 //! direct and diffuse coefficients before smoothing and interpolation.
+mod decor;
+mod usac;
+
 use super::spatial::{SmoothMode, Smoothing};
+pub(super) use decor::{AllPass, Power};
+pub(super) use usac::State as UsacState;
+
+pub(super) fn downmix_gain(index: u8) -> f64 {
+    match index {
+        7 => 4.,
+        index => (f64::from(index) / 4.).exp2(),
+    }
+}
+
+/// The low-delay matrix starts at its first target. USAC starts at
+/// silence. A transmitted residual configuration also bounds the
+/// downmix weight, even if its residual has zero active bands.
+#[derive(Clone, Copy)]
+pub(super) enum Mixing {
+    LowDelay,
+    Usac,
+    Predictive,
+}
 
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct Matrix {
@@ -10,7 +32,7 @@ pub(super) struct Matrix {
 }
 
 impl Matrix {
-    pub(super) fn from_indices(cld: i8, icc: i8) -> Self {
+    pub(super) fn from_indices(cld: i8, icc: i8, mode: Mixing) -> Self {
         const DB: [f64; 16] = [
             0., 2., 4., 6., 8., 10., 13., 16., 19., 22., 25., 30., 35., 40., 45., 150.,
         ];
@@ -24,6 +46,12 @@ impl Matrix {
         // component enters the two outputs with opposite signs.
         let cross = (left * right).sqrt();
         let scale = (1. + 2. * rho * cross).sqrt().recip();
+        // ISO/IEC 23003-3 §7.11, prediction without phase rotation.
+        // The inverse downmix normalization has a floor of 1/1.2.
+        let scale = match mode {
+            Mixing::Predictive => scale * (scale / 1.2).max(1.),
+            Mixing::LowDelay | Mixing::Usac => scale,
+        };
         Self {
             left: (left + rho * cross) * scale,
             right: (right + rho * cross) * scale,
@@ -41,18 +69,41 @@ impl Matrix {
     }
 }
 
+/// A variable grid can stop before the last slot. Repeat its last
+/// parameters for the remaining interval, including smoothing, without
+/// adding a transmitted set to the syntax tree.
+pub(super) fn periods(
+    ends: impl ExactSizeIterator<Item = usize>,
+    slots: usize,
+) -> impl Iterator<Item = (usize, std::ops::Range<usize>)> {
+    let extension = ends.len().checked_sub(1).map(|last| (last, slots));
+    let mut start = 0;
+    ends.enumerate()
+        .chain(extension)
+        .filter_map(move |(set, end)| {
+            let range = start..end;
+            start = end;
+            (!range.is_empty()).then_some((set, range))
+        })
+}
+
 #[derive(Clone)]
 pub(super) struct Mixer {
+    mode: Mixing,
     pub previous: Vec<Matrix>,
     pub target: Vec<Matrix>,
     smoothing: Vec<Option<u16>>,
 }
 
 impl Mixer {
-    pub(super) fn new(count: usize) -> Self {
+    pub(super) fn new(count: usize, mode: Mixing) -> Self {
         Self {
+            mode,
             previous: Vec::with_capacity(count),
-            target: Vec::with_capacity(count),
+            target: match mode {
+                Mixing::LowDelay => Vec::with_capacity(count),
+                Mixing::Usac | Mixing::Predictive => vec![Matrix::default(); count],
+            },
             smoothing: vec![None; count],
         }
     }
@@ -91,7 +142,7 @@ impl Mixer {
         self.smoothing(smoothing);
         self.target.clear();
         for (i, (&level, &correlation)) in cld.iter().zip(icc).enumerate() {
-            let mut matrix = Matrix::from_indices(level, correlation);
+            let mut matrix = Matrix::from_indices(level, correlation, self.mode);
             if let (Some(old), Some(time)) = (self.previous.get(i), self.smoothing[i]) {
                 matrix = old.toward(matrix, slots as f64 / f64::from(time));
             }
@@ -120,7 +171,7 @@ mod tests {
             (7, 6, 0.97796214, -0.07359804, 0.13815460),
             (10, 1, 0.99824882, 0.05296505, 0.01862829),
         ] {
-            let m = Matrix::from_indices(cld, icc);
+            let m = Matrix::from_indices(cld, icc, Mixing::LowDelay);
             for (v, reference) in [(m.left, left), (m.right, right), (m.diffuse, wet)] {
                 assert!(
                     (v - reference).abs() < 2e-6,
@@ -130,10 +181,10 @@ mod tests {
         }
         for cld in -15..=15 {
             for icc in 0..8 {
-                let m = Matrix::from_indices(cld, icc);
+                let m = Matrix::from_indices(cld, icc, Mixing::LowDelay);
                 let energy = m.left * m.left + m.right * m.right + 2. * m.diffuse * m.diffuse;
                 assert!((energy - 1.).abs() < 1e-12);
-                let swapped = Matrix::from_indices(-cld, icc);
+                let swapped = Matrix::from_indices(-cld, icc, Mixing::LowDelay);
                 assert!((m.left - swapped.right).abs() < 1e-12);
                 assert!((m.diffuse - swapped.diffuse).abs() < 1e-12);
             }
@@ -143,7 +194,7 @@ mod tests {
     #[test]
     fn selected_smoothing_distributes_short_groups_at_the_low_end() {
         // SmgData uses the same group-to-band mapping as the parameter vectors.
-        let mut mixer = Mixer::new(23);
+        let mut mixer = Mixer::new(23, Mixing::LowDelay);
         mixer.smoothing(Some(&Smoothing {
             bs_smooth_mode: SmoothMode::Selected,
             bs_smooth_time: Some(0),
@@ -158,7 +209,7 @@ mod tests {
 
     #[test]
     fn smoothing_reuses_the_band_mask_and_time_until_explicitly_cleared() {
-        let mut mixer = Mixer::new(7);
+        let mut mixer = Mixer::new(7, Mixing::LowDelay);
         let mut smoothing = Smoothing {
             bs_smooth_mode: SmoothMode::Selected,
             bs_smooth_time: Some(1),
@@ -167,7 +218,7 @@ mod tests {
         };
         mixer.prepare(&[-5; 7], &[3; 7], None, 16);
         let old = mixer.target[0];
-        let next = Matrix::from_indices(1, 7);
+        let next = Matrix::from_indices(1, 7, Mixing::LowDelay);
         mixer.prepare(&[1; 7], &[7; 7], Some(&smoothing), 8);
         let first = old.toward(next, 8. / 128.);
         assert_eq!(mixer.target[2].left, first.left);

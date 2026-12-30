@@ -5,7 +5,7 @@ mod prediction;
 mod tsd;
 pub use tsd::{TsdData, TsdPhase, TsdTransient};
 
-use super::{AACCodecError, AACCodecResult, position};
+use super::{AACCodecError, AACCodecResult, ChannelSlot, SbrPrefix, position};
 use crate::{
     codebook,
     mpeg4_configuration::usac_specific_config::{FrameLength, Mps212Config, TemporalShaping},
@@ -79,6 +79,8 @@ pub struct MpsFraming {
 }
 
 impl MpsFraming {
+    const SET_COUNT_BITS: u32 = 3;
+
     fn read(b: &mut impl MsbBitCursor, slots: u8) -> AACCodecResult<Self> {
         let f = &Self::F;
         let bs_framing_type = Usac.labeled(
@@ -89,7 +91,7 @@ impl MpsFraming {
         )?;
         // Three bits cover one to eight sets. Even the shorter 32-slot
         // frame permits all eight (ISO/IEC 23003-7, 4.3.10.2.2).
-        let count = u32::from(b.u8_bits(f.bs_num_param_sets, 3)?) + 1;
+        let count = u32::from(b.u8_bits(f.bs_num_param_sets, Self::SET_COUNT_BITS)?) + 1;
         let mut bs_param_slot = Vec::with_capacity(count as usize);
         for i in 0..count {
             let slot = match bs_framing_type {
@@ -122,7 +124,60 @@ pub(super) struct MpsHistory {
     ipd: BandIndices,
 }
 
+impl<'a> ChannelSlot<'a> {
+    pub(super) fn mps(self, sbr: Option<&SbrPrefix>) -> Option<&'a Mps212Config> {
+        sbr?.spectrum()?;
+        match self {
+            Self::Pair(pair) => pair.mps212_config.as_ref(),
+            Self::Single(_) | Self::Lfe => None,
+        }
+    }
+}
+
 impl Mps212Data {
+    /// Check the shape and ranges of all public vectors before synthesis.
+    /// A missing predictor is diagnosed separately from a bad layout.
+    pub(super) fn matches_config(&self, config: &Mps212Config, length: FrameLength) -> bool {
+        let Some(slots) = length.mps_slots() else {
+            return false;
+        };
+        let ends = &self.framing.bs_param_slot;
+        let count = ends.len();
+        let bands = usize::from(config.bs_freq_res.bands());
+        let valid = |data: &MpsParameterData, kind, width| {
+            data.indices.len() == count && data.indices.iter().all(|r| r.matches(kind, width))
+        };
+        if config.bs_high_rate_mode {
+            if !(1..=1 << MpsFraming::SET_COUNT_BITS).contains(&count)
+                || self.smoothing.len() != count
+                || ends.windows(2).any(|pair| pair[0] >= pair[1])
+                || ends[count - 1] >= slots
+            {
+                return false;
+            }
+        } else if !self.smoothing.is_empty() || ends.as_slice() != [slots - 1] {
+            return false;
+        }
+        valid(&self.cld, Kind::Cld, bands)
+            && valid(&self.icc, Kind::Icc, bands)
+            && self.phase.as_ref().is_none_or(|phase| {
+                config.bs_phase_coding && valid(&phase.ipd, Kind::Ipd, config.phase_bands().into())
+            })
+    }
+
+    /// A retained final vector cannot compensate for an unresolved
+    /// earlier set when synthesizing the current access unit.
+    pub(super) fn resolved(&self) -> bool {
+        let count = self.framing.bs_param_slot.len();
+        let complete = |data: &MpsParameterData| {
+            data.indices.len() == count && data.indices.iter().all(|r| r.values().is_some())
+        };
+        count != 0
+            && complete(&self.cld)
+            && complete(&self.icc)
+            && self.phase.as_ref().is_none_or(|p| complete(&p.ipd))
+    }
+
     pub(super) fn history(&self, config: &Mps212Config) -> Option<MpsHistory> {
         let bands = usize::from(config.bs_freq_res.bands());
         let phase_bands = usize::from(config.phase_bands());

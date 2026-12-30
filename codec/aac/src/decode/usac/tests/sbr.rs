@@ -1,11 +1,8 @@
 //! Hand-packed USAC SBR. PCM checkpoints are from FDK AAC
 //! 2.0.3, signed 16-bit output with DRC, limiter and concealment disabled.
 use super::*;
+use crate::decode::{LowBandInput, SbrHeaderSource};
 use crate::mpeg4_configuration::sbr_header::SbrPatches;
-use crate::{
-    decode::{LowBandInput, SbrHeaderSource},
-    mpeg4_configuration::usac_specific_config::StereoConfig,
-};
 
 const CONFIG: &[u8] = &[0x1b, 0x08, 0, 0x59, 0];
 // Nonzero FD core, default header, FIXFIX, absolute level 12 and three tones.
@@ -1289,12 +1286,4 @@ fn quad_rate_fixvar_carries_twelve_rows_across_a_preprocessing_change() {
     check(off.pcm[512], 1328);
     check(off.pcm[1297], 1639);
     check(on[1297], 1634);
-}
-
-#[test]
-fn configuration_rejects_spatial_rendering_before_decoding() {
-    let cfg = UsacConfig::decode_exact(&[0x1b, 0x10, 0x24, 0x59, 0x22, 0, 4][..]).unwrap();
-    let expected = SynthesisLimit::Mps(StereoConfig::ResidualMonoSbr);
-    assert_eq!(cfg.check_synthesis(), Err(expected));
-    assert!(matches!(Decoder::try_new(&cfg), Err(DecodeError::Limit(limit)) if limit == expected));
 }
