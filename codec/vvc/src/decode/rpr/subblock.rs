@@ -332,7 +332,7 @@ pub(super) fn prepare<R: Copy>(
         walker.sps().tool_flags.log2_parallel_merge_level_minus2 + 2,
     );
     let pos = (centre.x_ctr_cb, centre.y_ctr_cb);
-    // A verified mixed RPR pair and the direct lists already carry
+    // Verified mixed RPR lists and direct lists already carry
     // the ILRP marking. Only unmarked lists need a second derivation.
     let project_ilrp = !i.current_ref_long_term && slots.iter().any(|slot| slot.long_term);
     let central = col.at(pos, shift, project_ilrp)?;

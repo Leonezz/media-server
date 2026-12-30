@@ -794,8 +794,6 @@ pub const MIXED_SLOT_VTM: [(bool, &str); 2] = [
 ];
 
 pub fn mixed_slot_chain(full: bool) -> Vec<u8> {
-    let mut data = shared_tmvp_chain();
-    let original = data.split_off(data.len() - 28);
     let current: &[u8] = if full {
         // Both lists have 15 active and 14 inactive slots. ColPic is
         // L0[14]. All six explicit CUs select index 14 in both lists.
@@ -817,10 +815,16 @@ pub fn mixed_slot_chain(full: bool) -> Vec<u8> {
             0x1b, 0x0c, 0x80,
         ]
     };
+    mixed_const4_chain(current, full)
+}
+
+fn mixed_const4_chain(current: &[u8], col_from_l1: bool) -> Vec<u8> {
+    let mut data = shared_tmvp_chain();
+    let original = data.split_off(data.len() - 28);
     data.extend_from_slice(current);
     append_const4(&mut data, 4);
     // Keep POC 3 as ColPic on the same list as the leading STRP.
-    if full {
+    if col_from_l1 {
         data.splice(
             data.len() - 28..,
             [
@@ -833,6 +837,52 @@ pub fn mixed_slot_chain(full: bool) -> Vec<u8> {
         data.splice(data.len() - 28.., original);
     }
     data
+}
+
+// VTM 24.0, OLS 2. L0[0] is the previous upper picture, all
+// 29 other active slots use the scaled base at POC 3. Keep the
+// L0 weights and motion fixed and move only L1's Y/Cb/Cr weight.
+#[derive(Clone, Copy)]
+pub enum RepeatedIlrp {
+    WeightFirst,
+    WeightLast,
+    OtherLayer,
+}
+
+impl RepeatedIlrp {
+    // SHA-256 over the five upper pictures in display order.
+    pub const VTM: [(Self, &str); 2] = [
+        (
+            Self::WeightFirst,
+            "70aa803bf8a454b5173b5e1deb66d2dbb82380413e8994c28fd43c536707ed5f",
+        ),
+        (
+            Self::WeightLast,
+            "867422a283c8b99ca3439a96acc409d203d9ab9640fcc7dd22287aa31a83067d",
+        ),
+    ];
+
+    pub fn chain(self) -> Vec<u8> {
+        let mut current = [
+            0xd4, 0x20, 0x83, 0xff, 0xff, 0xff, 0xf0, 0x87, 0xff, 0xff, 0xff, 0xf1, 0xe3, 0xdb,
+            0x70, 0x00, 0x60, 0x00, 0xb0, 0x92, 0x03, 0x33, 0x02, 0xeb, 0x09, 0x20, 0x33, 0x30,
+            0x2e, 0xc0, 0x00, 0x80, 0x00, 0x40, 0xfb, 0x03, 0x2a, 0x03, 0x91, 0xbc, 0xfa, 0xe9,
+            0x1b, 0xcb, 0x8e, 0xff, 0xea, 0x95, 0xfe, 0x79, 0x79, 0x36, 0xbf, 0xc8, 0x8d, 0xf9,
+            0x6f, 0xff, 0x31, 0x8d, 0xa6, 0x01, 0x7b, 0xf1, 0x7f, 0x54, 0x38,
+        ];
+        match self {
+            Self::WeightFirst => {}
+            Self::WeightLast => current[29..33].copy_from_slice(&[0x80, 0x01, 0x00, 0x02]),
+            // Change ilrp_idx of L1[14] to layer 2 and realign the
+            // header. The other slots and the CABAC payload are intact.
+            Self::OtherLayer => current[11..40].copy_from_slice(&[
+                0xd4, 0x78, 0xf6, 0xdc, 0x00, 0x18, 0x00, 0x2c, 0x24, 0x80, 0xcc, 0xc0, 0xba, 0xc2,
+                0x48, 0x0c, 0xcc, 0x0b, 0xb0, 0x00, 0x20, 0x00, 0x10, 0x3e, 0xc0, 0xca, 0x80, 0xe4,
+                0x6f,
+            ]),
+        }
+        mixed_const4_chain(&current, false)
+    }
 }
 
 // VTM 24.0, OLS 2. At POC 2 the signalled list selects POC 1

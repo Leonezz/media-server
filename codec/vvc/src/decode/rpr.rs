@@ -79,7 +79,7 @@ pub(super) struct Sampler<'a> {
     prof_disabled: bool,
     col_slot: Option<(usize, usize)>,
     single_region: bool,
-    mixed_rpr_pair: bool,
+    mixed_rpr_lists: bool,
     chroma_qps: Vec<Vec<i32>>,
     lmcs: Option<Mapping>,
     projected_sbcol: subblock::ProjectedSbCol,
@@ -117,11 +117,11 @@ impl<'a> Sampler<'a> {
             .map(|table| table.build(6 * sps.sps_bitdepth_minus8 as i32))
             .collect();
         let col_slot = slice.collocated_reference(au.picture_header());
-        let mut mixed_rpr_pair = super::layered::mixed_rpr_pair(au, refs);
-        if mixed_rpr_pair && let Some((list, index)) = col_slot {
+        let mut mixed_rpr_lists = super::layered::mixed_rpr_lists(au, refs);
+        if mixed_rpr_lists && let Some((list, index)) = col_slot {
             // §§8.3.3 and 8.5.2.12. The plan bound the native slot and
             // checked ColPic's field. Require the current ILRP marking
-            // and either ColPic's own ILRP marking or its verified STRP pair.
+            // and either ColPic's own ILRP marking or its verified STRPs.
             let current =
                 super::layered::active_ilrp_poc(refs).ok_or(DecodeError::MissingReference)?;
             let target = refs.lists[list][index].target;
@@ -134,7 +134,7 @@ impl<'a> Sampler<'a> {
                 .motion_field
                 .as_deref()
                 .ok_or(DecodeError::MissingReference)?;
-            mixed_rpr_pair = walker.motion_field().is_long_term(current)
+            mixed_rpr_lists = walker.motion_field().is_long_term(current)
                 && (field.is_long_term(col_poc) || col.native_strps.is_some());
         }
         Ok(Self {
@@ -150,7 +150,7 @@ impl<'a> Sampler<'a> {
             mmvd_fullpel: ph.ph_mmvd_fullpel_only_flag,
             prof_disabled: ph.ph_prof_disabled_flag,
             col_slot,
-            mixed_rpr_pair,
+            mixed_rpr_lists,
             single_region: au.slices().len() == 1
                 && config.picture().tile_count() == 1
                 && seq.subpictures.is_none(),

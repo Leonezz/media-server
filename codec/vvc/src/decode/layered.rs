@@ -296,37 +296,40 @@ pub(super) fn active_with_strp_tails<'a, S, T>(
     Some([prefix(0)?, prefix(1)?])
 }
 
-// §§8.3.6, 8.5.2.11 and 8.5.5.3. Temporal merge and SbCol use slot
-// zero of each list. AMVP and ColPic can select other active STRPs.
-// Layered preflight checks each RPL entry and the exact ColPic ID.
-pub(super) fn mixed_rpr_pair<S, T>(
+// §§8.3.2, 8.5.2.11 and 8.5.5.3. Temporal merge and SbCol use
+// slot zero of each list, one native STRP and one scaled ILRP.
+// Additional slots may repeat the same ILRP. AMVP and weighting
+// still use each CU's actual list and index (§8.5.6.6.3).
+pub(super) fn mixed_rpr_lists<S, T>(
     picture: &crate::access::CodedPicture<'_, S>,
     refs: &crate::output::VvcSliceReferences<T>,
 ) -> bool {
-    let Some([[a, rest0 @ ..], [b, rest1 @ ..]]) = active_with_strp_tails(picture, refs) else {
+    let Some(active @ [[a, ..], [b, ..]]) = active_with_strp_tails(picture, refs) else {
         return false;
     };
-    let (local, direct) = if matches!(a.target, VvcReferenceTarget::ShortTerm(_)) {
-        (a, b)
-    } else {
-        (b, a)
-    };
-    let VvcReferenceTarget::InterLayer { poc, .. } = direct.target else {
-        return false;
+    let (direct, poc) = match (a.target, b.target) {
+        (VvcReferenceTarget::ShortTerm(_), VvcReferenceTarget::InterLayer { poc, .. }) => (b, poc),
+        (VvcReferenceTarget::InterLayer { poc, .. }, VvcReferenceTarget::ShortTerm(_)) => (a, poc),
+        _ => return false,
     };
     let slot = picture.slices()[0].collocated_reference(picture.picture_header());
     // §§8.3.6 and 8.5.2.12. Every active STRP contributes to
-    // NoBackwardPredFlag, even when no CU selects that slot. Only
-    // the ILRP shares this AU's POC and long-term marking.
-    std::iter::once(local).chain(rest0).chain(rest1).all(|r| {
-        matches!(r.target, VvcReferenceTarget::ShortTerm(_))
-            && matches!(r.source, VvcReferenceSource::Picture { .. })
-            && super::same_layer_poc(picture.config(), poc, r).is_ok()
-            && r.scale.is_some_and(|s| !s.constraints_active)
-    }) && matches!(direct.source, VvcReferenceSource::Picture { poc: actual, .. } if actual == poc)
-        && direct
-            .scale
-            .is_some_and(|s| s.constraints_active && s.translation.is_none())
+    // NoBackwardPredFlag. Only slots for this ILRP share the AU's
+    // POC and LT marking. Layered preflight checks exact source IDs.
+    active.into_iter().flatten().all(|r| {
+        let VvcReferenceSource::Picture { poc: actual, .. } = r.source else {
+            return false;
+        };
+        if r.target == direct.target {
+            actual == poc && r.scale == direct.scale
+        } else {
+            matches!(r.target, VvcReferenceTarget::ShortTerm(_))
+                && super::same_layer_poc(picture.config(), poc, r).is_ok()
+                && r.scale.is_some_and(|s| !s.constraints_active)
+        }
+    }) && direct
+        .scale
+        .is_some_and(|s| s.constraints_active && s.translation.is_none())
         && direct_tools(picture)
         && (slot.is_none() || picture.config().sequence().sps_affine_enabled_flag)
         && super::check_collocated_reference(slot, refs).is_ok()

@@ -1235,16 +1235,80 @@ fn mixed_temporal_replay_resolves_each_active_slot_before_the_next_colpic() {
     }
 }
 
-fn check_reordered_displays(
+#[test]
+fn repeated_ilrp_slots_replay_the_original_base_at_delayed_display() {
+    for (case, hash) in gpm::RepeatedIlrp::VTM {
+        let s = open("slots.vvc", ended(&without_hashes(&case.chain())));
+        let frames = assemblies(&s).unwrap().frames();
+        let graph = s.presentation();
+        // The next upper picture triggers display of POC 3.
+        assert_eq!(
+            graph.action(graph.displays()[7].trigger).unwrap().record,
+            frames[14].record
+        );
+        check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {
+            let expected = match i {
+                11 => [
+                    spatial_vector(frames[9].record, 3, 14, -4, 0),
+                    spatial_vector(frames[9].record, 3, 14, 0, 4),
+                ],
+                14 => [
+                    spatial_vector(frames[11].record, 3, 0, 0, 0),
+                    spatial_vector(frames[12].record, 4, 0, 0, 4),
+                ],
+                _ => return,
+            };
+            assert_eq!(
+                units.at(32, 32).unwrap().motion,
+                SpatialMotion::Translational(expected)
+            );
+        });
+    }
+}
+
+#[test]
+fn repeated_ilrp_replay_recovers_at_the_next_cvss_after_a_different_source() {
+    use codec_vvc::decode::DecodeError;
+    let bad = without_hashes(&gpm::RepeatedIlrp::OtherLayer.chain());
+    let good = without_hashes(&gpm::RepeatedIlrp::WeightLast.chain());
+    let control = open("clean.vvc", ended(&good));
+    let s = open("two-sources.vvc", ended(&[bad, good].concat()));
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 30);
+    let mut cursor = playback().video();
+    let _ = ready(&mut cursor, &s, 8);
+    for i in [11, 10, 14, 13] {
+        let DecodeState::Undecodable { missing_prereq, .. } = select(&mut cursor, &s, i) else {
+            panic!("published a partial AU at PU {i}")
+        };
+        assert_eq!(missing_prereq.frame_id(), frames[11].record);
+        assert_eq!(missing_prereq.stage(), "picture.preflight");
+        assert!(matches!(
+            yams_diagnostics::find_source::<DecodeError>(&missing_prereq),
+            Some(DecodeError::Unsupported("mixed or subpicture RPR"))
+        ));
+    }
+    for i in [14, 11] {
+        assert_eq!(
+            ready(&mut cursor, &s, 15 + i),
+            ready(&mut playback().video(), &control, i)
+        );
+    }
+}
+
+const REORDERED_DISPLAYS: [usize; 8] = [1, 2, 7, 8, 4, 5, 10, 11];
+
+fn check_layered_displays(
     s: &AnalysisSession,
     digest: &str,
+    order: &[usize],
     check: impl Fn(usize, &dyn analyzer_playback::CodingUnits),
 ) {
     let graph = s.presentation();
     let mut cursor = playback().video();
     let mut hash = Sha256::new();
-    assert_eq!(graph.displays().len(), 8);
-    for (event, i) in graph.displays().iter().zip([1, 2, 7, 8, 4, 5, 10, 11]) {
+    assert_eq!(graph.displays().len(), order.len());
+    for (event, &i) in graph.displays().iter().zip(order) {
         assert_eq!(event.target, Ok(graph.pictures()[i].id));
         let record = graph.action(event.trigger).unwrap().record;
         let DecodeState::Ready(image) =
@@ -1273,7 +1337,7 @@ fn reordered_temporal_prediction_keeps_the_original_source_at_display() {
         let data = gpm::reordered_tmvp_chain(future_l1);
         let s = open("reordered.vvc", ended(&without_hashes(&data)));
         let frames = assemblies(&s).unwrap().frames();
-        check_reordered_displays(&s, digest, |i, units| {
+        check_layered_displays(&s, digest, &REORDERED_DISPLAYS, |i, units| {
             if i == 8 {
                 let [(a, p), (b, q)]: [(usize, i32); 2] = if future_l1 {
                     [(2, 0), (5, 2)]
@@ -1302,7 +1366,7 @@ fn mixed_temporal_replay_uses_the_already_decoded_future_upper_frame() {
         let data = gpm::mixed_reordered_chain(temporal);
         let s = open("mixed-reordered.vvc", ended(&without_hashes(&data)));
         let frames = assemblies(&s).unwrap().frames();
-        check_reordered_displays(&s, digest, |i, units| {
+        check_layered_displays(&s, digest, &REORDERED_DISPLAYS, |i, units| {
             let vector =
                 |frame: usize, poc, dx, dy| spatial_vector(frames[frame].record, poc, 0, dx, dy);
             let (x, y, expected) = match (i, temporal) {

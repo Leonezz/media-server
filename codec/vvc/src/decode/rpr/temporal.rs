@@ -37,7 +37,7 @@ impl Sampler<'_> {
             && walker.slice_header().sh_slice_type == SliceType::B
             // §§8.5.6.7 and 8.5.7. With a native ColPic, only
             // CIIP uses the walker's original regular merge list here.
-            && ((self.mixed_rpr_pair && (self.col_slot.is_none() || info.inter.merge_data.ciip_flag))
+            && ((self.mixed_rpr_lists && (self.col_slot.is_none() || info.inter.merge_data.ciip_flag))
                 || geometric::resampled_ilrp(refs, self.col_slot))
     }
 
@@ -98,7 +98,7 @@ impl Sampler<'_> {
         }
         let inter_layer_col = matches!(binding.target, VvcReferenceTarget::InterLayer { .. });
         if info.inter.non_merge.inter_affine_flag {
-            if self.mixed_rpr_pair {
+            if self.mixed_rpr_lists {
                 return subblock::resampled_affine(walker, refs, info, &self.projected_sbcol)
                     .map(Some);
             }
@@ -124,7 +124,7 @@ impl Sampler<'_> {
         if merge.merge_subblock_flag {
             let tools = &walker.sps().tool_flags;
             let local = matches!(binding.target, VvcReferenceTarget::ShortTerm(_))
-                && (!tools.affine_enabled_flag || self.mixed_rpr_pair);
+                && (!tools.affine_enabled_flag || self.mixed_rpr_lists);
             if !tools.sbtmvp_enabled_flag
                 || (merge.merge_subblock_idx != 0 && !tools.affine_enabled_flag)
                 || !(local || inter_layer_col)

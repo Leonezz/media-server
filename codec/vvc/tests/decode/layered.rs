@@ -5101,6 +5101,74 @@ fn mixed_temporal_slots_keep_their_own_weights_and_colocated_motion() {
 }
 
 #[test]
+fn repeated_ilrp_slots_keep_their_own_motion_and_weights() {
+    for (case, hash) in gpm::RepeatedIlrp::VTM {
+        let aus = without_suffix_sei(&case.chain());
+        let top = aus[3].pictures().nth(2).unwrap();
+        let sh = &top.slices()[0];
+        assert_eq!(sh.active_counts(), [15, 15]);
+        let wp = sh.controls.weights.as_ref().unwrap();
+        for slot in [0, 14] {
+            let weighted = (slot == 14) == matches!(case, gpm::RepeatedIlrp::WeightLast);
+            assert_eq!(wp.delta_luma_weight_l0[slot], Some(-1));
+            assert_eq!(wp.delta_luma_weight_l1[slot], weighted.then_some(2));
+            assert_eq!(
+                wp.delta_chroma_offset_l1[slot],
+                weighted.then_some([-50, 57])
+            );
+        }
+        check_resampled_outputs(&aus, [gpm::RETAINED_TMVP_HASHES[0], hash], |i, _, top| {
+            if i == 3 {
+                assert_eq!(
+                    top.at(0, 0).unwrap().motion,
+                    InterMotion::Translational([
+                        direct_vector(2)(16, -16),
+                        direct_vector(3)(0, -4)
+                    ])
+                );
+                let last = |x, y| {
+                    Some(Translation {
+                        ref_idx: 14,
+                        ..direct_vector(3)(x, y).unwrap()
+                    })
+                };
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([last(-4, 0), last(0, 4)])
+                );
+            } else if i == 4 {
+                // The slot-14 ColPic motion matches only L1's LT status.
+                assert_eq!(
+                    top.at(32, 32).unwrap().motion,
+                    InterMotion::Translational([direct_vector(3)(0, 0), direct_vector(4)(0, 4)])
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn repeated_ilrp_slots_reject_a_second_source_before_publishing_the_au() {
+    let bad = without_suffix_sei(&gpm::RepeatedIlrp::OtherLayer.chain());
+    let good = without_suffix_sei(&gpm::RepeatedIlrp::WeightLast.chain());
+    let mut decoder = LayeredDecoder::with_block_maps(1 << 20);
+    for au in &bad[..3] {
+        decoder.decode_without_block_maps(au).unwrap();
+    }
+    assert!(matches!(
+        failure(decoder.decode(&bad[3]), Some(2)),
+        DecodeError::Unsupported("mixed or subpicture RPR")
+    ));
+    assert!(matches!(
+        failure(decoder.decode(&bad[4]), None),
+        DecodeError::MissingReference
+    ));
+    for au in &good {
+        decoder.decode(au).unwrap();
+    }
+}
+
+#[test]
 fn mixed_repeated_strps_cannot_substitute_another_layer_or_the_current_picture() {
     let aus = without_suffix_sei(&gpm::mixed_slot_chain(true));
     let mut order = VvcLayeredOutputOrder::default();
