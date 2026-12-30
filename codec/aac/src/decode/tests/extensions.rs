@@ -97,6 +97,21 @@ fn sbr_uses_the_same_header_and_predictors_for_inspection_and_pcm() {
             assert_eq!(frame.sbr[0].bits, 50..154);
             let node = tree.find_by_path("sbr_header.bs_start_freq").unwrap();
             assert_eq!(node.value, SyntaxValue::UInt(13));
+            assert_eq!(
+                node.desc.semantics.domain,
+                Some(wire_codec::ValueDomain::Contextual)
+            );
+            assert!(node.value_info().is_none());
+            for (path, label) in [
+                ("extension_type", "EXT_SBR_DATA"),
+                ("sbr_header.bs_amp_res", "3 dB"),
+                ("sbr_grid[0].bs_frame_class", "FIXFIX"),
+                ("sbr_grid[0].bs_freq_res", "High"),
+                ("sbr_invf[0].band[0].bs_invf_mode", "Off"),
+            ] {
+                let field = tree.find_by_path(path).unwrap_or_else(|| panic!("{path}"));
+                assert_eq!(field.value_info().unwrap().label, label, "{path}");
+            }
             assert_eq!(node.span.start, BitPos::new(7, 0));
             assert_eq!(node.span.end, BitPos::new(7, 4));
             assert_eq!(tree.node_at_bit(BitPos::new(7, 2)), BitHit::Node(node.id));
@@ -363,6 +378,48 @@ fn parametric_stereo_requires_a_mono_core_in_indexed_and_program_layouts() {
 }
 
 #[test]
+fn sbr_limiter_and_ps_extension_codes_stay_in_the_nested_fill_budget() {
+    // PS[0] with bs_header_extra_2, three bytes of SBR extension data
+    // and one PS extension byte. The FIL count now uses its escape byte.
+    use wire_codec::ValueStatus;
+
+    for (extension, label, status) in [
+        (0, "IPD/OPD", ValueStatus::Assigned),
+        (0xc0, "Reserved", ValueStatus::Reserved),
+    ] {
+        let packet = Bytes::from(vec![
+            0x00, 0xd0, 0x40, 0x06, 0xf0, 0x1d, 0xf6, 0xc1, 0xbd, 0xb0, 0x40, 0x00, 0x00, 0x00,
+            0x00, 0x03, 0x82, 0x74, 0x91, extension, 0x0e,
+        ]);
+        let asc = explicit(29, 1, 6, 3);
+        let pcm = Decoder::try_new(&asc)
+            .unwrap()
+            .decode_pcm(packet.clone())
+            .unwrap();
+        let frame = Decoder::try_new(&asc)
+            .unwrap()
+            .decode_inspected(packet.clone())
+            .unwrap();
+        assert_eq!(frame.pcm, pcm);
+        let tree = frame.tree.unwrap();
+        check_tree(&tree, packet.len());
+        for (field, schema, expected) in [
+            ("bs_limiter_bands", "bs_header_extra2", "1.2 bands/octave"),
+            ("bs_limiter_gains", "bs_header_extra2", "+3 dB"),
+            ("ps_extension_id", "parametric_stereo", label),
+        ] {
+            let node = tree.find_by_path(field).unwrap();
+            assert_eq!(node.desc.key, format!("codec-aac/{schema}@1.{field}"));
+            assert_eq!(node.value_info().unwrap().label, expected);
+        }
+        let id = tree.find_by_path("ps_extension_id").unwrap();
+        assert_eq!(id.value, SyntaxValue::UInt(u64::from(extension >> 6)));
+        assert_eq!(id.value_info().unwrap().status, status);
+        assert_eq!(tree.find_by_path("enable_ipdopd").is_some(), extension == 0);
+    }
+}
+
+#[test]
 fn explicit_and_implicit_parametric_stereo_have_the_same_pcm_and_source_ranges() {
     let mut configured = Decoder::try_new(&explicit(29, 1, 6, 3)).unwrap();
     let mut implicit =
@@ -396,7 +453,29 @@ fn explicit_and_implicit_parametric_stereo_have_the_same_pcm_and_source_ranges()
             assert_eq!(flag.span.start, BitPos::new(15, 7));
             assert_eq!(flag.value, SyntaxValue::Bool(true));
         }
+        if n == 1 {
+            assert!(ps.header);
+            let extension = tree.find_by_path("bs_extension_id").unwrap();
+            assert_eq!(extension.value_info().unwrap().label, "EXTENSION_ID_PS");
+            for (path, label) in [
+                ("ps_data.iid_mode", "Coarse, 20 bands"),
+                ("ps_data.icc_mode", "Mode A, 20 bands"),
+            ] {
+                let field = tree.find_by_path(path).unwrap();
+                assert_eq!(field.value_info().unwrap().label, label);
+                let table = field.desc.semantics.values.unwrap();
+                assert_eq!(
+                    table.lookup(6).unwrap().status,
+                    wire_codec::ValueStatus::Reserved
+                );
+                assert!(table.lookup(8).is_none());
+            }
+        }
         if n == 2 {
+            // The modes are inherited, so this frame has no new mode bits.
+            assert!(!ps.header);
+            assert!(tree.find_by_path("ps_data.iid_mode").is_none());
+            assert!(tree.find_by_path("ps_data.icc_mode").is_none());
             assert_eq!(ps.bits, 904..1013);
             assert_eq!(ps.iid_mode, Some(1));
             assert_eq!(ps.icc_mode, Some(1));

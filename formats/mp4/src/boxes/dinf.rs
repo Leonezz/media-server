@@ -40,8 +40,10 @@ fn read_data_entry_header<C: ByteCursor>(
 #[wire(name = "url ", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.2.2")]
 pub struct DataEntryUrlBox {
     /// FullBox header (version 0). Flag bit 0x000001 indicates media data is in the same file.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// NUL-terminated UTF-8 URL of external media data, omitted when the self-contained flag is set.
+    #[wire(domain = Text)]
     pub location: String,
 }
 
@@ -116,10 +118,13 @@ impl WireEncode for DataEntryUrlBox {
 #[wire(name = "urn ", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.2.2")]
 pub struct DataEntryUrnBox {
     /// Version 0 header. Self-contained references use a URL entry instead.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Required NUL-terminated UTF-8 URN name identifying external media data.
+    #[wire(domain = Text)]
     pub name: String,
     /// Optional NUL-terminated UTF-8 location URL following the NUL-terminated name.
+    #[wire(domain = Text)]
     pub location: String,
 }
 
@@ -194,8 +199,10 @@ impl WireEncode for DataEntryUrnBox {
 #[wire(name = "alis")]
 pub struct DataEntryAliasBox {
     /// Version and flags of the alias data reference, with bit zero set for media in the same file.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Macintosh alias record identifying the file containing the referenced media data.
+    #[wire(domain = Opaque)]
     pub record: Bytes,
 }
 
@@ -265,9 +272,17 @@ impl DataReferenceEntry {
 #[wire(name = "dref", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.2.2")]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "32-bit count of data reference child boxes following this field."
 )]
 #[wire_scope(box_header, doc = "Header of the current data reference child box.")]
+#[wire_transient(
+    box_type,
+    fourcc,
+    values = crate::box_type::DataEntryBoxType,
+    syntax = "4.2.2",
+    doc = "Child FourCC selecting a data reference entry, free space, or an extended UUID header."
+)]
 #[wire_scope(
     box_payload,
     doc = "Bounded payload bytes of the current data reference child box."
@@ -277,12 +292,15 @@ impl DataReferenceEntry {
 #[wire_scope(urn, doc = "Parsed 'urn ' data entry payload when box_type is 'urn '.")]
 #[wire_transient(
     unknown_payload,
+    domain = Opaque,
     doc = "Unparsed payload bytes of an unrecognized data reference entry box."
 )]
 pub struct DataReferenceBox {
     /// Version and flags introducing the data reference table. The version is 0.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Indexed data reference entries (0..entry_count) referenced by 1-based sample entry data_reference_index.
+    #[wire(domain = Structure)]
     pub entries: Vec<DataReferenceEntry>,
 }
 
@@ -328,7 +346,9 @@ impl WireInspect for DataReferenceBox {
         let mut entries = Vec::with_capacity(entry_count);
         for idx in 0..entry_count {
             let entry = c.scope_indexed(f.entries, idx as u32, |bc| {
-                let header = bc.scope(f.box_header, BoxHeader::decode_child)?;
+                let header = bc.scope(f.box_header, |hc| {
+                    BoxHeader::decode_child_with_type(hc, f.box_type)
+                })?;
                 let payload_len = header.child_payload_len()?;
                 if bc.remaining() < payload_len {
                     return Err(Mp4FormatError::BoxTruncated {
@@ -407,10 +427,12 @@ impl WireEncode for DataReferenceBox {
 )]
 #[wire_transient(
     unknown_box,
+    domain = Opaque,
     doc = "Skipped payload bytes of an unrecognized or duplicate child box within dinf."
 )]
 pub struct DataInformationBox {
     /// Required 'dref' child box declaring the locations of media data for the track.
+    #[wire(domain = Structure)]
     pub dref: DataReferenceBox,
 }
 

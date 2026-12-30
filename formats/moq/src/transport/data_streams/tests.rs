@@ -317,6 +317,9 @@ fn every_ordinary_flag_combination_selects_exactly_the_fields_in_tables_9_and_10
             raw.extend_from_slice(&[1, b'z']);
             let report = FetchObjectRecord::inspect_slice_with(&raw, &prior);
             assert_eq!(report.parsed.unwrap(), expected, "{flags:#x}");
+            let code = report.tree.find_by_path("serialization_flags").unwrap();
+            assert_eq!(code.value, SyntaxValue::UInt(flags.into()));
+            assert_eq!(code.value_info().unwrap().label, "Object");
             assert_coverage(&report.tree, raw.len());
             let mut input = BytesMut::from(raw.as_slice());
             let mut state = prior.clone();
@@ -1003,9 +1006,56 @@ fn opaque_writes_validate_raw_bytes_status_and_typed_kvp_agreement_before_commit
 }
 
 #[test]
+fn stream_types_distinguish_reserved_subgroup_modes_from_assigned_flags() {
+    use wire_codec::ValueStatus::{Assigned, Reserved};
+
+    let types = UniStreamHeader::F
+        .stream_type
+        .descriptor()
+        .semantics
+        .values
+        .unwrap();
+    for code in 0..=0x7f {
+        let expected = if code == 5 {
+            Some(("FETCH_HEADER", Assigned))
+        } else if code & 0x10 == 0 {
+            None
+        } else if code & 6 == 6 {
+            Some(("Reserved", Reserved))
+        } else {
+            Some(("SUBGROUP_HEADER", Assigned))
+        };
+        assert_eq!(
+            types.lookup(code).map(|info| (info.label, info.status)),
+            expected,
+            "{code:#x}"
+        );
+    }
+    assert_eq!(types.lookup(0x132b_3e28).unwrap().label, "PADDING");
+    let report = UniStreamHeader::inspect_slice(&[0x16]);
+    assert!(report.parsed.is_err());
+    let code = report.tree.find_by_path("stream_type").unwrap();
+    assert_eq!(code.value, SyntaxValue::UInt(0x16));
+    assert_eq!(code.value_info().unwrap().status, Reserved);
+    let mode = report
+        .tree
+        .find_by_path("stream_type.subgroup_mode")
+        .unwrap();
+    assert_eq!(mode.value_info().unwrap().status, Reserved);
+}
+
+#[test]
 fn non_minimal_subscription_flags_retain_their_physical_bit_positions() {
     let header = UniStreamHeader::inspect_slice(&[0x80, 0x7d, 1, 2, 3]);
     assert!(header.parsed.is_ok());
+    let code = header.tree.find_by_path("stream_type").unwrap();
+    assert_eq!(code.value, SyntaxValue::UInt(0x7d));
+    assert_eq!(code.value_info().unwrap().label, "SUBGROUP_HEADER");
+    assert_eq!(code.span.byte_range(), 0..2);
+    let short = UniStreamHeader::inspect_slice(&[0x80]);
+    let incomplete = short.tree.find_by_path("stream_type").unwrap();
+    assert_eq!(incomplete.status, NodeStatus::Truncated);
+    assert!(incomplete.value_info().is_none());
     assert_coverage(&header.tree, 5);
     let datagram = ObjectDatagram::inspect_slice(&[0x80, 0x0e, 1, 2, b'x']);
     assert!(datagram.parsed.is_ok());
@@ -1041,6 +1091,9 @@ fn non_minimal_flag_widths_locate_each_bit_and_preserve_the_next_record() {
         assert_eq!(value, object(7, Some(0), 4, 3, b""));
         let tree = report.tree;
         assert_coverage(&tree, flags.len() + 7);
+        let code = tree.find_by_path("serialization_flags").unwrap();
+        assert_eq!(code.span.byte_range(), 0..flags.len());
+        assert_eq!(code.value_info().unwrap().label, "Object");
         let bit = tree
             .find_by_path("serialization_flags.group_delta")
             .unwrap();

@@ -40,17 +40,22 @@ pub struct VvcFaceMatrixDescriptor {
     #[wire(values=VvcFaceMatrixType)]
     pub gfv_matrix_type_idx: VvcFaceMatrixType,
     /// Whether the group has one matrix per keypoint.
+    #[wire(domain = Flag)]
     pub gfv_num_matrices_equal_to_num_kps_flag: Option<bool>,
     /// Conditional count code, skipping the keypoint count.
+    #[wire(domain = Numeric)]
     pub gfv_num_matrices_info: Option<u16>,
     /// Explicit number of matrices minus one.
+    #[wire(domain = Numeric)]
     pub gfv_num_matrices_minus1: Option<u16>,
     /// Explicit width minus one.
+    #[wire(domain = Numeric)]
     pub gfv_matrix_width_minus1: Option<u16>,
     /// Explicit height minus one.
+    #[wire(domain = Numeric)]
     pub gfv_matrix_height_minus1: Option<u16>,
     /// Explicit dimension for a head transformation without coordinates.
-    #[wire(rename = "gfv_matrix_for_3D_space_flag")]
+    #[wire(domain = Flag, rename = "gfv_matrix_for_3D_space_flag")]
     pub gfv_matrix_for_3d_space_flag: Option<bool>,
     // Equations (121) and (122) fix these values on the base, including
     // dependencies on its keypoint count and dimensionality.
@@ -147,12 +152,13 @@ impl VvcFaceMatrixDescriptor {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="gfv_matrix_layout",spec=media_standards::H274_V4,syntax="8.36.1.1",semantics="8.36.1.2")]
-#[wire_transient(gfv_num_matrix_types_minus1, doc = "Number of descriptors minus one.")]
+#[wire_transient(gfv_num_matrix_types_minus1, domain = Numeric, doc = "Number of descriptors minus one.")]
 pub struct VvcFaceMatrixLayout {
     /// Number of fractional bits minus one.
+    #[wire(domain = Numeric)]
     pub gfv_matrix_element_precision_factor_minus1: u8,
     /// One descriptor for each type, in coding order.
-    #[wire(rename = "descriptor")]
+    #[wire(domain = Structure, rename = "descriptor")]
     pub types: Box<[VvcFaceMatrixDescriptor]>,
 }
 
@@ -187,11 +193,13 @@ impl VvcFaceMatrixLayout {
 #[wire_scope(element, doc = "Matrix element in column order.")]
 pub struct VvcFaceMatrices {
     /// Absent for a base message, where it is inferred to be false.
+    #[wire(domain = Flag)]
     pub gfv_matrix_pred_flag: Option<bool>,
     /// Inherited from the base for prediction. None if unavailable.
+    #[wire(domain = Structure)]
     pub layout: Option<Arc<VvcFaceMatrixLayout>>,
     /// One or more matrices per descriptor.
-    #[wire(rename = "group")]
+    #[wire(domain = Structure, rename = "group")]
     pub values: Option<VvcMatrixData>,
 }
 
@@ -261,8 +269,10 @@ impl VvcFaceMatrices {
 #[wire(name="gefv_matrix_size",spec=media_standards::H274_V4,syntax="8.36.2.1",semantics="8.36.2.2")]
 pub struct VvcEnhancementMatrixSize {
     /// Height minus one, signalled before width.
+    #[wire(domain = Numeric)]
     pub gefv_matrix_height_minus1: u16,
     /// Width minus one.
+    #[wire(domain = Numeric)]
     pub gefv_matrix_width_minus1: u16,
 }
 
@@ -283,12 +293,13 @@ impl VvcEnhancementMatrixSize {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="gefv_matrix_layout",spec=media_standards::H274_V4,syntax="8.36.2.1",semantics="8.36.2.2")]
-#[wire_transient(gefv_num_matrices_minus1, doc = "Number of matrix sizes minus one.")]
+#[wire_transient(gefv_num_matrices_minus1, domain = Numeric, doc = "Number of matrix sizes minus one.")]
 pub struct VvcEnhancementMatrixLayout {
     /// Number of fractional bits minus one.
+    #[wire(domain = Numeric)]
     pub gefv_matrix_element_precision_factor_minus1: u8,
     /// One size per enhancement matrix.
-    #[wire(rename = "size")]
+    #[wire(domain = Structure, rename = "size")]
     pub sizes: Box<[VvcEnhancementMatrixSize]>,
 }
 
@@ -318,11 +329,13 @@ impl VvcEnhancementMatrixLayout {
 #[wire_scope(element, doc = "Matrix element in column order.")]
 pub struct VvcEnhancementMatrices {
     /// Absent for a base message, where it is inferred to be false.
+    #[wire(domain = Flag)]
     pub gefv_matrix_pred_flag: Option<bool>,
     /// Inherited from the base for prediction. None if unavailable.
+    #[wire(domain = Structure)]
     pub layout: Option<Arc<VvcEnhancementMatrixLayout>>,
     /// Enhancement matrices in coding order.
-    #[wire(rename = "matrix")]
+    #[wire(domain = Structure, rename = "matrix")]
     pub values: Option<VvcMatrixData>,
 }
 impl VvcEnhancementMatrices {

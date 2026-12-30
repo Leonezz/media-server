@@ -41,14 +41,16 @@ impl Av2QuantizerSize {
 /// One coded OBU, before any frame selects its levels.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "quantizer_matrix_obu", spec = media_standards::AV2, syntax = "5.13", semantics = "6.12")]
-#[wire_transient(qm_is_default_flag, doc = "A selected level has no user-defined data.")]
+#[wire_transient(qm_is_default_flag, domain = Flag, doc = "A selected level has no user-defined data.")]
 pub struct Av2QuantizerMatrixObu {
     /// A zero bitmap resets all levels. Otherwise bit i updates level i.
+    #[wire(domain = Bitmask)]
     pub qm_bit_map: u16,
     /// True for three planes, false for luma only.
+    #[wire(domain = Flag)]
     pub qm_chroma_info_present_flag: bool,
     /// One entry for each set bit. None selects the default at this level.
-    #[wire(rename = "level")]
+    #[wire(rename = "level", domain = Structure)]
     levels: Box<[Option<Av2QuantizerMatrix>]>,
 }
 
@@ -130,7 +132,7 @@ impl Av2QuantizerMatrixObu {
 )]
 pub struct Av2QuantizerMatrix {
     /// Transform-major, then plane-major. U and V exist only when signalled.
-    #[wire(rename = "user_defined_qm", syntax = "5.4.11", semantics = "6.4.11")]
+    #[wire(rename = "user_defined_qm", syntax = "5.4.11", semantics = "6.4.11", domain = Structure)]
     planes: Box<[Av2QuantizerPlane]>,
 }
 
@@ -194,17 +196,21 @@ impl Av2QuantizerMatrix {
     coefficient,
     doc = "A transmitted adjustment, indexed by 2D scan position."
 )]
-#[wire_computed(row, doc = "Row in the transform plane.")]
-#[wire_computed(col, doc = "Column in the transform plane.")]
-#[wire_computed(quant, doc = "Reconstructed nonzero matrix weight.")]
+#[wire_computed(row, domain = Numeric, doc = "Row in the transform plane.")]
+#[wire_computed(col, domain = Numeric, doc = "Column in the transform plane.")]
+#[wire_computed(quant, domain = Numeric, doc = "Reconstructed nonzero matrix weight.")]
 pub struct Av2QuantizerPlane {
     /// Present for U and V, including when the previous plane was also copied.
+    #[wire(domain = Flag)]
     pub qm_copy_from_previous_plane: Option<bool>,
     /// Present only on a directly coded 8×8 plane.
+    #[wire(domain = Flag)]
     pub qm_8x8_is_symmetric: Option<bool>,
     /// Present only on a 4×8 plane not copied from the preceding plane.
+    #[wire(domain = Flag)]
     pub qm_4x8_is_transpose_of_8x4: Option<bool>,
     /// Signed svlc() values in coding order, including any repeat marker.
+    #[wire(domain = Numeric)]
     pub quant_delta: Box<[i8]>,
     #[wire(skip)]
     weights: Box<[u8]>,

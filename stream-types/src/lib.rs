@@ -5,6 +5,8 @@ use thiserror::Error;
 
 pub mod delivery;
 mod identity;
+pub mod rtp;
+pub mod tap_archive;
 pub use identity::{PublicationId, PublicationKey, SubscriptionId, TrackRevision, TrackState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

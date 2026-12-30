@@ -11,6 +11,7 @@ use crate::errors::Av2CodecResult;
 #[wire(name = "buffer_removal_timing_obu", spec = media_standards::AV2, syntax = "5.12", semantics = "6.11")]
 #[wire_transient(
     br_ops_dependent_flag,
+    domain = Flag,
     doc = "Use a separate removal time for each indicated operating point."
 )]
 pub enum Av2BufferRemovalTiming {
@@ -30,42 +31,47 @@ pub enum Av2BufferRemovalTiming {
 )]
 #[wire_transient(
     rg_bit,
+    domain = Flag,
     syntax = "4.11.10",
     doc = "One to increase the quotient, zero to terminate it."
 )]
 #[wire_transient(
     remainder,
+    domain = Numeric,
     syntax = "4.11.10",
     doc = "Four low bits of the removal time."
 )]
 #[wire_computed(
     value,
+    domain = Numeric,
     unit = "DecCT",
     doc = "Removal time derived from the quotient and remainder."
 )]
 pub struct Av2LayerRemovalTime {
     /// Elapsed decoding clock ticks, not presentation time.
-    #[wire(unit = "DecCT")]
+    #[wire(unit = "DecCT", domain = Structure)]
     pub br_time: u16,
 }
 
 /// Per-point removal times. An absent time is distinct from zero ticks.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_operating_point_timing", spec = media_standards::AV2, syntax = "5.12", semantics = "6.11")]
-#[wire_transient(br_ops_cnt, doc = "Number of operating points in the referenced set.")]
+#[wire_transient(br_ops_cnt, domain = Numeric, doc = "Number of operating points in the referenced set.")]
 #[wire_scope(
     operating_point,
     doc = "Removal timing for one operating point in signalling order."
 )]
 #[wire_transient(
     br_decoder_model_present_op_flag,
+    domain = Flag,
     doc = "A removal time is present for this point."
 )]
 pub struct Av2OperatingPointTiming {
     /// Set identifier in the extended layer of this timing OBU.
+    #[wire(domain = Identifier)]
     pub br_ops_id: u8,
     /// Elapsed decoding clock ticks indexed by operating point.
-    #[wire(unit = "DecCT")]
+    #[wire(unit = "DecCT", domain = Structure)]
     pub br_time_op: Vec<Option<u16>>,
 }
 

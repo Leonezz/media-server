@@ -27,6 +27,7 @@ use crate::errors::{MoqFormatError, MoqFormatResult};
 pub struct QuicVarInt(
     #[wire(
         name = "value",
+        domain = Numeric,
         doc = "Unsigned value of up to 62 bits. The two leading bits select a total width of 1, 2, 4 or 8 bytes."
     )]
     pub u64,

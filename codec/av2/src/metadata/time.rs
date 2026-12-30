@@ -28,36 +28,45 @@ byte_codes! {
 #[wire(name = "metadata_timecode", spec = media_standards::AV2, syntax = "5.17.7", semantics = "6.16.7")]
 #[wire_transient(
     seconds_flag,
+    domain = Flag,
     doc = "Presence of seconds and the minutes flag in a partial timestamp."
 )]
 #[wire_transient(
     minutes_flag,
+    domain = Flag,
     doc = "Presence of minutes and the hours flag in a partial timestamp."
 )]
-#[wire_transient(hours_flag, doc = "Presence of hours in a partial timestamp.")]
+#[wire_transient(hours_flag, domain = Flag, doc = "Presence of hours in a partial timestamp.")]
 pub struct Av2Timecode {
     /// Method of dropping frame count values.
     #[wire(values = Av2CountingType)]
     pub counting_type: Av2CountingType,
     /// A full timestamp carries all three values without their presence flags.
+    #[wire(domain = Flag)]
     pub full_timestamp_flag: bool,
     /// Start a new interval for clock comparisons in output order.
+    #[wire(domain = Flag)]
     pub discontinuity_flag: bool,
     /// Frame counts were skipped using the indicated counting method.
+    #[wire(domain = Flag)]
     pub cnt_dropped_flag: bool,
     /// Frame count within the indicated second.
+    #[wire(domain = Numeric)]
     pub n_frames: u16,
     /// Second of the minute, absent when inherited.
+    #[wire(domain = Numeric)]
     pub seconds_value: Option<u8>,
     /// Minute of the hour, absent when inherited.
+    #[wire(domain = Numeric)]
     pub minutes_value: Option<u8>,
     /// Hour of the day, absent when inherited.
+    #[wire(domain = Numeric)]
     pub hours_value: Option<u8>,
     /// Width of the unsigned f(n) offset, including leading zero bits.
-    #[wire(unit = "bits")]
+    #[wire(unit = "bits", domain = Numeric)]
     pub time_offset_length: u8,
     /// Clock offset, inferred to be zero when absent.
-    #[wire(unit = "clock ticks")]
+    #[wire(unit = "clock ticks", domain = Numeric)]
     pub time_offset_value: Option<u32>,
 }
 
@@ -249,6 +258,7 @@ pub struct Av2ScanType {
     #[wire(values = ScanMode)]
     pub mps_source_scan_type_idc: ScanMode,
     /// This picture duplicates the preceding picture in output order.
+    #[wire(domain = Flag)]
     pub mps_duplicate_flag: bool,
 }
 
@@ -290,7 +300,7 @@ impl Av2ScanType {
 #[wire(name = "metadata_temporal_point_info", spec = media_standards::AV2, syntax = "5.17.11", semantics = "6.16.11")]
 pub struct Av2TemporalPointInfo {
     /// Presentation time in display clock ticks.
-    #[wire(unit = "DispCT")]
+    #[wire(unit = "DispCT", domain = Numeric)]
     pub frame_presentation_time: u32,
 }
 

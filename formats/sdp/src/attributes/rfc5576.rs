@@ -11,17 +11,29 @@ use super::{
 use crate::errors::SDPError;
 use wire_codec::{PlainTextReader, TextCursor};
 
+wire_codec::value_table! {
+    SourceAttribute, "sdp.source_attribute", media_standards::RFC5576, "6",
+    [
+        (Text("cname"), Assigned, "CNAME", "Canonical name of the source in RTCP SDES."),
+        (Text("fmtp"), Assigned, "Format parameters", "Source-specific parameters for a media format."),
+        (Text("previous-ssrc"), Assigned, "Previous SSRC", "Earlier identifiers for this source."),
+    ]
+}
+
 #[derive(Clone, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(name = "sdp_ssrc", spec = media_standards::RFC5576, syntax = "4.1")]
-#[wire_transient(padding, doc = "Surrounding whitespace in the attribute value.")]
-#[wire_transient(space, doc = "Separator between the source ID and the attribute.")]
-#[wire_transient(colon, doc = "Separator preceding a source attribute value.")]
+#[wire_transient(padding, domain = Reserved, doc = "Surrounding whitespace in the attribute value.")]
+#[wire_transient(space, domain = Fixed, doc = "Separator between the source ID and the attribute.")]
+#[wire_transient(colon, domain = Fixed, doc = "Separator preceding a source attribute value.")]
 pub struct Ssrc {
     /// 32-bit unsigned RTP SSRC identifier within the media section to which this source attribute binds.
+    #[wire(domain = Identifier)]
     pub id: u32,
     /// Source-level attribute name before any colon (such as cname or msid).
+    #[wire(values = SourceAttribute)]
     pub attribute: String,
-    /// Optional source-level attribute value following the colon, absent for property-only source attributes.
+    /// Source-level value interpreted according to the preceding attribute name.
+    #[wire(domain = Contextual)]
     pub value: Option<String>,
 }
 
@@ -167,15 +179,22 @@ impl fmt::Display for Ssrc {
 }
 
 /// Strongly-typed RFC 5576 §4.2 `a=ssrc-group:<semantics>` token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, wire_codec::InspectLabel)]
+#[inspect(table = "sdp.ssrc_group", ascii_case_insensitive, spec = media_standards::RFC5576, clause = "4.2")]
 pub enum SsrcGroupSemantics {
     /// RFC 5576 / RFC 4588 §8.6 Flow Identification (`FID`, primary + RTX SSRC pair).
+    #[inspect(value = "FID", label = "FID")]
     Fid,
-    /// RFC 5956 Forward Error Correction (`FEC` / `FEC-FR`).
+    /// Forward error correction grouping.
+    #[inspect(value = "FEC", label = "FEC")]
     Fec,
+    /// Source and repair flows in one RTP session.
+    #[inspect(value = "FEC-FR", label = "FEC-FR", spec = media_standards::RFC5956, clause = "4.3")]
     FecFr,
-    /// Simulcast SSRC grouping (`SIM`).
+    /// Simulcast compatibility token without an RFC 5576 assignment.
+    #[inspect(none)]
     Sim,
+    #[inspect(none)]
     Other(String),
 }
 
@@ -222,9 +241,10 @@ impl fmt::Display for SsrcGroupSemantics {
 #[wire(name = "sdp_ssrc_group", spec = media_standards::RFC5576, syntax = "4.2")]
 pub struct SsrcGroup {
     /// Grouping semantics token defining the relationship among the listed SSRCs (such as FID, FEC, FEC-FR, or SIM).
+    #[wire(values = SsrcGroupSemantics)]
     pub semantics: SsrcGroupSemantics,
     /// One or more RTP source identifiers in the order specified by the group's semantics.
-    #[wire(rename = "ssrc")]
+    #[wire(domain = Identifier, rename = "ssrc")]
     pub ssrcs: Vec<u32>,
 }
 
@@ -271,8 +291,6 @@ impl SdpAttributeExtension for SsrcGroup {
         attribute_value(attr, Self::attr_name())?.parse()
     }
 }
-
-impl wire_codec::InspectLabel for SsrcGroupSemantics {}
 
 impl wire_codec::TextInspect for SsrcGroup {
     type Error = SDPError;
@@ -381,6 +399,29 @@ mod tests {
             );
             assert!(!report.tree.diagnostics.is_empty());
             assert!(!format!("{err:?}").contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn group_semantics_resolve_assigned_tokens_and_keep_extensions_unassigned() {
+        use wire_codec::{SyntaxValue, ValueKey};
+
+        for (raw, key) in [
+            ("fId", Some("FID")),
+            ("FeC", Some("FEC")),
+            ("Sim", None),
+            ("foo", None),
+        ] {
+            let input = format!("{raw} 7 8");
+            let report = SsrcGroup::inspect_text(&input);
+            assert_eq!(report.parsed.unwrap(), input.parse().unwrap());
+            let field = report.tree.find_by_path("semantics").unwrap();
+            assert_eq!(&input[field.span.byte_range()], raw);
+            assert!(matches!(&field.value, SyntaxValue::Text(value) if value == raw));
+            assert_eq!(
+                field.value_info().map(|row| row.key),
+                key.map(ValueKey::Text)
+            );
         }
     }
 

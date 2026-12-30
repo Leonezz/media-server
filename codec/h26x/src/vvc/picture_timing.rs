@@ -143,14 +143,18 @@ impl VvcPictureTimingPayload {
 #[wire(name = "pt_sublayer", spec = media_standards::H266_V4, syntax = "Annex D.4.1", semantics = "Annex D.4.2")]
 #[wire_transient(
     pt_sublayer_delays_present_flag,
+    domain = Flag,
     doc = "The sublayer has a delay or a BP table selection."
 )]
 pub struct VvcPtSublayer {
     /// Present only when the BP provided a delta table.
+    #[wire(domain = Flag)]
     pub pt_cpb_removal_delay_delta_enabled_flag: Option<bool>,
     /// Explicit table index. The single-entry case infers zero.
+    #[wire(domain = Identifier)]
     pub pt_cpb_removal_delay_delta_idx: Option<u8>,
     /// Explicit delay in clock ticks minus one.
+    #[wire(domain = Numeric)]
     pub pt_cpb_removal_delay_minus1: Option<u32>,
 }
 
@@ -191,12 +195,16 @@ impl VvcPtSublayer {
 #[wire(name = "pt_alternative_cpb", spec = media_standards::H266_V4, syntax = "Annex D.4.1", semantics = "Annex D.4.2")]
 pub struct VvcPtAlternativeCpb {
     /// NAL HRD initial delay delta.
+    #[wire(domain = Numeric)]
     pub pt_nal_cpb_alt_initial_removal_delay_delta: Option<u32>,
     /// NAL HRD initial offset delta.
+    #[wire(domain = Numeric)]
     pub pt_nal_cpb_alt_initial_removal_offset_delta: Option<u32>,
     /// VCL HRD initial delay delta.
+    #[wire(domain = Numeric)]
     pub pt_vcl_cpb_alt_initial_removal_delay_delta: Option<u32>,
     /// VCL HRD initial offset delta.
+    #[wire(domain = Numeric)]
     pub pt_vcl_cpb_alt_initial_removal_offset_delta: Option<u32>,
 }
 
@@ -205,14 +213,19 @@ pub struct VvcPtAlternativeCpb {
 #[wire(name = "pt_alternative", spec = media_standards::H266_V4, syntax = "Annex D.4.1", semantics = "Annex D.4.2")]
 pub struct VvcPtAlternative {
     /// Initial delay and offset pairs in BP schedule order.
+    #[wire(domain = Structure)]
     pub schedules: Vec<VvcPtAlternativeCpb>,
     /// CPB delay offset for NAL HRD.
+    #[wire(domain = Numeric)]
     pub pt_nal_cpb_delay_offset: Option<u32>,
     /// DPB delay offset for NAL HRD.
+    #[wire(domain = Numeric)]
     pub pt_nal_dpb_delay_offset: Option<u32>,
     /// CPB delay offset for VCL HRD.
+    #[wire(domain = Numeric)]
     pub pt_vcl_cpb_delay_offset: Option<u32>,
     /// DPB delay offset for VCL HRD.
+    #[wire(domain = Numeric)]
     pub pt_vcl_dpb_delay_offset: Option<u32>,
 }
 
@@ -295,8 +308,10 @@ impl VvcPtAlternative {
 #[wire_scope(sublayer, doc = "Per-DU increment for this temporal sublayer.")]
 pub struct VvcPtDecodingUnit {
     /// Number of NAL units assigned to this DU minus one.
+    #[wire(domain = Numeric)]
     pub pt_num_nalus_in_du_minus1: u32,
     /// CPB delays when the common increment is absent, except in the last DU.
+    #[wire(domain = Numeric)]
     pub pt_du_cpb_removal_delay_increment_minus1: [Option<u32>; MAX_SUBLAYERS],
 }
 
@@ -305,18 +320,21 @@ pub struct VvcPtDecodingUnit {
 #[wire(name = "pt_du_cpb", spec = media_standards::H266_V4, syntax = "Annex D.4.1", semantics = "Annex D.4.2")]
 #[wire_transient(
     pt_num_decoding_units_minus1,
+    domain = Numeric,
     doc = "An empty list signals a single DU."
 )]
 #[wire_transient(
     pt_du_common_cpb_removal_delay_flag,
+    domain = Flag,
     doc = "One set of increments applies to every DU."
 )]
 #[wire_scope(sublayer, doc = "Common increment for this temporal sublayer.")]
 pub struct VvcPtDuCpb {
     /// Increments shared by all DUs, indexed by TemporalId.
+    #[wire(domain = Numeric)]
     pub pt_du_common_cpb_removal_delay_increment_minus1: Option<[Option<u32>; MAX_SUBLAYERS]>,
     /// Only signalled for two or more DUs.
-    #[wire(rename = "decoding_unit")]
+    #[wire(domain = Structure, rename = "decoding_unit")]
     pub units: Vec<VvcPtDecodingUnit>,
 }
 
@@ -405,27 +423,35 @@ impl VvcPtDuCpb {
 #[wire(name = "pic_timing", spec = media_standards::H266_V4, syntax = "Annex D.4.1", semantics = "Annex D.4.2")]
 #[wire_transient(
     pt_cpb_alt_timing_info_present_flag,
+    domain = Flag,
     doc = "Alternative initial timing follows."
 )]
 #[wire_scope(nal, doc = "NAL HRD alternatives for this temporal sublayer.")]
 #[wire_scope(vcl, doc = "VCL HRD alternatives for this temporal sublayer.")]
 pub struct VvcPictureTiming {
     /// CPB removal delay for the highest sublayer minus one.
+    #[wire(domain = Numeric)]
     pub pt_cpb_removal_delay_minus1: u32,
     /// Lower sublayers in ascending order from this SEI NAL's TemporalId.
-    #[wire(rename = "sublayer")]
+    #[wire(domain = Structure, rename = "sublayer")]
     pub sublayers: Vec<Option<VvcPtSublayer>>,
     /// DPB output delay in clock ticks.
+    #[wire(domain = Numeric)]
     pub pt_dpb_output_delay: u32,
     /// Alternative values starting at the BP's first signalled sublayer.
+    #[wire(domain = Structure)]
     pub alternatives: Vec<VvcPtAlternative>,
     /// DPB output delay in clock sub-ticks, when carried here.
+    #[wire(domain = Numeric)]
     pub pt_dpb_output_du_delay: Option<u32>,
     /// DU removal parameters when carried here instead of in a DUI.
+    #[wire(domain = Structure)]
     pub du_cpb: Option<VvcPtDuCpb>,
     /// Additional concatenation signalling.
+    #[wire(domain = Flag)]
     pub pt_delay_for_concatenation_ensured_flag: Option<bool>,
     /// Number of display elemental periods minus one.
+    #[wire(domain = Numeric)]
     pub pt_display_elemental_periods_minus1: u8,
 }
 

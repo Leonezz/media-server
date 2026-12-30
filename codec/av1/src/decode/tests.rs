@@ -457,6 +457,99 @@ fn split_buffers_and_inspection_commit_the_same_reference_chain() {
 }
 
 #[test]
+fn superblock_deltas_and_rectangular_eob_retain_their_arithmetic_prefixes() {
+    use wire_codec::{BitCoding, ValueKey};
+
+    // aomenc 3.15.3, one 16x16 I420 frame (Y halves 65/145, U=80+6x+2y, V=128),
+    // --cpu-used=5 --end-usage=q --cq-level=18 --deltaq-mode=6 --delta-lf-mode=1.
+    let seq = &[0x18, 0x0c, 0xff, 0xdb, 0, 0x80];
+    let obu = &[
+        0x32, 0x1c, 0x45, 0x20, 0x12, 0x80, 0, 0x48, 0, 0, 0x40, 0xa2, 0x4f, 0x35, 0x33, 0x66,
+        0xad, 0xde, 0xe5, 0xb1, 0x6c, 0x1d, 0x4b, 0x9f, 0x27, 0xdc, 0xc6, 0x9a, 0xde, 0x0e,
+    ];
+    let plain = read(&mut decoder(seq), obu).unwrap().unwrap();
+    let report = DecodedObu::inspect_slice_with(obu, request(&mut decoder(seq), &mut || false));
+    let traced = report.parsed.unwrap().picture.unwrap();
+    assert!(!report.tree.is_partial());
+    assert_eq!(plain.header, traced.header);
+    let inspection = plain.inspection.unwrap();
+    assert_eq!(inspection.tiles, traced.inspection.unwrap().tiles);
+    let tile = &inspection.tiles[0];
+    assert_eq!(tile.bounds.range, 11..obu.len());
+    // Escape suffixes give -31 at resolution 0 and -3 at resolution 1.
+    // Both blocks share these adjustments. U's first EOB has extra bits 001.
+    assert_eq!(plain.header.quant.base_q_idx, 72);
+    assert_eq!(
+        (plain.header.delta_q_res, plain.header.delta_lf_res),
+        (0, 1)
+    );
+    assert_eq!(tile.blocks.len(), 2);
+    for block in &tile.blocks {
+        assert_eq!((block.qindex, block.delta_lf), (41, [-6; 4]));
+    }
+    let tx = &tile.transforms[2];
+    assert_eq!((tx.plane, tx.width, tx.height, tx.eob), (1, 8, 4, 10));
+    for frame in [plain.display.unwrap(), traced.display.unwrap()] {
+        // First U row from independent libdav1d reconstruction.
+        assert_eq!(
+            frame.planes[1].rows().next().unwrap(),
+            &[81, 85, 92, 98, 104, 110, 117, 121]
+        );
+    }
+
+    for (field, bits, code, table, label) in [
+        ("delta_q_abs", 91..100, 3, "av1.delta_magnitude", "Escape"),
+        ("delta_lf_abs", 108..117, 3, "av1.delta_magnitude", "Escape"),
+        (
+            "transform[2].eob_pt_32",
+            167..170,
+            4,
+            "av1.eob_pt_32",
+            "EOB 9-16",
+        ),
+    ] {
+        let path = format!("payload.tile[0].tile_data.symbols.block[0].{field}");
+        let node = report.tree.find_by_path(&path).unwrap();
+        assert_eq!(node.coding, BitCoding::Arithmetic);
+        assert_eq!(node.value, SyntaxValue::UInt(code));
+        assert_eq!(node.desc.semantics.values.unwrap().name, table);
+        let row = node.value_info().unwrap();
+        assert_eq!((row.key, row.label), (ValueKey::Exact(code), label));
+        assert_eq!(
+            node.span.start.to_wire_bits()..node.span.end.to_wire_bits(),
+            bits
+        );
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+
+        // Shorten the tile inside this symbol while keeping its OBU envelope valid.
+        let end = bits.end as usize / 8;
+        let mut short = obu[..end].to_vec();
+        short[1] = (end - 2) as u8;
+        let short = Bytes::from(short);
+        let mut reader = ByteReader::new(short.clone());
+        let plain = DecodedObu::decode_with(&mut reader, request(&mut decoder(seq), &mut || false));
+        let (partial, rest) =
+            DecodedObu::inspect_prefix_with(short, request(&mut decoder(seq), &mut || false));
+        assert_eq!(reader.remaining(), rest.len());
+        for result in [plain, partial.parsed] {
+            assert!(
+                matches!(result, Err(DecodeError::Tile(TileError::Truncated { bit }))
+                if bit == (end - tile.bounds.range.start) * 8)
+            );
+        }
+        let incomplete = partial.tree.find_by_path(&path).unwrap();
+        assert_eq!(incomplete.span.start, node.span.start);
+        assert_eq!(incomplete.span.end, BitPos::from_byte(end));
+        assert_eq!(incomplete.status, NodeStatus::Truncated);
+        assert_eq!(incomplete.value, SyntaxValue::Incomplete);
+        assert!(incomplete.value_info().is_none());
+    }
+}
+
+#[test]
 fn every_truncated_obu_retains_the_bounded_prefix_and_does_not_publish() {
     let mut plain = decoder(SEQ);
     let mut trace = decoder(SEQ);

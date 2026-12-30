@@ -63,94 +63,124 @@ pub enum Av2Output {
 )]
 #[wire_computed(
     derived_ref_frame_idx,
+    domain = Numeric,
     doc = "Reference slot selected by implicit mapping.",
     semantics = "7.7"
 )]
 #[wire_computed(
     resolved_order_hint,
+    domain = Numeric,
     doc = "Display order hint after wraparound or inheritance."
 )]
 #[wire_computed(
     resolved_refresh_flags,
+    domain = Bitmask,
     doc = "Effective mask, including the inferred and short forms."
 )]
 #[wire_computed(
     effective_primary_ref_frame,
+    domain = Numeric,
     doc = "Selected primary prediction reference."
 )]
 #[wire_computed(
     inherited_tip_base_q_idx,
+    domain = Numeric,
     doc = "Rounded mean of the two TIP references' base quantizer indices."
 )]
 #[wire_computed(
     inherited_tip_delta_q_u_ac,
+    domain = Numeric,
     doc = "Rounded mean of the two TIP references' U AC deltas."
 )]
 #[wire_computed(
     inherited_tip_delta_q_v_ac,
+    domain = Numeric,
     doc = "Rounded mean of the two TIP references' V AC deltas."
 )]
 #[wire_transient(
     use_global_motion,
+    domain = Flag,
     syntax = "5.18.9.1",
     doc = "Global motion parameters follow."
 )]
-#[wire_transient(num_key_ref_frames, doc = "Number of long-term reference identifiers.")]
-#[wire_transient(derive_sef_order_hint, doc = "True when sef_order_hint is absent.")]
+#[wire_transient(num_key_ref_frames, domain = Numeric, doc = "Number of long-term reference identifiers.")]
+#[wire_transient(derive_sef_order_hint, domain = Flag, doc = "True when sef_order_hint is absent.")]
 #[wire_transient(
     apply_grain,
+    domain = Flag,
     syntax = "5.18.10.1",
     doc = "Presence of a film-grain reference for an output picture."
 )]
 pub struct Av2FrameInfo {
     /// Group boundary and configuration references, including any repeated header.
+    #[wire(domain = Structure)]
     pub prefix: Av2FrameHeaderPrefix,
     /// Bridge reference slot.
+    #[wire(domain = Numeric)]
     pub bridge_frame_ref_idx: Option<u8>,
     /// Slot selected by a show-existing-frame instruction.
+    #[wire(domain = Numeric)]
     pub frame_to_show_map_idx: Option<u8>,
     /// Explicit SEF order hint. Absent when inherited from the reference slot.
+    #[wire(domain = Numeric)]
     pub sef_order_hint: Option<u16>,
     /// Restrict the available reference frames for a switch or RAS frame.
+    #[wire(domain = Flag)]
     pub restricted_prediction_switch: Option<bool>,
-    /// Select inter or intra-only coding in a regular or leading tile group.
+    /// True for inter coding, false for intra-only coding in a regular or leading tile group.
+    #[wire(domain = Flag)]
     pub frame_is_inter: Option<bool>,
     /// Long-term key frame ID plus one. Zero means no assigned ID.
+    #[wire(domain = Identifier)]
     pub long_term_id_plus_1: Option<u8>,
     /// Referenced long-term frames, in signalled order.
+    #[wire(domain = Identifier)]
     pub ref_long_term_id: Vec<u8>,
-    /// Effective immediate output flag, including inferred values.
+    /// Queue this frame for output immediately after decoding when set.
+    #[wire(domain = Flag)]
     pub immediate_output_frame: bool,
-    /// Effective implicit output flag, including inferred values.
+    /// Queue this frame through output_frame_buffers when set. Display may be deferred.
+    #[wire(domain = Flag)]
     pub implicit_output_frame: bool,
     /// Whether this picture overrides sequence or multi-frame dimensions.
     /// Absent on SEF and bridge instructions.
+    #[wire(domain = Flag)]
     pub frame_size_override_flag: Option<bool>,
     /// Low-order bits of the signalled display hint, not a timestamp.
+    #[wire(domain = Numeric)]
     pub order_hint: Option<u16>,
     /// Refresh, explicit reference slots and picture dimensions for a coded frame.
+    #[wire(domain = Structure)]
     pub parameters: Option<Av2FrameParameters>,
     /// Reference prediction and temporal interpolation.
+    #[wire(domain = Structure)]
     pub prediction: Option<Av2Prediction>,
     /// Screen-content parameters and intra block copy on frames with coded tiles.
+    #[wire(domain = Structure)]
     pub intra: Option<Av2IntraHeader>,
     /// Motion controls for pictures with inter-coded blocks.
+    #[wire(domain = Structure)]
     pub motion: Option<Av2Motion>,
     /// Deblocking selection for a TIP output.
+    #[wire(domain = Structure)]
     pub tip_filter: Option<Av2TipFilter>,
     /// Disable CDF updates while decoding this frame.
+    #[wire(domain = Flag)]
     pub disable_cdf_update: Option<bool>,
     /// Frame-local or inherited tile configuration.
+    #[wire(domain = Structure)]
     pub tile_info: Option<Av2TileInfo>,
     /// Quantizer indices and deltas for the current frame.
+    #[wire(domain = Structure)]
     pub quantization: Option<Av2Quantization>,
     /// Segment, filter and transform syntax.
+    #[wire(domain = Structure)]
     pub tools: Option<Box<Av2FrameTools>>,
     /// Frame-level global motion model syntax.
-    #[wire(syntax = "5.18.9.1", semantics = "6.17.9.1")]
+    #[wire(syntax = "5.18.9.1", semantics = "6.17.9.1", domain = Structure)]
     pub global_motion: Option<Av2GlobalMotion>,
     /// Tile groups in transmission order, each with its own OBU byte domain.
-    #[wire(syntax = "5.19", semantics = "6.18")]
+    #[wire(syntax = "5.19", semantics = "6.18", domain = Structure)]
     pub tile_groups: Vec<Av2TileGroup>,
     #[wire(skip)]
     header_bits: Option<u32>,
@@ -201,10 +231,10 @@ pub struct Av2FrameInfo {
     #[wire(skip)]
     missing_history: bool,
     /// Film-grain model selected for output.
-    #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1")]
+    #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1", domain = Identifier)]
     pub fgm_id: Option<u8>,
     /// Film-grain synthesis seed.
-    #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1")]
+    #[wire(syntax = "5.18.10.1", semantics = "6.17.10.1", domain = Numeric)]
     pub grain_seed: Option<u16>,
 }
 

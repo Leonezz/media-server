@@ -30,12 +30,14 @@ byte_codes! {
 #[wire(name = "film_grain_obu", spec = media_standards::AV2, syntax = "5.14", semantics = "6.13")]
 pub struct Av2FilmGrainObu {
     /// Bit i selects the model in slot i.
+    #[wire(domain = Bitmask)]
     fgm_update_flags: NonZeroU8,
     /// Chroma format shared by all models in this OBU.
     #[wire(values = Av2ChromaFormat)]
     pub fgm_chroma_idc: Av2ChromaFormat,
     /// Models indexed in the wire tree by slot, including sparse masks.
     #[wire(
+        domain = Structure,
         rename = "film_grain_model",
         syntax = "5.18.10.2",
         semantics = "6.17.10.2"
@@ -112,24 +114,26 @@ macro_rules! grain_curve {
         #[wire(name = $name, spec = media_standards::AV2, syntax = "5.18.10.2", semantics = "6.17.10.2")]
         pub struct $curve {
             /// Width of each coded increment, minus one.
+            #[wire(domain = Numeric)]
             pub point_value_increment_bits_minus_1: u8,
             /// Width of each scaling value, minus five.
+            #[wire(domain = Numeric)]
             pub point_scaling_bits_minus_5: u8,
             /// Control points in increasing sample order.
-            #[wire(rename = $scope)]
+            #[wire(rename = $scope, domain = Structure)]
             pub points: Box<[$point]>,
         }
 
         /// A control point after accumulation of the coded increments.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
         #[wire(name = $scope, spec = media_standards::AV2, syntax = "5.18.10.2", semantics = "6.17.10.2")]
-        #[wire_computed(sample, doc = "Sample coordinate after adding the encoded increment.")]
+        #[wire_computed(sample, domain = Numeric, doc = "Sample coordinate after adding the encoded increment.")]
         pub struct $point {
             /// The wire value is an increment from the preceding coordinate.
-            #[wire(rename = $value)]
+            #[wire(rename = $value, domain = Numeric)]
             pub value: u8,
             /// Scaling value at this coordinate.
-            #[wire(rename = $scaling)]
+            #[wire(rename = $scaling, domain = Numeric)]
             pub scaling: u8,
         }
 
@@ -214,62 +218,86 @@ fn count<B: BitCursor>(b: &mut B, field: FieldSpec, required: Option<bool>) -> A
 /// one slot. The per-picture random seed belongs to the frame header.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "film_grain_model", spec = media_standards::AV2, syntax = "5.18.10.2", semantics = "6.17.10.2")]
-#[wire_transient(num_y_points, doc = "Number of luma curve points.")]
-#[wire_transient(num_cb_points, doc = "Number of Cb curve points.")]
-#[wire_transient(num_cr_points, doc = "Number of Cr curve points.")]
+#[wire_transient(num_y_points, domain = Numeric, doc = "Number of luma curve points.")]
+#[wire_transient(num_cb_points, domain = Numeric, doc = "Number of Cb curve points.")]
+#[wire_transient(num_cr_points, domain = Numeric, doc = "Number of Cr curve points.")]
 #[wire_scope(y_coefficient, doc = "One luma auto-regressive filter tap.")]
 #[wire_scope(cb_coefficient, doc = "One Cb auto-regressive filter tap.")]
 #[wire_scope(cr_coefficient, doc = "One Cr auto-regressive filter tap.")]
 #[wire_computed(
     coefficient,
+    domain = Numeric,
     doc = "Signed filter tap after subtraction of the coding bias."
 )]
 pub struct Av2FilmGrainModel {
     /// Chroma scaling uses the luma curve.
+    #[wire(domain = Flag)]
     pub chroma_scaling_from_luma: bool,
     /// Luma scaling function when signalled.
+    #[wire(domain = Structure)]
     pub y_curve: Option<Av2YCurve>,
     /// Independent Cb scaling function when signalled.
+    #[wire(domain = Structure)]
     pub cb_curve: Option<Av2CbCurve>,
     /// Independent Cr scaling function when signalled.
+    #[wire(domain = Structure)]
     pub cr_curve: Option<Av2CrCurve>,
     /// Shift applied to the product of grain and scaling function, minus eight.
+    #[wire(domain = Numeric)]
     pub grain_scaling_minus_8: u8,
     /// Auto-regressive neighbourhood radius.
+    #[wire(domain = Numeric)]
     pub ar_coeff_lag: u8,
     /// Coded width of luma taps, minus five, even for an empty neighbourhood.
+    #[wire(domain = Numeric)]
     pub bits_per_ar_coeff_y_minus_5: Option<u8>,
     /// Signed luma auto-regressive coefficients.
+    #[wire(domain = Numeric)]
     pub ar_coeffs_y: Box<[i8]>,
     /// Coded width of Cb taps, minus five.
+    #[wire(domain = Numeric)]
     pub bits_per_ar_coeff_cb_minus_5: Option<u8>,
     /// Signed Cb auto-regressive coefficients.
+    #[wire(domain = Numeric)]
     pub ar_coeffs_cb: Box<[i8]>,
     /// Coded width of Cr taps, minus five.
+    #[wire(domain = Numeric)]
     pub bits_per_ar_coeff_cr_minus_5: Option<u8>,
     /// Signed Cr auto-regressive coefficients.
+    #[wire(domain = Numeric)]
     pub ar_coeffs_cr: Box<[i8]>,
     /// Shift of the auto-regressive coefficients, minus six.
+    #[wire(domain = Numeric)]
     pub ar_coeff_shift_minus_6: u8,
     /// Downshift of Gaussian noise before template generation.
+    #[wire(domain = Numeric)]
     pub grain_scale_shift: u8,
     /// Multiplier for Cb samples.
+    #[wire(domain = Numeric)]
     pub cb_mult: Option<u8>,
     /// Multiplier for luma in the Cb index.
+    #[wire(domain = Numeric)]
     pub cb_luma_mult: Option<u8>,
     /// Offset for the Cb index.
+    #[wire(domain = Numeric)]
     pub cb_offset: Option<u16>,
     /// Multiplier for Cr samples.
+    #[wire(domain = Numeric)]
     pub cr_mult: Option<u8>,
     /// Multiplier for luma in the Cr index.
+    #[wire(domain = Numeric)]
     pub cr_luma_mult: Option<u8>,
     /// Offset for the Cr index.
+    #[wire(domain = Numeric)]
     pub cr_offset: Option<u16>,
     /// Apply overlap between adjacent grain blocks.
+    #[wire(domain = Flag)]
     pub overlap_flag: bool,
     /// Clip to studio range after grain synthesis.
+    #[wire(domain = Flag)]
     pub clip_to_restricted_range: bool,
     /// Use the luma clipping limits for chroma as well.
+    #[wire(domain = Flag)]
     pub fg_mc_identity: bool,
     /// Grain block dimensions before overlap.
     #[wire(values = Av2FilmGrainBlockSize)]

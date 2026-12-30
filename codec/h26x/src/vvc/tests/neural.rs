@@ -162,6 +162,7 @@ fn neural_boundaries_and_raw_model_range_are_independent_of_detail_budget() {
     );
     assert_eq!(m.messages[0].interpreted_bits, 80);
     let model = node(&t, "nnpfc_payload_byte");
+    assert!(t.coverage_map().is_opaque(model.id));
     assert_eq!(model.span.byte_range(), 5..14);
     assert_eq!(model.span.effective_bits, 56);
     assert_eq!(t.ebsp_escapes, [7, 11]);

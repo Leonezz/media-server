@@ -15,8 +15,8 @@ use mpegts_adapter::{MpegTsDemuxConfig, MpegTsStreamDemuxEngine, VideoRejection}
 use observability::ObservabilityHub;
 use rist_formats::GrePacket;
 use rist_proto::{
-    RistAction, RistProfile, RistSessionConfig, RistSessionEngine, SimpleRtcpRoutes,
-    SimpleSenderReport, rtp_timestamp_90khz, valid_initial_rtp_media,
+    MainFirstPacket, RistAction, RistProfile, RistSessionConfig, RistSessionEngine,
+    SimpleRtcpRoutes, SimpleSenderReport, rtp_timestamp_90khz, valid_initial_rtp_media,
 };
 use rtp_formats::rtcp::compound_packet::{RtcpCompoundPacket, RtcpValidationMode};
 use server_utils::auth::{
@@ -89,29 +89,26 @@ fn validate_first_packet(
     is_rtcp: bool,
     bytes: &Bytes,
 ) -> bool {
-    let payload = match (profile, mode, is_rtcp) {
-        (RistProfile::Simple, RistServerMode::Ingest, false)
-        | (RistProfile::Simple, RistServerMode::Egress, true) => bytes.clone(),
-        (RistProfile::Main, _, false) => {
-            let Ok(gre) = GrePacket::decode_exact(bytes.clone()) else {
+    match (profile, is_rtcp) {
+        (RistProfile::Main, true) => false,
+        (RistProfile::Main, false) => match MainFirstPacket::classify(bytes.clone()) {
+            // librist waits for a GRE handshake before sending media.
+            Some(MainFirstPacket::KeepAlive) => true,
+            Some(MainFirstPacket::CompoundRtcp) => mode == RistServerMode::Egress,
+            Some(MainFirstPacket::Media) => mode == RistServerMode::Ingest,
+            None => false,
+        },
+        (RistProfile::Simple, false) => {
+            if mode == RistServerMode::Egress {
                 return false;
-            };
-            if gre.is_keepalive() {
-                // Main senders such as librist wait for a GRE handshake
-                // before sending media. RTCP alone cannot open a publisher.
-                return true;
             }
-            let Some((_src, _dst, inner)) = gre.split_reduced_overhead() else {
-                return false;
-            };
-            inner
+            valid_initial_rtp_media(bytes)
         }
-        _ => return false,
-    };
-    match mode {
-        RistServerMode::Ingest => valid_initial_rtp_media(&payload),
-        RistServerMode::Egress => {
-            RtcpCompoundPacket::decode_exact_with_mode(payload, RtcpValidationMode::Compound)
+        (RistProfile::Simple, true) => {
+            if mode == RistServerMode::Ingest {
+                return false;
+            }
+            RtcpCompoundPacket::decode_exact_with_mode(bytes.clone(), RtcpValidationMode::Compound)
                 .is_ok()
         }
     }
@@ -1601,5 +1598,39 @@ mod tests {
         assert!(registry.in_cooldown(peer, first_deadline));
         assert!(!registry.in_cooldown(peer, first_deadline + PEER_COOLDOWN));
         assert!(registry.cooldowns.is_empty());
+    }
+
+    #[test]
+    fn main_first_packet_checks_the_vsf_protocol_and_subtype_before_admission() {
+        for mode in [RistServerMode::Ingest, RistServerMode::Egress] {
+            let accepts = |raw: &'static [u8]| {
+                validate_first_packet(RistProfile::Main, mode, false, &Bytes::from_static(raw))
+            };
+            assert!(!accepts(&[0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 1, 1, 2, 3, 4]));
+            assert!(!accepts(&[0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 2, 1, 2, 3, 4]));
+            assert!(!accepts(&[
+                0, 0x10, 0xcc, 0xe0, 0, 1, 0x80, 0, 2, 0, 0, 0, 0, 0, 0x25, 0x20
+            ]));
+            assert!(!accepts(&[0, 0x10, 0xcc, 0xe0, 0, 0, 0x80]));
+            assert!(accepts(&[
+                0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 0, 2, 0, 0, 0, 0, 0, 0x25, 0x20
+            ]));
+            assert!(accepts(&[0, 0, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20]));
+            // RV=100 is compatible, RV=101 has an unknown packet format.
+            assert!(accepts(&[
+                0, 0x20, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20
+            ]));
+            assert!(!accepts(&[
+                0, 0x28, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20
+            ]));
+            // A reduced-overhead MP2T packet can only start ingest.
+            assert_eq!(
+                accepts(&[
+                    0, 0x10, 0xcc, 0xe0, 0, 0, 0, 0, 0x13, 0x88, 7, 0xb0, 0x80, 33, 0, 1, 0, 0, 0,
+                    1, 0, 0, 0, 2, 0x47,
+                ]),
+                mode == RistServerMode::Ingest
+            );
+        }
     }
 }

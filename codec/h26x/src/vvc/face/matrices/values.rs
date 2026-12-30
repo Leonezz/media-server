@@ -111,10 +111,13 @@ macro_rules! elements {
         #[wire(name=$label,spec=media_standards::H274_V4,syntax=$syntax,semantics=$semantics)]
         pub struct $name {
             /// Integer part of the magnitude.
+            #[wire(domain = Numeric)]
             pub $whole: u32,
             /// Fractional part in units of the signalled precision.
+            #[wire(domain = Numeric)]
             pub $fraction: u32,
             /// The sign bit is absent for a zero magnitude.
+            #[wire(domain = Flag)]
             pub $sign: Option<bool>,
         }
 

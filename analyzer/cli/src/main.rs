@@ -9,6 +9,7 @@ mod output;
 mod plan;
 mod query;
 mod selection;
+mod tap;
 #[cfg(feature = "tui")]
 mod tui;
 mod video;
@@ -80,6 +81,8 @@ enum Command {
     },
     /// List indexed entities or discover filter fields with "query fields".
     Query(query::Query),
+    /// Read a versioned, payload-free WireTap JSONL archive.
+    Tap(tap::Request),
     /// Run a versioned read-only plan or process JSON lines on one indexed recording.
     Run {
         #[command(flatten)]
@@ -271,6 +274,8 @@ enum ProbeError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     Analyze(#[from] AnalyzerError),
+    #[error("{0}")]
+    Tap(#[from] analyzer_core::tap_archive::TapArchiveError),
     #[error("{}", .0.public_message())]
     Capture(#[from] LiveCaptureError),
     #[context]
@@ -304,6 +309,7 @@ impl ProbeError {
             | Self::DurationOverflow
             | Self::Capture(
                 LiveCaptureError::CertificatePinsUnsupported
+                | LiveCaptureError::LiveDeliveryUnsupported { .. }
                 | LiveCaptureError::HeaderTooLarge { .. }
                 | LiveCaptureError::IceServersUnsupported
                 | LiveCaptureError::InvalidCertificatePin { .. }
@@ -441,6 +447,7 @@ fn run(cli: Cli, mut writer: impl Write) -> Result<(), ProbeError> {
     match cli.command {
         #[cfg(feature = "tui")]
         Command::Tui(request) => request.run(cli.require_complete)?,
+        Command::Tap(request) => report(&mut writer, request.format, request.run()?)?,
         Command::Info {
             input,
             track,
@@ -1196,6 +1203,23 @@ mod tests {
             .container_configs
             .record_local_delivery(id, LocalDelivery::Queue(decision))
             .unwrap();
+        let same = LiveQueueDecision {
+            trigger: QueueTrigger::Offer { frame_seq: 11 },
+            effect: QueueEffect::Frame {
+                frame: 11,
+                action: QueueFrameAction::KeyframeResumed,
+            },
+        };
+        let id = TransportId(1);
+        draft.transport.push(TransportEvent {
+            id,
+            index: 1,
+            ..draft.transport[0].clone()
+        });
+        draft
+            .container_configs
+            .record_local_delivery(id, LocalDelivery::Queue(same))
+            .unwrap();
         let source = ByteSource::from_bytes("live", Default::default());
         let session = SessionBuilder::new(RTSP, SessionOrigin::LiveTransport)
             .finish(source, draft)
@@ -1219,6 +1243,40 @@ mod tests {
         );
         assert!(row.get("delivery").is_none());
         assert!(row.get("records").is_none());
+        let lookup = |seq: &str, cursor: &str| {
+            let cli = Cli::try_parse_from([
+                "yams-probe",
+                "query",
+                "transport",
+                "--queue-frame-seq",
+                seq,
+                "--limit",
+                "1",
+                "--cursor",
+                cursor,
+            ])
+            .unwrap();
+            let Command::Query(query) = cli.command else {
+                unreachable!()
+            };
+            query
+                .prepare_indexed()
+                .unwrap()
+                .execute(Some(&session))
+                .unwrap()
+        };
+        let subject = lookup("11", "0");
+        assert_eq!(subject.selection["queue_frame_seq"], 11);
+        assert_eq!(subject.data["rows"][0]["queue_role"], "subject");
+        assert_eq!(subject.data["next_cursor"], 1);
+        let both = lookup("11", "1");
+        assert_eq!(both.data["rows"][0]["transport"], 1);
+        assert_eq!(both.data["rows"][0]["queue_role"], "trigger_and_subject");
+        assert!(both.data["next_cursor"].is_null());
+        let trigger = lookup("22", "0");
+        assert_eq!(trigger.data["rows"][0]["queue_role"], "trigger");
+        assert!(trigger.data["next_cursor"].is_null());
+        assert_eq!(lookup("33", "0").data["rows"], serde_json::json!([]));
     }
 
     #[test]

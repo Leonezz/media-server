@@ -23,7 +23,7 @@
 //!     ($field:ident) => {
 //!         #[derive(wire_codec::WireSchema)]
 //!         #[wire(local, doc = "Grouped events.")]
-//!         #[wire_transient($field, doc = "Event index.")]
+//!         #[wire_transient($field, domain = Numeric, doc = "Event index.")]
 //!         struct Event;
 //!     };
 //! }
@@ -41,11 +41,44 @@
 //!     ($field:ident) => {
 //!         #[derive(wire_codec::WireSchema)]
 //!         #[wire(spec = EXAMPLE, syntax = "3", doc = "An event.")]
-//!         #[wire_transient($field)]
+//!         #[wire_transient($field, domain = Numeric)]
 //!         struct Event;
 //!     };
 //! }
 //! record!(index);
+//! ```
+//!
+//! A generated field needs a domain even when it cites a table.
+//!
+//! ```compile_fail
+//! # static EXAMPLE: wire_codec::Spec = wire_codec::Spec {
+//! #     publisher: wire_codec::Publisher::Other("Test"), id: "Codes", edition: "1",
+//! #     title: "Example codes", url: None, kind: wire_codec::DocumentKind::Specification,
+//! # };
+//! macro_rules! record {
+//!     ($field:ident) => {
+//!         #[derive(wire_codec::WireSchema)]
+//!         #[wire(spec = EXAMPLE)]
+//!         struct Record {
+//!             #[wire(table = "Table 4", doc = "Format code.")]
+//!             $field: u8,
+//!         }
+//!     };
+//! }
+//! record!(format);
+//! ```
+//!
+//! The same rule applies to conditional declarations. A Code requires a lookup.
+//!
+//! ```compile_fail
+//! # static EXAMPLE: wire_codec::Spec = wire_codec::Spec {
+//! #     publisher: wire_codec::Publisher::Other("Test"), id: "Codes", edition: "1",
+//! #     title: "Example codes", url: None, kind: wire_codec::DocumentKind::Specification,
+//! # };
+//! #[derive(wire_codec::WireSchema)]
+//! #[wire(spec = EXAMPLE)]
+//! #[cfg_attr(all(), wire_transient(mode, domain = Code, doc = "Mode code."))]
+//! struct Header;
 //! ```
 //!
 //! A field's value source must actually supply a table.
@@ -91,10 +124,21 @@
 //!     #[inspect(value = 3)] Other,
 //! }
 //! ```
+//!
+//! ASCII-insensitive tables cannot assign two spellings of the same token.
+//!
+//! ```compile_fail
+//! #[derive(wire_codec::InspectLabel)]
+//! #[inspect(table = "demo.transport", ascii_case_insensitive)]
+//! enum Transport {
+//!     #[inspect(value = "TCP")] Tcp,
+//!     #[inspect(value = "tCp")] Other,
+//! }
+//! ```
 
-use std::borrow::Cow;
+use std::{borrow::Cow, cmp::Ordering};
 
-use super::{FieldDescriptor, NodeId, NodeStatus, SyntaxNode, SyntaxTree, SyntaxValue};
+use super::{FieldDescriptor, FieldSpec, NodeId, NodeStatus, SyntaxNode, SyntaxTree, SyntaxValue};
 
 /// A document identifier is local to its publisher. Revisions are immutable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -245,6 +289,7 @@ pub struct ValueTable {
     pub name: &'static str,
     pub refs: &'static [SpecRef],
     entries: &'static [ValueInfo],
+    ascii_case_insensitive: bool,
 }
 
 impl ValueTable {
@@ -253,6 +298,25 @@ impl ValueTable {
         name: &'static str,
         refs: &'static [SpecRef],
         entries: &'static [ValueInfo],
+    ) -> Self {
+        Self::checked(name, refs, entries, false)
+    }
+
+    /// For grammars that ignore ASCII case. Keys retain their registered spelling
+    /// and must be unique and ordered after folding ASCII letters to lowercase.
+    pub const fn new_ascii_case_insensitive(
+        name: &'static str,
+        refs: &'static [SpecRef],
+        entries: &'static [ValueInfo],
+    ) -> Self {
+        Self::checked(name, refs, entries, true)
+    }
+
+    const fn checked(
+        name: &'static str,
+        refs: &'static [SpecRef],
+        entries: &'static [ValueInfo],
+        ascii_case_insensitive: bool,
     ) -> Self {
         assert!(!name.is_empty() && !entries.is_empty(), "empty value table");
         let mut i = 0;
@@ -268,12 +332,16 @@ impl ValueTable {
                     if i > 0
                         && let ValueKey::Text(prev) = entries[i - 1].key
                     {
-                        assert!(text_before(prev, text), "duplicate or unsorted text key");
+                        assert!(
+                            text_cmp(prev, text, ascii_case_insensitive).is_lt(),
+                            "duplicate or unsorted text key"
+                        );
                     }
                     i += 1;
                     continue;
                 }
             };
+            assert!(!ascii_case_insensitive, "ASCII matching requires text keys");
             assert!(i == 0 || last.is_some(), "mixed key types");
             assert!(start <= end, "reversed value range");
             if let Some(prev) = last {
@@ -286,18 +354,35 @@ impl ValueTable {
             name,
             refs,
             entries,
+            ascii_case_insensitive,
         }
     }
 
     /// Build a sorted view of a registry in a constant expression. This keeps
     /// registration order independent of the index. `new` still validates it.
-    pub const fn sorted<const N: usize>(mut entries: [ValueInfo; N]) -> [ValueInfo; N] {
+    pub const fn sorted<const N: usize>(entries: [ValueInfo; N]) -> [ValueInfo; N] {
+        Self::sorted_by_key(entries, false)
+    }
+
+    /// Sort in the key order used by [`Self::new_ascii_case_insensitive`].
+    pub const fn sorted_ascii_case_insensitive<const N: usize>(
+        entries: [ValueInfo; N],
+    ) -> [ValueInfo; N] {
+        Self::sorted_by_key(entries, true)
+    }
+
+    const fn sorted_by_key<const N: usize>(
+        mut entries: [ValueInfo; N],
+        ascii_case_insensitive: bool,
+    ) -> [ValueInfo; N] {
         let mut i = 1;
         while i < N {
             let mut j = i;
             while j > 0 {
                 let before = match (entries[j].key, entries[j - 1].key) {
-                    (ValueKey::Text(a), ValueKey::Text(b)) => text_before(a, b),
+                    (ValueKey::Text(a), ValueKey::Text(b)) => {
+                        text_cmp(a, b, ascii_case_insensitive).is_lt()
+                    }
                     (
                         ValueKey::Exact(a) | ValueKey::Range(a, _),
                         ValueKey::Exact(b) | ValueKey::Range(b, _),
@@ -320,7 +405,6 @@ impl ValueTable {
     }
 
     pub fn lookup(&self, code: u64) -> Option<&'static ValueInfo> {
-        use std::cmp::Ordering;
         let index = self
             .entries
             .binary_search_by(|e| match e.key {
@@ -338,6 +422,7 @@ impl ValueTable {
         let index = self
             .entries
             .binary_search_by(|e| match e.key {
+                ValueKey::Text(s) if self.ascii_case_insensitive => text_cmp(s, text, true),
                 ValueKey::Text(s) => s.cmp(text),
                 _ => std::cmp::Ordering::Less,
             })
@@ -346,16 +431,95 @@ impl ValueTable {
     }
 }
 
-// str::cmp is not const. Keep the same byte ordering as lookup_text.
-const fn text_before(a: &str, b: &str) -> bool {
+// Share one ordering between constant table construction and binary search.
+// Only ASCII letters fold. All other bytes, including UTF-8, compare literally.
+const fn text_cmp(a: &str, b: &str, ascii_case_insensitive: bool) -> Ordering {
     let mut i = 0;
     while i < a.len() && i < b.len() {
-        if a.as_bytes()[i] != b.as_bytes()[i] {
-            return a.as_bytes()[i] < b.as_bytes()[i];
+        let (mut x, mut y) = (a.as_bytes()[i], b.as_bytes()[i]);
+        if ascii_case_insensitive {
+            x = x.to_ascii_lowercase();
+            y = y.to_ascii_lowercase();
+        }
+        if x < y {
+            return Ordering::Less;
+        }
+        if x > y {
+            return Ordering::Greater;
         }
         i += 1;
     }
-    a.len() < b.len()
+    if a.len() < b.len() {
+        Ordering::Less
+    } else if a.len() > b.len() {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+/// A single wire definition with code assignments determined by parsed context.
+/// The handle cannot be used as a leaf without an explicit choice. All variants
+/// retain the same field key, owner, display hints and syntax references.
+#[derive(Debug, Clone, Copy)]
+pub struct ContextualField<const N: usize = 1> {
+    raw: FieldSpec,
+    variants: &'static [FieldSpec; N],
+}
+
+impl<const N: usize> ContextualField<N> {
+    #[doc(hidden)]
+    pub const fn from_static(
+        raw: &'static FieldDescriptor,
+        variants: &'static [FieldSpec; N],
+    ) -> Self {
+        Self {
+            raw: FieldSpec::from_static(raw),
+            variants,
+        }
+    }
+
+    /// The canonical schema entry, before the discriminator is known.
+    pub const fn descriptor(self) -> &'static FieldDescriptor {
+        self.raw.descriptor()
+    }
+
+    /// Keep the raw code without asserting a table assignment.
+    pub const fn unresolved(self) -> FieldSpec {
+        self.raw
+    }
+
+    /// Destructure all alternatives in declaration order. Changing the
+    /// number of declared tables requires updating the selecting grammar.
+    pub const fn variants(self) -> [FieldSpec; N] {
+        *self.variants
+    }
+
+    /// Use the first table if applicable, or the fallback if one was declared.
+    pub const fn when(self, applies: bool) -> FieldSpec {
+        const {
+            assert!(
+                N == 1 || N == 2,
+                "destructure multiple tables with variants()"
+            )
+        };
+        if applies {
+            self.variants[0]
+        } else if N == 2 {
+            self.variants[1]
+        } else {
+            self.unresolved()
+        }
+    }
+
+    /// Resolve a field after reading a trailing discriminator with `select_fields`.
+    pub const fn binding(self) -> (FieldSpec, FieldSpec) {
+        self.binding_when(true)
+    }
+
+    pub const fn binding_when(self, applies: bool) -> (FieldSpec, FieldSpec) {
+        (self.raw, self.when(applies))
+    }
 }
 
 pub trait InspectValues {
@@ -365,6 +529,8 @@ pub trait InspectValues {
 /// Declare a code space without introducing a second parser or a runtime enum.
 /// Prefer deriving `InspectLabel` on an existing enum when it owns the codes.
 /// Keys are sorted, mutually exclusive numeric codes or literal text tokens.
+/// When the grammar ignores ASCII case, add `ascii_case_insensitive,` before
+/// the entries. The table sorts those text keys at compile time.
 /// A document with no section numbers can be cited with `None`.
 ///
 /// ```
@@ -402,9 +568,18 @@ pub trait InspectValues {
 macro_rules! value_table {
     (@clause None) => { ::core::option::Option::None };
     (@clause $clause:literal) => { ::core::option::Option::Some($clause) };
+    (@table [] $name:expr, $refs:expr, $entries:expr) => {
+        $crate::ValueTable::new($name, $refs, &$entries)
+    };
+    (@table [ascii_case_insensitive] $name:expr, $refs:expr, $entries:expr) => {
+        $crate::ValueTable::new_ascii_case_insensitive(
+            $name, $refs, &$crate::ValueTable::sorted_ascii_case_insensitive($entries)
+        )
+    };
     (
         $(#[$attr:meta])*
         $vis:vis $ty:ident, $name:literal, $spec:path, $clause:tt,
+        $($matching:ident,)?
         [$(($key:ident($($arg:expr),+), $status:ident, $label:expr, $summary:expr)),+ $(,)?] $(,)?
     ) => {
         $(#[$attr])*
@@ -412,16 +587,16 @@ macro_rules! value_table {
 
         impl $crate::InspectValues for $ty {
             const TABLE: &'static $crate::ValueTable = {
-                static TABLE: $crate::ValueTable = $crate::ValueTable::new(
+                static TABLE: $crate::ValueTable = $crate::value_table!(@table [$($matching)?]
                     $name,
                     &[$spec.reference($crate::RefRole::ValueTable, $crate::value_table!(@clause $clause))],
-                    &[$($crate::ValueInfo {
+                    [$($crate::ValueInfo {
                         key: $crate::ValueKey::$key($($arg),+),
                         label: $label,
                         summary: ::core::option::Option::Some($summary),
                         status: $crate::ValueStatus::$status,
                         refs: &[],
-                    }),+],
+                    }),+]
                 );
                 &TABLE
             };
@@ -455,8 +630,8 @@ pub enum FieldQuantity {
 /// format and whether a table lookup succeeded for a particular input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ValueDomain {
-    /// A code space defined by a specification or registry. Its lookup
-    /// table can be absent or cover only part of the code space.
+    /// A code space defined by a specification or registry. A standard
+    /// field must bind a lookup table, which may cover only part of the space.
     Code,
     /// A session or profile binding can supply or override the meaning.
     /// A static table, if present, describes assignments before negotiation.
@@ -493,9 +668,11 @@ pub struct Semantics {
     pub note: Option<&'static str>,
     pub citation_policy: CitationPolicy,
     pub refs: &'static [SpecRef],
-    /// None for structural scopes and fields with no declared domain.
+    /// None for schema roots, scopes and unclassified local definitions.
     pub domain: Option<ValueDomain>,
     pub values: Option<&'static ValueTable>,
+    /// Tables the syntax owner may select. Only `values` applies to a concrete node.
+    pub contextual_values: &'static [&'static ValueTable],
     pub quantity: Option<FieldQuantity>,
 }
 
@@ -507,6 +684,7 @@ impl Semantics {
         refs: &[],
         domain: None,
         values: None,
+        contextual_values: &[],
         quantity: None,
     };
 }
@@ -629,6 +807,126 @@ mod tests {
     #[wire_transient(tag, values = Tag, doc = "Textual media type.")]
     struct Header;
 
+    #[derive(WireSchema)]
+    #[wire(local, doc = "One encoded string followed by its discriminator.")]
+    #[wire_transient(raw, local, doc = "Encoded token bytes.")]
+    #[wire_transient(kind, local, doc = "Discriminator following the token.")]
+    struct Argument;
+
+    fn argument(
+        c: &mut impl crate::ByteCursor,
+        index: u32,
+        selected: impl FnOnce(&u8) -> bool,
+    ) -> crate::WireCodecResult<u8> {
+        c.delegated_text(
+            Argument::SCHEMA.root,
+            index,
+            Header::F.tag,
+            |c| {
+                let bytes = c.bytes(Argument::F.raw, 5)?;
+                let token =
+                    std::str::from_utf8(&bytes).map_err(crate::WireCodecError::InvalidUtf8)?;
+                Ok(token.to_owned())
+            },
+            |c, token| {
+                assert_eq!(token.len(), 5);
+                c.u8(Argument::F.kind)
+            },
+            selected,
+        )
+    }
+
+    #[test]
+    fn delegated_tokens_follow_dispatch_without_claiming_the_discriminator() {
+        use crate::{BitCoding, ByteCursor, ByteReader, InspectByteReader};
+        let data = bytes::Bytes::from_static(b"video0video1C7xTy1audio");
+        let mut plain = ByteReader::from_bytes(data.clone());
+        let mut traced = InspectByteReader::new_root(Header::SCHEMA.root, data);
+        let final_result = (0..=3).try_for_each(|i| {
+            let plain_result = argument(&mut plain, i, |_| panic!("plain reader resolved a role"));
+            let traced_result = argument(&mut traced, i, |kind| *kind == b'1');
+            assert_eq!(
+                plain_result.as_ref().map_err(|e| e.to_string()),
+                traced_result.as_ref().map_err(|e| e.to_string())
+            );
+            assert_eq!(plain.remaining(), traced.remaining());
+            traced_result.map(|_| ())
+        });
+        let report = traced.finish(final_result);
+        assert!(matches!(
+            report.parsed,
+            Err(crate::WireCodecError::UnexpectedEof { .. })
+        ));
+        let tree = report.tree;
+        let roles: Vec<_> = tree
+            .nodes
+            .iter()
+            .filter(|n| std::ptr::eq(n.desc, Header::F.tag.descriptor()))
+            .collect();
+        assert_eq!(roles.len(), 2);
+        let known = roles[0];
+        assert_eq!(known.index, Some(1));
+        assert_eq!(known.coding, BitCoding::Group);
+        assert_eq!(known.span.byte_range(), 6..11);
+        assert!(matches!(
+            known.value,
+            SyntaxValue::Text(Cow::Borrowed("video"))
+        ));
+        assert_eq!(known.value_info().unwrap().key, ValueKey::Text("video"));
+        let raw = tree.find_by_path("tag[1].raw").unwrap();
+        assert_eq!(raw.parent, Some(known.id));
+        assert_eq!(raw.span, known.span);
+        assert!(matches!(
+            raw.value,
+            SyntaxValue::BytesRange { start: 6, len: 5 }
+        ));
+        assert_eq!(roles[1].index, Some(2));
+        assert_eq!(roles[1].value, SyntaxValue::Group);
+        assert!(roles[1].value_info().is_none());
+        assert!(tree.find_by_path("argument[0].raw").is_some());
+        assert!(tree.find_by_path("argument[3].raw").is_some());
+        assert!(!format!("{tree:?}").contains("C7xTy"));
+    }
+
+    #[test]
+    fn folded_and_exhausted_arguments_never_publish_a_role() {
+        use crate::{ByteCursor, InspectByteReader, InspectOptions};
+        let mut folded = InspectByteReader::new_root_with_options(
+            Header::SCHEMA.root,
+            bytes::Bytes::from_static(b"video1audio1"),
+            InspectOptions::new().with_table_inline_limit(1),
+        );
+        let calls = std::cell::Cell::new(0);
+        let rows = folded.table_entries(Argument::F.raw, 2, |c, i| {
+            argument(c, i, |_| {
+                calls.set(calls.get() + 1);
+                true
+            })
+        });
+        let report = folded.finish(rows);
+        assert_eq!(report.parsed.unwrap(), [b'1', b'1']);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(report.tree.omitted_entry_count(), 1);
+        assert!(report.tree.find_by_path("tag[0]").is_some());
+        assert!(report.tree.find_by_path("tag[1]").is_none());
+
+        // Only the source and its raw child still fit. The later
+        // discriminator consumes its byte but exhausts the node budget.
+        let count = SyntaxTree::MAX_NODES - 3;
+        let mut bytes = vec![0; count];
+        bytes.extend_from_slice(b"video1");
+        let mut exhausted = InspectByteReader::new_root(Header::SCHEMA.root, bytes.into());
+        for _ in 0..count {
+            exhausted.u8(Argument::F.kind).unwrap();
+        }
+        let parsed = argument(&mut exhausted, 2, |_| panic!("exhausted consumer"));
+        assert_eq!(exhausted.remaining(), 0);
+        let report = exhausted.finish(parsed);
+        assert_eq!(report.parsed.unwrap(), b'1');
+        assert!(report.tree.is_partial());
+        assert!(report.tree.nodes.iter().all(|n| n.value_info().is_none()));
+    }
+
     #[test]
     fn declared_tables_keep_wire_keys_and_distinguish_prohibitions_from_gaps() {
         const MAGIC: u8 = 0x80;
@@ -665,16 +963,96 @@ mod tests {
     }
 
     #[test]
+    fn contextual_codes_require_a_successful_local_choice_and_keep_their_identity() {
+        use crate::{ByteCursor, ByteReader, InspectByteReader, WireCodecError};
+
+        crate::value_table! {
+            First, "test.first", FIRST, "Table 1", [
+                (Exact(1), Assigned, "First", "Defined in the first edition."),
+            ]
+        }
+        crate::value_table! {
+            Second, "test.second", FIRST, "Table 2", [
+                (Exact(1), Reserved, "Reserved", "Reserved in the next edition."),
+            ]
+        }
+        #[derive(WireSchema)]
+        #[wire(spec = FIRST)]
+        #[wire_transient(code, fallback_values = Second, contextual_values = First, doc = "Versioned code.")]
+        #[wire_transient(version, contextual_values = First, doc = "Format version.")]
+        struct Message;
+        let f = Message::F;
+        let raw = f.code.unresolved();
+        assert!(std::ptr::eq(raw.descriptor(), Message::SCHEMA.items[0]));
+        assert_eq!(
+            raw.descriptor().semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
+        assert_eq!(
+            raw.descriptor().semantics.contextual_values,
+            &[First::TABLE, Second::TABLE]
+        );
+        assert_eq!(f.version.when(false), f.version.unresolved());
+        assert!(
+            raw.descriptor()
+                .resolve(Some(&SyntaxValue::UInt(1)))
+                .value
+                .is_none()
+        );
+        let input = bytes::Bytes::from_static(&[1, 1, 1, 1, 1]);
+        let mut plain = ByteReader::new(input.clone());
+        plain
+            .select_fields(|c| c.u8(raw), |_| panic!("selection on a plain reader"))
+            .unwrap();
+        assert_eq!(plain.remaining(), 4);
+        let mut c = InspectByteReader::new_root(Message::SCHEMA.root, input);
+        c.try_map_u8(raw, |_| Ok::<_, WireCodecError>(Tag::Video))
+            .unwrap();
+        c.try_map_u8(f.code.when(true), |_| Ok::<_, WireCodecError>(Tag::Video))
+            .unwrap();
+        const SECOND: &[(FieldSpec, FieldSpec)] = &[Message::F.code.binding_when(false)];
+        c.select_fields(|c| c.u8(raw), |_| SECOND).unwrap();
+        c.select_fields(|c| c.u8(raw), |_| &[]).unwrap();
+        let result = c.select_fields(
+            |c| {
+                c.u8(raw)?;
+                c.u8(f.version.unresolved())
+            },
+            |_| panic!("missing discriminator"),
+        );
+        let report = c.finish_exact(result);
+        assert!(report.parsed.is_err());
+        for (i, label) in [None, Some("First"), Some("Reserved"), None, None]
+            .into_iter()
+            .enumerate()
+        {
+            let node = &report.tree.nodes[i + 1];
+            assert_eq!(node.desc.key, raw.descriptor().key);
+            assert_eq!(node.desc.owner, raw.descriptor().owner);
+            assert_eq!(node.span.byte_range(), i..i + 1);
+            assert_eq!(node.value, SyntaxValue::UInt(1));
+            assert_eq!(node.value_info().map(|info| info.label), label);
+            assert_eq!(node.meaning.as_deref(), label);
+        }
+        assert_eq!(
+            report.tree.nodes[3].value_info().unwrap().status,
+            ValueStatus::Reserved
+        );
+    }
+
+    #[test]
     fn generated_fields_keep_their_domains_without_parsing_a_sample() {
         macro_rules! schema {
             ($binding:ident) => {
                 #[derive(WireSchema)]
                 #[wire(spec = FIRST)]
                 #[wire_transient(lookup, domain = $binding, values = Tag, doc = "Binding with defaults.")]
-                #[wire_transient(kind, domain = Code, doc = "Record type code.")]
+                #[wire_transient(kind, domain = Code, values = Tag, doc = "Record type code.")]
+                #[cfg_attr(all(), wire_transient(channel, domain = Negotiated, doc = "Session channel."))]
                 #[wire_transient(count, quantity = PayloadBytes, doc = "Payload byte count.")]
                 #[wire_opaque(bytes, doc = "Uninterpreted payload.")]
-                #[wire_computed(extra, doc = "Derived value.")]
+                #[wire_computed(extra, domain = Numeric, doc = "Derived length.")]
+                #[wire_computed(diagnostic, local, doc = "Diagnostic for this record.")]
                 struct Entry;
             }
         }
@@ -690,7 +1068,13 @@ mod tests {
             Entry::F.kind.descriptor().semantics.domain,
             Some(ValueDomain::Code)
         );
-        assert!(Entry::F.kind.descriptor().semantics.values.is_none());
+        assert_eq!(
+            Entry::F.kind.descriptor().semantics.values,
+            Some(Tag::TABLE)
+        );
+        let channel = Entry::F.channel.descriptor().semantics;
+        assert_eq!(channel.domain, Some(ValueDomain::Negotiated));
+        assert!(channel.values.is_none());
         assert_eq!(
             Entry::F.count.descriptor().semantics.domain,
             Some(ValueDomain::Numeric)
@@ -699,7 +1083,11 @@ mod tests {
             Entry::F.bytes.descriptor().semantics.domain,
             Some(ValueDomain::Opaque)
         );
-        assert_eq!(Entry::F.extra.descriptor().semantics.domain, None);
+        assert_eq!(
+            Entry::F.extra.descriptor().semantics.domain,
+            Some(ValueDomain::Numeric)
+        );
+        assert_eq!(Entry::F.diagnostic.descriptor().semantics.domain, None);
         assert_eq!(Entry::SCHEMA.root.descriptor().semantics.domain, None);
     }
 
@@ -737,6 +1125,63 @@ mod tests {
     }
 
     #[test]
+    fn ascii_matching_sorts_by_folded_bytes_and_returns_the_declared_key() {
+        #[derive(InspectLabel)]
+        #[inspect(table = "test.transport", ascii_case_insensitive)]
+        enum Transport {
+            #[inspect(value = "UDP")]
+            Udp,
+            #[inspect(value = "tcp")]
+            Tcp,
+        }
+        let table = Transport::TABLE;
+        assert_eq!(table.entries()[0].key, ValueKey::Text("tcp"));
+        assert_eq!(table.lookup_text("TcP"), Transport::Tcp.value_info());
+        assert_eq!(table.lookup_text("udp"), Transport::Udp.value_info());
+        assert_eq!(table.lookup_text("uDp").unwrap().key, ValueKey::Text("UDP"));
+        for unknown in ["", "ud", "udp2", " udp", "udp ", "ＵDP"] {
+            assert!(table.lookup_text(unknown).is_none());
+        }
+        assert!(table.lookup(0).is_none());
+
+        crate::value_table! {
+            Names, "test.names.folded", FIRST, None, ascii_case_insensitive, [
+                (Text("Z"), Assigned, "Last", "Last item."),
+                (Text("a1"), Assigned, "Long", "A longer name."),
+                (Text("A"), Assigned, "Short", "A prefix."),
+            ]
+        }
+        for (entry, spelling) in Names::TABLE.entries().iter().zip(["a", "A1", "z"]) {
+            assert_eq!(Names::TABLE.lookup_text(spelling), Some(entry));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate or unsorted text key")]
+    fn ascii_matching_rejects_case_collisions() {
+        static ROWS: [ValueInfo; 2] = [
+            ValueInfo {
+                key: ValueKey::Text("TCP"),
+                label: "TCP",
+                status: ValueStatus::Assigned,
+                summary: None,
+                refs: &[],
+            },
+            ValueInfo {
+                key: ValueKey::Text("tcp"),
+                label: "Other",
+                status: ValueStatus::Assigned,
+                summary: None,
+                refs: &[],
+            },
+        ];
+        let literal = ValueTable::new("test.literal", &[], &ROWS);
+        assert_eq!(literal.lookup_text("TCP"), Some(&ROWS[0]));
+        assert_eq!(literal.lookup_text("tcp"), Some(&ROWS[1]));
+        ValueTable::new_ascii_case_insensitive("test.duplicate", &[], &ROWS);
+    }
+
+    #[test]
     fn text_codes_are_literal_and_independent_of_enum_order() {
         let field = Header::F.tag.descriptor();
         let table = field.semantics.values.unwrap();
@@ -766,8 +1211,8 @@ mod tests {
         };
         #[derive(WireSchema)]
         #[wire(spec = FIRST, syntax = "3", semantics = "3")]
-        #[wire_transient(code, spec = NEXT, syntax = "3", doc = "Versioned code.")]
-        #[wire_transient(extension, direct_only, spec = NEXT, syntax = "4", doc = "Second-edition extension.")]
+        #[wire_transient(code, domain = Identifier, spec = NEXT, syntax = "3", doc = "Versioned identifier.")]
+        #[wire_transient(extension, domain = Bytes, direct_only, spec = NEXT, syntax = "4", doc = "Second-edition extension.")]
         #[wire_computed(missing, local, doc = "Reports an unavailable decoder input.")]
         struct Versioned;
         let facts = Versioned::F.code.descriptor().resolve(None);

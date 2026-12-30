@@ -88,7 +88,8 @@ impl ScopeSpec {
     }
 }
 
-/// Strongly-typed 8-byte zero-bit derived property handle (`FieldRole::Computed`).
+/// Zero-bit property handle for a computed annotation or a stored member
+/// explicitly declared with `#[wire(derived)]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ComputedSpec(&'static FieldDescriptor);
 

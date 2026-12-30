@@ -112,6 +112,7 @@ mod mp4_edits;
 mod mpegts;
 mod plan;
 mod query;
+mod tap;
 mod video;
 mod vvc_metadata;
 mod whep_mkv_ogg;

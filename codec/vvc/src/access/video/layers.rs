@@ -19,8 +19,10 @@ pub enum VvcOlsMode {
 #[wire(name = "reference_layer", spec = media_standards::H266_V4, syntax = "7.3.2.3", semantics = "7.4.3.3")]
 pub struct VvcLayerReference {
     /// Whether the earlier layer can supply inter-layer references.
+    #[wire(domain = Flag)]
     pub vps_direct_ref_layer_flag: bool,
     /// Exclusive temporal limit. Zero permits only IRAP or immediately recovering GDR.
+    #[wire(domain = Numeric)]
     pub vps_max_tid_il_ref_pics_plus1: Option<u8>,
 }
 
@@ -29,10 +31,13 @@ pub struct VvcLayerReference {
 #[wire(name = "layer", spec = media_standards::H266_V4, syntax = "7.3.2.3", semantics = "7.4.3.3")]
 pub struct VvcVpsLayer {
     /// NAL layer identifier in increasing order.
+    #[wire(domain = Identifier)]
     pub vps_layer_id: VvcLayerId,
     /// Whether this layer decodes independently of all preceding layers.
+    #[wire(domain = Flag)]
     pub vps_independent_layer_flag: Option<bool>,
     /// Direct dependencies each signal an individual temporal limit.
+    #[wire(domain = Flag)]
     pub vps_max_tid_ref_present_flag: Option<bool>,
     /// One entry per previous layer when dependent, empty when independent.
     #[wire(skip)]
@@ -108,10 +113,13 @@ impl VvcVpsLayer {
 #[wire_scope(output_layer, doc = "Whether a layer is output by this OLS.")]
 pub struct VvcOutputLayerSet {
     /// Effective output flags including the inferred flags in OLS 0 and modes 0/1.
+    #[wire(domain = Flag)]
     pub vps_ols_output_layer_flag: Vec<bool>,
     /// Effective profile-tier-level index.
+    #[wire(domain = Numeric)]
     pub vps_ols_ptl_idx: u8,
     /// Effective timing index for a multi-layer OLS with HRD.
+    #[wire(domain = Numeric)]
     pub vps_ols_timing_hrd_idx: Option<u8>,
     /// Required sublayer counts. None excludes the layer, Some(0) keeps an
     /// included reference layer whose ordinary temporal sublayers are unused.

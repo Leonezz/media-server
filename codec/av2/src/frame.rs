@@ -168,14 +168,16 @@ impl FrameToolsInput<'_> {
 #[wire(name = "frame_header_prefix", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
 pub struct Av2FrameHeaderPrefix {
     /// Present only for a tile-group OBU. False denotes a continuation.
-    #[wire(syntax = "5.19", semantics = "6.18")]
+    #[wire(syntax = "5.19", semantics = "6.18", domain = Flag)]
     pub is_first_tile_group: Option<bool>,
     /// Only coded on continuations. True there identifies a bitwise header copy.
-    #[wire(syntax = "5.19", semantics = "6.18")]
+    #[wire(syntax = "5.19", semantics = "6.18", domain = Flag)]
     pub frame_header_present_flag: Option<bool>,
-    /// Current multi-frame header. Inferred zero for bridge frames, absent on continuations.
+    /// Multi-frame header reference. Zero selects a direct sequence reference, including for bridges.
+    #[wire(domain = Identifier)]
     pub cur_mfh_id: Option<u8>,
     /// Direct sequence reference, signalled only when the multi-frame header ID is zero.
+    #[wire(domain = Identifier)]
     pub seq_header_id_in_frame_header: Option<u8>,
 }
 
@@ -236,12 +238,16 @@ impl Av2FrameHeaderPrefix {
 #[wire(name = "mfh_frame_size", spec = media_standards::AV2, syntax = "5.7", semantics = "6.7")]
 pub struct Av2MultiFrameSize {
     /// Width field length minus one.
+    #[wire(domain = Numeric)]
     pub mfh_frame_width_bits_minus_1: u8,
     /// Height field length minus one.
+    #[wire(domain = Numeric)]
     pub mfh_frame_height_bits_minus_1: u8,
     /// Overridden width minus one, in luma samples.
+    #[wire(domain = Numeric)]
     pub mfh_frame_width_minus_1: u16,
     /// Overridden height minus one, in luma samples.
+    #[wire(domain = Numeric)]
     pub mfh_frame_height_minus_1: u16,
 }
 
@@ -265,34 +271,43 @@ impl Av2MultiFrameSize {
 #[wire(name = "multi_frame_header_obu", spec = media_standards::AV2, syntax = "5.7", semantics = "6.7")]
 #[wire_transient(
     mfh_frame_size_present_flag,
+    domain = Flag,
     doc = "Presence of an explicit frame size."
 )]
 #[wire_transient(
     mfh_deblocking_filter_update,
+    domain = Flag,
     doc = "Presence of plane and direction deblocking flags."
 )]
 #[wire_scope(filter, doc = "One plane and direction combination.")]
 #[wire_transient(
     mfh_seg_info_present_flag,
+    domain = Flag,
     doc = "Presence of a multi-frame segment table."
 )]
 #[wire_transient(
     mfh_ext_seg_flag,
-    doc = "Selects the extended sixteen-row segment table."
+    domain = Flag,
+    doc = "Select sixteen segment rows when set or eight when clear."
 )]
 pub struct Av2MultiFrameHeader {
     /// Referenced sequence header.
+    #[wire(domain = Identifier)]
     pub mfh_seq_header_id: u8,
     /// Multi-frame identifier minus one.
+    #[wire(domain = Identifier)]
     pub mfh_id_minus_1: u8,
     /// Optional dimensions overriding those in the sequence header.
+    #[wire(domain = Structure)]
     pub frame_size: Option<Av2MultiFrameSize>,
-    /// Optional luma vertical, luma horizontal and two chroma filter flags.
+    /// Enable deblocking for the indexed direction or plane in vertical Y, horizontal Y, U, V order.
+    #[wire(domain = Flag)]
     pub mfh_apply_deblocking_filter: Option<[bool; 4]>,
     /// Allow the signalled segment table to change in individual frames.
+    #[wire(domain = Flag)]
     pub mfh_allow_seg_info_change: bool,
     /// Optional segment features. The extended form has sixteen rows.
-    #[wire(rename = "seg_info")]
+    #[wire(rename = "seg_info", domain = Structure)]
     pub segments: Vec<Av2Segment>,
 }
 

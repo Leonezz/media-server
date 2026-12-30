@@ -60,6 +60,7 @@ impl From<u8> for VvcAuxiliaryId {
 #[wire(name = "sdi_layer", spec = media_standards::H274_V4, syntax = "8.19.1", semantics = "8.19.2")]
 #[wire_transient(
     sdi_num_associated_primary_layers_minus1,
+    domain = Numeric,
     doc = "Associated primary layer count minus one."
 )]
 #[wire_scope(
@@ -68,13 +69,16 @@ impl From<u8> for VvcAuxiliaryId {
 )]
 pub struct VvcSdiLayer {
     /// Layer identifier, distinct from its position in the SDI.
+    #[wire(domain = Identifier)]
     pub sdi_layer_id: u8,
     /// A view identifier of the signalled width, if present.
+    #[wire(domain = Identifier)]
     pub sdi_view_id_val: Option<u16>,
     /// Absent when auxiliary information is not signalled.
     #[wire(values = VvcAuxiliaryId)]
     pub sdi_aux_id: Option<VvcAuxiliaryId>,
     /// Indices into the SDI layer list, in signalled order.
+    #[wire(domain = Identifier)]
     pub sdi_associated_primary_layer_idx: Box<[u8]>,
 }
 
@@ -160,15 +164,17 @@ impl Associations {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "scalability_dimension_info", spec = media_standards::H274_V4, syntax = "8.19.1", semantics = "8.19.2")]
-#[wire_transient(sdi_multiview_info_flag, doc = "View identifiers follow.")]
-#[wire_transient(sdi_auxiliary_info_flag, doc = "Auxiliary layer identifiers follow.")]
+#[wire_transient(sdi_multiview_info_flag, domain = Flag, doc = "View identifiers follow.")]
+#[wire_transient(sdi_auxiliary_info_flag, domain = Flag, doc = "Auxiliary layer identifiers follow.")]
 pub struct VvcScalabilityDimensionInfo {
     /// The maximum layer count is present even when no dimensions follow.
+    #[wire(domain = Numeric)]
     pub sdi_max_layers_minus1: u8,
     /// Width of the view identifier minus one, present for multiview SDI.
+    #[wire(domain = Numeric)]
     pub sdi_view_id_len_minus1: Option<u8>,
     /// Empty when neither multiview nor auxiliary information is present.
-    #[wire(rename = "layer")]
+    #[wire(domain = Structure, rename = "layer")]
     pub layers: Arc<[VvcSdiLayer]>,
 }
 
@@ -284,10 +290,11 @@ pub(super) fn view_count_minus1(b: &mut impl BitCursor, field: FieldSpec) -> Wir
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "multiview_view_position", spec = media_standards::H274_V4, syntax = "8.21.1", semantics = "8.21.2")]
-#[wire_transient(num_views_minus1, doc = "Number of views minus one.")]
+#[wire_transient(num_views_minus1, domain = Numeric, doc = "Number of views minus one.")]
 #[wire_scope(view, doc = "One view in SDI ViewId order.")]
 pub struct VvcMultiviewViewPosition {
     /// Horizontal display order, with the left-most view at zero.
+    #[wire(domain = Numeric)]
     pub view_position: Box<[u8]>,
 }
 

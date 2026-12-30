@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use stream_types::tap_archive::SessionRole;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -172,7 +173,12 @@ async fn execute_inner(
         } else {
             PullPurpose::Playback
         };
-        spawn_pull_with_selection(cfg, tap.producer(), cancel.clone(), purpose)?
+        spawn_pull_with_selection(
+            cfg,
+            tap.producer(SessionRole::Pull)?,
+            cancel.clone(),
+            purpose,
+        )?
     } else {
         FileSource {
             plan,
@@ -207,7 +213,7 @@ async fn execute_inner(
                     moq_publish_mode: args.moq_publish_mode,
                     source: source.capabilities.clone(),
                 };
-                spawn_protocol_push_sink(push_cfg, tap.producer(), cancel.clone())
+                spawn_protocol_push_sink(push_cfg, tap.producer(SessionRole::Push)?, cancel.clone())
             }
         })
         .collect::<ClientResult<Vec<_>>>()?;

@@ -104,6 +104,7 @@ fn image_format_icc_versions_are_computed_from_original_bytes_with_escapes() {
         assert_eq!(version.specification(), spec);
         let n = node(&tree, CARRIER);
         assert_eq!(n.span.byte_range(), 4..15);
+        assert!(tree.coverage_map().is_opaque(n.id));
         assert_eq!(n.span.effective_bits, 80);
         assert_eq!(&tree.ebsp_escapes[..], &[6]);
         assert_eq!(tree.node_at_bit(BitPos::new(12, 0)), BitHit::Node(n.id));

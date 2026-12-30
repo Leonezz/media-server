@@ -92,6 +92,276 @@ mod tests {
     }
 
     #[test]
+    fn data_and_key_material_do_not_share_the_same_kk_meaning() {
+        use wire_codec::{InspectLabel, NodeStatus, ValueKey, ValueStatus};
+
+        let mut data = [0; 16];
+        data[4] = 0b1101_1000; // Solo, KK=11.
+        let report = DataPacketHeader::inspect_slice(&data);
+        let header = report.parsed.unwrap();
+        assert_eq!(header.encryption, KeySpec::InvalidOrBoth);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("flags_and_seq.position")
+                .unwrap()
+                .value_info(),
+            PacketPosition::Solo.value_info()
+        );
+        let kk = report
+            .tree
+            .find_by_path("flags_and_seq.encryption")
+            .unwrap()
+            .value_info()
+            .unwrap();
+        assert_eq!(kk.key, ValueKey::Exact(3));
+        assert_eq!(kk.status, ValueStatus::Forbidden);
+
+        // Two 16-byte keys plus the wrapping overhead and salt.
+        let mut km = [0; 72];
+        km[..16].copy_from_slice(&[0x12, 0x20, 0x29, 3, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 4, 4]);
+        let report = KmMessage::inspect_slice(&km);
+        let message = report.parsed.unwrap();
+        assert_eq!(message.key_spec, header.encryption);
+        let info = |path| {
+            report
+                .tree
+                .find_by_path(path)
+                .unwrap()
+                .value_info()
+                .unwrap()
+        };
+        assert_eq!(info("key_spec_bits.key_spec").label, "Both");
+        assert_eq!(info("key_spec_bits.key_spec").status, ValueStatus::Assigned);
+        assert_eq!(info("klen_div4").key, ValueKey::Exact(4));
+        let key_len = report.tree.find_by_path("key_len").unwrap();
+        assert_eq!(key_len.coding, wire_codec::BitCoding::Computed);
+        assert_eq!(key_len.role(), wire_codec::FieldRole::Stored);
+        assert_eq!(key_len.span.wire_bits(), 0);
+        assert_eq!(info("key_len").key, ValueKey::Exact(16));
+        assert_eq!(
+            message.key_len.value_info().unwrap().key,
+            ValueKey::Exact(16)
+        );
+        assert_eq!(info("cipher"), KmCipher::AesCtr.value_info().unwrap());
+        assert_eq!(info("se").label, "MPEG-TS/SRT");
+        assert_eq!(info("keki").label, "Default");
+
+        let short = KmMessage::inspect_slice(&km[..15]);
+        assert!(short.parsed.is_err());
+        assert!(short.tree.find_by_path("key_len").is_none());
+        km[3] = 0;
+        let no_keys = KmMessage::inspect_slice(&km);
+        assert!(no_keys.parsed.is_err());
+        let kk = no_keys.tree.find_by_path("key_spec_bits.key_spec").unwrap();
+        assert_eq!(kk.value_info().unwrap().status, ValueStatus::Forbidden);
+        assert_eq!(kk.status, NodeStatus::Invalid);
+        km[3] = 3;
+        km[0] = 0x17;
+        let bad = KmMessage::inspect_slice(&km);
+        assert!(bad.parsed.is_err());
+        let pt = bad.tree.find_by_path("header_bits.packet_type").unwrap();
+        assert_eq!(pt.status, NodeStatus::Invalid);
+        assert_eq!(pt.value_info().unwrap().status, ValueStatus::Reserved);
+    }
+
+    #[test]
+    fn handshake_and_key_management_codes_retain_their_own_sources() {
+        use wire_codec::{InspectLabel, InspectValues, NodeStatus, ValueStatus};
+
+        let mut bytes = [0; 52];
+        bytes[3] = 5;
+        bytes[5] = 2;
+        bytes[7] = 4; // CONFIG.
+        bytes[20..24].copy_from_slice(&0xffff_ffffu32.to_be_bytes());
+        bytes[49] = 8; // GROUP, reserved in draft-01.
+        let report = HandshakeCif::inspect_slice(&bytes);
+        assert!(matches!(
+            report.parsed.unwrap().extensions[0],
+            HsExtension::Group(_)
+        ));
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("encryption_field")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "AES-128"
+        );
+        let ty = report.tree.find_by_path("extensions[0].ext_type").unwrap();
+        assert_eq!(ty.value_info().unwrap().status, ValueStatus::Reserved);
+        let types = ty.desc.semantics.values.unwrap();
+        assert_eq!(types.entries().len(), 8);
+        assert_eq!(types.lookup(5).unwrap().label, "SRT_CMD_SID");
+        assert!(types.lookup(9).is_none());
+        let short = HandshakeCif::inspect_slice(&bytes[..49]);
+        assert!(short.parsed.is_err());
+        let ty = short.tree.find_by_path("extensions[0].ext_type").unwrap();
+        assert_eq!(ty.status, NodeStatus::Truncated);
+        assert!(ty.value_info().is_none());
+        let versions = HandshakeCif::F
+            .version
+            .descriptor()
+            .semantics
+            .values
+            .unwrap();
+        assert_eq!(versions.lookup(4).unwrap().label, "HSv4");
+        assert_eq!(versions.lookup(6).unwrap().status, ValueStatus::Reserved);
+        assert!(versions.lookup(3).is_none());
+        assert_eq!(
+            KmCipher::TABLE.lookup(2).unwrap().refs[0].clause,
+            Some("3.2.2")
+        );
+        for row in [KmCipher::AesGcm.value_info(), KmAuth::AesGcm.value_info()] {
+            let row = row.unwrap();
+            assert_eq!(row.status, ValueStatus::Private);
+            assert!(row.refs.is_empty());
+        }
+    }
+
+    #[test]
+    fn libsrt_kmrsp_state_words_match_control_and_handshake_packets() {
+        use wire_codec::{BitCoding, BitHit, InspectLabel, SyntaxValue, ValueStatus};
+
+        // libsrt 1.5.4 on little-endian hosts. The control and HSv5 extension
+        // headers are network order, but the status bytes survive both swaps.
+        let mut control = [0; SRT_HEADER_LEN + 4];
+        control[..4].copy_from_slice(&[0xff, 0xff, 0, 4]);
+        let mut handshake = [0; SRT_HEADER_LEN + HS_BASE_CIF_LEN + 8];
+        handshake[0] = 0x80;
+        handshake[19] = 5;
+        handshake[23] = 2;
+        handshake[36..40].fill(0xff);
+        handshake[64..68].copy_from_slice(&[0, 4, 0, 1]);
+        for (word, expected, label) in [
+            ([0, 0, 0, 0], KmErrorCode::Unsecured, Some("Unsecured")),
+            ([3, 0, 0, 0], KmErrorCode::NoSecret, Some("NoSecret")),
+            ([4, 0, 0, 0], KmErrorCode::BadSecret, Some("BadSecret")),
+            (
+                [5, 0, 0, 0],
+                KmErrorCode::BadCryptoMode,
+                Some("BadCryptoMode"),
+            ),
+            ([1, 0, 0, 0], KmErrorCode::Unknown(1), None),
+            ([2, 0, 0, 0], KmErrorCode::Unknown(2), None),
+            ([0, 0, 0, 3], KmErrorCode::Unknown(0x0300_0000), None),
+            (
+                [0x78, 0x56, 0x34, 0x12],
+                KmErrorCode::Unknown(0x1234_5678),
+                None,
+            ),
+        ] {
+            let payload = KmPayload::Error(expected);
+            assert_eq!(KmPayload::decode_exact(&word[..]).unwrap(), payload);
+            assert_eq!(payload.encode_to_bytes().unwrap().as_ref(), word);
+            control[16..].copy_from_slice(&word);
+            handshake[68..].copy_from_slice(&word);
+            for (bytes, path) in [
+                (&control[..], "control.cif.km_rsp.error.error_code"),
+                (
+                    &handshake[..],
+                    "control.cif.handshake.extensions[0].ext_body.km_rsp.error.error_code",
+                ),
+            ] {
+                let report = SrtPacket::inspect_slice(bytes);
+                let packet = report.parsed.unwrap();
+                assert_eq!(SrtPacket::decode_exact(bytes).unwrap(), packet);
+                assert_eq!(packet.encode_to_bytes().unwrap().as_ref(), bytes);
+                let SrtPacket::Control(ctrl) = packet else {
+                    panic!()
+                };
+                match ctrl.cif {
+                    SrtControlCif::KmRsp(km) => assert_eq!(km, payload),
+                    SrtControlCif::Handshake(hs) => assert_eq!(hs.km_rsp(), Some(&payload)),
+                    _ => panic!("expected KMRSP"),
+                }
+                let node = report.tree.find_by_path(path).unwrap();
+                assert_eq!(node.coding, BitCoding::BytesLe(4));
+                assert_eq!(node.span.byte_range(), bytes.len() - 4..bytes.len());
+                assert_eq!(
+                    report.tree.node_at_bit(node.span.start),
+                    BitHit::Node(node.id)
+                );
+                assert_eq!(
+                    node.value,
+                    SyntaxValue::UInt(u32::from_le_bytes(word).into())
+                );
+                assert_eq!(node.value_info(), expected.value_info());
+                assert_eq!(node.value_info().map(|v| v.label), label);
+                if let Some(info) = node.value_info() {
+                    assert_eq!(info.status, ValueStatus::Private);
+                }
+                let sources = node.semantics().refs().map(|r| r.spec).collect::<Vec<_>>();
+                assert!(!sources.is_empty());
+                assert!(sources.iter().all(|s| **s == media_standards::LIBSRT_1_5_4));
+            }
+        }
+        for bytes in [&control[..], &handshake[..]] {
+            for n in 1..=3 {
+                let short = &bytes[..bytes.len() - n];
+                let report = SrtPacket::inspect_slice(short);
+                assert!(report.parsed.is_err());
+                assert!(SrtPacket::decode_exact(short).is_err());
+                assert!(
+                    report
+                        .tree
+                        .nodes
+                        .iter()
+                        .all(|node| node.name() != "error_code")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn access_control_distinguishes_standard_values_from_implementation_support() {
+        use wire_codec::{InspectLabel, ValueKey, ValueStatus};
+
+        let report = SrtStreamId::inspect_text("#!::r=live/one,m=publish,t=stream");
+        let sid = report.parsed.unwrap();
+        let key = report.tree.find_by_path("parameter[1].key").unwrap();
+        assert_eq!(key.value_info().unwrap().key, ValueKey::Text("m"));
+        let keys = key.desc.semantics.values.unwrap();
+        for letter in ('A'..='Z').chain('a'..='z') {
+            let status = if "hmrstu".contains(letter) {
+                ValueStatus::Assigned
+            } else {
+                ValueStatus::Reserved
+            };
+            assert_eq!(
+                keys.lookup_text(&letter.to_string()).unwrap().status,
+                status
+            );
+        }
+        let ext = SrtStreamId::inspect_text("#!::r=live/one,x=PRIVATE,vendor_x=PRIVATE");
+        assert_eq!(ext.parsed.unwrap().extensions.len(), 2);
+        let reserved = ext.tree.find_by_path("parameter[1].key").unwrap();
+        let private = ext.tree.find_by_path("parameter[2].key").unwrap();
+        assert_eq!(reserved.value_info().unwrap().status, ValueStatus::Reserved);
+        assert!(private.value_info().is_none());
+        assert!(!format!("{:?}", ext.tree).contains("PRIVATE"));
+        let mode = report.tree.find_by_path("parameter[1].mode").unwrap();
+        assert_eq!(mode.value_info(), sid.mode.value_info());
+        assert_eq!(mode.value_info().unwrap().key, ValueKey::Text("publish"));
+        for (token, label) in [
+            ("file", Some("File")),
+            ("auth", Some("Authorization")),
+            ("other", None),
+        ] {
+            let input = format!("#!::r=live/one,t={token}");
+            let report = SrtStreamId::inspect_text(&input);
+            assert!(matches!(
+                report.parsed,
+                Err(SrtFormatError::UnsupportedStreamIdType)
+            ));
+            let kind = report.tree.find_by_path("parameter[1].stream").unwrap();
+            assert_eq!(kind.value_info().map(|v| v.label), label);
+        }
+    }
+
+    #[test]
     fn handshake_hsv5_sid_word_endianness_and_km_redaction() {
         let sid_text = "#!::r=live/cam,m=publish,s=PRIVATE_TOKEN";
         let hs = SrtPacket::Control(SrtControlPacket {

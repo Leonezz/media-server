@@ -34,7 +34,7 @@ fn invalid(field: &'static str, reason: &'static str) -> Mp4FormatError {
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "track_group_type", spec = media_standards::ISO_14496_12_2026, syntax = "8.3.4.2", semantics = "8.3.4.3")]
 #[wire_scope(flags, doc = "Group-specific flags and reference eligibility.")]
-#[wire_transient(reserved_flags, doc = "Eleven flag bits reserved for future use.")]
+#[wire_transient(reserved_flags, domain = Reserved, doc = "Eleven flag bits reserved for future use.")]
 #[wire_scope(
     view,
     syntax = "8.3.4.4.2.2",
@@ -42,6 +42,7 @@ fn invalid(field: &'static str, reason: &'static str) -> Mp4FormatError {
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     syntax = "8.3.4.4.2.2",
     doc = "Reserved low bits of the view field."
 )]
@@ -53,18 +54,22 @@ pub struct TrackGroupTypeBox {
     #[wire(skip)]
     pub user_type: Option<[u8; 16]>,
     /// Syntax version of the specific group type.
+    #[wire(domain = Numeric)]
     pub version: u8,
     /// High twelve flag bits available to derived group types.
+    #[wire(domain = Bitmask)]
     pub type_flags: u16,
     /// Whether this identifier can appear in a track reference array.
-    #[wire(constraint = "8.3.4.1")]
+    #[wire(domain = Flag, constraint = "8.3.4.1")]
     pub referenceable: bool,
     /// Identifier shared by all tracks in this group.
+    #[wire(domain = Identifier)]
     pub track_group_id: u32,
     /// True for the left member of a stereoscopic pair.
-    #[wire(syntax = "8.3.4.4.2.2", semantics = "8.3.4.4.2.3")]
+    #[wire(domain = Flag, syntax = "8.3.4.4.2.2", semantics = "8.3.4.4.2.3")]
     pub left_view_flag: Option<bool>,
     /// Additional bytes belonging to an unrecognized derived group.
+    #[wire(domain = Opaque)]
     pub extension: Bytes,
 }
 
@@ -234,6 +239,7 @@ impl WireInspectWith<BoxHeader> for TrackGroupTypeBox {
 )]
 pub struct TrackGroupBox {
     /// Typed memberships declared by this track.
+    #[wire(domain = Structure)]
     pub groups: Vec<TrackGroupTypeBox>,
 }
 

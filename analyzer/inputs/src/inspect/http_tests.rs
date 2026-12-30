@@ -90,6 +90,24 @@ mod tests {
         assert_eq!(v.payload_kind, PayloadKind::TextUtf8);
         assert_eq!(v.error_message, None);
         assert_eq!(field(&v, "request_line.method"), b"GET");
+        let method = v.tree.find_by_path("request_line.method").unwrap();
+        assert_eq!(method.value_info().unwrap().label, "GET");
+        let methods = method.desc.semantics.values.unwrap();
+        assert_eq!(
+            methods.lookup_text("*").unwrap().status,
+            ValueStatus::Reserved
+        );
+        let version = v.tree.find_by_path("request_line.version").unwrap();
+        assert_eq!(version.value_info().unwrap().label, "HTTP/1.1");
+        assert!(
+            version
+                .desc
+                .semantics
+                .values
+                .unwrap()
+                .lookup_text("HTTP/1.0")
+                .is_some()
+        );
         assert_eq!(field(&v, "request_line.target"), b"/stream?token=abc");
         assert_eq!(field(&v, "request_line.version"), b"HTTP/1.1");
         assert_eq!(field(&v, "request_line.space[1]"), b" ");
@@ -104,6 +122,22 @@ mod tests {
     }
 
     #[test]
+    fn unregistered_start_line_values_keep_their_original_tokens() {
+        let request = view(HttpPartKind::Request, b"get / HTTP/1.8\r\n\r\n");
+        assert_eq!(request.error_message, None);
+        for (field, token) in [("method", "get"), ("version", "HTTP/1.8")] {
+            let node = request.tree.find_by_path(field).unwrap();
+            assert_eq!(node.value, SyntaxValue::Text(token.into()));
+            assert!(node.value_info().is_none());
+        }
+        let response = view(HttpPartKind::Response, b"HTTP/1.1 599 OK\r\n\r\n");
+        assert_eq!(response.error_message, None);
+        let status = response.tree.find_by_path("status_code").unwrap();
+        assert_eq!(status.value, SyntaxValue::UInt(599));
+        assert!(status.value_info().is_none());
+    }
+
+    #[test]
     fn response_keeps_optional_reason_and_opaque_field_values() {
         let v = view(
             HttpPartKind::Response,
@@ -112,6 +146,16 @@ mod tests {
         assert_eq!(v.error_message, None);
         assert_eq!(v.payload_kind, PayloadKind::Binary);
         assert_eq!(field(&v, "status_line.space[0]"), b"  ");
+        let status = v.tree.find_by_path("status_line.status_code").unwrap();
+        assert_eq!(status.value_info().unwrap().label, "Partial Content");
+        let codes = status.desc.semantics.values.unwrap();
+        assert_eq!(codes.lookup(305).unwrap().status, ValueStatus::Deprecated);
+        for reserved in [306, 402, 418] {
+            assert_eq!(
+                codes.lookup(reserved).unwrap().status,
+                ValueStatus::Reserved
+            );
+        }
         assert_eq!(field(&v, "status_line.reason_phrase"), b"Partial Content");
         assert_eq!(
             v.tree.find_by_path("status_code").unwrap().value,
@@ -252,6 +296,7 @@ mod tests {
         assert_eq!(v.target, HttpPartKind::Body.wire().target);
         assert_eq!(v.payload_kind, PayloadKind::Binary);
         let payload = v.transport_payload().unwrap();
+        assert!(!v.tree.find_by_path("body").unwrap().is_opaque());
         let tail = v.tree.find_by_path("body.packet[1]").unwrap();
         assert_eq!(tail.span.byte_range(), 0..3);
         // Packet placement is a projection of the recording index.

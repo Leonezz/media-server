@@ -1,7 +1,7 @@
 use bytes::{Bytes, BytesMut};
 use wire_codec::{
-    BitHit, BitPos, ByteWriter, NodeStatus, SyntaxTree, SyntaxValue, WireCodecError, WireDecode,
-    WireEncode, WireInspect,
+    BitHit, BitPos, ByteWriter, InspectValues, NodeStatus, SyntaxTree, SyntaxValue, ValueDomain,
+    ValueStatus, WireCodecError, WireDecode, WireEncode, WireInspect,
 };
 
 use crate::*;
@@ -318,6 +318,59 @@ fn parameter_sets_expose_independent_ids_dimensions_and_profile() {
 }
 
 #[test]
+fn profile_and_sublayer_codes_preserve_reserved_values_and_short_reads() {
+    // SPS with two temporal sublayers and an explicit level for TemporalId 0.
+    let mut input = vec![0, 0x79, 0x30, 0x2b, 0x02, 0x33, 0x80, 0x80, 0x23];
+    input.extend_from_slice(&SPS[7..]);
+    let sublayer = "sublayer[0].sublayer_level_idc";
+    let fields = [
+        ("general_profile_idc", 4, 1, VvcProfileIdc::TABLE, "Main 10"),
+        ("general_level_idc", 5, 51, VvcLevelIdc::TABLE, "Level 3.1"),
+        (sublayer, 8, 35, VvcLevelIdc::TABLE, "Level 2.1"),
+    ];
+    let report = VvcNalUnit::inspect_slice(&input);
+    assert_eq!(
+        report.parsed.unwrap(),
+        VvcNalUnit::decode_exact(input.as_slice()).unwrap()
+    );
+    assert_coverage(&report.tree, input.len());
+    for (path, offset, code, table, label) in fields {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.span.start, BitPos::from_byte(offset));
+        assert_eq!(node.value, SyntaxValue::UInt(code));
+        assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Code));
+        assert!(std::ptr::eq(node.desc.semantics.values.unwrap(), table));
+        assert_eq!(node.value_info().unwrap().label, label);
+        assert_eq!(
+            report.tree.node_at_bit(node.span.start),
+            BitHit::Node(node.id)
+        );
+    }
+    let short = VvcNalUnit::inspect_slice(&input[..8]);
+    assert!(short.parsed.is_err());
+    let missing = short.tree.find_by_path(sublayer).unwrap();
+    assert_eq!(missing.status, NodeStatus::Truncated);
+    assert!(missing.value_info().is_none());
+
+    input[4] = 0xfe; // Seven-bit profile 127 followed by the tier flag.
+    input[5] = 254;
+    input[8] = 34;
+    let report = VvcNalUnit::inspect_slice(&input);
+    let nal = VvcNalUnit::decode_exact(input.as_slice()).unwrap();
+    assert_eq!(report.parsed.unwrap(), nal);
+    assert_eq!(nal.encode_to_bytes().unwrap(), input);
+    for (path, code) in [
+        ("general_profile_idc", 127),
+        ("general_level_idc", 254),
+        (sublayer, 34),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(code));
+        assert_eq!(node.value_info().unwrap().status, ValueStatus::Reserved);
+    }
+}
+
+#[test]
 fn gci_and_physical_offsets_survive_emulation_prevention() {
     let input = &[
         0, 0x79, 0, 0x0b, 0x02, 0x23, 0xa0, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0, 0, 3, 0x01, 0xab, 0, 0,
@@ -346,6 +399,14 @@ fn gci_and_physical_offsets_survive_emulation_prevention() {
     assert_eq!((frame, multilayer), (true, false));
     assert_eq!(decoded.as_ref(), Some(gci));
     assert_eq!(reader.position_bits(), raw.len() * 8);
+    // V4 decoders must accept additional bits beyond the six defined flags.
+    let mut future = ptl.clone();
+    future.constraints.as_mut().unwrap().gci_reserved_bit = vec![true, false];
+    let extended = future.encode_constraints().unwrap();
+    let mut reader = wire_codec::MsbBitReader::new(&extended);
+    let (_, _, decoded) = VvcProfileTierLevel::decode_constraints(&mut reader).unwrap();
+    assert_eq!(decoded, future.constraints);
+    assert_eq!(reader.position_bits(), extended.len() * 8);
     let mut invalid = ptl.clone();
     invalid.constraints.as_mut().unwrap().gci_reserved_bit = vec![true; 250];
     assert!(invalid.encode_constraints().is_err());
@@ -357,6 +418,18 @@ fn gci_and_physical_offsets_survive_emulation_prevention() {
     assert!(!extra.gci_no_extended_precision_processing_constraint_flag);
     let tree = VvcNalUnit::inspect_slice(input).tree;
     assert_eq!(tree.ebsp_escapes, [9, 12, 15, 18]);
+    for (path, label) in [
+        ("sps_chroma_format_idc", "4:2:0"),
+        (
+            "gci_three_minus_max_chroma_format_constraint_idc",
+            "Unconstrained",
+        ),
+    ] {
+        assert_eq!(
+            tree.find_by_path(path).unwrap().value_info().unwrap().label,
+            label
+        );
+    }
     let width = tree
         .find_by_path(
             "ebsp_payload.rbsp.seq_parameter_set_prefix.sps_pic_width_max_in_luma_samples",
@@ -759,6 +832,18 @@ fn annex_b_preserves_leading_and_trailing_zeros_and_mixed_start_codes() {
     let report = VvcAnnexB::inspect_bytes(bytes.clone());
     assert_eq!(report.parsed.unwrap(), stream);
     assert_coverage(&report.tree, bytes.len());
+    for (path, domain) in [
+        ("leading_zero_8bits", ValueDomain::Reserved),
+        ("zero_byte", ValueDomain::Fixed),
+        ("start_code_prefix_one_3bytes", ValueDomain::Fixed),
+        ("byte_stream_nal_unit[0].nal", ValueDomain::Structure),
+        ("nal.ebsp_payload", ValueDomain::Structure),
+        ("nalu_header.nuh_layer_id", ValueDomain::Identifier),
+        ("trailing_zero_8bits", ValueDomain::Reserved),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.desc.semantics.domain, Some(domain), "{path}");
+    }
     let idr = report
         .tree
         .find_by_path("byte_stream_nal_unit[1].nal.nalu_header.nal_unit_type")

@@ -133,8 +133,10 @@ pub struct FUAPacket {
     #[wire(skip)]
     pub indicator: FuIndicator,
     /// 1-byte FU header carrying Start (S), End (E), reserved (R) bits and the original 5-bit NAL unit type.
+    #[wire(domain = Bitmask)]
     pub fu_header: FUHeader,
     /// Fragment of the original NAL unit payload excluding the reconstructed 1-byte NAL header.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -211,10 +213,13 @@ pub struct FUBPacket {
     #[wire(skip)]
     pub indicator: FuIndicator,
     /// 1-byte FU header carrying Start (S), End (E), reserved (R) bits and the original 5-bit NAL unit type.
+    #[wire(domain = Bitmask)]
     pub fu_header: FUHeader,
     /// 16-bit decoding order number (DON) identifying the fragmented NAL unit in interleaved mode.
+    #[wire(domain = Numeric)]
     pub decode_order_number: u16,
     /// Fragment of the original NAL unit payload excluding the reconstructed 1-byte NAL header.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 

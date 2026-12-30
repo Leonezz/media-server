@@ -248,6 +248,32 @@ fn inspect_links_energy_and_pyramid_symbols_to_the_decoded_spectrum() {
         SyntaxValue::UInt(u64::from(bands[0].partitions[1].index))
     );
     assert_eq!(tree.node_at_bit(rank.span.start), BitHit::Node(rank.id));
+    assert_eq!(
+        rank.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Contextual)
+    );
+    assert!(rank.value_info().is_none());
+    let spread = node("celt_allocation[0].spread")
+        .desc
+        .semantics
+        .values
+        .unwrap();
+    assert_eq!(
+        spread.entries().iter().map(|v| v.label).collect::<Vec<_>>(),
+        ["None", "15", "10", "5"]
+    );
+    assert_eq!(
+        CeltSymbols::F
+            .sign
+            .descriptor()
+            .semantics
+            .values
+            .unwrap()
+            .lookup(0)
+            .unwrap()
+            .label,
+        "Positive"
+    );
     // A symbol may consume zero bits when normalization is deferred.
     // All direct children must still account for the full group in order.
     for parent in tree.nodes.iter().filter(|n| n.depth >= symbols.depth) {
@@ -280,6 +306,9 @@ fn raw_pitch_and_gain_have_exact_reverse_read_positions() {
         decoder.decode_pcm(packet.clone()).unwrap().samples
     );
     let tree = report.tree;
+    let taps = tree.find_by_path("celt_header[0].tapset").unwrap();
+    assert_eq!(taps.value, SyntaxValue::UInt(0));
+    assert_eq!(taps.value_info().unwrap().label, "[1256.0, 889.0, 531.0]");
     let pitch = tree
         .find_by_path("raw_bits.celt_header[0].fine_pitch")
         .unwrap();

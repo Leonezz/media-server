@@ -89,6 +89,9 @@ pub(super) fn visual_fields(row: &mut Value, s: &AnalysisSession, record: FrameI
 
 pub fn source(s: &AnalysisSession) -> Value {
     let mut value = json!({"name":s.name,"revision":s.revision,"format":s.format});
+    if let Some(live_source) = s.summary.live_source {
+        value["live_source"] = json!(live_source);
+    }
     if let Some(index) = analyzer_inputs::ingest::elementary::assemblies(s) {
         if let Some(point) = index.requested_vvc_operating_point() {
             value["vvc_operating_point"] = vvc_operating_point(point);

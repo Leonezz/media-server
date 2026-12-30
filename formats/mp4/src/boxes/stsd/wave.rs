@@ -30,9 +30,10 @@ use crate::{
     esds,
     doc = "MPEG-4 elementary stream descriptor carrying the decoder configuration."
 )]
-#[wire_transient(mp4a_reserved, direct_only, spec = media_standards::FFMPEG_MOVENC_8, doc = "Reserved 32-bit word written as zero in the QuickTime mp4a child atom.")]
+#[wire_transient(mp4a_reserved, domain = Reserved, direct_only, spec = media_standards::FFMPEG_MOVENC_8, doc = "Reserved 32-bit word written as zero in the QuickTime mp4a child atom.")]
 #[wire_transient(
     unknown_box,
+    domain = Opaque,
     doc = "Payload of an additional sound format extension atom."
 )]
 struct Wave {}

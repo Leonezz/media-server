@@ -48,27 +48,33 @@ pub struct MtapNalUnit<T: Into<u32>> {
 )]
 #[wire_transient(
     nal_size,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Byte length of the NAL unit, including its header and excluding DOND and the timestamp offset."
 )]
 #[wire_transient(
     don_diff,
+    domain = Numeric,
     doc = "8-bit decoding order number difference (DOND) added modulo 65536 to decode_order_number_base for this unit."
 )]
 #[wire_transient(
     ts_offset,
+    domain = Numeric,
     doc = "16-bit unsigned RTP timestamp offset added to the RTP header timestamp for this unit."
 )]
 #[wire_transient(
     nal_header,
+    domain = Bitmask,
     doc = "First octet of the NAL unit, carrying the forbidden bit, reference priority and unit type."
 )]
 #[wire_transient(
     nal_unit,
+    domain = Opaque,
     doc = "The nal_size - 1 bytes of encapsulated payload following the NAL header."
 )]
 pub struct Mtap16Format {
     /// Decoding order number of the first NAL unit in decoding order, used as the base for each MTAP16 delta.
+    #[wire(domain = Numeric)]
     pub decode_order_number_base: u16,
     #[wire(skip)]
     pub nal_units: Vec<MtapNalUnit<u16>>,
@@ -169,27 +175,33 @@ impl WireEncode for Mtap16Format {
 )]
 #[wire_transient(
     nal_size,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Byte length of the NAL unit, including its header and excluding DOND and the timestamp offset."
 )]
 #[wire_transient(
     don_diff,
+    domain = Numeric,
     doc = "8-bit decoding order number difference (DOND) added modulo 65536 to decode_order_number_base for this unit."
 )]
 #[wire_transient(
     ts_offset,
+    domain = Numeric,
     doc = "24-bit unsigned RTP timestamp offset added to the RTP header timestamp for this unit."
 )]
 #[wire_transient(
     nal_header,
+    domain = Bitmask,
     doc = "First octet of the NAL unit, carrying the forbidden bit, reference priority and unit type."
 )]
 #[wire_transient(
     nal_unit,
+    domain = Opaque,
     doc = "The nal_size - 1 bytes of encapsulated payload following the NAL header."
 )]
 pub struct Mtap24Format {
     /// Decoding order number of the first NAL unit in decoding order, used as the base for each MTAP24 delta.
+    #[wire(domain = Numeric)]
     pub decode_order_number_base: u16,
     #[wire(skip)]
     pub nal_units: Vec<MtapNalUnit<u32>>,

@@ -22,6 +22,20 @@ pub use traced::{InspectBitReader, decode_rbsp, inspect_rbsp, inspect_rbsp_prefi
 pub trait BitCursor: BitRead {
     const TRACING: bool = false;
 
+    /// Read shared members once when their discriminator may arrive last.
+    /// On success, select the declaring fields from the parsed variant. Pairs
+    /// identify the original and selected handles of the same wire member.
+    /// Only this read's nodes are eligible, with their values (including
+    /// redaction), spans, and children intact. Plain cursors skip selection.
+    #[inline]
+    fn select_fields<T, E>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        _select: impl FnOnce(&T) -> &'static [(FieldSpec, FieldSpec)],
+    ) -> Result<T, E> {
+        read(self)
+    }
+
     #[inline(always)]
     fn bit(&mut self, _field: FieldSpec) -> WireCodecResult<bool> {
         self.read_bit()
@@ -166,6 +180,12 @@ pub trait BitCursor: BitRead {
         f(self)
     }
 
+    /// Retain a complete unsigned code on the field whose bits were just
+    /// decoded as children. Call after the final read and before validating
+    /// the whole code. This consumes no bits and creates no extra node.
+    #[inline(always)]
+    fn record_scope_uint(&mut self, _field: FieldSpec, _value: u64) {}
+
     /// Emit a zero-bit computed metadata node when inspecting; completely elided on hot paths.
     #[inline(always)]
     fn computed<F>(&mut self, _spec: ComputedSpec, _f: F)
@@ -297,4 +317,10 @@ pub trait TracedBitSource: BitRead {
     fn logical_bits_read(&self) -> u32;
     fn prepare_field_start(&mut self, _base_byte: u32, _escapes: &mut Vec<u32>) {}
     fn flush_escapes(&mut self, _base_byte: u32, _escapes: &mut Vec<u32>) {}
+
+    /// Physical escapes in a committed but uninterpreted suffix. Inspecting
+    /// them must leave the source at its actual parse position.
+    fn unread_escapes(&self, _base_byte: u32) -> impl Iterator<Item = u32> + '_ {
+        std::iter::empty()
+    }
 }

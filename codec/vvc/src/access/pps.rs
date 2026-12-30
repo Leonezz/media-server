@@ -34,15 +34,18 @@ pub struct VvcRectangularSlice {
 #[wire(name = "tile_grid", spec = media_standards::H266_V4, syntax = "7.3.2.5", semantics = "7.4.3.5")]
 #[wire_transient(
     pps_num_exp_tile_columns_minus1,
+    domain = Numeric,
     doc = "Explicit tile column count minus one."
 )]
 #[wire_transient(
     pps_num_exp_tile_rows_minus1,
+    domain = Numeric,
     doc = "Explicit tile row count minus one."
 )]
 #[wire_transient(
     pps_num_exp_slices_in_tile,
-    doc = "Explicit slice heights in a single tile."
+    domain = Numeric,
+    doc = "Number of explicitly signalled slice heights in one tile."
 )]
 #[wire_scope(column, doc = "Explicit tile column width.")]
 #[wire_scope(row, doc = "Explicit tile row height.")]
@@ -51,30 +54,43 @@ pub struct VvcRectangularSlice {
 #[wire_scope(next_tile, doc = "Tile index change after a slice.")]
 pub struct VvcTileGrid {
     /// Log2 coding tree unit size minus five, repeated from the SPS.
+    #[wire(domain = Numeric)]
     pub pps_log2_ctu_size_minus5: u8,
     /// Explicit tile column widths in CTUs minus one.
+    #[wire(domain = Numeric)]
     pub pps_tile_column_width_minus1: Vec<u32>,
     /// Explicit tile row heights in CTUs minus one.
+    #[wire(domain = Numeric)]
     pub pps_tile_row_height_minus1: Vec<u32>,
     /// Enable cross-tile loop filtering.
+    #[wire(domain = Flag)]
     pub pps_loop_filter_across_tiles_enabled_flag: Option<bool>,
     /// Rectangular slices instead of raster-scan tile runs.
+    #[wire(domain = Flag)]
     pub pps_rect_slice_flag: Option<bool>,
     /// One rectangular slice per subpicture.
+    #[wire(domain = Flag)]
     pub pps_single_slice_per_subpic_flag: Option<bool>,
     /// Rectangular slice count minus one when explicitly signalled.
+    #[wire(domain = Numeric)]
     pub pps_num_slices_in_pic_minus1: Option<u32>,
     /// Explicit tile index deltas between slices.
+    #[wire(domain = Flag)]
     pub pps_tile_idx_delta_present_flag: Option<bool>,
     /// Width in tiles of an explicitly sized rectangular slice minus one.
+    #[wire(domain = Numeric)]
     pub pps_slice_width_in_tiles_minus1: Vec<Option<u32>>,
     /// Height in tiles of an explicitly sized rectangular slice minus one.
+    #[wire(domain = Numeric)]
     pub pps_slice_height_in_tiles_minus1: Vec<Option<u32>>,
     /// Heights minus one for a single tile split into several slices.
+    #[wire(domain = Numeric)]
     pub pps_exp_slice_height_in_ctus_minus1: Vec<Vec<u32>>,
     /// Explicit tile index differences in slice order.
+    #[wire(domain = Numeric)]
     pub pps_tile_idx_delta_val: Vec<Option<i32>>,
     /// Allow filtering over slice boundaries.
+    #[wire(domain = Flag)]
     pub pps_loop_filter_across_slices_enabled_flag: Option<bool>,
     #[wire(skip)]
     num_tiles: u32,
@@ -451,12 +467,16 @@ impl VvcTileGrid {
 #[wire(name = "pps_conformance_window", spec = media_standards::H266_V4, syntax = "7.3.2.5", semantics = "7.4.3.5")]
 pub struct VvcPpsWindow {
     /// Left crop in horizontal chroma units.
+    #[wire(domain = Numeric)]
     pub pps_conf_win_left_offset: u32,
     /// Right crop in horizontal chroma units.
+    #[wire(domain = Numeric)]
     pub pps_conf_win_right_offset: u32,
     /// Top crop in vertical chroma units.
+    #[wire(domain = Numeric)]
     pub pps_conf_win_top_offset: u32,
     /// Bottom crop in vertical chroma units.
+    #[wire(domain = Numeric)]
     pub pps_conf_win_bottom_offset: u32,
 }
 
@@ -493,27 +513,32 @@ impl VvcPpsWindow {
 #[wire_scope(rbsp, doc = "Picture parameter set RBSP.")]
 #[wire_scope(reference_list, doc = "Default active reference count for one list.")]
 #[wire_scope(mapping, doc = "One PPS subpicture ID.")]
-#[wire_transient(pps_num_subpics_minus1, doc = "Number of subpicture IDs minus one.")]
+#[wire_transient(pps_num_subpics_minus1, domain = Numeric, doc = "Number of subpicture IDs minus one.")]
 #[wire_transient(
     pps_subpic_id_mapping_present_flag,
+    domain = Flag,
     doc = "The PPS carries a subpicture ID mapping."
 )]
 #[wire_transient(
     pps_chroma_qp_offset_list_len_minus1,
+    domain = Numeric,
     doc = "Chroma QP offset list size minus one."
 )]
 #[wire_scope(chroma_offset, doc = "Chroma QP offsets for one CU list index.")]
 #[wire_opaque(pps_extension_data_flag, doc = "Reserved PPS extension bits.")]
 #[wire_transient(
     pps_conformance_window_flag,
+    domain = Flag,
     doc = "Conformance offsets are present for this picture size."
 )]
 #[wire_transient(
     pps_no_pic_partition_flag,
+    domain = Flag,
     doc = "No explicit tile or slice partitioning."
 )]
 #[wire_transient(
     pps_joint_cbcr_qp_offset_present_flag,
+    domain = Flag,
     doc = "The joint CbCr QP offset follows."
 )]
 pub struct VvcPictureParameters {
@@ -522,100 +547,144 @@ pub struct VvcPictureParameters {
     #[wire(skip)]
     pub conformance_window: Option<VvcPpsWindow>,
     /// Signal explicit resampling window offsets.
+    #[wire(domain = Flag)]
     pub pps_scaling_window_explicit_signalling_flag: bool,
     /// Left scaling-window offset in horizontal chroma units.
+    #[wire(domain = Numeric)]
     pub pps_scaling_win_left_offset: Option<i64>,
     /// Right scaling-window offset in horizontal chroma units.
+    #[wire(domain = Numeric)]
     pub pps_scaling_win_right_offset: Option<i64>,
     /// Top scaling-window offset in vertical chroma units.
+    #[wire(domain = Numeric)]
     pub pps_scaling_win_top_offset: Option<i64>,
     /// Bottom scaling-window offset in vertical chroma units.
+    #[wire(domain = Numeric)]
     pub pps_scaling_win_bottom_offset: Option<i64>,
     /// Picture output flag is signalled in PH.
+    #[wire(domain = Flag)]
     pub pps_output_flag_present_flag: bool,
     /// Subpicture ID bit length minus one, repeated from the SPS.
+    #[wire(domain = Numeric)]
     pub pps_subpic_id_len_minus1: Option<u8>,
     /// Subpicture IDs, in index order, if the SPS delegates the mapping.
+    #[wire(domain = Contextual)]
     pub pps_subpic_id: Vec<u16>,
     #[wire(skip)]
     pub(super) subpicture_slices: Vec<std::ops::Range<u32>>,
     #[wire(skip)]
     pub grid: Option<VvcTileGrid>,
-    /// Allow alternate CABAC initialization.
+    /// Include the CABAC initialization flag in P and B slice headers.
+    #[wire(domain = Flag)]
     pub pps_cabac_init_present_flag: bool,
     /// Default active references minus one in L0 and L1.
+    #[wire(domain = Numeric)]
     pub pps_num_ref_idx_default_active_minus1: [u8; 2],
-    /// Explicit RPL1 candidate index.
+    /// Allow explicit selection of the reference list 1 source and candidate index.
+    #[wire(domain = Flag)]
     pub pps_rpl1_idx_present_flag: bool,
     /// Weighted prediction in P slices.
+    #[wire(domain = Flag)]
     pub pps_weighted_pred_flag: bool,
     /// Weighted prediction in B slices.
+    #[wire(domain = Flag)]
     pub pps_weighted_bipred_flag: bool,
     /// Enable reference wraparound.
+    #[wire(domain = Flag)]
     pub pps_ref_wraparound_enabled_flag: bool,
     /// Width minus horizontal wraparound offset in minimum coding blocks.
+    #[wire(domain = Numeric)]
     pub pps_pic_width_minus_wraparound_offset: Option<u32>,
     /// Initial luma QP minus 26.
+    #[wire(domain = Numeric)]
     pub pps_init_qp_minus26: i32,
     /// Enable CU QP deltas.
+    #[wire(domain = Flag)]
     pub pps_cu_qp_delta_enabled_flag: bool,
     /// Chroma tool offsets are signalled.
+    #[wire(domain = Flag)]
     pub pps_chroma_tool_offsets_present_flag: bool,
     /// Cb QP offset.
+    #[wire(domain = Numeric)]
     pub pps_cb_qp_offset: Option<i32>,
     /// Cr QP offset.
+    #[wire(domain = Numeric)]
     pub pps_cr_qp_offset: Option<i32>,
     /// Joint CbCr QP offset.
+    #[wire(domain = Numeric)]
     pub pps_joint_cbcr_qp_offset_value: Option<i32>,
     /// Permit additional slice chroma QP offsets.
+    #[wire(domain = Flag)]
     pub pps_slice_chroma_qp_offsets_present_flag: Option<bool>,
     /// Additional chroma QP offsets per CU.
+    #[wire(domain = Flag)]
     pub pps_cu_chroma_qp_offset_list_enabled_flag: Option<bool>,
     /// Coding unit Cb quantization offsets.
+    #[wire(domain = Numeric)]
     pub pps_cb_qp_offset_list: Vec<i8>,
     /// Coding unit Cr quantization offsets.
+    #[wire(domain = Numeric)]
     pub pps_cr_qp_offset_list: Vec<i8>,
     /// Coding unit joint CbCr quantization offsets.
+    #[wire(domain = Numeric)]
     pub pps_joint_cbcr_qp_offset_list: Vec<i8>,
     /// Deblocking filter control is signalled.
+    #[wire(domain = Flag)]
     pub pps_deblocking_filter_control_present_flag: bool,
     /// Allow picture or slice overrides of filter settings.
+    #[wire(domain = Flag)]
     pub pps_deblocking_filter_override_enabled_flag: Option<bool>,
     /// Disable the deblocking filter.
+    #[wire(domain = Flag)]
     pub pps_deblocking_filter_disabled_flag: Option<bool>,
-    /// Picture header includes deblocking parameters.
+    /// Signal deblocking controls in the picture header when set or in slice headers when clear.
+    #[wire(domain = Flag)]
     pub pps_dbf_info_in_ph_flag: Option<bool>,
     /// Logical suffix after the DBF switches when a later override
     /// can infer filter activation or chroma offsets.
     #[wire(skip)]
     pub(crate) dbf_suffix_bits: Option<std::num::NonZeroU32>,
     /// Luma beta offset divided by two.
+    #[wire(domain = Numeric)]
     pub pps_luma_beta_offset_div2: Option<i32>,
     /// Luma tc offset divided by two.
+    #[wire(domain = Numeric)]
     pub pps_luma_tc_offset_div2: Option<i32>,
     /// Cb beta offset divided by two.
+    #[wire(domain = Numeric)]
     pub pps_cb_beta_offset_div2: Option<i32>,
     /// Cb tc offset divided by two.
+    #[wire(domain = Numeric)]
     pub pps_cb_tc_offset_div2: Option<i32>,
     /// Cr beta offset divided by two.
+    #[wire(domain = Numeric)]
     pub pps_cr_beta_offset_div2: Option<i32>,
     /// Cr tc offset divided by two.
+    #[wire(domain = Numeric)]
     pub pps_cr_tc_offset_div2: Option<i32>,
-    /// Picture header carries RPLs.
+    /// Signal reference picture lists in the picture header when set or in slice headers when clear.
+    #[wire(domain = Flag)]
     pub pps_rpl_info_in_ph_flag: Option<bool>,
-    /// Picture header carries SAO data.
+    /// Signal SAO information in the picture header when set or in slice headers when clear.
+    #[wire(domain = Flag)]
     pub pps_sao_info_in_ph_flag: Option<bool>,
-    /// Picture header carries ALF data.
+    /// Signal ALF information in the picture header when set or in slice headers when clear.
+    #[wire(domain = Flag)]
     pub pps_alf_info_in_ph_flag: Option<bool>,
     /// Picture header carries weighted prediction tables.
+    #[wire(domain = Flag)]
     pub pps_wp_info_in_ph_flag: Option<bool>,
-    /// Picture header carries QP deltas.
+    /// Signal the QP delta in the picture header when set or in slice headers when clear.
+    #[wire(domain = Flag)]
     pub pps_qp_delta_info_in_ph_flag: Option<bool>,
     /// Picture header carries extension bytes.
+    #[wire(domain = Flag)]
     pub pps_picture_header_extension_present_flag: bool,
     /// Slice header carries extension bytes.
+    #[wire(domain = Flag)]
     pub pps_slice_header_extension_present_flag: bool,
-    /// PPS extension is present.
+    /// Additional PPS extension data may follow when set.
+    #[wire(domain = Flag)]
     pub pps_extension_flag: bool,
     #[wire(skip)]
     pub extension_data_bits: u32,

@@ -80,6 +80,7 @@ fn check_wire(
                 kind,
                 direction,
                 sdp_text,
+                ..
             }) if *kind == sdp_kind && *direction == dir => Some(sdp_text),
             _ => None,
         })

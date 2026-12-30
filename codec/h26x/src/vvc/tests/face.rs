@@ -144,6 +144,7 @@ fn face_nested_bytes_are_an_exact_logical_range_with_physical_escapes() {
     );
     assert_eq!(t.ebsp_escapes, [6, 10]);
     let n = node(&t, "gfv_nn_payload_byte");
+    assert!(t.coverage_map().is_opaque(n.id));
     assert_eq!(n.span.effective_bits, 56);
     assert_eq!(n.span.byte_range(), 4..13);
     for (bits, ok) in [(15, true), (16, true), (17, false), (24, true), (72, true)] {

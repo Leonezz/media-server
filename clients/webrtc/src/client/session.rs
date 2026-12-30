@@ -9,6 +9,7 @@ use std::{
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
     http::{HttpClient, HttpClientBackend, HttpClientConnection},
+    rtp::new_rtp_negotiation,
     sink::{ClientControl, SequencedMediaFrame, settle_delivery},
     tap::{TapDir, WireTap},
 };
@@ -258,7 +259,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         } else {
             return Ok(None);
         };
-        self.emit_sdp_tap(kind, TapDir::Tx, &offer.local_sdp);
+        self.emit_sdp_tap(kind, TapDir::Tx, &offer.local_sdp, None);
         Ok(Some(offer))
     }
 
@@ -344,13 +345,13 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
         let negotiation = async {
             let body = response.collect_body(MAX_SIGNALING_BODY_BYTES).await?;
             drop(response);
-            let kind = match offer.as_ref().map(|offer| offer.role) {
-                Some(SessionRole::WhipPublish) => "whip-answer",
-                Some(SessionRole::WhepPlay) => "whep-answer",
-                None => "whep-server-offer",
+            let (kind, rtp_negotiation) = match offer.as_ref().map(|offer| offer.role) {
+                Some(SessionRole::WhipPublish) => ("whip-answer", None),
+                Some(SessionRole::WhepPlay) => ("whep-answer", new_rtp_negotiation::<T>()),
+                None => ("whep-server-offer", new_rtp_negotiation::<T>()),
             };
             let remote_sdp = decode_sdp(&body, kind, WebRtcClientError::InvalidRemoteSdp)?;
-            self.emit_sdp_tap(kind, TapDir::Rx, remote_sdp);
+            self.emit_sdp_tap(kind, TapDir::Rx, remote_sdp, rtp_negotiation);
             let negotiated = if let Some(mut offer) = offer {
                 apply_client_offer_answer(&mut offer, remote_sdp).ctx(
                     WebRtcClientError::InvalidRemoteSdp,
@@ -378,7 +379,7 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
                 } else {
                     IceRole::Controlled
                 });
-                self.emit_sdp_tap("whep-client-answer", TapDir::Tx, &answer.local_sdp);
+                self.emit_sdp_tap("whep-client-answer", TapDir::Tx, &answer.local_sdp, None);
                 self.patch_sdp_answer(&resource, &answer.local_sdp).await?;
                 answer
             };
@@ -405,14 +406,14 @@ impl<B: HttpClientBackend, T: WireTap> WebRtcClient<B, T> {
             // Transfer the engine in its session allocation. Returning it by
             // value reserves space for both the setup result and its binding
             // across the drive await, even when the driver itself is pinned.
-            let engine = WebRtcClientEngine::new(
+            let engine = WebRtcClientEngine::with_negotiation(
                 time::Instant::now().into_std(),
                 ClockAnchor::now(),
                 ice,
                 cert,
                 negotiated,
                 self.config.mtu,
-                self.tap.clone(),
+                (self.tap.clone(), rtp_negotiation),
             )?;
             Ok((Box::new(engine), tunnels))
         };

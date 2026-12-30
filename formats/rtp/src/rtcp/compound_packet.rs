@@ -27,7 +27,7 @@ pub enum RtcpValidationMode {
 )]
 pub struct RtcpCompoundPacket {
     /// RTCP packet body paired by index with its common header in a compound or reduced-size datagram.
-    #[wire(rename = "packet")]
+    #[wire(domain = Structure, rename = "packet")]
     packets: Vec<RtcpPacket>,
 }
 

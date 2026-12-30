@@ -67,6 +67,8 @@ pub enum LiveCaptureError {
     MissingHost,
     #[error("Strip transport requires HTTP-FLV, HTTP-fMP4, HTTP-TS, HLS or DASH")]
     StripTransportUnsupported,
+    #[error("Live delivery is not supported for {} capture", .protocol.label())]
+    LiveDeliveryUnsupported { protocol: LiveProtocol },
     #[error("Certificate pins are supported only for MoQ capture")]
     CertificatePinsUnsupported,
     #[error("Certificate pin #{index} must contain exactly 64 hexadecimal digits")]
@@ -111,6 +113,7 @@ impl Diagnostic for LiveCaptureError {
             Self::Runtime(_) => reason!("capture.runtime"),
             Self::MissingHost => reason!("capture.missing_host"),
             Self::StripTransportUnsupported => reason!("capture.strip_unsupported"),
+            Self::LiveDeliveryUnsupported { .. } => reason!("capture.live_delivery_unsupported"),
             Self::CertificatePinsUnsupported => reason!("capture.certificate_pins_unsupported"),
             Self::InvalidCertificatePin { index } => {
                 reason!("capture.invalid_certificate_pin", index = *index)

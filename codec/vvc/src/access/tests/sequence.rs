@@ -249,6 +249,20 @@ fn vui_preserves_cicp_chroma_locations_and_the_escaped_sar_coordinates() {
     );
     let report = VvcSequenceHeader::inspect_bytes(bytes.clone());
     let start = bytes.len() as u32 - 12;
+    let aspect = report
+        .tree
+        .find_by_path("rbsp.vui_payload.vui_parameters.vui_aspect_ratio_idc")
+        .unwrap();
+    assert_eq!(aspect.value_info().unwrap().label, "Extended_SAR");
+    let location = report
+        .tree
+        .find_by_path("rbsp.vui_payload.vui_parameters.vui_chroma_sample_loc_type_frame")
+        .unwrap();
+    assert_eq!(location.value, SyntaxValue::UInt(6));
+    assert_eq!(
+        location.value_info().unwrap().status,
+        wire_codec::ValueStatus::Unspecified
+    );
     let height = report
         .tree
         .find_by_path("rbsp.vui_payload.vui_parameters.vui_sar_height")
@@ -285,6 +299,25 @@ fn vui_preserves_cicp_chroma_locations_and_the_escaped_sar_coordinates() {
     assert_eq!(fields.vui_chroma_sample_loc_type_frame, None);
     assert_eq!(fields.vui_chroma_sample_loc_type_top_field, Some(0));
     assert_eq!(fields.vui_chroma_sample_loc_type_bottom_field, Some(5));
+    // H.274 §7.3 treats reserved SAR as unspecified. Inspection retains the code.
+    let reserved = vui(&[0xbc, 0x44, 0x40]);
+    let signal = checked_sps(reserved.clone()).vui.unwrap();
+    assert_eq!(
+        signal.vui_aspect_ratio_idc,
+        Some(AspectRatioIdc::Reserved(17))
+    );
+    assert_eq!(signal.sample_size(), None);
+    let report = VvcSequenceHeader::inspect_bytes(reserved);
+    let aspect = report
+        .tree
+        .find_by_path("rbsp.vui_payload.vui_parameters.vui_aspect_ratio_idc")
+        .unwrap();
+    assert_eq!(aspect.value, SyntaxValue::UInt(17));
+    assert_eq!(
+        aspect.value_info().unwrap().status,
+        wire_codec::ValueStatus::Reserved
+    );
+
     let extension = checked_sps(vui(&[0x80, 0, 0, 0x02])).vui.unwrap();
     assert_eq!(extension.signal(), None);
     assert_eq!(extension.reserved_extension_bits, 22);
@@ -309,6 +342,7 @@ fn vui_never_borrows_an_exp_golomb_suffix_from_the_sps_extension() {
         .find_by_path("rbsp.vui_payload.vui_parameters.vui_chroma_sample_loc_type_frame")
         .unwrap();
     assert_eq!(node.status, NodeStatus::Truncated);
+    assert!(node.value_info().is_none());
     assert_eq!(node.span.end, BitPos::new(bytes.len() as u32 - 1, 0));
     assert_eq!(node.span.start, node.span.end);
     assert!(

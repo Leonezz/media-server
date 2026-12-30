@@ -499,7 +499,7 @@ impl<T: WireTap> SrtClient<T> {
         mut control_rx: Option<&mut mpsc::Receiver<ClientControl>>,
     ) -> SrtClientResult<SrtPullReport> {
         let session = self.config.session.clone();
-        let mut tap_seq = TapSequencer::new();
+        let mut tap_seq = TapSequencer::for_tap(&self.tap);
         let EstablishedSession {
             socket,
             local_addr,
@@ -662,7 +662,7 @@ impl<T: WireTap> SrtPushSession<T> {
         config: SrtClientConfig,
         mut tap: T,
     ) -> SrtClientResult<Self> {
-        let mut tap_seq = TapSequencer::new();
+        let mut tap_seq = TapSequencer::for_tap(&tap);
         let EstablishedSession {
             socket,
             local_addr,

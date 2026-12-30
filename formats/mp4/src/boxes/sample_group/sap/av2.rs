@@ -51,10 +51,13 @@ fn identifier<T: BitInspect<Error = Mp4FormatError>>(raw: u32) -> Mp4FormatResul
 #[wire(name = "av2_layer_identifier", spec = media_standards::AV2_ISOBMFF_20261221, syntax = "3.3.6")]
 pub struct Av2LayerIdentifier {
     /// Upper bits carried intact without assigning a layer meaning.
+    #[wire(domain = Opaque)]
     upper_bits: u16,
     /// Extended layer or GLOBAL_XLAYER_ID for all extended layers.
+    #[wire(domain = Identifier)]
     xlayer_id: u8,
     /// Embedded layer or ALL_MLAYERS within each selected extended layer.
+    #[wire(domain = Identifier)]
     mlayer_id: u8,
 }
 
@@ -126,12 +129,16 @@ impl From<Av2LayerIdentifier> for u32 {
 #[wire(name = "av2_reconstruction_point_identifier", spec = media_standards::AV2_ISOBMFF_20261221, syntax = "3.3.6")]
 pub struct Av2OperatingPointIdentifier {
     /// Upper bits carried intact without assigning a point meaning.
+    #[wire(domain = Opaque)]
     upper_bits: u16,
     /// Extended layer identifier, including the global value.
+    #[wire(domain = Identifier)]
     xlayer_id: u8,
     /// Operating point set identifier in the indicated scope.
+    #[wire(domain = Identifier)]
     ops_id: u8,
     /// Zero-based point index or ALL_POINTS for every point of the set.
+    #[wire(domain = Identifier)]
     op_index: u8,
 }
 

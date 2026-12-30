@@ -7,6 +7,43 @@ use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema
 
 use crate::errors::SDPError;
 
+// This identifies registered names only. Acceptance of a suite belongs to negotiation.
+struct CryptoSuite;
+
+impl wire_codec::InspectValues for CryptoSuite {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use wire_codec::{RefRole, SpecRef, ValueInfo, ValueKey, ValueStatus, ValueTable};
+
+        const SDES: &[SpecRef] =
+            &[media_standards::RFC4568.reference(RefRole::ValueTable, Some("6.2"))];
+        const GCM: &[SpecRef] =
+            &[media_standards::RFC7714.reference(RefRole::ValueTable, Some("14.1"))];
+
+        const fn suite(name: &'static str, refs: &'static [SpecRef]) -> ValueInfo {
+            ValueInfo {
+                key: ValueKey::Text(name),
+                label: name,
+                summary: None,
+                status: ValueStatus::Assigned,
+                refs,
+            }
+        }
+
+        static TABLE: ValueTable = ValueTable::new(
+            "sdp.crypto_suite",
+            SDES,
+            &[
+                suite("AEAD_AES_128_GCM", GCM),
+                suite("AEAD_AES_256_GCM", GCM),
+                suite("AES_CM_128_HMAC_SHA1_32", SDES),
+                suite("AES_CM_128_HMAC_SHA1_80", SDES),
+                suite("F8_128_HMAC_SHA1_80", SDES),
+            ],
+        );
+        &TABLE
+    };
+}
+
 struct RedactedKey(Vec<u8>);
 
 impl fmt::Display for RedactedKey {
@@ -22,28 +59,35 @@ impl InspectLabel for RedactedKey {}
 #[wire(name = "sdp_crypto", spec = media_standards::RFC4568, syntax = "9.1")]
 #[wire_transient(
     ws1,
+    domain = Fixed,
     doc = "Single ASCII space separating the crypto tag from the crypto suite."
 )]
 #[wire_transient(
     ws2,
+    domain = Fixed,
     doc = "Single ASCII space separating the crypto suite from the key parameter."
 )]
 #[wire_transient(
     key_method,
-    doc = "Key derivation or transport method token preceding the colon in a key parameter."
+    domain = Fixed,
+    doc = "The inline key method specified for SRTP by RFC 4568."
 )]
 #[wire_transient(
     colon,
+    domain = Fixed,
     doc = "Colon delimiter separating the key method token from the key info value."
 )]
 #[wire_transient(
     inline_key_b64,
+    domain = Bytes,
     doc = "Base64-encoded inline SRTP master key and salt material."
 )]
 pub struct SdpCryptoAttribute {
     /// Positive decimal identifier matching offered and answered crypto attributes within a media stream.
+    #[wire(domain = Identifier)]
     pub tag: u32,
     /// Cryptographic suite name identifying the SRTP encryption and authentication algorithms.
+    #[wire(values = CryptoSuite)]
     pub suite: String,
     /// Decoded inline SRTP master key and master salt bytes.
     #[wire(skip)]
@@ -169,6 +213,12 @@ mod tests {
         let parsed = report.parsed.unwrap();
         assert_eq!(parsed.tag, 1);
         assert_eq!(parsed.suite, "AEAD_AES_128_GCM");
+        let suite = report.tree.find_by_path("suite").unwrap();
+        assert_eq!(suite.value_info().unwrap().label, "AEAD_AES_128_GCM");
+        assert_eq!(
+            suite.semantics().refs().next().unwrap().citation(),
+            "RFC 7714 §14.1"
+        );
         assert_eq!(parsed.key_salt, key);
         assert!(!format!("{parsed:?}").contains(&b64));
         assert_eq!(parsed.to_string(), line);

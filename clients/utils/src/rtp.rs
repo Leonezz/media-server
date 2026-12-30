@@ -1,6 +1,9 @@
 //! Receive-side RTP evidence shared by RTSP and WHEP. The transport window
 //! owns admission. The payload reader owns access-unit membership.
-use std::time::Instant;
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 
 use rtp_adapter::{
     engine::{
@@ -8,16 +11,48 @@ use rtp_adapter::{
         RtpParameterTrace,
     },
     errors::RtpAdapterResult,
+    sdp::{RtpMapSource, RtpPayloadSource},
 };
-use rtp_formats::packet::{
-    RtpTrivialPacket,
-    sequencer::{PacketOrigins, ParameterOrigin, ReorderDecision},
+use rtp_formats::{
+    packet::{
+        RtpTrivialPacket,
+        sequencer::{PacketOrigins, ParameterOrigin, ReorderDecision},
+    },
+    payload_types::RtpCodec,
 };
 
 use crate::tap::{
-    TapEvent, TapFrameSource, TapQosEvent, TapRtpAdmission, TapRtpParameter, TapRtpSource,
-    TapRtpVideoRecord, TapRtpVideoSource, TapUnitId, WireTap,
+    TapEvent, TapFrameSource, TapQosEvent, TapRtpAdmission, TapRtpCodec, TapRtpMapSource,
+    TapRtpNegotiationId, TapRtpParameter, TapRtpPayload, TapRtpRtx, TapRtpSource,
+    TapRtpTrackConfig, TapRtpVideoRecord, TapRtpVideoSource, TapUnitId, WireTap,
 };
+
+/// A tap can outlive an engine, including a complete reconnect using the same
+/// track keys. Allocate once per remote description, never per packet. If the
+/// process exhausts its IDs, leave the evidence unbound instead of wrapping.
+pub fn new_rtp_negotiation<T: WireTap>() -> Option<TapRtpNegotiationId> {
+    if !T::ENABLED {
+        return None;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
+        .map(TapRtpNegotiationId)
+}
+
+/// Preserve the exact positions retained by the SDP selection, including
+/// implicit profile mappings for which no rtpmap attribute exists.
+pub fn tap_rtp_payload(payload_type: u8, source: RtpPayloadSource) -> TapRtpPayload {
+    TapRtpPayload {
+        payload_type,
+        format_index: source.format_index,
+        rtpmap: match source.rtpmap {
+            RtpMapSource::Attribute(index) => TapRtpMapSource::Attribute(index),
+            RtpMapSource::Static => TapRtpMapSource::Static,
+        },
+        fmtp_index: source.fmtp_index,
+    }
+}
 
 /// Media sequence identity of a single observed input. The original wire
 /// unit is absent for repairs that require more than one datagram.
@@ -66,6 +101,7 @@ struct Window {
 #[derive(Debug)]
 pub struct RtpReceiveTap {
     track_key: u64,
+    negotiation: Option<TapRtpNegotiationId>,
     window: Option<Window>,
 }
 
@@ -73,13 +109,45 @@ impl RtpReceiveTap {
     pub fn new(track_key: u64) -> Self {
         Self {
             track_key,
+            negotiation: None,
             window: None,
         }
+    }
+
+    /// Bind after the client has installed the receiver, before its first
+    /// packet. The receiver owns the normalized mapping and initial config.
+    #[must_use]
+    pub fn configured(
+        &mut self,
+        negotiation: TapRtpNegotiationId,
+        media_index: usize,
+        primary: RtpPayloadSource,
+        rtx: Option<TapRtpRtx>,
+        ingest: &RtpIngestTrackEngine,
+    ) -> TapEvent {
+        let (codec, map) = ingest.primary_mapping();
+        self.negotiation = Some(negotiation);
+        TapEvent::Qos(TapQosEvent::RtpTrackConfigured(TapRtpTrackConfig {
+            negotiation,
+            track_key: self.track_key,
+            media_index,
+            primary: tap_rtp_payload(map.payload_type, primary),
+            codec: match codec {
+                RtpCodec::Video(video) => TapRtpCodec::Video(video.as_sdp_name()),
+                RtpCodec::Audio(audio) => TapRtpCodec::Audio(audio.as_sdp_name()),
+            },
+            // The adapter has validated the clock and channel ranges.
+            clock_rate: map.clock_rate as u32,
+            channels: map.encoding_params.map(|channels| channels as u8),
+            initial_config: ingest.has_pending_initial_config(),
+            rtx,
+        }))
     }
 
     pub fn source(&self, unit: TapUnitId, media_ssrc: Option<u32>) -> TapRtpSource {
         TapRtpSource {
             unit,
+            negotiation: self.negotiation,
             track_key: self.track_key,
             media_ssrc,
             generation: self

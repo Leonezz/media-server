@@ -7,6 +7,7 @@ use crate::errors::FLVError;
 #[inspect(table = "flv.audio_channel_order", spec = media_standards::ENHANCED_RTMP_V2)]
 pub enum AudioChannelOrder {
     /// Only the channel count is declared without speaker position assignments.
+    #[inspect(status = unspecified)]
     Unspecified = 0,
     /// Channels follow ascending AudioChannel bit positions selected by a 32-bit speaker flag mask.
     Native = 1,
@@ -212,6 +213,7 @@ pub fn make_channel_masks(channels: &[AudioChannel]) -> u32 {
 )]
 #[wire_transient(
     channel_count,
+    domain = Numeric,
     doc = "Number of audio channels declared in the stream.",
     note = "Must be at least 1; at most 24 in Native order and at most 255 in Unspecified or Custom order."
 )]
@@ -221,6 +223,7 @@ pub fn make_channel_masks(channels: &[AudioChannel]) -> u32 {
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     hex,
     doc = "Upper 8 reserved bits (bits 31..24) of audioChannelFlags.",
     note = "Must be zero."
@@ -231,7 +234,8 @@ pub fn make_channel_masks(channels: &[AudioChannel]) -> u32 {
 )]
 #[wire_transient(
     present,
-    doc = "1-bit speaker presence flag inside audioChannelFlags; the count of set bits must equal channel_count."
+    domain = Flag,
+    doc = "A set bit includes this speaker and a clear bit omits it. The number of set bits must equal channel_count."
 )]
 #[wire_scope(
     channel,

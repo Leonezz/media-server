@@ -28,6 +28,50 @@ fn request<'a, 'b>(
 }
 
 #[test]
+fn segmentation_and_intra_subblocks_use_the_coded_modes() {
+    // cwebp -s 32 16 -q 35 -m 6, VP8 chunk only. Y is 16 in the left
+    // macroblock and a horizontal ramp (16 + 15*x) in the right. U/V 128.
+    let data = &[
+        0x50, 0x03, 0x00, 0x9d, 0x01, 0x2a, 0x20, 0x00, 0x10, 0x00, 0x3f, 0x01, 0x72, 0xb0, 0x50,
+        0x2b, 0x27, 0x24, 0xa2, 0xb0, 0x08, 0x01, 0x60, 0x20, 0x09, 0x69, 0x00, 0x01, 0x1e, 0xeb,
+        0x36, 0xca, 0xb3, 0x7a, 0xc0, 0x00, 0xfe, 0xfd, 0x99, 0x8c, 0xe4, 0x9d, 0xa4, 0xde, 0x37,
+        0x27, 0x7c, 0x68, 0x00, 0x00, 0x00, 0x00,
+    ];
+    let plain = Decoded::decode_with_exact(
+        data.as_slice(),
+        request(&mut Decoder::new(), 0, &mut || false),
+    )
+    .unwrap();
+    let report = Decoded::inspect_slice_with(data, request(&mut Decoder::new(), 0, &mut || false));
+    let frame = report.parsed.unwrap();
+    assert_eq!(frame.header, plain.header);
+    let a = plain.picture.unwrap();
+    let b = frame.picture.unwrap();
+    for component in [Component::Y, Component::U, Component::V] {
+        assert_eq!(a.plane(component).samples(), b.plane(component).samples());
+    }
+    let mode = report
+        .tree
+        .find_by_path("segmentation.segment_feature_mode")
+        .unwrap();
+    assert_eq!(
+        mode.desc.key,
+        "codec-vp8/vp8_frame_syntax@1.segment_feature_mode"
+    );
+    assert_eq!(mode.value, SyntaxValue::Bool(true));
+    assert_eq!(mode.value_info().unwrap().label, "Absolute");
+    for (i, label) in [(0, "B_DC_PRED"), (1, "B_TM_PRED")] {
+        let node = report
+            .tree
+            .find_by_path(&format!("macroblock[0].b_mode[{i}]"))
+            .unwrap();
+        assert_eq!(node.desc.key, "codec-vp8/vp8_frame_syntax@1.b_mode");
+        assert_eq!(node.value, SyntaxValue::UInt(i));
+        assert_eq!(node.value_info().unwrap().label, label);
+    }
+}
+
+#[test]
 fn traced_key_and_inter_are_the_same_decode_including_references() {
     let mut normal = Decoder::new();
     let mut traced = Decoder::new();
@@ -144,12 +188,20 @@ fn alternate_copy_precedes_golden_copy_and_both_precede_refresh() {
         assert_eq!(plain.references.next, expected);
         assert_eq!(frame.references.next, expected);
         if id == 2 {
-            for (name, mode) in [
-                ("copy_buffer_to_alternate", 1),
-                ("copy_buffer_to_golden", 2),
+            for (name, mode, source, other) in [
+                ("copy_buffer_to_alternate", 1, "Last", "Golden"),
+                ("copy_buffer_to_golden", 2, "Altref", "Altref"),
             ] {
                 let node = report.tree.find_by_path(name).unwrap();
                 assert_eq!(node.value, SyntaxValue::UInt(mode));
+                assert_eq!(node.value_info().unwrap().label, source);
+                let table = node.desc.semantics.values.unwrap();
+                assert_eq!(table.lookup(2).unwrap().label, other);
+                assert_eq!(
+                    table.lookup(3).unwrap().status,
+                    wire_codec::ValueStatus::Reserved
+                );
+                assert!(table.lookup(4).is_none());
             }
         }
         if id == 3 {
@@ -705,6 +757,16 @@ fn decoded_vp8_syntax_report_exposes_fine_grained_rfc6386_clauses_and_locations(
 
     let y_mode = t.find_by_path("macroblock[0].y_mode").unwrap();
     assert_eq!(t.node_at_bit(y_mode.span.start), BitHit::Node(y_mode.id));
+    let modes = y_mode.desc.semantics.values.unwrap();
+    assert_eq!(modes.lookup(4).unwrap().label, "B_PRED");
+    assert!(modes.lookup(5).is_none());
+    assert_eq!(y_mode.value_info().unwrap().label, "DC_PRED");
+    let chroma = t.find_by_path("macroblock[0].uv_mode").unwrap();
+    assert!(chroma.desc.semantics.values.unwrap().lookup(4).is_none());
+    let direction = Syntax::F.b_mode.descriptor().semantics.values.unwrap();
+    assert_eq!(direction.lookup(1).unwrap().label, "B_TM_PRED");
+    assert_eq!(direction.lookup(9).unwrap().label, "B_HU_PRED");
+    assert_eq!(modes.lookup(1).unwrap().label, "V_PRED");
     let y_mode_refs: Vec<_> = y_mode.semantics().refs().map(|r| r.citation()).collect();
     assert!(y_mode_refs.iter().any(|c| c == "RFC 6386 §11.2"));
     assert!(y_mode_refs.iter().any(|c| c == "RFC 6386 §19.3"));

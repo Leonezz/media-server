@@ -272,6 +272,53 @@ configuration. A citation alone says nothing about which checks ran.
   only when the reader identified the exact input field for that record.
   Neither check diagnoses network loss.
 
+### Reading a WireTap archive
+
+[`yam_client --tap-out`](../yam_client/src/tap.rs) records a bounded set of
+[typed summaries](../stream-types/src/tap_archive.rs) as JSONL. Each protocol
+client has one session ID and role. A pipe can have a pull session and several
+push sessions, each with its own counters. The writer assigns `event_seq` in
+enqueue order across all sessions. Timestamps and adjacent rows establish no
+causal links.
+
+[`TapArchive`](core/src/tap_archive.rs) owns the immutable records and indexes.
+It bounds each line before decoding, checks the version and continuous sequence
+from one, and requires a newline to commit even the last row. Limits on bytes,
+rows, sessions and links apply to the entire input before any page is returned.
+Failures report positions without quoting decoder input. The SHA-256 digest
+identifies the exact file. A tap session ID is scoped to that file and separate
+from a workspace tab. The archive contains no payload from which to construct
+an `AnalysisSession`, `MediaFrame` or `PacketId`.
+
+[`yams-probe tap`](cli/src/tap.rs) filters by session and optionally by the
+original frame sequence, unit, event or RTP negotiation before pagination. The index preserves
+the order and multiplicity of contributing units while listing a referencing
+event once per unit. Queue links use the driver's trigger and subject roles.
+A replay retains the frame sequence and receives a new submission number.
+The reader pairs each submission with at most one outcome in that session,
+then resolves lineage across the whole archive, including late observations.
+Missing or ambiguous lineage stays explicit even after a successful flush.
+The report distinguishes producer coverage from missing references and scopes
+`--require-complete` to the requested page.
+
+### RTP negotiation and receive decisions
+
+SDP selection retains the original media, format and attribute positions as
+it chooses the primary mapping and any RTX association. The client gives the
+remote description a negotiation ID and reports the validated configuration
+only after installing the receiver. Each receive decision carries its own
+negotiation ID and track key. A receiver can reset its reorder window without
+changing the negotiation. Reconnecting may reuse the same track key and PT.
+
+The [session index](inputs/src/ingest/rtp.rs) links the signaling record and
+transport events inside one snapshot. A decision without a negotiation ID
+stays unbound. Missing or conflicting definitions remain visible. The
+reverse query uses the original event order and includes commits before the
+first packet, even for a silent track. Live inspection keeps only canonical
+codec names in the index. The archive projects the codec to its media kind,
+uses event sequence numbers and rejects conflicting definitions on import.
+Neither lookup reconstructs a match from raw SDP, a nearby packet or an SSRC.
+
 ### Identity, byte ranges and time
 
 - **Identity.** Each builder assigns one `SourceId` to all its snapshots. A revision
@@ -330,13 +377,19 @@ configuration. A citation alone says nothing about which checks ran.
   offer, a deadline or a track operation. The action can target an older
   frame, including a cached header scheduled again after recovery.
   `live_queue_events(frame_seq)` looks up both roles even for inputs that
-  never reached the sink. Admission charges the decision and each distinct
+  never reached the sink. The [probe](cli/src/query.rs) uses that index
+  before pagination for `query transport --queue-frame-seq N` or
+  `queue_frame_seq` in a capture plan. The key is the driver's input
+  sequence. A single input can have no record or several after replay.
+  [`related_frames_with_roles`](../stream-types/src/delivery.rs) supplies
+  `queue_role` as `trigger`, `subject` or `trigger_and_subject`. The last
+  case produces one link for that decision.
+  Admission charges the decision and each distinct
   frame link together. Repeating the same decision for an event ID leaves
   both indexes unchanged. A conflicting decision is rejected before the
   transport row is published. Equal decisions with different event IDs
-  remain separate observations. The default capture policy stays ordered. Readers
-  leave missing decisions unknown and never infer eviction from a missing
-  submission.
+  remain separate observations. Readers leave missing decisions unknown
+  and never infer eviction from a missing submission.
 - **AVC and HEVC Annex B.** Each parameter set has its own entry. An AUD immediately before
   a slice shares its picture. An intervening parameter set leaves the AUD independently
   selectable. [Sample export](inputs/src/export.rs) retains the selected picture's prefix
@@ -1533,13 +1586,24 @@ gaps and channel measurements have different semantics from video prediction.
 
 ## Live snapshots and incremental updates
 
-[`LiveSource`](core/src/capture.rs) records the protocol, transport and
-optional container at capture admission. Each snapshot carries that identity
+[`LiveSource`](core/src/capture.rs) records the protocol, transport, delivery
+policy and optional container at capture admission. Each snapshot carries that identity
 in `summary.live_source`, including when no file format applies or capture
 stops early. The CLI, TUI and desktop workbench use the same source label.
 For example, a MoQ capture distinguishes native QUIC and WebTransport even
 when `summary.format` is unknown. The transport field describes the selected
 capture path. The negotiated ICE pair is a separate session observation.
+
+The [protocol registry](inputs/src/protocols.rs) declares `live_delivery`
+and `request_keyframe` independently. `yams-probe capabilities --format json`
+exposes both under `data.protocols`. The [capture service](live/src/capture.rs)
+validates `CaptureOptions.delivery` before dialing and supplies the selected
+policy to the client through `SessionOptions`. Ordered delivery preserves the
+complete prefix by default. The CLI and TUI accept `--delivery live` for
+RTSP and WHEP to allow recovery at decodable boundaries. A successful recovery
+can leave gaps in parameter evidence. Queries report the selected policy in
+`source.live_source.delivery` and parameter coverage separately. Both policies
+stop at the same capture limits.
 
 [`LiveCaptureHandle`](live/src/capture.rs) receives transport taps and media frames in one
 bounded inbox. `snapshot_if_changed` drains pending inputs into the
@@ -1600,6 +1664,19 @@ own failure status even when some records were indexed successfully.
   claiming a packet origin. A successful repair can leave the packet list
   incomplete while the media remains intact. Gaps, clipped evidence and
   missing capture events stay explicit. Late links affect only new snapshots.
+  [Record and configuration queries](cli/src/query.rs) expose
+  `rtp_parameter_record.delivery.state` as `awaiting`, `observed` or `replay`.
+  An observed record reports its own `delivery.incomplete`, with `null`
+  when no parameter timeline can assess it. A replay points back to
+  `delivery.original` and contributes no new decisions.
+  For `query parameter-changes`, `change.rtp_commit` indexes the producer's
+  decision list within that record. Several decisions can share a physical
+  NAL position. When a decision has no surviving unit, its `ordinal` uses
+  the decision index. A missing expected unit also marks coverage incomplete.
+  The producer's `sample_ordinal` and `config_ordinal` remain available in
+  `rtp_commit`. Both changes and declarations expose `rtp_parameter_source`,
+  distinguishing negotiation, packet contributors, cached values from before
+  a gap, repairs with no unique packet and missing observations.
 - The [MP4 index](inputs/src/index/parameters/mp4.rs) consumes the interpreter's
   committed AVC3 and HEV1 batches during ingest. It binds persistent tables to
   the installed video provider before linking records. The prefix snapshot is

@@ -31,13 +31,16 @@ pub const ISOFF_LIVE_PROFILE: &str = "urn:mpeg:dash:profile:isoff-live:2011";
 )]
 #[wire_transient(
     xml_decl,
+    domain = Text,
     direct_only,
     spec = media_standards::XML_10_FIFTH,
     syntax = "2.8",
-    doc = "XML declaration in the prolog, including the version and any encoding or standalone declaration."
+    reference(spec = media_standards::XML_10_FIFTH, role = syntax, clause = "2.6"),
+    doc = "XML declaration or processing instruction, including its delimiters."
 )]
 #[wire_transient(
     comment,
+    domain = Text,
     direct_only,
     spec = media_standards::XML_10_FIFTH,
     syntax = "2.5",
@@ -78,42 +81,43 @@ pub struct Mpd {
     )]
     pub mpd_type: MpdType,
     /// Comma-separated list of DASH profile URNs/URIs (MPD@profiles).
-    #[wire(note = "Required non-empty string.")]
+    #[wire(domain = Text, note = "Required non-empty string.")]
     pub profiles: String,
     /// Hypothetical minimum initial buffer duration used with Representation@bandwidth (MPD@minBufferTime).
-    #[wire(note = "Required xs:duration.")]
+    #[wire(domain = Structure, note = "Required xs:duration.")]
     pub min_buffer_time: IsoDuration,
     /// Total duration of the Media Presentation (MPD@mediaPresentationDuration).
     #[wire(
+        domain = Structure,
         note = "Optional xs:duration; required for static MPDs unless derived from Period durations."
     )]
     pub media_presentation_duration: Option<IsoDuration>,
     /// Anchor wall-clock UTC dateTime (xs:dateTime) for segment availability calculation (MPD@availabilityStartTime).
-    #[wire(note = "Required for dynamic presentations; optional for static.")]
+    #[wire(domain = Numeric, note = "Required for dynamic presentations; optional for static.")]
     pub availability_start_time: Option<String>,
     /// Wall-clock UTC dateTime (xs:dateTime) when this MPD instance was published (MPD@publishTime).
-    #[wire(note = "Required for dynamic MPDs using MPD updates or chaining.")]
+    #[wire(domain = Numeric, note = "Required for dynamic MPDs using MPD updates or chaining.")]
     pub publish_time: Option<String>,
     /// Minimum interval between MPD reload requests for dynamic presentations (MPD@minimumUpdatePeriod).
-    #[wire(note = "Optional xs:duration; omitted means the MPD will not be updated.")]
+    #[wire(domain = Structure, note = "Optional xs:duration; omitted means the MPD will not be updated.")]
     pub minimum_update_period: Option<IsoDuration>,
     /// Guaranteed rolling availability window duration for dynamic presentations (MPD@timeShiftBufferDepth).
-    #[wire(note = "Optional xs:duration; omitted means infinite availability window.")]
+    #[wire(domain = Structure, note = "Optional xs:duration; omitted means infinite availability window.")]
     pub time_shift_buffer_depth: Option<IsoDuration>,
     /// Suggested delay behind the live edge for dynamic presentations (MPD@suggestedPresentationDelay).
-    #[wire(note = "Optional xs:duration; may be superseded by ServiceDescription/Latency.")]
+    #[wire(domain = Structure, note = "Optional xs:duration; may be superseded by ServiceDescription/Latency.")]
     pub suggested_presentation_delay: Option<IsoDuration>,
     /// Document-level BaseURL used to resolve relative URLs (<BaseURL>).
-    #[wire(semantics = "5.6")]
+    #[wire(domain = Text, semantics = "5.6")]
     pub base_url: Option<String>,
     /// Service description elements supplying client operational targets (<ServiceDescription>).
-    #[wire(semantics = "Annex K.4.2.1")]
+    #[wire(domain = Structure, semantics = "Annex K.4.2.1")]
     pub service_descriptions: Vec<ServiceDescription>,
     /// Wall-clock synchronization descriptors (<UTCTiming>).
-    #[wire(semantics = "5.8.4.11")]
+    #[wire(domain = Structure, semantics = "5.8.4.11")]
     pub utc_timings: Vec<UtcTiming>,
     /// Ordered temporal intervals of the Media Presentation (<Period>).
-    #[wire(semantics = "5.3.2.2")]
+    #[wire(domain = Structure, semantics = "5.3.2.2")]
     pub periods: Vec<Period>,
 }
 

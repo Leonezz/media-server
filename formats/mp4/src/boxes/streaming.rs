@@ -107,6 +107,28 @@ fn write_be_uint(
     Ok(())
 }
 
+wire_codec::value_table! {
+    IndexReferenceType, "mp4.sidx.reference_type", media_standards::ISO_14496_12_2026, "8.14.3.3",
+    [
+        (Exact(0), Assigned, "Media", "The referenced range contains a media subsegment."),
+        (Exact(1), Assigned, "Index", "The referenced range contains another segment index."),
+    ]
+}
+
+wire_codec::value_table! {
+    StreamAccessPointType, "mp4.sidx.sap_type", media_standards::ISO_14496_12_2026, "Annex I.3",
+    [
+        (Exact(0), Unspecified, "Unspecified", "No specific stream access point type is signalled."),
+        (Exact(1), Assigned, "Type1", "All access units decode correctly and the first in decoding order is also first in presentation order."),
+        (Exact(2), Assigned, "Type2", "All access units decode correctly, including units presented before the first in decoding order."),
+        (Exact(3), Assigned, "Type3", "Earlier presentation units can be undecodable. Continuous correct output starts no later than the presentation time of the first decoded unit."),
+        (Exact(4), Assigned, "Type4", "Gradual recovery. Continuous correct output starts after the presentation time of the first unit in decoding order."),
+        (Exact(5), Assigned, "Type5", "The earliest presentation unit decodes correctly, followed by a gap before continuous correct output."),
+        (Exact(StreamAccessPointType::LAST_DEFINED as u64), Assigned, "Type6", "Correct output starts after the earliest presentation time and has a gap before continuous recovery."),
+        (Exact(7), Reserved, "Reserved", "Reserved access point type."),
+    ]
+}
+
 /// Entry inside `SegmentIndexBox` (`sidx`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "sidx_reference", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.3.2", semantics = "8.14.3.3")]
@@ -120,22 +142,32 @@ fn write_be_uint(
 )]
 pub struct SegmentIndexReference {
     /// Selects a media subsegment (0) or another segment index box (1) as the target of this reference.
+    #[wire(values = IndexReferenceType)]
     pub reference_type: bool,
     /// Byte distance to the next referenced item, or to the end of the material for the last entry.
+    #[wire(domain = Numeric)]
     pub referenced_size: u32,
     /// 32-bit presentation duration covered by this reference in enclosing sidx timescale ticks.
+    #[wire(domain = Numeric)]
     pub subsegment_duration: u32,
-    /// 1-bit flag indicating whether the referenced subsegment begins with a Stream Access Point (SAP).
+    /// One means the subsegment starts with a Stream Access Point (SAP). Zero means it does not.
+    #[wire(domain = Flag)]
     pub starts_with_sap: bool,
     /// 3-bit Stream Access Point (SAP) type (1..=6 for defined SAP types, 0 when unknown or not signaled).
+    #[wire(values = StreamAccessPointType)]
     pub sap_type: u8,
     /// 28-bit time delta from the earliest presentation time of this subsegment to the first SAP in enclosing sidx timescale ticks.
+    #[wire(domain = Numeric)]
     pub sap_delta_time: u32,
+}
+
+impl StreamAccessPointType {
+    const LAST_DEFINED: u8 = 6;
 }
 
 impl SegmentIndexReference {
     fn check_sap_type(value: u8) -> Mp4FormatResult<u8> {
-        if value > 6 {
+        if value > StreamAccessPointType::LAST_DEFINED {
             return Err(Mp4FormatError::InvalidField {
                 box_type: FourCC::SIDX,
                 field: "sap_type",
@@ -182,26 +214,34 @@ impl WireInspect for SegmentIndexReference {
 #[wire(name = "sidx", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.3.2", semantics = "8.14.3.3", constraint = "8.14.3.1")]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     constraint = "4.2.4",
     doc = "16 bits before reference_count. Readers accept any value and writers emit zero."
 )]
 #[wire_transient(
     reference_count,
+    domain = Numeric,
     doc = "Number of 12-byte references indexing one or more subsegments."
 )]
 pub struct SegmentIndexBox {
     /// FullBox version and flags. Version 0 uses 32-bit earliest_presentation_time and first_offset, while version 1 uses 64-bit.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Identifier of the reference stream, shared by parent and child segment indexes.
+    #[wire(domain = Identifier)]
     pub reference_id: u32,
     /// Timebase in ticks per second used by earliest_presentation_time, subsegment_duration, and sap_delta_time.
+    #[wire(domain = Numeric)]
     pub timescale: u32,
     /// Earliest presentation time of the reference stream in the first indexed subsegment in sidx timescale ticks (32-bit in v0, 64-bit in v1).
+    #[wire(domain = Numeric)]
     pub earliest_presentation_time: u64,
     /// Byte offset of the first indexed media from the end of this sidx in an integrated file,
     /// or from the start of the top-level segment in a separate media file.
+    #[wire(domain = Numeric)]
     pub first_offset: u64,
     /// Contiguous subsegment or nested sidx index entries, indexed in segment order (0..reference_count).
+    #[wire(domain = Structure)]
     pub references: Vec<SegmentIndexReference>,
 }
 
@@ -334,8 +374,10 @@ impl WireEncode for SegmentIndexBox {
 #[wire(name = "ssix_range", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.4.2", semantics = "8.14.4.3")]
 pub struct SubsegmentRange {
     /// 8-bit level identifier assigned to this byte range (referencing the levels declared in leva).
+    #[wire(domain = Identifier)]
     pub level: u8,
     /// 24-bit byte length. Zero in the last entry denotes the remaining bytes of the segment.
+    #[wire(domain = Numeric)]
     pub range_size: u32,
 }
 
@@ -357,10 +399,12 @@ impl WireInspect for SubsegmentRange {
 #[wire(name = "ssix_subsegment", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.4.2", semantics = "8.14.4.3")]
 #[wire_transient(
     range_count,
+    domain = Numeric,
     doc = "Number of four-byte level ranges for this subsegment, at least two."
 )]
 pub struct Subsegment {
     /// Contiguous level-assigned byte ranges partitioning this subsegment, indexed in byte order (0..range_count).
+    #[wire(domain = Structure)]
     pub ranges: Vec<SubsegmentRange>,
 }
 
@@ -406,12 +450,15 @@ impl WireInspect for Subsegment {
 #[wire(name = "ssix", spec = media_standards::ISO_14496_12_2026, syntax = "8.14.4.2", semantics = "8.14.4.3")]
 #[wire_transient(
     subsegment_count,
+    domain = Numeric,
     doc = "Positive subsegment count, equal to reference_count in the immediately preceding sidx."
 )]
 pub struct SubsegmentIndexBox {
     /// FullBox version (must be 0) and flags for this subsegment index box.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Per-subsegment level range tables corresponding sequentially to the preceding sidx entries (0..subsegment_count).
+    #[wire(domain = Structure)]
     pub subsegments: Vec<Subsegment>,
 }
 
@@ -490,12 +537,16 @@ pub struct ProducerReferenceTimeBox {
     /// Version 0 carries a 32-bit media time and version 1 a 64-bit value. Flags select encoder input (0),
     /// encoder output (1), fragment finalization (2), file write (4), a consistent arbitrary association (8)
     /// or a live wall-clock association (24).
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Track identifier of the reference track whose media timeline media_time is expressed on.
+    #[wire(domain = Identifier)]
     pub reference_track_id: u32,
     /// 64-bit NTP-format wall-clock timestamp (32-bit seconds since 1900-01-01 and 32-bit fraction) corresponding to media_time.
+    #[wire(domain = Numeric)]
     pub ntp_timestamp: u64,
     /// Media time on the reference track's mdhd timescale aligned with ntp_timestamp (32-bit in v0, 64-bit in v1).
+    #[wire(domain = Numeric)]
     pub media_time: u64,
 }
 
@@ -557,20 +608,28 @@ impl WireEncode for ProducerReferenceTimeBox {
 #[wire(name = "emsg", spec = media_standards::ISO_23009_1_2026, syntax = "5.10.3.3.3", semantics = "5.10.3.3.4")]
 pub struct EventMessageBox {
     /// Version 0 starts with the strings, version 1 starts with timing. Flag 0x1 updates an event and 0x2 repeats it, within the same scheme, value and id.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// NUL-terminated UTF-8 URI identifying the event message scheme (encoded before timing fields in v0 and after id in v1).
+    #[wire(domain = Text)]
     pub scheme_id_uri: String,
     /// NUL-terminated UTF-8 scheme-specific event value or subtype immediately following scheme_id_uri.
+    #[wire(domain = Text)]
     pub value: String,
     /// Timebase in ticks per second used by presentation_time and event_duration.
+    #[wire(domain = Numeric)]
     pub timescale: u32,
     /// `presentation_time_delta` in v0, absolute `presentation_time` in v1.
+    #[wire(domain = Numeric)]
     pub presentation_time: u64,
     /// 32-bit event duration in emsg timescale ticks, or 0xFFFF_FFFF if the duration is unknown.
+    #[wire(domain = Numeric)]
     pub event_duration: u32,
     /// 32-bit identifier uniquely distinguishing this event message within its scheme_id_uri and value.
+    #[wire(domain = Identifier)]
     pub id: u32,
     /// Remaining box bytes carrying the scheme-specific event message payload.
+    #[wire(domain = Opaque)]
     pub message_data: Bytes,
 }
 
@@ -734,14 +793,19 @@ impl WireEncode for EventMessageBox {
 #[wire(name = "tfra_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.10.2", semantics = "8.8.10.3")]
 pub struct TrackFragmentRandomAccessEntry {
     /// Presentation time of the random access sample in track mdhd timescale ticks (32-bit in tfra v0, 64-bit in v1).
+    #[wire(domain = Numeric)]
     pub time: u64,
     /// Byte offset from the start of the file to the moof box containing the sample (32-bit in tfra v0, 64-bit in v1).
+    #[wire(domain = Numeric)]
     pub moof_offset: u64,
     /// 1-based index of the target traf within the referenced moof, encoded in length_size_of_traf_num + 1 bytes.
+    #[wire(domain = Numeric)]
     pub traf_number: u32,
     /// 1-based index of the target trun within the referenced traf, encoded in length_size_of_trun_num + 1 bytes.
+    #[wire(domain = Numeric)]
     pub trun_number: u32,
     /// The sample_delta field, encoded as one plus the sample number relative to the first sample of this trun.
+    #[wire(domain = Numeric)]
     pub sample_number: u32,
 }
 
@@ -794,25 +858,33 @@ impl WireInspectWith<TfraDecodeCtx> for TrackFragmentRandomAccessEntry {
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     constraint = "4.2.4",
     doc = "Upper 26 bits of length_sizes. Readers accept any value and writers emit zero."
 )]
 #[wire_transient(
     number_of_entry,
+    domain = Numeric,
     doc = "Number of mappings. Zero signals that every sample of this track is a sync sample."
 )]
 pub struct TrackFragmentRandomAccessBox {
     /// FullBox version and flags. Version 0 uses 32-bit time and moof_offset per entry, while version 1 uses 64-bit.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Track identifier matching tkhd.track_id for the random access points listed in entries.
+    #[wire(domain = Identifier)]
     pub track_id: u32,
     /// 2-bit width code (0..=3) setting each entry's traf_number wire length to value + 1 bytes.
+    #[wire(domain = Numeric)]
     pub length_size_of_traf_num: u8,
     /// 2-bit width code (0..=3) setting each entry's trun_number wire length to value + 1 bytes.
+    #[wire(domain = Numeric)]
     pub length_size_of_trun_num: u8,
     /// 2-bit width code (0..=3) setting each entry's sample_number wire length to value + 1 bytes.
+    #[wire(domain = Numeric)]
     pub length_size_of_sample_num: u8,
     /// Random access index entries mapping presentation times to moof offsets and 1-based traf/trun/sample indices (0..number_of_entry).
+    #[wire(domain = Structure)]
     pub entries: Vec<TrackFragmentRandomAccessEntry>,
 }
 
@@ -946,8 +1018,10 @@ impl WireEncode for TrackFragmentRandomAccessBox {
 #[wire(name = "mfro", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.11.2", semantics = "8.8.11.3", constraint = "8.8.11.1")]
 pub struct MovieFragmentRandomAccessOffsetBox {
     /// FullBox version and flags for this movie fragment random access offset box.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// The parent_size field counts all bytes of the enclosing mfra, including its header and this mfro.
+    #[wire(domain = Numeric)]
     pub size: u32,
 }
 
@@ -1008,12 +1082,15 @@ impl WireEncode for MovieFragmentRandomAccessOffsetBox {
 )]
 #[wire_transient(
     unknown_box,
+    domain = Opaque,
     doc = "Payload of an extension box preceding the final mfro."
 )]
 pub struct MovieFragmentRandomAccessBox {
     /// At most one tfra per track. An absent table does not imply that every sample is a sync sample.
+    #[wire(domain = Structure)]
     pub tfras: Vec<TrackFragmentRandomAccessBox>,
     /// Required final child recording the total byte size of the enclosing mfra for backward lookup.
+    #[wire(domain = Structure)]
     pub mfro: MovieFragmentRandomAccessOffsetBox,
 }
 
@@ -1133,6 +1210,18 @@ impl WireEncode for MovieFragmentRandomAccessBox {
     }
 }
 
+wire_codec::value_table! {
+    AssignmentType, "mp4.leva.assignment_type", media_standards::ISO_14496_12_2026, "8.8.13.3",
+    [
+        (Exact(LevelAssignmentKind::GROUP as u64), Assigned, "SampleGroup", "Use sample group description indices to assign samples to levels."),
+        (Exact(LevelAssignmentKind::PARAMETERIZED_GROUP as u64), Assigned, "ParameterizedSampleGroup", "Use a sample group qualified by grouping_type_parameter."),
+        (Exact(LevelAssignmentKind::TRACK_FRACTION as u64), Assigned, "TrackFraction", "Assign a track within a shared fragment."),
+        (Exact(LevelAssignmentKind::INDEPENDENT_TRACK as u64), Assigned, "IndependentTrack", "Assign a track carried in separate interleaved fragments."),
+        (Exact(LevelAssignmentKind::SUB_TRACK as u64), Assigned, "SubTrack", "Assign the samples of an identified sub-track."),
+        (Range(5, 127), Reserved, "Reserved", "Reserved level assignment mechanism."),
+    ]
+}
+
 /// Assignment kind for a single level in `LevelAssignmentBox` (`leva`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LevelAssignmentKind {
@@ -1152,13 +1241,19 @@ pub enum LevelAssignmentKind {
 }
 
 impl LevelAssignmentKind {
+    const GROUP: u8 = 0;
+    const PARAMETERIZED_GROUP: u8 = 1;
+    const TRACK_FRACTION: u8 = 2;
+    const INDEPENDENT_TRACK: u8 = 3;
+    const SUB_TRACK: u8 = 4;
+
     pub const fn assignment_type(&self) -> u8 {
         match self {
-            Self::SampleGroup { .. } => 0,
-            Self::ParameterizedSampleGroup { .. } => 1,
-            Self::TrackFraction => 2,
-            Self::IndependentTrack => 3,
-            Self::SubTrack { .. } => 4,
+            Self::SampleGroup { .. } => Self::GROUP,
+            Self::ParameterizedSampleGroup { .. } => Self::PARAMETERIZED_GROUP,
+            Self::TrackFraction => Self::TRACK_FRACTION,
+            Self::IndependentTrack => Self::INDEPENDENT_TRACK,
+            Self::SubTrack { .. } => Self::SUB_TRACK,
             Self::Other(t) => *t,
         }
     }
@@ -1173,24 +1268,30 @@ impl LevelAssignmentKind {
 )]
 #[wire_transient(
     assignment_type,
+    values = AssignmentType,
     doc = "Assigns a level by sample group (0), parameterized group (1), track in a shared fragment (2), track in separate interleaved fragments (3) or sub-track (4)."
 )]
 #[wire_transient(
     grouping_type,
+    values = super::sample_group::GroupingType,
     doc = "4-byte sample grouping FourCC for this level, present when assignment_type is 0 or 1."
 )]
 #[wire_transient(
     grouping_type_parameter,
-    doc = "32-bit sample grouping subtype parameter, present only when assignment_type is 1."
+    domain = Contextual,
+    doc = "Subtype defined by grouping_type for a parameterized sample group (assignment_type 1)."
 )]
 #[wire_transient(
     sub_track_id,
+    domain = Identifier,
     doc = "32-bit sub-track identifier assigned to this level, present only when assignment_type is 4."
 )]
 pub struct LevelAssignment {
     /// Track identifier matching tkhd.track_id for the track associated with this level.
+    #[wire(domain = Identifier)]
     pub track_id: u32,
-    /// 1-bit flag indicating whether omitted data for this level can be replaced with zero-byte padding.
+    /// One permits completing the final mdat with zero bytes after retaining a prefix of levels. Zero gives no such guarantee.
+    #[wire(domain = Flag)]
     pub padding_flag: bool,
     #[wire(skip)]
     pub kind: LevelAssignmentKind,
@@ -1209,7 +1310,10 @@ impl LevelAssignment {
     fn check_transition(previous: Option<u8>, current: u8) -> Mp4FormatResult<()> {
         // Only types 2 and 3 may precede a change of assignment mechanism.
         if let Some(previous) = previous
-            && !matches!(previous, 2 | 3)
+            && !matches!(
+                previous,
+                LevelAssignmentKind::TRACK_FRACTION | LevelAssignmentKind::INDEPENDENT_TRACK
+            )
             && previous != current
         {
             return Err(Mp4FormatError::InvalidField {
@@ -1229,7 +1333,7 @@ impl LevelAssignment {
                 let padding_flag = b.bit(f.padding_flag)?;
                 let assignment_type = b.try_map_bits(f.assignment_type, 7, |v| {
                     let v = v as u8;
-                    if v > 4 {
+                    if v > LevelAssignmentKind::SUB_TRACK {
                         return Err(Mp4FormatError::InvalidField {
                             box_type: FourCC::LEVA,
                             field: "assignment_type",
@@ -1244,16 +1348,18 @@ impl LevelAssignment {
                 Ok((padding_flag, assignment_type))
             })?;
         let kind = match assignment_type {
-            0 => LevelAssignmentKind::SampleGroup {
+            LevelAssignmentKind::GROUP => LevelAssignmentKind::SampleGroup {
                 grouping_type: FourCC::from_be_u32(c.u32_be(f.grouping_type)?),
             },
-            1 => LevelAssignmentKind::ParameterizedSampleGroup {
-                grouping_type: FourCC::from_be_u32(c.u32_be(f.grouping_type)?),
-                grouping_type_parameter: c.u32_be(f.grouping_type_parameter)?,
-            },
-            2 => LevelAssignmentKind::TrackFraction,
-            3 => LevelAssignmentKind::IndependentTrack,
-            4 => LevelAssignmentKind::SubTrack {
+            LevelAssignmentKind::PARAMETERIZED_GROUP => {
+                LevelAssignmentKind::ParameterizedSampleGroup {
+                    grouping_type: FourCC::from_be_u32(c.u32_be(f.grouping_type)?),
+                    grouping_type_parameter: c.u32_be(f.grouping_type_parameter)?,
+                }
+            }
+            LevelAssignmentKind::TRACK_FRACTION => LevelAssignmentKind::TrackFraction,
+            LevelAssignmentKind::INDEPENDENT_TRACK => LevelAssignmentKind::IndependentTrack,
+            LevelAssignmentKind::SUB_TRACK => LevelAssignmentKind::SubTrack {
                 sub_track_id: c.u32_be(f.sub_track_id)?,
             },
             other => {
@@ -1275,11 +1381,13 @@ impl LevelAssignment {
 /// `LevelAssignmentBox` (`leva` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "leva", spec = media_standards::ISO_14496_12_2026, syntax = "8.8.13.2", semantics = "8.8.13.3")]
-#[wire_transient(level_count, doc = "Number of level assignments, at least two.")]
+#[wire_transient(level_count, domain = Numeric, doc = "Number of level assignments, at least two.")]
 pub struct LevelAssignmentBox {
     /// FullBox version (must be 0) and flags for this level assignment box.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// An optional prefix of types 2 and 3 may be followed by levels of a single assignment type.
+    #[wire(domain = Structure)]
     pub levels: Vec<LevelAssignment>,
 }
 
@@ -1336,7 +1444,9 @@ impl WireEncode for LevelAssignmentBox {
         let mut previous = None;
         for level in &self.levels {
             let at = level.kind.assignment_type();
-            if matches!(level.kind, LevelAssignmentKind::Other(_)) || at > 4 {
+            if matches!(level.kind, LevelAssignmentKind::Other(_))
+                || at > LevelAssignmentKind::SUB_TRACK
+            {
                 return Err(Mp4FormatError::InvalidField {
                     box_type: FourCC::LEVA,
                     field: "assignment_type",
@@ -1400,10 +1510,13 @@ impl WireEncode for LevelAssignmentBox {
 )]
 pub struct TrackExtensionPropertiesBox {
     /// FullBox version (must be 0) and flags for this track extension properties box.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Track identifier matching tkhd.track_id to which the child extension boxes apply.
+    #[wire(domain = Identifier)]
     pub track_id: u32,
     /// Child extension boxes inside trep preserved as raw headers and payloads in encounter order.
+    #[wire(domain = Opaque)]
     pub children: Vec<RawBox>,
 }
 
@@ -1581,6 +1694,12 @@ mod tests {
             let node = report.tree.find_by_path(path).unwrap();
             assert_eq!(node.status, NodeStatus::Invalid);
             assert!(node.span.byte_range().contains(&offset));
+            if field == "sap_type" {
+                assert_eq!(
+                    node.value_info().unwrap().status,
+                    wire_codec::ValueStatus::Reserved
+                );
+            }
             raw[offset] = old;
         }
         index.references[0].sap_type = 7;
@@ -1822,6 +1941,7 @@ mod tests {
             .unwrap();
         assert_eq!(node.status, NodeStatus::Invalid);
         assert_eq!(node.value, SyntaxValue::UInt(2));
+        assert_eq!(node.value_info().unwrap().label, "TrackFraction");
         assert_eq!(node.span.start, BitPos::new(18, 1));
         assert_eq!(node.span.end, BitPos::new(19, 0));
         assert_eq!(node.span.effective_bits, 7);

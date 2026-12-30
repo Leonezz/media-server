@@ -95,6 +95,7 @@ fn capture_gap(tap: &mut ClientTap) {
         std::time::Instant::now(),
         TapEvent::Qos(TapQosEvent::SequenceGap {
             source: TapRtpSource {
+                negotiation: None,
                 unit: TapUnitId(12),
                 track_key: 8,
                 media_ssrc: Some(17),

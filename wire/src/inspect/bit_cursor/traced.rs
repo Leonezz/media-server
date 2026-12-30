@@ -334,6 +334,19 @@ impl<S: TracedBitSource> BitRead for InspectBitReader<S> {
 impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
     const TRACING: bool = true;
 
+    fn select_fields<T, E>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        select: impl FnOnce(&T) -> &'static [(FieldSpec, FieldSpec)],
+    ) -> Result<T, E> {
+        let first = self.builder.next_node_id();
+        let parsed = read(self)?;
+        if first != self.builder.next_node_id() {
+            self.builder.select_fields_since(first, select(&parsed));
+        }
+        Ok(parsed)
+    }
+
     fn bit(&mut self, field: FieldSpec) -> WireCodecResult<bool> {
         self.trace_primitive(field, BitCoding::Flag, SyntaxValue::Bool, |s| s.read_bit())
     }
@@ -542,6 +555,12 @@ impl<S: TracedBitSource> BitCursor for InspectBitReader<S> {
         F: FnOnce(&mut Self) -> Result<T, E>,
     {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
+    }
+
+    fn record_scope_uint(&mut self, field: FieldSpec, value: u64) {
+        if !self.silent {
+            self.builder.record_scope_uint(field, value);
+        }
     }
 
     fn computed<F>(&mut self, spec: ComputedSpec, f: F)

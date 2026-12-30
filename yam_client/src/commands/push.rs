@@ -1,5 +1,6 @@
 use std::path::Path;
 
+use stream_types::tap_archive::SessionRole;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -117,7 +118,8 @@ async fn execute_inner(
         source: source.capabilities.clone(),
     };
 
-    let sink = spawn_protocol_push_sink(push_cfg, tap.producer(), cancel.clone())?;
+    let sink =
+        spawn_protocol_push_sink(push_cfg, tap.producer(SessionRole::Push)?, cancel.clone())?;
     let tap = tap.start()?;
     let _ = setup_guard.disarm();
     run_with_tap(source, vec![sink], args.duration, None, cancel, tap).await

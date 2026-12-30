@@ -24,6 +24,7 @@ pub struct FileHeader {
     #[wire(skip)]
     pub header: FLVHeader,
     /// Additional header bytes between the fixed nine-byte header and DataOffset.
+    #[wire(domain = Opaque)]
     pub extension: Bytes,
 }
 
@@ -55,7 +56,7 @@ impl WireDecode for FileHeader {
 #[wire(name = "flv", spec = media_standards::FLV_10_1, syntax = "Annex E.3")]
 pub struct PreviousTagSize {
     /// Byte length of the preceding tag including its header, or zero immediately after the file header.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub previous_tag_size: u32,
 }
 
@@ -160,10 +161,45 @@ pub fn tag(bytes: &[u8]) -> FLVResult<Option<Record<TagPrefix>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, WireFrame};
+    use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue, ValueDomain, WireEncode, WireFrame};
 
     const HEADER: &[u8] = b"FLV\x01\x01\0\0\0\x0bXY\0\0\0\0";
     const RECORD: &[u8] = b"\x09\0\0\x05\0\0\x16\0\0\0\0\x17\x02\0\0\0\0\0\0\x10";
+
+    #[test]
+    fn version_table_leaves_unknown_and_incomplete_headers_unlabelled() {
+        for (version, label) in [(0, None), (1, Some("FLV1")), (2, None)] {
+            let mut raw = *b"FLV\x01\x04\0\0\0\x09";
+            raw[3] = version;
+            let report = FLVHeader::inspect_slice(&raw);
+            let header = report.parsed.unwrap();
+            assert_eq!(header, FLVHeader::decode_exact(&raw[..]).unwrap());
+            assert_eq!(header.version(), version);
+            assert_eq!(header.encode_to_vec().unwrap(), raw);
+            let node = report.tree.find_by_path("flv_version").unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(version.into()));
+            assert_eq!(node.span.byte_range(), 3..4);
+            assert_eq!(node.value_info().map(|info| info.label), label);
+            for (path, domain) in [
+                ("flv_marker", ValueDomain::Fixed),
+                (
+                    "type_flags.type_flags_reserved_5bits",
+                    ValueDomain::Reserved,
+                ),
+                ("type_flags.has_audio", ValueDomain::Flag),
+                ("type_flags.has_video", ValueDomain::Flag),
+                ("data_offset", ValueDomain::Numeric),
+            ] {
+                let field = report.tree.find_by_path(path).unwrap();
+                assert_eq!(field.desc.semantics.domain, Some(domain));
+            }
+        }
+        let report = FLVHeader::inspect_slice(b"FLV");
+        assert!(report.parsed.is_err());
+        let missing = report.tree.find_by_path("flv_version").unwrap();
+        assert_eq!(missing.status, NodeStatus::Truncated);
+        assert!(missing.value_info().is_none());
+    }
 
     #[test]
     fn every_split_preserves_the_declared_boundary_and_standalone_tag_length() {
@@ -223,6 +259,7 @@ mod tests {
         assert_eq!(rest, bytes.slice(11..));
         let extension = report.tree.find_by_path("extension").unwrap();
         assert_eq!(extension.span.byte_range(), 9..11);
+        assert!(extension.is_opaque());
         assert!(
             matches!(report.tree.node_at_bit(BitPos::from_byte(10)), BitHit::Node(id) if id == extension.id)
         );

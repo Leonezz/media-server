@@ -32,15 +32,18 @@ pub enum VvcFilmGrainBlending {
     reference(spec = media_standards::H266_V4, clause = "Annex D.12.2", role = semantics))]
 #[wire_transient(
     fg_characteristics_cancel_flag,
+    domain = Flag,
     doc = "Cancel the preceding film grain model for this layer."
 )]
 #[wire_transient(
     fg_separate_colour_description_present_flag,
+    domain = Flag,
     doc = "A separate colour description follows."
 )]
 #[wire_scope(presence, doc = "Model presence for Y, Cb or Cr.")]
 #[wire_transient(
     fg_comp_model_present_flag,
+    domain = Flag,
     doc = "Intensity intervals are present for this component."
 )]
 pub struct VvcFilmGrainCharacteristics {
@@ -48,18 +51,22 @@ pub struct VvcFilmGrainCharacteristics {
     #[wire(values = VvcFilmGrainModel)]
     pub fg_model_id: VvcFilmGrainModel,
     /// Absent when the input picture and VUI or external signalling supply this information.
+    #[wire(domain = Structure)]
     pub colour: Option<VvcFilmGrainColour>,
     /// Original blending code, including ignored values.
     #[wire(values = VvcFilmGrainBlending)]
     pub fg_blending_mode_id: VvcFilmGrainBlending,
     /// Base-two logarithm of the model scale factor.
+    #[wire(domain = Numeric)]
     pub fg_log2_scale_factor: u8,
     /// Luma, Cb and Cr. All three presence flags precede the first model.
-    #[wire(rename = "component")]
+    #[wire(domain = Structure, rename = "component")]
     pub components: [Option<VvcFilmGrainComponent>; 3],
     /// Applies past the current picture in output order.
+    #[wire(domain = Flag)]
     pub fg_characteristics_persistence_flag: bool,
     /// Distinguishes no extension from an explicit zero presence flag.
+    #[wire(domain = Structure)]
     pub extension: Option<VvcFilmGrainExtension>,
 }
 
@@ -67,10 +74,13 @@ pub struct VvcFilmGrainCharacteristics {
 #[wire(name = "film_grain_colour", spec = media_standards::H274_V4, syntax = "8.5.1", semantics = "8.5.2")]
 pub struct VvcFilmGrainColour {
     /// Model luma bit depth minus eight.
+    #[wire(domain = Numeric)]
     pub fg_bit_depth_luma_minus8: u8,
     /// Model chroma bit depth minus eight.
+    #[wire(domain = Numeric)]
     pub fg_bit_depth_chroma_minus8: u8,
     /// Full-range signal.
+    #[wire(domain = Flag)]
     pub fg_full_range_flag: bool,
     /// Primaries of the grain model.
     #[wire(
@@ -94,9 +104,10 @@ pub struct VvcFilmGrainColour {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "film_grain_extension", spec = media_standards::H274_V4, syntax = "8.5.1", semantics = "8.5.2")]
-#[wire_transient(fg_spatial_resolution_present_flag, doc = "Model dimensions follow.")]
+#[wire_transient(fg_spatial_resolution_present_flag, domain = Flag, doc = "Model dimensions follow.")]
 pub struct VvcFilmGrainExtension {
     /// No dimensions means that the model uses the input picture size.
+    #[wire(domain = Structure)]
     pub resolution: Option<VvcFilmGrainSize>,
 }
 
@@ -104,8 +115,10 @@ pub struct VvcFilmGrainExtension {
 #[wire(name = "film_grain_size", spec = media_standards::H274_V4, syntax = "8.5.1", semantics = "8.5.2")]
 pub struct VvcFilmGrainSize {
     /// Original model width in luma samples, including reserved zero.
+    #[wire(domain = Numeric)]
     pub fg_pic_width_in_luma_samples: u32,
     /// Original model height in luma samples, including reserved zero.
+    #[wire(domain = Numeric)]
     pub fg_pic_height_in_luma_samples: u32,
 }
 
@@ -113,13 +126,15 @@ pub struct VvcFilmGrainSize {
 #[wire(name = "film_grain_component", spec = media_standards::H274_V4, syntax = "8.5.1", semantics = "8.5.2")]
 #[wire_transient(
     fg_num_intensity_intervals_minus1,
+    domain = Numeric,
     doc = "Number of intervals minus one."
 )]
 pub struct VvcFilmGrainComponent {
     /// Number of signalled coefficients per fixed-size row minus one.
+    #[wire(domain = Numeric)]
     pub fg_num_model_values_minus1: u8,
     /// One to 256 intervals in original order. Intervals may overlap.
-    #[wire(rename = "interval")]
+    #[wire(domain = Structure, rename = "interval")]
     pub intervals: Box<[VvcFilmGrainInterval]>,
 }
 
@@ -130,11 +145,14 @@ const COEFFICIENTS: usize = 6;
 #[wire_scope(value, doc = "Model coefficient in syntax order.")]
 pub struct VvcFilmGrainInterval {
     /// First included intensity.
+    #[wire(domain = Numeric)]
     pub fg_intensity_interval_lower_bound: u8,
     /// Last included intensity.
+    #[wire(domain = Numeric)]
     pub fg_intensity_interval_upper_bound: u8,
     /// Inline storage for at most six values. Use the component's model_values
     /// to retrieve exactly the signalled prefix without inferred coefficients.
+    #[wire(domain = Numeric)]
     fg_comp_model_value: [i32; COEFFICIENTS],
 }
 

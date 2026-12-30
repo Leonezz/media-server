@@ -56,6 +56,109 @@ impl SampleGroupMapping {
     }
 }
 
+pub(super) struct GroupingType;
+struct HierarchyType;
+
+// An esgh entry names transformations as well as essential sample groups.
+// The hierarchy itself is a grouping criterion, not a transformation.
+macro_rules! sample_group_types {
+    ($($group:expr,)+) => {
+        crate::fourcc::fourcc_table! {
+            GroupingType, "mp4.grouping_type",
+            [
+                (media_standards::ISO_14496_12_2026, Some("8.9.3.3")),
+                (media_standards::MP4RA_SAMPLE_GROUPS_20261120, None),
+            ],
+            [
+                FourCC::ESGH.value("Hierarchy of essential sample descriptions and transformations."),
+                $($group,)+
+            ]
+        }
+
+        crate::fourcc::fourcc_table! {
+            HierarchyType, "mp4.esgh.sample_group_description_type",
+            [
+                (media_standards::ISO_14496_12_2026, Some("10.12.3")),
+                (media_standards::MP4RA_SAMPLE_GROUPS_20261120, None),
+            ],
+            [
+                FourCC::STSD.value("Processing specified by the sample description."),
+                FourCC::CENC.value("Common encryption processing. This hierarchy must also name stsd."),
+                $($group,)+
+            ]
+        }
+    };
+}
+
+sample_group_types! {
+    FourCC::registered(b"2dsr", "Spatial relationship in two dimensions."),
+    FourCC::registered(b"3gag", "Video buffering parameters for 3GPP streaming."),
+    FourCC::registered(b"alst", "Alternative sample sequence for startup."),
+    FourCC::registered(b"aud ", "Access unit delimiters."),
+    FourCC::registered(b"av1f", "AV1 forward key frames."),
+    FourCC::registered(b"av1m", "AV1 samples containing multiple frames."),
+    FourCC::registered(b"av1M", "AV1 metadata samples."),
+    FourCC::registered(b"av1s", "AV1 switch frames."),
+    FourCC::registered(b"avcb", "AVC hypothetical reference decoder parameters."),
+    FourCC::registered(b"avll", "AVC layer descriptions."),
+    FourCC::registered(b"avss", "AVC subsequences."),
+    FourCC::registered(b"dcfi", "VVC decoding capabilities."),
+    FourCC::registered(b"drap", "Dependent random access points."),
+    FourCC::registered(b"dtrt", "SVC decoding time adjustments."),
+    FourCC::registered(b"eob ", "End of a coded bitstream."),
+    FourCC::registered(b"eos ", "End of a coded sequence."),
+    FourCC::registered(b"eqiv", "Equivalent image samples."),
+    FourCC::registered(b"lbli", "External HEVC base layer."),
+    FourCC::registered(b"linf", "Layer information for layered HEVC or VVC."),
+    FourCC::registered(b"minp", "VVC pictures containing mixed NAL unit types."),
+    FourCC::registered(b"mvif", "Scalability information for multiview video."),
+    FourCC::registered(b"nalm", "Mapping of NAL units."),
+    FourCC::registered(b"oinf", "Operating points for layered HEVC."),
+    FourCC::registered(b"opth", "Decoding time hints for operating points."),
+    FourCC::registered(b"pase", "Parameter sets."),
+    FourCC::registered(b"prol", "Audio pre-roll samples."),
+    FourCC::registered(b"pss1", "Presence of in-band parameter sets."),
+    FourCC::registered(b"rap ", "Random access points."),
+    FourCC::registered(b"rash", "Bitrate sharing across tracks."),
+    FourCC::registered(b"refs", "Direct reference samples."),
+    FourCC::ROLL.value("Recovery using pre-roll or post-roll samples."),
+    FourCC::registered(b"rror", "Ordering of rectangular regions."),
+    FourCC::registered(b"sap ", "Stream access points."),
+    FourCC::registered(b"seam", "Matching samples in overlapping, independently stored segments."),
+    FourCC::registered(b"seig", "Sample encryption parameters."),
+    FourCC::registered(b"scif", "SVC scalability information."),
+    FourCC::registered(b"scnm", "AVC, SVC and MVC group mapping."),
+    FourCC::registered(b"spid", "VVC subpicture identifiers."),
+    FourCC::registered(b"spli", "VVC subpicture levels."),
+    FourCC::registered(b"spor", "Ordering of VVC subpictures."),
+    FourCC::registered(b"stsa", "Stepwise temporal layer access."),
+    FourCC::registered(b"stmi", "Association of a sample with a metadata item."),
+    FourCC::registered(b"sulm", "Layout of VVC subpictures."),
+    FourCC::SYNC.value("Synchronization samples in NAL unit streams."),
+    FourCC::registered(b"tele", "Temporal level of a sample."),
+    FourCC::registered(b"tmsh", "Tile mesh layout."),
+    FourCC::registered(b"trif", "Rectangular regions."),
+    FourCC::registered(b"tsas", "Access to a temporal sublayer."),
+    FourCC::registered(b"tscl", "Temporal layer membership."),
+    FourCC::registered(b"vaps", "V3C atlas parameter sets."),
+    FourCC::registered(b"vipr", "View priorities."),
+    FourCC::registered(b"vopi", "VVC operating points."),
+    FourCC::registered(b"aebr", "Automatic exposure bracketing."),
+    FourCC::registered(b"afbr", "Flash exposure bracketing."),
+    FourCC::registered(b"dobr", "Depth-of-field bracketing."),
+    FourCC::registered(b"fobr", "Focus bracketing."),
+    FourCC::registered(b"pano", "Samples forming a panorama."),
+    FourCC::registered(b"wbbr", "White balance bracketing."),
+    FourCC::registered(b"ilce", "Field interlacing mode."),
+    FourCC::registered(b"pprr", "Picture-in-picture region replacement."),
+    FourCC::registered(b"pasr", "Sample-specific pixel aspect ratio."),
+    FourCC::registered(b"casg", "Sample-specific clean aperture."),
+    FourCC::registered(b"edrp", "Extended dependent random access points."),
+    FourCC::registered(b"it35", "ITU-T T.35 data for a group of samples."),
+    FourCC::registered(b"nfas", "Samples with an active neural-network post-filter."),
+    FourCC::registered(b"nfcs", "Neural-network post-filter characteristics."),
+}
+
 /// Packed 8-bit sample dependency byte inside `sdtp` (ISO/IEC 14496-12 §8.6.4).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SampleDependencyFlags(pub u8);
@@ -93,8 +196,12 @@ impl InspectLabel for SampleDependencyFlags {
 #[wire(name = "sdtp", spec = media_standards::ISO_14496_12_2026, syntax = "8.6.4.2", semantics = "8.6.4.3")]
 pub struct SampleDependencyTypeBox {
     /// Version 0 and the 24-bit FullBox flags.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
-    /// Per-sample dependency bytes indexed from zero in sample order, each packing 2-bit leading, depends-on, depended-on, and redundancy flags.
+    /// Each sample byte packs leading status (bits 7–6), dependency on other samples (5–4), dependence by other samples (3–2) and redundancy (1–0).
+    /// Zero means unknown in each pair. Leading status 1, 2 and 3 indicate dependent leading, non-leading and decodable leading respectively.
+    /// The other pairs use 1 for yes, 2 for no and reserve 3.
+    #[wire(domain = Bitmask)]
     pub samples: Vec<SampleDependencyFlags>,
 }
 
@@ -142,8 +249,10 @@ impl WireEncode for SampleDependencyTypeBox {
 #[wire(name = "sbgp_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.9.2.2", semantics = "8.9.2.3")]
 pub struct SampleToGroupEntry {
     /// Number of consecutive samples assigned to the same sample group description.
+    #[wire(domain = Numeric)]
     pub sample_count: u32,
     /// One-based index into the matching `sgpd` description table, or 0 when the run belongs to no group (values from `0x10001` select fragment-local descriptions).
+    #[wire(domain = Numeric)]
     pub group_description_index: u32,
 }
 
@@ -165,18 +274,21 @@ impl WireInspect for SampleToGroupEntry {
 #[wire(name = "sbgp", spec = media_standards::ISO_14496_12_2026, syntax = "8.9.2.2", semantics = "8.9.2.3")]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "Number of sample-to-group run entries following the header."
 )]
 pub struct SampleToGroupBox {
     /// FullBox version and flags header. Version 0 omits `grouping_type_parameter` and version 1 includes it.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Four-character code identifying the sample grouping criterion shared with the corresponding `sgpd` box.
-    #[wire(fourcc)]
+    #[wire(values = GroupingType, fourcc)]
     pub grouping_type: FourCC,
-    /// Sub-type parameter differentiating groupings in version 1. Zero for `esgh`.
-    #[wire(constraint = "10.12.1")]
+    /// Version 1 subtype defined by grouping_type. The esgh hierarchy requires zero.
+    #[wire(domain = Contextual, constraint = "10.12.1")]
     pub grouping_type_parameter: Option<u32>,
     /// Run-length entries indexed from zero mapping consecutive samples to `sgpd` group descriptions.
+    #[wire(domain = Structure)]
     pub entries: Vec<SampleToGroupEntry>,
 }
 
@@ -334,6 +446,7 @@ impl WireEncode for SampleToGroupBox {
 )]
 #[wire_transient(
     num_groupings,
+    domain = Numeric,
     direct_only,
     syntax = "10.12.2",
     semantics = "10.12.3",
@@ -341,6 +454,7 @@ impl WireEncode for SampleToGroupBox {
 )]
 #[wire_transient(
     sample_group_description_type,
+    values = HierarchyType,
     fourcc,
     direct_only,
     syntax = "10.12.2",
@@ -348,7 +462,8 @@ impl WireEncode for SampleToGroupBox {
     doc = "Transformation or essential grouping type in processing order."
 )]
 pub struct SampleGroupDescriptionEntry {
-    /// Raw sample group description entry bytes whose internal format is defined by the parent box's `grouping_type`.
+    /// The parent grouping_type selects the entry syntax. The esgh hierarchy is decoded into child fields while other descriptions retain the original bytes.
+    #[wire(domain = Contextual)]
     pub payload: Bytes,
 }
 
@@ -381,7 +496,7 @@ impl SampleGroupDescriptionEntry {
             let kind =
                 FourCC::from_be_u32(c.u32_be_indexed(f.sample_group_description_type, index)?);
             has_stsd |= kind == FourCC::STSD;
-            has_cenc |= kind == FourCC(*b"cenc");
+            has_cenc |= kind == FourCC::CENC;
             visit(kind);
         }
         if has_cenc && !has_stsd {
@@ -409,28 +524,34 @@ impl SampleGroupDescriptionEntry {
 #[wire(name = "sgpd", spec = media_standards::ISO_14496_12_2026, syntax = "8.9.3.2", semantics = "8.9.3.3", constraint = "8.9.3.1")]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "Number of sample group description entries in the table."
 )]
 #[wire_transient(
     description_length,
+    domain = Numeric,
     doc = "Byte length of the following entry payload, indexed from zero, present only when version is at least 1 and `default_length` is 0."
 )]
 #[wire_transient(
     entry_payload,
-    doc = "Raw payload bytes for each sample group description entry, indexed from zero."
+    domain = Opaque,
+    doc = "Raw entry bytes for grouping types without a structural reader. Entries of type esgh use the separate hierarchy fields."
 )]
 pub struct SampleGroupDescriptionBox {
     /// Version 1 adds default_length, version 2 adds default_group_description_index, and version 3 marks an essential group. Flags are zero in a track fragment. In a sample table bits 0 and 1 signal static descriptions and static mapping.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Grouping criterion referenced by matching `sbgp` boxes. The hierarchy `esgh` requires version 3.
-    #[wire(fourcc, constraint = "10.12.1")]
+    #[wire(values = GroupingType, fourcc, constraint = "10.12.1")]
     pub grouping_type: FourCC,
     /// Common entry byte length for version 1 and later, or 0 when each entry carries its own `description_length` prefix.
+    #[wire(domain = Numeric)]
     pub default_length: Option<u32>,
     /// Default description for samples with no group mapping, introduced in version 2. Zero means none, track indices start at 1 and fragment-local indices at 0x10001.
-    #[wire(rename = "default_group_description_index")]
+    #[wire(domain = Numeric, rename = "default_group_description_index")]
     pub default_sample_description_index: Option<u32>,
     /// Descriptions in wire order, indexed from zero in the trace. References in sbgp start at 1 for the track and 0x10001 for the fragment.
+    #[wire(domain = Structure)]
     pub entries: Vec<SampleGroupDescriptionEntry>,
 }
 
@@ -806,6 +927,16 @@ mod tests {
                 BitHit::Node(node.id)
             );
         }
+        let criterion = report.tree.find_by_path("grouping_type").unwrap();
+        let transform = report
+            .tree
+            .find_by_path("entries[0].esgh.sample_group_description_type[0]")
+            .unwrap();
+        assert_eq!(criterion.value_info().unwrap().label, "esgh");
+        assert_eq!(transform.value_info().unwrap().label, "stsd");
+        let types = transform.desc.semantics.values.unwrap();
+        assert!(types.lookup(u32::from_be_bytes(*b"esgh").into()).is_none());
+        assert!(types.lookup(u32::from_be_bytes(*b"cenc").into()).is_some());
         for end in 0..HIERARCHY.len() {
             let input = &HIERARCHY[..end];
             let report = SampleGroupDescriptionBox::inspect_slice(input);

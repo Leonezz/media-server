@@ -1,4 +1,4 @@
-use wire_codec::WireSchema;
+use wire_codec::{InspectLabel, WireSchema};
 
 use crate::chunk::{consts::MAX_MESSAGE_LENGTH, errors::ChunkMessageError};
 
@@ -50,6 +50,7 @@ impl TryFrom<u32> for ChunkSize {
 pub struct SetChunkSize {
     /// Maximum chunk payload in bytes, from 1 to 0x7FFFFFFF. The high bit is reserved as zero.
     #[wire(
+        domain = Numeric,
         unit = "bytes",
         note = "Values above 0xFFFFFF are equivalent because a chunk cannot exceed the message length."
     )]
@@ -66,6 +67,7 @@ pub struct SetChunkSize {
 #[wire(name = "rtmp_abort_message", spec = media_standards::ADOBE_RTMP, syntax = "5.4.2")]
 pub struct AbortMessage {
     /// Big-endian 32-bit chunk stream ID whose partially received message the peer must discard.
+    #[wire(domain = Identifier)]
     pub chunk_stream_id: u32,
 }
 
@@ -79,6 +81,7 @@ pub struct AbortMessage {
 #[wire(name = "rtmp_acknowledgement", spec = media_standards::ADOBE_RTMP, syntax = "5.4.3")]
 pub struct Acknowledgement {
     /// Cumulative bytes received by the peer sending the acknowledgement, modulo 2^32.
+    #[wire(domain = Numeric, unit = "bytes")]
     pub sequence_number: u32,
 }
 
@@ -92,6 +95,7 @@ pub struct Acknowledgement {
 #[wire(name = "rtmp_window_ack_size", spec = media_standards::ADOBE_RTMP, syntax = "5.4.4")]
 pub struct WindowAckSize {
     /// Big-endian 32-bit byte interval after which the peer must send an Acknowledgement message.
+    #[wire(domain = Numeric, unit = "bytes")]
     pub size: u32,
 }
 
@@ -126,15 +130,14 @@ impl TryFrom<u8> for ProtocolControlMessageType {
 }
 
 #[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, InspectLabel)]
+#[inspect(table = "rtmp.bandwidth_limit_type", spec = media_standards::ADOBE_RTMP, clause = "5.4.5")]
 pub enum SetPeerBandWidthLimitType {
-    // The peer SHOULD limit its output bandwidth to the indicated window size.
+    /// Apply the announced output window.
     Hard = 0,
-    // The peer SHOULD limit its output bandwidth to the the window indicated in this message
-    // or the limit already in effect, whichever is smaller.
+    /// Use the smaller of the announced window and the current limit.
     Soft = 1,
-    // If the previous Limit Type was Hard,
-    // treat this message as though it was marked Hard, otherwise ignore this message.
+    /// Apply a hard limit if the previous type was Hard, otherwise ignore this update.
     Dynamic = 2,
 }
 
@@ -162,8 +165,10 @@ impl TryFrom<u8> for SetPeerBandWidthLimitType {
 #[wire(name = "rtmp_set_peer_bandwidth", spec = media_standards::ADOBE_RTMP, syntax = "5.4.5")]
 pub struct SetPeerBandwidth {
     /// Big-endian 32-bit output bandwidth window size in bytes requested for the peer.
+    #[wire(domain = Numeric, unit = "bytes")]
     pub size: u32,
     /// 1-byte rule governing how the peer applies size (0 = Hard, 1 = Soft, 2 = Dynamic).
+    #[wire(values = SetPeerBandWidthLimitType)]
     pub limit_type: SetPeerBandWidthLimitType,
 }
 
@@ -190,5 +195,35 @@ impl ProtocolControlMessage {
             Self::WindowAckSize(_) => ProtocolControlMessageType::WindowAckSize,
             Self::SetPeerBandwidth(_) => ProtocolControlMessageType::SetPeerBandwidth,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::{SyntaxValue, ValueStatus, WireDecode, WireInspect};
+
+    #[test]
+    fn limit_type_is_an_assigned_control_code_even_for_dynamic() {
+        for (byte, label) in [(0, "Hard"), (1, "Soft"), (2, "Dynamic")] {
+            let raw = [0, 0, 16, 0, byte];
+            let report = SetPeerBandwidth::inspect_slice(&raw);
+            let packet = report.parsed.unwrap();
+            assert_eq!(packet, SetPeerBandwidth::decode_exact(&raw[..]).unwrap());
+            assert_eq!(packet.size, 4096);
+            let node = report.tree.find_by_path("limit_type").unwrap();
+            assert_eq!(node.span.byte_range(), 4..5);
+            assert_eq!(node.value_info(), packet.limit_type.value_info());
+            let info = node.value_info().unwrap();
+            assert_eq!((info.label, info.status), (label, ValueStatus::Assigned));
+        }
+        let unknown = SetPeerBandwidth::inspect_slice(&[0, 0, 16, 0, 3]);
+        assert!(matches!(
+            unknown.parsed,
+            Err(ChunkMessageError::InvalidBandwidthLimit(3))
+        ));
+        let node = unknown.tree.find_by_path("limit_type").unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(3));
+        assert!(node.value_info().is_none());
     }
 }

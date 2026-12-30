@@ -181,6 +181,11 @@ fn missing_dependencies_are_zero_width_facts_and_do_not_hide_truncation() {
         assert!(unparsed_rbsp_bits > 0);
         assert_coverage(&report.tree, data.len());
         let reason = report.tree.find_by_path("missing_context").unwrap();
+        assert_eq!(
+            reason.desc.semantics.citation_policy,
+            wire_codec::CitationPolicy::Local
+        );
+        assert!(reason.semantics().refs().next().is_none());
         assert_eq!(reason.span.wire_bits(), 0);
         assert_eq!(reason.span.start, BitPos::new(data.len() as u32, 0));
     }

@@ -10,7 +10,18 @@ use crate::{
     seq::Av2ChromaFormat,
 };
 
-const FILTER_CLASSES: [u8; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
+// The decoder and the wire table use the same Decode_Num_Filter_Classes rows.
+macro_rules! filter_classes {
+    ($($code:literal => $count:literal),+ $(,)?) => {
+        const FILTER_CLASSES: [u8; 8] = [$($count),+];
+        wire_codec::value_table! {
+            WienerClassCount, "av2.num_filter_classes_idx", media_standards::AV2, "5.18.7.11",
+            [$( (Exact($code), Assigned, stringify!($count), "Number of luma Wiener filter classes.") ),+]
+        }
+    };
+}
+filter_classes! { 0 => 1, 1 => 2, 2 => 3, 3 => 4, 4 => 6, 5 => 8, 6 => 12, 7 => 16 }
+
 const RESTORATION_TILESIZE_MAX: u32 = 512;
 const WIENER_NS_SHORT_COEFFS: usize = 6;
 const WIENER_NS_CHROMA_COEFFS: usize = 18;
@@ -126,10 +137,13 @@ impl TryFrom<u8> for Av2RestorationType {
 #[wire(name = "av2_wiener_match", spec = media_standards::AV2, syntax = "5.20.10.6", semantics = "6.19.10.6")]
 pub struct Av2WienerMatch {
     /// Select a different group than the predicted one.
+    #[wire(domain = Flag)]
     pub use_alt_group: bool,
     /// Disambiguate the two alternative groups.
+    #[wire(domain = Contextual)]
     pub group_bit: Option<bool>,
     /// Position in the selected group before recentering, absent for a singleton.
+    #[wire(domain = Structure)]
     pub position: Option<Av2Subexp>,
     #[wire(skip)]
     pub match_index: u8,
@@ -187,15 +201,19 @@ impl Av2WienerMatch {
 #[derive(Debug, Default, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_wiener_class", spec = media_standards::AV2, syntax = "5.20.10.6", semantics = "6.19.10.6")]
 #[wire_scope(length, doc = "One subset-selection bit.")]
-#[wire_transient(wiener_ns_length, doc = "Advance to the next Wiener tap subset.")]
+#[wire_transient(wiener_ns_length, domain = Flag, doc = "Advance to the next Wiener tap subset.")]
 pub struct Av2WienerClass {
     /// Use the matched filter without transmitting differences.
+    #[wire(domain = Flag)]
     pub merged_param: bool,
     /// Selected tap subset, omitted on a merge.
+    #[wire(domain = Structure)]
     pub subset: Option<u8>,
     /// Mirror long chroma taps in pairs.
+    #[wire(domain = Flag)]
     pub wiener_ns_uv_sym: bool,
     /// Per-tap subexponential symbols, absent for omitted or mirrored taps.
+    #[wire(domain = Structure)]
     pub coefficients: [Option<Av2Subexp>; WIENER_NS_CHROMA_COEFFS],
 }
 
@@ -253,25 +271,30 @@ impl Av2WienerClass {
 #[wire(name = "av2_restoration_plane", spec = media_standards::AV2, syntax = "5.18.7.11", semantics = "6.17.7.7")]
 #[wire_transient(
     temporal_pred_flag,
+    domain = Flag,
     doc = "Inherit the frame-level Wiener filter bank."
 )]
 #[wire_scope(merge, syntax = "5.20.10.6", doc = "One filter merge decision.")]
 pub struct Av2RestorationPlane {
     /// Index in the sequence-dependent list of tools.
+    #[wire(domain = Contextual)]
     pub tool_index: u8,
     #[wire(skip)]
     pub restoration_type: Av2RestorationType,
     /// Use frame-level non-separable filters.
+    #[wire(domain = Flag)]
     pub frame_filters_on: bool,
     /// Reference list index providing the filter bank.
+    #[wire(domain = Numeric)]
     pub rst_ref_pic_idx: Option<u8>,
     /// Index of the number of luma filter classes.
+    #[wire(values = WienerClassCount)]
     pub num_filter_classes_idx: Option<u8>,
     /// Match indices preceding the per-class differences.
-    #[wire(syntax = "5.20.10.6", semantics = "6.19.10.6")]
+    #[wire(syntax = "5.20.10.6", semantics = "6.19.10.6", domain = Structure)]
     pub matches: Vec<Av2WienerMatch>,
     /// Merges and tap symbols in class order.
-    #[wire(syntax = "5.20.10.6", semantics = "6.19.10.6")]
+    #[wire(syntax = "5.20.10.6", semantics = "6.19.10.6", domain = Structure)]
     pub classes: Vec<Av2WienerClass>,
     #[wire(skip)]
     pub(super) class_count: u8,
@@ -467,18 +490,25 @@ impl Av2RestorationPlane {
 )]
 pub struct Av2Restoration {
     /// Enabled tools and filter storage by plane.
+    #[wire(domain = Structure)]
     pub planes: Vec<Av2RestorationPlane>,
     /// Luma restoration units are half the maximum size.
+    #[wire(domain = Flag)]
     pub lr_luma_use_half_size: Option<bool>,
     /// Luma restoration units use the maximum size.
+    #[wire(domain = Flag)]
     pub lr_luma_use_max_size: Option<bool>,
     /// Luma restoration units use a quarter of the maximum size.
+    #[wire(domain = Flag)]
     pub lr_luma_use_quarter_size: Option<bool>,
     /// Chroma restoration units are half the maximum size.
+    #[wire(domain = Flag)]
     pub lr_chroma_use_half_size: Option<bool>,
     /// Chroma restoration units use the maximum size.
+    #[wire(domain = Flag)]
     pub lr_chroma_use_max_size: Option<bool>,
     /// Chroma restoration units use a quarter of the maximum size.
+    #[wire(domain = Flag)]
     pub lr_chroma_use_quarter_size: Option<bool>,
 }
 

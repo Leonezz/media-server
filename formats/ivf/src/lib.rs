@@ -47,6 +47,43 @@ pub struct IvfTimeBase {
     pub denominator: NonZeroU32,
 }
 
+// libvpx specifies the field layout and takes the FourCC from its caller.
+// These are interoperable encoder tags, not a closed libvpx registry. In
+// particular AV02 is the tag used by SVT-AV2 0.1. Unknown bytes round-trip.
+struct IvfFourCc;
+
+impl wire_codec::InspectValues for IvfFourCc {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use wire_codec::{ValueInfo, ValueKey, ValueStatus, ValueTable};
+
+        const fn codec(
+            code: &'static str,
+            label: &'static str,
+            summary: &'static str,
+        ) -> ValueInfo {
+            ValueInfo {
+                key: ValueKey::Text(code),
+                label,
+                summary: Some(summary),
+                status: ValueStatus::Assigned,
+                refs: &[],
+            }
+        }
+
+        static TABLE: ValueTable = ValueTable::new(
+            "ivf.fourcc",
+            &[],
+            &[
+                codec("AV01", "AV1", "AV1 video in IVF records."),
+                codec("AV02", "AV2", "AV2 video as written by SVT-AV2."),
+                codec("VP80", "VP8", "VP8 video in IVF records."),
+                codec("VP90", "VP9", "VP9 video in IVF records."),
+            ],
+        );
+        &TABLE
+    };
+}
+
 /// Little-endian IVF file header (32-byte standard prefix plus optional extension bytes).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -55,38 +92,44 @@ pub struct IvfTimeBase {
 )]
 #[wire_transient(
     signature,
+    domain = Fixed,
     doc = "4-byte ASCII magic signature identifying an IVF file.",
     note = "Must be the four ASCII bytes DKIF."
 )]
 #[wire_transient(
     header_size,
+    domain = Numeric,
     unit = "bytes",
     doc = "16-bit little-endian total header byte length including any extension bytes.",
     note = "Must be at least 32 bytes; standard libvpx headers are 32 bytes."
 )]
 pub struct IvfHeader {
-    /// 16-bit little-endian IVF format version (conventionally 0).
-    #[wire(note = "Reference encoders write 0.")]
+    /// 16-bit little-endian version, fixed at zero in the libvpx file header.
+    #[wire(domain = Fixed, note = "Reference encoders write 0.")]
     pub version: u16,
     /// 4-byte ASCII codec FourCC identifying the elementary video stream (for example VP80, VP90, or AV01).
+    #[wire(values = IvfFourCc)]
     pub fourcc: [u8; 4],
     /// 16-bit little-endian coded video frame width.
-    #[wire(unit = "px")]
+    #[wire(domain = Numeric, unit = "px")]
     pub width: u16,
     /// 16-bit little-endian coded video frame height.
-    #[wire(unit = "px")]
+    #[wire(domain = Numeric, unit = "px")]
     pub height: u16,
-    /// 32-bit little-endian timebase denominator (ticks per second / frame-rate numerator).
-    #[wire(note = "Must be nonzero to form a valid time base for timestamp conversion.")]
+    /// 32-bit timebase denominator. One tick lasts timebase_numerator / timebase_denominator seconds.
+    #[wire(domain = Numeric, note = "Must be nonzero to form a valid time base for timestamp conversion.")]
     pub timebase_denominator: u32,
-    /// 32-bit little-endian timebase numerator (tick duration numerator / frame-rate denominator).
-    #[wire(note = "Must be nonzero to form a valid time base for timestamp conversion.")]
+    /// 32-bit numerator of the duration of one timestamp tick in seconds.
+    #[wire(domain = Numeric, note = "Must be nonzero to form a valid time base for timestamp conversion.")]
     pub timebase_numerator: u32,
     /// 32-bit little-endian declared number of frames in the file (may be 0 when unknown).
+    #[wire(domain = Numeric)]
     pub frame_count: u32,
     /// 32-bit little-endian unused header field, conventionally zero.
+    #[wire(domain = Reserved)]
     pub reserved: u32,
     /// Optional trailing header bytes beyond the 32-byte base header when header_size exceeds 32.
+    #[wire(domain = Opaque)]
     pub extension: Bytes,
 }
 
@@ -198,10 +241,10 @@ impl WireEncode for IvfHeader {
 )]
 pub struct IvfFrameHeader {
     /// 32-bit little-endian byte length of the compressed frame payload following this 12-byte header.
-    #[wire(unit = "bytes")]
+    #[wire(quantity = PayloadBytes, unit = "bytes")]
     pub frame_size: u32,
     /// 64-bit little-endian presentation timestamp measured in file-header timebase ticks.
-    #[wire(unit = "ticks")]
+    #[wire(domain = Numeric, unit = "ticks")]
     pub timestamp: u64,
 }
 
@@ -233,6 +276,7 @@ pub struct IvfFrame {
     #[wire(skip)]
     pub timestamp: u64,
     /// Raw compressed video bitstream payload of length frame_size immediately following the 12-byte frame header.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -321,7 +365,25 @@ mod tests {
         coverage(&header.tree, HEADER.len());
         let ext = header.tree.find_by_path("extension").unwrap();
         assert_eq!(ext.span.byte_range(), 32..34);
+        assert!(ext.is_opaque());
+        assert!(!header.tree.find_by_path("reserved").unwrap().is_opaque());
         assert_eq!(parsed.extension, &HEADER[ext.span.byte_range()]);
+
+        // The reference writer fixes version zero. A different version still
+        // round-trips through the raw header without acquiring a code label.
+        let mut other = HEADER.to_vec();
+        other[4..6].copy_from_slice(&1u16.to_le_bytes());
+        let report = IvfHeader::inspect_slice(&other);
+        assert_eq!(
+            report.parsed.unwrap().encode_to_bytes().unwrap().as_ref(),
+            other
+        );
+        let version = report.tree.find_by_path("version").unwrap();
+        assert_eq!(
+            version.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Fixed)
+        );
+        assert!(version.value_info().is_none());
 
         let report = IvfFrame::inspect_slice(FRAME);
         let frame = report.parsed.unwrap();
@@ -330,9 +392,20 @@ mod tests {
         assert_eq!(frame, IvfFrame::decode_exact(FRAME).unwrap());
         assert_eq!(frame.encode_to_bytes().unwrap(), FRAME);
         coverage(&report.tree, FRAME.len());
+        let size = report.tree.find_by_path("frame_size").unwrap();
+        assert_eq!(
+            size.desc.semantics.quantity,
+            Some(wire_codec::FieldQuantity::PayloadBytes)
+        );
         let ticks = report.tree.find_by_path("timestamp").unwrap();
         assert_eq!(ticks.value, SyntaxValue::UInt(frame.timestamp));
+        assert_eq!(
+            ticks.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Numeric)
+        );
+        assert!(ticks.desc.semantics.quantity.is_none());
         assert_eq!(ticks.span.byte_range(), 4..12);
+        assert!(report.tree.find_by_path("payload").unwrap().is_opaque());
     }
 
     fn split_at(input: &[u8], split: usize) -> VecDeque<u8> {
@@ -429,6 +502,40 @@ mod tests {
             IvfFrame::inspect_slice(&concatenated).parsed,
             Err(WireCodecError::TrailingBytes(15))
         ));
+    }
+
+    #[test]
+    fn fourcc_uses_complete_original_bytes_and_leaves_other_tags_unassigned() {
+        use wire_codec::{ValueDomain, ValueKey};
+
+        for (tag, label) in [
+            (*b"AV01", Some("AV1")),
+            (*b"AV02", Some("AV2")),
+            (*b"VP80", Some("VP8")),
+            (*b"VP90", Some("VP9")),
+            (*b"vp90", None),
+            (*b"VP91", None),
+            ([0xff, b'P', b'9', b'0'], None),
+        ] {
+            let mut input = HEADER.to_vec();
+            input[8..12].copy_from_slice(&tag);
+            let report = IvfHeader::inspect_slice(&input);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(parsed.fourcc, tag);
+            assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), input);
+            let node = report.tree.find_by_path("fourcc").unwrap();
+            assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Code));
+            assert_eq!(node.value_info().map(|row| row.label), label);
+            if let Some(row) = node.value_info() {
+                assert!(matches!(row.key, ValueKey::Text(text) if text.as_bytes() == tag));
+            }
+        }
+        let short = IvfHeader::inspect_slice(&HEADER[..11]);
+        assert!(short.parsed.is_err());
+        let tag = short.tree.find_by_path("fourcc").unwrap();
+        assert_eq!(tag.status, NodeStatus::Truncated);
+        assert!(tag.value_info().is_none());
+        assert!(!tag.is_opaque());
     }
 
     #[test]

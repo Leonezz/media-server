@@ -34,6 +34,20 @@ const SYNC_MARKER_BITS: u32 = 11;
 const SYNC_EXTENSION_TYPE: u16 = 0x2b7;
 const PS_SYNC_EXTENSION_TYPE: u16 = 0x548;
 
+wire_codec::value_table! {
+    ExtensionIdentifier, "aac.sync_extension_type", media_standards::ISO_14496_3_2019, "1.6.5",
+    [
+        (Exact(SYNC_EXTENSION_TYPE as u64), Assigned, "Extension configuration", "An extension audio object type follows."),
+    ]
+}
+
+wire_codec::value_table! {
+    PsExtensionIdentifier, "aac.sbr.sync_extension_type", media_standards::ISO_14496_3_2019, "1.6.6",
+    [
+        (Exact(PS_SYNC_EXTENSION_TYPE as u64), Assigned, "Parametric stereo", "The parametric stereo presence flag follows."),
+    ]
+}
+
 /// Hierarchical signalling requires an extension rate before the inner object type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HierarchicalExtension {
@@ -79,10 +93,12 @@ impl HierarchicalExtension {
 )]
 #[wire_transient(
     mpeg_extension,
-    doc = "1-bit extension flag from MPEG_1_2_SpecificConfig() for Layer-1/2/3 object types."
+    domain = Flag,
+    doc = "Set when the MPEG-1/2 Audio layer configuration signals an extension."
 )]
 #[wire_transient(
     als_fill_bits,
+    domain = Reserved,
     semantics = "1.6.3.15",
     doc = "5-bit fillBits field preceding ALSSpecificConfig() for Audio Lossless Coding (AOT 36)."
 )]
@@ -104,13 +120,14 @@ pub struct AudioSpecificConfig {
     #[wire(syntax = "Table 1.20", semantics = "1.6.3.1", values = AudioObjectType)]
     pub audio_object_type: AudioObjectType,
     /// Core sampling frequency. The explicit 24-bit field is present only after index 0xF.
-    #[wire(unit = "Hz", semantics = "1.6.3.3")]
+    #[wire(domain = Numeric, unit = "Hz", semantics = "1.6.3.3")]
     pub sampling_frequency: SamplingFrequency,
     /// 4-bit predefined channel layout index (1..=7, 11..=14), or 0 when channels are signalled in specific_config.
-    #[wire(semantics = "1.6.3.5", table = "Table 1.23")]
+    #[wire(values = ChannelConfiguration, semantics = "1.6.3.5", table = "Table 1.23")]
     pub channel_configuration: u8, // 4 bits
     /// Hierarchical SBR/PS output rate. The explicit 24-bit field follows extension index 0xF.
     #[wire(
+        domain = Numeric,
         rename = "extension_sampling_frequency",
         unit = "Hz",
         semantics = "1.6.3.9",
@@ -118,15 +135,17 @@ pub struct AudioSpecificConfig {
     )]
     pub hierarchical_extension: Option<HierarchicalExtension>,
     /// 4-bit channel configuration override when the inner object type after explicit SBR/PS is ER BSAC (AOT 22).
-    #[wire(semantics = "1.6.3.16")]
+    #[wire(values = ChannelConfiguration, semantics = "1.6.3.16")]
     pub extension_channel_configuration: Option<u8>, // 4 bits
     /// Object-type-specific decoder configuration payload selected by audio_object_type.
+    #[wire(domain = Structure)]
     pub specific_config: SpecificConfig,
     /// Error protection configuration present for error-resilient audio object types.
-    #[wire(semantics = "1.6.3.6")]
+    #[wire(domain = Structure, semantics = "1.6.3.6")]
     pub ep_config: Option<EpConfig>,
-    /// 11-bit syncExtensionType marker for explicit backward-compatible extension signalling.
+    /// Eleven-bit extension identifier. Only 0x2B7 introduces an extension audio object type.
     #[wire(
+        values = ExtensionIdentifier,
         hex,
         semantics = "1.6.3.11",
         clause = "1.6.5",
@@ -136,22 +155,65 @@ pub struct AudioSpecificConfig {
     #[wire(skip)]
     pub sync_extension_audio_object_type: Option<AudioObjectType>,
     /// Explicit backward-compatible SBR (and optional PS) extension block for extensionAudioObjectType == 5.
-    #[wire(rename = "sync_extension_5", clause = "1.6.5")]
+    #[wire(domain = Structure, rename = "sync_extension_5", clause = "1.6.5")]
     pub sync_extension_audio_object_type5: Option<SyncExtensionAudioObjectType5>,
     /// Explicit backward-compatible SBR and channel extension block for extensionAudioObjectType == 22 (ER BSAC).
-    #[wire(rename = "sync_extension_22", clause = "1.6.5")]
+    #[wire(domain = Structure, rename = "sync_extension_22", clause = "1.6.5")]
     pub sync_extension_audio_object_type22: Option<SyncExtensionAudioObjectType22>,
 }
 
-/// MPEG-4 Audio channelConfiguration is an index, not the channel count.
-/// Zero needs a program configuration or an object-specific declaration.
-pub(crate) const fn indexed_channels(index: u8) -> Option<u8> {
-    match index {
-        1..=6 => Some(index),
-        7 | 12 | 14 => Some(8),
-        11 => Some(7),
-        13 => Some(24),
-        _ => None,
+// The three-bit ADTS field shares only the first seven assigned layouts.
+// Keep the wire labels and the channel counts used by both readers together.
+macro_rules! channel_configurations {
+    (
+        common { $($code:literal => $count:literal, $label:literal, $summary:literal;)+ }
+        asc_only { $($ext:literal => $extra_count:literal, $extra_label:literal, $extra_summary:literal;)+ }
+    ) => {
+        /// An index selects a speaker layout. Zero requires an object-specific configuration.
+        pub(crate) const fn indexed_channels(index: u8) -> Option<u8> {
+            match index {
+                $($code => Some($count),)+
+                $($ext => Some($extra_count),)+
+                _ => None,
+            }
+        }
+
+        wire_codec::value_table! {
+            ChannelConfiguration, "aac.channel_configuration", media_standards::ISO_14496_3_2019, "Table 1.23",
+            [
+                (Exact(0), Assigned, "SpecificConfig", "The audio object type's configuration supplies the layout."),
+                $((Exact($code), Assigned, $label, $summary),)+
+                (Range(8, 10), Reserved, "Reserved", "Reserved MPEG-4 Audio channel configurations."),
+                $((Exact($ext), Assigned, $extra_label, $extra_summary),)+
+                (Exact(15), Reserved, "Reserved", "Reserved MPEG-4 Audio channel configuration."),
+            ]
+        }
+
+        wire_codec::value_table! {
+            pub(crate) AdtsChannelConfiguration, "aac.adts.channel_configuration", media_standards::ISO_14496_3_2019, "Table 1.23",
+            [
+                (Exact(0), Assigned, "No header layout", "The header leaves the layout unspecified. A program configuration element can supply it."),
+                $((Exact($code), Assigned, $label, $summary),)+
+            ]
+        }
+    };
+}
+
+channel_configurations! {
+    common {
+        1 => 1, "Mono", "Front center.";
+        2 => 2, "Stereo", "Front left and right.";
+        3 => 3, "3.0", "Front center and a front stereo pair.";
+        4 => 4, "4.0", "Three front channels and rear center.";
+        5 => 5, "5.0", "Three front channels and two surrounds.";
+        6 => 6, "5.1", "Three front channels, two surrounds and LFE.";
+        7 => 8, "7.1 Front", "Five front channels, two surrounds and LFE.";
+    }
+    asc_only {
+        11 => 7, "6.1", "Three front channels, two surrounds, rear center and LFE.";
+        12 => 8, "7.1 Back", "Three front channels, two surrounds, two rear surrounds and LFE.";
+        13 => 24, "22.2", "Ten middle, nine upper and three lower channels plus two LFE channels.";
+        14 => 8, "7.1 Top", "Three front channels, two surrounds, LFE and two front height channels.";
     }
 }
 
@@ -422,6 +484,16 @@ pub enum SpecificConfig {
     Reserved,
 }
 
+wire_codec::value_table! {
+    ErrorProtectionMode, "aac.ep_config", media_standards::ISO_14496_3_2019, "Table 1.24",
+    [
+        (Exact(0), Assigned, "Grouped", "One access unit groups all error sensitivity instances of the frame."),
+        (Exact(1), Assigned, "Separate", "Each error sensitivity instance is carried in a separate access unit."),
+        (Exact(2), Assigned, "Application mapping", "Use the error protection decoder with application-defined protection classes."),
+        (Exact(3), Assigned, "Signalled mapping", "Use the error protection decoder with the mapping indicated by directMapping."),
+    ]
+}
+
 struct DirectMapping;
 
 static DIRECT_MAPPING: ValueTable = ValueTable::new(
@@ -462,13 +534,14 @@ pub struct EpConfig {
     /// 2-bit error protection configuration selector.
     #[wire(
         rename = "ep_config_val",
+        values = ErrorProtectionMode,
         semantics = "1.6.3.6",
         table = "Table 1.24",
         note = "Codes 0 and 1 group or separate the frame's error sensitivity instances. Codes 2 and 3 carry ErrorProtectionSpecificConfig()."
     )]
     pub ep_config: u8, // 2 bits
     /// Protection classes, interleaving and frame concatenation for epConfig 2 and 3.
-    #[wire(syntax = "1.8.2.1", semantics = "1.8.3.1")]
+    #[wire(domain = Structure, syntax = "1.8.2.1", semantics = "1.8.3.1")]
     pub error_protection_specific_config: Option<ErrorProtectionSpecificConfig>,
     /// 1-bit directMapping flag present when ep_config equals 3.
     #[wire(
@@ -514,6 +587,7 @@ impl EpConfig {
 )]
 #[wire_transient(
     sbr_present_flag,
+    domain = Flag,
     semantics = "1.6.3.12",
     doc = "1-bit flag indicating that SBR tool data is present in the stream."
 )]
@@ -525,17 +599,18 @@ impl EpConfig {
 )]
 pub struct SyncExtensionAudioObjectType5 {
     /// SBR output rate when present. The explicit 24-bit field follows extension index 0xF.
-    #[wire(unit = "Hz", semantics = "1.6.3.9")]
+    #[wire(domain = Numeric, unit = "Hz", semantics = "1.6.3.9")]
     pub extension_sampling_frequency: Option<SamplingFrequency>,
-    /// Optional 11-bit nested syncExtensionType following SBR extension fields.
+    /// Nested extension identifier. Only 0x548 introduces the parametric stereo presence flag.
     #[wire(
+        values = PsExtensionIdentifier,
         hex,
         clause = "1.6.6",
         note = "0x548 introduces explicit backward-compatible Parametric Stereo signalling."
     )]
     pub sync_extension_type: Option<u16>, // 11 bits
     /// 1-bit flag indicating that Parametric Stereo data is present when nested syncExtensionType is 0x548.
-    #[wire(semantics = "1.6.3.14", clause = "1.6.6")]
+    #[wire(domain = Flag, semantics = "1.6.3.14", clause = "1.6.6")]
     pub ps_present_flag: Option<bool>, // 1 bit
 }
 
@@ -548,6 +623,7 @@ pub struct SyncExtensionAudioObjectType5 {
 )]
 #[wire_transient(
     sbr_present_flag,
+    domain = Flag,
     semantics = "1.6.3.12",
     doc = "1-bit flag indicating that SBR tool data is present in the stream."
 )]
@@ -559,10 +635,10 @@ pub struct SyncExtensionAudioObjectType5 {
 )]
 pub struct SyncExtensionAudioObjectType22 {
     /// SBR output rate when present. The explicit 24-bit field follows extension index 0xF.
-    #[wire(unit = "Hz", semantics = "1.6.3.9")]
+    #[wire(domain = Numeric, unit = "Hz", semantics = "1.6.3.9")]
     pub extension_sampling_frequency: Option<SamplingFrequency>,
     /// 4-bit extended channel configuration for ER BSAC.
-    #[wire(semantics = "1.6.3.16")]
+    #[wire(values = ChannelConfiguration, semantics = "1.6.3.16")]
     pub extension_channel_configuration: u8, // 4 bits
 }
 

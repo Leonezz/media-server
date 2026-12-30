@@ -27,20 +27,21 @@ pub use byte_reader::{ByteReader, QUIC_VARINT_MAX, quic_varint_len, vi64_len};
 pub use byte_writer::ByteWriter;
 pub use errors::{TextFieldError, WireCodecError, WireCodecResult};
 pub use inspect::semantics::{
-    CitationPolicy, DocumentKind, FieldQuantity, InspectValues, NodeSemantics, Publisher,
-    RefOrigin, RefRole, Semantics, Spec, SpecRef, ValueDomain, ValueInfo, ValueKey, ValueStatus,
-    ValueTable,
+    CitationPolicy, ContextualField, DocumentKind, FieldQuantity, InspectValues, NodeSemantics,
+    Publisher, RefOrigin, RefRole, Semantics, Spec, SpecRef, ValueDomain, ValueInfo, ValueKey,
+    ValueStatus, ValueTable,
 };
 pub use inspect::{
     ArithmeticTrace, BitCoding, BitCursor, BitHit, BitInspect, BitInspectWith, BitOrder, BitPos,
-    BitReadCursor, BitSpan, ByteCursor, ComputedSpec, Coverage, DEFAULT_TABLE_INLINE_LIMIT,
-    DelimitedFields, DisplayHint, FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError,
-    InspectBitReader, InspectByteReader, InspectFocus, InspectLabel, InspectOptions, InspectReport,
-    InspectTextReader, LengthBound, LengthPrefix, NodeId, NodeStatus, PayloadProgress, PendingNode,
-    PlainTextReader, RbspBitCursor, RbspByteCursor, ScopeSpec, ScopeTarget, StructSchema,
-    SymbolScope, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
-    TableSelection, TableWindow, TextCursor, TextInspect, TextInspectWith, WireInspect,
-    WireInspectWith, decode_rbsp, inspect_rbsp, inspect_rbsp_prefix, subslice_byte_range,
+    BitReadCursor, BitSpan, ByteCursor, ComputedSpec, Coverage, CoverageMap,
+    DEFAULT_TABLE_INLINE_LIMIT, DelimitedFields, DisplayHint, FieldDescriptor, FieldRole,
+    FieldSpec, Graft, GraftError, InspectBitReader, InspectByteReader, InspectFocus, InspectLabel,
+    InspectOptions, InspectReport, InspectTextReader, LengthBound, LengthPrefix, NodeId,
+    NodeStatus, PayloadProgress, PendingNode, PlainTextReader, RbspBitCursor, RbspByteCursor,
+    ScopeSpec, ScopeTarget, StructSchema, SymbolScope, SyntaxAttachment, SyntaxDiagnostic,
+    SyntaxNode, SyntaxTree, SyntaxValue, TableSelection, TableWindow, TextCursor, TextInspect,
+    TextInspectWith, WireInspect, WireInspectWith, decode_rbsp, inspect_rbsp, inspect_rbsp_prefix,
+    subslice_byte_range,
 };
 pub use nalu::NaluPackaging;
 pub use traits::{

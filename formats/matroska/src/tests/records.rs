@@ -115,6 +115,72 @@ fn track_fields_have_nested_locations_and_private_bytes_stay_in_the_parent() {
 }
 
 #[test]
+fn registered_track_values_retain_unknown_codes_and_reclaimed_spellings() {
+    use wire_codec::ValueStatus;
+
+    let header = Record::inspect_bytes_with(Bytes::from_static(DOC), SizeLimit::default());
+    let doc_type = header.tree.find_by_path("doc_type").unwrap();
+    assert_eq!(doc_type.value_info().unwrap().label, "WebM");
+    assert_eq!(doc_type.value_info().unwrap().status, ValueStatus::Reserved);
+    assert!(header.parsed.is_ok());
+
+    let fields = b"\xd7\x81\x01\x73\xc5\x81\x02\x83\x81\x01\x86\x85V_VP9";
+    let video = element(
+        &[0xe0],
+        b"\xb0\x81\x10\xba\x81\x09\x53\xc0\x81\x01\x55\xb0\x84\x55\xb9\x81\x03",
+    );
+    let raw = element(&[0xae], &[fields.as_slice(), &video].concat());
+    let report = Record::inspect_bytes_with(Bytes::from(raw), SizeLimit::default());
+    assert!(report.parsed.is_ok());
+    for (field, label) in [
+        ("track_type", "Video"),
+        ("codec_id", "VP9"),
+        ("alpha_mode", "Present"),
+        ("range", "Derived"),
+    ] {
+        let node = report.tree.find_by_path(field).unwrap();
+        assert_eq!(node.value_info().unwrap().label, label);
+    }
+    let ranges = Colour::F.range.descriptor().semantics.values.unwrap();
+    assert_eq!(ranges.lookup(0).unwrap().status, ValueStatus::Unspecified);
+    assert!(ranges.lookup(4).is_none());
+    let codecs = Track::F.codec_id.descriptor().semantics.values.unwrap();
+    assert_eq!(
+        codecs.lookup_text("S_ASS").unwrap().status,
+        ValueStatus::Deprecated
+    );
+    assert_eq!(
+        codecs.lookup_text("S_TEXT/ASS").unwrap().status,
+        ValueStatus::Assigned
+    );
+    assert_eq!(
+        codecs.lookup_text(VVC_CODEC_ID).unwrap().label,
+        "VVC / H.266"
+    );
+    assert!(codecs.lookup_text("v_vp9").is_none());
+
+    let other = element(
+        &[0xae],
+        b"\xd7\x81\x01\x73\xc5\x81\x02\x83\x81\x77\x86\x85X_FOO",
+    );
+    let report = Record::inspect_bytes_with(Bytes::from(other), SizeLimit::default());
+    let Value::Track(t) = report.parsed.unwrap().value else {
+        panic!()
+    };
+    assert_eq!((t.track_type, t.codec_id.as_str()), (0x77, "X_FOO"));
+    for field in ["track_type", "codec_id"] {
+        assert!(
+            report
+                .tree
+                .find_by_path(field)
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn colour_uses_only_the_codes_listed_in_the_matroska_tables() {
     let body = b"\xd7\x81\x05\x73\xc5\x81\x07\x83\x81\x01\x86\x85V_VP9";
     let mut video = b"\xb0\x82\x02\xd0\xba\x82\x01\xe0".to_vec();
@@ -523,6 +589,27 @@ fn transformations_check_nested_duplicates_and_late_discriminators() {
     let encoding = |body: &[u8]| element(&[0x62, 0x40], body);
     let late =
         encoding(b"\x50\x35\x8b\x47\xe7\x84\x47\xe8\x81\x02\x47\xe1\x81\x05\x50\x33\x81\x01");
+    let report = Record::inspect_bytes_with(Bytes::from(track(&late)), SizeLimit::default());
+    assert!(report.parsed.is_ok());
+    for (field, label) in [
+        ("content_encoding_type", "Encryption"),
+        ("content_enc_algo", "Aes"),
+        ("aes_settings_cipher_mode", "Cbc"),
+    ] {
+        let node = report.tree.find_by_path(field).unwrap();
+        assert_eq!(node.value_info().unwrap().label, label);
+        assert!(
+            node.desc
+                .semantics
+                .values
+                .unwrap()
+                .lookup(u64::MAX)
+                .is_none()
+        );
+    }
+    assert_eq!(EncodingType::from(2), EncodingType::Other(2));
+    assert_eq!(CipherMode::from(3), CipherMode::Other(3));
+    assert!(wire_codec::InspectLabel::value_info(&CompressionAlgorithm::Other(4)).is_none());
     let Value::Track(t) = check(&track(&late)).value else {
         panic!()
     };

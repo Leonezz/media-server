@@ -3,6 +3,22 @@ use wire_codec::WireSchema;
 
 use super::{Leaf, Result, TileError, cdf::Model, state::Reader};
 
+wire_codec::value_table! {
+    PartitionType, "av1.partition", media_standards::AV1, "6.10.4",
+    [
+        (Exact(0), Assigned, "PARTITION_NONE", "Code one square block."),
+        (Exact(1), Assigned, "PARTITION_HORZ", "Split into top and bottom halves."),
+        (Exact(2), Assigned, "PARTITION_VERT", "Split into left and right halves."),
+        (Exact(3), Assigned, "PARTITION_SPLIT", "Partition four square children recursively."),
+        (Exact(4), Assigned, "PARTITION_HORZ_A", "Split only the top half into two squares."),
+        (Exact(5), Assigned, "PARTITION_HORZ_B", "Split only the bottom half into two squares."),
+        (Exact(6), Assigned, "PARTITION_VERT_A", "Split only the left half into two squares."),
+        (Exact(7), Assigned, "PARTITION_VERT_B", "Split only the right half into two squares."),
+        (Exact(8), Assigned, "PARTITION_HORZ_4", "Split into four equal rows."),
+        (Exact(9), Assigned, "PARTITION_VERT_4", "Split into four equal columns."),
+    ]
+}
+
 #[derive(WireSchema)]
 #[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_scope(
@@ -15,14 +31,17 @@ use super::{Leaf, Result, TileError, cdf::Model, state::Reader};
 )]
 #[wire_transient(
     partition,
+    values = PartitionType,
     doc = "Adaptive symbol selecting the interior block partition (0 = none, 1 = horz, 2 = vert, 3 = split, 4-7 = T-splits, 8-9 = 4-way horz/vert, depending on block size)."
 )]
 #[wire_transient(
     split_or_horz,
+    domain = Flag,
     doc = "Non-adaptive binary arithmetic flag at the bottom frame boundary (derived from the partition CDF without updating it). False selects horizontal split and true selects quad-split."
 )]
 #[wire_transient(
     split_or_vert,
+    domain = Flag,
     doc = "Non-adaptive binary arithmetic flag at the right frame boundary (derived from the partition CDF without updating it). False selects vertical split and true selects quad-split."
 )]
 struct Partition;

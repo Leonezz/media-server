@@ -357,13 +357,15 @@ impl WireInspectWith<Pending<'_>> for DecodedPcm<Ac3Frame> {
     fn decode_wire_with<C: ByteCursor>(c: &mut C, ctx: Pending<'_>) -> Result<Self, Ac3Error> {
         let f = Syntax::F;
         let mut pending = ctx;
-        let (frame, samples) = Ac3Frame::read_with(c, |body, header| {
+        let (frame, samples) = Ac3Frame::read_with(c, |body, header, observed_acmod| {
             let body_len = header.frame_size() - 8;
             let available = body.remaining();
             let mut tail = [0; 2];
             body.peek_tail(&mut tail);
             body.msb_bits(f.bits, available, |b| {
-                let bsi = b.scope(Ac3Frame::F.bsi, |b| BitStreamInfo::read(b, header.bsid))?;
+                let bsi = b.scope(Ac3Frame::F.bsi, |b| {
+                    BitStreamInfo::read(b, header.bsid, observed_acmod)
+                })?;
                 let config = header.config(&bsi)?;
                 let samples = pending.read_blocks(
                     b,

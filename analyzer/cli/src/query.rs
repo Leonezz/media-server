@@ -2,7 +2,7 @@
 //! a reconstructed picture and a display event are independent identities.
 use analyzer_core::{
     AnalysisSession, FieldRegistry, FieldValue, FilterExpr, FrameId, FrameKind, MediaFrame,
-    TrackKind,
+    RtpNegotiationId, TrackKind,
     presentation::{ActionKind, DisplayRelease},
     schema::{SyntaxLookup, lookup_syntax},
 };
@@ -21,7 +21,8 @@ use analyzer_inputs::ingest::elementary::{
 };
 use analyzer_inputs::ingest::mp4::Mp4Av2Plane;
 use analyzer_inputs::{
-    DecoderParameters, Movie, MovieInventory, ParameterPhase, ingest::mp4::Mp4Duration,
+    DecoderParameters, Movie, MovieInventory, ParameterDeclaration, ParameterPhase,
+    RtpParameterDelivery, ingest::mp4::Mp4Duration,
 };
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -91,6 +92,15 @@ pub struct Query {
     /// Filter issues by diagnostic code.
     #[arg(long)]
     pub code: Option<String>,
+    /// Look up live queue decisions by driver input sequence, including undelivered inputs.
+    #[arg(long, value_name = "SEQ")]
+    pub queue_frame_seq: Option<u64>,
+    /// Select RTP configuration and receive events from one observed negotiation.
+    #[arg(long, value_name = "ID", conflicts_with = "queue_frame_seq")]
+    pub negotiation: Option<u64>,
+    /// Select one receiver in that negotiation. Zero is a valid track key.
+    #[arg(long, value_name = "KEY", requires = "negotiation")]
+    pub track_key: Option<u64>,
     /// Select consumers of this declaration record (query framing or parameters).
     #[arg(long, value_name = "RECORD")]
     pub declared_by: Option<u32>,
@@ -197,6 +207,16 @@ impl Query {
         if self.entity != Entity::Issues && self.code.is_some() {
             return Err(ProbeError::Usage("--code applies to query issues"));
         }
+        if self.entity != Entity::Transport && self.queue_frame_seq.is_some() {
+            return Err(ProbeError::Usage(
+                "--queue-frame-seq applies to query transport",
+            ));
+        }
+        if self.entity != Entity::Transport && self.negotiation.is_some() {
+            return Err(ProbeError::Usage(
+                "--negotiation applies to query transport",
+            ));
+        }
         if !matches!(self.entity, Entity::Framing | Entity::Parameters)
             && self.declared_by.is_some()
         {
@@ -250,6 +270,7 @@ impl Query {
 impl Plan<'_> {
     pub fn execute(&self, session: Option<&AnalysisSession>) -> Result<Report, ProbeError> {
         let q = self.query;
+        let mut records = RecordEvidence::default();
         let data = if q.entity == Entity::Fields {
             q.page
                 .collect(FieldRegistry::builtin().descriptors().into_iter().map(|d| {
@@ -301,13 +322,22 @@ impl Plan<'_> {
                     ));
                 }
             }
-            self.rows(s)?
+            self.rows(s, &mut records)?
         };
         let mut selection = json!(q.selection);
         selection["entity"] = json!(q.entity);
         selection["select"] = json!(q.select);
         selection["cursor"] = q.page.cursor.into();
         selection["limit"] = q.page.limit.into();
+        if let Some(seq) = q.queue_frame_seq {
+            selection["queue_frame_seq"] = seq.into();
+        }
+        if let Some(negotiation) = q.negotiation {
+            selection["negotiation"] = negotiation.into();
+            if let Some(track) = q.track_key {
+                selection["track_key"] = track.into();
+            }
+        }
         if let Some(record) = q.declared_by {
             selection["declared_by"] = record.into();
         }
@@ -321,9 +351,19 @@ impl Plan<'_> {
             selection["same_source_as"] = record.into();
         }
         let mut report = Report::new("query", session, selection, data);
+        if records.rows != 0 {
+            report.coverage["rtp_parameter_records"] = json!({
+                "scope":"page", "rows":records.rows, "incomplete":records.incomplete,
+            });
+            if records.incomplete != 0 {
+                report.partial(json!({"code":"parameter_evidence_incomplete","scope":"page","rows":records.incomplete}));
+            }
+        }
         if matches!(
             q.entity,
-            Entity::Framing
+            Entity::Transport
+                | Entity::Signaling
+                | Entity::Framing
                 | Entity::Durations
                 | Entity::Parameters
                 | Entity::ParameterChanges
@@ -366,7 +406,11 @@ impl Plan<'_> {
         Ok(report)
     }
 
-    fn rows(&self, s: &AnalysisSession) -> Result<Value, ProbeError> {
+    fn rows(
+        &self,
+        s: &AnalysisSession,
+        evidence: &mut RecordEvidence,
+    ) -> Result<Value, ProbeError> {
         let q = self.query;
         let filter = &q.selection;
         let page = &q.page;
@@ -377,8 +421,10 @@ impl Plan<'_> {
             Entity::Fields => unreachable!("no session required"),
             Entity::Tracks => page.collect(s.tracks.iter()
                 .filter(|t| filter.track.is_none_or(|id| t.id.0 == id)).map(|t| track_row(s,t,true))),
-            Entity::Records => page.collect(records().filter(|f| self.predicate.as_ref().is_none_or(|p| p.matches(f,s)))
-                .map(|f| record_row(s,f,&q.select))),
+            Entity::Records => page.collect_with(
+                records().filter(|f| self.predicate.as_ref().is_none_or(|p| p.matches(f,s))),
+                |f| record_row(s,f,&q.select,evidence),
+            ),
             Entity::Timing => page.collect(records().map(|f| timing(s,f))),
             Entity::Durations => duration_rows(s, q)?,
             Entity::Framing => {
@@ -414,30 +460,18 @@ impl Plan<'_> {
                     "arrival_us":s.has_packet_arrivals.then_some(p.arrival_us),
                     "range":p.byte_range, "records":p.all_frame_ids().collect::<Vec<_>>(),
                     "target":p.inspect_target}))),
-            Entity::Transport => page.collect(s.transport.iter().map(|t| {
-                let mut row = json!({
-                    "transport":t.id, "protocol":t.protocol,"direction":t.direction,
-                    "timestamp_us":t.timestamp_us,"wire_len":t.wire_len(),"unavailable":t.no_bytes_reason(),
-                });
-                if let Some(evidence) = s.queries().rtp_evidence(t.id) {
-                    row["rtp"] = json!(evidence);
-                    if let Some(packet) = evidence.packet_id.and_then(|id| s.packet(id)) {
-                        row["records"] = json!(packet.all_frame_ids().collect::<Vec<_>>());
-                    }
-                }
-                if let Some(event) = s.queries().delivery_evidence(t.id) {
-                    row["delivery"] = json!(event);
-                }
-                if let Some(decision) = s.queries().live_queue_decision(t.id) {
-                    row["live_queue"] = json!(decision);
-                }
-                row
-            })),
+            Entity::Transport => transport_rows(s, q),
             Entity::Signaling => page.collect(s.signaling.iter()
-                .filter(|e| !filter.constrained() || e.frame_id.is_some_and(accept)).map(|e| json!({
-                    "signaling":e.id,"protocol":e.protocol,"direction":e.direction,
-                    "timestamp_us":e.timestamp_us,"record":e.frame_id, "unavailable":e.no_bytes_reason(),
-                }))),
+                .filter(|e| !filter.constrained() || e.frame_id.is_some_and(accept)).map(|e| {
+                    let mut row = json!({
+                        "signaling":e.id,"protocol":e.protocol,"direction":e.direction,
+                        "timestamp_us":e.timestamp_us,"record":e.frame_id, "unavailable":e.no_bytes_reason(),
+                    });
+                    if let Some(id) = s.queries().rtp_negotiation(e.id) {
+                        row["rtp_negotiation"] = json!(id);
+                    }
+                    row
+                })),
             Entity::Units => page.collect(records().flat_map(|f| f.sub_units.iter().enumerate().filter_map(move |(i,id)| {
                 let unit = s.sub_unit(*id)?;
                 let ranges = s.unit_ranges(unit);
@@ -471,6 +505,15 @@ impl Plan<'_> {
             Entity::ParameterChanges => page.collect(records().flat_map(|f| {
                 s.parameter_changes(f.id).iter().map(move |change| {
                     let mut row = json!({"record": f.id, "track": f.track_id, "change": change});
+                    if let Some(record) = s.rtp_parameter_record(f.id) {
+                        row["rtp_parameter_source"] = json!(record.change_source(change));
+                        if let Some(commit) = change.rtp_commit.and_then(|i| record.changes.get(i as usize)) {
+                            row["rtp_commit"] = json!({
+                                "version": commit.version, "sample_ordinal": commit.sample_ordinal,
+                                "config_ordinal": commit.config_ordinal,
+                            });
+                        }
+                    }
                     if change.phase == ParameterPhase::Description {
                         add_description(&mut row, s, f.id, change.ordinal as usize);
                     }
@@ -489,6 +532,10 @@ impl Plan<'_> {
                 let mut updates = updates.peekable();
                 let raw = f.kind == FrameKind::Config && updates.peek().is_none();
                 updates.chain(raw.then(|| json!({"record":f.id,"track":f.track_id,"unit_ids":f.sub_units})))
+                    .map(move |mut row| {
+                        add_rtp_record(&mut row, s, f.id);
+                        row
+                    })
             })),
             Entity::Annotations | Entity::TextDescriptions | Entity::ProcessingOrders | Entity::NeuralFilters | Entity::FaceVideo | Entity::PictureHashes | Entity::SignedContent => {
                 let index = assemblies(s);
@@ -658,6 +705,66 @@ fn av2_point_source(
             "record":s.sub_unit(binding.source).map(|u| u.frame_id),
         });
     }
+}
+
+fn transport_rows(session: &AnalysisSession, query: &Query) -> Value {
+    let index = session.queries();
+    let row = |event: &analyzer_core::TransportEvent| {
+        let mut row = json!({
+            "transport":event.id, "protocol":event.protocol, "direction":event.direction,
+            "timestamp_us":event.timestamp_us,"wire_len":event.wire_len(),"unavailable":event.no_bytes_reason(),
+        });
+        let binding = |negotiation, track_key| {
+            json!({
+                "configuration": index.rtp_configuration(negotiation, track_key),
+                "remote_sdp": index.rtp_remote_sdp(negotiation),
+            })
+        };
+        if let Some(track) = index.rtp_track_config(event.id) {
+            row["rtp_track"] = json!(track);
+            row["rtp_binding"] = binding(track.negotiation, track.track_key);
+        }
+        if let Some(evidence) = index.rtp_evidence(event.id) {
+            row["rtp"] = json!(evidence);
+            // An absent negotiation carries no claim about a track, even
+            // if a neighboring packet happens to have the same SSRC or PT.
+            row["rtp_binding"] = evidence
+                .negotiation
+                .map_or(Value::Null, |id| binding(id, evidence.track_key));
+            if let Some(packet) = evidence.packet_id.and_then(|id| session.packet(id)) {
+                row["records"] = json!(packet.all_frame_ids().collect::<Vec<_>>());
+            }
+        }
+        if let Some(receipt) = index.delivery_evidence(event.id) {
+            row["delivery"] = json!(receipt);
+        }
+        if let Some(decision) = index.live_queue_decision(event.id) {
+            row["live_queue"] = json!(decision);
+            if let Some(seq) = query.queue_frame_seq
+                && let Some((_, role)) = decision
+                    .related_frames_with_roles()
+                    .find(|&(id, _)| id == seq)
+            {
+                row["queue_role"] = json!(role);
+            }
+        }
+        row
+    };
+    let selected = if let Some(seq) = query.queue_frame_seq {
+        // Driver frame sequences can have no FrameId or several after replay.
+        index.live_queue_events(seq)
+    } else if let Some(id) = query.negotiation {
+        index.rtp_track_events(RtpNegotiationId(id), query.track_key)
+    } else {
+        return query.page.collect(session.transport.iter().map(row));
+    };
+    query.page.collect(
+        selected
+            .into_iter()
+            .flatten()
+            .filter_map(|&event| session.transport_event(event))
+            .map(row),
+    )
 }
 
 /// A synthetic configuration has no contiguous payload. Its original
@@ -1724,6 +1831,53 @@ fn auxiliary_fields(row: &mut Value, role: analyzer_core::presentation::Auxiliar
     }
 }
 
+fn add_declaration_source(
+    row: &mut Value,
+    session: &AnalysisSession,
+    declaration: ParameterDeclaration,
+) {
+    add_description(row, session, declaration.frame, declaration.ordinal);
+    if let Some(source) = session.rtp_parameter_source(declaration) {
+        row["rtp_parameter_source"] = json!(source);
+    }
+}
+
+// The producer's record includes retained parameters that did not install
+// new owners. Keep this list once per record, independent of the number of
+// slice consumers. Individual decisions are paged by parameter-changes.
+fn add_rtp_record(
+    row: &mut Value,
+    session: &AnalysisSession,
+    frame: FrameId,
+) -> Option<RtpParameterDelivery> {
+    let delivery = session.rtp_parameter_delivery(frame)?;
+    let mut evidence = if let Some(record) = session.rtp_parameter_record(frame) {
+        let mut fields = json!(record.kind);
+        fields["table"] = record.table.into();
+        fields["epoch"] = record.epoch.into();
+        fields["revision"] = record.revision.into();
+        fields["binding"] = record.binding.into();
+        fields["commits"] = json!(record.commits);
+        fields["selected_after"] = json!(record.selected_after);
+        fields["retained_changes"] = record.changes.len().into();
+        fields["clipped"] = record.clipped().into();
+        fields["omitted"] = record.omitted.into();
+        fields["parameters"] = Value::Array(
+            record
+                .parameters
+                .iter()
+                .map(|(ordinal, source)| json!({"ordinal":ordinal,"source":source}))
+                .collect(),
+        );
+        fields
+    } else {
+        json!({})
+    };
+    evidence["delivery"] = json!(delivery);
+    row["rtp_parameter_record"] = evidence;
+    Some(delivery)
+}
+
 fn parameter_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeError> {
     let coverage = session.parameter_coverage();
     let filter = &q.selection;
@@ -1749,12 +1903,7 @@ fn parameter_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeEr
                                 "declaration":declaration, "record":frame.id,
                                 "track":frame.track_id, "unit_id":unit,
                             });
-                            add_description(
-                                &mut row,
-                                session,
-                                declaration.frame,
-                                declaration.ordinal,
-                            );
+                            add_declaration_source(&mut row, session, declaration);
                             row
                         })
                     })
@@ -1778,7 +1927,7 @@ fn parameter_rows(session: &AnalysisSession, q: &Query) -> Result<Value, ProbeEr
                             "record":f.id, "track":f.track_id, "declaration":declaration,
                             "users":coverage.is_complete().then_some(count),
                         });
-                        add_description(&mut row, session, declaration.frame, declaration.ordinal);
+                        add_declaration_source(&mut row, session, declaration);
                         if !coverage.is_complete() {
                             row["known_users"] = count.into();
                         }
@@ -1840,7 +1989,18 @@ pub fn timing(s: &AnalysisSession, f: &MediaFrame) -> Value {
             "elapsed_ticks":t.elapsed_ticks.to_string(),"numerator":t.numerator,"denominator":t.denominator}))})
 }
 
-fn record_row(s: &AnalysisSession, f: &MediaFrame, select: &[String]) -> Value {
+#[derive(Default)]
+struct RecordEvidence {
+    rows: usize,
+    incomplete: usize,
+}
+
+fn record_row(
+    s: &AnalysisSession,
+    f: &MediaFrame,
+    select: &[String],
+    evidence: &mut RecordEvidence,
+) -> Value {
     if select.is_empty() {
         let mut row = json!({"record":f.id,"track":f.track_id,"type":f.kind.filter_name(),"codec":codec_name(&f.codec),
             "pts_us":Clock::Pts.read(s,f),"dts_us":Clock::Dts.read(s,f),
@@ -1849,6 +2009,12 @@ fn record_row(s: &AnalysisSession, f: &MediaFrame, select: &[String]) -> Value {
         crate::output::visual_fields(&mut row, s, f.id);
         if let Some(events) = s.queries().delivery_events(f.id) {
             row["delivery_events"] = json!(events.iter().collect::<Vec<_>>());
+        }
+        if let Some(delivery) = add_rtp_record(&mut row, s, f.id) {
+            evidence.rows += 1;
+            if !delivery.has_complete_evidence(|original| s.rtp_parameter_delivery(original)) {
+                evidence.incomplete += 1;
+            }
         }
         return row;
     }

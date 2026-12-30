@@ -160,11 +160,22 @@ fn rotate(v: &mut [f32], step: usize, c: f32, s: f32) {
     }
 }
 
+// The first entry is unused because code zero bypasses rotation.
+decoder_table! {
+    Spread, "opus.celt.spread", "Table 59", SPREAD_FACTOR: [usize; 4],
+    [
+        (0, 0, "Disable spreading and leave the normalized vector unrotated.", "None"),
+        (1, 15, "Rotation factor for light spreading."),
+        (2, 10, "Rotation factor for normal spreading."),
+        (3, 5, "Rotation factor for aggressive spreading."),
+    ]
+}
+
 pub(super) fn spread(v: &mut [f32], blocks: usize, pulses: usize, spread: u8) {
     if spread == 0 || 2 * pulses >= v.len() {
         return;
     }
-    let factor = [0, 15, 10, 5][spread as usize];
+    let factor = SPREAD_FACTOR[spread as usize];
     let ratio = v.len() as f32 / (v.len() + factor * pulses) as f32;
     let (s, c) = (FRAC_PI_4 * ratio * ratio).sin_cos();
     let len = v.len() / blocks;

@@ -42,10 +42,11 @@ impl From<bool> for Av2Tier {
 #[wire(name = "av2_codec_string", spec = media_standards::AV2_ISOBMFF_20261221, syntax = "6", semantics = "3.2.2.4")]
 #[wire_transient(
     separator,
+    domain = Fixed,
     doc = "Period separating the FourCC from the parameter digits."
 )]
-#[wire_transient(version, rename = "VERSION", doc = "Only version zero is defined.")]
-#[wire_transient(unused, doc = "One ignored hexadecimal digit, written as zero.")]
+#[wire_transient(version, domain = Fixed, rename = "VERSION", doc = "Only version zero is defined.")]
+#[wire_transient(unused, domain = Reserved, doc = "One ignored hexadecimal digit, written as zero.")]
 pub struct Av2CodecString {
     /// Out-of-band av02 or in-band au02 sample entry.
     #[wire(values = Av2SampleEntryKind)]

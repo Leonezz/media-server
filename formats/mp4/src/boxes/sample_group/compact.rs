@@ -71,8 +71,10 @@ impl CompactGroupWidth {
 #[wire(name = "csgp_pattern", spec = media_standards::ISO_14496_12_2026, syntax = "8.9.5.2", semantics = "8.9.5.3")]
 pub struct CompactGroupPattern {
     /// Number of consecutive indices in the second table forming one cycle.
+    #[wire(domain = Numeric)]
     pub pattern_length: u32,
     /// Number of successive samples using this pattern.
+    #[wire(domain = Numeric)]
     pub sample_count: u32,
 }
 
@@ -101,8 +103,10 @@ impl CompactGroupPattern {
 #[wire(name = "csgp_index", spec = media_standards::ISO_14496_12_2026, syntax = "8.9.5.2", semantics = "8.9.5.3")]
 pub struct CompactGroupIndex {
     /// True for a description in this track fragment.
+    #[wire(domain = Flag)]
     pub fragment_local: bool,
     /// One-based group description, or zero for explicit non-membership.
+    #[wire(domain = Identifier)]
     pub sample_group_description_index: u32,
 }
 
@@ -118,31 +122,39 @@ pub struct CompactGroupIndex {
     tables,
     doc = "Pattern descriptors followed by all packed indices in cycle order."
 )]
-#[wire_transient(version, doc = "Fixed compact mapping version zero.")]
-#[wire_transient(reserved, doc = "Sixteen reserved flag bits, required to be zero.")]
+#[wire_transient(version, domain = Fixed, doc = "Fixed compact mapping version zero.")]
+#[wire_transient(reserved, domain = Reserved, doc = "Sixteen reserved flag bits, required to be zero.")]
 #[wire_transient(
     grouping_type_parameter_present,
+    domain = Flag,
     doc = "Whether a grouping subtype follows the grouping type."
 )]
-#[wire_transient(pattern_count, doc = "Number of compact pattern descriptors.")]
-#[wire_transient(padding, doc = "Zero bits completing the last packed byte.")]
+#[wire_transient(pattern_count, domain = Numeric, doc = "Number of compact pattern descriptors.")]
+#[wire_transient(padding, domain = Reserved, doc = "Zero bits completing the last packed byte.")]
 pub struct CompactSampleToGroupBox {
     /// Whether every index starts with a fragment-local selector bit.
+    #[wire(domain = Flag)]
     pub index_msb_indicates_fragment_local_description: bool,
     /// Width code for the length of one pattern cycle.
+    #[wire(values = CompactGroupWidth)]
     pub pattern_size_code: CompactGroupWidth,
     /// Width code for the number of mapped samples.
+    #[wire(values = CompactGroupWidth)]
     pub count_size_code: CompactGroupWidth,
     /// Width code for a packed description index including any selector bit.
+    #[wire(values = CompactGroupWidth)]
     pub index_size_code: CompactGroupWidth,
     /// Grouping criterion linking this mapping to its description table.
-    #[wire(fourcc)]
+    #[wire(values = super::GroupingType, fourcc)]
     pub grouping_type: FourCC,
     /// Optional subtype of the grouping criterion.
+    #[wire(domain = Contextual)]
     pub grouping_type_parameter: Option<u32>,
     /// Ordered descriptors of successive runs of samples.
+    #[wire(domain = Structure)]
     pub patterns: Vec<CompactGroupPattern>,
     /// Concatenated cycles. Repeated samples do not duplicate these values.
+    #[wire(domain = Structure)]
     pub indices: Vec<CompactGroupIndex>,
 }
 

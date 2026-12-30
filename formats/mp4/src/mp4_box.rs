@@ -32,6 +32,7 @@ use crate::{
 )]
 #[wire_transient(
     unknown_payload,
+    domain = Opaque,
     doc = "Unparsed payload bytes of an unrecognized top-level box type."
 )]
 pub enum Mp4Box {

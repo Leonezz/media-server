@@ -9,52 +9,64 @@ use wire_codec::{WireCodecError, WireCodecResult, WireSchema};
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="nn_post_filter_activation",spec=media_standards::H274_V4,syntax="8.28.2.1",semantics="8.28.2.2",
 reference(spec=media_standards::H266_V4,clause="Annex D.12.11",role=semantics))]
-#[wire_transient(nnpfa_cancel_flag, doc = "Cancel persistence for this target ID.")]
+#[wire_transient(nnpfa_cancel_flag, domain = Flag, doc = "Cancel persistence for this target ID.")]
 pub struct VvcNeuralFilterActivation {
     /// CLVS-local NNPFC identifier, including the identifier being cancelled.
+    #[wire(domain = Identifier)]
     pub nnpfa_target_id: u32,
     /// None indicates cancellation.
+    #[wire(domain = Structure)]
     pub activation: Option<VvcNeuralActivation>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="activation",spec=media_standards::H274_V4,syntax="8.28.2.1",semantics="8.28.2.2")]
-#[wire_transient(nnpfa_num_output_entries, doc = "Number of explicit output flags.")]
+#[wire_transient(nnpfa_num_output_entries, domain = Numeric, doc = "Number of explicit output flags.")]
 #[wire_scope(
     outputs,
     doc = "Flags for input pictures present in the output tensor."
 )]
 pub struct VvcNeuralActivation {
     /// Remain enabled in output order until the next activation, cancellation or CLVS.
+    #[wire(domain = Flag)]
     pub nnpfa_persistence_flag: bool,
     /// Target the base rather than the last preceding update.
+    #[wire(domain = Flag)]
     pub nnpfa_target_base_flag: bool,
     /// Input pictures from an earlier CLVS are excluded.
+    #[wire(domain = Flag)]
     pub nnpfa_no_prev_clvs_flag: bool,
     /// Restrict interpolation at the end of this CLVS.
+    #[wire(domain = Flag)]
     pub nnpfa_no_foll_clvs_flag: Option<bool>,
     /// Explicit entries only. Unsignalled flags default to true for valid indices.
+    #[wire(domain = Flag)]
     pub nnpfa_output_flag: Box<[bool]>,
     /// Present only if there are extension bits before the last marker.
+    #[wire(domain = Structure)]
     pub extension: Option<VvcNeuralActivationExtension>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="activation_extension",spec=media_standards::H274_V4,syntax="8.28.2.1",semantics="8.28.2.2")]
-#[wire_transient(nnpfa_prompt_update_flag, doc = "Replace the text prompt.")]
+#[wire_transient(nnpfa_prompt_update_flag, domain = Flag, doc = "Replace the text prompt.")]
 #[wire_transient(
     nnpfa_alignment_zero_bit,
+    domain = Reserved,
     doc = "Zero alignment before the update string."
 )]
 #[wire_scope(alignment, doc = "Alignment to an octet boundary.")]
-#[wire_transient(nnpfa_seed_update_flag, doc = "Replace the random seed.")]
-#[wire_transient(nnpfa_input_pic_shift_flag, doc = "An input-picture shift follows.")]
+#[wire_transient(nnpfa_seed_update_flag, domain = Flag, doc = "Replace the random seed.")]
+#[wire_transient(nnpfa_input_pic_shift_flag, domain = Flag, doc = "An input-picture shift follows.")]
 pub struct VvcNeuralActivationExtension {
     /// Replacement prompt, validated through its terminating zero.
+    #[wire(domain = Text)]
     pub nnpfa_prompt: Option<VvcNeuralText>,
     /// Replacement seed.
+    #[wire(domain = Numeric)]
     pub nnpfa_seed: Option<u16>,
     /// In a PON container only. Actual shift is this value plus one.
+    #[wire(domain = Numeric)]
     pub nnpfa_num_input_pic_shift_minus1: Option<u8>,
 }
 

@@ -143,6 +143,8 @@ pub struct LiveProtocol {
     pub schemes: &'static [&'static str],
     pub format: InputFormat,
     pub strip_transport: bool,
+    /// Supports recoverable playback in addition to ordered capture.
+    pub live_delivery: bool,
     pub request_keyframe: bool,
 }
 impl LiveProtocol {

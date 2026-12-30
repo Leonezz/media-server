@@ -1,7 +1,8 @@
 //! Shared reason phrases (§8.5) and REQUEST_ERROR detail KVPs (§9.4.2).
 use bytes::{Bytes, BytesMut};
 use wire_codec::{
-    ByteCursor, ByteWriter, FieldSpec, InspectLabel, WireEncode, WireInspect, WireSchema,
+    ByteCursor, ByteWriter, FieldSpec, InspectLabel, InspectValues, WireEncode, WireInspect,
+    WireSchema,
 };
 
 use crate::{
@@ -10,7 +11,7 @@ use crate::{
     transport::{
         error_codes::RequestErrorCode,
         kvp::{
-            RawKeyValuePair, RawParamValue, decode_key_value_pairs, decode_value,
+            GREASE_START, RawKeyValuePair, RawParamValue, decode_key_value_pairs, decode_value,
             encode_single_stream_kvps,
         },
         messages::{
@@ -60,21 +61,25 @@ pub(super) fn read_reason<C: ByteCursor>(
 #[wire(name = "moqt_redirect", spec = media_standards::MOQT_23, syntax = "9.4.2.1")]
 #[wire_transient(
     connect_uri_len,
+    domain = Numeric,
     doc = "Byte length of the redirect URI. Zero reuses the current URI.",
     unit = "bytes"
 )]
 #[wire_transient(
     track_name_len,
+    domain = Numeric,
     doc = "Byte length of the redirect track name, zero for a namespace redirect.",
     unit = "bytes"
 )]
 pub struct Redirect {
     /// Empty means reuse the current session URI.
+    #[wire(domain = Text)]
     pub connect_uri: String,
     /// Replacement namespace or namespace prefix for the redirected request.
-    #[wire(syntax = "8.7")]
+    #[wire(domain = Structure, syntax = "8.7")]
     pub namespace: TrackNamespace,
     /// Empty, and only empty, for a namespace-scoped redirect.
+    #[wire(domain = Identifier)]
     pub track_name: Bytes,
 }
 
@@ -157,6 +162,19 @@ pub enum ErrorDetail {
     Ignored(RawKeyValuePair),
 }
 
+wire_codec::value_table! {
+    ErrorDetailType, "moqt.23.error_detail", media_standards::MOQT_23, "16.11",
+    [
+        (Exact(ErrorDetail::REDIRECT), Assigned, "REDIRECT", "Alternative location for a redirected request."),
+        (Exact(ErrorDetail::UNSUPPORTED_PROPERTY), Assigned, "UNSUPPORTED_PROPERTY", "Property type causing an unsupported extension error."),
+        (Exact(GREASE_START), Reserved, "Reserved", "First reserved grease identifier."),
+    ]
+}
+
+impl InspectValues for ErrorDetail {
+    const TABLE: &'static wire_codec::ValueTable = ErrorDetailType::TABLE;
+}
+
 impl std::fmt::Debug for ErrorDetail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -216,6 +234,7 @@ impl ErrorDetail {
 #[wire(name = "request_error", spec = media_standards::MOQT_23, syntax = "9.4.1")]
 #[wire_transient(
     reason_len,
+    domain = Numeric,
     doc = "Number of UTF-8 bytes in the following reason phrase.",
     unit = "bytes",
     syntax = "8.5"
@@ -225,13 +244,13 @@ pub struct RequestErrorMessage {
     #[wire(values = RequestErrorCode, syntax = "12.3")]
     pub error_code: RequestErrorCode,
     /// Encoded as milliseconds plus one. Zero on the wire discourages retry.
-    #[wire(name = "retry_interval", unit = "ms")]
+    #[wire(domain = Numeric, name = "retry_interval", unit = "ms")]
     pub retry_interval_ms: Option<u64>,
     /// UTF-8 text explaining the rejection to a human reader.
-    #[wire(name = "reason", syntax = "8.5")]
+    #[wire(domain = Text, name = "reason", syntax = "8.5")]
     pub reason_phrase: String,
     /// Additional error information permitted for this code, in key order.
-    #[wire(syntax = "9.4.2")]
+    #[wire(domain = Structure, syntax = "9.4.2")]
     pub details: Vec<ErrorDetail>,
 }
 
@@ -336,9 +355,12 @@ impl RequestErrorMessage {
         let retry_interval_ms = c.vi64(f.retry_interval_ms)?.checked_sub(1);
         let reason_phrase = read_reason(c, f.reason_len, f.reason_phrase)?;
         let details = c.scope(f.details, |c| {
-            decode_key_value_pairs(c, "request_error.details", |c, key, len| {
-                ErrorDetail::decode(c, error_code, key, len)
-            })
+            decode_key_value_pairs(
+                c,
+                "request_error.details",
+                RawKeyValuePair::F.error_detail_key,
+                |c, key, len| ErrorDetail::decode(c, error_code, key, len),
+            )
         })?;
         let msg = Self {
             error_code,

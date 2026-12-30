@@ -158,11 +158,52 @@ mod tables;
 pub(super) use tables::Models;
 use tables::{LPS_RANGE, NEXT_LPS};
 
+// The trace records the suffix after the enabling bin, not the complete
+// SaoTypeIdx (1 or 2). The same suffix applies to luma and chroma.
+wire_codec::value_table! {
+    SaoTypeSuffix, "hevc.sao_type_suffix", media_standards::H265_V11, "9.3.3",
+    [
+        (Exact(0), Assigned, "Band offset", "The enabled component uses sample bands (SaoTypeIdx 1)."),
+        (Exact(1), Assigned, "Edge offset", "The enabled component uses edge classification (SaoTypeIdx 2)."),
+    ]
+}
+
+wire_codec::value_table! {
+    SaoEdgeClass, "hevc.sao_eo_class", media_standards::H265_V11, "Table 7-9",
+    [
+        (Exact(0), Assigned, "0 degrees", "Compare the left and right neighbours."),
+        (Exact(1), Assigned, "90 degrees", "Compare the neighbours above and below."),
+        (Exact(2), Assigned, "135 degrees", "Compare the upper-left and lower-right neighbours."),
+        (Exact(3), Assigned, "45 degrees", "Compare the upper-right and lower-left neighbours."),
+    ]
+}
+
+wire_codec::value_table! {
+    AmpSplitSuffix, "hevc.part_mode_suffix", media_standards::H265_V11, "Table 9-45",
+    [
+        (Exact(0), Assigned, "1:3", "The top or left prediction block occupies one quarter of the coding unit."),
+        (Exact(1), Assigned, "3:1", "The top or left prediction block occupies three quarters of the coding unit."),
+    ]
+}
+
+// In Table 9-46 the leading one selects explicit prediction. Table 8-2
+// assigns these two-bit choices before substitution and 4:2:2 adjustment.
+wire_codec::value_table! {
+    IntraChromaSuffix, "hevc.intra_chroma_pred_mode_suffix", media_standards::H265_V11, "Table 8-2",
+    [
+        (Exact(0), Assigned, "Planar", "Select planar prediction, or mode 34 if the luma mode is planar."),
+        (Exact(1), Assigned, "Vertical", "Select vertical prediction, or mode 34 if the luma mode is vertical."),
+        (Exact(2), Assigned, "Horizontal", "Select horizontal prediction, or mode 34 if the luma mode is horizontal."),
+        (Exact(3), Assigned, "DC", "Select DC prediction, or mode 34 if the luma mode is DC."),
+    ]
+}
+
 #[derive(WireSchema)]
 #[wire(spec = media_standards::H265_V11, syntax = "7.3.8", semantics = "9.3")]
 #[wire(name = "slice_segment_data")]
 #[wire_transient(
     substream,
+    domain = Structure,
     doc = "Byte-aligned entropy-coded partition for a tile or wavefront row, bounded by slice entry-point offsets."
 )]
 #[wire_scope(
@@ -213,63 +254,73 @@ use tables::{LPS_RANGE, NEXT_LPS};
 )]
 #[wire_transient(
     palette_predictor_run,
+    domain = Contextual,
     syntax = "7.3.8.13",
     semantics = "7.4.9.13",
-    doc = "Selects the next predictor entry to reuse, with a code of one ending predictor reuse."
+    doc = "Exp-Golomb bins of the predictor run. The complete code 0 reuses the next entry, 1 stops reuse and n > 1 skips n − 1 entries before reuse."
 )]
 #[wire_transient(
     num_signalled_palette_entries,
+    domain = Contextual,
     syntax = "7.3.8.13",
     semantics = "7.4.9.13",
-    doc = "Number of explicitly transmitted entries appended after the reused entries."
+    doc = "Exp-Golomb prefix bins and suffix bits giving the number of entries appended after predictor reuse."
 )]
 #[wire_transient(
     new_palette_entries,
+    domain = Numeric,
     syntax = "7.3.8.13",
     semantics = "7.4.9.13",
     doc = "Sample value for one component of a newly transmitted palette entry."
 )]
 #[wire_transient(
     palette_escape_val_present_flag,
+    domain = Flag,
     syntax = "7.3.8.13",
     semantics = "7.4.9.13",
     doc = "Enables a special palette index for samples represented by escape values."
 )]
 #[wire_transient(
     num_palette_indices_minus1,
+    domain = Contextual,
     syntax = "7.3.8.13",
     semantics = "7.4.9.13",
-    doc = "Number of explicitly coded palette indices minus one."
+    doc = "Bins of the explicit index count minus one. The palette size and escape flag determine the Rice parameter."
 )]
 #[wire_transient(
     palette_idx_idc,
+    domain = Contextual,
     syntax = "7.3.8.13",
     semantics = "7.4.9.13",
-    doc = "Index code used to derive a palette or escape index after excluding any predicted index."
+    doc = "Truncated-binary bins selecting a palette or escape index, excluding the predicted index when applicable."
 )]
 #[wire_transient(
     copy_above_indices_for_final_run_flag,
+    domain = Flag,
     syntax = "7.3.8.13",
     semantics = "7.4.9.13",
     doc = "Selects copying from the preceding line for the final run instead of using an explicit index."
 )]
 #[wire_transient(
     palette_run_prefix,
+    domain = Contextual,
     syntax = "7.3.8.13",
     semantics = "7.4.9.13",
-    doc = "Prefix determining the range of the coded palette run length."
+    doc = "Bypass continuation of the run-length prefix after five context-coded ones. A zero terminates the prefix."
 )]
 #[wire_transient(
     palette_run_suffix,
+    domain = Contextual,
     syntax = "7.3.8.13",
     semantics = "7.4.9.13",
-    doc = "Additional bits refining the run length selected by the prefix."
+    doc = "Truncated-binary suffix bits refining the length range selected by the prefix and remaining run capacity."
 )]
 #[wire_transient(
     palette_escape_val,
+    domain = Contextual,
     syntax = "7.3.8.13",
     semantics = "7.4.9.13",
-    doc = "Value or quantized level of a component sample represented by the escape index."
+    doc = "Raw component sample in transquant bypass mode, otherwise Exp-Golomb bins of the quantized escape level."
 )]
 #[wire_scope(
     coding_unit,
@@ -317,147 +368,185 @@ use tables::{LPS_RANGE, NEXT_LPS};
 )]
 #[wire_transient(
     ivl_offset,
+    domain = Numeric,
     doc = "Initial nine-bit CABAC arithmetic offset at the start of a substream or after PCM. Values must be below 510."
 )]
 #[wire_transient(
     alignment_bit_equal_to_zero,
+    domain = Reserved,
     doc = "Zero padding bit after end_of_subset_one_bit aligning an entropy substream to the next byte boundary."
 )]
 #[wire_transient(
     pcm_alignment_zero_bit,
+    domain = Reserved,
     doc = "Zero padding bit after pcm_flag aligning the bitstream to a byte boundary before raw PCM samples."
 )]
 #[wire_transient(
     rbsp_alignment_zero_bit,
+    domain = Reserved,
     doc = "Zero padding bit after slice-segment CABAC termination aligning the slice RBSP to a byte boundary."
 )]
 #[wire_transient(
     cabac_zero_word,
+    domain = Reserved,
     doc = "Optional trailing 16-bit zero word (0x0000) appended after slice RBSP byte alignment."
 )]
 #[wire_transient(
     pcm_sample_luma,
+    domain = Numeric,
     doc = "Uncompressed luma sample coded as raw bits using the SPS PCM luma bit depth."
 )]
 #[wire_transient(
     pcm_sample_chroma,
+    domain = Numeric,
     doc = "Uncompressed Cb or Cr chroma sample coded as raw bits using the SPS PCM chroma bit depth."
 )]
 #[wire_transient(
     end_of_slice_segment_flag,
+    domain = Flag,
     doc = "Terminate-mode CABAC bin after each CTU. 1 terminates the slice segment and 0 continues decoding."
 )]
 #[wire_transient(
     end_of_subset_one_bit,
+    domain = Fixed,
     doc = "CABAC termination bin set to one at the end of a tile or wavefront row substream."
 )]
 #[wire_transient(
     pcm_flag,
+    domain = Flag,
     doc = "Terminate-mode CABAC bin for eligible 2Nx2N intra CUs. 1 selects raw PCM samples followed by a CABAC restart."
 )]
 #[wire_transient(
     sao_merge_up_flag,
+    domain = Flag,
     doc = "Context-coded bin (sharing sao_merge_left_flag context). 1 copies SAO parameters from the above CTU."
 )]
 #[wire_transient(
     sao_type_idx_chroma,
+    domain = Flag,
     doc = "Context-coded first bin of shared Cb/Cr SAO type (sharing sao_type_idx_luma context). 0 disables chroma SAO, 1 enables it."
 )]
 #[wire_transient(
     sao_type_suffix,
+    values = SaoTypeSuffix,
+    table = "Table 7-8",
     doc = "Bypass-coded second bin of an active luma or chroma SAO type. 0 selects band offset, 1 selects edge offset."
 )]
 #[wire_transient(
     sao_offset_abs,
-    doc = "Bypass-coded truncated-unary magnitude of one of four SAO offsets, bounded by (1 << (min(bit_depth, 10) - 5)) - 1 before scaling."
+    domain = Contextual,
+    doc = "Unary bin of the SAO offset magnitude. Count ones up to the bit-depth limit before applying the PPS scale."
 )]
 #[wire_transient(
     sao_offset_sign,
+    domain = Flag,
     doc = "Bypass-coded sign bit for a nonzero SAO band offset. 0 is positive and 1 is negative."
 )]
 #[wire_transient(
     sao_band_position,
+    domain = Numeric,
     doc = "5-bit bypass-coded starting band index (0..31) for the four consecutive bands in SAO band offset mode."
 )]
 #[wire_transient(
     sao_eo_class_luma,
+    values = SaoEdgeClass,
     doc = "2-bit bypass-coded edge orientation for luma SAO edge offset (0 = 0 deg, 1 = 90 deg, 2 = 135 deg, 3 = 45 deg)."
 )]
 #[wire_transient(
     sao_eo_class_chroma,
+    values = SaoEdgeClass,
     doc = "2-bit bypass-coded edge orientation shared by Cb and Cr in SAO edge offset (0 = 0 deg, 1 = 90 deg, 2 = 135 deg, 3 = 45 deg)."
 )]
 #[wire_transient(
     part_mode_suffix,
+    values = AmpSplitSuffix,
     doc = "Bypass-coded AMP partition bin for non-minimum inter CUs. 0 selects 1/4:3/4 (2NxnU/nLx2N) and 1 selects 3/4:1/4 (2NxnD/nRx2N)."
 )]
 #[wire_transient(
     mpm_idx,
-    doc = "Bypass-coded truncated-unary index (0..2) selecting from the three most probable intra luma modes when prev_intra_luma_pred_flag is 1."
+    domain = Contextual,
+    doc = "Unary bin selecting a luma candidate from the neighbour-derived list. The number of leading ones gives the index (0 to 2)."
 )]
 #[wire_transient(
     rem_intra_luma_pred_mode,
+    domain = Numeric,
     doc = "5-bit bypass-coded index (0..31) selecting among the 32 intra luma modes outside the MPM list when prev_intra_luma_pred_flag is 0."
 )]
 #[wire_transient(
     intra_chroma_pred_mode_suffix,
-    doc = "2-bit bypass-coded explicit intra chroma mode suffix (0 = planar, 1 = vertical, 2 = horizontal, 3 = DC, remaps to mode 34 on luma collision)."
+    values = IntraChromaSuffix,
+    table = "Table 9-46",
+    doc = "Explicit chroma prediction choice before luma mode collision substitution and the 4:2:2 direction adjustment."
 )]
 #[wire_transient(
     merge_idx_suffix,
-    doc = "Bypass-coded truncated-unary suffix added to 1 for merge_idx (up to max merge candidates minus 1) when its first bin is 1."
+    domain = Contextual,
+    doc = "Unary continuation of merge_idx after the first one. Each one advances to the next candidate up to the slice limit."
 )]
 #[wire_transient(
     ref_idx_l1,
-    doc = "Context-coded first two truncated-unary bins of the list-1 reference index (sharing ref_idx_l0 contexts). Higher bins use ref_idx_suffix."
+    domain = Contextual,
+    doc = "First two unary bins of the list-1 reference index. Each one advances a slot, with higher bins carried by ref_idx_suffix."
 )]
 #[wire_transient(
     ref_idx_suffix,
-    doc = "Bypass-coded truncated-unary continuation bin for ref_idx_l0 or ref_idx_l1 at index 2 and above."
+    domain = Contextual,
+    doc = "Continuation of either reference index from slot two onwards. One advances a slot and zero selects the current slot."
 )]
 #[wire_transient(
     mvp_l1_flag,
+    domain = Flag,
     doc = "Context-coded bin (sharing mvp_l0_flag context) selecting candidate 0 or 1 from the list-1 AMVP predictor list."
 )]
 #[wire_transient(
     abs_mvd_greater1_flag,
+    domain = Flag,
     doc = "Context-coded bin (using abs_mvd_greater0_flag context 1) for a nonzero MVD component. 1 indicates magnitude >= 2 and precedes abs_mvd_minus2."
 )]
 #[wire_transient(
     abs_mvd_minus2,
-    doc = "Bypass-coded order-1 Exp-Golomb value added to 2 for MVD component magnitude when abs_mvd_greater1_flag is 1."
+    domain = Contextual,
+    doc = "Order-1 Exp-Golomb prefix bins and suffix giving the motion vector difference magnitude minus two."
 )]
 #[wire_transient(
     mvd_sign_flag,
+    domain = Flag,
     doc = "Bypass-coded sign bit for a nonzero MVD component. 0 is positive and 1 is negative."
 )]
 #[wire_transient(
     cbf_cr,
+    domain = Flag,
     doc = "Context-coded bin indexed by transform depth (sharing cbf_cb contexts). 1 indicates nonzero Cr coefficients in this transform subtree."
 )]
 #[wire_transient(
     cu_qp_delta_abs_suffix,
-    doc = "Bypass-coded order-0 Exp-Golomb suffix added to 5 for CU QP delta magnitude when the cu_qp_delta_abs prefix equals 5."
+    domain = Contextual,
+    doc = "Order-0 Exp-Golomb bins giving the CU QP delta magnitude above the five signalled prefix ones."
 )]
 #[wire_transient(
     cu_qp_delta_sign_flag,
+    domain = Flag,
     doc = "Bypass-coded sign bit for a nonzero CU luma QP delta. 0 is positive and 1 is negative."
 )]
 #[wire_transient(
     last_sig_coeff_x_suffix,
+    domain = Numeric,
     doc = "Bypass-coded fixed-length suffix of (prefix >> 1) - 1 bits refining the last significant coefficient X coordinate (swapped with Y in vertical scan) when prefix > 3."
 )]
 #[wire_transient(
     last_sig_coeff_y_suffix,
+    domain = Numeric,
     doc = "Bypass-coded fixed-length suffix of (prefix >> 1) - 1 bits refining the last significant coefficient Y coordinate (swapped with X in vertical scan) when prefix > 3."
 )]
 #[wire_transient(
     coeff_sign_flag,
-    doc = "Sign bits for significant coefficients in a 4 by 4 sub-block. Sign hiding omits the last sign in reverse scan order."
+    domain = Bitmask,
+    doc = "Packed signs in reverse scan order, most significant bit first. One means negative. Sign hiding omits the last sign."
 )]
 #[wire_transient(
     coeff_abs_level_remaining,
-    doc = "Bypass-coded Golomb-Rice/Exp-Golomb remainder added to the base magnitude (1, 2, or 3) of a significant coefficient using the adaptive Rice parameter."
+    domain = Contextual,
+    doc = "Bins of the coefficient magnitude remainder. The adaptive Rice parameter and prefix determine the suffix width."
 )]
 pub(super) struct Syntax;
 
@@ -745,6 +834,60 @@ mod tests {
             cursor.finish_partition(input.trace);
             outcome
         }
+    }
+
+    #[test]
+    fn bypass_tables_describe_the_bins_recorded_after_the_decision() {
+        struct Suffixes;
+        impl WireInspect for Suffixes {
+            type Error = DecodeError;
+            const SCHEMA: &'static StructSchema = &Syntax::SCHEMA;
+
+            fn decode_wire<C: ByteCursor>(cursor: &mut C) -> Result<Self> {
+                let f = Syntax::F;
+                let (bytes, trace) =
+                    cursor.take_partition(f.substream, None, cursor.remaining())?;
+                let mut input = Input::new(bytes, trace);
+                let mut models = Models::new(SliceType::I, false, 0);
+                let mut registers = Registers::default();
+                let result =
+                    Cabac::start(&mut input, &mut models, &mut registers).and_then(|mut c| {
+                        c.bypass(f.sao_type_suffix)?;
+                        c.bins(f.sao_eo_class_luma, 2)?;
+                        c.bins(f.sao_eo_class_chroma, 2)?;
+                        c.bypass(f.part_mode_suffix)?;
+                        c.bins(f.intra_chroma_pred_mode_suffix, 2)?;
+                        Ok(Self)
+                    });
+                cursor.finish_partition(input.trace);
+                result
+            }
+        }
+
+        // The initial nine bits plus eight refills encode 0xdd * 510.
+        // The eight bypass bins in order are 1, 10, 11, 1 and 01.
+        let data = [0xdc, 0x23, 0x00];
+        let report = Suffixes::inspect_slice(&data);
+        report.parsed.unwrap();
+        for (path, code, label) in [
+            ("sao_type_suffix", 1, "Edge offset"),
+            ("sao_eo_class_luma", 2, "135 degrees"),
+            ("sao_eo_class_chroma", 3, "45 degrees"),
+            ("part_mode_suffix", 1, "3:1"),
+            ("intra_chroma_pred_mode_suffix", 1, "Vertical"),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(code));
+            assert_eq!(node.value_info().unwrap().label, label);
+        }
+        let short = Suffixes::inspect_slice(&data[..2]);
+        assert!(short.parsed.is_err());
+        let last = short
+            .tree
+            .find_by_path("intra_chroma_pred_mode_suffix")
+            .unwrap();
+        assert_eq!(last.status, NodeStatus::Truncated);
+        assert!(last.value_info().is_none());
     }
 
     #[test]

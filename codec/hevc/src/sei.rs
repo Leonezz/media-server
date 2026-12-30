@@ -25,10 +25,12 @@ pub enum Payload {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 pub struct BufferingPeriod {
     #[wire(
+        domain = Identifier,
         doc = "SPS ID (0..15) selecting the HRD parameters for this buffering period and subsequent timing/recovery SEIs in the same NAL unit."
     )]
     pub bp_seq_parameter_set_id: u8,
-    /// Missing when the selected SPS or its HRD parameters are unavailable.
+    /// CPB and DPB timing for the selected SPS. Omitted when that SPS or its HRD parameters are unavailable.
+    #[wire(domain = Structure)]
     pub parameters: Option<PeriodParameters>,
 }
 
@@ -36,34 +38,42 @@ pub struct BufferingPeriod {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 #[wire_transient(
     irap_cpb_params_present_flag,
+    domain = Flag,
     doc = "When sub-picture HRD is absent, signals IRAP delay offsets and alternate initial CPB parameters."
 )]
 pub struct PeriodParameters {
     #[wire(
+        domain = Numeric,
         doc = "Unsigned offset in clock ticks (au_cpb_removal_delay_length_minus1 + 1 bits) adjusting CPB removal delays after an IRAP picture."
     )]
     pub cpb_delay_offset: Option<u32>,
     #[wire(
+        domain = Numeric,
         doc = "Clock-tick offset adjusting the DPB output time of the associated CRA or BLA picture when its leading RASL pictures are absent."
     )]
     pub dpb_delay_offset: Option<u32>,
     #[wire(
+        domain = Flag,
         doc = "After the first picture, selects the previous buffering period (0) or the preceding non-discardable picture (1) as the nominal CPB removal time reference."
     )]
     pub concatenation_flag: bool,
     #[wire(
+        domain = Numeric,
         doc = "CPB removal delay increment in clock ticks minus one, measured from the preceding non-discardable picture for splicing."
     )]
     pub au_cpb_removal_delay_delta_minus1: u32,
     #[wire(
+        domain = Structure,
         doc = "Initial NAL HRD CPB removal delay and offset entries (plus alternate pair when IRAP or sub-picture HRD applies), indexed by SchedSelIdx."
     )]
     pub nal_cpb: Vec<NalCpb>,
     #[wire(
+        domain = Structure,
         doc = "Initial VCL HRD CPB removal delay and offset entries (plus alternate pair when IRAP or sub-picture HRD applies), indexed by SchedSelIdx."
     )]
     pub vcl_cpb: Vec<VclCpb>,
     #[wire(
+        domain = Flag,
         doc = "Optional trailing flag (when more payload bits remain) selecting alternate (1) vs default (0) initial CPB parameters."
     )]
     pub use_alt_cpb_params_flag: Option<bool>,
@@ -73,18 +83,22 @@ pub struct PeriodParameters {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 pub struct NalCpb {
     #[wire(
+        domain = Numeric,
         doc = "Nonzero default initial NAL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
     )]
     pub nal_initial_cpb_removal_delay: u32,
     #[wire(
+        domain = Numeric,
         doc = "Default initial NAL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
     )]
     pub nal_initial_cpb_removal_offset: u32,
     #[wire(
+        domain = Numeric,
         doc = "Nonzero alternate initial NAL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
     )]
     pub nal_initial_alt_cpb_removal_delay: Option<u32>,
     #[wire(
+        domain = Numeric,
         doc = "Alternate initial NAL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
     )]
     pub nal_initial_alt_cpb_removal_offset: Option<u32>,
@@ -94,63 +108,107 @@ pub struct NalCpb {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 pub struct VclCpb {
     #[wire(
+        domain = Numeric,
         doc = "Nonzero default initial VCL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
     )]
     pub vcl_initial_cpb_removal_delay: u32,
     #[wire(
+        domain = Numeric,
         doc = "Default initial VCL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) for this schedule."
     )]
     pub vcl_initial_cpb_removal_offset: u32,
     #[wire(
+        domain = Numeric,
         doc = "Nonzero alternate initial VCL CPB removal delay in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
     )]
     pub vcl_initial_alt_cpb_removal_delay: Option<u32>,
     #[wire(
+        domain = Numeric,
         doc = "Alternate initial VCL CPB removal delay offset in 90 kHz ticks (initial_cpb_removal_delay_length_minus1 + 1 bits) when IRAP or sub-picture HRD applies."
     )]
     pub vcl_initial_alt_cpb_removal_offset: Option<u32>,
+}
+
+wire_codec::value_table! {
+    PictureStructure, "hevc.pic_struct", media_standards::H265_V10, "Table D.2",
+    [
+        (Exact(0), Assigned, "Frame", "Display a progressive frame."),
+        (Exact(1), Assigned, "Top field", "Display a single top field."),
+        (Exact(2), Assigned, "Bottom field", "Display a single bottom field."),
+        (Exact(3), Assigned, "Top, bottom", "Display the two fields of a frame, top first."),
+        (Exact(4), Assigned, "Bottom, top", "Display the two fields of a frame, bottom first."),
+        (Exact(5), Assigned, "Top, bottom, top", "Display the top field first and repeat it after the bottom field."),
+        (Exact(6), Assigned, "Bottom, top, bottom", "Display the bottom field first and repeat it after the top field."),
+        (Exact(7), Assigned, "Frame doubling", "Display a frame twice at a fixed picture rate."),
+        (Exact(8), Assigned, "Frame tripling", "Display a frame three times at a fixed picture rate."),
+        (Exact(9), Assigned, "Top with previous bottom", "Pair this top field with the preceding bottom field in output order."),
+        (Exact(10), Assigned, "Bottom with previous top", "Pair this bottom field with the preceding top field in output order."),
+        (Exact(11), Assigned, "Top with next bottom", "Pair this top field with the following bottom field in output order."),
+        (Exact(12), Assigned, "Bottom with next top", "Pair this bottom field with the following top field in output order."),
+        (Range(13, 15), Reserved, "Reserved", "Reserved for future display structures."),
+    ]
+}
+
+wire_codec::value_table! {
+    SourceScanType, "hevc.source_scan_type", media_standards::H265_V10, "Annex D.3.3",
+    [
+        (Exact(0), Assigned, "Interlaced", "The source picture was scanned as fields."),
+        (Exact(1), Assigned, "Progressive", "The source picture was scanned as a frame."),
+        (Exact(2), Unspecified, "Unspecified", "The source scan type is unknown or unspecified."),
+        (Exact(3), Reserved, "Reserved", "Reserved for future use and interpreted as unspecified."),
+    ]
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 #[wire_transient(
     num_decoding_units_minus1,
+    domain = Numeric,
     doc = "Number of decoding units in the access unit minus 1 (bounded by picture CTB count), present when sub-picture CPB info is in pic_timing."
 )]
 #[wire_transient(
     du_common_cpb_removal_delay_flag,
+    domain = Flag,
     doc = "Selects a single shared decoding-unit CPB removal delay increment (1) vs per-decoding-unit increments (0)."
 )]
 pub struct PictureTiming {
     #[wire(
+        values = PictureStructure,
         doc = "Four-bit display structure code for a frame, fields or repeated display, present when frame_field_info_present_flag is set."
     )]
     pub pic_struct: Option<u8>,
     #[wire(
-        doc = "2-bit source scan format (0 = interlaced, 1 = progressive, 2 = unspecified), present when frame_field_info_present_flag is 1."
+        values = SourceScanType,
+        doc = "Source scan format, present when frame_field_info_present_flag is set. It describes the source independently of the requested display order."
     )]
     pub source_scan_type: Option<u8>,
     #[wire(
+        domain = Flag,
         doc = "Indicates whether the picture duplicates the previous picture in output order, present when frame_field_info_present_flag is 1."
     )]
     pub duplicate_flag: Option<bool>,
     #[wire(
+        domain = Numeric,
         doc = "Access-unit CPB removal delay minus 1 in clock ticks (au_cpb_removal_delay_length_minus1 + 1 bits) from the buffering period."
     )]
     pub au_cpb_removal_delay_minus1: Option<u32>,
     #[wire(
+        domain = Numeric,
         doc = "DPB output delay in clock ticks (dpb_output_delay_length_minus1 + 1 bits) after CPB removal of the access unit."
     )]
     pub pic_dpb_output_delay: Option<u32>,
     #[wire(
+        domain = Numeric,
         doc = "DPB output delay in clock sub-ticks (dpb_output_delay_du_length_minus1 + 1 bits) when sub-picture HRD parameters are present."
     )]
     pub pic_dpb_output_du_delay: Option<u32>,
     #[wire(
+        domain = Numeric,
         doc = "Shared decoding-unit CPB removal delay increment minus 1 in clock sub-ticks (du_cpb_removal_delay_increment_length_minus1 + 1 bits)."
     )]
     pub du_common_cpb_removal_delay_increment_minus1: Option<u32>,
     #[wire(
+        domain = Structure,
         doc = "Per-decoding-unit NALU count and optional CPB removal delay increment (omitted for the last unit or with common delay), indexed by decoding unit."
     )]
     pub decoding_unit: Vec<PictureDecodingUnit>,
@@ -159,9 +217,10 @@ pub struct PictureTiming {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 pub struct PictureDecodingUnit {
-    #[wire(doc = "Number of NAL units belonging to this decoding unit minus 1.")]
+    #[wire(domain = Numeric, doc = "Number of NAL units belonging to this decoding unit minus 1.")]
     pub num_nalus_in_du_minus1: u32,
     #[wire(
+        domain = Numeric,
         doc = "CPB removal delay increment minus 1 in clock sub-ticks (du_cpb_removal_delay_increment_length_minus1 + 1 bits) to the next decoding unit, present on non-final units when common delay is 0."
     )]
     pub du_cpb_removal_delay_increment_minus1: Option<u32>,
@@ -171,14 +230,17 @@ pub struct PictureDecodingUnit {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 pub struct RecoveryPoint {
     #[wire(
+        domain = Numeric,
         doc = "Signed POC offset to the recovery point picture in output order, bounded by the active SPS POC LSB range (or 16-bit signed range when unknown)."
     )]
     pub recovery_poc_cnt: i32,
     #[wire(
+        domain = Flag,
         doc = "Indicates whether pictures from the recovery point onward exactly match (1) or approximate (0) decoding from an earlier IRAP."
     )]
     pub exact_match_flag: bool,
     #[wire(
+        domain = Flag,
         doc = "Indicates a broken bitstream link at this access unit (1), warning that pictures before the recovery point may contain artifacts."
     )]
     pub broken_link_flag: bool,
@@ -188,22 +250,27 @@ pub struct RecoveryPoint {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 #[wire_transient(
     num_sps_ids_minus1,
+    domain = Numeric,
     doc = "Number of active_sps entries minus 1 (0..15). A value of 0 uniquely selects the base-layer SPS for following SEIs in this NAL."
 )]
 pub struct ActiveParameterSets {
     #[wire(
+        domain = Identifier,
         doc = "4-bit active VPS ID (0..15) for the coded video sequence containing this SEI message."
     )]
     pub active_video_parameter_set_id: u8,
     #[wire(
+        domain = Flag,
         doc = "Indicates whether all parameter sets needed by the CVS are contained within the CVS (1) or may reside outside it (0)."
     )]
     pub self_contained_cvs_flag: bool,
     #[wire(
+        domain = Flag,
         doc = "Indicates that no VPS, SPS, or PPS parameter sets are updated within the CVS (1)."
     )]
     pub no_parameter_set_update_flag: bool,
     #[wire(
+        domain = Structure,
         doc = "Indexed entry carrying one active_seq_parameter_set_id, from 0 to num_sps_ids_minus1."
     )]
     pub active_sps: Vec<ActiveSequence>,
@@ -213,6 +280,7 @@ pub struct ActiveParameterSets {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 pub struct ActiveSequence {
     #[wire(
+        domain = Identifier,
         doc = "Active SPS ID (0..15) declared for the CVS, paired with active_video_parameter_set_id when a single entry is listed."
     )]
     pub active_seq_parameter_set_id: u8,
@@ -222,14 +290,17 @@ pub struct ActiveSequence {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 #[wire_transient(
     num_clock_ts,
+    domain = Numeric,
     doc = "2-bit count (1..3, 0 invalid) of clock_timestamp slots in this time_code SEI message."
 )]
 #[wire_transient(
     clock_timestamp_flag,
+    domain = Flag,
     doc = "Indicates whether time-code fields follow in this clock_timestamp slot (1) or the slot is omitted (0)."
 )]
 pub struct TimeCode {
     #[wire(
+        domain = Structure,
         doc = "One clock timestamp slot (presence flag and optional time-code fields), indexed from 0 to num_clock_ts - 1."
     )]
     pub clock_timestamp: Vec<Option<ClockTimestamp>>,
@@ -239,16 +310,19 @@ pub struct TimeCode {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2", semantics = "Annex D.3")]
 pub struct ClockTimestamp {
     #[wire(
+        domain = Flag,
         doc = "Indicates whether n_frames counts fields (1) or frames (0) in the clock timestamp calculation."
     )]
     pub units_field_based_flag: bool,
-    #[wire(doc = "Clock counting method, frame count and full or partial wall-clock components.")]
+    #[wire(domain = Structure, doc = "Clock counting method, frame count and full or partial wall-clock components.")]
     pub time: ClockTime,
     #[wire(
+        domain = Numeric,
         doc = "5-bit bit width (0..31) of the following signed time_offset_value field. 0 omits time_offset_value."
     )]
     pub time_offset_length: u8,
     #[wire(
+        domain = Numeric,
         doc = "Signed offset in units of 1/vui_time_scale seconds, encoded in two's complement when time_offset_length is nonzero."
     )]
     pub time_offset_value: Option<i32>,
@@ -1023,6 +1097,50 @@ mod tests {
                 .find_by_path("pic_struct")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn timing_codes_use_the_display_structure_and_source_scan_tables() {
+        use wire_codec::ValueStatus;
+
+        let mut sets = HevcParameterSets::default();
+        assert!(sets.observe_bytes(sps(0, 8, 1)));
+        let mut payload = picture(1, false);
+        let tree = prefix(&sets, &[(1, &payload)]);
+        assert_eq!(
+            field(&tree, "pic_struct").value_info().unwrap().label,
+            "Bottom field"
+        );
+        assert_eq!(
+            field(&tree, "source_scan_type").value_info().unwrap().label,
+            "Progressive"
+        );
+
+        // Four bits of pic_struct followed by two bits of source_scan_type.
+        payload[0] = (payload[0] & 3) | 0xc8;
+        let tree = prefix(&sets, &[(1, &payload)]);
+        assert_eq!(
+            field(&tree, "pic_struct").value_info().unwrap().label,
+            "Bottom with next top"
+        );
+        assert_eq!(
+            field(&tree, "source_scan_type")
+                .value_info()
+                .unwrap()
+                .status,
+            ValueStatus::Unspecified
+        );
+
+        for (byte, name) in [
+            (0xd0, "pic_struct"),
+            (0xf0, "pic_struct"),
+            (0x0c, "source_scan_type"),
+        ] {
+            let tree = prefix(&sets, &[(1, &[byte])]);
+            let node = field(&tree, name);
+            assert_eq!(node.status, NodeStatus::Invalid);
+            assert_eq!(node.value_info().unwrap().status, ValueStatus::Reserved);
+        }
     }
 
     #[test]

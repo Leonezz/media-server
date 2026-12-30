@@ -13,12 +13,16 @@ pub(super) const MAX_SCHEDULES: u64 = 32;
 #[wire(name = "du_hrd", spec = media_standards::H266_V4, syntax = "Annex D.3.1", semantics = "Annex D.3.2")]
 pub struct VvcDuHrd {
     /// Width of a DU CPB removal delay increment minus one.
+    #[wire(domain = Numeric)]
     pub bp_du_cpb_removal_delay_increment_length_minus1: u8,
     /// Width of a DU DPB output delay minus one.
+    #[wire(domain = Numeric)]
     pub bp_dpb_output_delay_du_length_minus1: u8,
     /// PT carries the DU CPB timing fields.
+    #[wire(domain = Flag)]
     pub bp_du_cpb_params_in_pic_timing_sei_flag: bool,
     /// PT carries the DU DPB timing fields.
+    #[wire(domain = Flag)]
     pub bp_du_dpb_params_in_pic_timing_sei_flag: bool,
 }
 
@@ -47,28 +51,28 @@ impl VvcDuHrd {
 #[wire_scope(vcl, doc = "VCL HRD schedule at this index.")]
 pub struct VvcInitialCpb {
     /// Initial CPB removal delay for the NAL schedule.
-    #[wire(unit = "90 kHz ticks")]
+    #[wire(domain = Numeric, unit = "90 kHz ticks")]
     pub bp_nal_initial_cpb_removal_delay: Option<u32>,
     /// Initial CPB removal offset for the NAL schedule.
-    #[wire(unit = "90 kHz ticks")]
+    #[wire(domain = Numeric, unit = "90 kHz ticks")]
     pub bp_nal_initial_cpb_removal_offset: Option<u32>,
     /// Alternative initial delay for the NAL schedule.
-    #[wire(unit = "90 kHz ticks")]
+    #[wire(domain = Numeric, unit = "90 kHz ticks")]
     pub bp_nal_initial_alt_cpb_removal_delay: Option<u32>,
     /// Alternative initial offset for the NAL schedule.
-    #[wire(unit = "90 kHz ticks")]
+    #[wire(domain = Numeric, unit = "90 kHz ticks")]
     pub bp_nal_initial_alt_cpb_removal_offset: Option<u32>,
     /// Initial CPB removal delay for the VCL schedule.
-    #[wire(unit = "90 kHz ticks")]
+    #[wire(domain = Numeric, unit = "90 kHz ticks")]
     pub bp_vcl_initial_cpb_removal_delay: Option<u32>,
     /// Initial CPB removal offset for the VCL schedule.
-    #[wire(unit = "90 kHz ticks")]
+    #[wire(domain = Numeric, unit = "90 kHz ticks")]
     pub bp_vcl_initial_cpb_removal_offset: Option<u32>,
     /// Alternative initial delay for the VCL schedule.
-    #[wire(unit = "90 kHz ticks")]
+    #[wire(domain = Numeric, unit = "90 kHz ticks")]
     pub bp_vcl_initial_alt_cpb_removal_delay: Option<u32>,
     /// Alternative initial offset for the VCL schedule.
-    #[wire(unit = "90 kHz ticks")]
+    #[wire(domain = Numeric, unit = "90 kHz ticks")]
     pub bp_vcl_initial_alt_cpb_removal_offset: Option<u32>,
 }
 
@@ -138,72 +142,93 @@ impl VvcInitialCpb {
 #[wire(name = "buffering_period", spec = media_standards::H266_V4, syntax = "Annex D.3.1", semantics = "Annex D.3.2")]
 #[wire_transient(
     bp_nal_hrd_params_present_flag,
+    domain = Flag,
     doc = "NAL HRD initial delays and offsets are present."
 )]
 #[wire_transient(
     bp_vcl_hrd_params_present_flag,
+    domain = Flag,
     doc = "VCL HRD initial delays and offsets are present."
 )]
 #[wire_transient(
     bp_du_hrd_params_present_flag,
+    domain = Flag,
     doc = "DU parameters and alternative initial CPB pairs follow."
 )]
 #[wire_transient(
     bp_additional_concatenation_info_present_flag,
+    domain = Flag,
     doc = "A concatenation delay bound follows."
 )]
 #[wire_transient(
     bp_cpb_removal_delay_deltas_present_flag,
+    domain = Flag,
     doc = "A nonempty CPB removal delay delta table follows."
 )]
 #[wire_transient(
     bp_num_cpb_removal_delay_deltas_minus1,
+    domain = Numeric,
     doc = "Number of CPB removal delay deltas minus one."
 )]
 #[wire_transient(
     bp_cpb_cnt_minus1,
+    domain = Numeric,
     doc = "Number of schedules per present HRD table minus one."
 )]
 #[wire_transient(
     bp_sublayer_initial_cpb_removal_delay_present_flag,
+    domain = Flag,
     doc = "Each sublayer has its own signalled initial delays."
 )]
 #[wire_transient(
     bp_sublayer_dpb_output_offsets_present_flag,
+    domain = Flag,
     doc = "DPB output offsets are present for the lower sublayers."
 )]
 #[wire_transient(
     bp_alt_cpb_params_present_flag,
+    domain = Flag,
     doc = "The alternative CPB selection flag follows."
 )]
 #[wire_scope(delta, doc = "CPB removal delay delta at this index.")]
 #[wire_scope(offset, doc = "Output offset for this lower temporal sublayer.")]
 pub struct VvcBufferingPeriod {
     /// Width of each initial delay and offset minus one.
+    #[wire(domain = Numeric)]
     pub bp_cpb_initial_removal_delay_length_minus1: u8,
     /// Width of CPB removal delay fields minus one.
+    #[wire(domain = Numeric)]
     pub bp_cpb_removal_delay_length_minus1: u8,
     /// Width of DPB output delay fields minus one.
+    #[wire(domain = Numeric)]
     pub bp_dpb_output_delay_length_minus1: u8,
     /// DU timing widths and their placement in PT or DUI.
+    #[wire(domain = Structure)]
     pub du_hrd: Option<VvcDuHrd>,
     /// Selection of the reference AU for the CPB removal time.
+    #[wire(domain = Flag)]
     pub bp_concatenation_flag: bool,
     /// Upper bound used for bitstream concatenation.
+    #[wire(domain = Numeric)]
     pub bp_max_initial_removal_delay_for_concatenation: Option<u32>,
     /// CPB removal delay increment minus one.
+    #[wire(domain = Numeric)]
     pub bp_cpb_removal_delay_delta_minus1: u32,
     /// Highest temporal sublayer described by this BP.
+    #[wire(domain = Numeric)]
     pub bp_max_sublayers_minus1: u8,
     /// Signalled CPB delay deltas in table order.
+    #[wire(domain = Numeric)]
     pub bp_cpb_removal_delay_delta_val: Vec<u32>,
     /// One row for the highest temporal sublayer, or all rows starting
     /// at TemporalId zero. Each row contains one to 32 CPB schedules.
-    #[wire(rename = "sublayer")]
+    #[wire(domain = Structure, rename = "sublayer")]
     pub sublayers: Vec<Vec<VvcInitialCpb>>,
     /// Offsets relative to the highest sublayer, indexed from zero.
+    #[wire(domain = Numeric)]
     pub bp_dpb_output_tid_offset: Vec<u64>,
     /// Signalled selection of the alternative CPB parameters.
+    #[wire(domain = Flag)]
     pub bp_use_alt_cpb_params_flag: Option<bool>,
 }
 

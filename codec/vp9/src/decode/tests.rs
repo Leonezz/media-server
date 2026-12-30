@@ -328,6 +328,9 @@ fn segmented_decode_and_trace_share_pixels_references_and_fields() {
         let basic = Vp9Frame::inspect_slice(input);
         assert_eq!(basic.parsed.unwrap().header, frame.header);
         check_coverage(&basic.tree, input.len());
+        // Stateful inspection decodes the header and tiles hidden by the frame probe.
+        assert_eq!(basic.tree.coverage().opaque_ranges, 1);
+        assert_eq!(t.coverage().opaque_ranges, 0);
         for path in ["header_bits.frame_marker", "coded_frame"] {
             let shallow = basic.tree.find_by_path(path).unwrap();
             let deep = t.find_by_path(path).unwrap();
@@ -379,6 +382,119 @@ fn segmented_decode_and_trace_share_pixels_references_and_fields() {
                 SyntaxValue::UInt(0)
             );
         }
+    }
+}
+
+#[test]
+fn segmented_altref_preserves_per_block_reference_decisions() {
+    // First three coded frames (key, hidden ALTREF, displayed inter) from FFmpeg 9.1,
+    // libvpx-vp9 1.17.0, two passes, 40 frames of 32x32 yuv420p at 24 fps.
+    // Left Y = 96 for t < 4, then 150. Right Y = 130 + 40 * min(t, 2). U = V = 128.
+    // -threads 1 -deadline good -cpu-used 0 -b:v 32k -g 40 -auto-alt-ref 1
+    // -lag-in-frames 25 -aq-mode 1. IVF and superframe index removed.
+    let key: &[u8] = &[
+        0x82, 0x49, 0x83, 0x42, 0x00, 0x01, 0xf0, 0x01, 0xf6, 0x00, 0x38, 0x24, 0x1c, 0x18, 0x10,
+        0x34, 0x07, 0x01, 0x80, 0x80, 0xe0, 0x30, 0x0a, 0x0f, 0x10, 0x78, 0x82, 0xc0, 0x41, 0x80,
+        0x00, 0x00, 0x00, 0x60, 0x60, 0x00, 0x00, 0x50, 0x6c, 0x7f, 0xff, 0xf8, 0x50, 0x69, 0xff,
+        0x99, 0x03, 0x3e, 0x00,
+    ];
+    let altref: &[u8] = &[
+        0x84, 0x00, 0x80, 0x49, 0x7a, 0x00, 0x82, 0x06, 0x60, 0x18, 0x0c, 0x06, 0x01, 0x41, 0xe2,
+        0x0f, 0x10, 0x58, 0x08, 0x30, 0x00, 0x00, 0x00, 0x0c, 0x60, 0x00, 0x00, 0x68, 0x83, 0x7f,
+        0xff, 0xf3, 0xdc, 0xc1, 0x43, 0xff, 0xfb, 0x7c, 0x19, 0x02, 0xdc, 0xe0, 0x00,
+    ];
+    let inter: &[u8] = &[
+        0x86, 0x00, 0x40, 0x96, 0x9c, 0x00, 0x42, 0xc2, 0x00, 0x00, 0xc0, 0x23, 0xa8, 0x00, 0x75,
+        0x36, 0xf3, 0xe0,
+    ];
+
+    let mut normal = Decoder::new();
+    let mut traced = Decoder::new();
+    let mut inspect = |id, input: &[u8]| {
+        let plain = Decoded::decode_with_exact(
+            input,
+            FrameRequest {
+                capture: Capture::Off,
+                ..request(&mut normal, id, &mut || false)
+            },
+        )
+        .unwrap();
+        let report = Decoded::inspect_slice_with(input, request(&mut traced, id, &mut || false));
+        let frame = report.parsed.unwrap();
+        assert_eq!(plain.header, frame.header);
+        assert_eq!(plain.after, frame.after);
+        assert_eq!(plain.used_slots, frame.used_slots);
+        for (a, b) in plain.frame.planes.iter().zip(&frame.frame.planes) {
+            assert_eq!(a.data, b.data);
+        }
+        check_coverage(&report.tree, input.len());
+        (frame, report.tree)
+    };
+
+    let mode = "segmentation_params.segmentation_abs_or_delta_update";
+    for (id, input, pos) in [
+        (0, key, BitPos::new(22, 5)),
+        (1, altref, BitPos::new(13, 0)),
+    ] {
+        let (frame, tree) = inspect(id, input);
+        assert_eq!(frame.header.shown(), id == 0);
+        let flag = tree.find_by_path(mode).unwrap();
+        assert_eq!(flag.coding, BitCoding::Flag);
+        assert_eq!((flag.span.start, flag.span.wire_bits()), (pos, 1));
+        assert_eq!(tree.node_at_bit(pos), BitHit::Node(flag.id));
+        assert_eq!(flag.value, SyntaxValue::Bool(false));
+        assert_eq!(flag.value_info().unwrap().label, "Delta");
+        assert!(tree.find_by_path("reference_select").is_none());
+    }
+
+    let (frame, tree) = inspect(2, inter);
+    let map = frame.inspection.unwrap();
+    assert!(map.segmented && tree.find_by_path(mode).is_none());
+    assert_eq!(frame.used_slots, 0b101);
+    assert_eq!(map.block(0, 0).unwrap().1.mode.ref_frame, [1, 0]);
+    assert_eq!(map.block(16, 0).unwrap().1.mode.ref_frame, [1, 3]);
+    // The left block copies LAST. The right averages LAST and ALTREF.
+    assert!(
+        frame.frame.planes[0]
+            .visible()
+            .all(|row| row[..16] == [96; 16] && row[16..] == [170; 16])
+    );
+
+    for (path, value, label, pos, bits) in [
+        (
+            "reference_select",
+            true,
+            "REFERENCE_MODE_SELECT",
+            BitPos::new(11, 6),
+            1,
+        ),
+        (
+            "block[0].comp_mode",
+            false,
+            "SINGLE_REFERENCE",
+            BitPos::new(14, 6),
+            0,
+        ),
+        (
+            "block[2].comp_mode",
+            true,
+            "COMPOUND_REFERENCE",
+            BitPos::new(15, 1),
+            4,
+        ),
+    ] {
+        let symbol = tree.find_by_path(path).unwrap();
+        assert_eq!(symbol.coding, BitCoding::Arithmetic);
+        assert_eq!(symbol.value, SyntaxValue::Bool(value));
+        assert_eq!(symbol.value_info().unwrap().label, label);
+        assert_eq!((symbol.span.start, symbol.span.wire_bits()), (pos, bits));
+        // An interval needing no normalization leaves this bit to the next symbol.
+        let owner = if bits == 0 {
+            tree.find_by_path("block[0].single_ref_p1").unwrap()
+        } else {
+            symbol
+        };
+        assert_eq!(tree.node_at_bit(pos), BitHit::Node(owner.id));
     }
 }
 
@@ -458,6 +574,14 @@ fn every_prefix_has_the_same_error_and_committed_cursor() {
         );
         assert_eq!(suffix, left, "length {n}");
         assert_eq!(symbols.tree.nodes, b.tree.nodes, "length {n}");
+        for node in b
+            .tree
+            .nodes
+            .iter()
+            .filter(|node| node.status == NodeStatus::Truncated)
+        {
+            assert!(node.value_info().is_none(), "{} at length {n}", node.name());
+        }
         assert_eq!(
             symbols.parsed.as_ref().err().map(std::mem::discriminant),
             b.parsed.as_ref().err().map(std::mem::discriminant),
@@ -750,6 +874,39 @@ fn point_capture_keeps_only_the_requested_transform_and_preserves_all_tiles() {
 }
 
 #[test]
+fn raw_vp9_codes_stay_distinct_from_derived_modes() {
+    let f = Syntax::F;
+    let frame = f
+        .raw_interpolation_filter
+        .descriptor()
+        .semantics
+        .values
+        .unwrap();
+    let block = f.interp_filter.descriptor().semantics.values.unwrap();
+    assert_eq!(frame.lookup(0).unwrap().label, "EIGHTTAP_SMOOTH");
+    assert_eq!(block.lookup(0).unwrap().label, "EIGHTTAP");
+    assert_eq!(
+        frame.lookup(1).unwrap().label,
+        block.lookup(0).unwrap().label
+    );
+    assert_eq!(
+        frame.lookup(0).unwrap().label,
+        block.lookup(1).unwrap().label
+    );
+    assert!(frame.lookup(4).is_none());
+    let transform = f.tx_mode.descriptor().semantics.values.unwrap();
+    assert_eq!(transform.lookup(3).unwrap().label, "Extended");
+    assert!(transform.lookup(4).is_none());
+    let compound = f.comp_mode.descriptor().semantics.values.unwrap();
+    assert_eq!(compound.lookup(1).unwrap().label, "COMPOUND_REFERENCE");
+    assert!(compound.lookup(2).is_none());
+    assert_eq!(
+        f.comp_ref.descriptor().semantics.domain,
+        Some(wire_codec::ValueDomain::Contextual)
+    );
+}
+
+#[test]
 fn decoded_vp9_syntax_report_exposes_fine_grained_clauses_and_locations() {
     let mut decoder = Decoder::new();
     let key_report = Decoded::inspect_slice_with(KEY, request(&mut decoder, 0, &mut || false));
@@ -771,6 +928,10 @@ fn decoded_vp9_syntax_report_exposes_fine_grained_clauses_and_locations() {
         .unwrap();
     assert_eq!(token.value, SyntaxValue::UInt(10));
     assert_eq!(kt.node_at_bit(BitPos::new(21, 2)), BitHit::Node(token.id));
+    assert_eq!(token.value_info().unwrap().label, "DCT_VAL_CAT6");
+    let tokens = token.desc.semantics.values.unwrap();
+    assert_eq!(tokens.lookup(0).unwrap().label, "ZERO_TOKEN");
+    assert!(tokens.lookup(11).is_none());
     let token_refs: Vec<_> = token.semantics().refs().map(|r| r.citation()).collect();
     assert!(token_refs.iter().any(|c| c == "VP9 §6.4.24"));
     assert!(token_refs.iter().any(|c| c == "VP9 §7.4"));
@@ -783,6 +944,16 @@ fn decoded_vp9_syntax_report_exposes_fine_grained_clauses_and_locations() {
     assert_eq!(
         it.node_at_bit(inter_mode.span.start),
         BitHit::Node(inter_mode.id)
+    );
+    assert_eq!(inter_mode.value_info().unwrap().label, "NEARESTMV");
+    assert!(
+        inter_mode
+            .desc
+            .semantics
+            .values
+            .unwrap()
+            .lookup(10)
+            .is_none()
     );
     let mode_refs: Vec<_> = inter_mode
         .semantics()

@@ -5,7 +5,8 @@ use crate::{
 };
 use bytes::Bytes;
 use wire_codec::{
-    BitHit, BitPos, ByteReader, NodeStatus, SyntaxValue, WireDecode, WireInspect, WireInspectWith,
+    BitHit, BitPos, ByteReader, NodeStatus, SyntaxValue, ValueDomain, WireDecode, WireInspect,
+    WireInspectWith,
 };
 
 const VTM: &[u8] = include_bytes!("../../../../analyzer/inputs/tests/vtm.vvc");
@@ -174,6 +175,26 @@ fn vtm_access_units_keep_original_nal_ranges_and_commit_only_complete_pictures()
         );
         for (n, range) in au.units() {
             assert_eq!(VvcNalUnit::decode_exact(&VTM[range.clone()]).unwrap(), *n);
+            if n.header().nal_unit_type.is_vcl() {
+                let ctx = VvcSliceContext {
+                    config: au.config(),
+                    picture_header: None,
+                    kind: n.header().nal_unit_type,
+                    temporal_id: au.temporal_id(),
+                };
+                let slice = VvcSliceHeader::inspect_bytes_with(n.payload().clone(), ctx);
+                assert_eq!(slice.parsed.unwrap(), au.slices()[0]);
+                assert_coverage(&slice.tree, n.payload().len());
+                let code = slice.tree.find_by_path("ebsp.rbsp.sh_slice_type");
+                if i == 0 {
+                    assert!(code.is_none()); // I is inferred for the initial IDR.
+                } else {
+                    let code = code.unwrap();
+                    assert_eq!(code.desc.key, "codec-vvc/slice_layer_rbsp@1.sh_slice_type");
+                    assert_eq!(code.value, SyntaxValue::UInt(1));
+                    assert_eq!(code.value_info().unwrap().label, "P");
+                }
+            }
         }
     }
     let all: Vec<_> = pictures
@@ -238,6 +259,49 @@ fn contextual_inspection_has_the_same_values_and_physical_spans_as_production() 
         assert_eq!(ordinary.to_string(), report.parsed.unwrap_err().to_string());
         assert_eq!(plain.remaining(), rest.len());
         assert!(!report.tree.diagnostics.is_empty());
+    }
+}
+
+#[test]
+fn alf_clip_indices_resolve_to_bit_depth_relative_thresholds_for_both_planes() {
+    // One luma and one chroma filter with zero coefficients. The two-bit
+    // clipping indices begin at bit 27 and bit 59, respectively.
+    let bytes = Bytes::from_static(&[0x01, 0xe7, 0xff, 0xe3, 0x63, 0x63, 0x7f, 0xfc, 0x8c, 0x80]);
+    let report = VvcAdaptationParameters::inspect_bytes(bytes.clone());
+    let aps =
+        VvcAdaptationParameters::decode_wire(&mut ByteReader::from_bytes(bytes.clone())).unwrap();
+    assert_eq!(report.parsed.unwrap(), aps);
+    assert_coverage(&report.tree, bytes.len());
+    let VvcApsData::Alf(alf) = aps.data else {
+        panic!()
+    };
+    assert_eq!(alf.alf_luma_clip_idx[..4], [0, 1, 2, 3]);
+    assert_eq!(alf.alf_chroma_clip_idx[..4], [3, 2, 1, 0]);
+    for (code, label) in [
+        "2^BitDepth",
+        "2^(BitDepth - 3)",
+        "2^(BitDepth - 5)",
+        "2^(BitDepth - 7)",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let chroma = 3 - code;
+        for (path, bit) in [
+            (
+                format!("luma_clips[0].clip[{code}].alf_luma_clip_idx"),
+                27 + code * 2,
+            ),
+            (
+                format!("chroma_filter[0].clip[{chroma}].alf_chroma_clip_idx"),
+                59 + chroma * 2,
+            ),
+        ] {
+            let node = report.tree.find_by_path(&path).unwrap();
+            assert_eq!(node.span.start.to_wire_bits(), bit as u64);
+            assert_eq!(node.value, SyntaxValue::UInt(code as u64));
+            assert_eq!(node.value_info().unwrap().label, label);
+        }
     }
 }
 
@@ -840,6 +904,7 @@ fn separate_picture_header_requires_a_complete_ordered_slice_grid() {
         .tree
         .find_by_path("ebsp.rbsp.sh_slice_address")
         .unwrap();
+    assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Contextual));
     assert_eq!(node.span.start, BitPos::new(0, 1));
     assert_eq!(
         slice.tree.node_at_bit(node.span.start),

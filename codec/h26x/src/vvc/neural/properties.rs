@@ -16,16 +16,21 @@ const LENGTH: &str = "invalid NNPFC metadata extension bit count";
 #[wire(name="properties",spec=media_standards::H274_V4,syntax="8.28.1.1",semantics="8.28.1.2")]
 #[wire_transient(
     nnpfc_complexity_info_present_flag,
+    domain = Flag,
     doc = "NNPF parameter and computation limits follow."
 )]
 pub struct VvcNeuralProperties {
     /// Picture, tensor and input-patch format.
+    #[wire(domain = Structure)]
     pub format: VvcNeuralFormat,
     /// Complexity bounds, if specified.
+    #[wire(domain = Structure)]
     pub complexity: Option<VvcNeuralComplexity>,
     /// Exact length of the following extension, including reserved bits.
+    #[wire(domain = Numeric)]
     pub nnpfc_num_metadata_extension_bits: u16,
     /// Absent for zero extension bits.
+    #[wire(domain = Structure)]
     pub metadata: Option<VvcNeuralMetadata>,
 }
 
@@ -36,12 +41,16 @@ pub struct VvcNeuralComplexity {
     #[wire(values=Parameter)]
     pub nnpfc_parameter_type_idc: Parameter,
     /// Omitted for binary parameters.
+    #[wire(domain = Numeric)]
     pub nnpfc_log2_parameter_bit_length_minus3: Option<u8>,
     /// Parameter bound indication. Zero means unknown.
+    #[wire(domain = Numeric)]
     pub nnpfc_num_parameters_idc: u8,
     /// Thousands of multiply-accumulates per sample. Zero means unknown.
+    #[wire(domain = Numeric)]
     pub nnpfc_num_kmac_operations_idc: u32,
     /// Uncompressed parameter storage in kilobytes. Zero means unknown.
+    #[wire(domain = Numeric)]
     pub nnpfc_total_kilobyte_size: u32,
 }
 
@@ -86,16 +95,19 @@ pub enum VvcNeuralScanType {
 #[wire(name="metadata",spec=media_standards::H274_V4,syntax="8.28.1.1",semantics="8.28.1.2")]
 #[wire_transient(
     nnpfc_application_purpose_tag_uri_present_flag,
+    domain = Flag,
     doc = "An application purpose tag URI follows."
 )]
 #[wire_transient(
     nnpfc_metadata_alignment_zero_bit,
+    domain = Reserved,
     doc = "Align the tag URI to an octet."
 )]
 #[wire_scope(alignment, doc = "Alignment bits before the application purpose URI.")]
 #[wire_scope(chunks, doc = "Reserved extension data in at most 64-bit chunks.")]
 pub struct VvcNeuralMetadata {
     /// Optional application-defined purpose for a zero purpose mask.
+    #[wire(domain = Text)]
     pub nnpfc_application_purpose_tag_uri: Option<VvcNeuralText>,
     /// Overscan suitability for spatial changes.
     #[wire(values=VvcNeuralScanType)]
@@ -107,6 +119,7 @@ pub struct VvcNeuralMetadata {
     #[wire(values=Suitability)]
     pub nnpfc_for_machine_analysis_idc: Suitability,
     /// Bit length of ignored reserved data. Its original bits remain in the NAL.
+    #[wire(domain = Numeric)]
     pub nnpfc_reserved_metadata_extension: u16,
 }
 

@@ -2,8 +2,8 @@
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, StructSchema, WireDecode, WireEncode,
-    WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectValues, RefRole, SpecRef, StructSchema,
+    ValueInfo, ValueKey, ValueStatus, ValueTable, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::errors::{RistFormatError, RistFormatResult};
@@ -23,6 +23,66 @@ const RTCP_WORD_BYTES: usize = 4;
 /// The RTCP length excludes the common header and includes the media SSRC and name.
 const RANGE_NACK_FIXED_WORDS: usize = 2;
 
+// The APP subtype is a code in the RIST namespace, even when the Range NACK
+// decoder rejects a complete Echo or Extended Sequence Number header.
+struct RistAppSubtype;
+
+impl InspectValues for RistAppSubtype {
+    const TABLE: &'static ValueTable = {
+        const fn subtype(
+            code: u8,
+            label: &'static str,
+            summary: &'static str,
+            refs: &'static [SpecRef],
+        ) -> ValueInfo {
+            ValueInfo {
+                key: ValueKey::Exact(code as u64),
+                label,
+                summary: Some(summary),
+                status: ValueStatus::Assigned,
+                refs,
+            }
+        }
+        const RANGE: &[SpecRef] =
+            &[media_standards::VSF_TR_06_1.reference(RefRole::ValueTable, Some("5.3.2.2"))];
+        const EXTENDED: &[SpecRef] =
+            &[media_standards::VSF_TR_06_2.reference(RefRole::ValueTable, Some("8.4"))];
+        const ECHO: &[SpecRef] =
+            &[media_standards::VSF_TR_06_1.reference(RefRole::ValueTable, Some("5.2.6"))];
+        static TABLE: ValueTable = ValueTable::new(
+            "rist.app_subtype",
+            &[],
+            &[
+                subtype(
+                    RIST_APP_SUBTYPE_RANGE_NACK,
+                    "RangeNack",
+                    "Request retransmission of one or more sequence ranges.",
+                    RANGE,
+                ),
+                subtype(
+                    1,
+                    "EXTSEQ",
+                    "Supply the high-order sequence bits for a NACK.",
+                    EXTENDED,
+                ),
+                subtype(
+                    RIST_APP_SUBTYPE_ECHO_REQUEST,
+                    "EchoRequest",
+                    "Request a round-trip timing echo.",
+                    ECHO,
+                ),
+                subtype(
+                    RIST_APP_SUBTYPE_ECHO_RESPONSE,
+                    "EchoResponse",
+                    "Reply to a round-trip timing echo.",
+                    ECHO,
+                ),
+            ],
+        );
+        &TABLE
+    };
+}
+
 /// Missing RTP sequence range: `start` plus `additional` consecutive packets (`0` = 1 packet).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -32,8 +92,10 @@ const RANGE_NACK_FIXED_WORDS: usize = 2;
 )]
 pub struct RistSeqRange {
     /// First missing RTP sequence number in the range.
+    #[wire(domain = Numeric)]
     pub start: u16,
     /// Number of additional consecutive missing packets following `start`.
+    #[wire(domain = Numeric)]
     pub additional: u16,
 }
 
@@ -63,31 +125,35 @@ impl RistSeqRange {
     doc = "First two bytes containing RTCP version, padding flag, subtype, and payload type."
 )]
 #[wire_scope(body, doc = "RTCP APP packet body bounded by the header length field.")]
-#[wire_transient(version, doc = "RTCP protocol version (2).")]
-#[wire_transient(padding, doc = "Indicates trailing RTCP padding octets.")]
-#[wire_transient(subtype, doc = "RTCP APP subtype (0 for RIST Range NACK).")]
-#[wire_transient(payload_type, doc = "RTCP payload type (204 for APP).")]
+#[wire_transient(version, domain = Fixed, doc = "RTCP protocol version (2).")]
+#[wire_transient(padding, domain = Flag, doc = "Indicates whether trailing RTCP padding octets are present.")]
+#[wire_transient(subtype, values = RistAppSubtype, doc = "RTCP APP subtype (0 for RIST Range NACK).")]
+#[wire_transient(payload_type, domain = Fixed, doc = "A RIST Range NACK requires the RTCP APP packet type (204).")]
 #[wire_transient(
     length_words,
+    domain = Numeric,
     unit = "words",
     doc = "RTCP packet length in 32-bit words minus one."
 )]
-#[wire_transient(name, fourcc, doc = "Four-character ASCII APP identifier (`RIST`).")]
+#[wire_transient(name, fourcc, domain = Fixed, doc = "Four-character ASCII APP identifier (`RIST`).")]
 #[wire_transient(
     padding_bytes,
+    domain = Reserved,
     doc = "RTCP padding octets preceding the final padding length byte."
 )]
 #[wire_transient(
     padding_len,
+    domain = Numeric,
     unit = "bytes",
     doc = "Total number of trailing RTCP padding octets including this byte."
 )]
 pub struct RistRangeNack {
     /// APP header SSRC of the RTP media source, preserving either value of the
     /// retransmission bit (VSF TR-06-1:2020 §5.3.2.2, footnote 1).
-    #[wire(hex)]
+    #[wire(hex, domain = Identifier)]
     pub media_ssrc: u32,
     /// List of missing RTP sequence number ranges.
+    #[wire(domain = Structure)]
     pub ranges: Vec<RistSeqRange>,
 }
 

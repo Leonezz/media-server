@@ -96,6 +96,7 @@ impl LengthEncoding {
 #[wire(name = "av2_obu", spec = media_standards::AV2, syntax = "Annex B.2", semantics = "Annex B.3")]
 #[wire_transient(
     num_bytes_in_obu,
+    domain = Numeric,
     doc = "Length of the complete open bitstream unit, including its one- or two-byte header."
 )]
 #[wire_scope(
@@ -114,26 +115,30 @@ impl LengthEncoding {
 )]
 #[wire_transient(
     obu_extension_flag,
+    domain = Fixed,
     syntax = "5.2.1",
     doc = "Must be zero for extensible AV2 version 1.0.0 payloads."
 )]
 #[wire_transient(
     trailing_one_bit,
+    domain = Fixed,
     syntax = "5.2.3",
-    doc = "Stop bit terminating the OBU payload."
+    doc = "A one bit terminates the OBU payload before any zero padding."
 )]
 #[wire_transient(
     trailing_zero_bit,
+    domain = Reserved,
     syntax = "5.2.3",
-    doc = "Alignment and optional whole-byte zero padding."
+    doc = "Zero bits align the OBU and supply optional whole-byte padding."
 )]
 pub struct Av2Obu {
     #[wire(skip)]
     length: LengthEncoding,
     /// AV2 header and optional explicit layer extension.
-    #[wire(rename = "obu_header")]
+    #[wire(rename = "obu_header", domain = Structure)]
     header: Av2ObuHeader,
-    /// Original payload. The unparsed suffix retains any codec-state-dependent data.
+    /// Payload syntax selected by the OBU type, including trailing bits and any unparsed suffix.
+    #[wire(domain = Structure)]
     payload: Bytes,
     #[wire(skip)]
     syntax: PayloadInfo,
@@ -689,7 +694,7 @@ impl WireEncode for Av2Obu {
 #[wire(name = "av2_obu_stream", spec = media_standards::AV2, syntax = "Annex B.2", semantics = "Annex B.3")]
 pub struct Av2ObuStream {
     /// Length-prefixed OBUs in bitstream order.
-    #[wire(rename = "obu")]
+    #[wire(rename = "obu", domain = Structure)]
     pub obus: Vec<Av2Obu>,
 }
 

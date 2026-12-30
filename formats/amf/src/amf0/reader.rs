@@ -2,8 +2,8 @@ use core::time;
 
 use bytes::Buf;
 use wire_codec::{
-    ByteCursor, ByteReader, FieldSpec, StructSchema, SyntaxValue, WireDecode, WireDecodeWith,
-    WireInspect, WireInspectWith,
+    ByteCursor, ByteReader, FieldSpec, InspectValues, StructSchema, SyntaxValue, WireDecode,
+    WireDecodeWith, WireInspect, WireInspectWith,
 };
 
 use crate::errors::{AmfError, AmfResult};
@@ -14,6 +14,8 @@ use super::{Value, amf0_marker, amf3};
 #[derive(Debug, Default)]
 pub struct Amf0DecodeContext {
     objects: Vec<Value>,
+    // AMF 3 §4.1 keeps these tables across AVM+ markers in the same message.
+    avmplus: amf3::Amf3DecodeContext,
     pub(crate) budget: crate::ExpansionBudget,
     depth: usize,
     inspected_values: usize,
@@ -33,28 +35,9 @@ fn read_number<C: ByteCursor>(cursor: &mut C, field: FieldSpec) -> AmfResult<f64
 }
 
 fn marker_label(marker: u8) -> &'static str {
-    use amf0_marker::*;
-    match marker {
-        NUMBER => "Number",
-        BOOLEAN => "Boolean",
-        STRING => "String",
-        OBJECT => "Object",
-        MOVIECLIP => "Movie clip",
-        NULL => "Null",
-        UNDEFINED => "Undefined",
-        REFERENCE => "Reference",
-        ECMA_ARRAY => "ECMA array",
-        OBJECT_END => "Object end",
-        STRICT_ARRAY => "Strict array",
-        DATE => "Date",
-        LONG_STRING => "Long string",
-        UNSUPPORTED => "Unsupported",
-        RECORDSET => "Record set",
-        XML_DOCUMENT => "XML document",
-        TYPED_OBJECT => "Typed object",
-        AVMPLUS_OBJECT => "AVM+ object",
-        _ => "Unknown",
-    }
+    amf0_marker::Marker::TABLE
+        .lookup(u64::from(marker))
+        .map_or("Unknown", |entry| entry.label)
 }
 
 fn read_key_value_pairs<C: ByteCursor>(
@@ -217,11 +200,11 @@ impl WireInspectWith<&mut Amf0DecodeContext> for Value {
                 })
             }),
             amf0_marker::AVMPLUS_OBJECT => {
-                let mut nested = amf3::Amf3DecodeContext::default();
-                std::mem::swap(&mut nested.budget, &mut ctx.budget);
-                let value =
-                    cursor.scope(f.avmplus, |c| amf3::Value::decode_wire_with(c, &mut nested));
-                ctx.budget = nested.budget;
+                std::mem::swap(&mut ctx.avmplus.budget, &mut ctx.budget);
+                let value = cursor.scope(f.avmplus, |c| {
+                    amf3::Value::decode_wire_with(c, &mut ctx.avmplus)
+                });
+                std::mem::swap(&mut ctx.avmplus.budget, &mut ctx.budget);
                 value.map(Value::AVMPlus)
             }
             _ => Err(AmfError::Unknown { marker }),
@@ -631,6 +614,49 @@ mod tests {
                 dense_entries: (1..4).map(amf3::Value::Integer).collect()
             })
         );
+    }
+
+    #[test]
+    fn avmplus_string_and_object_references_are_scoped_to_one_message() {
+        // An AMF 0 array with two AVM+ strings and two AVM+ XML values. Each
+        // reference uses index zero in its own AMF 3 table.
+        let raw = b"\x0a\0\0\0\x04\x11\x06\x09live\x11\x06\0\x11\x0b\x09live\x11\x0b\0";
+        let report = Value::inspect_slice(raw);
+        assert!(report.tree.diagnostics.is_empty());
+        for parsed in [report.parsed, Value::decode_exact(raw.as_slice())] {
+            let Value::StrictArray(values) = parsed.unwrap() else {
+                panic!("expected a strict array");
+            };
+            assert_eq!(
+                values[0],
+                Value::AVMPlus(amf3::Value::String("live".into()))
+            );
+            assert_eq!(values[1], values[0]);
+            assert_eq!(values[2], Value::AVMPlus(amf3::Value::XML("live".into())));
+            assert_eq!(values[3], values[2]);
+        }
+        for (index, offset) in [(1, 12), (3, 22)] {
+            let path = format!("entry[{index}].avmplus");
+            let reference = report.tree.find_by_path(&format!("{path}.u29")).unwrap();
+            assert_eq!(reference.span.byte_range(), offset + 2..offset + 3);
+            assert_eq!(reference.value, SyntaxValue::UInt(0));
+            assert!(
+                report
+                    .tree
+                    .find_by_path(&format!("{path}.string"))
+                    .is_none()
+            );
+            let separate = &raw[offset..offset + 3];
+            for result in [
+                Value::decode_exact(separate),
+                Value::inspect_slice(separate).parsed,
+            ] {
+                assert!(matches!(
+                    result,
+                    Err(AmfError::OutOfRangeReference { index: 0 })
+                ));
+            }
+        }
     }
 }
 

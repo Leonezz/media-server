@@ -46,15 +46,28 @@ impl From<GroupOrder> for u8 {
     }
 }
 
+wire_codec::value_table! {
+    LocationFilterType, "moqt.23.location_filter", media_standards::MOQT_23, "9.19.9",
+    [
+        (Exact(LocationFilter::NONE), Assigned, "None", "No location restriction."),
+        (Exact(LocationFilter::RELATIVE_START), Assigned, "Relative Start", "Start a specified number of groups before the next group."),
+        (Exact(LocationFilter::ABSOLUTE_START), Assigned, "Absolute Start", "Start at the specified location."),
+        (Exact(LocationFilter::ABSOLUTE_GROUP_RANGE), Assigned, "Absolute Group Range", "From the specified location through the indicated group."),
+        (Exact(LocationFilter::ABSOLUTE_RANGE), Assigned, "Absolute Range", "Range between two specified locations."),
+        (Exact(LocationFilter::NEXT_OBJECT), Assigned, "Next Object", "Start at the next object."),
+    ]
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, WireSchema)]
 #[wire(name = "location_filter", spec = media_standards::MOQT_23, syntax = "9.19.9")]
 #[wire_transient(
     filter_type,
+    values = LocationFilterType,
     hex,
     doc = "Discriminator selecting the following location fields."
 )]
 #[wire_scope(start, syntax = "8.2", doc = "Inclusive absolute start location.")]
-#[wire_transient(end_group_delta, doc = "End group minus the absolute start group.")]
+#[wire_transient(end_group_delta, domain = Numeric, doc = "End group minus the absolute start group.")]
 pub enum LocationFilter {
     #[default]
     None,
@@ -79,7 +92,7 @@ pub enum LocationFilter {
 #[wire(name = "relative_start", spec = media_standards::MOQT_23, syntax = "9.19.9")]
 struct RelativeStart {
     /// Number of groups before the next group, one for the current group.
-    #[wire(name = "start_group")]
+    #[wire(domain = Numeric, name = "start_group")]
     groups: u64,
 }
 

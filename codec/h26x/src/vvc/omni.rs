@@ -81,15 +81,19 @@ impl From<VvcOmniViewportId> for u16 {
 #[wire(name = "omni_viewport", spec = media_standards::H274_V4,syntax = "8.15.6.1",semantics = "8.15.6.2")]
 #[wire_transient(
     omni_viewport_cancel_flag,
+    domain = Flag,
     doc = "Cancels previous recommendations, regardless of their ID."
 )]
-#[wire_transient(omni_viewport_cnt_minus1, doc = "Number of recommendations minus one.")]
+#[wire_transient(omni_viewport_cnt_minus1, domain = Numeric, doc = "Number of recommendations minus one.")]
 pub struct VvcOmniViewport {
     /// Recommendation purpose. The identifier is present even on cancellation.
+    #[wire(values = VvcOmniViewportId)]
     pub omni_viewport_id: VvcOmniViewportId,
     /// Absent on cancellation.
+    #[wire(domain = Flag)]
     pub omni_viewport_persistence_flag: Option<bool>,
     /// One to sixteen recommendations in the order specified, empty on cancellation.
+    #[wire(domain = Structure)]
     pub viewports: Box<[VvcViewportRegion]>,
 }
 
@@ -97,19 +101,19 @@ pub struct VvcOmniViewport {
 #[wire(name = "viewport", spec = media_standards::H274_V4,syntax = "8.15.6.1",semantics = "8.15.6.2")]
 pub struct VvcViewportRegion {
     /// Azimuth of the recommended viewport's centre.
-    #[wire(unit = "2^-16 degree")]
+    #[wire(domain = Numeric, unit = "2^-16 degree")]
     pub omni_viewport_azimuth_centre: i32,
     /// Elevation of the recommended viewport's centre.
-    #[wire(unit = "2^-16 degree")]
+    #[wire(domain = Numeric, unit = "2^-16 degree")]
     pub omni_viewport_elevation_centre: i32,
     /// Tilt relative to the global coordinates.
-    #[wire(unit = "2^-16 degree")]
+    #[wire(domain = Numeric, unit = "2^-16 degree")]
     pub omni_viewport_tilt_centre: i32,
     /// Recommended azimuth range.
-    #[wire(unit = "2^-16 degree")]
+    #[wire(domain = Numeric, unit = "2^-16 degree")]
     pub omni_viewport_hor_range: u32,
     /// Recommended elevation range.
-    #[wire(unit = "2^-16 degree")]
+    #[wire(domain = Numeric, unit = "2^-16 degree")]
     pub omni_viewport_ver_range: u32,
 }
 

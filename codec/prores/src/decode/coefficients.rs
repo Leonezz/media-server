@@ -32,21 +32,25 @@ impl BlockLayout {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.2", semantics = "6.3.2", semantics = "7.1.1")]
-#[wire_transient(bit, doc = "One bit of the unary prefix, terminated by a one.")]
+#[wire_transient(bit, domain = Flag, doc = "One bit of the unary prefix, terminated by a one.")]
 #[wire_transient(
     suffix,
+    domain = Contextual,
     doc = "Remaining bits of a coefficient codeword, with length selected by its prefix and codebook."
 )]
 #[wire_transient(
     sign,
+    domain = Flag,
     doc = "Sign of a nonzero AC coefficient, with one identifying a negative value."
 )]
 #[wire_transient(
     zero_bit,
+    domain = Reserved,
     doc = "Zero bit used to align the end of the coefficient symbols to a byte boundary."
 )]
 #[wire_transient(
     zero_byte,
+    domain = Reserved,
     doc = "All-zero octet following byte alignment of the coded component."
 )]
 #[wire_scope(

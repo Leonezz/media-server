@@ -51,27 +51,35 @@ impl VvcAnnotatedRegionsRef<'_> {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "annotated_regions", spec = media_standards::H274_V4, syntax = "8.18.1", semantics = "8.18.2")]
-#[wire_transient(ar_cancel_flag, doc = "Cancel previous annotations.")]
-#[wire_transient(ar_object_label_present_flag, doc = "Label syntax is present.")]
+#[wire_transient(ar_cancel_flag, domain = Flag, doc = "Cancel previous annotations.")]
+#[wire_transient(ar_object_label_present_flag, domain = Flag, doc = "Label syntax is present.")]
 #[wire_transient(
     ar_object_confidence_info_present_flag,
+    domain = Flag,
     doc = "A confidence width is present."
 )]
-#[wire_transient(ar_num_object_updates, doc = "Number of object updates.")]
+#[wire_transient(ar_num_object_updates, domain = Numeric, doc = "Number of object updates.")]
 pub struct VvcAnnotatedRegions {
     /// Pictures are optimized for a purpose other than user viewing.
+    #[wire(domain = Flag)]
     pub ar_not_optimized_for_viewing_flag: bool,
     /// Motion information was selected to represent object motion accurately.
+    #[wire(domain = Flag)]
     pub ar_true_motion_flag: bool,
     /// An object can be partially or entirely occluded.
+    #[wire(domain = Flag)]
     pub ar_occluded_object_flag: bool,
     /// Each new box signals whether the object is only partially visible.
+    #[wire(domain = Flag)]
     pub ar_partial_object_flag_present_flag: bool,
     /// Number of confidence bits minus one, if signalled.
+    #[wire(domain = Numeric)]
     pub ar_object_confidence_length_minus1: Option<u8>,
     /// Present even when the label table has no updates.
+    #[wire(domain = Structure)]
     pub labels: Option<VvcRegionLabels>,
     /// Updates in syntax order. An object index can occur more than once.
+    #[wire(domain = Structure)]
     pub objects: Box<[VvcRegionObject]>,
 }
 
@@ -79,49 +87,58 @@ pub struct VvcAnnotatedRegions {
 #[wire(name = "region_labels", spec = media_standards::H274_V4, syntax = "8.18.1", semantics = "8.18.2")]
 #[wire_transient(
     ar_object_label_language_present_flag,
+    domain = Flag,
     doc = "A language tag is present."
 )]
 #[wire_scope(language_alignment, doc = "One padding bit before the language tag.")]
-#[wire_transient(ar_bit_equal_to_zero, doc = "Zero padding before the language tag.")]
-#[wire_transient(ar_num_label_updates, doc = "Number of label updates.")]
+#[wire_transient(ar_bit_equal_to_zero, domain = Reserved, doc = "Zero padding before the language tag.")]
+#[wire_transient(ar_num_label_updates, domain = Numeric, doc = "Number of label updates.")]
 pub struct VvcRegionLabels {
     /// Unmodified RFC 5646 language tag, absent when unspecified.
+    #[wire(domain = Text)]
     pub ar_object_label_language: Option<Box<str>>,
     /// Assignments and cancellations in syntax order.
+    #[wire(domain = Structure)]
     pub updates: Box<[VvcRegionLabel]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "region_label", spec = media_standards::H274_V4, syntax = "8.18.1", semantics = "8.18.2")]
-#[wire_transient(ar_label_cancel_flag, doc = "Cancel the label assignment.")]
+#[wire_transient(ar_label_cancel_flag, domain = Flag, doc = "Cancel the label assignment.")]
 #[wire_scope(label_alignment, doc = "One padding bit before the label.")]
-#[wire_transient(ar_bit_equal_to_zero, doc = "Zero padding before the label.")]
+#[wire_transient(ar_bit_equal_to_zero, domain = Reserved, doc = "Zero padding before the label.")]
 pub struct VvcRegionLabel {
     /// Label identifier.
+    #[wire(domain = Identifier)]
     pub ar_label_idx: u8,
     /// None cancels the label. An empty string assigns an empty label.
+    #[wire(domain = Text)]
     pub ar_label: Option<Box<str>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "region_object", spec = media_standards::H274_V4, syntax = "8.18.1", semantics = "8.18.2")]
-#[wire_transient(ar_object_cancel_flag, doc = "Stop tracking this object.")]
+#[wire_transient(ar_object_cancel_flag, domain = Flag, doc = "Stop tracking this object.")]
 pub struct VvcRegionObject {
     /// Object identifier, independent of the label identifier.
+    #[wire(domain = Identifier)]
     pub ar_object_idx: u8,
     /// None cancels tracking, distinct from an update with no new fields.
+    #[wire(domain = Structure)]
     pub update: Option<VvcRegionUpdate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "region_update", spec = media_standards::H274_V4, syntax = "8.18.1", semantics = "8.18.2")]
-#[wire_transient(ar_object_label_update_flag, doc = "A new label identifier follows.")]
-#[wire_transient(ar_bounding_box_update_flag, doc = "Bounding box information changes.")]
-#[wire_transient(ar_bounding_box_cancel_flag, doc = "Cancel the object's previous box.")]
+#[wire_transient(ar_object_label_update_flag, domain = Flag, doc = "A new label identifier follows.")]
+#[wire_transient(ar_bounding_box_update_flag, domain = Flag, doc = "Bounding box information changes.")]
+#[wire_transient(ar_bounding_box_cancel_flag, domain = Flag, doc = "Cancel the object's previous box.")]
 pub struct VvcRegionUpdate {
     /// Absent when no new label identifier is signalled.
+    #[wire(domain = Identifier)]
     pub ar_object_label_idx: Option<u8>,
     /// The box and any associated confidence or visibility fields change together.
+    #[wire(domain = Structure)]
     pub bounding_box: VvcRegionBoxUpdate,
 }
 
@@ -136,16 +153,22 @@ pub enum VvcRegionBoxUpdate {
 #[wire(name = "region_box", spec = media_standards::H274_V4, syntax = "8.18.1", semantics = "8.18.2")]
 pub struct VvcRegionBox {
     /// Vertical offset in SubHeightC units from the cropped picture origin.
+    #[wire(domain = Numeric)]
     pub ar_bounding_box_top: u16,
     /// Horizontal offset in SubWidthC units from the cropped picture origin.
+    #[wire(domain = Numeric)]
     pub ar_bounding_box_left: u16,
     /// Width in SubWidthC units, possibly zero.
+    #[wire(domain = Numeric)]
     pub ar_bounding_box_width: u16,
     /// Height in SubHeightC units, possibly zero.
+    #[wire(domain = Numeric)]
     pub ar_bounding_box_height: u16,
     /// The object is only partially visible, if signalled.
+    #[wire(domain = Flag)]
     pub ar_partial_object_flag: Option<bool>,
     /// Unscaled confidence code, if signalled.
+    #[wire(domain = Numeric)]
     pub ar_object_confidence: Option<u16>,
 }
 

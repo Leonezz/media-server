@@ -418,16 +418,16 @@ impl From<HevcChromaFormatIdc> for u8 {
 #[wire(name = "conformance_window", spec = media_standards::H265_V10, syntax = "7.3.2.2.1")]
 pub struct HevcConformanceWindow {
     /// Left conformance cropping offset in SubWidthC luma-sample units (ue(v)).
-    #[wire(rename = "conf_win_left_offset")]
+    #[wire(domain = Numeric, rename = "conf_win_left_offset")]
     pub left_offset: u32,
     /// Right conformance cropping offset in SubWidthC luma-sample units (ue(v)).
-    #[wire(rename = "conf_win_right_offset")]
+    #[wire(domain = Numeric, rename = "conf_win_right_offset")]
     pub right_offset: u32,
     /// Top conformance cropping offset in SubHeightC luma-sample units (ue(v)).
-    #[wire(rename = "conf_win_top_offset")]
+    #[wire(domain = Numeric, rename = "conf_win_top_offset")]
     pub top_offset: u32,
     /// Bottom conformance cropping offset in SubHeightC luma-sample units (ue(v)).
-    #[wire(rename = "conf_win_bottom_offset")]
+    #[wire(domain = Numeric, rename = "conf_win_bottom_offset")]
     pub bottom_offset: u32,
 }
 
@@ -440,30 +440,33 @@ pub struct HevcConformanceWindow {
 )]
 #[wire_transient(
     vps_reserved_0xffff_16bits,
+    domain = Reserved,
     hex,
     doc = "Reserved 16-bit marker preceding profile_tier_level, written as 0xFFFF."
 )]
 #[wire_transient(
     vps_max_sub_layers_minus1,
+    domain = Numeric,
     doc = "Number of temporal layer slots in profile_tier_level (0..=6)."
 )]
 pub struct HevcVps {
     /// 4-bit VPS identifier (0..=15) referenced by SPSs and SEI messages.
-    #[wire(rename = "vps_video_parameter_set_id")]
+    #[wire(domain = Identifier, rename = "vps_video_parameter_set_id")]
     pub vps_id: HevcVpsId,
-    /// 1-bit flag indicating whether the base layer is included in this bitstream (1) or external (0).
-    #[wire(rename = "vps_base_layer_internal_flag")]
+    /// Describes the base layer as internal (1) or external (0), even when vps_base_layer_available_flag is zero.
+    #[wire(domain = Flag, rename = "vps_base_layer_internal_flag")]
     pub base_layer_internal_flag: bool,
     /// 1-bit flag indicating whether the base layer is available for decoding (1) or absent (0).
-    #[wire(rename = "vps_base_layer_available_flag")]
+    #[wire(domain = Flag, rename = "vps_base_layer_available_flag")]
     pub base_layer_available_flag: bool,
-    /// 6-bit maximum number of layers in the coded video sequence minus 1 (0..=63, total layers = value + 1).
-    #[wire(rename = "vps_max_layers_minus1")]
+    /// Maximum number of layers in a coded video sequence minus one. The six-bit value 63 is reserved.
+    #[wire(domain = Numeric, rename = "vps_max_layers_minus1")]
     pub max_layers_minus1: HevcMaxLayersMinus1,
     /// 1-bit flag indicating whether temporal sub-layer inter prediction is strictly nested for unrestricted upswitching.
-    #[wire(rename = "vps_temporal_id_nesting_flag")]
+    #[wire(domain = Flag, rename = "vps_temporal_id_nesting_flag")]
     pub temporal_id_nesting_flag: bool,
     /// General and optional per-sub-layer profile, tier, and level syntax for the coded video sequence.
+    #[wire(domain = Structure)]
     pub profile_tier_level: HevcRbspProfileTierLevel,
 }
 
@@ -621,10 +624,12 @@ impl From<HevcVps> for HevcNalUnit {
 )]
 #[wire_transient(
     log2_max_pic_order_cnt_lsb_minus4,
+    domain = Numeric,
     doc = "Unsigned Exp-Golomb code (0..=12) giving the bit width of slice_pic_order_cnt_lsb minus 4 (4..=16 bits, MaxPicOrderCntLsb = 1 << (value + 4))."
 )]
 #[wire_transient(
     sps_sub_layer_ordering_info_present_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether DPB ordering info is present for every temporal sub-layer (1) or only for the highest sub-layer (0)."
 )]
 #[wire_scope(
@@ -633,67 +638,78 @@ impl From<HevcVps> for HevcNalUnit {
 )]
 #[wire_transient(
     sps_max_dec_pic_buffering_minus1,
+    domain = Numeric,
     doc = "Maximum required decoded picture buffer size minus 1 (ue(v), 0..=15, DPB capacity = value + 1 pictures) for this sub-layer."
 )]
 #[wire_transient(
     sps_max_num_reorder_pics,
+    domain = Numeric,
     doc = "Maximum number of pictures reordered between decoding and output order (ue(v), 0..=sps_max_dec_pic_buffering_minus1) for this sub-layer."
 )]
 #[wire_transient(
     sps_max_latency_increase_plus1,
+    domain = Numeric,
     doc = "Maximum output latency increase above sps_max_num_reorder_pics plus 1 (ue(v)). 0 means no explicit latency limit."
 )]
 #[wire_transient(
     log2_min_luma_coding_block_size_minus3,
+    domain = Numeric,
     doc = "Log2 of the minimum luma coding block size minus 3 (ue(v), 0..=3, MinCbSizeY = 1 << (value + 3), 8..=64 samples)."
 )]
 #[wire_transient(
     log2_diff_max_min_luma_coding_block_size,
+    domain = Numeric,
     doc = "Difference between log2 CTB size and log2 minimum luma coding block size (ue(v)), bounding CTB size up to 64 samples."
 )]
 #[wire_transient(
     conformance_window_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether conformance_window cropping offsets follow (1) or the full coded picture is displayed (0)."
 )]
 #[wire_computed(
     cropped_resolution,
-    doc = "Display resolution after SubWidthC/SubHeightC crop"
+    domain = Text,
+    doc = "Display width and height as a width x height string after conformance cropping."
 )]
-#[wire_computed(rfc6381_codec, doc = "HEVC codec string derived from profile, tier, level and compatibility flags.", spec = media_standards::ISO_14496_15_2022, semantics = "Annex E.3")]
+#[wire_computed(rfc6381_codec, domain = Text, doc = "HEVC codec string derived from profile, tier, level and compatibility flags.", spec = media_standards::ISO_14496_15_2022, semantics = "Annex E.3")]
 #[wire_transient(
     sps_max_sub_layers_minus1,
+    domain = Numeric,
     doc = "Number of temporal layer slots in profile_tier_level (0..=6)."
 )]
 pub struct HevcSps {
     /// 4-bit identifier (0..=15) of the VPS referenced by this SPS.
-    #[wire(rename = "sps_video_parameter_set_id")]
+    #[wire(domain = Identifier, rename = "sps_video_parameter_set_id")]
     pub vps_id: HevcVpsId,
     /// 1-bit flag indicating whether temporal sub-layer inter prediction is strictly nested for unrestricted upswitching.
-    #[wire(rename = "sps_temporal_id_nesting_flag")]
+    #[wire(domain = Flag, rename = "sps_temporal_id_nesting_flag")]
     pub temporal_id_nesting_flag: bool,
     /// General and optional per-sub-layer profile, tier, and level syntax for this sequence.
+    #[wire(domain = Structure)]
     pub profile_tier_level: HevcRbspProfileTierLevel,
     /// Sequence parameter set identifier (ue(v), 0..=15) referenced by PPSs and SEI messages.
-    #[wire(rename = "sps_seq_parameter_set_id")]
+    #[wire(domain = Identifier, rename = "sps_seq_parameter_set_id")]
     pub sps_id: HevcSpsId,
     /// Chroma sampling format. Only 4:4:4 signals separate_colour_plane_flag.
     #[wire(values = HevcChromaFormatIdc)]
     pub chroma_format_idc: HevcChromaFormatIdc,
     /// Conditional 1-bit flag (present only when chroma_format_idc is 3) indicating independent coding of the three 4:4:4 colour planes.
+    #[wire(domain = Flag)]
     pub separate_colour_plane_flag: bool,
     /// Coded picture width in luma samples before conformance cropping (non-zero ue(v)).
-    #[wire(unit = "px")]
+    #[wire(domain = Numeric, unit = "px")]
     pub pic_width_in_luma_samples: NonZeroU32,
     /// Coded picture height in luma samples before conformance cropping (non-zero ue(v)).
-    #[wire(unit = "px")]
+    #[wire(domain = Numeric, unit = "px")]
     pub pic_height_in_luma_samples: NonZeroU32,
     /// Conditional conformance cropping offsets present when conformance_window_flag is 1.
+    #[wire(domain = Structure)]
     pub conformance_window: Option<HevcConformanceWindow>,
     /// Luma sample bit depth minus 8 on the wire (ue(v), 0..=8), decoded as 8..=16 bits per luma sample.
-    #[wire(rename = "bit_depth_luma_minus8")]
+    #[wire(domain = Numeric, rename = "bit_depth_luma_minus8")]
     pub bit_depth_luma: HevcBitDepth,
     /// Chroma sample bit depth minus 8 on the wire (ue(v), 0..=8), decoded as 8..=16 bits per chroma sample.
-    #[wire(rename = "bit_depth_chroma_minus8")]
+    #[wire(domain = Numeric, rename = "bit_depth_chroma_minus8")]
     pub bit_depth_chroma: HevcBitDepth,
 }
 
@@ -985,16 +1001,19 @@ impl From<HevcSps> for HevcNalUnit {
 )]
 pub struct HevcPps {
     /// Picture parameter set identifier (ue(v), 0..=63) referenced by slice segment headers.
-    #[wire(rename = "pps_pic_parameter_set_id")]
+    #[wire(domain = Identifier, rename = "pps_pic_parameter_set_id")]
     pub pps_id: HevcPpsId,
     /// Identifier of the active SPS referenced by this PPS (ue(v), 0..=15).
-    #[wire(rename = "pps_seq_parameter_set_id")]
+    #[wire(domain = Identifier, rename = "pps_seq_parameter_set_id")]
     pub sps_id: HevcSpsId,
     /// 1-bit flag controlling whether dependent_slice_segment_flag appears in non-first slice segment headers.
+    #[wire(domain = Flag)]
     pub dependent_slice_segments_enabled_flag: bool,
     /// 1-bit flag indicating whether pic_output_flag is present in slice segment headers referencing this PPS.
+    #[wire(domain = Flag)]
     pub output_flag_present_flag: bool,
-    /// 3-bit count (0..=7) of reserved slice_reserved_flag bits in slice segment headers referencing this PPS.
+    /// Count of extra slice header bits (0 to 7). Annex F assigns meanings to the first two when applicable.
+    #[wire(domain = Numeric)]
     pub num_extra_slice_header_bits: HevcExtraSliceHeaderBits,
 }
 

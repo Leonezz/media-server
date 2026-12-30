@@ -252,12 +252,15 @@ impl InspectLabel for Av1SpatialId {}
 )]
 #[wire_transient(
     extension_header_reserved_3bits,
+    domain = Reserved,
     doc = "Reserved 3-bit padding at the end of the OBU extension header, set to zero by encoders and ignored by decoders."
 )]
 pub struct Av1ObuExtensionHeader {
     /// Three-bit temporal layer identifier (0 to 7) for scalable operating-point filtering.
+    #[wire(domain = Identifier)]
     pub temporal_id: Av1TemporalId,
     /// Two-bit spatial layer identifier (0 to 3) for scalable operating-point filtering.
+    #[wire(domain = Identifier)]
     pub spatial_id: Av1SpatialId,
 }
 
@@ -338,16 +341,19 @@ impl WireInspect for Av1ObuExtensionHeader {
 )]
 #[wire_transient(
     obu_forbidden_bit,
-    doc = "Forbidden bit at the start of the OBU.",
+    domain = Fixed,
+    doc = "Fixed zero bit at the start of the OBU.",
     note = "Must be zero.",
     constraint = "6.2.2"
 )]
 #[wire_transient(
     obu_extension_flag,
+    domain = Flag,
     doc = "Flag indicating that a 1-byte obu_extension_header follows the first OBU header byte."
 )]
 #[wire_transient(
     obu_reserved_1bit,
+    domain = Reserved,
     doc = "Reserved 1-bit padding at the end of the first OBU header byte, set to zero by encoders and ignored by decoders."
 )]
 pub struct Av1ObuHeader {
@@ -355,10 +361,10 @@ pub struct Av1ObuHeader {
     #[wire(values = Av1ObuType)]
     pub obu_type: Av1ObuType,
     /// Optional 1-byte OBU extension header carrying temporal and spatial layer identifiers when obu_extension_flag is set.
-    #[wire(rename = "obu_extension_header")]
+    #[wire(domain = Structure, rename = "obu_extension_header")]
     pub extension: Option<Av1ObuExtensionHeader>,
     /// Signals a LEB128 payload length before the OBU data. Without it the enclosing unit bounds the payload.
-    #[wire(rename = "obu_has_size_field")]
+    #[wire(domain = Flag, rename = "obu_has_size_field")]
     pub has_size_field: bool,
 }
 
@@ -455,39 +461,45 @@ impl WireEncode for Av1ObuHeader {
 #[wire(name = "av1_obu", spec = media_standards::AV1, syntax = "5.3.1", semantics = "6.2.1")]
 #[wire_transient(
     frame_payload,
+    domain = Structure,
     rename = "payload",
     id = "frame_payload",
     doc = "Payload bytes of an OBU_FRAME combining a frame header and its tile group."
 )]
 #[wire_transient(
     header_payload,
+    domain = Structure,
     rename = "payload",
     id = "header_payload",
     doc = "Payload bytes of an OBU_FRAME_HEADER containing a standalone frame header."
 )]
 #[wire_transient(
     tile_payload,
+    domain = Structure,
     rename = "payload",
     id = "tile_payload",
     doc = "Payload bytes of an OBU_TILE_GROUP containing coded tile data."
 )]
 #[wire_transient(
     redundant_payload,
+    domain = Structure,
     rename = "payload",
     id = "redundant_payload",
     doc = "Payload bytes of an OBU_REDUNDANT_FRAME_HEADER repeating the current frame header for error resilience."
 )]
 #[wire_transient(
     obu_size,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Length of the OBU payload encoded as leb128().",
     syntax = "4.10.5"
 )]
 pub struct Av1Obu {
     /// One- or two-byte OBU header identifying the payload type, optional layer IDs, and size-field presence.
-    #[wire(rename = "obu_header")]
+    #[wire(domain = Structure, rename = "obu_header")]
     pub header: Av1ObuHeader,
-    /// Raw OBU payload bytes (used directly for OBU types other than frame, frame header, tile group, and redundant frame header).
+    /// Payload selected by obu_type, including sequence or metadata syntax, padding and reserved data.
+    #[wire(domain = Contextual)]
     pub payload: Bytes,
 }
 
@@ -671,6 +683,7 @@ impl WireEncode for Av1Obu {
 )]
 #[wire_transient(
     unparsed,
+    domain = Opaque,
     doc = "Trailing stream bytes left unparsed after an OBU error or after reaching the maximum OBU count."
 )]
 pub struct Av1ObuStream {

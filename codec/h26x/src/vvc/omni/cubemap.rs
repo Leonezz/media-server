@@ -48,19 +48,25 @@ geometry_codes!(
  reference(spec=media_standards::H266_V4,clause="Annex D.12.5",role=semantics))]
 #[wire_transient(
     gcmp_cancel_flag,
+    domain = Flag,
     doc = "Cancels any previous generalized cubemap projection."
 )]
-#[wire_transient(gcmp_guard_band_flag, doc = "Cubemap guard band parameters follow.")]
+#[wire_transient(gcmp_guard_band_flag, domain = Flag, doc = "Cubemap guard band parameters follow.")]
 pub struct VvcGeneralizedCubemapProjection {
     /// Persists in output order beyond this picture.
+    #[wire(domain = Flag)]
     pub gcmp_persistence_flag: bool,
     /// Face layout in Table 10.
+    #[wire(values = VvcCubemapPacking)]
     pub gcmp_packing_type: VvcCubemapPacking,
     /// Function for adjusting the sample location on each face.
+    #[wire(values = VvcCubemapMapping)]
     pub gcmp_mapping_function_type: VvcCubemapMapping,
     /// Six full faces, or four half faces surrounding the full centre face.
+    #[wire(domain = Structure)]
     pub faces: Box<[VvcCubemapFace]>,
     /// Guard bands between faces and optionally on the projected picture boundary.
+    #[wire(domain = Structure)]
     pub guard_band: Option<VvcCubemapGuardBand>,
 }
 
@@ -68,10 +74,13 @@ pub struct VvcGeneralizedCubemapProjection {
 #[wire(name = "face", spec = media_standards::H274_V4,syntax = "8.15.3.1",semantics = "8.15.3.2")]
 pub struct VvcCubemapFace {
     /// Cube face at this packing position.
+    #[wire(values = VvcCubemapFaceIndex)]
     pub gcmp_face_index: VvcCubemapFaceIndex,
     /// Counterclockwise rotation in Table 11.
+    #[wire(values = VvcCubemapRotation)]
     pub gcmp_face_rotation: VvcCubemapRotation,
     /// Coefficients for explicit mapping only.
+    #[wire(domain = Structure)]
     pub mapping: Option<VvcCubemapCoefficients>,
 }
 
@@ -79,12 +88,16 @@ pub struct VvcCubemapFace {
 #[wire(name = "mapping", spec = media_standards::H274_V4,syntax = "8.15.3.1",semantics = "8.15.3.2")]
 pub struct VvcCubemapCoefficients {
     /// Coded horizontal coefficient, before conversion to a real number.
+    #[wire(domain = Numeric)]
     pub gcmp_function_coeff_u: u8,
     /// The horizontal adjustment depends on the vertical location.
+    #[wire(domain = Flag)]
     pub gcmp_function_u_affected_by_v_flag: bool,
     /// Coded vertical coefficient, before conversion to a real number.
+    #[wire(domain = Numeric)]
     pub gcmp_function_coeff_v: u8,
     /// The vertical adjustment depends on the horizontal location.
+    #[wire(domain = Flag)]
     pub gcmp_function_v_affected_by_u_flag: bool,
 }
 
@@ -92,10 +105,13 @@ pub struct VvcCubemapCoefficients {
 #[wire(name = "guard_band", spec = media_standards::H274_V4,syntax = "8.15.3.1",semantics = "8.15.3.2")]
 pub struct VvcCubemapGuardBand {
     /// Coded content type, including reserved values.
+    #[wire(values = VvcGuardBandType)]
     pub gcmp_guard_band_type: VvcGuardBandType,
     /// Guard bands are also present at the exterior boundary.
+    #[wire(domain = Flag)]
     pub gcmp_guard_band_boundary_exterior_flag: bool,
     /// Number of guard samples in the projected picture minus one.
+    #[wire(domain = Numeric)]
     pub gcmp_guard_band_samples_minus1: u8,
 }
 

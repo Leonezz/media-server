@@ -418,6 +418,68 @@ fn id3v1_preserves_text_padding_and_only_splits_a_nonzero_v11_track() {
 }
 
 #[test]
+fn version_and_genre_codes_keep_their_edition_and_unassigned_bytes() {
+    use wire_codec::{ValueDomain, ValueStatus};
+
+    for (major, spec) in [
+        (2, &media_standards::ID3V2_2),
+        (3, &media_standards::ID3V2_3),
+        (4, &media_standards::ID3V2_4),
+    ] {
+        let mut input = *b"ID3\x00\0\0\0\0\0\0";
+        input[3] = major;
+        let report = Id3v2Header::inspect_slice(&input);
+        assert!(report.is_ok());
+        let node = report.tree.find_by_path("major").unwrap();
+        assert_eq!(node.value_info().unwrap().refs[0].spec, spec);
+        assert_eq!(
+            report
+                .tree
+                .find_by_path("flags")
+                .unwrap()
+                .desc
+                .semantics
+                .domain,
+            Some(ValueDomain::Bitmask)
+        );
+    }
+    let invalid = Id3v2Header::inspect_slice(b"ID3\xff");
+    let code = invalid.tree.find_by_path("major").unwrap();
+    assert_eq!(code.status, NodeStatus::Invalid);
+    assert_eq!(code.value_info().unwrap().status, ValueStatus::Forbidden);
+    let short = Id3v2Header::inspect_slice(b"ID3");
+    assert!(
+        short
+            .tree
+            .find_by_path("major")
+            .unwrap()
+            .value_info()
+            .is_none()
+    );
+
+    let mut input = [0; Id3v1Tag::LEN];
+    input[..3].copy_from_slice(b"TAG");
+    for (code, expected) in [
+        (0, Some(("Blues", ValueStatus::Assigned))),
+        (79, Some(("Hard Rock", ValueStatus::Assigned))),
+        (80, Some(("Folk", ValueStatus::Private))),
+        (125, Some(("Dance Hall", ValueStatus::Private))),
+        (126, None),
+        (255, None),
+    ] {
+        input[127] = code;
+        let report = Id3v1Tag::inspect_slice(&input);
+        assert_eq!(report.parsed.unwrap().genre, code);
+        let genre = report.tree.find_by_path("genre").unwrap();
+        assert_eq!(genre.value_info().map(|v| (v.label, v.status)), expected);
+    }
+    let short = Id3v1Tag::inspect_slice(&input[..127]);
+    let missing = short.tree.find_by_path("genre").unwrap();
+    assert_eq!(missing.status, NodeStatus::Truncated);
+    assert!(missing.value_info().is_none());
+}
+
+#[test]
 fn semantics_pin_each_id3_edition_and_localize_header_footer_and_v1_fields() {
     use wire_codec::{FieldRole, RefRole};
 
@@ -520,12 +582,15 @@ fn semantics_pin_each_id3_edition_and_localize_header_footer_and_v1_fields() {
             rv1.tree.node_at_bit(BitPos::from_byte(range.start)),
             BitHit::Node(node.id)
         );
-        assert_eq!(
-            node.semantics()
-                .refs()
-                .map(|r| (r.spec, r.clause, r.role))
-                .collect::<Vec<_>>(),
-            vec![(&media_standards::ID3V1, None, RefRole::Syntax)]
-        );
+        let refs: Vec<_> = node.semantics().refs().copied().collect();
+        let mut expected = vec![media_standards::ID3V1.reference(RefRole::Syntax, None)];
+        if path == "genre" {
+            expected.insert(
+                0,
+                media_standards::ID3V2_3.reference(RefRole::ValueTable, Some("Appendix A")),
+            );
+            assert_eq!(node.value_info().unwrap().label, "Other");
+        }
+        assert_eq!(refs, expected);
     }
 }

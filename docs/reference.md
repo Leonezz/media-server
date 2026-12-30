@@ -146,7 +146,7 @@
 | **H.266 / VVC** | `codec-vvc`<br>`codec-h26x` | 解析 Annex B、VPS / SPS / PPS / APS、图像头、切片头、SEI 与 HRD 时序。按生效配置组装访问单元，保留防竞争字节与切片范围。支持单层与多层输出层集提取、参考列表、显示顺序和[受限的原生画面重建](#vvc-av2) | [ITU-T H.266（01/2026）](https://www.itu.int/rec/T-REC-H.266-202601-I/en) §7、§8、Annex B、C、D |
 | **VP8 视频帧头、算术熵解码与 `vpcC`** | `codec-vp8`<br>`codec-common` | • RFC 6386 §7.3 布尔算术熵解码器（`Vp8BoolDecoder`）、§9.1–§9.2 3 字节未压缩帧标签、关键帧起始码（`0x9D 0x01 0x2A`）、14-bit 尺寸与上采样比例、`color_space` / `clamping_type` O(1) 零分配检视与零拷贝 `Vp8Frame` 分区切片<br>• 完整实现 WebM / ISO-BMFF `VPCodecConfigurationRecord`（8 字节裸 `vpcC` 与 12 字节 `VpcCFullBox` 自适应解析生成） | • **IETF RFC 6386** (*VP8 Data Format and Decoding Guide*)<br>• **WebM VP Codec ISO Media File Format Binding (`vpcC` v1)** |
 | **VP9 未压缩头、Superframe 与 `vp09.*`** | `codec-vp9`<br>`codec-common` | • VP9 Bitstream Spec §6.2 未压缩帧头解析与生成（Profile 0–3、8/10/12-bit、`ShowExistingFrame` / `KeyFrame` / `IntraOnly` / `InterFrame`、色彩空间至 CICP 三元组映射、编码尺寸与渲染尺寸）<br>• Annex B Superframe 索引零拷贝拆包（`split_superframe`）与打包（`pack_superframe`），以及 `vp09.PP.LL.DD...` WebCodecs 参数串双向解析 | • **WebM VP9 Bitstream & Decoding Process Specification (v0.6)**<br>• **WebM VP Codec ISO Media File Format Binding**<br>• **IETF RFC 6381** |
-| **AV1 OBU 流、序列头与 `av1C`** | `codec-av1`<br>`codec-common` | • AV1 §5.3 Open Bitstream Unit（`Av1ObuHeader`、可选扩展头 `temporal_id`/`spatial_id`、`leb128()` 长度定界）零拷贝流式切分与重封装<br>• AV1 §5.5 `sequence_header_obu()` 与 `color_config()` 跨字段规范校验解析与生成，Temporal Unit 关键帧快速检视<br>• 完整实现 AV1-ISOBMFF v1.2.0 `AV1CodecConfigurationRecord`（`av1C`）及 `av01.<profile>.<level><tier>.<bitDepth>...` RFC 6381 参数串双向解析 | • **AOMedia AV1 Bitstream & Decoding Process Specification v1.0.0**<br>• **AOMedia AV1 Codec ISO Media File Format Binding v1.2.0**<br>• **IETF RFC 6381** |
+| **AV1 OBU 流、序列头与 `av1C`** | `codec-av1`<br>`codec-common` | • AV1 §5.3 Open Bitstream Unit（`Av1ObuHeader`、可选扩展头 `temporal_id`/`spatial_id`、`leb128()` 长度定界）零拷贝流式切分与重封装<br>• AV1 §5.5 `sequence_header_obu()` 与 `color_config()` 跨字段规范校验解析与生成，Temporal Unit 关键帧快速检视<br>• AV1-ISOBMFF v1.3.0 `AV1CodecConfigurationRecord`（`av1C`）及 `av01.<profile>.<level><tier>.<bitDepth>...` RFC 6381 参数串双向解析。参数串缺省尾部表示 4:2:0、BT.709 和有限范围。显式 `02.02.02` 保留未指定的色彩描述。生成时优先使用样本条目的 `nclx`，否则读取序列头的声明和范围 | • **AOMedia AV1 Bitstream & Decoding Process Specification v1.0.0**<br>• **AOMedia AV1 Codec ISO Media File Format Binding v1.3.0**<br>• **IETF RFC 6381** |
 | **AV2** | `codec-av2` | 解析 OBU、序列头、多帧头、内容解释、帧头与分块组。按时间单元关联参考槽、编码画面、隐式输出和已有画面的再次显示（SEF）。支持[受限的原生画面重建](#vvc-av2)和[实验性 MP4 封装](#av2-isobmff) | [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) §5、§7、Annex B |
 | **AAC（MPEG-4 Audio）全规格配置解析** | `codec-aac`<br>`codec-common` | • 完整解析与序列化 `AudioSpecificConfig`，覆盖全部标准 Audio Object Types（AAC Main / LC / SSR / LTP、SBR / HE-AAC、PS / HE-AAC v2、ER-AAC-ELD 等）<br>• 子配置完备支持：`GASpecificConfig`、`ProgramConfigElement`、`ELDSpecificConfig`、`SSCSpecificConfig`、`TTSSpecificConfig`、`CELPSpecificConfig`、`HVXCSpecificConfig`、`DSTSpecificConfig`、`ALSSpecificConfig`、`SLSSpecificConfig`、`StructuredAudioSpecificConfig`、`ErrorProtectionSpecificConfig` | • **ISO/IEC 14496-3** (*Information technology — Coding of audio-visual objects — Part 3: Audio*) |
 | **Opus 规范级包帧、多声道头与容器封装** | `codec-opus`<br>`codec-common` | • RFC 6716 §3.1 32 项闭合 `OpusTocConfig`、§3.2 `Code 0..=3`（CBR/VBR、双字节帧长编码、多字节 Padding、120ms 时长上限校验）零拷贝 `OpusPacket` 与 O(1) `OpusPacketSummary`、§4.2.3 SILK LBRR 带内 FEC 与 DTX 检测<br>• RFC 7845 `OpusHead`（Q7.8 定点增益、Family 0 单/双声道、Family 1 `1..=8` 声道 Vorbis 环绕声布局、RFC 8486 Family 2/3 ACN/SN3D 与 S16LE Q15 投影矩阵 Ambisonics、Family 255 离散声道）与 `OpusTags`（含 `R128_TRACK_GAIN` / `R128_ALBUM_GAIN`）<br>• 完整实现 ISO-BMFF `OpusSpecificBox`（`dOps` 大端封装）与 `OpusHead` 无损互转 | • **IETF RFC 6716** (*Definition of the Opus Audio Codec*)<br>• **IETF RFC 7845** (*Ogg Encapsulation for the Opus Audio Codec*)<br>• **IETF RFC 8486** (*Ambisonics in an Ogg Opus Container*)<br>• **Xiph.Org Opus in ISO Base Media File Format (`dOps`)** |
@@ -271,6 +271,7 @@ Studio 是 YAMS Server 的可选浏览器控制台。服务端可独立运行。
 | 生成本地测试文件 | `./yam_client pipe -i synthetic -o sample.mp4 -o sample.m4s --duration 3s` | 一次写出 MP4 和分片 MP4。请在空目录运行，避免与已有文件冲突 |
 | 检查本机 YAMS Server 跨协议分发 | `./yam_client --format json matrix --ingest rtmp --egress httpflv,rtsp` | 先用示例配置启动 Server。自动发现端口、推流、拉流和清理，核对 `passed` 为 2 且 `failed` 为 0。任意用例失败，命令以非零状态退出 |
 | 从直播录制分析样本 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 10s -o capture.flv` | 确认源编码可封装为 FLV，结束后用桌面 Analyzer 打开或运行 `./yams-probe doctor capture.flv` |
+| 追查客户端交付过程 | `./yam_client pull "$STREAM_URL" --protocol httpflv --duration 5s --tap-out trace.jsonl` | 用新的文件名保存脱敏事件。拉流结束后[按会话反查帧与传输单元](#反查客户端交付事件) |
 
 `push --source ts` 和 `pipe --in-format ts` 可以从文件或标准输入读取 MPEG-TS。`pipe` 对本地文件识别 `.ts` 扩展名，显式格式优先。运行 `./yam_client pipe -i - --in-format ts -o copy.ts < source.ts` 可将输入解复用后重新封装。支持 188、192 和 204 字节包，按节目表选择首个匹配节目的音视频轨和相关的 VVC 时间层。向 RTSP 推送时，如果节目表已声明 VVC 和音频，客户端会在探测总期限内等待两条轨的实际配置。只更换音频 PID 时仍按原视频的解码时钟交织。连续计数中断、同步丢失和结尾截断会报错。当节目时钟（PCR）到达解码时间（DTS），且语法、参考配置和各层顺序能确认画面完整时，解复用器可交付已按声明长度收齐的 VVC 画面。未声明 PES 长度时，还要求已建立配置、PES 从带时间戳的访问单元分隔符（AUD）开始，并在接收到该 PES 后观察到适用的 PCR。低延迟 HRD 允许后续数据迟到时仍须等待。音频不会因读入超时而越过正在组装的视频。正常读到文件末尾时排空其余完整画面。标准输入不能循环播放，TS 输入不接受 MP4 轨道编号或解密选项。
 
@@ -481,10 +482,11 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 
 **复现当前选择。** 在本地录制或内置示例中按 `y`，查看当前已确认选择对应的命令。可以用 `Tab` 切到 v1 JSON 计划，按预览里的 `run` 命令在相同输入上执行。按 `Esc` 返回，按 `Enter` 退出并打印当前文本，工具不会执行该命令。选区只生成导出预演。不能精确还原时，请查看预览中的范围说明。直播地址和未完成索引的输入不能直接生成复现命令。
 
-**检查直播。** 将文件名换成 URL。HTTP(S) 需要用 `--protocol` 指明协议。协议选择、MoQ 证书、`--strip-transport` 和采集上限与 `capture` 共用。
+**检查直播。** 将文件名换成 URL。HTTP(S) 需要用 `--protocol` 指明协议。协议选择、[交付策略](#跟踪直播与分析最终快照)、MoQ 证书、`--strip-transport` 和采集上限与 `capture` 共用。
 
 ```bash
 ./target/debug/yams-probe tui "$STREAM_URL" --protocol httpflv --view timing --max-records 5000
+./target/debug/yams-probe tui "$RTSP_URL" --delivery live
 ```
 
 - `L` 在跟随最新记录（FOLLOW）与固定当前选择（PINNED）之间切换。预选其他行时自动固定位置，新记录仍会追加到列表。
@@ -508,10 +510,11 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 ./yams-probe query issues --demo --code DTS_ROLLBACK
 ```
 
-按编码或具体输入运行 `capabilities` 时，终端只显示相关编码。JSON 保留读取器和协议清单。能力分三个范围判断。
+按编码或具体输入运行 `capabilities` 时，终端只显示相关编码。JSON 保留读取器和协议清单，按以下范围列出能力。
 
 | 范围 | 如何解释 |
 | --- | --- |
+| `data.protocols` | 采集驱动支持的选项。`live_delivery` 表示可选 `--delivery live`。`request_keyframe` 表示支持请求关键帧，实际生效还取决于会话和对端 |
 | `data.codecs` | 当前构建安装的分析器、解码器和语法检查器。视频参考列表和参考槽对应不同的查询方式。检查 `motion_model` 和 `max_trace_depth` |
 | `data.tracks` | 当前输入的轨道是否已建立媒体索引，以及封装和配置是否允许预览或语法检查。容器可提供 `capabilities.reason` |
 | `data.record` | 本条记录是否是可解码的媒体，是否有参考列表和可深读单元，是否已损坏或受前序损坏影响。配置记录仍可查看基本语法 |
@@ -521,21 +524,27 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 | `query` 对象 | 可查内容 |
 | --- | --- |
 | `tracks`、`records`、`configs`、`units` | 轨道、记录、配置代次和编码单元。`records` 的 `--where` 与 `--select` 共用桌面端字段注册表。动态语法路径有歧义时用 `syntax.unit[N].字段` 限定。跨页重组的编码单元用 `source_ranges` 列出各段字节，`range` 为 `null` |
-| `parameter-changes` | AVC、HEVC 参数表按处理顺序给出的安装、重复、拒绝、忽略和失效结果。`ordinal` 是原始列表中的零基位置。`phase` 区分配置、描述、单个带内 NAL、当前图像之前的批次和延后到后续样本的批次 |
+| `parameter-changes` | AVC、HEVC 参数表按处理顺序给出的安装、重复、拒绝、忽略和失效结果。`change.ordinal` 通常是原始列表中的零基位置。RTP 中没有对应物理单元的变更使用本条记录内的提交序号。`phase` 区分配置、描述、单个带内 NAL、当前图像之前的批次和延后到后续样本的批次 |
 | `parameters` | 已安装的参数集及使用次数。`--declared-by 记录编号` 按声明列出使用它的完整图像中的切片，另加 `--record` 可限定使用者。`query units` 的 `activation` 给出成功成图的切片依赖。仅完成局部解析时给出 `selection`，不会计入反查 |
 | `framing` | FLV、Matroska 和 MP4 中 AVC、HEVC 样本的长度字段宽度、配置来源和读取结果。用 `--declared-by` 反查配置记录的使用者，或用 `--description 包编号,轨道编号,条目序号` 反查 MP4 样本描述。条目序号从 1 开始 |
 | `packets`、`transport`、`signaling` | 包与记录的关联、传输及信令元数据。传输事件使用独立编号。查询不输出报文正文 |
+| `signaling` 中的 `rtp_negotiation` | RTSP、WHEP 接收方收到的远端 SDP 的协商编号。描述中的候选项未必会安装。发送的本地 SDP 和局部更新不会冒充该描述 |
+| `transport` 中的 `rtp_track` 和 `rtp_binding` | 接收轨安装后才有 `rtp_track`。它记录媒体段、主 PT、实际编码、时钟率和可选 RTX 映射。媒体段、格式项及属性位置从 0 开始，静态映射没有 `rtpmap` 属性位置。用 `--negotiation N` 查该次协商的配置与接收决策，可再加 `--track-key K` 限定接收轨。轨道键可为 0，与分析器轨道编号、SSRC、窗口代次独立。查询计划中对应参数为 `negotiation`、`track_key`，不能同时按队列帧号查询 |
 | `transport` 中的 `rtp` | RTSP、WHEP 采集按输入单元 `unit` 记录序号跳跃、RTX 解封装和重排窗口的接纳结果。`packet_id` 指向原始输入包。RTSP 在同一次拉流中从 UDP 回退到 TCP 时继续分配输入编号，重新建立轨道和接收窗口。WebRTC 直连 UDP 的本地端口按接收或选定发送的套接字记录，通配绑定保留未指定的 IP。发送方向的采集事件不能代替底层写入确认。`retired_source` 表示旧来源，`auxiliary_rejected` 表示填充、修复或电话事件包不符合当前接收窗口的条件。`ingest_failed` 表示接收处理出错，未得到接纳结果。`repaired_gap` 只表示缺口检测器的结果，实际参与组帧的记录见 `records` |
 | `transport` 中的 `live_queue` | RTSP、WHEP 的 Live 交付记录触发操作 `trigger` 和实际效果 `effect`。例如帧 22 触发帧数上限时，`trigger.frame_seq` 为 22，受影响的 `effect.frame` 可为 11。若在接收新帧时发现恢复超时，`offer` 保留该帧号。定时器触发的 `deadline` 没有输入帧。`header_scheduled` 与 `trimmed` 记录队列槽位变化，同一配置头可在一次操作内移除后重新排入，不能据此统计实际丢帧或重播次数。配置重放沿用原帧号，提交编号单独分配。使用 Live 策略的 `yam_client --tap-out` 记录对应的 `LiveQueue` 事件。分析器内置采集默认使用 Ordered，未采集到决定时无法判定裁剪原因 |
 | `transport` 中的 `delivery` | RTSP、WHEP 拉流以 `frame_seq` 关联帧来源和交付。每次 `submitted` 有独立 `submission`，与对应的 `flushed`、`flush_failed`、`flush_timed_out` 或 `flush_cancelled` 共用编号。`records` 的 `delivery_events` 可反查采集端实际接收的提交和刷新。仅 `offered` 不能证明已发送，仅 `submitted` 不能证明已刷新，`flushed` 只确认本地接收端 |
 | `pictures`、`displays` | 分别按重建和显示顺序列出，保留隐藏图像和重显示来源。需要轨道提供显示索引，例如 VP9 超帧。H.264 的参考关系可通过 `inspect` 查看 |
 | `gops`、`timing`、`issues` | 视频 GOP、时间轴与诊断事件。时间窗口命中任一成员就返回整组 GOP。到达时钟只使用真实采集时间，记录取最早关联包 |
 
+`query transport --queue-frame-seq 11` 只查与本次交付驱动输入序号 11 相关的队列决定，即使该帧从未送达、没有分析记录编号也可查询。`queue_role` 给出它在每条决定中的角色。`trigger` 表示触发操作，`subject` 表示受到影响，两者相同时只返回一行 `trigger_and_subject`。在[直播分析计划](#跟踪直播与分析最终快照)中使用 `queue_frame_seq`。筛选发生在分页之前，不能与 `--record` 等媒体筛选条件合用。
+
 `--records 100..200` 与 `--from 5s --to 6s` 均左闭右开。时间单位有 `s`、`ms` 和 `us`，默认按 PTS 筛选，也可选 `dts` 或 `arrival`。`frame.pts` 等注册字段沿用毫秒，`timing` 同时保留微秒和索引提供的时基。缺失时间用 `null` 表示。分页默认 100 行，最多 10000 行。将 `data.next_cursor` 传给同一输入和筛选条件的 `--cursor`，直到其为 `null`。
 
 `info`、`capabilities` 和 `query` 接受 `--format text|json|ndjson`。JSON 包含版本化的 `schema`、`status`、`source`、`selection`、`data`、`coverage` 和 `diagnostics`。分页 NDJSON 每项一个 `row` 事件，以 `end` 事件结束。字段缺失、有歧义或文本受保护时，按行返回 `field_status` 和部分结果。分页本身不算缺失。
 
 默认成功退出码为 0，输入读取或分析失败为 1，参数错误为 2。`doctor --fail-on warning|error` 写完原格式报告后，命中阈值返回 3。请求的能力不可用返回 4，`--require-complete` 遇到部分结果时写完报告返回 5。
+
+要核对动态 PT，先在同一份采集的查询计划里读取 `query.signaling` 和 `query.transport`。每条已知协商编号的接收决策都可通过 `rtp_binding.configuration` 追到配置的传输事件，通过 `rtp_binding.remote_sdp` 追到信令。仅当 `state` 为 `unique` 时才有唯一的 `id`。`missing` 表示快照中没有定义，`conflict` 表示同一身份有多个声明。决策缺少协商编号时整个绑定为 `null`。不同采集中的编号不能拼接使用。
 
 `inspect --path` 只筛选显示的字段，完整性仍按所选语法树判断。例如，Enhanced FLV 多轨视频的 `track[i].track_data.composition_time` 保留各轨自己的 24 位偏移。只要树中还有未展开的非空轨道载荷，报告就会包含 `opaque_payload`，即使所选偏移已完整读取。未选定轨道时，这些偏移不会绑定到整条记录的时钟。
 
@@ -575,6 +584,22 @@ cargo build --release -p analyzer-cli --features tui,deep-analysis
 独立带内 NAL 的头部损坏时，如果仍可识别为 SPS、PPS 或 VPS，`parameter-changes` 保留原单元和 `rejected`，无法确认的参数编号为 `null`。MP4 按整个样本提交。样本被拒绝时保留可检查的语法和诊断，丢弃该样本的试算变更。
 
 在 MPEG-TS 中，AVC 和 HEVC 的参数集可以独占一个 PES。本地文件中的独立参数有自己的记录，可以从 `query parameter-changes` 追溯到原始包，不计作带时间戳的图像。合成配置只关联实际进入该配置的参数。直播采集在下一张图像交付时带回之前的独立参数。HLS 跳过重叠的图像时，已生效的参数更新仍能追溯到原分段，跳过的图像不计入样本数。采集结束前尚未等到图像的尾部更新可能没有进入快照。
+
+**追溯 RTSP 和 WHEP 的 AVC、HEVC 参数集。** 从 `query units` 的 `activation` 找到声明记录，再用 `query parameters` 和 `query parameter-changes` 核对安装和变更来源。`rtp_parameter_source.kind` 的取值见下表。
+
+| 取值 | 能确认的来源 |
+| --- | --- |
+| `negotiated` | SDP 中声明的参数 |
+| `packets` | `packets` 按组装顺序列出已关联的包编号，可与 `query packets` 对照。`packet_nal` 是聚合包内从 0 开始的 NAL 序号，单个 NAL 和分片均为 0。`incomplete` 表示包来源是否有缺口 |
+| `before_gap` | 来自缺口之前的缓存。恢复时沿用该值不代表再次收到声明 |
+| `no_unique_packet` | 观察到修复，无法唯一定位原始数据报 |
+| `not_captured` | 缺少所需的观测，或采集时已省略 |
+
+`query records` 的默认行和 `query configs` 中的 `rtp_parameter_record` 保留接收端的参数快照。检查 `delivery.state`。`awaiting` 表示仍在等待来源。`observed` 的 `delivery.incomplete` 标记该条记录的参数证据是否有缺口，`null` 表示无参数时间线可供判断。`replay` 通过 `delivery.original` 指向原记录，重放配置不会重复安装参数。
+
+默认的 `query records` 仅对本页实际返回的 RTP 参数记录检查完整性，统计见 `coverage.rtp_parameter_records`。等待来源、证据有缺口、缺少时间线或无法定位原始观测时，报告标记为 `partial`，加 `--require-complete` 时退出码为 5。重放记录沿用原观测的完整性。`--select` 只检查投影的字段，筛选掉的记录与其他页不会改变这一页的结果。
+
+`commits` 给出接收端的左闭右开提交区间，`clipped` 表示有提交未保留。`selected_after` 是选定解码配置之前已处理的决定数，0 表示采用上一批的尾部，`null` 表示延续原选择。`query parameter-changes` 中的 `change.rtp_commit` 是本条记录内从 0 开始的提交序号。对应的 `rtp_commit.sample_ordinal`、`rtp_commit.config_ordinal` 分别保留样本和配置里的位置，二者都可能为空。
 
 `coverage.parameters` 统计整份快照的缺口，独立于分页。
 
@@ -675,7 +700,7 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 
 - `streams` 按媒体种类和出现顺序并排显示轨道属性。多轨文件可显式指定 `--left-track` 和 `--right-track`。`--left-init` 和 `--right-init` 各自提供初始化分片。
 - `timing` 在同类媒体中按 PTS、DTS 或实际到达时间找最近记录，偏差为右侧减左侧，单位为微秒。等距时取记录号较小者。不会自动平移两份文件的时间原点。超过 `--tolerance` 的行保留偏差并标为未匹配。无时钟的输入可选 `--align record` 按相同全局记录号精确匹配。
-- `fields` 和 `frames` 可显式选两条记录，省略右侧文件表示在同一份输入内比较。也可提供两份输入，仅指定左侧记录，让右侧按时钟匹配。上例的 `slice_type` 从 6 变为 5。字段比较保留各自的位坐标，支持 `--deep` 和 `--changes-only`。每侧最多比较 10,000 个语法节点，可用 `--layer` 和 `--path` 缩小范围。隐藏的文本、原始字节范围或不完整的字段不会被判定为相等。
+- `fields` 和 `frames` 可显式选两条记录，省略右侧文件表示在同一份输入内比较。也可提供两份输入，仅指定左侧记录，让右侧按时钟匹配。上例通过路径后缀匹配 `body.slice_header.slice_type`，值从 6 变为 5。若切片正文仍有未解释的位，整份报告为 `partial`。只有缺少字段的一侧已完整解析时才能判定 `left_only` 或 `right_only`，否则该字段为 `unavailable`。字段比较保留各自的位坐标，支持 `--deep` 和 `--changes-only`。每侧最多比较 10,000 个语法节点，可用 `--layer` 和 `--path` 缩小范围。隐藏的文本、原始字节范围或不完整的字段不会被判定为相等。
 - `frames` 默认按实际显示的 PTS 匹配。左侧记录一次释放多幅画面时取最后一次显示，右侧在所选轨道的所有显示中寻找最近的一次。等距时优先取提供时钟的记录号较小者，再按触发记录号和显示编号排序。`--tolerance` 约束这两次显示的时间差。显式指定右侧记录或选择 DTS、到达时间、记录号时仍按记录配对。JSON 的 `left_frame` 与 `right_frame` 分别列出触发记录、画面来源、显示编号、PTS 和已有的画面哈希校验结果。即使像素相同，任一侧声明的哈希未通过校验也会标明对应侧并报告不完整，`--require-complete` 返回 5。
 - `frames` 比较相同尺寸、平面布局和颜色矩阵下的 8 位预览，`audio` 比较同采样率、同声道布局的原始浮点 PCM。逐平面或逐声道输出变化数、首个差异、最大绝对差、平均绝对差和差值 RMS。位深相同时，`native_difference` 同时报告原始样本的差异。位深不同时该字段为 `null`，`native_comparison` 为 `bit_depth_mismatch`，此时只有 8 位 `difference` 可比。遇到重复时间段时，`compare audio` 可用 `--left-record` 和 `--right-record` 分别指定两边的起始音频包。
 
@@ -702,10 +727,42 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - 请求通过点号指定子命令，长选项用下划线表示，例如 `decode_limit`。支持 `info`、`capabilities`、`doctor`、`query.*`、`inspect`、只读的 `video.*`、`audio.*` 和 `extract.plan`。禁止切换输入、建立连接、嵌套计划和写文件。每个计划最多 1 MiB、64 个唯一请求 ID，结果数据按 16 MiB 预算计量。
 - 常驻模式 `./yams-probe run train-passage.mp4 --stdio` 按行接收上面 `queries` 中的单个对象。每行最多 1 MiB，单项结果预算 16 MiB。每次立即回复一行 JSON。无效输入或不可用功能仅影响本行。标准输入正常结束时进程退出 0，逐项查看 `exit_code`。
 
+#### 反查客户端交付事件
+
+将 `STREAM_URL` 设为可播放的 HTTP-FLV 地址。先让客户端完成一次拉流，再用探针读取事件。需要检查编码字节时，可在拉流命令中另加 `-o capture.flv` 保存媒体。
+
+```bash
+./yam_client pull "$STREAM_URL" --protocol httpflv --duration 5s --tap-out trace.jsonl
+./yams-probe tap trace.jsonl --limit 10 --format json
+./yams-probe tap trace.jsonl --session 1 --frame-seq 0 --format json
+./yams-probe tap trace.jsonl --session 1 --unit 0 --format json
+./yams-probe tap trace.jsonl --session 1 --event 1 --format json
+```
+
+从第一份探针报告的 `data.rows` 读取实际编号，替换示例中的数字。每次反查都要指定 `--session`，另选下表中的一项。单独指定会话可列出它的时间线。`pipe` 的网络输入和各推流输出分别拥有独立的 `session_id`。即使帧号和时间戳相同，也不能跨会话关联。
+
+上面的 HTTP-FLV 示例可从 `FrameLineage.unit_ids` 找到对应的 FLV Tag。不同协议提供的事件不同。要检查本地提交、刷新和直播队列，可使用带相应采集点的 RTSP 拉流。
+
+| 查询 | 如何核对 |
+| --- | --- |
+| `--frame-seq N` | 查看客户端帧号对应的 `FrameLineage`、`FrameDelivery` 和 `LiveQueue`。从 `unit_ids` 选取要反查的传输单元。帧号和单元号都可能为 0。重放沿用帧号，用 `submission` 区分各次提交，`delivery_peer` 指向配对的提交或刷新结果 |
+| `--unit N` | 查看原始传输事件及引用它的行。`unit_role` 区分帧的实际来源、接收决策的输入和重排窗口的起始单元。仅有接收决策不能证明某一帧使用了这个包 |
+| `--event N` | 按全文件从 1 开始的 `event_seq` 定位一行，并核对所属会话。编号表示入队顺序。顺序相邻不代表因果关系 |
+| `--negotiation N` | 在同一会话内定位远端 SDP 的脱敏摘要、接收轨配置和决策。加 `--track-key K` 可只看一条接收轨的配置和决策。归档中的 `rtp_binding` 使用事件序号，缺失配置时显示 `unknown`。归档只保留音频或视频类别，不能从 PT 猜出编码 |
+
+**如何看缺口。** `unit_status` 为 `recorded` 表示已保留采集点提供的来源列表，`partial` 表示已知有缺口，`unknown` 表示来源未知。`budget_exceeded` 只保留前 4,096 项，`units` 仍为原始数量。用 `missing_unit_ids` 检查引用的单元是否缺少对应事件。即使提交和刷新都成功，缺少来源事件时 `frame_sources` 中对应项的 `status` 仍为 `unknown`。缺少回执也不能据此认定丢包。
+
+**脚本与分页。** `--format json` 返回 `yams.tap.v1` 报告，`--format ndjson` 逐行返回结果并以 `end` 汇总。每页默认 100 行，`--limit` 可设为 1 到 10,000。保持筛选条件和 `source.sha256` 所标识的文件不变，将 `data.next_cursor` 传给下一次的 `--cursor`。覆盖情况只针对当前页。查询无匹配或本页有证据缺口时，报告标为 `partial`，加 `--require-complete` 会在输出报告后以 5 退出。
+
+**采集和读取限制。** `--tap-out` 适用于 `push`、`pull` 和 `pipe`，仅记录已接入的协议事件。纯本地管线可能生成空文件。归档省略凭据、原始报文头、SDP 原文和媒体载荷，仍含时间、长度和协议标识。请使用独立的新路径，成功写出会替换目标文件。写入队列溢出或写盘失败会使管线报错，不能依赖失败时生成的文件。
+
+探针只读带 `tap_version: 1` 的非空 JSONL，每条记录须以换行结束。导入上限为 64 MiB、200,000 条记录、4,096 个会话、1,000,000 项关联和每行 96 KiB。版本不符、序号中断、会话角色改变、同一会话重复定义传输单元、末行未提交或超出上限时，整份导入失败，不输出部分结果。`--limit` 只限制返回行数。请用 `--duration` 控制采集时长。
+
 #### 跟踪直播与分析最终快照
 
 ```bash
 ./yams-probe capture "$STREAM_URL" --protocol httpflv --duration 10s --follow
+./yams-probe capture "$WHEP_URL" --protocol whep --delivery live --duration 10s --follow
 ./yams-probe capture "$STREAM_URL" --protocol httpflv --duration 1.5s --plan analysis.json
 ./yams-probe capture "$STREAM_URL" --protocol httpflv --max-records 5000 --require-complete --format json
 ./yams-probe capture moqt://127.0.0.1:4443/moq/live/demo --cert-sha256 "$MOQ_CERT_SHA256" --follow
@@ -718,6 +775,26 @@ HE-AAC 在首次收到 SBR 头之前可以先播放核心音频。此时 `doctor
 - 默认抓取 5 秒，输出 Stream Doctor 报告。`--plan` 在连接前检查计划，在停止并处理完尾部数据后执行一次，默认输出 JSON。计划中引用的轨道和记录必须与实际直播匹配。JSON 的 `capture` 对象给出结束原因、预算和完整性。
 - `--follow` 使用 NDJSON，每条事件带有 `yams.capture.v1`。先发送 `start`，快照变化时发送 `snapshot` 摘要，最后发送同一版本的 `report` 和 `end`。首版标记 `initial`，只有索引确认保留先前所有记录时才标记 `append` 并附上 `base_revision`。`replace` 表示先前索引已失效。单独指定 `--format ndjson` 只提供最终快照和报告。
 - 正常结束原因为 `eof` 或 `duration`。默认上限为 64 MiB 或 200000 条记录，`--max-bytes` 和 `--max-records` 可调整。预算包括排队数据、协议记录和重组成本，可能高于媒体大小。到达上限保留已接收的前缀，标记 `limit` 和 `partial`，指定 `--require-complete` 时退出 5。Ctrl+C 会先结束抓取并输出已有快照，再以 130 退出。拉流失败返回 1。
+
+**选择交付策略。** 默认的 `--delivery ordered` 保留完整的有序前缀。RTSP 和 WHEP 可选 `--delivery live`，让接收端在丢包或积压后尝试从可解码的边界恢复。其他协议指定 `live` 时，在连接前返回 2。两种策略都受相同的采集上限约束。`--follow` 仅控制输出方式。
+
+例如，将 `RTSP_URL` 设为流地址，抓取后用同一份快照核对参数声明、使用者、原始包和队列决定。`transport` 查询列出传输事件，`queue` 查询只返回与驱动输入序号 1 相关的队列决定。
+
+```bash
+./yams-probe capture "$RTSP_URL" --delivery live --duration 10s --plan - <<'JSON'
+{"version":1,"queries":[
+  {"id":"frames","command":"query.records"},
+  {"id":"changes","command":"query.parameter-changes"},
+  {"id":"parameters","command":"query.parameters"},
+  {"id":"units","command":"query.units"},
+  {"id":"packets","command":"query.packets"},
+  {"id":"transport","command":"query.transport"},
+  {"id":"queue","command":"query.transport","queue_frame_seq":1}
+]}
+JSON
+```
+
+查询结果的 `source.live_source.delivery` 记录本次选择。即使直播恢复且抓取正常结束，`coverage.parameters.first_unobserved_record` 仍可能指出最早缺少参数证据的记录。常规交付可能未触发队列决定，`queue` 为空时应对照 `transport` 中的 `delivery` 核对提交和刷新。
 
 每次发布的 `snapshot` 与 `boundary` 一起冻结。JSON 的 `capture.boundary` 和 NDJSON 的 `snapshot`、`end` 事件包含已计费的 `usage`、接收事件数 `accepted_inputs`、首次拒收 `first_rejected` 和最终状态 `end`。一个事件可以占多条预算记录。首次拒收只记录类别、成本和触发的上限，其成本未计入用量。若拒收的是 HTTP 分块分隔符，保留的分块可能看起来被截断，此时不能断定对端漏发了分隔符。即使没有新媒体，结束状态也可以单独形成一个新版本。
 
@@ -1645,7 +1722,7 @@ jaeger_url = http://127.0.0.1:16686
 | **ISO/IEC 14496-3** | Coding of Audio-Visual Objects — Part 3: Audio (MPEG-4 AAC) | `codec-aac`, `codec-common` |
 | **AOMedia AV1 v1.0.0** | AV1 Bitstream & Decoding Process Specification (`OBU`, `sequence_header_obu`) | `codec-av1`, `codec-common` |
 | [AOMedia AV2 v1.0.0](https://av2.aomedia.org/v1.0.0/index.html) | AV2 Bitstream & Decoding Process Specification (Annex B, frame tools, tile groups, references and output) | `codec-av2`, `analyzer-decode` |
-| **AOMedia AV1-ISOBMFF v1.2.0** | AV1 Codec ISO Media File Format Binding (`AV1CodecConfigurationRecord` / `av1C` & `av01.*`) | `codec-av1`, `flv-adapter`, `moq-adapter` |
+| [AOMedia AV1-ISOBMFF v1.3.0](https://aomediacodec.github.io/av1-isobmff/v1.3.0.html) | AV1 Codec ISO Media File Format Binding (`AV1CodecConfigurationRecord` / `av1C` & `av01.*`) | `codec-av1`, `flv-adapter`, `mp4-adapter`, `moq-adapter` |
 | **AOMedia RTP AV1 v1.0** | RTP Payload Format for AV1 (Aggregation Header, OBU Elements & `fmtp`) | `rtp-formats`, `rtp-adapter`, `webrtc-server`, `rtsp-server` |
 | **WebM VP9 v0.6** | VP9 Bitstream & Decoding Process Specification (§6.2 Uncompressed Header & Annex B Superframes) | `codec-vp9`, `codec-common` |
 | **WebM VP-ISOBMFF** | VP Codec ISO Media File Format Binding (`VPCodecConfigurationRecord` / `vpcC` v1 & `vp09.*`) | `codec-vp8`, `codec-vp9`, `flv-adapter`, `moq-adapter` |

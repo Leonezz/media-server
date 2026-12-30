@@ -14,6 +14,18 @@ use crate::errors::{RtpError, RtpResult};
 // their meaning only in the outer payload header.
 const AP: VvcNaluType = VvcNaluType::Unspec28;
 const FU: VvcNaluType = VvcNaluType::Unspec29;
+
+// The same numbers in an embedded NAL header retain their H.266 meanings.
+// Only the outer payload header identifies the RTP packetization form.
+wire_codec::value_table! {
+    VvcPayloadKind, "rtp.vvc.payload_kind", media_standards::RFC9328, "4.3",
+    [
+        (Range(0, VvcNaluType::RsvNvcl27.code() as u64), Assigned, "Single", "A single VVC NAL unit."),
+        (Exact(AP.code() as u64), Assigned, "AP", "An aggregation packet carrying multiple complete NAL units."),
+        (Exact(FU.code() as u64), Assigned, "FU", "A fragment of one VVC NAL unit."),
+    ]
+}
+
 const FU_START: u8 = 1 << 7;
 const FU_END: u8 = 1 << 6;
 const FU_PICTURE_END: u8 = 1 << 5;
@@ -51,10 +63,13 @@ impl VvcDonMode {
 #[wire_scope(fu_header, doc = "Start, end, picture boundary and original NAL type.")]
 pub struct VvcFragment {
     /// First fragment of the NAL unit.
+    #[wire(domain = Flag)]
     pub start: bool,
     /// Last fragment of the NAL unit.
+    #[wire(domain = Flag)]
     pub end: bool,
     /// Last fragment of the last VCL NAL of a picture, independent of RTP M.
+    #[wire(domain = Flag)]
     pub picture_end: bool,
     /// Original NAL type, excluding transport types.
     #[wire(values = VvcNaluType)]
@@ -64,6 +79,7 @@ pub struct VvcFragment {
     #[wire(skip)]
     pub tid: VvcTemporalIdPlus1,
     /// Consecutive portion of the NAL payload, excluding its two-byte header.
+    #[wire(domain = Opaque)]
     pub data: Bytes,
 }
 
@@ -133,13 +149,15 @@ pub enum VvcRtpPayload {
 )]
 #[wire_transient(
     nalu_size,
+    quantity = PayloadBytes,
     unit = "bytes",
     doc = "Size including the two-byte NAL header.",
     syntax = "4.3.2"
 )]
-#[wire_computed(payload_kind, doc = "RTP meaning of the H.266 type field.")]
+#[wire_computed(payload_kind, values = VvcPayloadKind, doc = "RTP meaning of the H.266 type field.")]
 pub struct VvcRtpPacket {
     /// Low 16 bits of the first NAL decoding-order number. Absent on non-start FUs.
+    #[wire(domain = Numeric)]
     pub donl: Option<u16>,
     #[wire(skip)]
     pub payload: VvcRtpPayload,

@@ -231,16 +231,19 @@ const TYPE_BITS: u32 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, WireSchema)]
 #[wire(name = "vvc_nal_unit_header", spec = media_standards::H266_V4, syntax = "7.3.1.2", semantics = "7.4.2.2")]
 #[wire_scope(nalu_header, doc = "Two-byte VVC NAL unit header.")]
-#[wire_transient(forbidden_zero_bit, doc = "Must be zero.")]
+#[wire_transient(forbidden_zero_bit, domain = Fixed, doc = "Must be zero.")]
 pub struct VvcNaluHeader {
-    /// A future format, preserved for inspection and discarded by V4 decoders.
+    /// Reserved zero bit. If set, a V4 decoder discards the NAL unit.
+    #[wire(domain = Reserved)]
     pub nuh_reserved_zero_bit: bool,
-    /// Layer identifier.
+    /// Layer identifier, with 56 through 63 reserved for future use.
+    #[wire(domain = Identifier)]
     pub nuh_layer_id: VvcLayerId,
     /// Selects the RBSP syntax.
     #[wire(values = VvcNaluType)]
     pub nal_unit_type: VvcNaluType,
-    /// Temporal identifier plus one.
+    /// Temporal sublayer index plus one. Zero is forbidden.
+    #[wire(domain = Numeric)]
     pub nuh_temporal_id_plus1: VvcTemporalIdPlus1,
 }
 

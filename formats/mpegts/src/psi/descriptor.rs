@@ -2,13 +2,14 @@
 
 use bytes::{Buf, Bytes};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, FieldSpec, InspectLabel, StructSchema,
-    WireDecode, WireEncode, WireFrame, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, FieldSpec, InspectLabel, InspectValues, RefRole,
+    StructSchema, ValueInfo, ValueKey, ValueTable, WireDecode, WireEncode, WireFrame, WireInspect,
+    WireSchema,
 };
 
 use super::{
     DVB_EXT_OPUS_AUDIO, VvcStreamType, VvcTimingAndHrdDescriptor, VvcVideoDescriptor,
-    descriptor_tag, extension_descriptor_tag,
+    descriptor_tag, extension_descriptor_tag, profile_entry,
 };
 use crate::{MpegTsFormatError as Error, MpegTsFormatResult as Result};
 
@@ -68,13 +69,183 @@ impl DescriptorLocation {
     }
 }
 
+wire_codec::value_table! {
+    MpegDescriptorTag, "mpegts.mpeg_descriptor_tag", media_standards::H222_0_V9, "Table 2-45",
+    [
+        (Exact(0), Reserved, "Reserved", "Reserved for future descriptor assignments."),
+        (Exact(1), Forbidden, "Forbidden", "This descriptor tag must not be used."),
+        (Exact(2), Assigned, "Video stream", "Video coding parameters for MPEG-1 or MPEG-2 video."),
+        (Exact(3), Assigned, "Audio stream", "Audio coding parameters for MPEG-1 or MPEG-2 audio."),
+        (Exact(descriptor_tag::HIERARCHY as u64), Assigned, "Hierarchy", "Layer dependencies between program elements."),
+        (Exact(descriptor_tag::REGISTRATION as u64), Assigned, "Registration", "A registered identifier specifies the format of private data."),
+        (Exact(6), Assigned, "Data stream alignment", "Alignment of PES packets with elementary stream units."),
+        (Exact(7), Assigned, "Target background grid", "Dimensions and aspect ratio of the target display grid."),
+        (Exact(8), Assigned, "Video window", "Position of a video window on the target grid."),
+        (Exact(9), Assigned, "Conditional access", "Conditional access system and associated PID."),
+        (Exact(descriptor_tag::ISO_639_LANGUAGE as u64), Assigned, "ISO 639 language", "Language identifiers and audio types."),
+        (Exact(11), Assigned, "System clock", "External clock reference and clock accuracy."),
+        (Exact(12), Assigned, "Multiplex buffer utilization", "Upper and lower bounds on multiplex buffer utilization."),
+        (Exact(13), Assigned, "Copyright", "Registered copyright identifier and additional information."),
+        (Exact(14), Assigned, "Maximum bitrate", "Upper bound on the bitrate of a program or program element."),
+        (Exact(15), Assigned, "Private data indicator", "Type of private data in the adaptation field."),
+        (Exact(16), Assigned, "Smoothing buffer", "Leak rate and size of the smoothing buffer."),
+        (Exact(17), Assigned, "STD", "System target decoder leak control."),
+        (Exact(18), Assigned, "IBP", "Picture reordering and group of pictures constraints."),
+        (Range(19, 26), Assigned, "DSM-CC", "Descriptor assignments defined in ISO/IEC 13818-6."),
+        (Exact(27), Assigned, "MPEG-4 video", "Visual profile and level indication."),
+        (Exact(28), Assigned, "MPEG-4 audio", "Audio profile and level indication."),
+        (Exact(29), Assigned, "IOD", "MPEG-4 Systems initial object descriptor."),
+        (Exact(30), Assigned, "SL", "MPEG-4 synchronization layer stream association."),
+        (Exact(31), Assigned, "FMC", "Association of elementary streams with M4Mux channels."),
+        (Exact(32), Assigned, "External ES ID", "Reference to an externally identified elementary stream."),
+        (Exact(33), Assigned, "MuxCode", "Coding of M4Mux multiplex slots."),
+        (Exact(34), Assigned, "M4Mux buffer size", "Buffer size requirements for M4Mux."),
+        (Exact(35), Assigned, "Multiplex buffer", "Size and leak rate of a multiplex buffer."),
+        (Exact(36), Assigned, "Content labeling", "Identifies program or program element content."),
+        (Exact(37), Assigned, "Metadata pointer", "Locator for a metadata service."),
+        (Exact(38), Assigned, "Metadata", "Format and identification of a metadata service."),
+        (Exact(39), Assigned, "Metadata STD", "Metadata decoder buffer parameters."),
+        (Exact(40), Assigned, "AVC video", "H.264 profile, level and picture constraints."),
+        (Exact(41), Assigned, "IPMP", "MPEG-2 protection descriptor defined in ISO/IEC 13818-11."),
+        (Exact(42), Assigned, "AVC timing and HRD", "H.264 timing and hypothetical reference decoder parameters."),
+        (Exact(43), Assigned, "MPEG-2 AAC audio", "Profile, channel and additional AAC information."),
+        (Exact(44), Assigned, "M4Mux timing", "Time base for an M4Mux stream."),
+        (Exact(45), Assigned, "MPEG-4 text", "Configuration for MPEG-4 streaming text."),
+        (Exact(46), Assigned, "MPEG-4 audio extension", "Extended audio profile and configuration information."),
+        (Exact(47), Assigned, "Auxiliary video stream", "Auxiliary picture format and payload information."),
+        (Exact(48), Assigned, "SVC extension", "Parameters for scalable AVC video."),
+        (Exact(49), Assigned, "MVC extension", "Parameters for multiview AVC video."),
+        (Exact(50), Assigned, "JPEG 2000 video", "JPEG 2000 codestream and display parameters."),
+        (Exact(51), Assigned, "MVC operation point", "Operation points of a multiview AVC representation."),
+        (Exact(52), Assigned, "MPEG-2 stereoscopic video format", "Stereoscopic format of MPEG-2 video."),
+        (Exact(53), Assigned, "Stereoscopic program information", "Program-level stereoscopic signalling."),
+        (Exact(54), Assigned, "Stereoscopic video information", "Video-level stereoscopic signalling."),
+        (Exact(55), Assigned, "Transport profile", "Identifies the transport profile."),
+        (Exact(56), Assigned, "HEVC video", "H.265 profile, tier, level and picture constraints."),
+        (Exact(descriptor_tag::VVC_VIDEO as u64), Assigned, "VVC video", "H.266 profile, tier, level and picture properties."),
+        (Exact(58), Assigned, "EVC video", "Essential video coding stream parameters."),
+        (Range(59, 62), Reserved, "Reserved", "Reserved for future MPEG-2 Systems descriptors."),
+        (Exact(descriptor_tag::EXTENSION as u64), Assigned, "MPEG extension", "The next tag selects an MPEG extension descriptor."),
+        (Range(64, 255), Private, "User private", "The applicable registration or system profile defines this descriptor."),
+    ]
+}
+
+struct DescriptorTag;
+
+impl InspectValues for DescriptorTag {
+    const TABLE: &'static ValueTable = {
+        const MPEG: &ValueTable = MpegDescriptorTag::TABLE;
+        const USER: ValueInfo = *MPEG.entries().last().unwrap();
+        const DVB: &[wire_codec::SpecRef] =
+            &[media_standards::ETSI_EN_300_468_V1161
+                .reference(RefRole::ValueTable, Some("Table 12"))];
+        const AC3: &[wire_codec::SpecRef] =
+            &[media_standards::ATSC_A53_3_2023.reference(RefRole::ValueTable, Some("5.8.1.1"))];
+        const EAC3: &[wire_codec::SpecRef] =
+            &[media_standards::ATSC_A53_3_2023.reference(RefRole::ValueTable, Some("5.8.1.3"))];
+        const PRIVATE: &[ValueInfo] = &[
+            ValueInfo {
+                key: ValueKey::Range(0x40, 0x69),
+                ..USER
+            },
+            profile_entry(
+                descriptor_tag::AC3_DVB,
+                "DVB AC-3",
+                "DVB signalling for an AC-3 audio component.",
+                DVB,
+            ),
+            ValueInfo {
+                key: ValueKey::Range(0x6b, 0x79),
+                ..USER
+            },
+            profile_entry(
+                descriptor_tag::EAC3_DVB,
+                "DVB Enhanced AC-3",
+                "DVB signalling for an Enhanced AC-3 audio component.",
+                DVB,
+            ),
+            ValueInfo {
+                key: ValueKey::Range(0x7b, 0x7e),
+                ..USER
+            },
+            profile_entry(
+                descriptor_tag::EXTENSION_DVB,
+                "DVB extension",
+                "DVB defines a separate extension tag space for this descriptor.",
+                DVB,
+            ),
+            ValueInfo {
+                key: ValueKey::Exact(0x80),
+                ..USER
+            },
+            profile_entry(
+                descriptor_tag::AC3_ATSC,
+                "ATSC AC-3",
+                "ATSC signalling for an AC-3 audio elementary stream.",
+                AC3,
+            ),
+            ValueInfo {
+                key: ValueKey::Range(0x82, 0xcb),
+                ..USER
+            },
+            profile_entry(
+                descriptor_tag::EAC3_ATSC,
+                "ATSC E-AC-3",
+                "ATSC signalling for an Enhanced AC-3 audio elementary stream.",
+                EAC3,
+            ),
+            ValueInfo {
+                key: ValueKey::Range(0xcd, 0xff),
+                ..USER
+            },
+        ];
+        const ROWS: [ValueInfo; MPEG.entries().len() - 1 + PRIVATE.len()] =
+            mpeg2_formats::with_private_assignments(MPEG, PRIVATE);
+        &ValueTable::new("mpegts.descriptor_tag", MPEG.refs, &ROWS)
+    };
+}
+
+wire_codec::value_table! {
+    ExtensionDescriptorTag, "mpegts.extension_descriptor_tag", media_standards::H222_0_V9, "Table 2-110",
+    [
+        (Exact(0), Reserved, "Reserved", "Reserved for future extension assignments."),
+        (Exact(1), Forbidden, "Forbidden", "This extension tag must not be used."),
+        (Exact(2), Assigned, "ODUpdate", "MPEG-4 object descriptor update."),
+        (Exact(3), Assigned, "HEVC timing and HRD", "H.265 timing and hypothetical reference decoder parameters."),
+        (Exact(4), Assigned, "Adaptation field extensions", "Extension signalling for the transport packet adaptation field."),
+        (Exact(5), Assigned, "HEVC operation point", "Operation points of a layered H.265 representation."),
+        (Exact(6), Assigned, "HEVC hierarchy extension", "Extended H.265 layer dependencies."),
+        (Exact(7), Assigned, "Green extension", "Power efficiency signalling."),
+        (Exact(8), Assigned, "MPEG-H 3D audio", "MPEG-H audio profile and stream information."),
+        (Exact(9), Assigned, "MPEG-H 3D audio configuration", "Configuration of an MPEG-H audio stream."),
+        (Exact(10), Assigned, "MPEG-H 3D audio scene", "MPEG-H audio scene information."),
+        (Exact(11), Assigned, "MPEG-H 3D audio text label", "Text labels for MPEG-H audio scene elements."),
+        (Exact(12), Assigned, "MPEG-H 3D audio multi-stream", "Relationships between MPEG-H audio streams."),
+        (Exact(13), Assigned, "MPEG-H 3D audio DRC and loudness", "Dynamic range control and loudness signalling."),
+        (Exact(14), Assigned, "MPEG-H 3D audio command", "Commands for MPEG-H audio presentation."),
+        (Exact(15), Assigned, "Quality extension", "Information about quality access units."),
+        (Exact(16), Assigned, "Virtual segmentation", "Access unit boundaries for virtual segments."),
+        (Exact(17), Assigned, "Timed metadata extension", "Additional timed metadata signalling."),
+        (Exact(18), Assigned, "HEVC tile substream", "H.265 tile substream identification."),
+        (Exact(19), Assigned, "HEVC subregion", "H.265 picture subregion signalling."),
+        (Exact(20), Assigned, "JPEG XS video", "JPEG XS codestream and display parameters."),
+        (Exact(extension_descriptor_tag::VVC_TIMING_AND_HRD as u64), Assigned, "VVC timing and HRD", "H.266 timing and hypothetical reference decoder parameters."),
+        (Exact(22), Assigned, "EVC timing and HRD", "EVC timing and hypothetical reference decoder parameters."),
+        (Exact(23), Assigned, "LCEVC video", "Low complexity enhancement video coding parameters."),
+        (Exact(24), Assigned, "LCEVC linkage", "Relationship of LCEVC enhancement data to a base stream."),
+        (Exact(25), Assigned, "Media service kind", "Kind and language of a media service."),
+        (Range(0x1A, 0xFF), Reserved, "Reserved", "Reserved for future MPEG-2 Systems extensions."),
+    ]
+}
+
 /// Typed descriptor bodies share the tag/length framing. Other bodies retain their original bytes.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "ts_descriptor", variant_scopes, spec = media_standards::H222_0_V9, syntax = "2.6", semantics = "2.6.1")]
 #[wire_transient(
     descriptor_tag,
+    values = DescriptorTag,
     hex,
-    doc = "Tag selecting the descriptor syntax.",
+    doc = "Tag selecting the descriptor syntax. Private assignments apply only in the named profile.",
     table = "Table 2-45"
 )]
 #[wire_transient(descriptor_length, unit = "bytes", quantity = PayloadBytes, doc = "Bytes after the descriptor length field.")]
@@ -86,6 +257,7 @@ impl DescriptorLocation {
 )]
 #[wire_transient(
     extension_descriptor_tag,
+    values = ExtensionDescriptorTag,
     hex,
     doc = "Tag selecting the MPEG extension syntax.",
     table = "Table 2-110"
@@ -355,6 +527,7 @@ pub enum HierarchyType {
     ExtensionBitstream = 5,
     PrivateStream = 6,
     MultiViewProfile = 7,
+    /// Multiple scalability dimensions or an MV-HEVC sub-partition.
     CombinedScalability = 8,
     MvcOrMvcdSubBitstream = 9,
     AuxiliaryPictureLayer = 10,
@@ -366,6 +539,7 @@ pub enum HierarchyType {
     Reserved13 = 13,
     #[inspect(status = reserved)]
     Reserved14 = 14,
+    /// Base layer, base view or base temporal sub-bitstream for the indicated codec.
     BaseLayer = 15,
 }
 
@@ -426,43 +600,96 @@ impl HierarchyType {
     }
 }
 
+// Section 2.6.7 gives zero a specific meaning and reserves one. These
+// one-bit fields cannot be interpreted as ordinary true/false predicates.
+wire_codec::value_table! {
+    ViewScalability, "mpegts.hierarchy.no_view_scalability_flag", media_standards::H222_0_V9, "2.6.7",
+    [
+        (Exact(0), Assigned, "Additional views", "This element adds views."),
+        (Exact(1), Reserved, "Reserved", "The reserved one bit makes no positive assertion."),
+    ]
+}
+
+wire_codec::value_table! {
+    TemporalScalability, "mpegts.hierarchy.no_temporal_scalability_flag", media_standards::H222_0_V9, "2.6.7",
+    [
+        (Exact(0), Assigned, "Higher frame rate", "This element enhances frame rate."),
+        (Exact(1), Reserved, "Reserved", "The reserved one bit makes no positive assertion."),
+    ]
+}
+
+wire_codec::value_table! {
+    SpatialScalability, "mpegts.hierarchy.no_spatial_scalability_flag", media_standards::H222_0_V9, "2.6.7",
+    [
+        (Exact(0), Assigned, "Higher spatial resolution", "This element enhances spatial resolution."),
+        (Exact(1), Reserved, "Reserved", "The reserved one bit makes no positive assertion."),
+    ]
+}
+
+wire_codec::value_table! {
+    QualityScalability, "mpegts.hierarchy.no_quality_scalability_flag", media_standards::H222_0_V9, "2.6.7",
+    [
+        (Exact(0), Assigned, "Higher fidelity", "This element enhances fidelity."),
+        (Exact(1), Reserved, "Reserved", "The reserved one bit makes no positive assertion."),
+    ]
+}
+
+wire_codec::value_table! {
+    TrefIndication, "mpegts.hierarchy.tref_present_flag", media_standards::H222_0_V9, "2.6.7",
+    [
+        (Exact(0), Assigned, "TREF permitted", "This element may carry TREF in PES packet headers."),
+        (Exact(1), Reserved, "Reserved", "The reserved one bit makes no positive assertion."),
+    ]
+}
+
 /// H.222.0 V9 Table 2-49. Indices refer to the program, never directly to a PID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "mpegts_hierarchy_descriptor", spec = media_standards::H222_0_V9, syntax = "2.6.6", semantics = "2.6.7")]
 #[wire_transient(
     reserved_1,
+    domain = Reserved,
     doc = "Two reserved one bits before the layer index.",
     constraint = "2.1.131"
 )]
 #[wire_transient(
     reserved_2,
+    domain = Reserved,
     doc = "Reserved one bit before the embedded layer index.",
     constraint = "2.1.131"
 )]
 #[wire_transient(
     reserved_3,
+    domain = Reserved,
     doc = "Two reserved one bits before the channel.",
     constraint = "2.1.131"
 )]
 pub struct HierarchyDescriptor {
-    /// A zero indicates that this element adds views.
+    /// Zero indicates that this element adds views. One is reserved.
+    #[wire(values = ViewScalability)]
     pub no_view_scalability_flag: bool,
-    /// A zero indicates that this element enhances frame rate.
+    /// Zero indicates that this element enhances frame rate. One is reserved.
+    #[wire(values = TemporalScalability)]
     pub no_temporal_scalability_flag: bool,
-    /// A zero indicates that this element enhances spatial resolution.
+    /// Zero indicates that this element enhances spatial resolution. One is reserved.
+    #[wire(values = SpatialScalability)]
     pub no_spatial_scalability_flag: bool,
-    /// A zero indicates that this element enhances fidelity.
+    /// Zero indicates that this element enhances fidelity. One is reserved.
+    #[wire(values = QualityScalability)]
     pub no_quality_scalability_flag: bool,
     /// Relationship to the embedded layer, restricted for VVC elementary streams.
     #[wire(values = HierarchyType, constraint = "2.23.1")]
     pub hierarchy_type: HierarchyType,
     /// Six-bit identifier of this element in the program's hierarchy.
+    #[wire(domain = Identifier)]
     pub hierarchy_layer_index: u8,
-    /// A zero permits the TREF field in PES packet headers.
+    /// Zero indicates that this element may carry TREF in PES packet headers. One is reserved.
+    #[wire(values = TrefIndication)]
     pub tref_present_flag: bool,
     /// Raw referenced layer index, undefined but preserved for the base layer.
+    #[wire(domain = Identifier)]
     pub hierarchy_embedded_layer_index: u8,
-    /// Intended transmission channel number.
+    /// Ordered transmission channel number. The lowest number is the most robust channel.
+    #[wire(domain = Numeric)]
     pub hierarchy_channel: u8,
 }
 

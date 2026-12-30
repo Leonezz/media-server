@@ -22,10 +22,12 @@ pub(super) const MAX_HEADER_BYTES: usize = 4096;
 #[wire(name = "av2_tile", spec = media_standards::AV2, syntax = "5.20.1", semantics = "6.19.1")]
 #[wire_transient(
     tile_size_minus_1,
+    domain = Numeric,
     doc = "Byte count minus one, little endian. Absent for the last tile in a group."
 )]
 pub struct Av2Tile {
     /// Exact entropy-coded tile and exit padding, excluding the length field.
+    #[wire(domain = Opaque)]
     pub data: Range<usize>,
 }
 
@@ -87,6 +89,7 @@ impl Av2Tile {
 #[wire_scope(copy_bit, syntax = "5.18.1", doc = "A bit of the repeated header.")]
 #[wire_transient(
     header_bit,
+    domain = Contextual,
     syntax = "5.18.1",
     doc = "One bit that must match the corresponding original bit."
 )]
@@ -97,23 +100,29 @@ impl Av2Tile {
 )]
 #[wire_transient(
     zero_bit,
+    domain = Reserved,
     syntax = "5.2.4",
     doc = "Must be zero before the tile payload."
 )]
 #[wire_scope(tile, doc = "BRU decision for one tile.")]
 pub struct Av2TileGroup {
     /// Continuation flags, absent on the first group whose prefix belongs to the frame.
+    #[wire(domain = Structure)]
     pub continuation_prefix: Option<Av2FrameHeaderPrefix>,
     /// The group contains explicit start and end tile indices.
+    #[wire(domain = Flag)]
     pub tile_start_and_end_present_flag: bool,
     /// Inclusive first tile number, in raster order.
+    #[wire(domain = Numeric)]
     pub tg_start: u16,
     /// Inclusive last tile number, in raster order.
+    #[wire(domain = Numeric)]
     pub tg_end: u16,
     /// BRU activity in group order. Empty when BRU is disabled.
+    #[wire(domain = Flag)]
     pub bru_tile_active: Vec<bool>,
     /// Per-tile extents indexed in the wire tree by absolute frame tile number.
-    #[wire(syntax = "5.20.1", semantics = "6.19.1")]
+    #[wire(syntax = "5.20.1", semantics = "6.19.1", domain = Structure)]
     pub tiles: Vec<Av2Tile>,
 }
 

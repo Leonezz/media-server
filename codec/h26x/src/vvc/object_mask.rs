@@ -19,39 +19,50 @@ pub enum VvcObjectMaskLabels {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "object_mask_info", spec = media_standards::H274_V4, syntax = "8.33.1", semantics = "8.33.2")]
-#[wire_transient(omi_cancel_flag, doc = "Cancel previous object mask information.")]
+#[wire_transient(omi_cancel_flag, domain = Flag, doc = "Cancel previous object mask information.")]
 #[wire_transient(
     omi_num_aux_pic_layer_minus1,
+    domain = Numeric,
     doc = "Number of mask picture entries minus one."
 )]
 #[wire_transient(
     omi_mask_confidence_info_present_flag,
+    domain = Flag,
     doc = "Confidence values are present."
 )]
-#[wire_transient(omi_mask_depth_info_present_flag, doc = "Depth values are present.")]
-#[wire_transient(omi_mask_label_info_present_flag, doc = "Text labels are present.")]
+#[wire_transient(omi_mask_depth_info_present_flag, domain = Flag, doc = "Depth values are present.")]
+#[wire_transient(omi_mask_label_info_present_flag, domain = Flag, doc = "Text labels are present.")]
 #[wire_transient(
     omi_mask_label_language_present_flag,
+    domain = Flag,
     doc = "The labels have a language tag."
 )]
 #[wire_scope(language_alignment, doc = "One padding bit before the language tag.")]
-#[wire_transient(omi_bit_equal_to_zero_a, doc = "Zero padding before the language tag.")]
+#[wire_transient(omi_bit_equal_to_zero_a, domain = Reserved, doc = "Zero padding before the language tag.")]
 pub struct VvcObjectMaskInfo {
     /// Apply to subsequent pictures of this layer in output order.
+    #[wire(domain = Flag)]
     pub omi_persistence_flag: bool,
     /// Number of mask ID bits minus one.
+    #[wire(domain = Numeric)]
     pub omi_mask_id_length_minus1: u8,
     /// Number of auxiliary sample bits minus eight.
+    #[wire(domain = Numeric)]
     pub omi_mask_sample_value_length_minus8: u8,
     /// Nonempty updates signal a sample tolerance.
+    #[wire(domain = Flag)]
     pub omi_tolerance_present_flag: bool,
     /// Confidence width minus one, if present.
+    #[wire(domain = Numeric)]
     pub omi_mask_confidence_length_minus1: Option<u8>,
     /// Object depth width minus one, if present.
+    #[wire(domain = Numeric)]
     pub omi_mask_depth_length_minus1: Option<u8>,
     /// Label presence and optional language.
+    #[wire(domain = Text)]
     pub omi_mask_label_language: VvcObjectMaskLabels,
     /// In order of Eq. (110). None signals inheritance, distinct from an empty update.
+    #[wire(domain = Structure)]
     pub pictures: Box<[Option<VvcObjectMaskPicture>]>,
 }
 
@@ -59,13 +70,16 @@ pub struct VvcObjectMaskInfo {
 #[wire(name = "mask_picture", spec = media_standards::H274_V4, syntax = "8.33.1", semantics = "8.33.2")]
 #[wire_transient(
     omi_mask_pic_update_flag,
+    domain = Flag,
     doc = "Explicit update for this mask picture."
 )]
-#[wire_transient(omi_num_masks_in_pic, doc = "Number of object masks in this update.")]
+#[wire_transient(omi_num_masks_in_pic, domain = Numeric, doc = "Number of object masks in this update.")]
 pub struct VvcObjectMaskPicture {
     /// Sample tolerance, inferred to be zero when absent.
+    #[wire(domain = Numeric)]
     pub omi_aux_sample_tolerance: Option<u32>,
     /// Mask records in increasing sample order.
+    #[wire(domain = Structure)]
     pub masks: VvcObjectMasks,
 }
 
@@ -118,24 +132,32 @@ pub struct VvcObjectMaskBounds {
 #[wire(name = "mask", spec = media_standards::H274_V4, syntax = "8.33.1", semantics = "8.33.2")]
 #[wire_transient(
     omi_mask_bounding_box_present_flag,
+    domain = Flag,
     doc = "An explicit bounding box follows."
 )]
 #[wire_scope(label_alignment, doc = "One padding bit before the mask label.")]
-#[wire_transient(omi_bit_equal_to_zero_b, doc = "Zero padding before the mask label.")]
+#[wire_transient(omi_bit_equal_to_zero_b, domain = Reserved, doc = "Zero padding before the mask label.")]
 pub struct VvcObjectMask {
     /// Local identifier in this mask picture.
+    #[wire(domain = Identifier)]
     pub omi_mask_id: u16,
     /// This ID represents a new object.
+    #[wire(domain = Flag)]
     pub omi_mask_id_new_object_flag: bool,
     /// Central auxiliary sample value.
+    #[wire(domain = Numeric)]
     pub omi_aux_sample_value: u32,
     /// Explicit rectangle, if signalled.
+    #[wire(domain = Structure)]
     pub bounding_box: Option<VvcObjectMaskRect>,
     /// Unscaled confidence code.
+    #[wire(domain = Numeric)]
     pub omi_mask_confidence: Option<u16>,
     /// Relative depth order.
+    #[wire(domain = Numeric)]
     pub omi_mask_depth: Option<u16>,
     /// UTF-8 label, which can be empty.
+    #[wire(domain = Text)]
     pub omi_mask_label: Option<Box<str>>,
 }
 
@@ -143,12 +165,16 @@ pub struct VvcObjectMask {
 #[wire(name = "bounding_box", spec = media_standards::H274_V4, syntax = "8.33.1", semantics = "8.33.2")]
 pub struct VvcObjectMaskRect {
     /// Vertical offset in SubHeightC units.
+    #[wire(domain = Numeric)]
     pub omi_mask_top: u16,
     /// Horizontal offset in SubWidthC units.
+    #[wire(domain = Numeric)]
     pub omi_mask_left: u16,
     /// Width in SubWidthC units minus one.
+    #[wire(domain = Numeric)]
     pub omi_mask_width_minus1: u16,
     /// Height in SubHeightC units minus one.
+    #[wire(domain = Numeric)]
     pub omi_mask_height_minus1: u16,
 }
 

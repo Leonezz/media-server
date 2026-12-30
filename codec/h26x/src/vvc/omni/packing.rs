@@ -20,52 +20,71 @@ geometry_codes!(
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="regionwise_packing",spec=media_standards::H274_V4,syntax="8.15.5.1",semantics="8.15.5.2",
  reference(spec=media_standards::H266_V4,clause="Annex D.12.5",role=semantics))]
-#[wire_transient(rwp_cancel_flag, doc = "Cancels the previous region-wise packing.")]
-#[wire_transient(rwp_num_packed_regions, doc = "Number of coded region descriptors.")]
+#[wire_transient(rwp_cancel_flag, domain = Flag, doc = "Cancels the previous region-wise packing.")]
+#[wire_transient(rwp_num_packed_regions, domain = Numeric, doc = "Number of coded region descriptors.")]
 pub struct VvcRegionWisePacking {
     /// Persists in output order beyond this picture.
+    #[wire(domain = Flag)]
     pub rwp_persistence_flag: bool,
     /// Each descriptor applies separately to both constituent pictures.
+    #[wire(domain = Flag)]
     pub rwp_constituent_picture_matching_flag: bool,
     /// Ignored on input.
+    #[wire(domain = Reserved)]
     pub rwp_reserved_zero_5bits: u8,
     /// Width in relative projected picture sample units.
+    #[wire(domain = Numeric)]
     pub rwp_proj_picture_width: u32,
     /// Height in relative projected picture sample units.
+    #[wire(domain = Numeric)]
     pub rwp_proj_picture_height: u32,
     /// Width in relative region-wise packed picture sample units.
+    #[wire(domain = Numeric)]
     pub rwp_packed_picture_width: u16,
     /// Height in relative region-wise packed picture sample units.
+    #[wire(domain = Numeric)]
     pub rwp_packed_picture_height: u16,
     /// Descriptors in coded order, before stereo replication.
+    #[wire(domain = Structure)]
     pub regions: Box<[VvcPackedRegion]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "packed_region", spec = media_standards::H274_V4,syntax = "8.15.5.1",semantics = "8.15.5.2")]
-#[wire_transient(rwp_guard_band_flag, doc = "This region has guard bands.")]
+#[wire_transient(rwp_guard_band_flag, domain = Flag, doc = "This region has guard bands.")]
 pub struct VvcPackedRegion {
     /// Ignored on input.
+    #[wire(domain = Reserved)]
     pub rwp_reserved_zero_4bits: u8,
     /// Packed-to-projected transform in Table 13.
+    #[wire(values = VvcRegionTransform)]
     pub rwp_transform_type: VvcRegionTransform,
     /// Projected region width, before seam wrapping.
+    #[wire(domain = Numeric)]
     pub rwp_proj_region_width: u32,
     /// Projected region height.
+    #[wire(domain = Numeric)]
     pub rwp_proj_region_height: u32,
     /// First row of the projected region.
+    #[wire(domain = Numeric)]
     pub rwp_proj_region_top: u32,
     /// First column of the projected region.
+    #[wire(domain = Numeric)]
     pub rwp_proj_region_left: u32,
     /// Packed region width without guard bands.
+    #[wire(domain = Numeric)]
     pub rwp_packed_region_width: u16,
     /// Packed region height without guard bands.
+    #[wire(domain = Numeric)]
     pub rwp_packed_region_height: u16,
     /// First row of the packed region.
+    #[wire(domain = Numeric)]
     pub rwp_packed_region_top: u16,
     /// First column of the packed region.
+    #[wire(domain = Numeric)]
     pub rwp_packed_region_left: u16,
     /// Additional guard bands in relative packed picture units.
+    #[wire(domain = Structure)]
     pub guard_band: Option<VvcRegionGuardBand>,
 }
 
@@ -74,18 +93,25 @@ pub struct VvcPackedRegion {
 #[wire_scope(edge, doc = "Left, right, top or bottom guard band.")]
 pub struct VvcRegionGuardBand {
     /// Width to the left of the region.
+    #[wire(domain = Numeric)]
     pub rwp_left_guard_band_width: u8,
     /// Width to the right of the region.
+    #[wire(domain = Numeric)]
     pub rwp_right_guard_band_width: u8,
     /// Height above the region.
+    #[wire(domain = Numeric)]
     pub rwp_top_guard_band_height: u8,
     /// Height below the region.
+    #[wire(domain = Numeric)]
     pub rwp_bottom_guard_band_height: u8,
     /// Guard samples are not used for inter prediction.
+    #[wire(domain = Flag)]
     pub rwp_guard_band_not_used_for_pred_flag: bool,
     /// Content at left, right, top and bottom edges, in that order.
+    #[wire(values = VvcGuardBandType)]
     pub rwp_guard_band_type: [VvcGuardBandType; 4],
     /// Ignored on input.
+    #[wire(domain = Reserved)]
     pub rwp_guard_band_reserved_zero_3bits: u8,
 }
 

@@ -35,6 +35,7 @@ use rtp_formats::{
             RtpBufferedSequencer, RtpTrivialSequencer, SequencerGapWatchdog,
         },
     },
+    payload_types::RtpCodec,
     rtcp::{RtcpPacket, compound_packet::RtcpCompoundPacket},
 };
 use sdp_formats::{
@@ -425,7 +426,7 @@ impl RtpSourceRetirement {
 
 struct IngestSourceConfig {
     media_type: SDPMediaType,
-
+    codec: RtpCodec,
     rtpmap: RtpMap,
     fmtp: Option<FormatParameters>,
     reorder_capacity: usize,
@@ -492,7 +493,7 @@ impl RtpIngestTrackEngine {
         max_gap_wait: Duration,
     ) -> RtpAdapterResult<Self> {
         let clock_rate = rtpmap.clock_rate;
-        let payload = RtpTrackSpec::validate(Some(&media_type), rtpmap, fmtp)?;
+        let (codec, payload) = RtpTrackSpec::validate(Some(&media_type), rtpmap, fmtp)?;
         let continuity = RtpPacketContinuity::from_payload(&payload, rtpmap.payload_type);
         let (depacketizer, pending_initial_config) =
             Self::prepare_reader(payload, rtpmap.payload_type)?;
@@ -513,7 +514,7 @@ impl RtpIngestTrackEngine {
         Ok(Self {
             source_config: Box::new(IngestSourceConfig {
                 media_type,
-
+                codec,
                 rtpmap: rtpmap.clone(),
                 fmtp: fmtp.cloned(),
                 reorder_capacity,
@@ -699,6 +700,12 @@ impl RtpIngestTrackEngine {
             IngestSource::Unbound => None,
             IngestSource::Active(ssrc) | IngestSource::Departed(ssrc) => Some(ssrc),
         }
+    }
+
+    /// Primary binding actually used to construct this receiver. The mapping
+    /// can include a profile default even when there was no rtpmap attribute.
+    pub fn primary_mapping(&self) -> (RtpCodec, &RtpMap) {
+        (self.source_config.codec, &self.source_config.rtpmap)
     }
 
     #[inline]
@@ -1411,7 +1418,7 @@ impl RtpIngestTrackEngine {
         rtpmap: &RtpMap,
         fmtp: Option<&FormatParameters>,
     ) -> RtpAdapterResult<(Box<dyn RtpBufferedSequencer + Send>, Option<MediaFrame>)> {
-        let payload = RtpTrackSpec::validate(Some(media_type), rtpmap, fmtp)?;
+        let (_, payload) = RtpTrackSpec::validate(Some(media_type), rtpmap, fmtp)?;
         Self::prepare_reader(payload, rtpmap.payload_type)
     }
 
@@ -1607,7 +1614,7 @@ impl RtpEgressTrackEngine {
         let mtu = mtu & !3; // generated RTP packets are word-aligned
         let payload_type = rtp_formats::header::PayloadType::try_from(rtpmap.payload_type)?;
         let clock_rate = rtpmap.clock_rate;
-        let payload = RtpTrackSpec::validate(None, rtpmap, fmtp)?;
+        let (_, payload) = RtpTrackSpec::validate(None, rtpmap, fmtp)?;
         let mut framed_audio = None;
         let packetizer: Box<dyn RtpTrivialPacketPacketizer + Send + Sync> = match payload {
             PreparedPayload::FramedAudio(spec) => {

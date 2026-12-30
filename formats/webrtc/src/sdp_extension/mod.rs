@@ -77,6 +77,7 @@ mod tests {
         assert_eq!(node.span.byte_range(), range);
         assert_eq!(diag.span, node.span);
         if !range.is_empty() {
+            assert!(matches!(&node.value, wire_codec::SyntaxValue::Text(raw) if raw == token));
             assert_eq!(
                 report.tree.node_at_bit(BitPos::from_byte(start)),
                 BitHit::Node(node.id)
@@ -186,6 +187,22 @@ mod tests {
                 "rid.direction",
             ),
             (
+                rejected::<Rid>("h  SeNd pt=96", "direction", "SeNd"),
+                "rid.direction",
+            ),
+            (
+                rejected::<Rid>("h RECV", "direction", "RECV"),
+                "rid.direction",
+            ),
+            (
+                rejected::<Simulcast>("SEND h", "direction", "SEND"),
+                "simulcast.direction",
+            ),
+            (
+                rejected::<Simulcast>("send h  ReCv q", "direction", "ReCv"),
+                "simulcast.direction",
+            ),
+            (
                 rejected::<Simulcast>(
                     "recv f send rid=q;~PRIVATE/RID",
                     "send",
@@ -196,6 +213,10 @@ mod tests {
             (
                 rejected::<Simulcast>("send q send PRIVATE_ID", "direction", "send"),
                 "simulcast.duplicate_send",
+            ),
+            (
+                rejected::<Simulcast>("recv q recv PRIVATE_ID", "direction", "recv"),
+                "simulcast.duplicate_recv",
             ),
         ] {
             assert!(
@@ -292,12 +313,340 @@ mod tests {
         assert_eq!((ext.id, ext.uri.as_str()), (65535, "urn:test"));
         assert!(accepted::<Group>("BUNDLE").mids.is_empty());
         assert_eq!(accepted::<Msid>("- t"), Msid::no_stream("t"));
-        let rid = accepted::<Rid>("h  SeNd max-br=unknown");
+        let rid = accepted::<Rid>("h  send max-br=unknown");
         assert_eq!(rid.direction, RidDirection::Send);
         assert_eq!(rid.max_br(), None);
-        let sim = accepted::<Simulcast>("SEND rid=f;~h recv q");
+        let sim = accepted::<Simulcast>(" send  rid=f;~h recv q ");
         assert!(sim.send[1].alternatives[0].paused);
         assert_eq!(sim.recv.len(), 1);
+    }
+
+    #[test]
+    fn case_matching_follows_the_attribute_grammar_and_keeps_source_tokens() {
+        use wire_codec::{SyntaxTree, SyntaxValue, ValueKey};
+
+        let check =
+            |tree: &SyntaxTree, source: &str, path: &str, raw: &str, key: Option<&'static str>| {
+                let field = tree.find_by_path(path).unwrap();
+                assert_eq!(&source[field.span.byte_range()], raw);
+                assert!(matches!(&field.value, SyntaxValue::Text(value) if value == raw));
+                assert_eq!(
+                    field.value_info().map(|row| row.key),
+                    key.map(ValueKey::Text)
+                );
+            };
+        let input = "f 1 TcP 123 192.0.2.1 9 typ HoSt tcptype AcTiVe";
+        let report = Candidate::inspect_text(input);
+        assert_eq!(report.parsed.unwrap(), input.parse().unwrap());
+        for (path, raw, key) in [
+            ("transport", "TcP", "TCP"),
+            ("candidate_type", "HoSt", "host"),
+            ("tcp_type", "AcTiVe", "active"),
+        ] {
+            check(&report.tree, input, path, raw, Some(key));
+        }
+        let input = "f 1 Future 123 192.0.2.1 9 typ HoSt2";
+        let report = Candidate::inspect_text(input);
+        assert!(report.parsed.is_ok());
+        check(&report.tree, input, "transport", "Future", None);
+        check(&report.tree, input, "candidate_type", "HoSt2", None);
+
+        let input = "SHA-256 AA:BB";
+        let report = Fingerprint::inspect_text(input);
+        assert_eq!(report.parsed.unwrap().hash_func, "sha-256");
+        check(&report.tree, input, "hash_func", "SHA-256", Some("sha-256"));
+
+        let input = "7/SeNdOnLy urn:ietf:params:rtp-hdrext:sdes:mid";
+        let report = ExtMap::inspect_text(input);
+        assert_eq!(report.parsed.unwrap(), input.parse().unwrap());
+        check(
+            &report.tree,
+            input,
+            "direction",
+            "SeNdOnLy",
+            Some("sendonly"),
+        );
+        for (raw, key) in [("ls", "LS"), ("fId", "FID"), ("bUnDlE", "BUNDLE")] {
+            let input = format!("{raw} A b");
+            let report = Group::inspect_text(&input);
+            let parsed = report.parsed.unwrap();
+            assert_eq!(parsed, input.parse().unwrap());
+            assert_eq!(parsed.semantics, raw);
+            assert_eq!(parsed.mids, ["A", "b"]);
+            check(&report.tree, &input, "semantics", raw, Some(key));
+        }
+
+        // RFC 8851 §10 and RFC 8853 §5.1 use case-sensitive ABNF literals.
+        for (rid, simulcast, key) in [("h send", "send h", "send"), ("h recv", "recv h", "recv")] {
+            let report = Rid::inspect_text(rid);
+            assert_eq!(report.parsed.unwrap(), rid.parse().unwrap());
+            check(&report.tree, rid, "direction", key, Some(key));
+            let report = Simulcast::inspect_text(simulcast);
+            assert_eq!(report.parsed.unwrap(), simulcast.parse().unwrap());
+            check(&report.tree, simulcast, "direction", key, Some(key));
+        }
+        let input = "h SeNd";
+        let report = Rid::inspect_text(input);
+        assert!(report.parsed.is_err());
+        check(&report.tree, input, "direction", "SeNd", None);
+        let input = "SeNd h";
+        let report = Simulcast::inspect_text(input);
+        assert!(report.parsed.is_err());
+        check(&report.tree, input, "direction", "SeNd", None);
+    }
+
+    #[test]
+    fn full_sdp_preserves_case_and_offsets_in_delegated_webrtc_attributes() {
+        use super::rfc8841::WebRtcSdpInspector;
+        use wire_codec::{TextInspectWith, ValueKey};
+
+        let raw = concat!(
+            "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n",
+            "a=group:fId V R\r\n",
+            "m=video 9 RTP/AVPF 96\r\nc=IN IP4 0.0.0.0\r\na=mid:V\r\n",
+            "a=extmap:7/SeNdOnLy urn:ietf:params:rtp-hdrext:sdes:mid\r\n",
+            "a=rtcp-fb:96 TrAnSpOrT-Cc\r\n",
+            "m=video 9 RTP/AVPF 97\r\nc=IN IP4 0.0.0.0\r\na=mid:R\r\n",
+        );
+        let report = Sdp::inspect_text_with(raw, &WebRtcSdpInspector);
+        for sdp in [Sdp::parse(raw).unwrap(), report.parsed.unwrap()] {
+            assert_eq!(sdp.get_extension_attr::<Group>().unwrap().semantics, "fId");
+            let video = &sdp.media_description[0];
+            assert_eq!(
+                video
+                    .get_extension_attr::<ExtMap>()
+                    .unwrap()
+                    .direction
+                    .as_deref(),
+                Some("SeNdOnLy")
+            );
+            assert_eq!(
+                video.get_extension_attr::<RtcpFb>().unwrap().fb_type,
+                "TrAnSpOrT-Cc"
+            );
+        }
+        for (path, token, canonical) in [
+            ("sdp_group.semantics", "fId", "FID"),
+            ("sdp_extmap.direction", "SeNdOnLy", "sendonly"),
+            ("sdp_rtcp_fb.fb_type", "TrAnSpOrT-Cc", "transport-cc"),
+        ] {
+            let field = report.tree.find_by_path(path).unwrap();
+            assert_eq!(&raw[field.span.byte_range()], token);
+            assert_eq!(
+                report.tree.node_at_bit(field.span.start),
+                BitHit::Node(field.id)
+            );
+            assert_eq!(field.value_info().unwrap().key, ValueKey::Text(canonical));
+        }
+    }
+
+    #[test]
+    fn feedback_and_extmap_sources_belong_to_the_selected_value() {
+        use super::rfc8285::{
+            EXTMAP_URI_ABS_SEND_TIME, EXTMAP_URI_MID, EXTMAP_URI_TRANSPORT_WIDE_CC,
+        };
+        use wire_codec::{RefOrigin, RefRole, SyntaxNode, ValueKey, ValueStatus};
+
+        let check = |node: &SyntaxNode, token, refs: &[wire_codec::SpecRef]| {
+            let row = node.value_info().unwrap();
+            assert_eq!(row.key, ValueKey::Text(token));
+            assert_eq!(row.status, ValueStatus::Private);
+            assert_eq!(row.refs, refs);
+            assert_eq!(
+                node.semantics()
+                    .sources()
+                    .filter(|(origin, _)| matches!(origin, RefOrigin::Value | RefOrigin::Table))
+                    .collect::<Vec<_>>(),
+                refs.iter()
+                    .map(|r| (RefOrigin::Value, r))
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                !node
+                    .semantics()
+                    .refs()
+                    .any(|r| r.spec.publisher == wire_codec::Publisher::Iana)
+            );
+        };
+        for (raw, canonical, name, draft, clause) in [
+            (
+                "goog-remb",
+                "goog-remb",
+                "kRtcpFbParamRemb",
+                &media_standards::REMB_03,
+                "2.1",
+            ),
+            (
+                "TrAnSpOrT-Cc",
+                "transport-cc",
+                "kRtcpFbParamTransportCc",
+                &media_standards::TWCC_01,
+                "3",
+            ),
+        ] {
+            let input = format!("96 {raw}");
+            let report = RtcpFb::inspect_text(&input);
+            assert_eq!(report.parsed.unwrap(), input.parse().unwrap());
+            let node = report.tree.find_by_path("fb_type").unwrap();
+            assert_eq!(&input[node.span.byte_range()], raw);
+            check(
+                node,
+                canonical,
+                &[
+                    media_standards::WEBRTC_MEDIA_CONSTANTS
+                        .reference(RefRole::ValueTable, Some(name)),
+                    draft.reference(RefRole::Semantics, Some(clause)),
+                ],
+            );
+        }
+        let registered = RtcpFb::inspect_text("* nack pli");
+        let nack = registered.tree.find_by_path("fb_type").unwrap();
+        assert_eq!(
+            nack.value_info().unwrap().refs,
+            &[media_standards::IANA_SDP_PARAMETERS.reference(RefRole::ValueTable, None),]
+        );
+        assert!(
+            nack.semantics()
+                .refs()
+                .all(|r| r.spec == &media_standards::IANA_SDP_PARAMETERS
+                    || r.spec == &media_standards::RFC4585)
+        );
+
+        let abs = ExtMap::inspect_text(&format!("2 {EXTMAP_URI_ABS_SEND_TIME}"));
+        check(
+            abs.tree.find_by_path("uri").unwrap(),
+            EXTMAP_URI_ABS_SEND_TIME,
+            &[media_standards::WEBRTC_ABS_SEND_TIME.reference(RefRole::ValueTable, None)],
+        );
+        let twcc = ExtMap::inspect_text(&format!("3 {EXTMAP_URI_TRANSPORT_WIDE_CC}"));
+        check(
+            twcc.tree.find_by_path("uri").unwrap(),
+            EXTMAP_URI_TRANSPORT_WIDE_CC,
+            &[
+                media_standards::WEBRTC_RTP_PARAMETERS
+                    .reference(RefRole::ValueTable, Some("kTransportSequenceNumberUri")),
+                media_standards::TWCC_01.reference(RefRole::Semantics, Some("2.1")),
+            ],
+        );
+        let mid = ExtMap::inspect_text(&format!("4 {EXTMAP_URI_MID}"));
+        assert_eq!(
+            mid.tree
+                .find_by_path("uri")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .refs,
+            &[media_standards::RFC8843.reference(RefRole::ValueTable, None),]
+        );
+        // URI components do not acquire the case-folding of their direction qualifier.
+        let custom =
+            ExtMap::inspect_text(&format!("5 {}", EXTMAP_URI_ABS_SEND_TIME.to_uppercase()));
+        assert!(
+            custom
+                .tree
+                .find_by_path("uri")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn extension_tables_match_the_raw_text_and_preserve_unknown_tokens() {
+        use wire_codec::{SyntaxValue, ValueDomain, ValueKey, ValueStatus};
+
+        let ice = Candidate::inspect_text("f 1 TCP 123 192.0.2.1 9 typ host tcptype active");
+        assert_eq!(ice.parsed.unwrap().port, 9);
+        let component = ice.tree.find_by_path("component").unwrap();
+        assert_eq!(component.value, SyntaxValue::UInt(1));
+        assert_eq!(component.value_info().unwrap().key, ValueKey::Exact(1));
+        for (token, code, meaning) in [("02", 2, Some(ValueKey::Exact(2))), ("256", 256, None)] {
+            let raw = format!("f {token} UDP 123 192.0.2.1 9 typ host");
+            let report = Candidate::inspect_text(&raw);
+            assert_eq!(report.parsed.unwrap().component.as_u16(), code);
+            let node = report.tree.find_by_path("component").unwrap();
+            assert_eq!(node.span.byte_range(), 2..2 + token.len());
+            assert_eq!(node.value, SyntaxValue::UInt(code.into()));
+            assert_eq!(node.value_info().map(|v| v.key), meaning);
+        }
+        for (path, raw) in [
+            ("transport", "TCP"),
+            ("candidate_type", "host"),
+            ("tcp_type", "active"),
+        ] {
+            let field = ice.tree.find_by_path(path).unwrap();
+            assert_eq!(field.value_info().unwrap().key, ValueKey::Text(raw));
+        }
+        let ext = ExtMap::inspect_text("7/sendonly urn:ietf:params:rtp-hdrext:sdes:mid");
+        assert_eq!(ext.parsed.unwrap().id, 7);
+        assert_eq!(
+            ext.tree.find_by_path("id").unwrap().desc.semantics.domain,
+            Some(ValueDomain::Negotiated)
+        );
+        assert_eq!(
+            ext.tree
+                .find_by_path("direction")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "sendonly"
+        );
+        assert_eq!(
+            ext.tree
+                .find_by_path("uri")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "Media Identification (mid)"
+        );
+        let fb = RtcpFb::inspect_text("* nack pli");
+        assert_eq!(fb.parsed.unwrap().param.as_deref(), Some("pli"));
+        assert_eq!(
+            fb.tree
+                .find_by_path("payload_type")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "All payload types"
+        );
+        assert_eq!(
+            fb.tree
+                .find_by_path("fb_type")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "nack"
+        );
+        assert_eq!(
+            fb.tree.find_by_path("param").unwrap().desc.semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
+        let group = Group::inspect_text("FEC a b");
+        assert_eq!(group.parsed.unwrap().mids, ["a", "b"]);
+        assert_eq!(
+            group
+                .tree
+                .find_by_path("semantics")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .status,
+            ValueStatus::Deprecated
+        );
+        let custom = Group::inspect_text("unknown a");
+        assert_eq!(custom.parsed.unwrap().semantics, "unknown");
+        assert!(
+            custom
+                .tree
+                .find_by_path("semantics")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
     }
 
     #[test]

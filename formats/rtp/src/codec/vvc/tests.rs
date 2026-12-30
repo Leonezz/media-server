@@ -119,6 +119,27 @@ fn single_and_ap_use_one_donl_and_keep_physical_nal_positions() {
     assert_eq!(ap.decoding_order_number(1), Some(0));
     assert_eq!(ap.decoding_order_number(2), None);
     let size = tree.find_by_path("aggregation_unit[1].nalu_size").unwrap();
+    assert_eq!(
+        size.desc.semantics.quantity,
+        Some(wire_codec::FieldQuantity::PayloadBytes)
+    );
+    assert_eq!(
+        size.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Numeric)
+    );
+    let form = tree.find_by_path("payload_kind").unwrap();
+    assert_eq!(form.value_info().unwrap().label, "AP");
+    assert_eq!(
+        form.desc
+            .semantics
+            .values
+            .unwrap()
+            .lookup(29)
+            .unwrap()
+            .label,
+        "FU"
+    );
+    assert!(form.desc.semantics.values.unwrap().lookup(30).is_none());
     assert_eq!(size.span.byte_range(), 9..11);
     assert_eq!(size.value, SyntaxValue::UInt(2));
     assert_eq!(tree.node_at_bit(BitPos::new(10, 0)), BitHit::Node(size.id));
@@ -672,6 +693,22 @@ fn fmtp_uses_vvc_defaults_ranges_parameter_sets_and_separate_don_mode() {
         VvcNaluType::PpsNut
     );
     assert!(parsed.interop_constraints.as_ref().unwrap().frame_only());
+    use media_standards::{VvcLevelIdc, VvcProfileIdc};
+    use wire_codec::{InspectValues, ValueStatus};
+
+    for (name, table, status) in [
+        ("profile-id", VvcProfileIdc::TABLE, ValueStatus::Reserved),
+        ("level-id", VvcLevelIdc::TABLE, ValueStatus::Assigned),
+        (
+            "max-recv-level-id",
+            VvcLevelIdc::TABLE,
+            ValueStatus::Reserved,
+        ),
+    ] {
+        let node = report.tree.find_by_path(name).unwrap();
+        assert_eq!(node.desc.semantics.values, Some(table));
+        assert_eq!(node.value_info().unwrap().status, status);
+    }
     let max = report.tree.find_by_path("sprop-max-don-diff").unwrap();
     assert_eq!(&text[max.span.byte_range()], "32767");
     assert_eq!(

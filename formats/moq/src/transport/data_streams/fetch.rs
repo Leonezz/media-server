@@ -497,63 +497,93 @@ impl Subgroup {
     }
 }
 
+wire_codec::value_table! {
+    SerializationType, "moqt.23.fetch_serialization", media_standards::MOQT_23, "11.4.1",
+    [
+        (Range(0, END_OF_GROUP - 1), Assigned, "Object", "Seven serialization bits describe which fields follow."),
+        (Exact(END_OF_GROUP), Assigned, "End of Group", "No more objects in this group."),
+        (Exact(END_OF_TRACK), Assigned, "End of Track", "No later objects in this track."),
+        (Exact(FetchRangeKind::NonExistent as u64), Assigned, "End of Non-Existent Range", "Through this location the requested objects do not exist."),
+        (Exact(FetchRangeKind::Unknown as u64), Assigned, "End of Unknown Range", "Availability is unknown through this location."),
+        (Exact(FetchRangeKind::TimedOut as u64), Assigned, "End of Timed-Out Range", "Retrieval timed out through this location."),
+        (Exact(FetchRangeKind::Gone as u64), Assigned, "End of Gone Range", "Objects through this location are no longer available."),
+    ]
+}
+
+wire_codec::value_table! {
+    FetchSubgroupMode, "moqt.23.fetch_subgroup_mode", media_standards::MOQT_23, "11.4.1.1",
+    [
+        (Exact(Subgroup::ZERO as u64), Assigned, "Zero", "Use subgroup zero unless the Datagram bit is set."),
+        (Exact(Subgroup::PRIOR as u64), Assigned, "Prior", "Reuse the preceding subgroup unless the Datagram bit is set."),
+        (Exact(Subgroup::NEXT as u64), Assigned, "Next", "Increment the preceding subgroup unless the Datagram bit is set."),
+        (Exact(Subgroup::EXPLICIT as u64), Assigned, "Explicit", "Read the subgroup identifier unless the Datagram bit is set."),
+    ]
+}
+
 #[derive(WireSchema)]
 #[wire(name = "fetch_object_record", spec = media_standards::MOQT_23, syntax = "11.4.1")]
-#[wire_transient(serialization_flags, hex, syntax = "11.4.1.1",
+#[wire_transient(serialization_flags, values = SerializationType, hex, syntax = "11.4.1.1",
     reference(spec = media_standards::MOQT_23, clause = "11.4.2", role = syntax),
     doc = "Object field presence and subgroup coding, or a range or end indicator.")]
 #[wire_transient(
     prop_len,
+    domain = Numeric,
     unit = "bytes",
     syntax = "11.1.2",
     doc = "Length of the bounded properties block."
 )]
 #[wire_transient(
     payload_len,
+    domain = Numeric,
     unit = "bytes",
     doc = "Payload length. An empty FETCH object ends at this field."
 )]
 #[wire_computed(
     group_id,
+    domain = Identifier,
     semantics = "11.4.1.1",
     reference(spec = media_standards::MOQT_23, clause = "11.4.2.1", role = semantics),
     doc = "Absolute Group ID of the object or range endpoint, resolved in the requested group order."
 )]
 #[wire_computed(
     object_id,
+    domain = Identifier,
     semantics = "11.4.1.1",
     reference(spec = media_standards::MOQT_23, clause = "11.4.2.1", role = semantics),
     doc = "Absolute Object ID of the object or range endpoint within its group."
 )]
 #[wire_computed(
     resolved_subgroup_id,
+    domain = Identifier,
     semantics = "11.4.1.1",
     reference(spec = media_standards::MOQT_23, clause = "11.4.2.2", role = semantics),
     doc = "Subgroup ID after applying the serialization mode, absent for datagram delivery."
 )]
 #[wire_computed(
     resolved_priority,
+    domain = Numeric,
     semantics = "11.4.1.1",
     reference(spec = media_standards::MOQT_23, clause = "11.4.2.2", role = semantics),
     doc = "Publisher priority carried by this object or inherited from the preceding object."
 )]
 struct ObjectWire<'a> {
     /// Group ID delta, or the absolute ID for the first entry.
-    #[wire(syntax = "11.4.1.1", reference(spec = media_standards::MOQT_23, clause = "11.4.2.1", role = syntax))]
+    #[wire(domain = Numeric, syntax = "11.4.1.1", reference(spec = media_standards::MOQT_23, clause = "11.4.2.1", role = syntax))]
     group_id_delta: Option<u64>,
     /// Explicit Subgroup ID, only for mode 3 without the Datagram bit.
-    #[wire(syntax = "11.4.1.1")]
+    #[wire(domain = Identifier, syntax = "11.4.1.1")]
     subgroup_id: Subgroup,
     /// Object ID delta, or the absolute ID at the start of a group.
-    #[wire(syntax = "11.4.1.1", reference(spec = media_standards::MOQT_23, clause = "11.4.2.1", role = syntax))]
+    #[wire(domain = Numeric, syntax = "11.4.1.1", reference(spec = media_standards::MOQT_23, clause = "11.4.2.1", role = syntax))]
     object_id_delta: Option<u64>,
     /// Publisher priority octet present when the Priority flag is set.
-    #[wire(syntax = "11.4.1.1")]
+    #[wire(domain = Numeric, syntax = "11.4.1.1")]
     publisher_priority: Option<PublisherPriority>,
     /// Object properties with delta-coded keys, including any LOC metadata.
-    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, clause = "2.3", role = semantics))]
+    #[wire(domain = Structure, syntax = "11.1.2", reference(spec = media_standards::LOC_05, clause = "2.3", role = semantics))]
     properties: PropertyEncoding<'a>,
     /// Unmodified object payload.
+    #[wire(domain = Opaque)]
     payload: &'a [u8],
 }
 
@@ -653,20 +683,27 @@ impl ObjectWire<'_> {
 #[wire(name = "fetch_serialization_flags", spec = media_standards::MOQT_23, syntax = "11.4.1.1")]
 #[wire_transient(
     vi64_prefix,
-    doc = "Encoded width and leading zero bits preceding the low seven bits."
+    domain = Contextual,
+    doc = "The serialization flags' vi64 width determines how many high zero bits follow the width prefix before the seven flags."
 )]
 struct ObjectFlags {
     /// Datagram delivery overrides the two subgroup bits.
+    #[wire(domain = Flag)]
     datagram: bool,
     /// A byte-delimited properties block precedes the payload length.
+    #[wire(domain = Flag)]
     properties: bool,
     /// A priority octet is present.
+    #[wire(domain = Flag)]
     priority: bool,
     /// A Group ID delta is present.
+    #[wire(domain = Flag)]
     group_delta: bool,
     /// An Object ID delta is present.
+    #[wire(domain = Flag)]
     object_delta: bool,
     /// Table 9 subgroup encoding, ignored for datagrams.
+    #[wire(values = FetchSubgroupMode)]
     subgroup_mode: u8,
 }
 
@@ -677,11 +714,11 @@ impl ObjectFlags {
     const PROPERTIES: u8 = 0x20;
     const DATAGRAM: u8 = 0x40;
 
-    fn read<C: ByteCursor>(cursor: &mut C, width: usize) -> MoqFormatResult<Self> {
+    fn read<C: ByteCursor>(cursor: &mut C, code: (u64, usize)) -> MoqFormatResult<Self> {
         let f = &Self::F;
         read_flags(
             cursor,
-            width,
+            code,
             ObjectWire::F.serialization_flags,
             f.vi64_prefix,
             |b| {
@@ -756,8 +793,7 @@ impl ObjectHeader {
 impl FetchStreamState {
     fn read_header<C: ByteCursor>(&self, cursor: &mut C) -> MoqFormatResult<Header> {
         let f = &ObjectWire::F;
-        let Some((_, width)) = super::peek_type(cursor).filter(|(value, _)| *value < END_OF_GROUP)
-        else {
+        let Some(code) = super::peek_type(cursor).filter(|(value, _)| *value < END_OF_GROUP) else {
             // Includes incomplete vi64s: the cursor retains their exact diagnostic span.
             let indicator = cursor
                 .try_map_vi64(f.serialization_flags, |code| {
@@ -785,7 +821,7 @@ impl FetchStreamState {
             return Ok(Header::Indicator(record));
         };
 
-        let flags = ObjectFlags::read(cursor, width)?;
+        let flags = ObjectFlags::read(cursor, code)?;
         let invalid_flags = |e| cursor.field_error(f.serialization_flags, e);
         self.validate_flags(&flags).map_err(invalid_flags)?;
         let previous = self.previous.location();

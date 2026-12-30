@@ -32,6 +32,7 @@ pub struct Av2OpsAggregateInfo {
     #[wire(values = Av2Level)]
     pub ops_aggregate_level_idx: Av2Level,
     /// Maximum tier, high when set.
+    #[wire(values = crate::codes::Av2Tier)]
     pub ops_max_tier_flag: bool,
     /// Maximum interoperability point from Table A.3.
     #[wire(values = Av2LcrInterop)]
@@ -76,7 +77,7 @@ impl AggregateLayers {
 /// Decoder requirements for one extended layer of an operating point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "ops_seq_profile_tier_level_info", spec = media_standards::AV2, syntax = "5.11.2", semantics = "6.10.4")]
-#[wire_transient(ops_ptl_reserved_2bits, doc = "Reserved bits required to be zero.")]
+#[wire_transient(ops_ptl_reserved_2bits, domain = Reserved, doc = "Reserved bits required to be zero.")]
 pub struct Av2OpsProfileTierLevel {
     /// Sequence profile required for this layer.
     #[wire(values = Av2Profile)]
@@ -85,8 +86,10 @@ pub struct Av2OpsProfileTierLevel {
     #[wire(values = Av2Level)]
     pub ops_level_idx: Av2Level,
     /// True for high tier, false for main tier.
+    #[wire(values = crate::codes::Av2Tier)]
     pub ops_tier_flag: bool,
     /// Number of embedded layers for this extended layer.
+    #[wire(domain = Numeric)]
     pub ops_mlayer_count: u8,
 }
 
@@ -147,12 +150,13 @@ impl Av2OpsProfileTierLevel {
 #[wire(name = "ops_decoder_model_info", spec = media_standards::AV2, syntax = "5.11.3", semantics = "6.10.5")]
 pub struct Av2OpsDecoderModelInfo {
     /// Delay from the first arrival to the first removal.
-    #[wire(unit = "1/90000 s")]
+    #[wire(unit = "1/90000 s", domain = Numeric)]
     pub ops_decoder_buffer_delay: u32,
     /// Encoder contribution to the first arrival time.
-    #[wire(unit = "1/90000 s")]
+    #[wire(unit = "1/90000 s", domain = Numeric)]
     pub ops_encoder_buffer_delay: u32,
     /// Permit late decode times and smoothing buffer underflow.
+    #[wire(domain = Flag)]
     pub ops_low_delay_mode_flag: bool,
 }
 
@@ -190,6 +194,7 @@ pub struct Av2OpsExplicitColor {
     #[wire(values = wire_codec::cicp::CicpColorPrimariesV4)]
     pub ops_color_primaries: CicpColorPrimaries,
     /// Transfer function, including AV2 reservations.
+    #[wire(values = Av2TransferCharacteristics)]
     pub ops_transfer_characteristics: Av2TransferCharacteristics,
     /// Matrix transform from Table 6.15.
     #[wire(values = wire_codec::cicp::CicpMatrixCoefficientsV4)]
@@ -207,6 +212,7 @@ pub struct Av2OpsColorInfo {
     #[wire(skip)]
     pub explicit: Option<Av2OpsExplicitColor>,
     /// True for full swing, false for studio swing.
+    #[wire(domain = Flag)]
     pub ops_full_range_flag: bool,
 }
 
@@ -265,10 +271,10 @@ impl Av2OpsColorInfo {
 )]
 pub struct Av2OpsMlayerInfo {
     /// Bit j selects embedded layer j.
-    #[wire(binary)]
+    #[wire(binary, domain = Bitmask)]
     pub ops_mlayer_map: u8,
     /// One four-bit temporal mask per selected embedded layer.
-    #[wire(binary)]
+    #[wire(binary, domain = Bitmask)]
     ops_tlayer_map: [u8; MAX_NUM_MLAYERS as usize],
 }
 

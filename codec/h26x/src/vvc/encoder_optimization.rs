@@ -116,50 +116,65 @@ pub enum VvcProtectedInformation {
     reference(spec = media_standards::H266_V4, clause = "Annex D.12.14", role = semantics))]
 #[wire_transient(
     eoi_cancel_flag,
+    domain = Flag,
     doc = "Cancels earlier encoder optimization information in output order."
 )]
 #[wire_transient(
     eoi_orig_pic_dimensions_flag,
+    domain = Flag,
     doc = "Original dimensions replace the two resampling operation codes."
 )]
 pub struct VvcEncoderOptimizationInfo {
     /// Persists until the next EOI-bearing picture or CLVS end.
+    #[wire(domain = Flag)]
     pub eoi_persistence_flag: bool,
     /// Suitability and optimization for human viewing.
+    #[wire(values = VvcOptimizationPurpose)]
     pub eoi_for_human_viewing_idc: VvcOptimizationPurpose,
     /// Suitability and optimization for machine analysis.
+    #[wire(values = VvcOptimizationPurpose)]
     pub eoi_for_machine_analysis_idc: VvcOptimizationPurpose,
     /// Retained verbatim. The decoder ignores these bits.
+    #[wire(domain = Reserved)]
     pub eoi_reserved_zero_2bits: u8,
     /// Original optimization mask. Zero is application-defined.
-    #[wire(reference(spec=media_standards::H274_V4,clause="Table 25",role=value_table))]
+    #[wire(domain = Bitmask, reference(spec=media_standards::H274_V4,clause="Table 25",role=value_table))]
     pub eoi_type: u16,
     /// Object processing methods, including reserved high bits.
-    #[wire(reference(spec=media_standards::H274_V4,clause="Table 26",role=value_table))]
+    #[wire(domain = Bitmask, reference(spec=media_standards::H274_V4,clause="Table 26",role=value_table))]
     pub eoi_object_based_idc: Option<u16>,
     /// QP difference. Zero is explicitly unknown or unspecified.
+    #[wire(domain = Numeric)]
     pub eoi_quant_threshold_delta: Option<u16>,
     /// True adds the threshold to PicQuant. False subtracts it.
+    #[wire(domain = Flag)]
     pub eoi_pic_quant_object_flag: Option<bool>,
     /// False for subsampling, true for upsampling.
+    #[wire(domain = Flag)]
     pub eoi_temporal_resampling_type_flag: Option<bool>,
     /// Number of excluded or inserted pictures. Zero means unknown or variable.
+    #[wire(domain = Numeric)]
     pub eoi_num_int_pics: Option<u8>,
     /// A positive indication refers only to the PU carrying this SEI.
+    #[wire(domain = Flag)]
     pub eoi_src_pic_flag: Option<bool>,
     /// Original width in luma samples minus one.
+    #[wire(domain = Numeric)]
     pub eoi_orig_pic_width_minus1: Option<u16>,
     /// Original height in luma samples minus one.
+    #[wire(domain = Numeric)]
     pub eoi_orig_pic_height_minus1: Option<u16>,
     /// Horizontal spatial resampling operation.
+    #[wire(values = VvcSpatialResampling)]
     pub eoi_spatial_hor_resampling_type_idc: Option<VvcSpatialResampling>,
     /// Vertical spatial resampling operation.
+    #[wire(values = VvcSpatialResampling)]
     pub eoi_spatial_ver_resampling_type_idc: Option<VvcSpatialResampling>,
     /// Privacy techniques, including reserved high bits.
-    #[wire(reference(spec=media_standards::H274_V4,clause="Table 27",role=value_table))]
+    #[wire(domain = Bitmask, reference(spec=media_standards::H274_V4,clause="Table 27",role=value_table))]
     pub eoi_privacy_protection_method_idc: Option<u16>,
     /// Protected categories, including reserved high bits.
-    #[wire(reference(spec=media_standards::H274_V4,clause="Table 28",role=value_table))]
+    #[wire(domain = Bitmask, reference(spec=media_standards::H274_V4,clause="Table 28",role=value_table))]
     pub eoi_privacy_info_type: Option<u8>,
 }
 

@@ -12,8 +12,10 @@ use crate::{codec::fmtp, errors::RtpError};
 #[wire(name = "rtp_vp8_fmtp", spec = media_standards::RFC7741, syntax = "6.2.1", semantics = "6.1")]
 pub struct RtpVp8Fmtp {
     /// Maximum frame rate in frames/second (`max-fr`, strictly `> 0`).
+    #[wire(domain = Numeric)]
     pub max_fr: Option<NonZeroU32>,
     /// Maximum frame size in `16x16` macroblocks (`max-fs`, strictly `> 0`).
+    #[wire(domain = Numeric)]
     pub max_fs: Option<NonZeroU32>,
 }
 

@@ -34,7 +34,15 @@ fn finish(mut bits: MsbBitWriter) -> Bytes {
 }
 
 fn check_tree(tree: &SyntaxTree, len: usize) {
-    assert!(!tree.is_partial());
+    check_tree_with_opaque(tree, len, 0);
+}
+
+fn check_tree_with_opaque(tree: &SyntaxTree, len: usize, opaque_ranges: usize) {
+    let coverage = tree.coverage();
+    assert_eq!(coverage.opaque_ranges, opaque_ranges);
+    assert_eq!(coverage.omitted_ranges, 0);
+    assert!(!coverage.budget_exhausted);
+    assert_eq!(tree.is_partial(), opaque_ranges > 0);
     assert!(tree.diagnostics.is_empty(), "{:?}", tree.diagnostics);
     assert_eq!(tree.root().unwrap().span.byte_range(), 0..len);
     let mut next = vec![None; tree.nodes.len()];
@@ -62,6 +70,28 @@ fn check_tree(tree: &SyntaxTree, len: usize) {
             assert_eq!(node.span.end, end, "{}", tree.node_path(node.id));
         }
     }
+}
+
+#[test]
+fn scalefactor_codewords_match_the_canonical_book_and_reject_partial_prefixes() {
+    use wire_codec::{InspectValues, ValueKey};
+
+    for entry in books::ScalefactorCodebook::TABLE.entries() {
+        let ValueKey::Exact(code) = entry.key else {
+            panic!("expected a complete codeword")
+        };
+        let bits = (code as u32).max(1).ilog2() + 1;
+        let (symbol, width) = books::BOOKS[0].lookup((code as u32) << (32 - bits));
+        assert_eq!(width, bits);
+        assert_eq!(entry.label.parse::<i16>().unwrap(), symbol as i16 - 60);
+    }
+    // Five one bits at the end of this packet cannot finish a scalefactor.
+    let raw = Bytes::from_static(&[1, 0x68, 0, 0x84, 0x3f]);
+    let report = RawDataBlock::inspect_bytes_with(raw, config(1, false));
+    assert!(report.parsed.is_err());
+    let short = report.tree.find_by_path("sfb[0].hcod_sf").unwrap();
+    assert_eq!(short.status, NodeStatus::Truncated);
+    assert!(short.value_info().is_none());
 }
 
 #[test]
@@ -135,6 +165,27 @@ fn contextual_expansion_uses_the_original_bytes_and_covers_each_field() {
             .refs()
             .any(|r| r.citation() == "ISO/IEC 14496-3 §4.4.2.1")
     );
+    let section = tree.find_by_path("section[0].sect_cb").unwrap();
+    let effective = tree
+        .find_by_path("spectral_data.group[0].sfb[0].codebook")
+        .unwrap();
+    assert_eq!(section.value_info().unwrap().label, "HCB 1");
+    assert_eq!(section.value_info(), effective.value_info());
+    let scale = tree.find_by_path("sfb[0].hcod_sf").unwrap();
+    assert_eq!(scale.value_info().unwrap().label, "0");
+    let deltas = scale.desc.semantics.values.unwrap();
+    assert_eq!(deltas.entries().len(), 121);
+    // ISO/IEC 13818-7 Table A.1, raw codewords for indices 0, 59, 61 and 120.
+    for (code, delta) in [(0x3ffe8, "-60"), (4, "-1"), (10, "+1"), (0x7fff3, "+60")] {
+        assert_eq!(deltas.lookup(code).unwrap().label, delta);
+    }
+    assert!(deltas.lookup(1).is_none());
+    let codeword = tree.find_by_path("tuple[0].codeword").unwrap();
+    assert_eq!(
+        codeword.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Contextual)
+    );
+    assert!(codeword.value_info().is_none());
     let win_seq = tree.find_by_path("ics_info.window_sequence").unwrap();
     assert_eq!(win_seq.value_info().unwrap().label, "ONLY_LONG");
     let win_shape = tree.find_by_path("ics_info.window_shape").unwrap();
@@ -234,6 +285,13 @@ fn malformed_fields_and_truncation_are_local_and_do_not_advance_history() {
         assert!(matches!(report.parsed, Err(DecodeError::Invalid { bit: at, .. }) if at == bit));
         let node = report.tree.find_by_path(path).unwrap();
         assert_eq!(node.status, NodeStatus::Invalid, "{path}");
+        if path == "sect_cb" {
+            assert_eq!(node.value, SyntaxValue::UInt(12));
+            assert_eq!(
+                node.value_info().unwrap().status,
+                wire_codec::ValueStatus::Reserved
+            );
+        }
         assert_eq!(node.span.start.to_wire_bits(), bit as u64);
         assert_ne!(report.tree.diagnostics.len(), 0);
         assert!(
@@ -327,6 +385,39 @@ fn pair(cb_left: u64, cb_right: u64, mask: u64) -> Bytes {
     coded_channel(&mut b, 180, cb_left);
     coded_channel(&mut b, 176, cb_right);
     finish(b)
+}
+
+#[test]
+fn only_the_second_noise_band_uses_the_huffman_delta() {
+    let mut b = MsbBitWriter::new();
+    put(&mut b, 7, 0); // SCE, tag 0
+    put(&mut b, 8, 180);
+    put(&mut b, 11, 4); // two long-window bands, no prediction
+    put(&mut b, 4, 13); // NOISE_HCB
+    put(&mut b, 5, 2);
+    put(&mut b, 9, 256); // first PNS band, zero PCM delta
+    put(&mut b, 1, 0); // second PNS band, Huffman delta zero
+    put(&mut b, 3, 0); // no pulse, TNS or gain control
+    let bytes = finish(b);
+    let plain = Decoder::new(config(1, false))
+        .decode(bytes.clone())
+        .unwrap();
+    let traced = Decoder::new(config(1, false))
+        .decode_inspected(bytes.clone())
+        .unwrap();
+    assert_eq!(plain.pcm, traced.pcm);
+    assert_eq!(plain.channels, traced.channels);
+    let tree = traced.tree.unwrap();
+    check_tree(&tree, bytes.len());
+    let first = tree.find_by_path("sfb[0].dpcm_noise_nrg").unwrap();
+    let second = tree.find_by_path("sfb[1].hcod_noise_nrg").unwrap();
+    assert_eq!(first.span.end, second.span.start);
+    assert_eq!(second.span.wire_bits(), 1);
+    assert_eq!(
+        second.desc.key,
+        "codec-aac/individual_channel@1.hcod_noise_nrg"
+    );
+    assert_eq!(second.value_info().unwrap().label, "0");
 }
 
 #[test]

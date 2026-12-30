@@ -48,37 +48,45 @@ impl AlphaLayout {
 #[wire(spec = media_standards::SMPTE_RDD_36_2015, syntax = "5.3.3", semantics = "6.3.3", semantics = "7.1.2")]
 #[wire_transient(
     escape,
+    domain = Flag,
     doc = "Selects a full-precision modular difference instead of a short signed difference."
 )]
 #[wire_transient(
     delta,
+    domain = Numeric,
     doc = "Full-width difference added to the preceding alpha value modulo the sample range."
 )]
 #[wire_transient(
     abs_minus_one,
+    domain = Numeric,
     doc = "Magnitude of the short alpha difference minus one."
 )]
 #[wire_transient(
     sign,
+    domain = Flag,
     doc = "Indicates subtraction of the short difference magnitude when set."
 )]
 #[wire_transient(
     single,
+    domain = Flag,
     table = "Table 12",
     doc = "A set bit assigns the new alpha value to a single sample."
 )]
 #[wire_transient(
     short_run,
+    domain = Numeric,
     table = "Table 12",
     doc = "Four-bit run length minus one, with zero introducing the long form."
 )]
 #[wire_transient(
     long_run,
+    domain = Numeric,
     table = "Table 12",
     doc = "Eleven-bit run length minus one for a run of at least seventeen samples."
 )]
 #[wire_transient(
     zero_bit,
+    domain = Reserved,
     doc = "A zero bit aligning the end of the alpha data to an octet boundary."
 )]
 #[wire_transient(

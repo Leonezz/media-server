@@ -10,12 +10,15 @@ use wire_codec::{
 #[wire(name="colour_transform_info",spec=media_standards::H274_V4,syntax="8.26.1",semantics="8.26.2")]
 #[wire_transient(
     colour_transform_cancel_flag,
+    domain = Flag,
     doc = "Cancel earlier colour transform information for this layer."
 )]
 pub struct VvcColourTransformInfo {
     /// Application-selected purpose, including reserved values.
+    #[wire(domain = Identifier)]
     pub colour_transform_id: u32,
     /// Absent for cancellation. Distinct IDs can coexist.
+    #[wire(domain = Structure)]
     pub transform: Option<Arc<VvcColourTransform>>,
 }
 
@@ -23,34 +26,44 @@ pub struct VvcColourTransformInfo {
 #[wire(name="colour_transform",spec=media_standards::H274_V4,syntax="8.26.1",semantics="8.26.2")]
 #[wire_transient(
     colour_transform_video_signal_info_present_flag,
+    domain = Flag,
     doc = "Colour description for the remapped output follows."
 )]
 #[wire_transient(
     colour_transform_cross_component_flag,
+    domain = Flag,
     doc = "Signal the cross-component mode."
 )]
 #[wire_transient(
     colour_transform_lut2_present_flag,
+    domain = Flag,
     doc = "An independent third-component table follows."
 )]
 #[wire_scope(lut, doc = "Coded colour component in syntax order.")]
 #[wire_scope(point, doc = "Coded index in the component table.")]
 pub struct VvcColourTransform {
     /// Continue in output order until replaced or the CLVS ends.
+    #[wire(domain = Flag)]
     pub colour_transform_persistence_flag: bool,
     /// Absent fields inherit the VUI, subject to external signalling.
+    #[wire(domain = Structure)]
     pub signal: Option<VvcColourTransformSignal>,
     /// Remapping bit depth minus eight. Codes 9–15 are reserved.
+    #[wire(domain = Numeric)]
     pub colour_transform_bit_depth_minus8: u8,
     /// Base-two logarithm of the number of intervals, minus one.
+    #[wire(domain = Numeric)]
     pub colour_transform_log2_number_of_points_per_lut_minus1: u8,
     /// None for independent components. Some(true) derives both
     /// chroma mappings from the first table and the chroma offset.
+    #[wire(domain = Flag)]
     pub colour_transform_cross_comp_inferred_flag: Option<bool>,
     /// One, two or three coded tables. Each contains one more point
     /// than the signalled number of intervals.
+    #[wire(domain = Numeric)]
     pub colour_transf_lut: Box<[Box<[u32]>]>,
     /// Present only in inferred cross-component mode.
+    #[wire(domain = Numeric)]
     pub colour_transform_chroma_offset: Option<u32>,
 }
 
@@ -58,6 +71,7 @@ pub struct VvcColourTransform {
 #[wire(name="colour_transform_signal",spec=media_standards::H274_V4,syntax="8.26.1",semantics="8.26.2")]
 pub struct VvcColourTransformSignal {
     /// Coded range of the remapped picture.
+    #[wire(domain = Flag)]
     pub colour_transform_full_range_flag: bool,
     /// Primaries of the remapped picture.
     #[wire(

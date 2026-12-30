@@ -13,11 +13,30 @@ const STUN_PORT: u16 = 3478;
 const SECURE_STUN_PORT: u16 = 5349;
 
 #[derive(Clone, Copy, InspectLabel)]
+#[inspect(table = "ice.uri_scheme", ascii_case_insensitive, spec = media_standards::RFC7065, clause = "3.1",
+    reference(spec = media_standards::RFC7064, clause = "3.1"))]
 pub(super) enum Scheme {
+    /// STUN service.
+    #[inspect(value = "stun")]
     Stun,
+    /// Secure STUN service.
+    #[inspect(value = "stuns")]
     Stuns,
+    /// TURN relay.
+    #[inspect(value = "turn")]
     Turn,
+    /// Secure TURN relay.
+    #[inspect(value = "turns")]
     Turns,
+}
+
+// The URI specifies the lower transport. Security is selected by the scheme.
+wire_codec::value_table! {
+    TransportParameter, "ice.transport_parameter", media_standards::RFC7065, "3.1", ascii_case_insensitive,
+    [
+        (Text("tcp"), Assigned, "TCP", "Use TCP as the underlying transport."),
+        (Text("udp"), Assigned, "UDP", "Use UDP as the underlying transport."),
+    ]
 }
 
 impl Scheme {
@@ -58,34 +77,39 @@ pub(super) fn scheme(url: &str) -> Option<Scheme> {
 
 #[derive(WireSchema)]
 #[wire(name = "ice_endpoint", spec = media_standards::RFC7065, syntax = "3.1")]
-#[wire_transient(scheme_separator, doc = "Colon terminating the URI scheme.")]
-#[wire_transient(user_separator, doc = "At sign terminating compact user information.")]
+#[wire_transient(scheme_separator, domain = Fixed, doc = "Colon terminating the URI scheme.")]
+#[wire_transient(user_separator, domain = Fixed, doc = "At sign terminating compact user information.")]
 #[wire_transient(
     credential_separator,
+    domain = Fixed,
     doc = "Colon separating the user name and credential."
 )]
-#[wire_transient(authority_prefix, doc = "Optional double slash preceding the host.")]
-#[wire_transient(padding, doc = "Optional surrounding whitespace.")]
-#[wire_transient(open_bracket, doc = "Opening bracket around an IPv6 literal.")]
-#[wire_transient(close_bracket, doc = "Closing bracket around an IPv6 literal.")]
-#[wire_transient(port_separator, doc = "Colon preceding an explicit service port.")]
-#[wire_transient(query_start, doc = "Question mark introducing the query.")]
-#[wire_transient(separator, doc = "Ampersand separating query parameters.")]
+#[wire_transient(authority_prefix, domain = Fixed, doc = "Optional double slash preceding the host.")]
+#[wire_transient(padding, domain = Reserved, doc = "Optional surrounding whitespace.")]
+#[wire_transient(open_bracket, domain = Fixed, doc = "Opening bracket around an IPv6 literal.")]
+#[wire_transient(close_bracket, domain = Fixed, doc = "Closing bracket around an IPv6 literal.")]
+#[wire_transient(port_separator, domain = Fixed, doc = "Colon preceding an explicit service port.")]
+#[wire_transient(query_start, domain = Fixed, doc = "Question mark introducing the query.")]
+#[wire_transient(separator, domain = Fixed, doc = "Ampersand separating query parameters.")]
 #[wire_scope(parameter, doc = "One query parameter.")]
-#[wire_transient(transport_key, doc = "Literal name of the transport parameter.")]
-#[wire_transient(equals, doc = "Equals sign between parameter name and value.")]
+#[wire_transient(transport_key, domain = Fixed, doc = "Literal name of the transport parameter.")]
+#[wire_transient(equals, domain = Fixed, doc = "Equals sign between parameter name and value.")]
 #[wire_opaque(
     extension,
     doc = "Unrecognized URI query parameter, retained in the original URL."
 )]
 pub(super) struct Endpoint<'a> {
     /// STUN or TURN service and its secure variant.
+    #[wire(values = Scheme)]
     scheme: Scheme,
     /// Host name or IP address of the server.
+    #[wire(domain = Identifier)]
     pub(super) host: &'a str,
     /// Service port number.
+    #[wire(domain = Identifier)]
     pub(super) port: u16,
-    /// Transport used to reach the ICE server.
+    /// Underlying transport requested by the URI, with security determined by the scheme.
+    #[wire(values = TransportParameter)]
     pub(super) transport: IceWireTransport,
 }
 

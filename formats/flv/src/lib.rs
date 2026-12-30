@@ -22,7 +22,7 @@ mod tests {
 
     #[test]
     fn tag_header_preserves_all_timestamp_bits_and_exposes_signed_time() {
-        use wire_codec::SyntaxValue;
+        use wire_codec::{SyntaxValue, ValueDomain};
         let raw = [9, 0, 0, 0, 0xff, 0xff, 0xfe, 0xff, 0, 0, 0];
         let decoded = FLVTagHeader::decode_exact(&raw[..]).unwrap();
         assert_eq!(decoded.timestamp, 0xffff_fffe);
@@ -37,6 +37,7 @@ mod tests {
             let node = report.tree.find_by_path(path).unwrap();
             assert_eq!(node.span.byte_range(), span);
             assert_eq!(node.value, value);
+            assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Numeric));
         }
         assert_eq!(
             report
@@ -111,12 +112,75 @@ mod tests {
     }
 
     #[test]
+    fn legacy_reserved_sound_formats_and_the_enhanced_sentinel_use_distinct_definitions() {
+        use crate::tag::audio_tag_header::AudioTagHeader;
+        use wire_codec::{SyntaxValue, ValueDomain, ValueStatus};
+
+        for format in [7, 8, 14, 15] {
+            let report = AudioTagHeader::inspect_slice(&[format << 4]);
+            assert!(matches!(report.parsed, Ok(AudioTagHeader::Legacy(_))));
+            let node = report.tree.find_by_path("flags.sound_format").unwrap();
+            assert_eq!(node.value, SyntaxValue::UInt(format.into()));
+            assert_eq!(node.value_info().unwrap().status, ValueStatus::Reserved);
+        }
+        let report = AudioTagHeader::inspect_slice(b"\x91Opus");
+        assert!(matches!(report.parsed, Ok(AudioTagHeader::Enhanced(_))));
+        let node = report
+            .tree
+            .find_by_path("enhanced.flags.sound_format")
+            .unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(9));
+        assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Fixed));
+        assert!(
+            node.semantics()
+                .refs()
+                .all(|r| r.spec == &media_standards::ENHANCED_RTMP_V2)
+        );
+    }
+
+    #[test]
+    fn audio_and_video_share_the_modifier_length_escape() {
+        use crate::tag::audio_tag_header::AudioTagHeader;
+        use wire_codec::{NodeStatus, SyntaxValue, ValueDomain, ValueKey};
+
+        let audio = AudioTagHeader::inspect_slice(b"\x97\x02\0\0\x05\x01Opus");
+        let video = VideoTagHeader::inspect_slice(b"\x97\xff\0\x02\0\0\x05\x03avc1");
+        assert!(audio.parsed.is_ok() && video.parsed.is_ok());
+        let path = "enhanced.mod_ex[0].mod_ex_data_size";
+        let inline = audio.tree.find_by_path(path).unwrap();
+        let escape = video.tree.find_by_path(path).unwrap();
+        assert_eq!(inline.value, SyntaxValue::UInt(2));
+        assert_eq!(inline.value_info().unwrap().key, ValueKey::Range(0, 254));
+        assert_eq!(escape.value, SyntaxValue::UInt(255));
+        assert_eq!(escape.value_info().unwrap().key, ValueKey::Exact(255));
+        let table = inline.desc.semantics.values.unwrap();
+        assert_eq!(escape.desc.semantics.values, Some(table));
+        assert_eq!(table.lookup(254).unwrap().label, "Inline");
+        assert_eq!(table.lookup(255).unwrap().label, "Extended");
+        assert!(table.lookup(256).is_none());
+        let extended = video
+            .tree
+            .find_by_path("enhanced.mod_ex[0].mod_ex_data_size_extended")
+            .unwrap();
+        assert_eq!(extended.value, SyntaxValue::UInt(2));
+        assert_eq!(extended.desc.semantics.domain, Some(ValueDomain::Numeric));
+        let short = AudioTagHeader::inspect_slice(b"\x97");
+        assert!(short.parsed.is_err());
+        let missing = short.tree.find_by_path(path).unwrap();
+        assert_eq!(missing.status, NodeStatus::Truncated);
+        assert!(missing.value_info().is_none());
+    }
+
+    #[test]
     fn flv_semantics_distinguish_flv10_1_filter_and_enhanced_v1_v2() {
-        use wire_codec::{BitHit, BitPos, FieldRole, RefRole, SyntaxValue, ValueStatus};
+        use wire_codec::{
+            BitHit, BitPos, FieldRole, RefRole, SyntaxValue, ValueDomain, ValueKey, ValueStatus,
+        };
 
         use crate::tag::{
             audio_tag_header::AudioTagHeader,
             enhanced::ex_audio::ex_audio_body::AudioMultichannelConfig,
+            video_tag_header::VideoCommand,
         };
 
         // 1. Filtered FLV video tag with full-packet AES-CBC EncryptionFilterParams
@@ -137,6 +201,7 @@ mod tests {
             .find_by_path("body_with_filter.body.filter.encryption_header.num_filters")
             .unwrap();
         assert_eq!(num_filters.span.byte_range(), 11..12);
+        assert_eq!(num_filters.desc.semantics.domain, Some(ValueDomain::Fixed));
         assert_eq!(
             num_filters.semantics().refs().next().unwrap().citation(),
             "Adobe Flash Video Annex F.3.1"
@@ -149,6 +214,10 @@ mod tests {
         assert_eq!(filter_name.span.wire_bits(), 0);
         assert_eq!(filter_name.value, SyntaxValue::Text("Encryption".into()));
         assert_eq!(
+            filter_name.value_info().unwrap().key,
+            ValueKey::Text("Encryption")
+        );
+        assert_eq!(
             filter_name.semantics().refs().next().unwrap().citation(),
             "Adobe Flash Video Annex F.3.1"
         );
@@ -157,6 +226,8 @@ mod tests {
             .find_by_path("body_with_filter.body.filter.filter_params.iv")
             .unwrap();
         assert_eq!(iv.span.byte_range(), 28..44);
+        assert_eq!(iv.desc.semantics.domain, Some(ValueDomain::Bytes));
+        assert!(!iv.is_opaque());
         assert_eq!(
             report.tree.node_at_bit(BitPos::from_byte(28)),
             BitHit::Node(iv.id)
@@ -180,11 +251,30 @@ mod tests {
         se_tag.extend_from_slice(&se_body);
         let se_report = FLVTag::inspect_slice(&se_tag);
         assert!(se_report.is_ok(), "{}", se_report.tree);
+        let se_name = se_report
+            .tree
+            .find_by_path("body_with_filter.body.filter.encryption_header.filter_name")
+            .unwrap();
+        assert_eq!(se_name.value_info().unwrap().key, ValueKey::Text("SE"));
         let enc_au = se_report
             .tree
-            .find_by_path("body_with_filter.body.filter.filter_params.encrypted_au")
+            .find_by_path("body_with_filter.body.filter.filter_params.flags.encrypted_au")
             .unwrap();
-        assert_eq!(enc_au.span.byte_range(), 20..21);
+        assert_eq!(enc_au.span.start, BitPos::new(20, 0));
+        assert_eq!(enc_au.span.end, BitPos::new(20, 1));
+        assert_eq!(enc_au.value, SyntaxValue::Bool(true));
+        assert_eq!(enc_au.desc.semantics.domain, Some(ValueDomain::Flag));
+        let reserved = se_report
+            .tree
+            .find_by_path("filter_params.flags.reserved")
+            .unwrap();
+        assert_eq!(reserved.span.start, enc_au.span.end);
+        assert_eq!(reserved.span.end, BitPos::new(21, 0));
+        assert_eq!(reserved.value, SyntaxValue::UInt(0));
+        assert_eq!(reserved.desc.semantics.domain, Some(ValueDomain::Reserved));
+        let iv = se_report.tree.find_by_path("filter_params.iv").unwrap();
+        assert_eq!(iv.span.byte_range(), 21..37);
+        assert_eq!(se_report.parsed.unwrap().encode_to_vec().unwrap(), se_tag);
         assert_eq!(
             enc_au.semantics().refs().next().unwrap().citation(),
             "Adobe Flash Video Annex F.3.2"
@@ -236,6 +326,11 @@ mod tests {
 
         let mc = AudioMultichannelConfig::inspect_slice(&[2, 2, 0, 1]);
         assert!(mc.is_ok(), "{}", mc.tree);
+        let order = mc.tree.find_by_path("channel_order").unwrap();
+        assert_eq!(order.value_info().unwrap().label, "Custom");
+        let orders = order.desc.semantics.values.unwrap();
+        assert_eq!(orders.lookup(0).unwrap().status, ValueStatus::Unspecified);
+        assert!(orders.lookup(3).is_none());
         let ch0 = mc.tree.find_by_path("channel[0].channel_mapping").unwrap();
         assert_eq!(ch0.span.byte_range(), 2..3);
         assert_eq!(ch0.value_info().unwrap().label, "FrontLeft");
@@ -298,6 +393,17 @@ mod tests {
         assert_eq!(nano.desc.unit, Some("ns"));
         assert_eq!(nano.role(), FieldRole::Stored);
 
+        // A legacy command follows the packed FrameType and CodecID directly.
+        let legacy_cmd = VideoTagHeader::inspect_slice(&[0x52, 0x01]);
+        let VideoTagHeader::Legacy(header) = legacy_cmd.parsed.unwrap() else {
+            panic!("expected a legacy video header");
+        };
+        assert_eq!(header.frame_type, FrameTypeFLV::CommandFrame);
+        assert_eq!(header.video_command, Some(VideoCommand::EndSeek));
+        let cmd = legacy_cmd.tree.find_by_path("video_command").unwrap();
+        assert_eq!(cmd.span.byte_range(), 1..2);
+        assert_eq!(cmd.value_info().unwrap().label, "EndSeek");
+
         // Enhanced CommandFrame cites V1, V2, and FLV 10.1 Annex E.4.3.1
         let ex_cmd = VideoTagHeader::inspect_slice(&[0xd0, 0x00]);
         assert!(ex_cmd.is_ok(), "{}", ex_cmd.tree);
@@ -320,6 +426,7 @@ mod tests {
             .find_by_path("body_with_filter.body.script_data")
             .unwrap();
         assert_eq!(sd.span.byte_range(), 11..16);
+        assert!(!sr.tree.nodes.iter().any(|node| node.is_opaque()));
         assert_eq!(
             sd.semantics().refs().next().unwrap().citation(),
             "Adobe Flash Video Annex E.4.4.1"

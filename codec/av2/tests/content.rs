@@ -268,6 +268,28 @@ fn presets_explicit_codes_and_unassigned_selectors_remain_distinct() {
         let color = content(&raw).color().unwrap();
         assert_eq!((color.transfer, color.matrix), (tc, mc));
         let report = Av2Obu::inspect_slice(&raw);
+        let transfer = report
+            .tree
+            .find_by_path(&path("ci_transfer_characteristics"))
+            .unwrap();
+        assert_eq!(transfer.value, SyntaxValue::UInt(tc.as_u8().into()));
+        let expected = match tc {
+            Transfer::Reserved0 | Transfer::Reserved3 | Transfer::Reserved15 => {
+                wire_codec::ValueStatus::Reserved
+            }
+            Transfer::Cicp(_) => wire_codec::ValueStatus::Assigned,
+        };
+        assert_eq!(transfer.value_info().unwrap().status, expected);
+        if tc == Transfer::Reserved15 {
+            use wire_codec::{InspectValues, cicp::CicpTransferCharacteristicsV4};
+            assert_eq!(
+                CicpTransferCharacteristicsV4::TABLE
+                    .lookup(15)
+                    .unwrap()
+                    .status,
+                wire_codec::ValueStatus::Assigned
+            );
+        }
         let node = report
             .tree
             .find_by_path(&path("ci_matrix_coefficients"))

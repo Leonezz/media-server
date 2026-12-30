@@ -45,6 +45,7 @@ impl From<u8> for VvcManifestDescription {
 #[wire(name = "manifest_entry", spec = media_standards::H266_V4, syntax = "Annex D.8.1", semantics = "Annex D.8.2")]
 pub struct VvcManifestEntry {
     /// Payload type described by this entry.
+    #[wire(domain = Contextual)]
     pub manifest_sei_payload_type: u16,
     /// Expected presence and necessity, including the reserved code.
     #[wire(values = VvcManifestDescription)]
@@ -55,11 +56,12 @@ pub struct VvcManifestEntry {
 #[wire(name = "sei_manifest", spec = media_standards::H266_V4, syntax = "Annex D.8.1", semantics = "Annex D.8.2")]
 #[wire_transient(
     manifest_num_sei_msg_types,
+    domain = Numeric,
     doc = "Number of distinct SEI payload types described."
 )]
 pub struct VvcSeiManifest {
     /// Entries in bitstream order, including entries ignored under D.8.2.
-    #[wire(rename = "entry")]
+    #[wire(domain = Structure, rename = "entry")]
     pub entries: Arc<[VvcManifestEntry]>,
 }
 
@@ -111,12 +113,13 @@ impl VvcSeiManifest {
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "sei_prefix", spec = media_standards::H266_V4, syntax = "Annex D.9.1", semantics = "Annex D.9.2")]
 #[wire_scope(alignment, doc = "One alignment bit after this prefix.")]
-#[wire_transient(byte_alignment_bit_equal_to_one, doc = "One padding bit set to one.")]
+#[wire_transient(byte_alignment_bit_equal_to_one, domain = Reserved, doc = "One padding bit set to one.")]
 pub struct VvcSeiPrefix {
     /// Exact length minus one. The final octet can hold fewer than eight bits.
-    #[wire(unit = "bits")]
+    #[wire(domain = Numeric, unit = "bits")]
     pub num_bits_in_prefix_indication_minus1: u16,
     /// Packed MSB first, with unused low bits zeroed. Excludes alignment bits.
+    #[wire(domain = Bytes)]
     pub sei_prefix_data_bit: Box<[u8]>,
 }
 
@@ -150,13 +153,15 @@ impl VvcSeiPrefix {
 #[wire(name = "sei_prefix_indication", spec = media_standards::H266_V4, syntax = "Annex D.9.1", semantics = "Annex D.9.2")]
 #[wire_transient(
     num_sei_prefix_indications_minus1,
+    domain = Numeric,
     doc = "Number of indicated prefixes minus one."
 )]
 pub struct VvcSeiPrefixIndication {
     /// Payload type whose initial syntax elements are given here.
+    #[wire(domain = Contextual)]
     pub prefix_sei_payload_type: u16,
     /// One to 256 independently aligned bit strings.
-    #[wire(rename = "indication")]
+    #[wire(domain = Structure, rename = "indication")]
     pub indications: Box<[VvcSeiPrefix]>,
 }
 

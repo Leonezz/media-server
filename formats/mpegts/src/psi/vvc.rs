@@ -3,22 +3,56 @@
 
 use std::num::NonZeroU32;
 
-use wire_codec::{BitCursor, ByteWriter, FieldSpec, InspectLabel, WireSchema};
+use wire_codec::{
+    BitCursor, ByteWriter, FieldSpec, InspectLabel, InspectValues, ValueInfo, ValueKey, ValueTable,
+    WireSchema,
+};
 
 use super::{descriptor::reserved_ones, stream_type};
 use crate::{MpegTsFormatError as Error, MpegTsFormatResult as Result};
 
 /// Only the two Table 2-34 assignments for VVC. Classification does not resolve dependencies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
-#[inspect(table = "mpegts.vvc_stream_type", spec = media_standards::H222_0_V9, clause = "Table 2-34")]
 pub enum VvcStreamType {
     /// A VVC video stream or the temporal sub-bitstream containing TemporalId 0.
-    #[inspect(label = "VVC video stream or temporal sub-bitstream")]
-    VideoOrTemporalSubBitstream = 0x33,
+    VideoOrTemporalSubBitstream = stream_type::VVC,
     /// Additional temporal sublayers requiring the associated sub-bitstream.
-    #[inspect(label = "VVC temporal video subset")]
-    TemporalSubset = 0x34,
+    TemporalSubset = stream_type::VVC_TEMPORAL_SUBSET,
+}
+
+impl InspectValues for VvcStreamType {
+    // Keep the narrow enum's table while sharing both assignments with the PMT.
+    const TABLE: &'static ValueTable = {
+        const fn assignment(kind: VvcStreamType) -> ValueInfo {
+            let mut rows = mpeg2_formats::StreamType::TABLE.entries();
+            while let Some((entry, rest)) = rows.split_first() {
+                if matches!(entry.key, ValueKey::Exact(code) if code == kind as u64) {
+                    return *entry;
+                }
+                rows = rest;
+            }
+            panic!("missing VVC stream type in Table 2-34")
+        }
+        &ValueTable::new(
+            "mpegts.vvc_stream_type",
+            mpeg2_formats::StreamType::TABLE.refs,
+            &[
+                assignment(Self::VideoOrTemporalSubBitstream),
+                assignment(Self::TemporalSubset),
+            ],
+        )
+    };
+}
+
+impl InspectLabel for VvcStreamType {
+    fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.value_info().map(|entry| entry.label.into())
+    }
+
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(*self as u64)
+    }
 }
 
 impl VvcStreamType {
@@ -77,11 +111,71 @@ impl From<VvcHdrWcg> for u8 {
     }
 }
 
+wire_codec::value_table! {
+    SdrVideoProperties, "mpegts.vvc_video_properties.sdr", media_standards::H222_0_V9, "Table 2-135",
+    [
+        (Exact(0), Unspecified, "Unspecified", "The CICP combination is unspecified or unknown."),
+        (Exact(1), Assigned, "BT709_YCC", "BT.709 YCbCr with CICP [1, 1, 1, 0]."),
+        (Exact(2), Assigned, "BT709_RGB", "BT.709 RGB with CICP [1, 1, 0, 0]."),
+        (Exact(3), Assigned, "BT601_525", "525-line BT.601 with CICP [6, 6, 6, 0]."),
+        (Exact(4), Assigned, "BT601_625", "625-line BT.601 with CICP [5, 6, 5, 0]."),
+        (Exact(5), Assigned, "FR709_RGB", "Full-range BT.709 RGB with CICP [1, 1, 0, 1]."),
+        (Range(6, 15), Reserved, "Reserved", "Reserved for future SDR combinations."),
+    ]
+}
+
+wire_codec::value_table! {
+    WcgVideoProperties, "mpegts.vvc_video_properties.wcg", media_standards::H222_0_V9, "Table 2-136",
+    [
+        (Exact(0), Unspecified, "Unspecified", "The CICP combination is unspecified or unknown."),
+        (Exact(1), Assigned, "BT2020_YCC_NCL", "BT.2020 non-constant luminance YCbCr with CICP [9, 14, 9, 0]."),
+        (Exact(2), Assigned, "BT2020_RGB", "BT.2020 RGB with CICP [9, 14, 0, 0]."),
+        (Exact(3), Assigned, "FR2020_RGB", "Full-range BT.2020 RGB with CICP [9, 14, 0, 1]."),
+        (Exact(4), Assigned, "FRP3D65_YCC", "Full-range P3-D65 YCbCr with CICP [12, 1, 6, 1]."),
+        (Range(5, 15), Reserved, "Reserved", "Reserved for future WCG combinations."),
+    ]
+}
+
+wire_codec::value_table! {
+    HdrWcgVideoProperties, "mpegts.vvc_video_properties.hdr_wcg", media_standards::H222_0_V9, "Table 2-137",
+    [
+        (Exact(0), Unspecified, "Unspecified", "The CICP combination is unspecified or unknown."),
+        (Exact(1), Assigned, "BT2100_PQ_YCC", "BT.2100 PQ YCbCr with CICP [9, 16, 9, 0]."),
+        (Exact(2), Assigned, "BT2100_HLG_YCC", "BT.2100 HLG YCbCr with CICP [9, 18, 9, 0]."),
+        (Exact(3), Assigned, "BT2100_PQ_ICTCP", "BT.2100 PQ ICtCp with CICP [9, 16, 14, 0]."),
+        (Exact(4), Assigned, "BT2100_PQ_RGB", "BT.2100 PQ RGB with CICP [9, 16, 0, 0]."),
+        (Exact(5), Assigned, "BT2100_HLG_RGB", "BT.2100 HLG RGB with CICP [9, 18, 0, 0]."),
+        (Range(6, 15), Reserved, "Reserved", "Reserved for future HDR and WCG combinations."),
+    ]
+}
+
+wire_codec::value_table! {
+    UnsignalledVideoProperties, "mpegts.vvc_video_properties.no_indication", media_standards::H222_0_V9, "Table 2-138",
+    [
+        (Exact(0), Unspecified, "Unspecified", "The CICP combination is unspecified or unknown."),
+        (Range(1, 15), Private, "Reserved or private", "A private convention may apply. No standard CICP combination is signalled."),
+    ]
+}
+
+impl VvcHdrWcg {
+    /// The selected tag table lists CICP values in primaries, transfer,
+    /// matrix and full-range order. A tag alone cannot select a combination.
+    pub const fn video_properties_table(self) -> &'static ValueTable {
+        match self {
+            Self::Sdr => SdrVideoProperties::TABLE,
+            Self::WcgOnly => WcgVideoProperties::TABLE,
+            Self::HdrWcg => HdrWcgVideoProperties::TABLE,
+            Self::NoIndication => UnsignalledVideoProperties::TABLE,
+        }
+    }
+}
+
 /// The interpretation of a four-bit video_properties_tag depends on HDR_WCG_idc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "vvc_video_properties", spec = media_standards::H222_0_V9, syntax = "2.6.129", semantics = "2.6.130")]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Two reserved one bits before the property tag.",
     constraint = "2.1.131"
 )]
@@ -91,6 +185,7 @@ pub struct VvcVideoProperties {
     hdr_wcg_idc: VvcHdrWcg,
     /// CICP combination code in the table selected by hdr_wcg_idc.
     #[wire(
+        domain = Contextual,
         table = "Table 2-135",
         table = "Table 2-136",
         table = "Table 2-137",
@@ -143,19 +238,22 @@ impl InspectLabel for VvcVideoProperties {}
 #[wire(name = "vvc_temporal_range", spec = media_standards::H222_0_V9, syntax = "2.6.129", semantics = "2.6.130")]
 #[wire_transient(
     reserved_min,
+    domain = Reserved,
     doc = "Five reserved one bits before temporal_id_min.",
     constraint = "2.1.131"
 )]
 #[wire_transient(
     reserved_max,
+    domain = Reserved,
     doc = "Five reserved one bits before temporal_id_max.",
     constraint = "2.1.131"
 )]
 pub struct VvcTemporalRange {
     /// Lowest TemporalId carried by this elementary stream.
-    #[wire(constraint = "2.1.160", constraint = "2.1.161")]
+    #[wire(domain = Numeric, constraint = "2.1.160", constraint = "2.1.161")]
     temporal_id_min: u8,
     /// Highest TemporalId carried by this elementary stream.
+    #[wire(domain = Numeric)]
     temporal_id_max: u8,
 }
 
@@ -219,48 +317,64 @@ impl InspectLabel for VvcTemporalRange {}
 #[wire(name = "vvc_video_descriptor", spec = media_standards::H222_0_V9, syntax = "2.6.129", semantics = "2.6.130")]
 #[wire_transient(
     num_sub_profiles,
+    domain = Numeric,
     doc = "Number of following 32-bit sub-profile identifiers."
 )]
 #[wire_scope(sub_profile, doc = "One sub-profile in signalling order.")]
 #[wire_transient(
     reserved_zero_4bits,
+    domain = Reserved,
     doc = "Four bits explicitly fixed to zero.",
     constraint = "2.6.130"
 )]
 #[wire_transient(
     temporal_layer_subset_flag,
+    domain = Flag,
     doc = "Whether the descriptor contains temporal bounds.",
     constraint = "2.6.130"
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Five reserved one bits after the picture flags.",
     constraint = "2.1.131"
 )]
 pub struct VvcVideoDescriptor {
     /// Seven-bit H.266 profile indication for the stream or complete representation.
+    #[wire(values = media_standards::VvcProfileIdc)]
     pub profile_idc: u8,
     /// Select the high tier instead of the main tier.
+    #[wire(domain = Flag)]
     pub tier_flag: bool,
     /// H.266 general_sub_profile_idc values in signalling order.
+    #[wire(domain = Identifier)]
     pub sub_profile_idc: Vec<u32>,
     /// VUI indication of progressive source pictures.
+    #[wire(domain = Flag)]
     pub progressive_source_flag: bool,
     /// VUI indication of interlaced source pictures.
+    #[wire(domain = Flag)]
     pub interlaced_source_flag: bool,
-    /// VUI constraint on frame packing arrangement SEI messages.
+    /// Set to exclude frame packing arrangement SEI messages from the stream.
+    #[wire(domain = Flag)]
     pub non_packed_constraint_flag: bool,
     /// Restrict the stream or complete representation to frame pictures.
+    #[wire(domain = Flag)]
     pub frame_only_constraint_flag: bool,
     /// Level of the stream, complete representation or highest temporal sublayer.
+    #[wire(values = media_standards::VvcLevelIdc)]
     pub level_idc: u8,
     /// VVC still pictures may be present.
+    #[wire(domain = Flag)]
     pub vvc_still_present_flag: bool,
     /// VVC 24-hour pictures may be present.
+    #[wire(domain = Flag)]
     pub vvc_24hr_picture_present_flag: bool,
     /// Signalled CICP combination and dynamic range category.
+    #[wire(domain = Structure)]
     pub video_properties: VvcVideoProperties,
     /// Optional minimum and maximum temporal identifiers.
+    #[wire(domain = Structure)]
     pub temporal_range: Option<VvcTemporalRange>,
 }
 
@@ -422,10 +536,10 @@ impl VvcVideoDescriptor {
 #[wire(name = "vvc_clock_ratio", spec = media_standards::H222_0_V9, syntax = "2.6.131", semantics = "2.6.132")]
 pub struct VvcClockRatio {
     /// Explicit numerator of the system clock ratio.
-    #[wire(rename = "N")]
+    #[wire(domain = Numeric, rename = "N")]
     pub n: NonZeroU32,
     /// Explicit denominator of the system clock ratio.
-    #[wire(rename = "K")]
+    #[wire(domain = Numeric, rename = "K")]
     pub k: NonZeroU32,
 }
 
@@ -434,11 +548,13 @@ pub struct VvcClockRatio {
 #[wire(name = "vvc_clock", spec = media_standards::H222_0_V9, syntax = "2.6.131", semantics = "2.6.132")]
 #[wire_transient(
     clock_90khz_flag,
+    domain = Flag,
     rename = "90kHz_flag",
     doc = "Use the implicit 1/300 system clock ratio."
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Seven reserved one bits after 90kHz_flag.",
     constraint = "2.1.131"
 )]
@@ -452,8 +568,10 @@ pub enum VvcClock {
 #[wire(name = "vvc_timing_info", spec = media_standards::H222_0_V9, syntax = "2.6.131", semantics = "2.6.132")]
 pub struct VvcTimingInfo {
     /// Mapping between the VVC time base and the system clock.
+    #[wire(domain = Structure)]
     pub clock: VvcClock,
     /// Number of time_scale units per clock tick.
+    #[wire(domain = Numeric)]
     pub num_units_in_tick: NonZeroU32,
 }
 
@@ -478,17 +596,21 @@ impl VvcTimingInfo {
 #[wire(name = "vvc_timing_and_hrd_descriptor", spec = media_standards::H222_0_V9, syntax = "2.6.131", semantics = "2.6.132")]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Six reserved one bits after the HRD flag.",
     constraint = "2.1.131"
 )]
 #[wire_transient(
     picture_and_timing_info_present_flag,
+    domain = Flag,
     doc = "Whether clock and tick information follow."
 )]
 pub struct VvcTimingAndHrdDescriptor {
     /// Select the NAL HRD delivery schedule instead of the leak method.
+    #[wire(domain = Flag)]
     pub hrd_management_valid_flag: bool,
     /// Optional time base and tick duration.
+    #[wire(domain = Structure)]
     pub picture_and_timing_info: Option<VvcTimingInfo>,
 }
 

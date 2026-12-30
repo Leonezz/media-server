@@ -95,9 +95,10 @@ impl VvcProcessingSuitability {
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="sei_processing_order",spec=media_standards::H274_V4,syntax="8.30.1.1",semantics="8.30.1.2",
 reference(spec=media_standards::H266_V4,clause="Annex D.12.13",role=semantics))]
-#[wire_transient(po_num_sei_msg_types_minus1, doc = "Number of entries minus one.")]
+#[wire_transient(po_num_sei_msg_types_minus1, domain = Numeric, doc = "Number of entries minus one.")]
 #[wire_transient(
     po_complexity_info_present_flag,
+    domain = Flag,
     doc = "Neural filter complexity information follows."
 )]
 #[wire_scope(
@@ -106,6 +107,7 @@ reference(spec=media_standards::H266_V4,clause="Annex D.12.13",role=semantics))]
 )]
 pub struct VvcSeiProcessingOrder {
     /// Processing chain identifier, scoped to the CLVS.
+    #[wire(domain = Identifier)]
     pub po_id: u8,
     /// Suitability for human viewing.
     #[wire(values=VvcProcessingSuitability)]
@@ -114,12 +116,16 @@ pub struct VvcSeiProcessingOrder {
     #[wire(values=VvcProcessingSuitability)]
     pub po_for_machine_analysis_idc: VvcProcessingSuitability,
     /// Encoders write zero. A decoder ignores this value only.
+    #[wire(domain = Reserved)]
     pub po_reserved_zero_4bits: u8,
     /// Requires breadth-first handling if the chain is performed.
+    #[wire(domain = Flag)]
     pub po_breadth_first_flag: bool,
     /// Entries in nondecreasing preferred order. Equal values are allowed.
+    #[wire(domain = Structure)]
     pub entries: Box<[VvcProcessingEntry]>,
     /// Complexity of neural filters declared for this chain.
+    #[wire(domain = Structure)]
     pub complexity: Option<VvcProcessingComplexity>,
 }
 
@@ -127,21 +133,27 @@ pub struct VvcSeiProcessingOrder {
 #[wire(name="processing_entry",spec=media_standards::H274_V4,syntax="8.30.1.1",semantics="8.30.1.2")]
 #[wire_transient(
     po_sei_prefix_flag,
+    domain = Flag,
     doc = "This entry has a prefix in the second loop."
 )]
 pub struct VvcProcessingEntry {
     /// Select PON-nested messages instead of unwrapped messages.
+    #[wire(domain = Flag)]
     pub po_sei_wrapping_flag: bool,
     /// Together with the degree flag, indicates sub-chain boundaries.
+    #[wire(domain = Flag)]
     pub po_sei_importance_flag: bool,
     /// The second bit in the Table 24 interpretation.
+    #[wire(domain = Flag)]
     pub po_sei_processing_degree_flag: bool,
     /// Message family, a twelve-bit code in H.274 V4.
     #[wire(values=VvcProcessingType)]
     pub po_sei_payload_type: VvcProcessingType,
     /// Preferred processing order. Equal numbers express no preference.
+    #[wire(domain = Numeric)]
     pub po_sei_processing_order: u8,
     /// The corresponding optional prefix, excluding byte alignment.
+    #[wire(domain = Structure)]
     pub prefix: Option<VvcProcessingPrefix>,
 }
 
@@ -149,11 +161,13 @@ pub struct VvcProcessingEntry {
 #[wire(name="processing_prefix",spec=media_standards::H274_V4,syntax="8.30.1.1",semantics="8.30.1.2")]
 #[wire_scope(bits, doc = "One bit of the SEI payload prefix.")]
 #[wire_scope(alignment, doc = "Prefix byte alignment.")]
-#[wire_transient(po_byte_alignment_bit_equal_to_one, doc = "Required one bit.")]
+#[wire_transient(po_byte_alignment_bit_equal_to_one, domain = Reserved, doc = "Required one bit.")]
 pub struct VvcProcessingPrefix {
     /// Exact prefix length minus one, including partial octets.
+    #[wire(domain = Numeric)]
     pub po_num_bits_in_prefix_indication_minus1: u8,
     /// Packed MSB first. Unused low bits are zero here.
+    #[wire(domain = Bytes)]
     pub po_sei_prefix_data_bit: Box<[u8]>,
     // Derived while checking the bits above at their original cursor.
     #[wire(skip)]
@@ -250,12 +264,16 @@ pub struct VvcProcessingComplexity {
     #[wire(values=VvcProcessingParameterType)]
     pub po_parameter_type_idc: VvcProcessingParameterType,
     /// Absent for binary parameters.
+    #[wire(domain = Numeric)]
     pub po_log2_parameter_bit_length_minus3: Option<u8>,
     /// Parameter count indication. Zero means unknown.
+    #[wire(domain = Numeric)]
     pub po_num_parameters_idc: u8,
     /// Thousands of multiply-accumulates per sample. Zero means unknown.
+    #[wire(domain = Numeric)]
     pub po_num_kmac_operations_idc: u32,
     /// Uncompressed parameter size. Zero means unknown.
+    #[wire(domain = Numeric)]
     pub po_total_kilobyte_size: u32,
 }
 

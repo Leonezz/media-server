@@ -12,7 +12,11 @@ use url::Url;
 use wire_codec::WireSchema;
 
 use crate::{
-    consts::{common::CRLF_STR, methods::RtspMethod, version::RtspVersion},
+    consts::{
+        common::CRLF_STR,
+        methods::{MethodV1, MethodV2, RtspMethod},
+        version::RtspVersion,
+    },
     header::RtspHeaders,
 };
 
@@ -103,25 +107,30 @@ impl RtspTarget {
 )]
 #[wire_transient(
     header_name,
+    values = crate::header::RtspHeader,
     syntax = "5.2",
     reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax),
     doc = "Case-insensitive RTSP header field name."
 )]
 #[wire_transient(
     header_value,
+    domain = Contextual,
     syntax = "5.2",
     reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax),
-    doc = "Trimmed RTSP header field value."
+    doc = "Trimmed value interpreted according to the preceding header name."
 )]
 pub struct RtspRequest {
     /// RTSP request method token (includes RTSP 1.0 ANNOUNCE/RECORD and RTSP 2.0 PLAY_NOTIFY).
     #[wire(
+        contextual_values = MethodV2,
+        fallback_values = MethodV1,
         syntax = "7.1",
         reference(spec = media_standards::RFC2326, clause = "6.1", role = syntax)
     )]
     method: RtspMethod,
     /// Absolute rtsp/rtsps Request-URI, or '*' for server-wide OPTIONS requests.
     #[wire(
+        domain = Text,
         syntax = "7.1",
         reference(spec = media_standards::RFC2326, clause = "6.1", role = syntax),
         note = "Accepts rtsp:// or rtsps:// URIs without fragments, or '*' only for OPTIONS."
@@ -132,18 +141,21 @@ pub struct RtspRequest {
     original_target: Option<Box<str>>,
     /// RTSP protocol version token (such as RTSP/1.0 or RTSP/2.0).
     #[wire(
+        values = RtspVersion,
         syntax = "7.1",
         reference(spec = media_standards::RFC2326, clause = "6.1", role = syntax)
     )]
     version: RtspVersion,
     /// Parsed RTSP request header collection.
     #[wire(
+        domain = Structure,
         syntax = "5.2",
         reference(spec = media_standards::RFC2326, clause = "4.2", role = syntax)
     )]
     headers: RtspHeaders,
-    /// Optional message body whose byte length is declared by Content-Length.
+    /// Message body interpreted according to Content-Type and bounded by Content-Length.
     #[wire(
+        domain = Contextual,
         syntax = "9",
         reference(spec = media_standards::RFC2326, clause = "4.3", role = syntax)
     )]

@@ -60,19 +60,23 @@ impl VvcModalityType {
 #[wire(name = "modality_info", spec = media_standards::H274_V4, syntax = "8.34.1", semantics = "8.34.2")]
 #[wire_transient(
     mi_modality_info_cancel_flag,
+    domain = Flag,
     doc = "Cancels earlier persistent modality information in output order."
 )]
 #[wire_transient(
     mi_spectrum_range_present_flag,
+    domain = Flag,
     doc = "The two raw wavelength endpoints follow."
 )]
 pub struct VvcModalityInfo {
     /// Persists in output order for this layer until replacement or CLVS end.
+    #[wire(domain = Flag)]
     pub mi_modality_info_persistence_flag: bool,
     /// Electromagnetic radiation source.
     #[wire(values = VvcModalityType)]
     pub mi_modality_type: VvcModalityType,
     /// Explicit optical spectrum endpoints, including unspecified values.
+    #[wire(domain = Structure)]
     pub spectrum: Option<VvcWavelengthRange>,
 }
 
@@ -116,12 +120,16 @@ impl VvcModalityInfo {
 #[wire(name = "mi_spectrum_range", spec = media_standards::H274_V4, syntax = "8.34.1", semantics = "8.34.2")]
 pub struct VvcWavelengthRange {
     /// Base-ten exponent of the minimum in metres, biased by 15.
+    #[wire(domain = Numeric)]
     pub mi_min_wavelength_exponent_plus15: u8,
     /// A zero mantissa leaves the minimum unspecified.
+    #[wire(domain = Numeric)]
     pub mi_min_wavelength_mantissa: u16,
     /// Base-ten exponent of the maximum in metres, biased by 15.
+    #[wire(domain = Numeric)]
     pub mi_max_wavelength_exponent_plus15: u8,
     /// A zero mantissa leaves the maximum unspecified.
+    #[wire(domain = Numeric)]
     pub mi_max_wavelength_mantissa: u16,
 }
 

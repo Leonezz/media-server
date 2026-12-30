@@ -3,6 +3,7 @@
 use wire_codec::{BitCursor, WireSchema};
 
 use crate::{
+    codes::Av2Tier,
     errors::{Av2CodecError, Av2CodecResult},
     obu::GLOBAL_XLAYER_ID,
     seq::{Av2Level, Av2Profile},
@@ -15,7 +16,8 @@ const MAX_STREAMS: u8 = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "sub_stream", spec = media_standards::AV2, syntax = "5.6", semantics = "6.6")]
 pub struct Av2SubStream {
-    /// Extended layer of this independent sub-bitstream.
+    /// Extended layer of this independent sub-bitstream. The global layer ID is excluded.
+    #[wire(domain = Identifier)]
     pub sub_xlayer_id: u8,
     /// Maximum profile of the associated sequences.
     #[wire(values = Av2Profile)]
@@ -23,7 +25,8 @@ pub struct Av2SubStream {
     /// Maximum level of the associated sequences.
     #[wire(values = Av2Level)]
     pub sub_stream_max_level: Av2Level,
-    /// Whether the sub-bitstream permits the high tier.
+    /// Maximum tier that an activated sequence may use in this sub-bitstream.
+    #[wire(values = Av2Tier)]
     pub sub_stream_max_tier: bool,
 }
 
@@ -57,9 +60,10 @@ impl Av2SubStream {
 /// Resource allocation for two to four independent streams.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "multistream_decoder_operation_obu", spec = media_standards::AV2, syntax = "5.6", semantics = "6.6")]
-#[wire_transient(num_streams_minus_2, doc = "Number of sub-bitstreams minus two.")]
+#[wire_transient(num_streams_minus_2, domain = Numeric, doc = "Number of sub-bitstreams minus two.")]
 #[wire_transient(
     multistream_even_allocation_flag,
+    domain = Flag,
     doc = "No stream receives a larger picture allocation when set."
 )]
 pub struct Av2Msdo {
@@ -69,14 +73,17 @@ pub struct Av2Msdo {
     /// Aggregate level.
     #[wire(values = Av2Level)]
     pub multistream_level_idx: Av2Level,
-    /// Whether the aggregate uses high tier.
+    /// Tier for the combined multistream sequence.
+    #[wire(values = Av2Tier)]
     pub multistream_tier: bool,
-    /// Index receiving additional resources, or absent for even allocation.
+    /// Index in the sub-stream list receiving extra resources, absent for even allocation.
+    #[wire(domain = Numeric)]
     pub multistream_large_picture_idc: Option<u8>,
     /// Independent sub-bitstreams in signalling order.
-    #[wire(rename = "sub_stream")]
+    #[wire(rename = "sub_stream", domain = Structure)]
     pub sub_streams: Vec<Av2SubStream>,
     /// Whether additional display order hint constraints apply.
+    #[wire(domain = Flag)]
     pub multistream_doh_constraint_flag: bool,
 }
 

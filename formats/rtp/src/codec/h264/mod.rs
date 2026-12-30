@@ -53,6 +53,7 @@ impl TryFrom<u8> for PayloadStructureType {
 #[wire(name = "rtp_h264_nal_unit", spec = media_standards::RFC6184, syntax = "5.2")]
 #[wire_transient(
     first_byte,
+    domain = Bitmask,
     semantics = "5.3",
     doc = "Leading octet (F, NRI, and 5-bit Type) dispatching between single (1..=23), aggregated (24..=27), and fragmented (28..=29) payloads."
 )]

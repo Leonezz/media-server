@@ -33,17 +33,23 @@ pub enum VvcSyntax {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "picture_header_structure", spec = media_standards::H266_V4, syntax = "7.3.2.8", semantics = "7.4.3.8")]
 pub struct VvcPictureHeaderPrefix {
-    /// This picture is a gradual decoding refresh or intra random access point picture.
+    /// Set for a declared GDR or IRAP picture. A clear bit excludes GDR but still permits IRAP.
+    #[wire(domain = Flag)]
     pub ph_gdr_or_irap_pic_flag: bool,
-    /// This picture is excluded from use as a reference picture.
+    /// Forbid using this picture as a reference when set. A clear flag permits such use.
+    #[wire(domain = Flag)]
     pub ph_non_ref_pic_flag: bool,
-    /// Distinguish gradual decoding refresh from an intra random access point.
+    /// The declared refresh picture is GDR when set and IRAP when clear.
+    #[wire(domain = Flag)]
     pub ph_gdr_pic_flag: Option<bool>,
     /// Allow inter-predicted slices in this picture.
+    #[wire(domain = Flag)]
     pub ph_inter_slice_allowed_flag: bool,
     /// Allow intra slices when inter slices are permitted.
+    #[wire(domain = Flag)]
     pub ph_intra_slice_allowed_flag: Option<bool>,
     /// Picture parameter set selected for the current picture.
+    #[wire(domain = Identifier)]
     pub ph_pic_parameter_set_id: u8,
 }
 
@@ -92,6 +98,7 @@ impl VvcPictureHeaderPrefix {
 #[wire(name = "slice_header", spec = media_standards::H266_V4, syntax = "7.3.7", semantics = "7.4.8")]
 #[wire_transient(
     sh_picture_header_in_slice_header_flag,
+    domain = Flag,
     doc = "Whether this slice includes picture_header_structure()."
 )]
 pub struct VvcSlicePrefix {
@@ -142,6 +149,7 @@ impl VvcAudPicType {
 #[wire(name = "access_unit_delimiter_rbsp", spec = media_standards::H266_V4, syntax = "7.3.2.10", semantics = "7.4.3.10")]
 pub struct VvcAud {
     /// The access unit is an intra random access point or gradual decoding refresh access unit.
+    #[wire(domain = Flag)]
     pub aud_irap_or_gdr_flag: bool,
     /// Set of slice types permitted by the access unit delimiter.
     #[wire(values = VvcAudPicType)]
@@ -172,14 +180,17 @@ impl VvcAud {
 #[wire(name = "decoding_capability_information_rbsp", spec = media_standards::H266_V4, syntax = "7.3.2.1", semantics = "7.4.3.1")]
 #[wire_transient(
     dci_num_ptls_minus1,
+    domain = Numeric,
     doc = "Number of profile-tier-level structures minus one."
 )]
 pub struct VvcDci {
     /// Nonzero values are ignored by conforming V4 decoders.
+    #[wire(domain = Reserved)]
     pub dci_reserved_zero_4bits: u8,
     #[wire(skip)]
     pub profile_tier_levels: Vec<VvcProfileTierLevel>,
-    /// Additional decoding capability data follows the profile declarations.
+    /// Additional decoding capability data may follow the profile declarations when set.
+    #[wire(domain = Flag)]
     pub dci_extension_flag: bool,
 }
 
@@ -210,14 +221,17 @@ impl VvcDci {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "operating_point_information_rbsp", spec = media_standards::H266_V4, syntax = "7.3.2.2", semantics = "7.4.3.2")]
-#[wire_transient(opi_ols_info_present_flag, doc = "Whether opi_ols_idx follows.")]
-#[wire_transient(opi_htid_info_present_flag, doc = "Whether opi_htid_plus1 follows.")]
+#[wire_transient(opi_ols_info_present_flag, domain = Flag, doc = "Whether opi_ols_idx follows.")]
+#[wire_transient(opi_htid_info_present_flag, domain = Flag, doc = "Whether opi_htid_plus1 follows.")]
 pub struct VvcOpi {
     /// Index of the output layer set selected for the operating point.
+    #[wire(domain = Numeric)]
     pub opi_ols_idx: Option<u32>,
-    /// Highest temporal identifier for this operating point plus one.
+    /// Exclusive TemporalId limit, or zero for IRAP and zero-recovery GDR pictures only.
+    #[wire(domain = Numeric)]
     pub opi_htid_plus1: Option<u8>,
-    /// Additional operating point data follows the layer selection.
+    /// Additional operating point data may follow the layer selection when set.
+    #[wire(domain = Flag)]
     pub opi_extension_flag: bool,
 }
 
@@ -256,8 +270,8 @@ impl VvcOpi {
 
 #[derive(WireSchema)]
 #[wire(name = "rbsp_trailing_bits", spec = media_standards::H266_V4, syntax = "7.3.2.16", semantics = "7.4.3.16")]
-#[wire_transient(rbsp_stop_one_bit, doc = "Fixed stop bit equal to one.")]
-#[wire_transient(rbsp_alignment_zero_bit, doc = "Fixed zero padding to byte alignment.")]
+#[wire_transient(rbsp_stop_one_bit, domain = Fixed, doc = "Fixed stop bit equal to one.")]
+#[wire_transient(rbsp_alignment_zero_bit, domain = Reserved, doc = "Fixed zero padding to byte alignment.")]
 struct TrailingBits;
 
 pub(crate) fn trailing_bits(b: &mut impl BitCursor) -> VvcCodecResult<()> {

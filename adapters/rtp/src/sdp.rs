@@ -32,6 +32,7 @@ use rtp_formats::{
         rtp_payload_type::{G722_AUDIO, MPA_AUDIO, PCMA_AUDIO, PCMU_AUDIO},
     },
 };
+pub use sdp_formats::session::{RtpMapSource, RtpPayloadSource};
 use sdp_formats::{
     attributes::{
         SDPAttribute, extension::SdpAttributeExtension, fmtp::FormatParameters, rfc5576::Ssrc,
@@ -227,6 +228,38 @@ pub struct RtpFecAssociations {
     pub flexfec: Option<(u8, u64)>,
 }
 
+/// Supply only implicit mappings allowed for this medium and profile. Keep
+/// them outside the original attribute list so they never acquire wire indices.
+fn static_mappings(media: &SDPMediaDescription, kind: SDPMediaType, allowed: &[u8]) -> Vec<RtpMap> {
+    if media.media_line.media_type != kind
+        || !matches!(media.media_line.protocol, SDPMediaProtocol::RtpAvp)
+    {
+        return Vec::new();
+    }
+    allowed
+        .iter()
+        .copied()
+        .filter(|&pt| {
+            media
+                .media_line
+                .format
+                .iter()
+                .any(|fmt| fmt.parse() == Ok(pt))
+                && !media
+                    .attributes
+                    .iter()
+                    .any(|attr| matches!(attr, SDPAttribute::RtpMap(map) if map.payload_type == pt))
+        })
+        .filter_map(from_static_payload_type)
+        .map(|info| RtpMap {
+            payload_type: info.pt,
+            encoding_name: info.encoding_name.to_owned(),
+            clock_rate: u64::from(info.clock_rate),
+            encoding_params: info.channels.map(u64::from),
+        })
+        .collect()
+}
+
 /// A media payload selected independently of RTP control and transport policy.
 #[derive(Debug, Clone)]
 pub struct RtpTrackSpec {
@@ -238,47 +271,24 @@ impl RtpTrackSpec {
     /// Skip unknown encodings and prefer the first usable offer. When all
     /// recognized offers fail, keep the first failure in m= preference order.
     pub fn select(media: &SDPMediaDescription) -> RtpAdapterResult<Option<Self>> {
-        // Insert implicit static RTP/AVP mappings before the common PT join so m=
-        // preference, duplicate checks and any fmtp remain media-local.
-        let with_static;
-        let media = if media.media_line.media_type == SDPMediaType::Audio
-            && matches!(media.media_line.protocol, SDPMediaProtocol::RtpAvp)
-        {
-            let mut cloned = None;
-            for pt in [PCMU_AUDIO, PCMA_AUDIO, G722_AUDIO, MPA_AUDIO] {
-                if media
-                    .media_line
-                    .format
-                    .iter()
-                    .any(|fmt| fmt.parse() == Ok(pt))
-                    && !media.attributes.iter().any(
-                        |attr| matches!(attr, SDPAttribute::RtpMap(map) if map.payload_type == pt),
-                    )
-                    && let Some(info) = from_static_payload_type(pt)
-                {
-                    let target = cloned.get_or_insert_with(|| media.clone());
-                    target.attributes.push(SDPAttribute::RtpMap(RtpMap {
-                        payload_type: info.pt,
-                        encoding_name: info.encoding_name.to_owned(),
-                        clock_rate: u64::from(info.clock_rate),
-                        encoding_params: info.channels.map(u64::from),
-                    }));
-                }
-            }
-            if let Some(updated) = cloned {
-                with_static = updated;
-                &with_static
-            } else {
-                media
-            }
-        } else {
-            media
-        };
+        Ok(Self::select_with_source(media)?.map(|(spec, _)| spec))
+    }
+
+    /// The same selection with the actual m= and attribute occurrences.
+    /// These indices are relative to `media`, never to the filtered track list.
+    pub fn select_with_source(
+        media: &SDPMediaDescription,
+    ) -> RtpAdapterResult<Option<(Self, RtpPayloadSource)>> {
+        let defaults = static_mappings(
+            media,
+            SDPMediaType::Audio,
+            &[PCMU_AUDIO, PCMA_AUDIO, G722_AUDIO, MPA_AUDIO],
+        );
         let mut first_error = None;
-        for candidate in media.rtp_payloads()? {
+        for candidate in media.rtp_payloads_with_static(&defaults)? {
             let map = candidate.map;
             let selected = Self::validate(Some(&media.media_line.media_type), map, candidate.fmtp)
-                .and_then(|payload| match payload {
+                .and_then(|(_, payload)| match payload {
                     PreparedPayload::Vvc(_) => Self::check_vvc_sources(media, map.payload_type)
                         .ctx(RtpAdapterError::InvalidPayload, |error| {
                             frame!("rtp.validate_vvc_sources", pt = map.payload_type)
@@ -288,10 +298,11 @@ impl RtpTrackSpec {
                 });
             match selected {
                 Ok(()) => {
-                    return Ok(Some(Self {
+                    let spec = Self {
                         map: map.clone(),
                         fmtp: candidate.fmtp.cloned(),
-                    }));
+                    };
+                    return Ok(Some((spec, candidate.source)));
                 }
                 Err(RtpAdapterError::Rtp(RtpError::UnsupportedEncodingName { .. })) => continue,
                 Err(error) => {
@@ -317,29 +328,8 @@ impl RtpTrackSpec {
     /// using the same `rtp_payloads()` join and duplicate/conflict checks as elementary codecs.
     /// Static PT 33 implies `MP2T/90000` only when no explicit `a=rtpmap:33` contradicts it.
     pub fn select_mp2t(media: &SDPMediaDescription) -> RtpAdapterResult<Option<Self>> {
-        let mut with_static;
-        let media = if media.media_line.media_type == SDPMediaType::Video
-            && matches!(media.media_line.protocol, SDPMediaProtocol::RtpAvp)
-            && media
-                .media_line
-                .format
-                .iter()
-                .any(|pt| pt.parse() == Ok(MP2T_STATIC_PT))
-            && !media.attributes.iter().any(|attr| {
-                matches!(attr, SDPAttribute::RtpMap(map) if map.payload_type == MP2T_STATIC_PT)
-            }) {
-            with_static = media.clone();
-            with_static.attributes.push(SDPAttribute::RtpMap(RtpMap {
-                payload_type: MP2T_STATIC_PT,
-                encoding_name: "MP2T".to_owned(),
-                clock_rate: u64::from(MP2T_CLOCK_RATE),
-                encoding_params: None,
-            }));
-            &with_static
-        } else {
-            media
-        };
-        for candidate in media.rtp_payloads()? {
+        let defaults = static_mappings(media, SDPMediaType::Video, &[MP2T_STATIC_PT]);
+        for candidate in media.rtp_payloads_with_static(&defaults)? {
             let map = candidate.map;
             if !map.encoding_name.eq_ignore_ascii_case("MP2T") {
                 continue;
@@ -534,7 +524,7 @@ impl RtpTrackSpec {
         kind: Option<&SDPMediaType>,
         map: &RtpMap,
         fmtp: Option<&FormatParameters>,
-    ) -> RtpAdapterResult<PreparedPayload> {
+    ) -> RtpAdapterResult<(RtpCodec, PreparedPayload)> {
         Self::validate_for(kind, map, fmtp, SdpUse::Declarative)
     }
 
@@ -543,13 +533,14 @@ impl RtpTrackSpec {
         map: &RtpMap,
         fmtp: Option<&FormatParameters>,
         usage: SdpUse,
-    ) -> RtpAdapterResult<PreparedPayload> {
+    ) -> RtpAdapterResult<(RtpCodec, PreparedPayload)> {
         // AV2 has no RTP binding. Keep a typed rejection for a known codec
         // while allowing a later, usable PT in the same media section.
         let (name, payload) = match map.encoding_name.parse::<RtpCodec>() {
             Ok(codec) => (
                 codec.as_sdp_name(),
-                PreparedPayload::parse(codec, kind, map, fmtp, usage),
+                PreparedPayload::parse(codec, kind, map, fmtp, usage)
+                    .map(|payload| (codec, payload)),
             ),
             Err(_)
                 if map
@@ -823,6 +814,179 @@ impl PreparedPayload {
 mod tests {
     use super::*;
     use sdp_formats::session::Sdp;
+
+    const HEADER: &str = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n";
+
+    #[test]
+    fn selection_uses_the_original_format_and_the_actual_equivalent_repeats() {
+        use wire_codec::{BitHit, BitPos};
+
+        let input = format!(
+            "{HEADER}m=audio 9 RTP/AVP 96\r\na=rtpmap:96 opus/48000/2\r\n\
+             m=video 9 RTP/AVP unrelated 128 100 96 96 97\r\n\
+             a=rtpmap:100 H264/8000\r\na=rtpmap:96 H264/90000\r\n\
+             a=fmtp:96 packetization-mode=1\r\na=control:trackID=3\r\n\
+             a=rtpmap:97 VP8/90000\r\na=fmtp:96 packetization-mode=1\r\n\
+             a=rtpmap:96 h264/90000\r\n"
+        );
+        let report = Sdp::inspect_text(&input);
+        let sdp = report.parsed.unwrap();
+        let (audio, audio_source) = RtpTrackSpec::select_with_source(&sdp.media_description[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(audio.map.payload_type, 96);
+        assert_eq!(audio.map.encoding_name, "opus");
+        assert_eq!(audio_source.rtpmap, RtpMapSource::Attribute(0));
+        assert_eq!(audio_source.fmtp_index, None);
+
+        let media = &sdp.media_description[1];
+        let (video, source) = RtpTrackSpec::select_with_source(media).unwrap().unwrap();
+        assert_eq!(video.map.payload_type, 96);
+        assert_eq!(video.map.encoding_name, "h264");
+        assert_eq!(video.fmtp.as_ref().unwrap().params, "packetization-mode=1");
+        assert_eq!(
+            source,
+            RtpPayloadSource {
+                format_index: 3,
+                rtpmap: RtpMapSource::Attribute(6),
+                fmtp_index: Some(5),
+            }
+        );
+        let RtpMapSource::Attribute(map) = source.rtpmap else {
+            panic!()
+        };
+        let fmtp = source.fmtp_index.unwrap();
+        for (path, value) in [
+            (format!("media_line.format[{}]", source.format_index), "96"),
+            (format!("attributes[{map}].rtpmap.encoding_name"), "h264"),
+            (
+                format!("attributes[{fmtp}].fmtp.params"),
+                "packetization-mode=1",
+            ),
+        ] {
+            let node = report
+                .tree
+                .find_by_path(&format!("media_description[1].{path}"))
+                .unwrap();
+            let range = node.span.byte_range();
+            assert_eq!(&input[range.clone()], value);
+            assert_eq!(
+                report.tree.node_at_bit(BitPos::from_byte(range.start)),
+                BitHit::Node(node.id)
+            );
+        }
+        let joined = media.rtp_payloads().unwrap();
+        assert_eq!(joined.iter().filter(|p| p.source == source).count(), 1);
+        assert!(
+            matches!(&media.attributes[map], SDPAttribute::RtpMap(m) if std::ptr::eq(m, joined[1].map))
+        );
+        assert!(
+            matches!(&media.attributes[fmtp], SDPAttribute::Fmtp(f) if std::ptr::eq(f, joined[1].fmtp.unwrap()))
+        );
+        assert_eq!(
+            RtpTrackSpec::select(media)
+                .unwrap()
+                .unwrap()
+                .map
+                .encoding_name,
+            "h264"
+        );
+    }
+
+    #[test]
+    fn implicit_mapping_preserves_its_fmtp_without_inventing_an_attribute() {
+        for explicit in [false, true] {
+            let map = if explicit {
+                "a=rtpmap:0 PCMU/8000/1\r\n"
+            } else {
+                ""
+            };
+            let sdp = Sdp::parse(&format!(
+                "{HEADER}m=audio 9 RTP/AVP 101 0 8\r\n\
+                 a=rtpmap:101 telephone-event/8000\r\na=fmtp:0 x-test=1\r\n{map}"
+            ))
+            .unwrap();
+            let media = &sdp.media_description[0];
+            let (spec, source) = RtpTrackSpec::select_with_source(media).unwrap().unwrap();
+            assert_eq!(spec.map.payload_type, 0);
+            assert_eq!(spec.map.clock_rate, 8_000);
+            assert_eq!(spec.map.encoding_params, Some(1));
+            assert_eq!(spec.fmtp.as_ref().unwrap().params, "x-test=1");
+            let receiver = crate::RtpIngestTrackEngine::from_sdp(
+                SDPMediaType::Audio,
+                &spec.map,
+                spec.fmtp.as_ref(),
+                32,
+                std::time::Duration::from_millis(20),
+            )
+            .unwrap();
+            let (codec, active) = receiver.primary_mapping();
+            assert_eq!(codec, RtpCodec::Audio(RtpAudioCodec::Pcmu));
+            assert_eq!(active.payload_type, spec.map.payload_type);
+            assert!(receiver.has_pending_initial_config());
+            assert_eq!(source.format_index, 1);
+            assert_eq!(source.fmtp_index, Some(1));
+            assert_eq!(
+                source.rtpmap,
+                if explicit {
+                    RtpMapSource::Attribute(2)
+                } else {
+                    RtpMapSource::Static
+                }
+            );
+        }
+        for (protocol, attr) in [
+            ("RTP/SAVPF", ""),
+            ("RTP/AVP", "a=rtpmap:0 unknown/8000\r\n"),
+        ] {
+            let sdp = Sdp::parse(&format!("{HEADER}m=audio 9 {protocol} 0\r\n{attr}")).unwrap();
+            assert!(
+                RtpTrackSpec::select_with_source(&sdp.media_description[0])
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn payload_conflicts_and_rejected_codecs_never_produce_a_selection() {
+        use sdp_formats::errors::SDPError;
+        for (attribute, conflict) in [
+            ("fmtp", "a=fmtp:97 packetization-mode=0\r\n"),
+            ("rtpmap", "a=rtpmap:97 H264/8000\r\n"),
+        ] {
+            let sdp = Sdp::parse(&format!(
+                "{HEADER}m=video 9 RTP/AVP 96 97\r\na=rtpmap:96 VP8/90000\r\n\
+                 a=rtpmap:97 H264/90000\r\na=fmtp:97 packetization-mode=1\r\n{conflict}"
+            ))
+            .unwrap();
+            let media = &sdp.media_description[0];
+            for error in [
+                RtpTrackSpec::select(media).unwrap_err(),
+                RtpTrackSpec::select_with_source(media).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(error, RtpAdapterError::Sdp(SDPError::ConflictingPayload {
+                    attribute: a, payload_type: 97
+                }) if a == attribute)
+                );
+            }
+        }
+        let sdp = Sdp::parse(&format!(
+            "{HEADER}m=video 9 RTP/AVP 97 96\r\na=rtpmap:96 VP8/48000\r\n\
+             a=rtpmap:97 H264/90000\r\na=fmtp:97 packetization-mode=2\r\n"
+        ))
+        .unwrap();
+        let media = &sdp.media_description[0];
+        for error in [
+            RtpTrackSpec::select(media).unwrap_err(),
+            RtpTrackSpec::select_with_source(media).unwrap_err(),
+        ] {
+            assert!(matches!(error, RtpAdapterError::InvalidPayload(ref e)
+                if matches!(yams_diagnostics::find_source::<RtpAdapterError>(e),
+                    Some(RtpAdapterError::InterleavedH264))));
+        }
+    }
 
     #[test]
     fn only_the_registered_h266_name_selects_vvc_and_av2_has_no_rtp_binding() {

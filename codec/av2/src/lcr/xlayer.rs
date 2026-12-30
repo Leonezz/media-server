@@ -56,33 +56,41 @@ fn align<B: BitCursor>(b: &mut B) -> Av2CodecResult<()> {
 #[wire(name = "lcr_xlayer_info", spec = media_standards::AV2, syntax = "5.8.6", semantics = "6.8.7")]
 #[wire_transient(
     lcr_rep_info_present_flag,
+    domain = Flag,
     doc = "Presence of a representation description."
 )]
 #[wire_transient(
     lcr_xlayer_purpose_present_flag,
+    domain = Flag,
     doc = "Presence of a layer-specific purpose."
 )]
 #[wire_transient(
     lcr_xlayer_color_info_present_flag,
+    domain = Flag,
     doc = "Presence of layer colour information."
 )]
 #[wire_transient(
     lcr_embedded_layer_info_present_flag,
+    domain = Flag,
     doc = "Presence of the embedded layer map."
 )]
 #[wire_scope(byte_alignment, syntax = "5.2.4", doc = "One byte alignment bit.")]
-#[wire_transient(zero_bit, syntax = "5.2.4", doc = "Required zero alignment bit.")]
+#[wire_transient(zero_bit, domain = Reserved, syntax = "5.2.4", doc = "Required zero alignment bit.")]
 pub struct Av2LcrXLayerInfo {
     /// Sequence dimensions, sample format and cropping window.
+    #[wire(domain = Structure)]
     pub lcr_rep_info: Option<Av2LcrRepresentation>,
     /// Application purpose specific to this extended layer.
     #[wire(values = Av2LcrPurpose)]
     pub lcr_xlayer_purpose_id: Option<Av2LcrPurpose>,
     /// Explicit or preset colour description.
+    #[wire(domain = Structure)]
     pub lcr_xlayer_color_info: Option<Av2LcrColorInfo>,
     /// Per-embedded-layer information, when present.
+    #[wire(domain = Structure)]
     pub lcr_embedded_layer_info: Option<Av2LcrEmbeddedLayerInfo>,
     /// Extended-layer rendering when a global atlas has no per-layer mapping.
+    #[wire(domain = Structure)]
     pub xlayer_atlas: Option<Av2LcrXLayerAtlas>,
 }
 
@@ -138,8 +146,10 @@ impl Av2LcrXLayerInfo {
 #[wire(name = "lcr_xlayer_atlas", spec = media_standards::AV2, syntax = "5.8.6", semantics = "6.8.7")]
 pub struct Av2LcrXLayerAtlas {
     /// Associated atlas segment.
+    #[wire(domain = Identifier)]
     pub lcr_xlayer_atlas_segment_id: u8,
     /// Lower values have higher rendering priority.
+    #[wire(domain = Numeric)]
     pub lcr_xlayer_priority_order: u8,
     /// How the extended layer combines with earlier layers.
     #[wire(values = Av2LcrRenderingMethod)]
@@ -164,20 +174,26 @@ impl Av2LcrXLayerAtlas {
 #[wire(name = "lcr_rep_info", spec = media_standards::AV2, syntax = "5.8.7", semantics = "6.8.8")]
 #[wire_transient(
     lcr_format_info_present_flag,
+    domain = Flag,
     doc = "Presence of bit depth and chroma format."
 )]
 #[wire_transient(
     lcr_cropping_window_present_flag,
+    domain = Flag,
     doc = "Presence of four cropping offsets."
 )]
 pub struct Av2LcrRepresentation {
     /// Maximum picture width in luma samples.
+    #[wire(domain = Numeric)]
     pub lcr_max_pic_width: u32,
     /// Maximum picture height in luma samples.
+    #[wire(domain = Numeric)]
     pub lcr_max_pic_height: u32,
     /// Sample format when explicitly signalled.
+    #[wire(domain = Structure)]
     pub format: Option<Av2LcrFormat>,
     /// Maximum-picture cropping offsets.
+    #[wire(domain = Structure)]
     pub cropping_window: Option<Av2LcrCroppingWindow>,
 }
 
@@ -244,12 +260,16 @@ impl Av2LcrFormat {
 #[wire(name = "lcr_cropping_window", spec = media_standards::AV2, syntax = "5.8.7", semantics = "6.8.8")]
 pub struct Av2LcrCroppingWindow {
     /// Offset from the left edge in luma samples.
+    #[wire(domain = Numeric)]
     pub lcr_cropping_win_left_offset: u16,
     /// Offset from the right edge in luma samples.
+    #[wire(domain = Numeric)]
     pub lcr_cropping_win_right_offset: u16,
     /// Offset from the top edge in luma samples.
+    #[wire(domain = Numeric)]
     pub lcr_cropping_win_top_offset: u16,
     /// Offset from the bottom edge in luma samples.
+    #[wire(domain = Numeric)]
     pub lcr_cropping_win_bottom_offset: u16,
 }
 
@@ -273,9 +293,10 @@ impl Av2LcrCroppingWindow {
 #[wire(name = "lcr_embedded_layer_info", spec = media_standards::AV2, syntax = "5.8.8", semantics = "6.8.9")]
 pub struct Av2LcrEmbeddedLayerInfo {
     /// Bit j indicates that embedded layer j is present.
+    #[wire(domain = Bitmask)]
     pub lcr_mlayer_map: u8,
     /// Entries in ascending embedded layer ID order.
-    #[wire(rename = "embedded_layer")]
+    #[wire(rename = "embedded_layer", domain = Structure)]
     pub layers: Vec<Av2LcrEmbeddedLayer>,
 }
 
@@ -312,12 +333,15 @@ impl Av2LcrEmbeddedLayerInfo {
 #[wire(name = "lcr_embedded_layer", spec = media_standards::AV2, syntax = "5.8.8", semantics = "6.8.9")]
 #[wire_transient(
     lcr_same_sh_max_resolution_flag,
+    domain = Flag,
     doc = "No explicit dimensions when set."
 )]
 pub struct Av2LcrEmbeddedLayer {
     /// Bit k indicates that temporal layer k is present.
+    #[wire(domain = Bitmask)]
     pub lcr_tlayer_map: u8,
     /// Per-layer atlas association and composition order.
+    #[wire(domain = Structure)]
     pub atlas: Option<Av2LcrLayerAtlas>,
     /// Role of the embedded layer.
     #[wire(values = Av2LcrLayerType)]
@@ -329,10 +353,13 @@ pub struct Av2LcrEmbeddedLayer {
     #[wire(values = Av2LcrViewType)]
     pub lcr_view_type: Av2LcrViewType,
     /// Explicitly identified perspective.
+    #[wire(domain = Identifier)]
     pub lcr_view_id: Option<u8>,
     /// Prediction dependencies on smaller layer IDs, inferred zero for layer zero.
+    #[wire(domain = Bitmask)]
     pub lcr_dependent_layer_map: u8,
     /// Explicit limits, absent when the sequence maxima apply.
+    #[wire(domain = Structure)]
     pub resolution: Option<Av2LcrResolution>,
 }
 
@@ -389,8 +416,10 @@ impl Av2LcrEmbeddedLayer {
 #[wire(name = "lcr_layer_atlas", spec = media_standards::AV2, syntax = "5.8.8", semantics = "6.8.9")]
 pub struct Av2LcrLayerAtlas {
     /// Associated atlas segment.
+    #[wire(domain = Identifier)]
     pub lcr_layer_atlas_segment_id: u8,
     /// Lower values have higher rendering priority.
+    #[wire(domain = Numeric)]
     pub lcr_priority_order: u8,
     /// How the embedded layer combines with earlier layers.
     #[wire(values = Av2LcrRenderingMethod)]
@@ -415,8 +444,10 @@ impl Av2LcrLayerAtlas {
 #[wire(name = "lcr_resolution", spec = media_standards::AV2, syntax = "5.8.8", semantics = "6.8.9")]
 pub struct Av2LcrResolution {
     /// Upper bound on coded frame width.
+    #[wire(domain = Numeric)]
     pub lcr_max_expected_width: u32,
     /// Upper bound on coded frame height.
+    #[wire(domain = Numeric)]
     pub lcr_max_expected_height: u32,
 }
 
@@ -443,6 +474,7 @@ pub struct Av2LcrColorInfo {
     #[wire(skip)]
     pub explicit: Option<Av2LcrExplicitColor>,
     /// True for full swing, false for studio swing.
+    #[wire(domain = Flag)]
     pub layer_full_range_flag: bool,
 }
 
@@ -454,6 +486,7 @@ pub struct Av2LcrExplicitColor {
     #[wire(values = wire_codec::cicp::CicpColorPrimariesV4)]
     pub layer_color_primaries: CicpColorPrimaries,
     /// Transfer characteristics including AV2 reservations.
+    #[wire(values = Av2TransferCharacteristics)]
     pub layer_transfer_characteristics: Av2TransferCharacteristics,
     /// Colour component transform.
     #[wire(values = wire_codec::cicp::CicpMatrixCoefficientsV4)]

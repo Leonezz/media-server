@@ -61,10 +61,12 @@ impl From<VvcTextPurpose> for u8 {
 #[wire(name="text_description_info",spec=media_standards::H274_V4,syntax="8.35.1",semantics="8.35.2")]
 #[wire_transient(
     tdi_purpose_cancel_flag,
+    domain = Flag,
     doc = "Cancels the entire purpose. No identifier follows."
 )]
 #[wire_transient(
     tdi_id_cancel_flag,
+    domain = Flag,
     doc = "Cancels only the specified identifier. No content follows."
 )]
 pub struct VvcTextDescriptionInfo {
@@ -72,8 +74,10 @@ pub struct VvcTextDescriptionInfo {
     #[wire(values=VvcTextPurpose)]
     pub tdi_descr_purpose: VvcTextPurpose,
     /// Absent for a purpose-wide cancellation.
+    #[wire(domain = Identifier)]
     pub tdi_descr_id: Option<u16>,
     /// Absent for either kind of cancellation.
+    #[wire(domain = Structure)]
     pub content: Option<VvcTextContent>,
 }
 
@@ -81,12 +85,15 @@ pub struct VvcTextDescriptionInfo {
 #[wire(name="tdi_content",spec=media_standards::H274_V4,syntax="8.35.1",semantics="8.35.2")]
 #[wire_transient(
     tdi_num_strings_minus1,
+    domain = Numeric,
     doc = "Number of language and description pairs minus one."
 )]
 pub struct VvcTextContent {
     /// Continue for this layer, purpose and identifier in output order.
+    #[wire(domain = Flag)]
     pub tdi_persistence_flag: bool,
     /// One to 256 translations in bitstream order.
+    #[wire(domain = Structure)]
     pub strings: VvcTextStrings,
 }
 
@@ -103,8 +110,10 @@ pub enum VvcTextStrings {
 #[wire(name="tdi_string",spec=media_standards::H274_V4,syntax="8.35.1",semantics="8.35.2")]
 pub struct VvcDescriptionString {
     /// RFC 5646 tag as transmitted, including case.
+    #[wire(domain = Text)]
     pub tdi_descr_string_lang: Box<str>,
     /// UTF-8 description, excluding the terminating NUL. May be empty.
+    #[wire(domain = Text)]
     pub tdi_descr_string: Box<str>,
 }
 

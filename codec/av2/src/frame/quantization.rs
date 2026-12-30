@@ -13,9 +13,10 @@ use crate::{
 /// Optional frame delta, including the distinction between zero and omitted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_read_delta_q", spec = media_standards::AV2, syntax = "5.18.6.3", semantics = "6.17.6.3")]
-#[wire_transient(delta_coded, doc = "Presence of an explicit signed delta.")]
+#[wire_transient(delta_coded, domain = Flag, doc = "Presence of an explicit signed delta.")]
 pub struct Av2DeltaQ {
     /// Signed offset relative to the base index.
+    #[wire(domain = Numeric)]
     pub delta_q: Option<i8>,
 }
 
@@ -38,18 +39,25 @@ impl Av2DeltaQ {
 #[wire(name = "av2_quantization_params", spec = media_standards::AV2, syntax = "5.18.6.1", semantics = "6.17.6.1")]
 pub struct Av2Quantization {
     /// Base luma AC quantizer index.
+    #[wire(domain = Numeric)]
     pub base_q_idx: u16,
     /// Luma DC adjustment.
+    #[wire(domain = Structure)]
     pub delta_q_y_dc: Option<Av2DeltaQ>,
     /// Separate V component adjustments are present.
+    #[wire(domain = Flag)]
     pub diff_uv_delta: bool,
     /// U DC adjustment.
+    #[wire(domain = Structure)]
     pub delta_q_u_dc: Option<Av2DeltaQ>,
     /// U AC adjustment.
+    #[wire(domain = Structure)]
     pub delta_q_u_ac: Option<Av2DeltaQ>,
     /// V DC adjustment.
+    #[wire(domain = Structure)]
     pub delta_q_v_dc: Option<Av2DeltaQ>,
     /// V AC adjustment.
+    #[wire(domain = Structure)]
     pub delta_q_v_ac: Option<Av2DeltaQ>,
 }
 
@@ -173,15 +181,18 @@ pub enum Av2SegmentSource {
 #[wire(name = "av2_segmentation_params", spec = media_standards::AV2, syntax = "5.18.7.1", semantics = "6.17.7.1")]
 #[wire_transient(
     reuse_seg_info,
+    domain = Flag,
     doc = "Reuse the selected sequence or multi-frame table."
 )]
 pub struct Av2Segmentation {
     /// Source of the table, including the rows when coded in this frame.
-    #[wire(rename = "seg_info")]
+    #[wire(rename = "seg_info", domain = Structure)]
     pub source: Av2SegmentSource,
     /// Update the segment map instead of using a reference map.
+    #[wire(domain = Flag)]
     pub segmentation_update_map: bool,
     /// Predict the segment IDs from the previous map.
+    #[wire(domain = Flag)]
     pub segmentation_temporal_update: bool,
 }
 
@@ -223,13 +234,16 @@ impl Av2Segmentation {
 /// One set of plane-specific quantization matrix levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_matrix_levels", spec = media_standards::AV2, syntax = "5.18.6.2", semantics = "6.17.6.2")]
-#[wire_transient(qm_uv_same_as_y, doc = "Use the luma matrix for both chroma planes.")]
+#[wire_transient(qm_uv_same_as_y, domain = Flag, doc = "Use the luma matrix for both chroma planes.")]
 pub struct Av2MatrixLevels {
     /// Luma matrix level.
+    #[wire(domain = Numeric)]
     pub qm_y: u8,
     /// Explicit U matrix level.
+    #[wire(domain = Numeric)]
     pub qm_u: Option<u8>,
     /// Explicit V matrix level.
+    #[wire(domain = Numeric)]
     pub qm_v: Option<u8>,
 }
 
@@ -255,39 +269,47 @@ impl Av2MatrixLevels {
 #[wire(name = "av2_segment_quantization", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
 #[wire_transient(
     segmentation_enabled,
+    domain = Flag,
     syntax = "5.18.7.1",
     doc = "Enable segment feature syntax."
 )]
 #[wire_transient(
     using_qmatrix,
+    domain = Flag,
     syntax = "5.18.6.2",
     doc = "Enable quantizer matrix levels."
 )]
 #[wire_transient(
     pic_qm_num_minus_1,
+    domain = Numeric,
     syntax = "5.18.6.2",
     doc = "Number of matrix sets minus one."
 )]
 #[wire_transient(
     delta_q_present,
+    domain = Flag,
     syntax = "5.18.7.8",
     doc = "Enable per-block quantizer index deltas."
 )]
 #[wire_scope(segment, doc = "Matrix selection of one non-lossless segment.")]
 pub struct Av2SegmentQuantization {
     /// Segment table and map update syntax, if enabled.
+    #[wire(domain = Structure)]
     pub segmentation: Option<Av2Segmentation>,
     /// Signalled matrix sets in coding order.
-    #[wire(syntax = "5.18.6.2", semantics = "6.17.6.2")]
+    #[wire(syntax = "5.18.6.2", semantics = "6.17.6.2", domain = Structure)]
     pub matrices: Vec<Av2MatrixLevels>,
     /// Quantizer delta shift when per-block adjustments are enabled.
-    #[wire(syntax = "5.18.7.8", semantics = "6.17.7.4")]
+    #[wire(syntax = "5.18.7.8", semantics = "6.17.7.4", domain = Numeric)]
     pub delta_q_res: Option<u8>,
     /// Selection for each non-lossless segment when using matrices.
+    #[wire(domain = Numeric)]
     pub qm_index: Vec<Option<u8>>,
     /// Effective trellis-coded quantization enable.
+    #[wire(domain = Flag)]
     pub allow_tcq: bool,
     /// Effective coefficient parity hiding enable.
+    #[wire(domain = Flag)]
     pub allow_parity_hiding: bool,
     #[wire(skip)]
     coded_lossless: bool,

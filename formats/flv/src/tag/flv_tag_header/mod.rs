@@ -44,22 +44,26 @@ impl TryFrom<u8> for FLVTagType {
 )]
 #[wire_transient(
     reserved_2bits,
+    domain = Reserved,
     doc = "Two high bits reserved as zero in the FLV tag flags byte."
 )]
 #[wire_transient(
     timestamp_low24,
+    domain = Numeric,
     unit = "ms",
     doc = "Low 24 bits of the tag timestamp."
 )]
-#[wire_transient(timestamp_extended, doc = "High byte of the tag timestamp.")]
+#[wire_transient(timestamp_extended, domain = Numeric, doc = "High byte of the tag timestamp.")]
 #[wire_transient(
     stream_id,
+    domain = Fixed,
     note = "Must be zero.",
     constraint = "Annex E.4.1",
     doc = "Big-endian 24-bit stream identifier, always zero in standard FLV files."
 )]
 #[wire_computed(
     effective_timestamp_ms,
+    domain = Numeric,
     unit = "ms",
     doc = "Signed 32-bit tag time in milliseconds formed by TimestampExtended and Timestamp."
 )]
@@ -71,9 +75,10 @@ pub struct FLVTagHeader {
     #[wire(unit = "bytes", quantity = PayloadBytes)]
     pub data_size: u32,
     /// Raw 32-bit pattern of the signed timestamp in milliseconds relative to the first tag.
-    #[wire(unit = "ms")]
+    #[wire(domain = Numeric, unit = "ms")]
     pub timestamp: u32,
-    /// 1-bit Filter flag indicating whether an encryption filter header precedes the tag payload.
+    /// Set if a filter header precedes the payload, clear for an unfiltered tag.
+    #[wire(domain = Flag)]
     pub filter_enabled: bool,
 }
 

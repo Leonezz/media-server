@@ -262,6 +262,12 @@ impl<B: AsRef<[u8]>> TracedBitSource for OwnedRbspBitReader<B> {
             record_escape_sorted(escapes, base_byte + idx);
         }
     }
+
+    fn unread_escapes(&self, base_byte: u32) -> impl Iterator<Item = u32> + '_ {
+        let start = self.next_idx;
+        crate::ebsp::rbsp_escape_offsets(&self.ebsp.as_ref()[start..], self.zeros_run)
+            .map(move |offset| base_byte + (start + offset) as u32)
+    }
 }
 
 // Both borrowed SEI readers and byte-cursor-owned NAL readers can restrict

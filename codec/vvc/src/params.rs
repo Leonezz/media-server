@@ -56,16 +56,22 @@ fn dimension(b: &mut impl BitCursor, field: FieldSpec) -> VvcCodecResult<u32> {
 #[wire_scope(layer, doc = "First layer in the VPS.")]
 pub struct VvcVpsPrefix {
     /// Nonzero identifier used by sequence parameter sets to select this VPS.
+    #[wire(domain = Identifier)]
     pub vps_video_parameter_set_id: u8,
     /// Maximum number of layers in a coded video sequence minus one.
+    #[wire(domain = Numeric)]
     pub vps_max_layers_minus1: u8,
     /// Maximum number of temporal sublayers in the VPS minus one.
+    #[wire(domain = Numeric)]
     pub vps_max_sublayers_minus1: u8,
     /// Use the VPS maximum temporal identifier for profile, buffering and timing information.
+    #[wire(domain = Flag)]
     pub vps_default_ptl_dpb_hrd_max_tid_flag: Option<bool>,
     /// All layers decode without inter-layer prediction.
+    #[wire(domain = Flag)]
     pub vps_all_independent_layers_flag: Option<bool>,
-    /// Only vps_layer_id[0], before any inter-layer dependencies.
+    /// NAL layer identifier of the first layer in the VPS.
+    #[wire(domain = Identifier)]
     pub vps_layer_id: VvcLayerId,
 }
 
@@ -150,12 +156,16 @@ impl VvcChromaFormat {
 #[wire(name = "sps_conformance_window", spec = media_standards::H266_V4, syntax = "7.3.2.4", semantics = "7.4.3.4")]
 pub struct VvcSpsWindow {
     /// Left crop offset in horizontal conformance window units.
+    #[wire(domain = Numeric)]
     pub sps_conf_win_left_offset: u32,
     /// Right crop offset in horizontal conformance window units.
+    #[wire(domain = Numeric)]
     pub sps_conf_win_right_offset: u32,
     /// Top crop offset in vertical conformance window units.
+    #[wire(domain = Numeric)]
     pub sps_conf_win_top_offset: u32,
     /// Bottom crop offset in vertical conformance window units.
+    #[wire(domain = Numeric)]
     pub sps_conf_win_bottom_offset: u32,
 }
 
@@ -218,12 +228,16 @@ pub(crate) fn conformance_offsets(
 #[wire(name = "sps_sample_format", spec = media_standards::H266_V4, syntax = "7.3.2.4", semantics = "7.4.3.4")]
 pub struct VvcSampleFormat {
     /// Number of bits per coded sample minus eight.
+    #[wire(domain = Numeric)]
     pub sps_bitdepth_minus8: u8,
     /// Enable entropy coding synchronization at coding tree unit row boundaries.
+    #[wire(domain = Flag)]
     pub sps_entropy_coding_sync_enabled_flag: bool,
     /// Signal byte offsets to entry points in slice headers when applicable.
+    #[wire(domain = Flag)]
     pub sps_entry_point_offsets_present_flag: bool,
     /// Number of low picture order count bits minus four.
+    #[wire(domain = Numeric)]
     pub sps_log2_max_pic_order_cnt_lsb_minus4: u8,
 }
 
@@ -256,39 +270,51 @@ impl VvcSampleFormat {
 )]
 #[wire_transient(
     sps_ptl_dpb_hrd_params_present_flag,
-    doc = "Whether profile-tier-level and DPB syntax are present."
+    domain = Flag,
+    doc = "Whether profile-tier-level and DPB syntax are present and HRD syntax may follow."
 )]
 #[wire_transient(
     sps_conformance_window_flag,
+    domain = Flag,
     doc = "Whether conformance offsets are present."
 )]
 #[wire_transient(
     sps_subpic_info_present_flag,
+    domain = Flag,
     doc = "Selects subpicture syntax instead of the immediate sample format."
 )]
 pub struct VvcSpsPrefix {
     /// Identifier used by picture parameter sets to select this SPS.
+    #[wire(domain = Identifier)]
     pub sps_seq_parameter_set_id: u8,
     /// Referenced VPS identifier, or zero when the sequence uses no VPS.
+    #[wire(domain = Identifier)]
     pub sps_video_parameter_set_id: u8,
     /// Maximum number of temporal sublayers in this sequence minus one.
+    #[wire(domain = Numeric)]
     pub sps_max_sublayers_minus1: u8,
     /// Chroma sampling format of the coded pictures.
     #[wire(values = VvcChromaFormat)]
     pub sps_chroma_format_idc: VvcChromaFormat,
-    /// Base-two logarithm of the luma coding tree unit size minus five.
+    /// Base-two logarithm of the luma coding tree unit size minus five. V4 reserves the value three.
+    #[wire(domain = Numeric)]
     pub sps_log2_ctu_size_minus5: u8,
     #[wire(skip)]
     pub profile_tier_level: Option<Box<VvcProfileTierLevel>>,
     /// Allow gradual decoding refresh pictures in this sequence.
+    #[wire(domain = Flag)]
     pub sps_gdr_enabled_flag: bool,
     /// Allow resampling of reference pictures for inter prediction.
+    #[wire(domain = Flag)]
     pub sps_ref_pic_resampling_enabled_flag: bool,
     /// Allow picture resolution to change within a coded layer video sequence.
+    #[wire(domain = Flag)]
     pub sps_res_change_in_clvs_allowed_flag: Option<bool>,
     /// Maximum coded picture width in luma samples before cropping.
+    #[wire(domain = Numeric)]
     pub sps_pic_width_max_in_luma_samples: u32,
     /// Maximum coded picture height in luma samples before cropping.
+    #[wire(domain = Numeric)]
     pub sps_pic_height_max_in_luma_samples: u32,
     #[wire(skip)]
     pub conformance_window: Option<VvcSpsWindow>,
@@ -369,14 +395,19 @@ impl VvcSpsPrefix {
 #[wire(name = "pic_parameter_set_prefix", spec = media_standards::H266_V4, syntax = "7.3.2.5", semantics = "7.4.3.5")]
 pub struct VvcPpsPrefix {
     /// Identifier used by picture headers to select this PPS.
+    #[wire(domain = Identifier)]
     pub pps_pic_parameter_set_id: u8,
     /// Sequence parameter set referenced by this PPS.
+    #[wire(domain = Identifier)]
     pub pps_seq_parameter_set_id: u8,
-    /// Allow slices in the same picture to have different NAL unit types.
+    /// Each picture has multiple VCL NAL unit types when set and a single VCL type when clear.
+    #[wire(domain = Flag)]
     pub pps_mixed_nalu_types_in_pic_flag: bool,
     /// Coded width in luma samples of pictures using this PPS.
+    #[wire(domain = Numeric)]
     pub pps_pic_width_in_luma_samples: u32,
     /// Coded height in luma samples of pictures using this PPS.
+    #[wire(domain = Numeric)]
     pub pps_pic_height_in_luma_samples: u32,
     // End of the prefix relative to its RBSP origin. Both dimensions use
     // canonical ue(v), so equal prefixes have the same length even with EPBs.
@@ -419,8 +450,10 @@ pub struct VvcApsPrefix {
     #[wire(values = VvcApsType)]
     pub aps_params_type: VvcApsType,
     /// Identifier within the selected adaptation parameter type.
+    #[wire(domain = Identifier)]
     pub aps_adaptation_parameter_set_id: u8,
     /// Chroma syntax elements may be present in this APS.
+    #[wire(domain = Flag)]
     pub aps_chroma_present_flag: bool,
 }
 

@@ -3,8 +3,8 @@ pub mod capture;
 pub mod errors;
 
 pub use capture::{
-    CaptureLimits, CaptureOptions, CaptureUsage, LiveCaptureHandle, LiveProtocol, LiveStatus,
-    LiveUrlResolution, available_protocols, choices_for_scheme, open_recording,
+    CaptureDelivery, CaptureLimits, CaptureOptions, CaptureUsage, LiveCaptureHandle, LiveProtocol,
+    LiveStatus, LiveUrlResolution, available_protocols, choices_for_scheme, open_recording,
     open_recording_observed, redact_url, resolve_protocol, resolve_url_for_ui,
 };
 pub use errors::{CaptureFailure, CaptureIssue, LiveCaptureError, LiveCaptureResult};
@@ -55,7 +55,10 @@ mod tests {
     mod mp4_http;
     mod mp4_inventory;
     mod mpegts;
+    pub(crate) mod rtp_negotiation;
     mod rtp_parameters;
+    mod rtsp_fixture;
+    use rtsp_fixture::interleaved_peer;
     mod whep;
     use std::{
         sync::Arc,
@@ -648,57 +651,6 @@ mod tests {
         }
     }
 
-    fn interleaved_peer(
-        sdp: &'static str,
-        tracks: u8,
-        send: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
-    ) -> (String, std::thread::JoinHandle<()>) {
-        use std::io::{BufRead, BufReader, Write};
-
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("rtsp://{}/tracks", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
-            let (socket, _) = listener.accept().unwrap();
-            socket.set_nodelay(true).unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            let mut rtsp = BufReader::new(socket);
-            for seq in 1..=3 + tracks {
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    assert_ne!(rtsp.read_line(&mut line).unwrap(), 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                }
-                let socket = rtsp.get_mut();
-                write!(socket, "RTSP/1.0 200 OK\r\nCSeq: {seq}\r\n").unwrap();
-                match seq {
-                    1 => write!(socket, "\r\n"),
-                    2 => write!(
-                        socket,
-                        "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{sdp}",
-                        sdp.len()
-                    ),
-                    seq if seq <= tracks + 2 => {
-                        let ch = (seq - 3) * 2;
-                        write!(
-                            socket,
-                            "Session: live\r\nTransport: RTP/AVP/TCP;unicast;interleaved={ch}-{}\r\n\r\n",
-                            ch + 1
-                        )
-                    }
-                    _ => write!(socket, "Session: live\r\n\r\n"),
-                }
-                .unwrap();
-            }
-            send(rtsp.get_mut());
-        });
-        (url, server)
-    }
-
     fn capture_interleaved(
         sdp: &'static str,
         tracks: u8,
@@ -1127,6 +1079,30 @@ mod tests {
             }
         });
         assert_eq!(session.tracks.len(), 2);
+        // SETUP committed all three receivers, including silent audio.
+        // Both video media sections chose the same PT and sequence space.
+        let tracks = rtp_negotiation::bound_tracks(&session);
+        let [(audio, 0), (a, 4), (b, 4)] = tracks.as_slice() else {
+            panic!("unexpected RTSP track bindings {tracks:?}");
+        };
+        assert_eq!((audio.track_key, audio.media_index), (0, 0));
+        assert_eq!((audio.clock_rate, audio.channels), (48_000, Some(2)));
+        for (index, config) in [(1, a), (2, b)] {
+            assert_eq!(
+                (config.track_key, config.media_index),
+                (index as u64, index)
+            );
+            assert_eq!(config.primary.payload_type, 96);
+            assert_eq!(config.primary.format_index, 0);
+            assert_eq!(
+                config.primary.rtpmap,
+                client_utils::tap::TapRtpMapSource::Attribute(0)
+            );
+            assert_eq!(config.primary.fmtp_index, Some(1));
+            assert!(config.initial_config);
+            assert_eq!(config.codec.name, "H264");
+            assert!(config.rtx.is_none());
+        }
         let mut gops = Vec::new();
         let mut updated = None;
         for frame in &session.frames {
@@ -2127,6 +2103,7 @@ mod tests {
         let catalog = r#"{"name":"PRIVATE"}"#;
         for event in [
             TapSignalingEvent::Sdp {
+                negotiation: None,
                 kind: "answer",
                 direction: TapDir::Rx,
                 sdp_text: sdp.into(),

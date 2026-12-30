@@ -26,6 +26,7 @@ pub enum Framing {
 #[wire(name = "prores_frame")]
 #[wire_transient(
     frame_identifier,
+    domain = Fixed,
     hex,
     doc = "Four-character signature icpf identifying a ProRes frame."
 )]
@@ -40,15 +41,17 @@ pub enum Framing {
 )]
 #[wire_transient(
     stuffing,
+    domain = Reserved,
     syntax = "5.1.2",
     semantics = "6.1.2",
     doc = "Zero-valued bytes filling the declared frame extent after its pictures."
 )]
 pub struct ProResFrame {
     /// Physical record length, including the prefix only when present.
+    #[wire(domain = Numeric)]
     pub frame_size: u32,
     /// Frame-level coding parameters common to the pictures of this frame.
-    #[wire(syntax = "5.1.1", semantics = "6.1.1")]
+    #[wire(syntax = "5.1.1", semantics = "6.1.1", domain = Structure)]
     pub header: FrameHeader,
     #[wire(skip)]
     pub pictures: Vec<Picture>,

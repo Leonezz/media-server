@@ -8,21 +8,25 @@ use crate::errors::SDPError;
 #[wire(name = "rtpmap", spec = media_standards::RFC8866, syntax = "6.6")]
 #[wire_transient(
     space,
+    domain = Fixed,
     doc = "Single ASCII space separating the payload type from the encoding specification."
 )]
 #[wire_transient(
     slash,
+    domain = Fixed,
     doc = "Slash delimiter separating encoding name, clock rate, and optional encoding parameters."
 )]
 #[wire_transient(
     extra,
+    domain = Text,
     doc = "Extra slash-delimited token beyond the optional encoding parameters."
 )]
 pub struct RtpMap {
     /// Payload type bound within this media description.
     #[wire(domain = Negotiated)]
     pub payload_type: u8,
-    /// Media subtype identifying the payload format.
+    /// Encoding subtype interpreted under the enclosing media type (for example, audio/opus).
+    #[wire(domain = Contextual)]
     pub encoding_name: String,
     /// Frequency of the RTP timestamp clock for this binding.
     #[wire(unit = "Hz", domain = Numeric)]

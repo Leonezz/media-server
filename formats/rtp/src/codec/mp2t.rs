@@ -34,6 +34,7 @@ pub const DEFAULT_TS_PACKETS_PER_RTP: usize = 7;
 )]
 pub struct Mp2tPayload {
     /// Integral sequence of 188-byte MPEG-2 Transport Stream packets.
+    #[wire(domain = Structure)]
     pub packets: Vec<TsPacket>,
 }
 

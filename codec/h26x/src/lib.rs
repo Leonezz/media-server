@@ -504,6 +504,7 @@ impl InspectValues for HevcAud {
 )]
 #[wire_transient(
     payload_bit_equal_to_one,
+    domain = Fixed,
     doc = "Mandatory 1-bit separating SEI payload or extension data from byte-alignment zero bits.",
     note = "Must be equal to 1 (bit_equal_to_one in AVC Annex D.1; payload_bit_equal_to_one in HEVC Annex D.2).",
     syntax = "Annex D.1",
@@ -515,6 +516,7 @@ impl InspectValues for HevcAud {
 )]
 #[wire_transient(
     payload_bit_equal_to_zero,
+    domain = Reserved,
     doc = "Zero padding bits aligning a non-byte-aligned SEI payload to a byte boundary.",
     note = "Each bit must be equal to 0 (bit_equal_to_zero in AVC Annex D.1; payload_bit_equal_to_zero in HEVC Annex D.2).",
     syntax = "Annex D.1",
@@ -543,7 +545,7 @@ impl InspectValues for HevcAud {
     reference(spec = media_standards::H274_V4, clause = "8.4.2", role = semantics)
 )]
 pub struct Sei<T> {
-    #[wire(rename = "message", doc = "Single SEI message with extended payload type, byte size, and bounded payload.",
+    #[wire(domain = Structure, rename = "message", doc = "Single SEI message with extended payload type, byte size, and bounded payload.",
     syntax = "7.3.2.3.1",
     semantics = "7.4.2.3.1",
     reference(spec = media_standards::H265_V10, clause = "7.3.5", role = syntax),
@@ -589,7 +591,7 @@ pub enum SeiSyntax<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2",reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
 pub struct DisplayPrimary {
-    #[wire(unit = "0.00002",
+    #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 x chromaticity coordinate of mastering display primary c.",
     note = "H.274 specifies x only for code values 5..=37000.",
     syntax = "Annex D.1",
@@ -600,7 +602,7 @@ pub struct DisplayPrimary {
     reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
 )]
     pub display_primaries_x: u16,
-    #[wire(unit = "0.00002",
+    #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 y chromaticity coordinate of mastering display primary c.",
     note = "H.274 specifies y only for code values 5..=42000.",
     syntax = "Annex D.1",
@@ -616,7 +618,7 @@ pub struct DisplayPrimary {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2",reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
 pub struct MasteringDisplay {
-    #[wire(doc = "Mastering display CIE 1931 chromaticity primary pair (index 0=green, 1=blue, 2=red for RGB displays).",
+    #[wire(domain = Structure, doc = "Mastering display CIE 1931 chromaticity primary pair (index 0=green, 1=blue, 2=red for RGB displays).",
     syntax = "Annex D.1",
     semantics = "Annex D.2",
     reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),
@@ -625,7 +627,7 @@ pub struct MasteringDisplay {
     reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
 )]
     pub display_primaries: [DisplayPrimary; 3],
-    #[wire(unit = "0.00002",
+    #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 x chromaticity coordinate of the mastering display white point.",
     note = "H.274 specifies x only for code values 5..=37000.",
     syntax = "Annex D.1",
@@ -636,7 +638,7 @@ pub struct MasteringDisplay {
     reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
 )]
     pub white_point_x: u16,
-    #[wire(unit = "0.00002",
+    #[wire(domain = Numeric, unit = "0.00002",
     doc = "Normalized CIE 1931 y chromaticity coordinate of the mastering display white point.",
     note = "H.274 specifies y only for code values 5..=42000.",
     syntax = "Annex D.1",
@@ -647,7 +649,7 @@ pub struct MasteringDisplay {
     reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
 )]
     pub white_point_y: u16,
-    #[wire(unit = "0.0001 cd/m^2",
+    #[wire(domain = Numeric, unit = "0.0001 cd/m^2",
     doc = "Nominal maximum luminance of the mastering display.",
     note = "H.274 specifies the maximum only for code values 50000..=100000000.",
     syntax = "Annex D.1",
@@ -658,7 +660,7 @@ pub struct MasteringDisplay {
     reference(spec = media_standards::H274_V4, clause = "8.9.2", role = semantics)
 )]
     pub max_display_mastering_luminance: u32,
-    #[wire(unit = "0.0001 cd/m^2",
+    #[wire(domain = Numeric, unit = "0.0001 cd/m^2",
     doc = "Nominal minimum luminance of the mastering display.",
     note = "H.274 specifies the minimum only for codes 1..=50000. Both bounds cannot be 50000.",
     syntax = "Annex D.1",
@@ -674,7 +676,7 @@ pub struct MasteringDisplay {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2",reference(spec = media_standards::H265_V10, clause = "Annex D.2", role = syntax),reference(spec = media_standards::H265_V10, clause = "Annex D.3", role = semantics))]
 pub struct ContentLight {
-    #[wire(unit = "cd/m^2",
+    #[wire(domain = Numeric, unit = "cd/m^2",
     doc = "Upper bound for the maximum light level of any single sample in the video sequence (MaxCLL).",
     note = "16-bit unsigned value in cd/m^2; 0 indicates that no maximum is signaled.",
     syntax = "Annex D.1",
@@ -685,7 +687,7 @@ pub struct ContentLight {
     reference(spec = media_standards::H274_V4, clause = "8.10.2", role = semantics)
 )]
     pub max_content_light_level: u16,
-    #[wire(unit = "cd/m^2",
+    #[wire(domain = Numeric, unit = "cd/m^2",
     doc = "Upper bound for the maximum frame-average light level across the video sequence (MaxFALL).",
     note = "16-bit unsigned value in cd/m^2; 0 indicates that no maximum is signaled.",
     syntax = "Annex D.1",
@@ -753,6 +755,7 @@ impl ContentLight {
 )]
 #[wire_transient(
     rbsp_stop_one_bit,
+    domain = Fixed,
     doc = "Final 1-bit terminating the RBSP string of data bits.",
     note = "Must be equal to 1.",
     constraint = "7.4.2.11",
@@ -761,6 +764,7 @@ impl ContentLight {
 )]
 #[wire_transient(
     rbsp_alignment_zero_bit,
+    domain = Reserved,
     doc = "Zero padding bits appended after rbsp_stop_one_bit to reach the next byte boundary.",
     note = "Each bit must be equal to 0.",
     constraint = "7.4.2.11",
@@ -769,6 +773,7 @@ impl ContentLight {
 )]
 #[wire_transient(
     trailing_zero_8bits,
+    domain = Reserved,
     direct_only,
     doc = "Annex B zero padding bytes following rbsp_trailing_bits() outside the RBSP syntax.",
     note = "Each byte must be 0x00.",
@@ -847,8 +852,8 @@ fn read_aud(c: &mut Bits<'_>, len: usize, is_hevc: bool) -> WireCodecResult<Aud>
     reference(spec = media_standards::H265_V10, clause = "7.4.3.4", role = semantics)
 )]
 pub struct SeiPayload {
-    #[wire(rename = "payload_type", doc = "SEI payload type summed from zero or more 0xFF extension bytes plus a final byte below 0xFF.",
-    note = "Selects the syntax inside sei_payload(); common shared types are 0, 1, 4, 5, 6, 137, and 144.",
+    #[wire(domain = Contextual, rename = "payload_type", doc = "SEI syntax selector interpreted by codec and, for HEVC and VVC, by prefix or suffix NAL type.",
+    note = "Each 0xFF adds 255 to the final byte. For example, 6 selects recovery_point in AVC but is reserved in VVC.",
     syntax = "7.3.2.3.1",
     semantics = "7.4.2.3.1",
     reference(spec = media_standards::H265_V10, clause = "7.3.5", role = syntax),
@@ -858,7 +863,7 @@ pub struct SeiPayload {
     reference(spec = media_standards::H266_V4, clause = "Annex D.2.1", role = syntax)
 )]
     pub kind: u32,
-    #[wire(rename = "payload_size", unit = "bytes",
+    #[wire(domain = Numeric, rename = "payload_size", unit = "bytes",
     doc = "Declared RBSP byte length of sei_payload(), excluding emulation-prevention bytes.",
     note = "Encoded as zero or more 0xFF bytes summed with a final byte below 0xFF.",
     syntax = "7.3.2.3.1",
@@ -1114,23 +1119,41 @@ pub fn check_ebsp_len(bytes: usize) -> WireCodecResult<()> {
     Ok(())
 }
 
-fn trailing_bits(c: &mut Bits<'_>, alignment: u32) -> WireCodecResult<()> {
+/// At a known RBSP end, consume a complete stop bit and its alignment only.
+/// A prefix-tolerant reader leaves any other suffix available for inspection.
+pub fn read_optional_rbsp_trailing_bits(c: &mut impl RbspBitCursor) -> WireCodecResult<()> {
+    const MAX_TRAILING_BITS: usize = u8::BITS as usize;
+    let bits = c.available_bits_up_to(MAX_TRAILING_BITS + 1);
+    if (1..=MAX_TRAILING_BITS).contains(&bits) && c.has_rbsp_stop_bit() && !c.more_rbsp_data() {
+        read_rbsp_trailing_bits(c, bits as u32 - 1)?;
+    }
+    Ok(())
+}
+
+fn read_rbsp_trailing_bits(c: &mut impl BitCursor, alignment: u32) -> WireCodecResult<()> {
     let f = Trailing::F;
     c.scope(Trailing::SCHEMA.root, |c| {
         c.try_map_bit(f.rbsp_stop_one_bit, |v| {
             v.then_some(())
                 .ok_or(WireCodecError::InvalidData("expected rbsp_stop_one_bit"))
         })?;
-        c.try_map_bits(f.rbsp_alignment_zero_bit, alignment, |v| {
-            (v == 0)
-                .then_some(())
-                .ok_or(WireCodecError::InvalidData("nonzero RBSP alignment bits"))
-        })
-    })?;
+        if alignment != 0 {
+            c.try_map_bits(f.rbsp_alignment_zero_bit, alignment, |v| {
+                (v == 0)
+                    .then_some(())
+                    .ok_or(WireCodecError::InvalidData("nonzero RBSP alignment bits"))
+            })?;
+        }
+        Ok(())
+    })
+}
+
+fn trailing_bits(c: &mut Bits<'_>, alignment: u32) -> WireCodecResult<()> {
+    read_rbsp_trailing_bits(c, alignment)?;
     // Annex-B trailing_zero_8bits are outside the RBSP stop/alignment syntax.
     if c.has_bits(8) {
         c.byte_field(
-            f.trailing_zero_8bits,
+            Trailing::F.trailing_zero_8bits,
             |source| {
                 while source.has_bits(8) {
                     if source.read_bits(8)? != 0 {
@@ -1442,6 +1465,24 @@ mod tests {
             assert!(field.value_info().is_none());
             assert_eq!(report.tree.diagnostics[0].node_id, field.id);
             assert_eq!(report.tree.diagnostics[0].span, field.span);
+        }
+    }
+
+    #[test]
+    fn optional_rbsp_end_consumes_only_a_stop_bit_followed_by_zeroes() {
+        for width in 1..=8 {
+            for suffix in 0..(1u16 << width) {
+                let mut cursor = OwnedRbspBitReader::new([suffix as u8]);
+                cursor.read_bits(8 - width).unwrap();
+                read_optional_rbsp_trailing_bits(&mut cursor).unwrap();
+                let consumed = suffix == 1 << (width - 1);
+                let expected = if consumed { 0 } else { width as usize };
+                assert_eq!(
+                    cursor.available_bits_up_to(9),
+                    expected,
+                    "{width} bits, {suffix:#x}"
+                );
+            }
         }
     }
 
@@ -1940,6 +1981,11 @@ mod tests {
         // Annex B framing cites both AVC and HEVC byte-stream clauses.
         let annexb = AnnexB::inspect_slice_with(&[0, 0, 0, 1, 0x09, 0xf0, 0], 4..6);
         assert!(annexb.parsed.is_ok());
+        let payload = node(&annexb.tree, "payload");
+        assert_eq!(payload.span.byte_range(), 4..6);
+        assert!(annexb.tree.coverage_map().is_opaque(payload.id));
+        assert_eq!(annexb.tree.coverage().opaque_ranges, 1);
+        assert!(annexb.tree.is_partial());
         let sc_refs: Vec<_> = node(&annexb.tree, "start_code")
             .semantics()
             .refs()

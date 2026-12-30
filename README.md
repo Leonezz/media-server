@@ -78,6 +78,8 @@ Set `STREAM_URL` to an HTTP-FLV video stream. Require the first media frame with
 
 For HTTP and HTTPS, specify the protocol explicitly. Other playback choices include `httpfmp4`, `hls`, `dash`, `whep` and `moq-wt`.
 
+To trace a frame back to its transport units, add `--tap-out trace.jsonl` to the pull command. Use a new filename. Once the run finishes, read the [redacted client events](docs/reference.md#反查客户端交付事件) with `./yams-probe tap trace.jsonl --session 1 --frame-seq 0 --format json`. The archive contains no media payload.
+
 </details>
 
 #### Publish and record a real stream
@@ -163,6 +165,8 @@ Check the [available analysis commands](docs/reference.md#从命令行查询索�
 ```
 
 On this sample, the native Y value at (326, 325) is 80. The audio command reads sample 512 from the first channel of record #452.
+
+Live capture preserves the ordered prefix by default. To see how RTSP recovers after packet loss, set `RTSP_URL` to your stream address and run `./yams-probe capture "$RTSP_URL" --delivery live --duration 10s --follow`. WHEP also supports this mode with `--protocol whep`. Use a [capture plan](docs/reference.md#跟踪直播与分析最终快照) to trace queue decisions and AVC or HEVC parameter sets back to their sources.
 
 The [36-second film](landing/media/analyzer/en/promo.mp4?raw=1) shows [v0.1.0-alpha.2](https://github.com/Leonezz/media-server/releases/tag/v0.1.0-alpha.2) on macOS. The 12.012-second H.264/AAC sample and field sound are adapted from [Benoît Prieur’s train footage](https://commons.wikimedia.org/wiki/File:Passage_d%27un_train_%C3%A0_Saint-Maurice-de-Beynost.webm) under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
 

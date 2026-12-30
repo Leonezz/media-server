@@ -85,7 +85,7 @@ fn a_single_sli_row_can_be_inferred_or_explicit() {
             )
             .meaning
             .as_deref(),
-            Some("4.0")
+            Some("Level 4.0")
         );
     }
 }
@@ -174,5 +174,20 @@ fn sli_binding_survives_omitted_message_and_wrapper_detail() {
         assert_eq!(summary.sli_max_sublayers_minus1, 1);
         assert_eq!(summary.general_level_idc, VvcLevelIdc::L4);
         assert!(!summary.nonzero_single_layer_fraction);
+    }
+}
+
+#[test]
+fn subpicture_levels_accept_exactly_assigned_annex_a_codes() {
+    use wire_codec::{InspectValues, ValueStatus};
+    for raw in u8::MIN..=u8::MAX {
+        let entry = media_standards::VvcLevelIdc::TABLE
+            .lookup(u64::from(raw))
+            .unwrap();
+        let level = VvcLevelIdc::try_from(raw);
+        assert_eq!(level.is_ok(), entry.status == ValueStatus::Assigned);
+        if let Ok(level) = level {
+            assert_eq!(u8::from(level), raw);
+        }
     }
 }

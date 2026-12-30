@@ -160,9 +160,27 @@ fn check_palette(tile: &Tile, tree: &SyntaxTree, bytes: &[u8]) {
     assert!(!tile.transforms[1].edges.bottom_left);
     assert!(tile.levels.is_empty());
 
-    symbol(tree, "partition_node[2].partition", UInt(0), 0..2);
+    let partition = symbol(tree, "partition_node[2].partition", UInt(0), 0..2);
+    assert_eq!(partition.value_info().unwrap().label, "PARTITION_NONE");
+    assert!(!tree.find_by_path("tile[0].tile_data").unwrap().is_opaque());
     symbol(tree, "block[0].skip", Bool(false), 2..2);
-    symbol(tree, "block[0].intra_frame_y_mode", UInt(0), 2..3);
+    let mode = symbol(tree, "block[0].intra_frame_y_mode", UInt(0), 2..3);
+    assert_eq!(mode.value_info().unwrap().label, "DC_PRED");
+    assert!(mode.desc.semantics.values.unwrap().lookup(13).is_none());
+    let chroma = tree
+        .find_by_path("tile[0].tile_data.symbols.block[0].uv_mode")
+        .unwrap();
+    assert_eq!(
+        chroma
+            .desc
+            .semantics
+            .values
+            .unwrap()
+            .lookup(13)
+            .unwrap()
+            .label,
+        "UV_CFL_PRED"
+    );
     let n = symbol(tree, "block[0].palette_colors_y", UInt(24), 13..21);
     assert_eq!(&bytes[n.span.byte_range()], &[0xa2, 0x09]);
     symbol(tree, "block[0].palette_delta_y[1]", UInt(49), 29..35);
@@ -186,7 +204,10 @@ fn check_inter(tile: &Tile, tree: &SyntaxTree, bytes: &[u8], slots: &Slots) {
         (1, Some(0), 29)
     );
     let n = symbol(tree, MV_CLASS, UInt(1), 81..85);
-    symbol(tree, "block[2].transform[1].eob_pt_16", UInt(4), 97..99);
+    assert_eq!(n.value_info().unwrap().label, "MV_CLASS_1");
+    let eob = symbol(tree, "block[2].transform[1].eob_pt_16", UInt(4), 97..99);
+    assert_eq!(eob.value_info().unwrap().label, "EOB 9-16");
+    assert!(eob.desc.semantics.values.unwrap().lookup(5).is_none());
     symbol(
         tree,
         "block[2].transform[1].eob_extra_bit[1]",
@@ -272,6 +293,7 @@ fn truncated_tiles_preserve_the_prefix_and_cannot_advance_a_frame() {
         let d = &report.tree.diagnostics[0];
         let node = report.tree.get(d.node_id).unwrap();
         assert_eq!(node.status, NodeStatus::Truncated);
+        assert!(node.value_info().is_none());
         assert_eq!(d.span, node.span);
         assert_eq!(node.span.end.to_wire_bits(), len as u64 * 8);
         symbol(

@@ -53,24 +53,29 @@ impl From<Av2InterpolationFilter> for u8 {
 /// Controls present only for pictures with motion-coded blocks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_motion", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
-#[wire_transient(change_drl, doc = "Presence of a frame-local DRL override.")]
+#[wire_transient(change_drl, domain = Flag, doc = "Presence of a frame-local DRL override.")]
 #[wire_transient(
     is_filter_switchable,
+    domain = Flag,
     syntax = "5.18.5.1",
     doc = "The interpolation filter is signalled for each block."
 )]
 #[wire_scope(motion_mode, doc = "One motion mode enabled at sequence level.")]
 pub struct Av2Motion {
     /// Raw index in the domain excluding the sequence DRL setting.
+    #[wire(domain = Contextual)]
     pub max_drl_bits_minus_1: Option<u8>,
     /// Select quarter-pel precision. Absent when only integer motion is allowed.
+    #[wire(domain = Flag)]
     pub use_qtr_precision_mv: Option<bool>,
     /// Select eighth-pel in place of half-pel motion.
+    #[wire(domain = Flag)]
     pub allow_high_precision_mv: Option<bool>,
     /// Frame filter, or per-block switching.
     #[wire(syntax = "5.18.5.1", semantics = "6.17.5.1", values = Av2InterpolationFilter)]
     pub interpolation_filter: Av2InterpolationFilter,
     /// Enabled motion modes, including those inferred from the sequence.
+    #[wire(domain = Flag)]
     pub frame_enabled_motion_modes: [bool; MOTION_MODES],
 }
 
@@ -125,19 +130,25 @@ impl Av2Motion {
 /// TIP motion vector syntax. Magnitude fields are omitted together for zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_tip_motion", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
-#[wire_transient(tip_mv_zero, doc = "The global motion vector is inferred to be zero.")]
+#[wire_transient(tip_mv_zero, domain = Flag, doc = "The global motion vector is inferred to be zero.")]
 pub struct Av2TipMotion {
     /// Absolute vertical component.
+    #[wire(domain = Numeric)]
     pub tip_mv_row: Option<u8>,
     /// Absolute horizontal component.
+    #[wire(domain = Numeric)]
     pub tip_mv_col: Option<u8>,
     /// Sign of a nonzero vertical component.
+    #[wire(domain = Flag)]
     pub tip_mv_row_sign: Option<bool>,
     /// Sign of a nonzero horizontal component.
+    #[wire(domain = Flag)]
     pub tip_mv_col_sign: Option<bool>,
     /// Select sharp interpolation.
+    #[wire(domain = Flag)]
     pub tip_sharp: bool,
     /// Choose ordinary over smooth interpolation when sharp is disabled.
+    #[wire(domain = Flag)]
     pub tip_regular: Option<bool>,
 }
 
@@ -166,48 +177,73 @@ impl Av2TipMotion {
     }
 }
 
+wire_codec::value_table! {
+    TipWeightingFactor, "av2.tip_global_wtd_index", media_standards::AV2, "7.13.3.1",
+    [
+        (Exact(0), Assigned, "8", "TIP weighting factor for the two reference pictures."),
+        (Exact(1), Assigned, "12", "TIP weighting factor for the two reference pictures."),
+        (Exact(2), Assigned, "16", "TIP weighting factor for the two reference pictures."),
+        (Exact(3), Assigned, "18", "TIP weighting factor for the two reference pictures."),
+        (Exact(4), Assigned, "20", "TIP weighting factor for the two reference pictures."),
+        (Exact(5), Assigned, "4", "TIP weighting factor for the two reference pictures."),
+        (Exact(6), Assigned, "6", "TIP weighting factor for the two reference pictures."),
+        (Exact(7), Assigned, "-4", "TIP weighting factor for the two reference pictures."),
+    ]
+}
+
 /// Reference-picture motion, backwards updates and temporal interpolation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_prediction", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
-#[wire_transient(use_bru, doc = "A backwards reference update is present.")]
+#[wire_transient(use_bru, domain = Flag, doc = "A backwards reference update is present.")]
 #[wire_computed(
     closest_past,
+    domain = Numeric,
     semantics = "7.9.1",
     doc = "First TIP reference position in the prediction list."
 )]
 #[wire_computed(
     closest_future,
+    domain = Numeric,
     semantics = "7.9.1",
     doc = "Second TIP reference position, also in the past for extrapolation."
 )]
 #[wire_transient(
     opfl_refine_all,
+    domain = Flag,
     syntax = "5.18.3.2",
     doc = "Disambiguate full optical flow refinement from no refinement."
 )]
 pub struct Av2Prediction {
     /// Position in the reference list targeted by the backwards update.
+    #[wire(domain = Numeric)]
     pub bru_ref: Option<u8>,
     /// Whole frame is inactive and carries no tile payload.
+    #[wire(domain = Flag)]
     pub bru_inactive: bool,
     /// Use temporal motion vector prediction.
+    #[wire(domain = Flag)]
     pub use_ref_frame_mvs: bool,
     /// Step size minus one for temporal motion vector prediction.
+    #[wire(domain = Numeric)]
     pub tmvp_sample_step_minus_1: Option<bool>,
     /// Use TIP as a reference. A TIP output is identified by its OBU type.
+    #[wire(domain = Flag)]
     pub tip_frame_mode: bool,
     /// ClosestPast and ClosestFuture after motion field estimation, as
     /// positions in the reference list. Both can refer to earlier pictures.
     #[wire(skip)]
     pub tip_reference_pair: Option<[u8; 2]>,
-    /// Effective optical flow refinement mode.
-    #[wire(syntax = "5.18.3.2", semantics = "6.17.3.1")]
+    /// The coded flag selects switchable refinement. Otherwise opfl_refine_all resolves the mode.
+    #[wire(syntax = "5.18.3.2", semantics = "6.17.3.1", domain = Flag)]
     pub opfl_refine_type: Av2OpticalFlow,
     /// Enable interpolation of unpopulated motion-field positions.
+    #[wire(domain = Flag)]
     pub allow_tip_hole_fill: bool,
     /// Explicit TIP weighting index, absent for equal weights or disabled TIP.
+    #[wire(values = TipWeightingFactor)]
     pub tip_global_wtd_index: Option<u8>,
     /// Global motion and filter selection for a TIP output.
+    #[wire(domain = Structure)]
     pub tip_motion: Option<Av2TipMotion>,
 }
 
@@ -338,8 +374,10 @@ impl Av2Prediction {
 #[wire(name = "av2_tip_filter", spec = media_standards::AV2, syntax = "5.18.2", semantics = "6.17.2")]
 pub struct Av2TipFilter {
     /// Enable filtering across prediction sub-block edges.
+    #[wire(domain = Flag)]
     pub allow_df_sub_pu: bool,
     /// Deblock this TIP output using tile_info parameters.
+    #[wire(domain = Flag)]
     pub apply_deblocking_filter_tip: bool,
 }
 
@@ -362,9 +400,10 @@ impl Av2TipFilter {
 #[wire(name = "av2_global_model", spec = media_standards::AV2, syntax = "5.18.9.1", semantics = "6.17.9.1")]
 pub struct Av2GlobalModel {
     /// Rotation and zoom only, with implicit fourth and fifth parameters.
+    #[wire(domain = Flag)]
     pub is_rot_zoom: bool,
     /// Subexponential symbols in model index order before predictor recentering.
-    #[wire(syntax = "5.18.9.2", semantics = "6.17.9.2")]
+    #[wire(syntax = "5.18.9.2", semantics = "6.17.9.2", domain = Structure)]
     pub parameters: [Option<Av2Subexp>; 6],
 }
 
@@ -403,13 +442,16 @@ impl Av2GlobalModel {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_global_motion", spec = media_standards::AV2, syntax = "5.18.9.1", semantics = "6.17.9.1")]
 #[wire_scope(reference, doc = "One reference with nonzero distance.")]
-#[wire_transient(is_global, doc = "Use a non-identity global model.")]
+#[wire_transient(is_global, domain = Flag, doc = "Use a non-identity global model.")]
 pub struct Av2GlobalMotion {
     /// Predictor reference. The number of references selects the default model.
+    #[wire(domain = Contextual)]
     pub our_ref: u8,
     /// Predictor model index within the selected reference.
+    #[wire(domain = Numeric)]
     pub their_ref: Option<u8>,
     /// Models by reference position. None represents the identity transform.
+    #[wire(domain = Structure)]
     pub models: Vec<Option<Av2GlobalModel>>,
 }
 

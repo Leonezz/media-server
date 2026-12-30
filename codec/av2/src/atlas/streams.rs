@@ -36,16 +36,19 @@ impl InputStreams {
 #[wire(name = "ats_basic_info", spec = media_standards::AV2, syntax = "5.9.5", semantics = "6.9.6")]
 #[wire_transient(
     ats_stream_id_present,
+    domain = Flag,
     doc = "Each segment explicitly identifies its input stream."
 )]
-#[wire_transient(ats_num_atlas_segments_minus_1, doc = "Number of segments minus one.")]
+#[wire_transient(ats_num_atlas_segments_minus_1, domain = Numeric, doc = "Number of segments minus one.")]
 pub struct Av2BasicAtlas {
     /// Width of the atlas.
+    #[wire(domain = Numeric)]
     pub ats_width: u32,
     /// Height of the atlas.
+    #[wire(domain = Numeric)]
     pub ats_height: u32,
     /// Direct segment positions and sizes in signalling order.
-    #[wire(rename = "segment")]
+    #[wire(rename = "segment", domain = Structure)]
     pub segments: Vec<Av2BasicAtlasSegment>,
 }
 
@@ -54,14 +57,19 @@ pub struct Av2BasicAtlas {
 #[wire(name = "av2_basic_atlas_segment", spec = media_standards::AV2, syntax = "5.9.5", semantics = "6.9.6")]
 pub struct Av2BasicAtlasSegment {
     /// Input extended layer, if explicit stream association is enabled.
+    #[wire(domain = Identifier)]
     pub ats_input_stream_id: Option<u8>,
     /// Horizontal coordinate of the top-left corner.
+    #[wire(domain = Numeric)]
     pub ats_segment_top_left_pos_x: u32,
     /// Vertical coordinate of the top-left corner.
+    #[wire(domain = Numeric)]
     pub ats_segment_top_left_pos_y: u32,
     /// Width of the segment.
+    #[wire(domain = Numeric)]
     pub ats_segment_width: u32,
     /// Height of the segment.
+    #[wire(domain = Numeric)]
     pub ats_segment_height: u32,
 }
 
@@ -98,10 +106,13 @@ impl Av2BasicAtlas {
 #[wire(name = "av2_atlas_background", spec = media_standards::AV2, syntax = "5.9.3", syntax = "5.9.4", semantics = "6.9.4")]
 pub struct Av2AtlasBackground {
     /// Eight-bit red component.
+    #[wire(domain = Numeric)]
     pub ats_msi_background_red_value: u8,
     /// Eight-bit green component.
+    #[wire(domain = Numeric)]
     pub ats_msi_background_green_value: u8,
     /// Eight-bit blue component.
+    #[wire(domain = Numeric)]
     pub ats_msi_background_blue_value: u8,
 }
 
@@ -124,24 +135,29 @@ impl Av2AtlasBackground {
 #[wire(name = "av2_multistream_atlas", spec = media_standards::AV2, syntax = "5.9.3", syntax = "5.9.4", semantics = "6.9.4", semantics = "6.9.5")]
 #[wire_transient(
     ats_msi_num_atlas_segments_minus_1,
+    domain = Numeric,
     doc = "Number of composed segments minus one."
 )]
 #[wire_transient(
     ats_msi_background_info_present_flag,
+    domain = Flag,
     doc = "Explicit BT.709 background components follow."
 )]
 pub struct Av2MultistreamAtlas {
     /// Width of the composite canvas.
+    #[wire(domain = Numeric)]
     pub ats_msi_width: u32,
     /// Height of the composite canvas.
+    #[wire(domain = Numeric)]
     pub ats_msi_height: u32,
     /// Whether non-final segments carry alpha flags. Absent outside the alpha mode.
-    #[wire(syntax = "5.9.4", semantics = "6.9.5")]
+    #[wire(syntax = "5.9.4", semantics = "6.9.5", domain = Flag)]
     pub ats_msi_alpha_segments_present_flag: Option<bool>,
     /// Explicit background, or absent when all three components are inferred.
+    #[wire(domain = Structure)]
     pub background: Option<Av2AtlasBackground>,
     /// One input and rectangle per composed segment.
-    #[wire(rename = "segment")]
+    #[wire(rename = "segment", domain = Structure)]
     pub segments: Vec<Av2MultistreamAtlasSegment>,
 }
 
@@ -150,17 +166,22 @@ pub struct Av2MultistreamAtlas {
 #[wire(name = "av2_multistream_atlas_segment", spec = media_standards::AV2, syntax = "5.9.3", syntax = "5.9.4", semantics = "6.9.4", semantics = "6.9.5")]
 pub struct Av2MultistreamAtlasSegment {
     /// Extended layer supplying this segment.
+    #[wire(domain = Identifier)]
     pub ats_msi_input_stream_id: u8,
     /// Horizontal coordinate of the top-left corner.
+    #[wire(domain = Numeric)]
     pub ats_msi_segment_top_left_pos_x: u32,
     /// Vertical coordinate of the top-left corner.
+    #[wire(domain = Numeric)]
     pub ats_msi_segment_top_left_pos_y: u32,
     /// Width of the segment before clipping.
+    #[wire(domain = Numeric)]
     pub ats_msi_segment_width: u32,
     /// Height of the segment before clipping.
+    #[wire(domain = Numeric)]
     pub ats_msi_segment_height: u32,
     /// Explicit alpha decision. The last segment and all unsignalled decisions infer false.
-    #[wire(syntax = "5.9.4", semantics = "6.9.5")]
+    #[wire(syntax = "5.9.4", semantics = "6.9.5", domain = Flag)]
     pub ats_msi_alpha_segment_flag: Option<bool>,
 }
 

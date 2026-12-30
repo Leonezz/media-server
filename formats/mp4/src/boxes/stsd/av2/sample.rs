@@ -258,7 +258,7 @@ impl<'a> SampleCheck<'a> {
 #[wire(name = "av2_sample", spec = media_standards::AV2_ISOBMFF_20261221, syntax = "3.3.1", constraint = "3.3.2")]
 pub struct Av2Sample {
     /// Annex B records in physical sample order.
-    #[wire(rename = "obu")]
+    #[wire(domain = Structure, rename = "obu")]
     obus: Vec<Av2Obu>,
     #[wire(skip)]
     kind: Av2SampleEntryKind,

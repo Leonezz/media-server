@@ -11,14 +11,17 @@ const MAX_WEIGHT_FLAGS: usize = 24;
 #[wire(name = "pred_weight_table", spec = media_standards::H266_V4, syntax = "7.3.8", semantics = "7.4.9")]
 #[wire_transient(
     num_l0_weights,
+    domain = Numeric,
     doc = "Number of L0 reference weights in a picture header."
 )]
 #[wire_transient(
     luma_weight_l0_flag,
+    domain = Flag,
     doc = "Luma parameters follow for this L0 reference."
 )]
 #[wire_transient(
     chroma_weight_l0_flag,
+    domain = Flag,
     doc = "Chroma parameters follow for this L0 reference."
 )]
 #[wire_scope(l0_luma_flag, doc = "One L0 luma presence flag.")]
@@ -26,14 +29,17 @@ const MAX_WEIGHT_FLAGS: usize = 24;
 #[wire_scope(l0_weight, doc = "One L0 reference with explicit parameters.")]
 #[wire_transient(
     num_l1_weights,
+    domain = Numeric,
     doc = "Number of L1 reference weights in a picture header."
 )]
 #[wire_transient(
     luma_weight_l1_flag,
+    domain = Flag,
     doc = "Luma parameters follow for this L1 reference."
 )]
 #[wire_transient(
     chroma_weight_l1_flag,
+    domain = Flag,
     doc = "Chroma parameters follow for this L1 reference."
 )]
 #[wire_scope(l1_luma_flag, doc = "One L1 luma presence flag.")]
@@ -42,24 +48,34 @@ const MAX_WEIGHT_FLAGS: usize = 24;
 #[wire_scope(component, doc = "Cb or Cr prediction values.")]
 pub struct VvcPredictionWeights {
     /// Denominator exponent for all luma components.
+    #[wire(domain = Numeric)]
     pub luma_log2_weight_denom: u8,
     /// Change in denominator exponent for chroma.
+    #[wire(domain = Numeric)]
     pub delta_chroma_log2_weight_denom: Option<i8>,
     /// Luma weight deltas indexed by L0 reference.
+    #[wire(domain = Numeric)]
     pub delta_luma_weight_l0: Vec<Option<i8>>,
     /// Luma sample offsets indexed by L0 reference.
+    #[wire(domain = Numeric)]
     pub luma_offset_l0: Vec<Option<i8>>,
     /// Cb and Cr weight deltas indexed by L0 reference.
+    #[wire(domain = Numeric)]
     pub delta_chroma_weight_l0: Vec<Option<[i8; 2]>>,
     /// Cb and Cr sample offset deltas indexed by L0 reference.
+    #[wire(domain = Numeric)]
     pub delta_chroma_offset_l0: Vec<Option<[i16; 2]>>,
     /// Luma weight deltas indexed by L1 reference.
+    #[wire(domain = Numeric)]
     pub delta_luma_weight_l1: Vec<Option<i8>>,
     /// Luma sample offsets indexed by L1 reference.
+    #[wire(domain = Numeric)]
     pub luma_offset_l1: Vec<Option<i8>>,
     /// Cb and Cr weight deltas indexed by L1 reference.
+    #[wire(domain = Numeric)]
     pub delta_chroma_weight_l1: Vec<Option<[i8; 2]>>,
     /// Cb and Cr sample offset deltas indexed by L1 reference.
+    #[wire(domain = Numeric)]
     pub delta_chroma_offset_l1: Vec<Option<[i16; 2]>>,
 }
 

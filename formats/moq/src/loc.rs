@@ -31,26 +31,34 @@ pub const LOC_MICROSECOND_TIMESCALE: u64 = 1_000_000;
 )]
 #[wire_transient(
     flags,
+    domain = Bitmask,
     doc = "First octet containing S, E, I, D, B flags and 3-bit TID."
 )]
 pub struct VideoFrameMarking {
     /// `S` bit (`0x80`): Start of Frame.
+    #[wire(domain = Flag)]
     pub start_of_frame: bool,
     /// `E` bit (`0x40`): End of Frame.
+    #[wire(domain = Flag)]
     pub end_of_frame: bool,
     /// `I` bit (`0x20`): Independent (keyframe / IDR decodable without prior frames).
+    #[wire(domain = Flag)]
     pub independent: bool,
     /// `D` bit (`0x10`): Discardable (non-reference frame safe for relay dropping).
+    #[wire(domain = Flag)]
     pub discardable: bool,
     /// `B` bit (`0x08`): Base Layer Sync.
+    #[wire(domain = Flag)]
     pub base_layer_sync: bool,
     /// `TID` (`0x07`): 3-bit temporal layer identifier (`0..=7`).
-    #[wire(note = "3-bit value (0..=7).")]
+    #[wire(domain = Identifier, note = "3-bit value (0..=7).")]
     pub temporal_layer_id: u8,
     /// Optional 8-bit spatial or quality Layer ID (LID).
+    #[wire(domain = Identifier)]
     pub spatial_layer_id: Option<u8>,
     /// Optional third byte `TL0PICIDX`.
     #[wire(
+        domain = Numeric,
         note = "8-bit cyclic Temporal Layer 0 Picture Index; present only when LID is present."
     )]
     pub tl0_pic_idx: Option<u8>,
@@ -394,6 +402,7 @@ impl LocProperty {
 )]
 pub struct LocObjectProperties {
     /// Delta-coded property list carrying timing, decoder configuration and other metadata for one object.
+    #[wire(domain = Structure)]
     pub properties: Vec<LocProperty>,
 }
 
@@ -617,6 +626,86 @@ impl LocHeaderView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codec_string_uses_the_loc_registration_for_the_resolved_property_key() {
+        use wire_codec::{BitHit, RefOrigin, RefRole, SyntaxValue, ValueKey};
+
+        let raw = &[0x11, 3, b'v', b'p', b'8'][..];
+        let report = LocObjectProperties::inspect_slice(raw);
+        let body = LocObjectProperties::decode_exact(raw).unwrap();
+        assert_eq!(report.parsed.unwrap(), body);
+        assert_eq!(
+            body.properties,
+            [LocProperty::CodecString(WebCodecsCodec::Vp8)]
+        );
+        assert_eq!(body.encode_to_vec().unwrap(), raw);
+        let delta = report.tree.find_by_path("properties.entry[0].key").unwrap();
+        assert_eq!(delta.span.byte_range(), 0..1);
+        assert_eq!(
+            report.tree.node_at_bit(delta.span.start),
+            BitHit::Node(delta.id)
+        );
+        assert!(delta.value_info().is_none());
+        let key = report
+            .tree
+            .find_by_path("properties.entry[0].resolved_key")
+            .unwrap();
+        assert_eq!(key.span.wire_bits(), 0);
+        assert_eq!(key.value, SyntaxValue::UInt(0x11));
+        assert_eq!(key.meaning.as_deref(), Some("CODEC_STRING"));
+        let row = key.value_info().unwrap();
+        assert_eq!(row.key, ValueKey::Exact(0x11));
+        assert_eq!(row.label, "CODEC_STRING");
+        assert!(key.semantics().sources().any(|(origin, r)| {
+            origin == RefOrigin::Value
+                && r.spec == &media_standards::LOC_05
+                && r.role == RefRole::ValueTable
+                && r.clause == Some("6.1")
+        }));
+        assert!(
+            !key.semantics()
+                .refs()
+                .any(|r| matches!(r.clause, Some("16.4" | "16.8" | "16.11")))
+        );
+        let table = key.desc.semantics.values.unwrap();
+        for id in [0x08, 0x09, 0x0c, 0x0d, 0x0f, 0x10, 0x11] {
+            let entry = table.lookup(id).unwrap();
+            assert!(
+                entry
+                    .refs
+                    .iter()
+                    .any(|r| r.spec == &media_standards::LOC_05 && r.clause == Some("6.1"))
+            );
+        }
+        assert!(
+            !table
+                .lookup(2)
+                .unwrap()
+                .refs
+                .iter()
+                .any(|r| r.spec == &media_standards::LOC_05)
+        );
+        let value = report
+            .tree
+            .find_by_path("properties.entry[0].value")
+            .unwrap();
+        assert_eq!(&raw[value.span.byte_range()], b"vp8");
+        let truncated = &[0x80][..];
+        let report = LocObjectProperties::inspect_slice(truncated);
+        for err in [
+            report.parsed.unwrap_err(),
+            LocObjectProperties::decode_exact(truncated).unwrap_err(),
+        ] {
+            assert!(matches!(err, MoqFormatError::TruncatedDeltaKey { .. }));
+        }
+        assert!(
+            report
+                .tree
+                .find_by_path("properties.entry[0].resolved_key")
+                .is_none()
+        );
+    }
 
     #[test]
     fn object_body_inspects_each_delta_at_its_original_offset() {

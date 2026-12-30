@@ -339,6 +339,16 @@ fn wire_decisions_preserve_channel_header_bits_and_predictor_indices() {
     ] {
         assert_eq!(node(path).value, SyntaxValue::UInt(expected));
     }
+    assert_eq!(
+        node("silk_frame[0].frame_type").value_info().unwrap().label,
+        "Unvoiced, low offset"
+    );
+    let nlsf = node("silk_frame[0].nlsf_stage1_index");
+    assert_eq!(
+        nlsf.desc.semantics.domain,
+        Some(wire_codec::ValueDomain::Contextual)
+    );
+    assert!(nlsf.value_info().is_none());
     let mid = node("silk_frame[0]");
     let side = node("silk_frame[1]");
     assert_eq!(mid.span.end, side.span.start);
@@ -369,6 +379,13 @@ fn wire_trace_separates_the_redundant_and_main_intervals() {
         SyntaxValue::UInt(5)
     );
     assert_eq!(
+        node("silk_lbrr_frame[0].frame_type")
+            .value_info()
+            .unwrap()
+            .label,
+        "Voiced, high offset"
+    );
+    assert_eq!(
         node("silk_lbrr_frame[0].gain_msb").value,
         SyntaxValue::UInt(6)
     );
@@ -380,6 +397,37 @@ fn wire_trace_separates_the_redundant_and_main_intervals() {
     assert!(
         tree.find_by_path("silk_frame[1].delta_gain_index[3]")
             .is_some()
+    );
+}
+
+#[test]
+fn silk_code_boundaries_distinguish_absolute_and_relative_lag_and_pulse_escapes() {
+    let f = SilkSymbols::F;
+    let lag = f.delta_lag_index.descriptor().semantics.values.unwrap();
+    assert_eq!(lag.lookup(0).unwrap().label, "Absolute lag");
+    for code in [1, 9, 20] {
+        assert_eq!(lag.lookup(code).unwrap().label, "Relative lag");
+    }
+    assert!(lag.lookup(21).is_none());
+    let counts = f.pulse_count.descriptor().semantics.values.unwrap();
+    assert_eq!(counts.lookup(16).unwrap().label, "Pulse count");
+    assert_eq!(counts.lookup(17).unwrap().label, "Escape");
+    assert!(counts.lookup(18).is_none());
+    let ltp = f.ltp_scale_index.descriptor().semantics.values.unwrap();
+    assert_eq!(
+        ltp.entries().iter().map(|v| v.label).collect::<Vec<_>>(),
+        ["15565", "12288", "8192"]
+    );
+    assert_eq!(
+        f.pulse_sign
+            .descriptor()
+            .semantics
+            .values
+            .unwrap()
+            .lookup(0)
+            .unwrap()
+            .label,
+        "Negative"
     );
 }
 

@@ -22,6 +22,7 @@ use crate::{errors::H264CodecError, nalu::NalUnit, nalu_type::NALUType, slice::A
 )]
 pub struct AvccNaluStream {
     /// Sequence of NAL units decoded from the sample's length-prefixed entries.
+    #[wire(domain = Structure)]
     pub nalus: Vec<NalUnit>,
 }
 

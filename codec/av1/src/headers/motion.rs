@@ -14,14 +14,17 @@ use crate::errors::Av1CodecResult;
 )]
 #[wire_transient(
     is_global,
+    domain = Flag,
     doc = "Signals a non-identity global motion model for this reference. When zero, identity motion is used and model fields are omitted."
 )]
 #[wire_transient(
     is_rot_zoom,
+    domain = Flag,
     doc = "Selects a 4-parameter rotation-zoom model when is_global is set. When zero, is_translation distinguishes translation from affine."
 )]
 #[wire_transient(
     is_translation,
+    domain = Flag,
     doc = "Selects a 2-parameter translation model when set or a 6-parameter affine model when zero."
 )]
 #[wire_scope(
@@ -34,18 +37,22 @@ use crate::errors::Av1CodecResult;
 )]
 #[wire_transient(
     subexp_more_bits,
+    domain = Flag,
     doc = "Continuation bit in subexponential coding. One advances to the next bucket and zero introduces the fixed-width offset within this bucket."
 )]
 #[wire_transient(
     subexp_bits,
+    domain = Numeric,
     doc = "Fixed-width unsigned offset within the selected sub-exponential bucket after subexp_more_bits is zero."
 )]
 #[wire_transient(
     subexp_final_bits,
+    domain = Numeric,
     doc = "Non-symmetric unsigned offset coding the remaining alphabet range at the final sub-exponential bucket."
 )]
 #[wire_computed(
     gm_param,
+    domain = Numeric,
     syntax = "5.9.25",
     doc = "Global motion parameter after recentering on the previous model and restoring precision and identity offset."
 )]

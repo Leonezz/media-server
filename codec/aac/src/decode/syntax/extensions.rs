@@ -5,6 +5,25 @@ use wire_codec::{BitCursor, FieldSpec, WireSchema};
 use super::{DecodeError, Input, RawDataBlock};
 use crate::decode::sbr;
 
+wire_codec::value_table! {
+    ExtensionType, "aac.extension_type", media_standards::ISO_14496_3_2019, "4.4.2.7",
+    [
+        (Exact(0), Assigned, "EXT_FILL", "Unspecified filler bits."),
+        (Exact(1), Assigned, "EXT_FILL_DATA", "A zero nibble followed by a sequence of 0xA5 fill bytes."),
+        (Exact(2), Assigned, "EXT_DATA_ELEMENT", "Versioned data element."),
+        (Exact(3), Assigned, "EXT_DATA_LENGTH", "Container with an explicit extension payload length."),
+        (Exact(4), Assigned, "EXT_UNI_DRC", "Unified dynamic range control."),
+        (Range(5, 8), Reserved, "Reserved", "Reserved for compatible extensions."),
+        (Exact(9), Assigned, "EXT_LDSAC_DATA", "Low-delay MPEG Surround data."),
+        (Exact(10), Assigned, "EXT_SAOC_DATA", "Spatial audio object coding data."),
+        (Exact(11), Assigned, "EXT_DYNAMIC_RANGE", "Dynamic range control parameters."),
+        (Exact(12), Assigned, "EXT_SAC_DATA", "MPEG Surround data."),
+        (Exact(13), Assigned, "EXT_SBR_DATA", "Spectral band replication without a CRC."),
+        (Exact(14), Assigned, "EXT_SBR_DATA_CRC", "Spectral band replication with a CRC."),
+        (Exact(15), Assigned, "EXT_SAOC_DE_DATA", "Spatial audio object coding data for dialogue enhancement."),
+    ]
+}
+
 /// Syntax elements of data_stream_element(), fill_element(), extension_payload(), and dynamic_range_info().
 #[derive(WireSchema)]
 #[wire(
@@ -15,17 +34,20 @@ use crate::decode::sbr;
 )]
 #[wire_transient(
     data_byte_align_flag,
+    domain = Flag,
     doc = "1-bit DSE flag aligning the bitstream to a byte boundary before data_stream_byte."
 )]
 #[wire_transient(
     count,
+    domain = Numeric,
     unit = "bytes",
     doc = "Byte count of a DSE (8 bits, 255 escapes to +esc_count) or FIL element (4 bits, 15 escapes to 14 + esc_count)."
 )]
 #[wire_transient(
     esc_count,
+    domain = Numeric,
     unit = "bytes",
-    doc = "8-bit escape count added to count when the base count reaches its escape value (255 for DSE, 15 for FIL)."
+    doc = "8-bit escape count added to 255 for DSE or to 14 for FIL after the corresponding escape code."
 )]
 #[wire_scope(
     data,
@@ -33,6 +55,7 @@ use crate::decode::sbr;
 )]
 #[wire_transient(
     data_stream_byte,
+    domain = Opaque,
     hex,
     doc = "One 8-bit ancillary user data byte inside data_stream_element()."
 )]
@@ -49,12 +72,14 @@ use crate::decode::sbr;
 )]
 #[wire_transient(
     extension_type,
+    values = ExtensionType,
     syntax = "4.4.2.7",
-    note = "1=EXT_FILL_DATA, 11=EXT_DYNAMIC_RANGE, 13=EXT_SBR_DATA, 14=EXT_SBR_DATA_CRC.",
+    note = "EXT_SBR_DATA and EXT_SBR_DATA_CRC occupy the entire extension payload of a fill element.",
     doc = "4-bit extension_payload() type discriminator."
 )]
 #[wire_transient(
     fill_nibble,
+    domain = Fixed,
     hex,
     syntax = "4.4.2.7",
     constraint = "4.4.2.7",
@@ -63,6 +88,7 @@ use crate::decode::sbr;
 )]
 #[wire_transient(
     fill_byte,
+    domain = Fixed,
     hex,
     syntax = "4.4.2.7",
     constraint = "4.4.2.7",
@@ -71,6 +97,7 @@ use crate::decode::sbr;
 )]
 #[wire_transient(
     other_bits,
+    domain = Opaque,
     binary,
     syntax = "4.4.2.7",
     doc = "Opaque bits of EXT_FILL or an unrecognized extension_payload() type skipped within the FIL budget."
@@ -83,21 +110,25 @@ use crate::decode::sbr;
 )]
 #[wire_transient(
     pce_tag_present,
+    domain = Flag,
     semantics = "4.5.2.14",
     doc = "1-bit flag indicating pce_instance_tag follows to bind this DRC payload to a specific PCE."
 )]
 #[wire_transient(
     pce_instance_tag,
+    domain = Identifier,
     semantics = "4.5.2.14",
     doc = "4-bit element_instance_tag of the PCE to which this dynamic_range_info() applies."
 )]
 #[wire_transient(
     drc_tag_reserved_bits,
+    domain = Reserved,
     semantics = "4.5.2.14",
     doc = "4-bit reserved field following pce_instance_tag in dynamic_range_info()."
 )]
 #[wire_transient(
     excluded_chns_present,
+    domain = Flag,
     semantics = "4.5.2.14",
     doc = "1-bit flag indicating excluded_channels() bitmasks follow."
 )]
@@ -108,28 +139,33 @@ use crate::decode::sbr;
 )]
 #[wire_transient(
     exclude_mask,
+    domain = Bitmask,
     binary,
     semantics = "4.5.2.14",
     doc = "7-bit channel exclusion mask (bit set excludes the corresponding channel from DRC)."
 )]
 #[wire_transient(
     additional_excluded_chns,
+    domain = Flag,
     semantics = "4.5.2.14",
     doc = "1-bit continuation flag indicating another 8-bit excluded_channels() chunk follows."
 )]
 #[wire_transient(
     drc_bands_present,
+    domain = Flag,
     semantics = "4.5.2.14",
     doc = "1-bit flag indicating multi-band DRC band definitions follow."
 )]
 #[wire_transient(
     drc_band_incr,
+    domain = Numeric,
     semantics = "4.5.2.14",
     note = "Total DRC bands is drc_band_incr + 1.",
     doc = "4-bit count of additional DRC frequency bands beyond the first."
 )]
 #[wire_transient(
     drc_bands_reserved_bits,
+    domain = Reserved,
     semantics = "4.5.2.14",
     doc = "4-bit reserved field following drc_band_incr."
 )]
@@ -140,21 +176,25 @@ use crate::decode::sbr;
 )]
 #[wire_transient(
     drc_band_top,
+    domain = Numeric,
     semantics = "4.5.2.14",
     doc = "8-bit upper frequency boundary of a DRC band in units of 4 spectral lines (actual top line = 4 * drc_band_top + 3)."
 )]
 #[wire_transient(
     prog_ref_level_present,
+    domain = Flag,
     semantics = "4.5.2.14",
     doc = "1-bit flag indicating prog_ref_level follows."
 )]
 #[wire_transient(
     prog_ref_level,
+    domain = Numeric,
     semantics = "4.5.2.14",
     doc = "7-bit program reference loudness level in steps of -0.25 dB relative to full scale."
 )]
 #[wire_transient(
     prog_ref_level_reserved_bits,
+    domain = Reserved,
     semantics = "4.5.2.14",
     doc = "1-bit reserved field following prog_ref_level."
 )]
@@ -165,11 +205,13 @@ use crate::decode::sbr;
 )]
 #[wire_transient(
     dyn_rng_sgn,
+    domain = Flag,
     semantics = "4.5.2.14",
     doc = "1-bit DRC gain sign: 0 for boost (gain >= 1), 1 for attenuation (gain <= 1)."
 )]
 #[wire_transient(
     dyn_rng_ctl,
+    domain = Numeric,
     semantics = "4.5.2.14",
     doc = "7-bit DRC gain magnitude encoded in steps of 0.25 dB."
 )]

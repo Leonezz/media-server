@@ -32,7 +32,7 @@ pub use options::{
 };
 pub use text_cursor::{DelimitedFields, InspectTextReader, PlainTextReader, TextCursor};
 pub use tree::{
-    BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, Coverage, DisplayHint,
+    BitCoding, BitHit, BitOrder, BitPos, BitSpan, ComputedSpec, Coverage, CoverageMap, DisplayHint,
     FieldDescriptor, FieldRole, FieldSpec, Graft, GraftError, InspectLabel, InspectReport,
     LengthBound, NodeId, NodeStatus, PayloadProgress, PendingNode, ScopeSpec, ScopeTarget,
     StructSchema, SyntaxAttachment, SyntaxDiagnostic, SyntaxNode, SyntaxTree, SyntaxValue,
@@ -252,17 +252,18 @@ mod tests {
     #[wire_transient(
         magic_check,
         hex,
+        domain = Fixed,
         doc = "1-byte framing sync prefix",
         constraint = "1.2",
         note = "Must be 0xaa."
     )]
-    #[wire_computed(expensive_derived, doc = "Summary computed from the demo header.")]
+    #[wire_computed(expensive_derived, domain = Text, doc = "Summary computed from the demo header.")]
     struct DummyPacket {
         /// Kind of demo payload.
         #[wire(values = DummyKind, clause = "2.1", reference(spec = OTHER, role = syntax, clause = "5"))]
         kind: DummyKind,
         /// Payload size in bytes.
-        #[wire(unit = "bytes", spec = OTHER, clause = "7")]
+        #[wire(unit = "bytes", quantity = PayloadBytes, spec = OTHER, clause = "7")]
         len: u16,
     }
 
@@ -458,8 +459,8 @@ mod tests {
 
     #[derive(WireSchema)]
     #[wire(spec = DEMO, name = "demo_rbsp")]
-    #[wire_transient(field_a, doc = "First 16 bits of the RBSP.")]
-    #[wire_transient(field_b, doc = "Following 24 bits of the RBSP.")]
+    #[wire_transient(field_a, domain = Numeric, doc = "First 16 bits of the RBSP.")]
+    #[wire_transient(field_b, domain = Numeric, doc = "Following 24 bits of the RBSP.")]
     struct DemoRbspSchema;
 
     #[test]
@@ -716,12 +717,14 @@ mod tests {
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
     #[wire(spec = DEMO)]
-    #[wire_transient(separator, doc = "Middle dot separating the two decimal values.")]
-    #[wire_transient(extra, doc = "Unexpected text after the pair.")]
+    #[wire_transient(separator, domain = Fixed, doc = "Middle dot separating the two decimal values.")]
+    #[wire_transient(extra, domain = Text, doc = "Unexpected text after the pair.")]
     struct BytePair {
         /// First decimal byte.
+        #[wire(domain = Numeric)]
         first: u8,
         /// Second decimal byte.
+        #[wire(domain = Numeric)]
         second: u8,
     }
 
@@ -744,6 +747,7 @@ mod tests {
     #[wire(spec = DEMO, name = "number")]
     struct Number {
         /// Unsigned decimal value.
+        #[wire(domain = Numeric)]
         value: u8,
     }
 
@@ -881,12 +885,13 @@ mod tests {
     #[derive(Debug, PartialEq, Eq, WireSchema)]
     #[wire(spec = DEMO, name = "demo_attr")]
     #[wire_scope(kv_pair, doc = "Name and value of the source attribute.")]
-    #[wire_computed(summary, doc = "Source identifier and canonical name.")]
+    #[wire_computed(summary, domain = Text, doc = "Source identifier and canonical name.")]
     struct DemoTextAttr {
         /// Synchronization source identifier.
-        #[wire(hex)]
+        #[wire(hex, domain = Identifier)]
         ssrc: u32,
         /// Canonical name of the source.
+        #[wire(domain = Text)]
         cname: String,
     }
 
@@ -977,10 +982,11 @@ mod tests {
     #[derive(Debug, PartialEq, Eq, WireSchema)]
     #[wire(spec = DEMO, name = "raw_ident_pkt")]
     #[wire_scope(bit_group, doc = "Packed bit fields of the packet.")]
-    #[wire_transient(pad, doc = "Alignment bits before the suffix.")]
-    #[wire_transient(tail, doc = "Trailing bytes of the packet.")]
+    #[wire_transient(pad, domain = Reserved, doc = "Alignment bits before the suffix.")]
+    #[wire_transient(tail, domain = Bytes, doc = "Trailing bytes of the packet.")]
     struct RawIdentPkt {
-        /// Type code.
+        /// Type indication bit.
+        #[wire(domain = Flag)]
         r#type: u8,
     }
 
@@ -1027,7 +1033,7 @@ mod tests {
     #[derive(WireSchema)]
     #[wire(spec = DEMO, name = "scoped_text_demo")]
     #[wire_scope(inner, doc = "Nested payload of the enclosing record.")]
-    #[wire_computed(end_mark, doc = "Logical end of the text record.")]
+    #[wire_computed(end_mark, domain = Flag, doc = "Logical end of the text record.")]
     struct ScopedTextDemo;
 
     #[test]
@@ -1077,7 +1083,7 @@ mod tests {
     #[derive(Debug, PartialEq, Eq, WireSchema)]
     #[wire(spec = DEMO, name = "tuple_hex")]
     struct TupleHex(
-        #[wire(name = "val", hex, doc = "Unsigned hexadecimal value.")] u16,
+        #[wire(name = "val", hex, domain = Numeric, doc = "Unsigned hexadecimal value.")] u16,
         u8,
     );
 
@@ -1108,7 +1114,7 @@ mod tests {
     /// Demo enum schema.
     #[derive(Debug, PartialEq, Eq, InspectLabel, WireSchema)]
     #[wire(spec = DEMO, name = "enum_packet")]
-    #[wire_transient(tag, doc = "Numeric variant tag.")]
+    #[wire_transient(tag, domain = Contextual, doc = "Variant tag at the root or its numeric payload inside the variant.")]
     #[wire_scope(inner, doc = "Nested payload of the enclosing record.")]
     enum EnumPacket {
         A(u8),
@@ -1162,7 +1168,7 @@ mod tests {
         #[allow(dead_code)]
         #[derive(WireSchema)]
         #[wire(spec = DEMO, name = "record", variant_scopes)]
-        #[wire_transient(unknown_bytes, doc = "Payload bytes of an unknown record.")]
+        #[wire_transient(unknown_bytes, domain = Opaque, doc = "Payload bytes of an unknown record.")]
         enum Record {
             /// Segment data.
             MediaData(u64),
@@ -1187,7 +1193,7 @@ mod tests {
 
     #[derive(crate::WireSchema)]
     #[wire(spec = DEMO)]
-    #[wire_transient(field, doc = "Value in the nested scope.")]
+    #[wire_transient(field, domain = Numeric, doc = "Value in the nested scope.")]
     #[wire_scope(outer, doc = "Outer byte region.")]
     #[wire_scope(sub, doc = "Bounded subregion.")]
     #[wire_scope(bits, doc = "Nested bit fields.")]
@@ -1398,8 +1404,10 @@ mod tests {
     #[wire(spec = DEMO, name = "demo_table_entry")]
     struct DemoTableEntry {
         /// Nonzero entry identifier.
+        #[wire(domain = Identifier)]
         id: u16,
         /// Signed offset for this entry.
+        #[wire(domain = Numeric)]
         offset: i32,
     }
 
@@ -1422,12 +1430,14 @@ mod tests {
 
     #[derive(Debug, PartialEq, Eq, WireSchema)]
     #[wire(spec = DEMO, name = "demo_table")]
-    #[wire_transient(entry_count, doc = "Number of table entries.")]
-    #[wire_transient(tail_tag, doc = "Tag following the last table entry.")]
+    #[wire_transient(entry_count, domain = Numeric, doc = "Number of table entries.")]
+    #[wire_transient(tail_tag, domain = Numeric, doc = "Tag following the last table entry.")]
     struct DemoTable {
         /// Ordered table entries.
+        #[wire(domain = Structure)]
         entries: Vec<DemoTableEntry>,
         /// Value following the entries.
+        #[wire(domain = Numeric)]
         tail: u16,
     }
 

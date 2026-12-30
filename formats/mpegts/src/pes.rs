@@ -33,66 +33,85 @@ const MAX_OPUS_AU_SIZE_BYTES: usize = 64 * 1024;
 )]
 #[wire_transient(
     marker_bits,
+    domain = Fixed,
     doc = "Two fixed marker bits set to 10 at the start of optional PES flags."
 )]
 #[wire_transient(
     pes_header_data_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Length in bytes of optional fields and stuffing following this field."
 )]
 #[wire_transient(
     extra_optional_bytes,
+    domain = Opaque,
     unit = "bytes",
-    doc = "Optional ESCR, ES rate, trick mode, copy info, CRC, and extension fields."
+    doc = "Uninterpreted bytes of ESCR, ES rate, trick mode, copy info, CRC and extensions selected by the flags."
 )]
 #[wire_transient(
     stuffing_bytes,
+    domain = Reserved,
     unit = "bytes",
     doc = "Trailing 0xFF stuffing bytes inside the optional PES header."
 )]
 #[wire_transient(
     pts_dts_flags,
+    values = PtsDtsFlags,
     doc = "Indicates the timestamp fields present in this PES header."
 )]
 pub struct PesHeader {
     /// Fixed 24-bit start code prefix 0x000001 beginning every PES packet.
-    #[wire(hex)]
+    #[wire(domain = Fixed, hex)]
     pub packet_start_code_prefix: [u8; 3],
     /// 8-bit identifier specifying the type and number of the elementary stream.
-    #[wire(hex)]
+    #[wire(values = mpeg2_formats::PesStreamId, hex)]
     pub stream_id: u8,
     /// Number of bytes following this field in the PES packet, or 0 for unbounded video PES.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub pes_packet_length: u16,
     /// 2-bit scrambling control mode for the PES packet payload.
+    #[wire(values = mpeg2_formats::PesScramblingControl)]
     pub pes_scrambling_control: u8,
-    /// Priority indicator for the payload data in this PES packet.
+    /// Set for a payload of higher priority within its elementary stream.
+    #[wire(domain = Flag)]
     pub pes_priority: bool,
-    /// Indicates that the PES header is immediately followed by a defined sync/access-unit start.
+    /// Set for data aligned as specified by the alignment descriptor or default. Clear gives no guarantee.
+    #[wire(domain = Flag)]
     pub data_alignment_indicator: bool,
-    /// Indicates whether the associated payload material is copyrighted.
+    /// Set for copyright-protected material. Clear makes no copyright assertion.
+    #[wire(domain = Flag)]
     pub copyright: bool,
     /// Indicates whether the payload represents original content (1) or a copy (0).
+    #[wire(domain = Flag)]
     pub original_or_copy: bool,
     /// Signals presence of the 48-bit elementary stream clock reference field.
+    #[wire(domain = Flag)]
     pub escr_flag: bool,
     /// Signals presence of the 22-bit elementary stream rate field.
+    #[wire(domain = Flag)]
     pub es_rate_flag: bool,
     /// Signals presence of the 8-bit DSM trick mode field.
+    #[wire(domain = Flag)]
     pub dsm_trick_mode_flag: bool,
     /// Signals presence of the 8-bit additional copy info field.
+    #[wire(domain = Flag)]
     pub additional_copy_info_flag: bool,
     /// Signals presence of the 16-bit previous PES packet CRC field.
+    #[wire(domain = Flag)]
     pub pes_crc_flag: bool,
     /// Signals presence of the variable-length PES extension field.
+    #[wire(domain = Flag)]
     pub pes_extension_flag: bool,
     /// Optional 33-bit presentation timestamp sampled at 90 kHz.
+    #[wire(domain = Structure)]
     pub pts: Option<Timestamp33>,
     /// Optional 33-bit decoding timestamp sampled at 90 kHz.
+    #[wire(domain = Structure)]
     pub dts: Option<Timestamp33>,
     #[wire(skip)]
     pub optional_header_len: Option<u8>,
-    /// Raw bytes for optional PES header fields following PTS/DTS.
+    /// Uninterpreted optional PES header bytes following the timestamps and preceding stuffing.
+    #[wire(domain = Opaque)]
     pub extra_optional_fields: Bytes,
 }
 
@@ -584,8 +603,10 @@ pub struct VvcNalSource {
 )]
 pub struct PesPacket {
     /// Leading PES packet header with stream identification and optional timing fields.
+    #[wire(domain = Structure)]
     pub header: PesHeader,
     /// Elementary stream data bytes carried by the PES packet.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -657,36 +678,45 @@ impl WireEncode for PesPacket {
 )]
 #[wire_transient(
     control_header_prefix,
+    domain = Fixed,
     hex,
     doc = "11-bit control header prefix fixed to 0x3FF."
 )]
-#[wire_transient(reserved, doc = "Two reserved bits following control_extension_flag.")]
-#[wire_transient(start_trim_reserved, doc = "Three reserved bits preceding start_trim.")]
-#[wire_transient(end_trim_reserved, doc = "Three reserved bits preceding end_trim.")]
+#[wire_transient(reserved, domain = Reserved, doc = "Two reserved bits following control_extension_flag.")]
+#[wire_transient(start_trim_reserved, domain = Reserved, doc = "Three reserved bits preceding start_trim.")]
+#[wire_transient(end_trim_reserved, domain = Reserved, doc = "Three reserved bits preceding end_trim.")]
 #[wire_transient(
     au_size_byte,
+    domain = Numeric,
     doc = "One byte of the variable-length au_size sum (0xFF continues)."
 )]
 #[wire_transient(
     control_extension_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Length in bytes of optional control_extension_data."
 )]
 pub struct OpusAudioHeader {
     /// Signals presence of the 16-bit start trim word.
+    #[wire(domain = Flag)]
     pub start_trim_flag: bool,
     /// Signals presence of the 16-bit end trim word.
+    #[wire(domain = Flag)]
     pub end_trim_flag: bool,
     /// Signals presence of length-prefixed control extension bytes.
+    #[wire(domain = Flag)]
     pub control_extension_flag: bool,
     /// Total byte length of the Opus access unit payload following this control header.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub au_size: usize,
     /// Number of decoded 48 kHz samples to discard from the start of the access unit.
+    #[wire(domain = Numeric)]
     pub start_trim: Option<u16>,
     /// Number of decoded 48 kHz samples to discard from the end of the access unit.
+    #[wire(domain = Numeric)]
     pub end_trim: Option<u16>,
     /// Optional extension bytes attached to the Opus control header.
+    #[wire(domain = Opaque)]
     pub control_extension_data: Option<Bytes>,
 }
 

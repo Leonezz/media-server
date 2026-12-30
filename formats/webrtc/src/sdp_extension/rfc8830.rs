@@ -57,11 +57,13 @@ pub fn sanitize_msid_token(raw: &str, fallback: &str) -> String {
 /// media-level `a=msid:<msid-id> [<msid-appdata>]` attribute.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::WireSchema)]
 #[wire(name = "sdp_msid", spec = media_standards::RFC8830, syntax = "2")]
-#[wire_transient(extra, doc = "Extra token following the optional msid-appdata value.")]
+#[wire_transient(extra, domain = Text, doc = "Extra token following the optional msid-appdata value.")]
 pub struct Msid {
     /// MediaStream identifier (1-64 SDP token characters) bound to this media section, or "-" when unassociated with any stream.
+    #[wire(domain = Identifier)]
     pub id: String,
     /// Optional application-specific token (1-64 SDP token characters), identifying the MediaStreamTrack under WMS semantics.
+    #[wire(domain = Identifier)]
     pub appdata: Option<String>,
 }
 

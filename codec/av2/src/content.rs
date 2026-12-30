@@ -6,8 +6,12 @@ mod write;
 use std::{borrow::Cow, num::NonZeroU32};
 
 use wire_codec::{
-    BitCursor, FieldSpec, InspectLabel, SyntaxValue, WireCodecError, WireSchema,
-    cicp::{CicpColorPrimaries, CicpMatrixCoefficientsV4, CicpTransferCharacteristics},
+    BitCursor, FieldSpec, InspectLabel, InspectValues, RefRole, SyntaxValue, ValueInfo, ValueKey,
+    ValueStatus, ValueTable, WireCodecError, WireSchema,
+    cicp::{
+        CicpColorPrimaries, CicpMatrixCoefficientsV4, CicpTransferCharacteristics,
+        CicpTransferCharacteristicsV4,
+    },
 };
 
 use crate::{
@@ -110,7 +114,50 @@ impl From<Av2TransferCharacteristics> for u8 {
     }
 }
 
+// §6.10.6 follows H.273 except that code 15 is reserved in AV2.
+// Project that one row. All other assignments come from the shared edition.
+impl InspectValues for Av2TransferCharacteristics {
+    const TABLE: &'static ValueTable = {
+        const BASE: &[ValueInfo] = CicpTransferCharacteristicsV4::TABLE.entries();
+        const ROWS: [ValueInfo; BASE.len()] = {
+            let mut rows = [BASE[0]; BASE.len()];
+            let mut i = 0;
+            while i < BASE.len() {
+                let row = BASE[i];
+                rows[i] = match row.key {
+                    ValueKey::Exact(code)
+                        if code == Av2TransferCharacteristics::Reserved15.as_u8() as u64 =>
+                    {
+                        ValueInfo {
+                            label: "Reserved by AOMedia",
+                            summary: Some("Reserved for AOMedia use in AV2."),
+                            status: ValueStatus::Reserved,
+                            ..row
+                        }
+                    }
+                    _ => row,
+                };
+                i += 1;
+            }
+            rows
+        };
+        static TABLE: ValueTable = ValueTable::new(
+            "av2.transfer_characteristics",
+            &[
+                media_standards::AV2.reference(RefRole::ValueTable, Some("6.10.6")),
+                wire_codec::cicp::H273_V4.reference(RefRole::ValueTable, Some("8.2")),
+            ],
+            &ROWS,
+        );
+        &TABLE
+    };
+}
+
 impl InspectLabel for Av2TransferCharacteristics {
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(u64::from(self.as_u8()))
+    }
+
     fn inspect_label(&self) -> Option<Cow<'static, str>> {
         match self {
             Self::Cicp(v) => v.inspect_label(),
@@ -277,6 +324,7 @@ pub struct Av2ExplicitColor {
     #[wire(values = wire_codec::cicp::CicpColorPrimariesV4)]
     pub ci_color_primaries: CicpColorPrimaries,
     /// Transfer characteristics including AV2 reservations.
+    #[wire(values = Av2TransferCharacteristics)]
     pub ci_transfer_characteristics: Av2TransferCharacteristics,
     /// Matrix transform in Table 6.15.
     #[wire(values = wire_codec::cicp::CicpMatrixCoefficientsV4)]
@@ -310,11 +358,13 @@ impl Av2ExplicitColor {
 )]
 #[wire_transient(
     rg_bit,
+    domain = Flag,
     syntax = "4.11.10",
     doc = "One for another quotient unit, zero to terminate."
 )]
 #[wire_transient(
     remainder,
+    domain = Numeric,
     syntax = "4.11.10",
     doc = "Two low bits of the colour description index."
 )]
@@ -324,8 +374,10 @@ pub struct Av2ColorDescription {
     #[wire(values = Av2ColorDescriptionIdc)]
     pub ci_color_description_idc: Av2ColorDescriptionIdc,
     /// Explicit colour codes when the index is zero.
+    #[wire(domain = Structure)]
     pub explicit: Option<Av2ExplicitColor>,
     /// True for full swing, false for studio swing.
+    #[wire(domain = Flag)]
     pub ci_full_range_flag: bool,
 }
 
@@ -435,8 +487,10 @@ pub struct Av2AspectRatio {
     #[wire(values = Av2AspectRatioIdc)]
     pub ci_aspect_ratio_idc: Av2AspectRatioIdc,
     /// Horizontal sample size in arbitrary units.
+    #[wire(domain = Numeric)]
     pub ci_sar_width: u32,
     /// Vertical sample size in the same units.
+    #[wire(domain = Numeric)]
     pub ci_sar_height: u32,
 }
 
@@ -490,13 +544,16 @@ impl Av2AspectRatio {
 /// A display clock. No timestamp is inferred from the presence of a clock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_timing_info", spec = media_standards::AV2, syntax = "5.4.12", semantics = "6.4.12")]
-#[wire_transient(equal_picture_interval, doc = "An explicit constant interval follows.")]
+#[wire_transient(equal_picture_interval, domain = Flag, doc = "An explicit constant interval follows.")]
 pub struct Av2TimingInfo {
     /// Clock units per display tick.
+    #[wire(domain = Numeric)]
     pub num_units_in_display_tick: NonZeroU32,
     /// Clock units per second.
+    #[wire(domain = Numeric)]
     pub time_scale: NonZeroU32,
     /// Output picture interval in display ticks minus one, if constant.
+    #[wire(domain = Numeric)]
     pub num_ticks_per_picture_minus_1: Option<u32>,
 }
 
@@ -536,30 +593,36 @@ impl Av2TimingInfo {
 #[wire(name = "content_interpretation_obu", spec = media_standards::AV2, syntax = "5.15", semantics = "6.14")]
 #[wire_transient(
     ci_color_description_present_flag,
+    domain = Flag,
     doc = "Presence of colour and range information."
 )]
 #[wire_transient(
     ci_chroma_sample_position_present_flag,
+    domain = Flag,
     doc = "Presence of chroma sampling grid positions."
 )]
 #[wire_transient(
     ci_aspect_ratio_info_present_flag,
+    domain = Flag,
     doc = "Presence of sample aspect ratio information."
 )]
-#[wire_transient(ci_timing_info_present_flag, doc = "Presence of a display clock.")]
-#[wire_transient(ci_reserved_2bit, doc = "Two reserved bits, required to be zero.")]
+#[wire_transient(ci_timing_info_present_flag, domain = Flag, doc = "Presence of a display clock.")]
+#[wire_transient(ci_reserved_2bit, domain = Reserved, doc = "Two reserved bits, required to be zero.")]
 pub struct Av2ContentInterpretation {
     /// Progressive, interlaced or unspecified picture interpretation.
     #[wire(values = Av2ScanType)]
     pub ci_scan_type_idc: Av2ScanType,
     /// Colour preset or explicit codes and sample range.
+    #[wire(domain = Structure)]
     pub color_description: Option<Av2ColorDescription>,
     /// Chroma positions for a frame or a pair of fields.
+    #[wire(domain = Structure)]
     pub chroma_positions: Option<Av2ChromaPositions>,
     /// Horizontal and vertical sample aspect ratio.
+    #[wire(domain = Structure)]
     pub aspect_ratio: Option<Av2AspectRatio>,
     /// Optional display clock and picture interval.
-    #[wire(syntax = "5.4.12", semantics = "6.4.12")]
+    #[wire(syntax = "5.4.12", semantics = "6.4.12", domain = Structure)]
     pub timing_info: Option<Av2TimingInfo>,
 }
 

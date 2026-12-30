@@ -7,6 +7,184 @@ mod tests {
     };
 
     #[test]
+    fn status_assignments_and_labels_follow_the_status_line_not_the_reason_phrase() {
+        use wire_codec::{
+            BitHit, InspectLabel, SyntaxValue, TextInspect, ValueKey, ValueStatus::*,
+        };
+
+        for (version, code, label, assignment, source) in [
+            (
+                "1.0",
+                452,
+                "Conference Not Found",
+                Assigned,
+                "RFC 2326 §11.3.3",
+            ),
+            ("2.0", 452, "reserved", Reserved, "RFC 7826 §17.4.16"),
+            (
+                "1.0",
+                463,
+                "Key Management Failure",
+                Assigned,
+                "RFC 4567 §3.2",
+            ),
+            (
+                "2.0",
+                463,
+                "Destination Prohibited",
+                Assigned,
+                "RFC 7826 Table 4",
+            ),
+            ("1.0", 302, "Moved Temporarily", Assigned, "RFC 2326 §7.1.1"),
+            ("2.0", 302, "Found", Assigned, "RFC 7826 Table 4"),
+            ("1.0", 303, "See Other", Assigned, "RFC 2326 §7.1.1"),
+            ("2.0", 303, "See Other", Forbidden, "RFC 7826 §17.3.4"),
+            ("1.0", 402, "Payment Required", Reserved, "RFC 2068 §10.4.3"),
+            ("2.0", 402, "Payment Required", Reserved, "RFC 7826 §17.4.3"),
+            (
+                "1.0",
+                413,
+                "Request Entity Too Large",
+                Assigned,
+                "RFC 2326 §7.1.1",
+            ),
+            (
+                "2.0",
+                413,
+                "Request Message Body Too Large",
+                Assigned,
+                "RFC 7826 Table 4",
+            ),
+            (
+                "1.0",
+                414,
+                "Request-URI Too Large",
+                Assigned,
+                "RFC 2326 §7.1.1",
+            ),
+            (
+                "2.0",
+                414,
+                "Request-URI Too Long",
+                Assigned,
+                "RFC 7826 Table 4",
+            ),
+        ] {
+            let input = format!("RTSP/{version} {code} arbitrary text\r\n\r\n");
+            let report = RtspResponse::inspect_text(&input);
+            let response = report.parsed.unwrap();
+            assert_eq!(
+                response.status(),
+                RtspResponse::parse(&input).unwrap().status()
+            );
+            assert_eq!(
+                response.status(),
+                RtspResponse::parse_text(&input).unwrap().status()
+            );
+            assert_eq!(
+                response.to_string(),
+                format!("RTSP/{version} {code} {label}\r\n\r\n")
+            );
+            let status = report.tree.find_by_path("status_line.status").unwrap();
+            assert_eq!(status.span.byte_range(), 9..12);
+            assert_eq!(
+                report.tree.node_at_bit(status.span.start),
+                BitHit::Node(status.id)
+            );
+            assert_eq!(status.value, SyntaxValue::UInt(code));
+            assert_eq!(status.meaning.as_deref(), Some(label));
+            let row = status.value_info().unwrap();
+            assert_eq!(row.key, ValueKey::Exact(code));
+            assert_eq!((row.label, row.status), (label, assignment));
+            assert!(status.semantics().refs().any(|r| r.citation() == source));
+            assert_eq!(status.desc.key, RtspResponse::F.status.descriptor().key);
+            let reason = report
+                .tree
+                .find_by_path("status_line.reason_phrase")
+                .unwrap();
+            assert_eq!(&input[reason.span.byte_range()], "arbitrary text");
+        }
+        for code in [302, 408, 413, 414, 452, 463, 464, 504] {
+            let raw = RtspStatus::try_from(code).unwrap();
+            assert!(raw.inspect_label().is_none());
+            assert!(raw.value_info().is_none());
+            assert_eq!(raw.to_string(), code.to_string());
+            assert_eq!(<&str>::from(raw), code.to_string());
+        }
+        assert_eq!(RtspStatus::OK.to_string(), "200 OK");
+        assert_eq!(<&str>::from(RtspStatus::OK), "OK");
+        assert!(
+            RtspResponse::F
+                .status
+                .descriptor()
+                .semantics
+                .values
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn version_specific_codes_do_not_leak_across_editions_or_change_acceptance() {
+        use wire_codec::{NodeStatus, TextInspect, ValueStatus};
+
+        // An unsupported but completely read number still has its own definition.
+        for (code, label) in [
+            (201, "Created"),
+            (250, "Low on Storage Space"),
+            (300, "Multiple Choices"),
+            (411, "Length Required"),
+        ] {
+            for version in ["1.0", "2.0"] {
+                let input = format!("RTSP/{version} {code} unused\r\n\r\n");
+                let report = RtspResponse::inspect_text(&input);
+                let plain = RtspResponse::parse(&input).unwrap_err();
+                assert_eq!(report.parsed.unwrap_err().to_string(), plain.to_string());
+                let field = report.tree.find_by_path("status_line.status").unwrap();
+                assert_eq!(field.status, NodeStatus::Invalid);
+                assert_eq!(
+                    field.value_info().map(|v| v.label),
+                    (version == "1.0").then_some(label)
+                );
+                assert_eq!(report.tree.diagnostics[0].node_id, field.id);
+                assert!(field.meaning.is_none());
+            }
+        }
+        for code in [464, 465, 466, 470, 471, 472, 553] {
+            for version in ["1.0", "2.0"] {
+                let input = format!("RTSP/{version} {code} unused\r\n\r\n");
+                let report = RtspResponse::inspect_text(&input);
+                assert_eq!(
+                    report.parsed.unwrap().status(),
+                    RtspResponse::parse(&input).unwrap().status()
+                );
+                let field = report.tree.find_by_path("status_line.status").unwrap();
+                assert_eq!(
+                    field.value_info().map(|v| v.status),
+                    (version == "2.0").then_some(ValueStatus::Assigned)
+                );
+                assert_eq!(
+                    field.meaning.as_deref(),
+                    field.value_info().map(|v| v.label)
+                );
+            }
+        }
+        for version in ["1.1", "2.1"] {
+            let input = format!("RTSP/{version} 452 Conference Not Found\r\n\r\n");
+            let report = RtspResponse::inspect_text(&input);
+            let response = report.parsed.unwrap();
+            assert!(response.default_reason_phrase().is_none());
+            assert_eq!(
+                response.to_string(),
+                format!("RTSP/{version} 452 Unknown Status\r\n\r\n")
+            );
+            let field = report.tree.find_by_path("status_line.status").unwrap();
+            assert!(field.desc.semantics.values.is_none());
+            assert!(field.value_info().is_none());
+            assert!(field.meaning.is_none());
+        }
+    }
+
+    #[test]
     fn checked_numbers_keep_unknown_status_and_distinguish_invalid_integers() {
         use wire_codec::{NodeStatus, SyntaxValue, TextInspect};
         for (token, value) in [

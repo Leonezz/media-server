@@ -220,14 +220,17 @@ pub fn decode_g711_frame(law: G711Law, input: &[u8], out: &mut Vec<i16>) {
 
 /// Wire layout of one G.711 logarithmic PCM codeword.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
-#[wire(name = "g711_sample", spec = media_standards::G711_1988, syntax = "2")]
+#[wire(name = "g711_sample", spec = media_standards::G711_1988, syntax = "2", semantics = "3.2")]
 #[wire_scope(fields, doc = "Packed 8-bit logarithmic PCM codeword bitfields.")]
 pub struct G711SampleByte {
-    /// Sign bit indicating positive or negative polarity.
+    /// Transmitted polarity bit. One selects positive polarity and zero negative for both laws.
+    #[wire(domain = Flag)]
     pub sign: u8,
-    /// Three-bit segment (chord) index.
+    /// Transmitted segment bits. Recover the index by complementing all bits for mu-law or toggling bits 2 and 0 for A-law.
+    #[wire(domain = Contextual)]
     pub chord: u8,
-    /// Four-bit quantization step within the segment.
+    /// Transmitted step bits. Recover the step by complementing all four bits for mu-law or toggling bits 2 and 0 for A-law.
+    #[wire(domain = Contextual)]
     pub step: u8,
 }
 
@@ -273,9 +276,10 @@ impl WireEncode for G711SampleByte {
 
 /// Non-empty frame of G.711 coded sample bytes.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
-#[wire(name = "g711_frame", spec = media_standards::G711_1988, syntax = "2")]
+#[wire(name = "g711_frame", spec = media_standards::G711_1988, syntax = "2", semantics = "3.2")]
 pub struct G711Frame {
     /// Sequence of encoded 8-bit G.711 logarithmic PCM sample octets.
+    #[wire(domain = Bytes)]
     pub samples: Bytes,
 }
 
@@ -388,6 +392,23 @@ mod tests {
         let frame_report = G711Frame::inspect_slice(&[0xD5, 0xFF, 0x55]);
         assert_eq!(frame_report.parsed.unwrap().samples.len(), 3);
         let samples = frame_report.tree.find_by_path("samples").unwrap();
+        assert_eq!(
+            samples.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Bytes)
+        );
+        let sign = report.tree.find_by_path("fields.sign").unwrap();
+        assert_eq!(
+            sign.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Flag)
+        );
+        for field in ["fields.chord", "fields.step"] {
+            let node = report.tree.find_by_path(field).unwrap();
+            assert_eq!(
+                node.desc.semantics.domain,
+                Some(wire_codec::ValueDomain::Contextual)
+            );
+            assert!(node.value_info().is_none());
+        }
         assert_eq!(samples.span.start.to_wire_bits(), 0);
         assert_eq!(samples.span.end.to_wire_bits(), 24);
     }

@@ -10,6 +10,9 @@ use analyzer_inputs::{ExportRange, Inputs, demo, export_sample_bytes};
 
 use super::*;
 
+#[path = "../../../live/src/tests/rtsp_fixture.rs"]
+mod rtsp;
+
 enum Response {
     Flv,
     Wire(Vec<u8>),
@@ -126,7 +129,7 @@ fn events(body: &str) -> Vec<Value> {
         assert_eq!(event["event"], "snapshot");
         assert_eq!(
             event["summary"]["live_source"],
-            json!({"protocol":"httpflv","transport":"http","container":"Flv"})
+            json!({"protocol":"httpflv","transport":"http","delivery":"ordered","container":"Flv"})
         );
         assert_eq!(event["usage"], event["boundary"]["usage"]);
         assert_eq!(event["snapshot"]["revision"], event["revision"]);
@@ -221,6 +224,232 @@ fn capture_plans_can_correlate_parameter_changes_in_one_snapshot() {
             step["id"]
         );
     }
+}
+
+fn rtsp_plan(
+    sdp: &'static str,
+    send: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    delivery: Option<&str>,
+    status: i32,
+) -> Value {
+    let (url, peer) = rtsp::interleaved_peer(sdp, 1, send);
+    let mut args = vec!["capture", &url, "--plan", "-"];
+    if let Some(mode) = delivery {
+        args.extend(["--delivery", mode]);
+    }
+    let body = plan::from_stdin(
+        &args,
+        json!({"version":1,"queries":[
+            {"id":"frames","command":"query.records"},
+            {"id":"parameters","command":"query.parameters"},
+            {"id":"consumers","command":"query.parameters","declared_by":0},
+            {"id":"changes","command":"query.parameter-changes"},
+            {"id":"units","command":"query.units"},
+            {"id":"configs","command":"query.configs"},
+            {"id":"queue","command":"query.transport","queue_frame_seq":1},
+            {"id":"transport","command":"query.transport"},
+            {"id":"signaling","command":"query.signaling"},
+            {"id":"selected","command":"query.transport","negotiation":1,"track_key":0},
+            {"id":"others","command":"query.transport","negotiation":1,"track_key":1},
+            {"id":"missing","command":"query.transport","negotiation":2},
+            {"id":"packets","command":"query.packets"}
+        ]})
+        .to_string(),
+        status,
+    );
+    peer.join().unwrap();
+    let report: Value = serde_json::from_str(&body).unwrap();
+    let mut results = json!({});
+    for step in report["data"]["rows"].as_array().unwrap() {
+        assert_eq!(step["exit_code"], 0, "{}", step["id"]);
+        let result = &step["result"];
+        assert_eq!(
+            result["source"]["live_source"]["delivery"],
+            delivery.unwrap_or("ordered")
+        );
+        results[step["id"].as_str().unwrap()] = result.clone();
+    }
+    results
+}
+
+#[test]
+fn rtsp_capture_plans_distinguish_negotiated_sources_from_datagrams() {
+    let results = rtsp_plan(
+        rtsp::FULL,
+        |socket| {
+            rtsp::send(socket, 7, 1, 100, true, rtsp::IDR);
+            rtsp::send(socket, 7, 2, 200, true, rtsp::IDR);
+        },
+        Some("ordered"),
+        0,
+    );
+    let negotiated = json!({"kind":"negotiated"});
+    for key in ["parameters", "consumers", "changes"] {
+        let rows = results[key]["data"]["rows"].as_array().unwrap();
+        assert!(!rows.is_empty());
+        assert!(
+            rows.iter().all(|r| r["rtp_parameter_source"] == negotiated),
+            "{key}: {rows:?}"
+        );
+    }
+    assert_eq!(
+        results["frames"]["data"]["rows"][0]["rtp_parameter_record"]["kind"],
+        "negotiated"
+    );
+    assert_eq!(results["queue"]["data"]["rows"], json!([]));
+    // This CLI subprocess opened exactly one session and installed its first track.
+    let descriptions = results["signaling"]["data"]["rows"].as_array().unwrap();
+    let remote = descriptions
+        .iter()
+        .find(|r| r["rtp_negotiation"] == 1)
+        .unwrap();
+    let rows = results["selected"]["data"]["rows"].as_array().unwrap();
+    let full = results["transport"]["data"]["rows"].as_array().unwrap();
+    let selected: Vec<_> = full
+        .iter()
+        .filter(|r| r.get("rtp_binding").is_some())
+        .collect();
+    assert_eq!(json!(selected), json!(rows));
+    assert_eq!(results["selected"]["selection"]["track_key"], 0);
+    assert_eq!(results["selected"]["selection"]["negotiation"], 1);
+    assert_eq!(results["others"]["data"]["rows"], json!([]));
+    assert_eq!(results["missing"]["data"]["rows"], json!([]));
+    let (commit, decisions) = rows.split_first().expect("configuration commit");
+    let track = &commit["rtp_track"];
+    assert_eq!(track["primary"]["payload_type"], 96);
+    assert_eq!(
+        track["primary"]["rtpmap"],
+        json!({"kind":"attribute","index":0})
+    );
+    assert_eq!(track["primary"]["fmtp_index"], 1);
+    assert_eq!(track["codec"]["name"], "H264");
+    assert_eq!(track["clock_rate"], 90_000);
+    assert_eq!(decisions.len(), 2);
+    for decision in decisions {
+        assert_eq!(decision["rtp"]["decision"]["kind"], "admission");
+        assert_eq!(
+            decision["rtp_binding"],
+            json!({
+                "configuration": {"state":"unique","id":commit["transport"]},
+                "remote_sdp": {"state":"unique","id":remote["signaling"]},
+            })
+        );
+    }
+}
+
+#[test]
+fn strict_record_queries_only_require_evidence_projected_on_the_page() {
+    let (url, peer) = rtsp::interleaved_peer(rtsp::AVC, 1, rtsp::gap);
+    let body = plan::from_stdin(
+        &[
+            "capture",
+            &url,
+            "--delivery",
+            "live",
+            "--plan",
+            "-",
+            "--require-complete",
+        ],
+        json!({"version":1,"queries":[
+            {"id":"prefix","command":"query.records","limit":2},
+            {"id":"gap","command":"query.records","record":3},
+            {"id":"projected","command":"query.records","record":3,"select":["frame.type"]},
+            {"id":"after","command":"query.records","cursor":3,"limit":1}
+        ]})
+        .to_string(),
+        5,
+    );
+    peer.join().unwrap();
+    let report: Value = serde_json::from_str(&body).unwrap();
+    let steps = &report["data"]["rows"];
+    assert_eq!(steps[0]["result"]["data"]["next_cursor"], 2);
+    assert_eq!(
+        steps[0]["result"]["coverage"]["rtp_parameter_records"]["incomplete"],
+        0
+    );
+    assert!(
+        steps[2]["result"]["coverage"]
+            .get("rtp_parameter_records")
+            .is_none()
+    );
+    assert_eq!(steps[0]["exit_code"], 0);
+    assert_eq!(steps[2]["exit_code"], 0);
+    assert!(
+        steps[2]["result"]["data"]["rows"][0]
+            .get("rtp_parameter_record")
+            .is_none()
+    );
+    for index in [1, 3] {
+        let step = &steps[index];
+        assert_eq!(step["exit_code"], 5);
+        assert_eq!(step["status"], "partial");
+        let result = &step["result"];
+        assert_eq!(result["coverage"]["complete"], false);
+        assert_eq!(
+            result["coverage"]["rtp_parameter_records"],
+            json!({
+                "scope":"page", "rows":1, "incomplete":1
+            })
+        );
+        assert_eq!(
+            result["diagnostics"][0],
+            json!({
+                "code":"parameter_evidence_incomplete", "scope":"page", "rows":1
+            })
+        );
+        assert_eq!(result["data"]["rows"][0]["record"], 3);
+    }
+}
+
+#[test]
+fn rtsp_capture_plans_keep_exact_source_gaps_across_live_recovery() {
+    let ordered = rtsp_plan(rtsp::AVC, rtsp::gap, None, 1);
+    assert_eq!(
+        ordered["frames"]["data"]["rows"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        ordered["parameters"]["coverage"]["parameters"]["capture_incomplete"],
+        true
+    );
+    assert_eq!(ordered["queue"]["data"]["rows"], json!([]));
+    let live = rtsp_plan(rtsp::AVC, rtsp::gap, Some("live"), 0);
+    let frames = live["frames"]["data"]["rows"].as_array().unwrap();
+    assert_eq!(frames.len(), 5);
+    let coverage = &live["parameters"]["coverage"]["parameters"];
+    assert_eq!(coverage["capture_incomplete"], false);
+    assert_eq!(coverage["first_unobserved_record"], 2);
+    assert_eq!(
+        frames[2]["rtp_parameter_record"]["delivery"]["incomplete"],
+        true
+    );
+    let refresh = &frames[3]["rtp_parameter_record"];
+    assert_eq!(refresh["epoch"], 1);
+    assert_eq!(
+        refresh["parameters"][0]["source"],
+        json!({"kind":"before_gap"})
+    );
+    let packet = live["packets"]["data"]["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["sequence"] == 7)
+        .unwrap();
+    let source =
+        json!({"kind":"packets", "packet_nal":0, "packets":[packet["packet"]], "incomplete":false});
+    assert_eq!(refresh["parameters"][1]["source"], source);
+    for key in ["parameters", "changes"] {
+        let row = live[key]["data"]["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["record"] == 3)
+            .unwrap();
+        assert_eq!(row["rtp_parameter_source"], source);
+    }
+    let queue = live["queue"]["data"]["rows"].as_array().unwrap();
+    assert!(!queue.is_empty());
+    assert!(queue.iter().all(|r| r["queue_role"].is_string()));
 }
 
 fn failed_capture(raw: Vec<u8>) -> Value {
@@ -344,7 +573,7 @@ fn the_last_tag_distinguishes_exact_budget_rejection_and_truncation() {
         assert_eq!(result["summary"]["format"], "Flv");
         assert_eq!(
             result["summary"]["live_source"],
-            json!({"protocol":"httpflv","transport":"http","container":"Flv"})
+            json!({"protocol":"httpflv","transport":"http","delivery":"ordered","container":"Flv"})
         );
         let boundary = &result["capture"]["boundary"];
         let usage = &boundary["usage"];
@@ -455,6 +684,8 @@ fn malformed_capture_settings_are_rejected_before_dialing() {
         vec!["--follow", "--format", "json"],
         vec!["--duration", "0s"],
         vec!["--max-bytes", "0"],
+        vec!["--delivery", "live"],
+        vec!["--delivery", "invalid"],
     ] {
         let mut args = vec![
             "capture",

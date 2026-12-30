@@ -64,20 +64,25 @@ where
 )]
 #[wire_transient(
     attr_value,
-    doc = "Value portion of a recognized built-in value attribute other than rtpmap, fmtp, or crypto."
+    domain = Contextual,
+    doc = "Value interpreted according to the attribute name, such as a packet duration, orientation, or language tag."
 )]
 #[wire_transient(
     colon,
+    domain = Fixed,
     doc = "Colon delimiter separating the attribute name from its value in value attributes."
 )]
 #[wire_transient(
     trailing_whitespace,
+    domain = Reserved,
     doc = "Horizontal padding after a structured attribute value."
 )]
 pub struct SDPTrivialAttribute {
     /// Attribute token preceding any colon, identifying a property or value attribute at session or media level.
+    #[wire(values = SDPAttribute)]
     pub name: String,
     /// Raw attribute value following the colon for unrecognized or extension attributes, absent for property attributes.
+    #[wire(domain = Opaque)]
     pub value: Option<String>,
 }
 
@@ -114,6 +119,111 @@ pub enum SDPAttribute {
     Quality(u64),    // TODO: bound to none zero
     Fmtp(FormatParameters),
     Crypto(SdpCryptoAttribute),
+}
+
+// The attribute enum carries heterogeneous payloads. The code on the wire is
+// the name before the colon, including for the direction-only attributes.
+impl wire_codec::InspectValues for SDPAttribute {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
+
+        macro_rules! attribute {
+            ($name:literal, $summary:literal, $spec:ident, $clause:literal) => {
+                attribute!($name, $summary, $spec, $clause, Assigned)
+            };
+            ($name:literal, $summary:literal, $spec:ident, $clause:literal, $status:ident) => {
+                ValueInfo {
+                    key: ValueKey::Text($name),
+                    label: $name,
+                    summary: Some($summary),
+                    status: ValueStatus::$status,
+                    refs: &[media_standards::$spec.reference(RefRole::ValueTable, Some($clause))],
+                }
+            };
+        }
+
+        static TABLE: ValueTable = ValueTable::new(
+            "sdp.attribute",
+            &[media_standards::RFC8866.reference(RefRole::ValueTable, Some("8.2.4"))],
+            &[
+                attribute!(
+                    "cat",
+                    "Obsolete session category.",
+                    RFC8866,
+                    "6.1",
+                    Deprecated
+                ),
+                attribute!("charset", "Character set of session text.", RFC8866, "6.10"),
+                attribute!("control", "RTSP control URI.", RFC7826, "D.1.1"),
+                attribute!("crypto", "Media security description.", RFC4568, "9.1"),
+                attribute!("fmtp", "Format-specific parameters.", RFC8866, "6.15"),
+                attribute!("framerate", "Maximum frame rate.", RFC8866, "6.13"),
+                attribute!(
+                    "inactive",
+                    "Neither send nor receive media.",
+                    RFC8866,
+                    "6.7"
+                ),
+                attribute!(
+                    "keywds",
+                    "Obsolete session keywords.",
+                    RFC8866,
+                    "6.2",
+                    Deprecated
+                ),
+                attribute!("lang", "Language of the media.", RFC8866, "6.12"),
+                attribute!(
+                    "maxptime",
+                    "Maximum media duration per packet.",
+                    RFC8866,
+                    "6.5"
+                ),
+                attribute!(
+                    "mtag",
+                    "RTSP session description version tag.",
+                    RFC7826,
+                    "D.1.9"
+                ),
+                attribute!("orient", "Orientation for display.", RFC8866, "6.8"),
+                attribute!("ptime", "Media duration per packet.", RFC8866, "6.4"),
+                attribute!("quality", "Suggested encoding quality.", RFC8866, "6.14"),
+                attribute!("range", "RTSP presentation time range.", RFC7826, "D.1.6"),
+                attribute!("recvonly", "Receive media only.", RFC8866, "6.7"),
+                attribute!(
+                    "rtcp-mux",
+                    "Multiplex RTP and RTCP on one port.",
+                    RFC5761,
+                    "5.1.1"
+                ),
+                attribute!(
+                    "rtcp-mux-only",
+                    "Require exclusive RTP and RTCP multiplexing.",
+                    RFC8858,
+                    "3"
+                ),
+                attribute!("rtcp-rsize", "Allow reduced-size RTCP.", RFC5506, "5"),
+                attribute!(
+                    "rtpmap",
+                    "Payload type to encoding mapping.",
+                    RFC8866,
+                    "6.6"
+                ),
+                attribute!("sdplang", "Language of the description.", RFC8866, "6.11"),
+                attribute!("sendonly", "Send media only.", RFC8866, "6.7"),
+                attribute!("sendrecv", "Send and receive media.", RFC8866, "6.7"),
+                attribute!("ssrc", "Source-specific attribute.", RFC5576, "4.1"),
+                attribute!("ssrc-group", "Group of related sources.", RFC5576, "4.2"),
+                attribute!(
+                    "tool",
+                    "Application that created the session.",
+                    RFC8866,
+                    "6.3"
+                ),
+                attribute!("type", "Conference type.", RFC8866, "6.9"),
+            ],
+        );
+        &TABLE
+    };
 }
 
 impl SDPAttribute {

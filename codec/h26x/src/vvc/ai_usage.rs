@@ -87,14 +87,16 @@ impl From<VvcAiUsageContext> for u16 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="ai_usage_restriction",spec=media_standards::H274_V4,syntax="8.38.1",semantics="8.38.2")]
-#[wire_transient(aurr_context_present_flag, doc = "The entry contains a context mask.")]
+#[wire_transient(aurr_context_present_flag, domain = Flag, doc = "The entry contains a context mask.")]
 pub struct VvcAiUsageEntry {
     /// Original application category (Table 35).
     #[wire(values=VvcAiRestriction)]
     pub aurr_restriction: VvcAiRestriction,
     /// Original mask including reserved values. Absent means all contexts.
+    #[wire(domain = Structure)]
     pub aurr_context: Option<VvcAiUsageContext>,
     /// Exclusion of NNPFC, NNPFA, GFV and GEFV processes for this entry.
+    #[wire(domain = Flag)]
     pub aurr_sei_exclusion_flag: bool,
 }
 
@@ -108,15 +110,18 @@ impl VvcAiUsageEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="ai_usage_restrictions_request",spec=media_standards::H274_V4,syntax="8.38.1",semantics="8.38.2")]
-#[wire_transient(aurr_cancel_flag, doc = "Cancel the previous persistent request.")]
+#[wire_transient(aurr_cancel_flag, domain = Flag, doc = "Cancel the previous persistent request.")]
 #[wire_transient(
     aurr_num_restrictions_minus1,
+    domain = Numeric,
     doc = "Number of restriction entries minus one."
 )]
 pub struct VvcAiUsageRestrictionsRequest {
     /// Request persists in output order within this layer.
+    #[wire(domain = Flag)]
     pub aurr_persistence_flag: bool,
     /// Distinct signalled categories, in coded order.
+    #[wire(domain = Structure)]
     pub restrictions: Box<[VvcAiUsageEntry]>,
 }
 

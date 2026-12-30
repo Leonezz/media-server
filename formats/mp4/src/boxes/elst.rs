@@ -15,12 +15,16 @@ use crate::{
 #[wire(name = "elst_entry", spec = media_standards::ISO_14496_12_2026, syntax = "8.6.6.2", semantics = "8.6.6.3")]
 pub struct EditListEntry {
     /// Edit duration in movie timescale ticks (32-bit in version 0, 64-bit in version 1).
+    #[wire(domain = Numeric)]
     pub segment_duration: u64,
     /// Start on the composition timeline in media timescale ticks. A value of -1 marks an empty edit, forbidden in the final entry.
+    #[wire(domain = Numeric)]
     pub media_time: i64,
     /// Integer part of the 16.16 playback rate for this edit segment (1 for normal speed, 0 for a dwell on media_time).
+    #[wire(domain = Numeric)]
     pub media_rate_integer: i16,
     /// Fractional part of the 16.16 playback rate for this edit segment (0 for integer playback speeds).
+    #[wire(domain = Numeric)]
     pub media_rate_fraction: i16,
 }
 
@@ -66,12 +70,15 @@ impl WireInspectWith<u8> for EditListEntry {
 #[wire(name = "elst", spec = media_standards::ISO_14496_12_2026, syntax = "8.6.6.2", semantics = "8.6.6.3", constraint = "8.6.6.1")]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "32-bit count of edit list entries (12 bytes each in version 0, 20 bytes each in version 1)."
 )]
 pub struct EditListBox {
     /// Version 0 uses 32-bit edit duration and media time, version 1 uses 64-bit fields. Flag bit 0 repeats the edit list.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Indexed edit list entries (0..entry_count) mapping media time onto the movie presentation timeline.
+    #[wire(domain = Structure)]
     pub entries: Vec<EditListEntry>,
 }
 

@@ -163,45 +163,59 @@ impl Av2LayerConfigurationRecord {
     header,
     doc = "Global selection map, presence flags, purpose and atlas reference."
 )]
-#[wire_transient(lcr_aggregate_info_present_flag, doc = "Presence of aggregate limits.")]
+#[wire_transient(lcr_aggregate_info_present_flag, domain = Flag, doc = "Presence of aggregate limits.")]
 #[wire_transient(
     lcr_seq_profile_tier_level_info_present_flag,
+    domain = Flag,
     doc = "Presence of one limit record per selected layer."
 )]
 #[wire_transient(
     lcr_global_payload_present_flag,
+    domain = Flag,
     doc = "Presence of one bounded payload per selected layer."
 )]
 #[wire_transient(
     lcr_global_atlas_id_present_flag,
+    domain = Flag,
     doc = "Presence of a global atlas identifier."
 )]
 #[wire_scope(profile, doc = "Two-byte profile, tier and level record.")]
 pub struct Av2GlobalLcr {
     /// Nonzero identifier in the global namespace.
+    #[wire(domain = Identifier)]
     pub lcr_global_config_record_id: u8,
     /// Bit i selects extended layer i.
+    #[wire(domain = Bitmask)]
     pub lcr_xlayer_map: u32,
     /// Signals prediction maps reserved for a future version of the grammar.
+    #[wire(domain = Flag)]
     pub lcr_dependent_xlayers_flag: bool,
     /// Intended application of the whole layered bitstream.
     #[wire(values = Av2LcrPurpose)]
     pub lcr_global_purpose_id: Av2LcrPurpose,
     /// Requires additional constraints on display order hints.
+    #[wire(domain = Flag)]
     pub lcr_doh_constraint_flag: bool,
     /// Requires matching tile row and column boundaries across extended layers.
+    #[wire(domain = Flag)]
     pub lcr_enforce_tile_alignment_flag: bool,
     /// Global atlas identifier, when explicitly present.
+    #[wire(domain = Identifier)]
     pub lcr_global_atlas_id: Option<u8>,
     /// Future-use bits in the absence of a global atlas identifier.
+    #[wire(domain = Reserved)]
     pub lcr_global_reserved_zero_3bits: Option<u8>,
     /// Future-use bits at the end of the global header.
+    #[wire(domain = Reserved)]
     pub lcr_global_reserved_zero_5bits: u8,
     /// Aggregate limits, if signalled.
+    #[wire(domain = Structure)]
     pub lcr_aggregate_info: Option<Av2LcrAggregateInfo>,
     /// Empty or one entry for each set bit in ascending order.
+    #[wire(domain = Structure)]
     pub lcr_seq_profile_tier_level_info: Vec<Av2LcrProfileTierLevel>,
     /// Empty or one payload for each set bit in ascending order.
+    #[wire(domain = Structure)]
     pub lcr_global_payload: Vec<Av2LcrGlobalPayload>,
 }
 
@@ -305,10 +319,12 @@ impl Av2GlobalLcr {
 #[wire(name = "lcr_local_info", spec = media_standards::AV2, syntax = "5.8.2", semantics = "6.8.3")]
 #[wire_transient(
     lcr_profile_tier_level_info_present_flag,
+    domain = Flag,
     doc = "Presence of profile limits."
 )]
 #[wire_transient(
     lcr_local_atlas_id_present_flag,
+    domain = Flag,
     doc = "Presence of a local atlas identifier."
 )]
 pub struct Av2LocalLcr {
@@ -316,18 +332,25 @@ pub struct Av2LocalLcr {
     #[wire(skip)]
     pub xlayer_id: u8,
     /// Associated global LCR, zero when no global association is made.
+    #[wire(domain = Identifier)]
     pub lcr_global_id: u8,
     /// Nonzero identifier in this extended layer.
+    #[wire(domain = Identifier)]
     pub lcr_local_id: u8,
     /// Explicit profile, tier and level limits.
+    #[wire(domain = Structure)]
     pub lcr_seq_profile_tier_level_info: Option<Av2LcrProfileTierLevel>,
     /// Atlas referenced within this extended layer.
+    #[wire(domain = Identifier)]
     pub lcr_local_atlas_id: Option<u8>,
     /// Future-use bits in the absence of a local atlas identifier.
+    #[wire(domain = Reserved)]
     pub lcr_local_reserved_zero_3bits: Option<u8>,
     /// Future-use bits following the atlas selection.
+    #[wire(domain = Reserved)]
     pub lcr_local_reserved_zero_5bits: u8,
     /// Description of this extended layer.
+    #[wire(domain = Structure)]
     pub lcr_xlayer_info: Av2LcrXLayerInfo,
 }
 
@@ -375,6 +398,7 @@ pub struct Av2LcrAggregateInfo {
     #[wire(values = Av2Level)]
     pub lcr_aggregate_level_idx: Av2Level,
     /// Maximum tier, true for High.
+    #[wire(values = crate::codes::Av2Tier)]
     pub lcr_max_tier_flag: bool,
     /// Maximum interoperability point.
     #[wire(values = Av2LcrInterop)]
@@ -409,10 +433,13 @@ pub struct Av2LcrProfileTierLevel {
     #[wire(values = Av2Level)]
     pub lcr_max_level_idx: Av2Level,
     /// Whether the high tier is allowed.
+    #[wire(values = crate::codes::Av2Tier)]
     pub lcr_tier_flag: bool,
     /// Maximum count of distinct embedded layers.
+    #[wire(domain = Numeric)]
     pub lcr_max_mlayer_count: u8,
     /// Reserved for future use.
+    #[wire(domain = Reserved)]
     pub lsptli_reserved_2bits: u8,
 }
 
@@ -446,13 +473,16 @@ impl Av2LcrProfileTierLevel {
 )]
 pub struct Av2LcrGlobalPayload {
     /// Declared length of this extended layer payload, excluding its length prefix.
-    #[wire(syntax = "5.8.1", semantics = "6.8.2")]
+    #[wire(syntax = "5.8.1", semantics = "6.8.2", domain = Numeric)]
     pub lcr_data_size: u32,
     /// Dependencies on lower extended layer IDs, inferred zero if omitted.
+    #[wire(domain = Bitmask)]
     pub lcr_num_dependent_xlayer_map: u32,
     /// Extended layer description within the payload boundary.
+    #[wire(domain = Structure)]
     pub lcr_xlayer_info: Av2LcrXLayerInfo,
     /// Reserved bytes after the aligned description, relative to the OBU payload.
+    #[wire(domain = Reserved)]
     pub lcr_remaining_payload_bit: Range<u32>,
 }
 

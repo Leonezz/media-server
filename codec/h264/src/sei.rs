@@ -8,6 +8,42 @@ use wire_codec::{
 
 use crate::{slice::AvcParameterSets, sps::Sps, vui::hrd_parameters::HrdParameters};
 
+wire_codec::value_table! {
+    PicStruct, "h264.pic_struct", media_standards::H264_V15, "Table D-1",
+    [
+        (Exact(0), Assigned, "Frame", "Display a progressive frame."),
+        (Exact(1), Assigned, "Top field", "Display the top field alone."),
+        (Exact(2), Assigned, "Bottom field", "Display the bottom field alone."),
+        (Exact(3), Assigned, "Top, bottom", "Display the top field followed by the bottom field."),
+        (Exact(4), Assigned, "Bottom, top", "Display the bottom field followed by the top field."),
+        (Exact(5), Assigned, "Top, bottom, top", "Display both fields starting with the top field, then repeat the top field."),
+        (Exact(6), Assigned, "Bottom, top, bottom", "Display both fields starting with the bottom field, then repeat the bottom field."),
+        (Exact(7), Assigned, "Frame doubling", "Display the frame twice."),
+        (Exact(8), Assigned, "Frame tripling", "Display the frame three times."),
+        (Range(9, 15), Reserved, "Reserved", "Reserved display structures."),
+    ]
+}
+
+wire_codec::value_table! {
+    ClockScanType, "h264.ct_type", media_standards::H264_V15, "Table D-2",
+    [
+        (Exact(0), Assigned, "Progressive", "The original picture was scanned progressively."),
+        (Exact(1), Assigned, "Interlaced", "The original picture was scanned as interlaced fields."),
+        (Exact(2), Unspecified, "Unknown", "The scan of the original picture is unknown."),
+        (Exact(3), Reserved, "Reserved", "Reserved source picture scan type."),
+    ]
+}
+
+wire_codec::value_table! {
+    ChangingSliceGroupIdc, "h264.changing_slice_group_idc", media_standards::H264_V15, "D.2.8",
+    [
+        (Exact(0), Assigned, "All macroblocks", "Decode all macroblocks during the changing slice group period for recovery."),
+        (Exact(1), Assigned, "Slice group 0", "Decoding group 0 throughout the changing slice group period suffices for recovery."),
+        (Exact(2), Assigned, "Slice group 1", "Decoding group 1 throughout the changing slice group period suffices for recovery."),
+        (Exact(3), Forbidden, "Forbidden", "The recovery point permits only values 0 through 2."),
+    ]
+}
+
 /// AVC-specific payload syntax. A missing SPS leaves a readable ID and
 /// an opaque tail instead of guessing the HRD widths or schedule count.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,14 +57,17 @@ pub enum Payload {
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
 pub struct BufferingPeriod {
     #[wire(
+        domain = Identifier,
         doc = "Identifies the sequence parameter set (0 to 31) supplying HRD parameters for this buffering period."
     )]
     pub seq_parameter_set_id: u8,
     #[wire(
+        domain = Structure,
         doc = "NAL HRD initial CPB removal delay entry, indexed by delivery schedule (SchedSelIdx)."
     )]
     pub nal_hrd: Option<Vec<InitialDelay>>,
     #[wire(
+        domain = Structure,
         doc = "VCL HRD initial CPB removal delay entry, indexed by delivery schedule (SchedSelIdx)."
     )]
     pub vcl_hrd: Option<Vec<InitialDelay>>,
@@ -38,10 +77,12 @@ pub struct BufferingPeriod {
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
 pub struct InitialDelay {
     #[wire(
+        domain = Numeric,
         doc = "Nonzero delay in 90 kHz ticks between initial CPB arrival and removal of the first access unit, with bit width from the active SPS HRD."
     )]
     pub initial_cpb_removal_delay: u32,
     #[wire(
+        domain = Numeric,
         doc = "Initial CPB delivery time offset in 90 kHz ticks paired with initial_cpb_removal_delay, using the same SPS HRD bit width."
     )]
     pub initial_cpb_removal_delay_offset: u32,
@@ -51,22 +92,27 @@ pub struct InitialDelay {
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
 #[wire_transient(
     clock_timestamp_flag,
+    domain = Flag,
     doc = "Indicates whether timestamp fields follow in this clock_timestamp slot."
 )]
 pub struct PictureTiming {
     #[wire(
+        domain = Numeric,
         doc = "Clock ticks after the preceding buffering-period access unit before removing this access unit from the CPB, with width from the active SPS HRD."
     )]
     pub cpb_removal_delay: Option<u32>,
     #[wire(
+        domain = Numeric,
         doc = "Clock ticks between CPB removal and DPB output of the decoded picture, with width from the active SPS HRD."
     )]
     pub dpb_output_delay: Option<u32>,
     #[wire(
+        values = PicStruct,
         doc = "Display structure (frame, field, or frame doubling/tripling, 0 to 8) that also selects how many clock_timestamp slots follow (1 to 3)."
     )]
     pub pic_struct: Option<u8>,
     #[wire(
+        domain = Structure,
         doc = "Clock timestamp slot indexed by display output order within pic_struct, holding a presence flag and optional timestamp fields."
     )]
     pub clock_timestamp: Vec<Option<ClockTimestamp>>,
@@ -76,16 +122,19 @@ pub struct PictureTiming {
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
 pub struct ClockTimestamp {
     #[wire(
+        values = ClockScanType,
         doc = "Source picture scan type, with 0 for progressive, 1 for interlaced and 2 for unknown."
     )]
     pub ct_type: u8,
     #[wire(
+        domain = Flag,
         doc = "Selects field intervals (1) or frame intervals (0) for num_units_in_tick when computing the clock timestamp."
     )]
     pub nuit_field_based_flag: bool,
-    #[wire(doc = "Clock counting method, frame count and full or partial wall-clock components.")]
+    #[wire(domain = Structure, doc = "Clock counting method, frame count and full or partial wall-clock components.")]
     pub time: ClockTime,
     #[wire(
+        domain = Numeric,
         doc = "Signed clock offset in units of 1/time_scale, coded in time_offset_length bits (24 bits when HRD is absent, omitted when length is zero)."
     )]
     pub time_offset: Option<i32>,
@@ -95,18 +144,22 @@ pub struct ClockTimestamp {
 #[wire(spec = media_standards::H264_V15, syntax = "Annex D.1", semantics = "Annex D.2")]
 pub struct RecoveryPoint {
     #[wire(
+        domain = Numeric,
         doc = "Number of frame_num increments in decoding order after this access unit before decoded output reaches the recovery point."
     )]
     pub recovery_frame_cnt: u16,
     #[wire(
+        domain = Flag,
         doc = "Indicates whether pictures from the recovery point onward match decoding from the start of the sequence bit-for-bit."
     )]
     pub exact_match_flag: bool,
     #[wire(
+        domain = Flag,
         doc = "Indicates a broken link or splice at this access unit where pictures earlier in output order may be undecodable."
     )]
     pub broken_link_flag: bool,
     #[wire(
+        values = ChangingSliceGroupIdc,
         doc = "Indicates slice-group coverage during gradual decoding refresh (0 for full picture, 1 or 2 for restricted slice-group recovery)."
     )]
     pub changing_slice_group_idc: u8,
@@ -634,6 +687,24 @@ mod tests {
             }
         }
         let tree = inspect_payload(&sps, 1, w);
+        assert_eq!(
+            node(&tree, "pic_struct").value_info().unwrap().label,
+            "Frame tripling"
+        );
+        assert_eq!(
+            node(&tree, "clock_timestamp[0].ct_type")
+                .value_info()
+                .unwrap()
+                .label,
+            "Progressive"
+        );
+        assert_eq!(
+            node(&tree, "clock_timestamp[0].counting_type")
+                .value_info()
+                .unwrap()
+                .label,
+            "DropZero"
+        );
         assert_eq!(node(&tree, "hours_value").value, SyntaxValue::UInt(21));
         assert_eq!(
             node(&tree, "clock_timestamp[0].time_offset").value,
@@ -737,6 +808,13 @@ mod tests {
         assert_eq!(
             node(&tree, "changing_slice_group_idc").value,
             SyntaxValue::UInt(2)
+        );
+        assert_eq!(
+            node(&tree, "changing_slice_group_idc")
+                .value_info()
+                .unwrap()
+                .label,
+            "Slice group 1"
         );
     }
 }

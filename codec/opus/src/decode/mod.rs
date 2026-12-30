@@ -1,5 +1,29 @@
 //! RFC 6716 §4, including the corrections in RFC 8251. One decoder per
 //! consecutive run. Packet framing and channel mapping belong to the codec.
+
+// Keep the index and parameter in one place for both entropy decoding and
+// inspection. A change in the order of a decoder array must not relabel a code.
+macro_rules! decoder_table {
+    (@label $value:expr) => { stringify!($value) };
+    (@label $value:expr, $label:literal) => { $label };
+    ($kind:ident, $id:literal, $clause:literal, $values:ident: $ty:ty,
+        [$(($index:literal, $value:expr, $summary:literal $(, $label:literal)?)),+ $(,)?]) => {
+        const $values: $ty = [$($value),+];
+        const _: () = {
+            let indices = [$($index),+];
+            let mut i = 0;
+            while i < indices.len() {
+                assert!(indices[i] == i);
+                i += 1;
+            }
+        };
+        wire_codec::value_table! {
+            pub(super) $kind, $id, media_standards::RFC6716, $clause,
+            [$( (Exact($index), Assigned, decoder_table!(@label $value $(, $label)?), $summary) ),+]
+        }
+    };
+}
+
 mod celt;
 mod frame;
 mod range;

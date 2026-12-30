@@ -6,6 +6,56 @@ use wire_codec::{BitCursor, FieldSpec};
 use super::{SliceHeader, invalid, se, ue};
 use crate::{errors::H264CodecResult, sps::Sps};
 
+// The retained RefModification and Mmco values include operands and omit
+// terminators. Use the wire operation codes for both dispatch and inspection.
+mod modification {
+    pub const SUBTRACT: u64 = 0;
+    pub const ADD: u64 = 1;
+    pub const LONG_TERM: u64 = 2;
+    pub const END: u64 = 3;
+}
+
+wire_codec::value_table! {
+    pub(super) ModificationIdc, "h264.modification_of_pic_nums_idc", media_standards::H264_V15, "Table 7-7",
+    [
+        (Exact(modification::SUBTRACT), Assigned, "Subtract", "Subtract the signalled difference from the predicted short-term picture number."),
+        (Exact(modification::ADD), Assigned, "Add", "Add the signalled difference to the predicted short-term picture number."),
+        (Exact(modification::LONG_TERM), Assigned, "Long-term picture", "Select the reference by its long-term picture number."),
+        (Exact(modification::END), Assigned, "End", "End this reference list modification loop."),
+    ]
+}
+
+wire_codec::value_table! {
+    pub(super) MarkingMode, "h264.adaptive_ref_pic_marking_mode_flag", media_standards::H264_V15, "Table 7-8",
+    [
+        (Exact(0), Assigned, "Sliding window", "Retire short-term reference pictures in first-in, first-out order."),
+        (Exact(1), Assigned, "Adaptive", "Apply the following memory management control operations."),
+    ]
+}
+
+mod mmco {
+    pub const END: u64 = 0;
+    pub const FORGET_SHORT: u64 = 1;
+    pub const FORGET_LONG: u64 = 2;
+    pub const ASSIGN_LONG: u64 = 3;
+    pub const SET_MAX_LONG: u64 = 4;
+    pub const RESET: u64 = 5;
+    pub const MARK_LONG: u64 = 6;
+}
+
+wire_codec::value_table! {
+    pub(super) ControlOperation, "h264.memory_management_control_operation", media_standards::H264_V15, "Table 7-9",
+    [
+        (Exact(mmco::END), Assigned, "End", "End the reference marking operation loop."),
+        (Exact(mmco::FORGET_SHORT), Assigned, "Forget short-term", "Mark the selected short-term picture as unused for reference."),
+        (Exact(mmco::FORGET_LONG), Assigned, "Forget long-term", "Mark the selected long-term picture as unused for reference."),
+        (Exact(mmco::ASSIGN_LONG), Assigned, "Assign long-term index", "Convert a short-term reference into a long-term reference at the specified index."),
+        (Exact(mmco::SET_MAX_LONG), Assigned, "Set maximum index", "Set the maximum long-term frame index and retire references above it."),
+        (Exact(mmco::RESET), Assigned, "Reset", "Retire all reference pictures and disable long-term frame indices."),
+        (Exact(mmco::MARK_LONG), Assigned, "Mark current long-term", "Assign a long-term frame index to the current picture."),
+    ]
+}
+
 /// One luma or chroma prediction entry from H.264 §7.4.3.2.
 /// Absence in the weight table means the inferred unit weight and zero offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,14 +187,14 @@ impl SliceHeader {
             }
             for i in 0..=count {
                 let change = c.scope_indexed(entry, i.into(), |c| -> H264CodecResult<_> {
-                    let op = ue(c, f.modification_of_pic_nums_idc, 3)?;
-                    if op == 3 {
+                    let op = ue(c, f.modification_of_pic_nums_idc, modification::END)?;
+                    if op == modification::END {
                         return Ok(None);
                     }
                     if i == count {
                         return Err(invalid("too many reference list modifications"));
                     }
-                    Ok(Some(if op == 2 {
+                    Ok(Some(if op == modification::LONG_TERM {
                         RefModification::LongTerm(index(
                             c,
                             f.long_term_pic_num,
@@ -152,7 +202,7 @@ impl SliceHeader {
                         )?)
                     } else {
                         let diff = index(c, f.abs_diff_pic_num_minus1, limits.max_pic_num)? + 1;
-                        if op == 0 {
+                        if op == modification::SUBTRACT {
                             RefModification::Subtract(diff)
                         } else {
                             RefModification::Add(diff)
@@ -244,16 +294,18 @@ impl SliceHeader {
         // Bound malformed unterminated operation lists independently of NAL size.
         for i in 0..64 {
             let operation = c.scope_indexed(f.operation, i, |c| -> H264CodecResult<_> {
-                let op = ue(c, f.memory_management_control_operation, 6)?;
+                let op = ue(c, f.memory_management_control_operation, mmco::MARK_LONG)?;
                 Ok(Some(match op {
-                    0 => return Ok(None),
+                    mmco::END => return Ok(None),
                     // Unlike a list modification, an MMCO must point to a
                     // preceding short-term PicNum strictly within one wrap.
-                    1 => Mmco::ForgetShort(
+                    mmco::FORGET_SHORT => Mmco::ForgetShort(
                         index(c, f.difference_of_pic_nums_minus1, limits.max_pic_num - 1)? + 1,
                     ),
-                    2 => Mmco::ForgetLong(index(c, f.long_term_pic_num, limits.long_term_pics)?),
-                    3 => Mmco::AssignLong {
+                    mmco::FORGET_LONG => {
+                        Mmco::ForgetLong(index(c, f.long_term_pic_num, limits.long_term_pics)?)
+                    }
+                    mmco::ASSIGN_LONG => Mmco::AssignLong {
                         difference: index(
                             c,
                             f.difference_of_pic_nums_minus1,
@@ -261,12 +313,12 @@ impl SliceHeader {
                         )? + 1,
                         index: index(c, f.long_term_frame_idx, limits.long_term_frames)?,
                     },
-                    4 => Mmco::SetMaxLongPlusOne(ue(
+                    mmco::SET_MAX_LONG => Mmco::SetMaxLongPlusOne(ue(
                         c,
                         f.max_long_term_frame_idx_plus1,
                         limits.long_term_frames,
                     )?),
-                    5 => Mmco::Reset,
+                    mmco::RESET => Mmco::Reset,
                     _ => Mmco::MarkLong(index(c, f.long_term_frame_idx, limits.long_term_frames)?),
                 }))
             })?;

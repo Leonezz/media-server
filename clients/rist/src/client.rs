@@ -18,8 +18,8 @@ use mpegts_adapter::{MpegTsDemuxConfig, MpegTsMuxPlan, MpegTsMuxer, MpegTsStream
 use mpegts_client::DatagramTsDelivery;
 use rist_formats::GrePacket;
 use rist_proto::{
-    RistAction, RistProfile, RistProtoError, RistRole, RistSessionConfig, RistSessionEngine,
-    RistTargetUrl, SimpleRtcpRoutes, SimpleSenderReport, rtp_timestamp_90khz,
+    MainFirstPacket, RistAction, RistProfile, RistProtoError, RistRole, RistSessionConfig,
+    RistSessionEngine, RistTargetUrl, SimpleRtcpRoutes, SimpleSenderReport, rtp_timestamp_90khz,
     valid_initial_rtp_media,
 };
 use rtp_formats::{
@@ -272,23 +272,7 @@ fn build_hello_rr(sender_ssrc: u32) -> RistClientResult<Bytes> {
 
 fn is_valid_rist_handshake(profile: RistProfile, bytes: Bytes) -> bool {
     match profile {
-        RistProfile::Main => {
-            let Ok(gre) = GrePacket::decode_exact(bytes) else {
-                return false;
-            };
-            if gre.is_keepalive() {
-                return true;
-            }
-            let Some((_src, _dst, inner)) = gre.split_reduced_overhead() else {
-                return false;
-            };
-            if inner.len() >= 2 && matches!(inner[1], 200..=207) {
-                RtcpCompoundPacket::decode_exact_with_mode(inner, RtcpValidationMode::Compound)
-                    .is_ok()
-            } else {
-                valid_initial_rtp_media(&inner)
-            }
-        }
+        RistProfile::Main => MainFirstPacket::classify(bytes).is_some(),
         RistProfile::Simple => {
             RtcpCompoundPacket::decode_exact_with_mode(bytes, RtcpValidationMode::Compound).is_ok()
         }
@@ -479,7 +463,7 @@ impl<T: WireTap> RistClient<T> {
     ) -> RistClientResult<RistPullReport> {
         let session = self.config.session.clone();
         self.config.validate_timeouts()?;
-        let mut tap_seq = TapSequencer::new();
+        let mut tap_seq = TapSequencer::for_tap(&self.tap);
         let (sockets, mut engine) = session
             .setup(&mut control_rx, async {
                 tokio::time::timeout(self.config.connect_timeout, async {
@@ -830,7 +814,7 @@ impl<T: WireTap> RistPushSession<T> {
         config: RistClientConfig,
         mut tap: T,
     ) -> RistClientResult<Self> {
-        let mut tap_seq = TapSequencer::new();
+        let mut tap_seq = TapSequencer::for_tap(&tap);
         let mut sockets = RistSockets::bind(&target, Transfer::Push).await?;
         let peer_rtp = sockets.push_peer(&mut tap, &mut tap_seq).await?;
         let RistSockets {
@@ -1286,6 +1270,17 @@ mod tests {
         let dest = main.rtp_or_gre.local_addr().unwrap();
         let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         attacker.send_to(b"garbage-packet", dest).await.unwrap();
+        // Neither unsupported control packets nor an incompatible RV
+        // carrying a valid legacy Keep-Alive may select a listener peer.
+        for datagram in [
+            &[0, 0x28, 0x88, 0xb5, 2, 0, 0, 0, 0, 0, 0x25, 0x20][..],
+            &[0, 0x10, 0xcc, 0xe0, 0, 0, 0x80, 1, 1, 2, 3, 4],
+            &[
+                0, 0x10, 0xcc, 0xe0, 0, 1, 0x80, 0, 2, 0, 0, 0, 0, 0, 0x25, 0x20,
+            ],
+        ] {
+            attacker.send_to(datagram, dest).await.unwrap();
+        }
         let real_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let real_addr = real_peer.local_addr().unwrap();
         let mut ka_buf = BytesMut::new();

@@ -2,16 +2,17 @@
 //! storage. Inferring a fraction also needs the active SPS geometry.
 
 use super::{MAX_SUBLAYERS, MAX_SUBPICTURES, buffer_bytes};
-use wire_codec::{BitCursor, InspectLabel, WireCodecError, WireCodecResult, WireSchema};
+use wire_codec::{
+    BitCursor, InspectLabel, InspectValues, WireCodecError, WireCodecResult, WireSchema,
+};
 
 macro_rules! levels {
-    ($($name:ident = $id:tt => $label:literal;)+) => {
+    ($($name:ident = $id:literal;)+) => {
         /// Levels specified in H.266 Table A.2, including unbounded level 15.5.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, InspectLabel)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         #[repr(u8)]
-        #[inspect(table = "vvc.level_idc", spec = media_standards::H266_V4, clause = "Table A.2")]
         pub enum VvcLevelIdc {
-            $(#[inspect(value = $id, label = $label)] $name = $id,)+
+            $($name = $id,)+
         }
 
         impl TryFrom<u8> for VvcLevelIdc {
@@ -34,21 +35,38 @@ macro_rules! levels {
 }
 
 levels! {
-    L1 = 16 => "1.0";
-    L2 = 32 => "2.0";
-    L2_1 = 35 => "2.1";
-    L3 = 48 => "3.0";
-    L3_1 = 51 => "3.1";
-    L4 = 64 => "4.0";
-    L4_1 = 67 => "4.1";
-    L5 = 80 => "5.0";
-    L5_1 = 83 => "5.1";
-    L5_2 = 86 => "5.2";
-    L6 = 96 => "6.0";
-    L6_1 = 99 => "6.1";
-    L6_2 = 102 => "6.2";
-    L6_3 = 105 => "6.3";
-    L15_5 = 255 => "15.5";
+    L1 = 16;
+    L2 = 32;
+    L2_1 = 35;
+    L3 = 48;
+    L3_1 = 51;
+    L4 = 64;
+    L4_1 = 67;
+    L5 = 80;
+    L5_1 = 83;
+    L5_2 = 86;
+    L6 = 96;
+    L6_1 = 99;
+    L6_2 = 102;
+    L6_3 = 105;
+    L15_5 = 255;
+}
+
+// Use the same Annex A code space for SLI, PTL and transport
+// descriptors. SLI additionally requires an assigned code.
+impl InspectValues for VvcLevelIdc {
+    const TABLE: &'static wire_codec::ValueTable = media_standards::VvcLevelIdc::TABLE;
+}
+
+impl InspectLabel for VvcLevelIdc {
+    fn value_info(&self) -> Option<&'static wire_codec::ValueInfo> {
+        Self::TABLE.lookup(u64::from(u8::from(*self)))
+    }
+
+    fn inspect_label(&self) -> Option<std::borrow::Cow<'static, str>> {
+        self.value_info()
+            .map(|entry| std::borrow::Cow::Borrowed(entry.label))
+    }
 }
 
 /// One reference level for one sublayer representation.
@@ -57,11 +75,13 @@ levels! {
 #[wire_scope(subpicture, doc = "One subpicture sequence in index order.")]
 pub struct VvcSubpictureLevel {
     /// Fraction associated with single-subpicture layers.
+    #[wire(domain = Numeric)]
     pub sli_non_subpic_layers_fraction: u8,
     /// Reference level of the extracted subpicture sequence.
     #[wire(values = VvcLevelIdc)]
     pub sli_ref_level_idc: VvcLevelIdc,
     /// Explicit fractions minus one. Empty when inferred from the SPS.
+    #[wire(domain = Numeric)]
     pub sli_ref_level_fraction_minus1: Vec<u8>,
 }
 
@@ -121,27 +141,33 @@ impl VvcSubpictureLevel {
 #[wire(name = "subpic_level_info", spec = media_standards::H266_V4, syntax = "Annex D.7.1", semantics = "Annex D.7.2")]
 #[wire_transient(
     sli_num_ref_levels_minus1,
+    domain = Numeric,
     doc = "Number of levels in each row minus one."
 )]
 #[wire_transient(
     sli_explicit_fraction_present_flag,
+    domain = Flag,
     doc = "Per-subpicture fractions are signalled."
 )]
 #[wire_transient(
     sli_num_subpics_minus1,
+    domain = Numeric,
     doc = "Number of explicit fractions per level minus one."
 )]
-#[wire_transient(sli_alignment_zero_bit, doc = "Zero padding before the first level.")]
+#[wire_transient(sli_alignment_zero_bit, domain = Reserved, doc = "Zero padding before the first level.")]
 #[wire_scope(alignment, doc = "One zero alignment bit.")]
 pub struct VvcSubpictureLevelInfo {
     /// The hypothetical stream scheduler operates in constant bit rate mode.
+    #[wire(domain = Flag)]
     pub sli_cbr_constraint_flag: bool,
     /// Highest temporal sublayer represented.
+    #[wire(domain = Numeric)]
     pub sli_max_sublayers_minus1: u8,
     /// All sublayer rows are signalled, including when there is only one.
+    #[wire(domain = Flag)]
     pub sli_sublayer_info_present_flag: bool,
     /// Signalled rows in temporal order, each starting with the general level.
-    #[wire(rename = "sublayer")]
+    #[wire(domain = Structure, rename = "sublayer")]
     pub sublayers: Vec<Vec<VvcSubpictureLevel>>,
 }
 

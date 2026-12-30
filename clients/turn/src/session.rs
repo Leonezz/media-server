@@ -630,7 +630,7 @@ impl<T: WireTap> TurnClientSession<T> {
         };
 
         let mut engine = TurnClientEngine::new(config, reliable);
-        let seq = TapSequencer::new();
+        let seq = TapSequencer::for_tap(&tap);
 
         let initial_pkt = engine
             .start_allocate(Instant::now())

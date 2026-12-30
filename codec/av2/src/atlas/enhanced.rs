@@ -17,36 +17,42 @@ const MAX_ATLAS_ROWS: u32 = 64;
 #[wire(name = "ats_enhanced_atlas_info", spec = media_standards::AV2, syntax = "5.9.2", semantics = "6.9.3")]
 #[wire_transient(
     ats_num_region_columns_minus_1,
+    domain = Numeric,
     syntax = "5.9.2.1",
     semantics = "6.9.3.1",
     doc = "Column count minus one, represented by the grid shape."
 )]
 #[wire_transient(
     ats_num_region_rows_minus_1,
+    domain = Numeric,
     syntax = "5.9.2.1",
     semantics = "6.9.3.1",
     doc = "Row count minus one, represented by the grid shape."
 )]
 #[wire_transient(
     ats_uniform_spacing_flag,
+    domain = Flag,
     syntax = "5.9.2.1",
     semantics = "6.9.3.1",
     doc = "One cell size applies to all regions."
 )]
 #[wire_computed(
     num_regions_in_atlas,
+    domain = Numeric,
     syntax = "5.9.2.1",
     semantics = "6.9.3.1",
     doc = "Product of the column and row counts."
 )]
 #[wire_transient(
     ats_single_region_per_atlas_segment_flag,
+    domain = Flag,
     syntax = "5.9.2.2",
     semantics = "6.9.3.2",
     doc = "Each grid cell constitutes one segment."
 )]
 #[wire_transient(
     ats_num_atlas_segments_minus_1,
+    domain = Numeric,
     syntax = "5.9.2.2",
     semantics = "6.9.6",
     doc = "Number of explicitly mapped segments minus one."
@@ -59,10 +65,11 @@ const MAX_ATLAS_ROWS: u32 = 64;
 )]
 pub struct Av2EnhancedAtlas {
     /// Geometry of the rectangular grid of regions.
-    #[wire(rename = "ats_region_info", syntax = "5.9.2.1", semantics = "6.9.3.1")]
+    #[wire(rename = "ats_region_info", syntax = "5.9.2.1", semantics = "6.9.3.1", domain = Structure)]
     pub grid: Av2AtlasGrid,
     /// Explicit region groups, absent for the implicit one-region-per-segment mapping.
     #[wire(
+        domain = Structure,
         rename = "ats_region_to_segment_mapping",
         syntax = "5.9.2.2",
         semantics = "6.9.3.2"
@@ -87,8 +94,10 @@ pub enum Av2AtlasGrid {
 #[wire(name = "av2_uniform_atlas_cell", spec = media_standards::AV2, syntax = "5.9.2.1", semantics = "6.9.3.1")]
 pub struct Av2AtlasCell {
     /// Width of each region minus one.
+    #[wire(domain = Numeric)]
     pub ats_region_width_minus_1: u32,
     /// Height of each region minus one.
+    #[wire(domain = Numeric)]
     pub ats_region_height_minus_1: u32,
 }
 
@@ -99,8 +108,10 @@ pub struct Av2AtlasCell {
 #[wire_scope(row, doc = "One row in top-to-bottom order.")]
 pub struct Av2ExplicitAtlasGrid {
     /// Width of each column minus one.
+    #[wire(domain = Numeric)]
     pub ats_column_width_minus_1: Vec<u32>,
     /// Height of each row minus one.
+    #[wire(domain = Numeric)]
     pub ats_row_height_minus_1: Vec<u32>,
 }
 
@@ -109,12 +120,16 @@ pub struct Av2ExplicitAtlasGrid {
 #[wire(name = "av2_atlas_region_group", spec = media_standards::AV2, syntax = "5.9.2.2", semantics = "6.9.3.2")]
 pub struct Av2AtlasRegionGroup {
     /// Column of the top-left region.
+    #[wire(domain = Numeric)]
     pub ats_top_left_region_column: u8,
     /// Row of the top-left region.
+    #[wire(domain = Numeric)]
     pub ats_top_left_region_row: u8,
     /// Column offset from the top-left to the bottom-right region.
+    #[wire(domain = Numeric)]
     pub ats_bottom_right_region_column_off: u8,
     /// Row offset from the top-left to the bottom-right region.
+    #[wire(domain = Numeric)]
     pub ats_bottom_right_region_row_off: u8,
 }
 

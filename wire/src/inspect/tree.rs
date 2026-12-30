@@ -153,12 +153,24 @@ impl SyntaxNode {
 
     /// Opaque content can be stored, transient or declared with `wire_opaque`.
     /// An incomplete read can mark a diagnostic span without owning its bytes.
+    /// This describes the declaring layer. Use [`SyntaxTree::coverage_map`]
+    /// to account for syntax mounted later in the same physical byte domain.
     #[inline]
     pub const fn is_opaque(&self) -> bool {
         self.span.effective_bits > 0
             && !matches!(self.value, SyntaxValue::Incomplete)
             && (matches!(self.role(), FieldRole::Opaque)
                 || matches!(self.desc.semantics.domain, Some(crate::ValueDomain::Opaque)))
+    }
+
+    /// Only a successful read with well-formed, nonempty bit coordinates
+    /// can establish ownership of a region in the enclosing byte domain.
+    fn owns_span(&self) -> bool {
+        self.status == NodeStatus::Ok
+            && !matches!(self.value, SyntaxValue::Incomplete)
+            && self.span.start < self.span.end
+            && self.span.start.bit < 8
+            && self.span.end.bit < 8
     }
 
     #[inline]
@@ -266,6 +278,20 @@ impl Coverage {
     }
 }
 
+/// Coverage at one revision of a tree, including the opaque nodes that still
+/// lack a complete physical interpretation. Recompute after a graft or fold.
+#[derive(Debug, Default)]
+pub struct CoverageMap {
+    pub summary: Coverage,
+    opaque: Vec<bool>,
+}
+
+impl CoverageMap {
+    pub fn is_opaque(&self, id: NodeId) -> bool {
+        self.opaque.get(id.index()).copied().unwrap_or(false)
+    }
+}
+
 /// Progress measured by the cursor that actually attempted a length-prefixed payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PayloadProgress {
@@ -368,14 +394,56 @@ impl SyntaxTree {
 
     /// Summarize pagination, uninterpreted data, budget state and root decode status.
     pub fn coverage(&self) -> Coverage {
+        self.coverage_map().summary
+    }
+
+    /// A raw field can carry one or more independently inspected records.
+    /// Only successful direct children tiling its entire physical span resolve
+    /// the outer range. Descendant gaps in interpretation are counted at their
+    /// own nodes. Decoded attachments use other coordinates and cannot do this.
+    pub fn coverage_map(&self) -> CoverageMap {
         let omitted = self.omitted_ranges();
-        Coverage {
+        let mut opaque: Vec<_> = self.nodes.iter().map(SyntaxNode::is_opaque).collect();
+        let mut children = Vec::new();
+        for child in &self.nodes {
+            if let Some(parent) = child.parent
+                && opaque.get(parent.index()) == Some(&true)
+                && child.span.start != child.span.end
+            {
+                if !child.owns_span() {
+                    // A failed child invalidates the tiling even if another
+                    // child covers its diagnostic span.
+                    children.push((parent, 0..0));
+                } else {
+                    let order = self.nodes[parent.index()].span.bit_order;
+                    children.extend(child.span.ranges_in(order).map(|part| (parent, part)));
+                }
+            }
+        }
+        // Lazy grafts need not arrive in wire order. Summing lengths would
+        // let an overlap conceal a gap of the same size.
+        children.sort_unstable_by_key(|(parent, part)| (*parent, part.start));
+        for group in children.chunk_by(|a, b| a.0 == b.0) {
+            let id = group[0].0.index();
+            let parent = &self.nodes[id];
+            let mut next = parent.span.start.to_wire_bits();
+            let complete = group.iter().all(|(_, part)| {
+                let contiguous = part.start == next && part.end > next;
+                next = part.end;
+                contiguous
+            });
+            if parent.owns_span() && complete && next == parent.span.end.to_wire_bits() {
+                opaque[id] = false;
+            }
+        }
+        let summary = Coverage {
             omitted_entries: omitted.iter().map(|n| omitted_len(n)).sum(),
             omitted_ranges: omitted.len(),
-            opaque_ranges: self.nodes.iter().filter(|n| n.is_opaque()).count(),
+            opaque_ranges: opaque.iter().filter(|&&unresolved| unresolved).count(),
             budget_exhausted: self.output_budget_exhausted,
             root_ok: self.root().is_some_and(|r| r.status == NodeStatus::Ok),
-        }
+        };
+        CoverageMap { summary, opaque }
     }
 
     pub(crate) fn has_budget_diagnostic(&self) -> bool {
@@ -392,16 +460,32 @@ impl SyntaxTree {
     /// True for folded ranges, uninterpreted syntax or a limited inspection.
     #[inline]
     pub fn is_partial(&self) -> bool {
-        self.output_budget_exhausted
-            || self.nodes.iter().any(SyntaxNode::is_opaque)
-            || self.has_omitted_ranges()
+        self.output_budget_exhausted || self.coverage().is_partial()
     }
 
-    /// Reverse hit-test: locate the deepest leaf node (or `0x03` escape byte) owning `pos`.
+    /// Locate a bit using reader-relative indices. Use [Self::node_at_bit_in]
+    /// to query a physical bit across readers with different bit orders.
     pub fn node_at_bit(&self, pos: BitPos) -> BitHit {
+        self.bit_hit(pos, None)
+    }
+
+    /// Locate one physical bit. For example, bit 0 in Msb0 is bit 7 in Lsb0.
+    pub fn node_at_bit_in(&self, pos: BitPos, order: BitOrder) -> BitHit {
+        self.bit_hit(pos, Some(order))
+    }
+
+    fn bit_hit(&self, pos: BitPos, order: Option<BitOrder>) -> BitHit {
+        if pos.bit >= 8 {
+            return BitHit::None;
+        }
         let mut deepest: Option<&SyntaxNode> = None;
         for node in &self.nodes {
-            if node.span.contains_bit(pos) {
+            let local = if order.is_some_and(|order| order != node.span.bit_order) {
+                BitPos::new(pos.byte, 7 - pos.bit)
+            } else {
+                pos
+            };
+            if node.span.contains_bit(local) {
                 match deepest {
                     None => deepest = Some(node),
                     Some(prev) if node.depth >= prev.depth => deepest = Some(node),
@@ -654,6 +738,7 @@ impl SyntaxTree {
 
 impl fmt::Display for SyntaxTree {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let coverage = self.coverage_map();
         for id in self.preorder_ids() {
             let Some(node) = self.get(id) else {
                 continue;
@@ -687,7 +772,7 @@ impl fmt::Display for SyntaxTree {
             if node.desc.role == FieldRole::Transient {
                 f.write_str(" [transient]")?;
             }
-            if node.is_opaque() {
+            if coverage.is_opaque(id) {
                 f.write_str(" [opaque]")?;
             }
             if node.status != NodeStatus::Ok {

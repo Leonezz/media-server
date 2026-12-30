@@ -1,6 +1,8 @@
-//! @see: RFC 7826 Table 7
+//! RTSP 1.0 methods (RFC 2326 §10) and RTSP 2.0 methods (RFC 7826 Table 7).
 
 use std::{fmt, str::FromStr};
+
+use wire_codec::{InspectValues, RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
 
 use crate::errors::RtspMessageError;
 
@@ -35,7 +37,7 @@ pub const RTSP_METHODS: [&str; 12] = [
     method_names::RECORD,
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, wire_codec::InspectLabel)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RtspMethod {
     Describe,
     GetParameter,
@@ -50,6 +52,58 @@ pub enum RtspMethod {
     Announce,
     Record,
 }
+
+// Method assignments are selected from the version at the end of the line.
+impl wire_codec::InspectLabel for RtspMethod {}
+
+const fn method(name: &'static str, summary: &'static str) -> ValueInfo {
+    ValueInfo {
+        key: ValueKey::Text(name),
+        label: name,
+        summary: Some(summary),
+        status: ValueStatus::Assigned,
+        refs: &[],
+    }
+}
+
+macro_rules! method_table {
+    ($table:ident, $name:literal, $spec:ident, $clause:literal, $($extra:ident => $summary:literal,)+) => {
+        pub(crate) struct $table;
+
+        impl InspectValues for $table {
+            const TABLE: &'static ValueTable = {
+                use method_names::*;
+                static TABLE: ValueTable = ValueTable::new(
+                    $name,
+                    &[media_standards::$spec.reference(RefRole::ValueTable, Some($clause))],
+                    &ValueTable::sorted([
+                        method(DESCRIBE, "Retrieve a media description."),
+                        method(GET_PARAMETER, "Read presentation or stream parameters."),
+                        method(OPTIONS, "Query supported options and methods."),
+                        method(PAUSE, "Suspend stream delivery."),
+                        method(PLAY, "Start or resume stream delivery."),
+                        method(REDIRECT, "Request that the client use another server."),
+                        method(SETUP, "Establish transport parameters for a stream."),
+                        method(SET_PARAMETER, "Set presentation or stream parameters."),
+                        method(TEARDOWN, "Stop delivery and release session resources."),
+                        $(method($extra, $summary),)+
+                    ]),
+                );
+                &TABLE
+            };
+        }
+    };
+}
+
+method_table!(
+    MethodV1, "rtsp.method.v1", RFC2326, "10",
+    ANNOUNCE => "Publish a session description in RTSP 1.0.",
+    RECORD => "Start recording in RTSP 1.0.",
+);
+method_table!(
+    MethodV2, "rtsp.method.v2", RFC7826, "Table 7",
+    PLAY_NOTIFY => "Notify the client of a playback event in RTSP 2.0.",
+);
 
 impl From<&RtspMethod> for &'static str {
     fn from(value: &RtspMethod) -> Self {

@@ -27,14 +27,28 @@ pub const TRICKLE_ICE_SDPFRAG_MIME: &str = MIME_APPLICATION_TRICKLE_ICE_SDPFRAG;
 )]
 pub struct IceRestartAttributes {
     /// ICE extension tags advertised by the sender, in their original order.
-    #[wire(reference(spec = media_standards::RFC8839, role = syntax, clause = "5.6"))]
+    #[wire(domain = Structure, reference(spec = media_standards::RFC8839, role = syntax, clause = "5.6"))]
     pub ice_options: Option<IceOptions>,
-    /// Presence of the session-level ICE Lite property.
-    #[wire(reference(spec = media_standards::RFC8839, role = syntax, clause = "5.3"))]
+    /// The session-level ice-lite property signals a Lite agent when present.
+    #[wire(domain = Flag, reference(spec = media_standards::RFC8839, role = syntax, clause = "5.3"))]
     pub ice_lite: bool,
     /// Explicitly advertised connectivity-check interval.
-    #[wire(reference(spec = media_standards::RFC8839, role = syntax, clause = "5.5"))]
+    #[wire(domain = Structure, reference(spec = media_standards::RFC8839, role = syntax, clause = "5.5"))]
     pub ice_pacing: Option<IcePacing>,
+}
+
+wire_codec::value_table! {
+    IceAttribute, "ice.sdpfrag.attribute", media_standards::RFC8840, "9.2",
+    [
+        (Text("candidate"), Assigned, "candidate", "Additional transport candidate."),
+        (Text("end-of-candidates"), Assigned, "end-of-candidates", "Marks completion of candidate gathering."),
+        (Text("ice-lite"), Assigned, "ice-lite", "Identifies an ICE Lite agent."),
+        (Text("ice-options"), Assigned, "ice-options", "ICE extension tags."),
+        (Text("ice-pacing"), Assigned, "ice-pacing", "Minimum connectivity check interval."),
+        (Text("ice-pwd"), Assigned, "ice-pwd", "ICE generation password."),
+        (Text("ice-ufrag"), Assigned, "ice-ufrag", "ICE generation username fragment."),
+        (Text("mid"), Assigned, "mid", "Media section identification tag."),
+    ]
 }
 
 /// One BUNDLE transport as used by WHIP and WHEP. RFC 8840 also defines
@@ -52,6 +66,7 @@ pub struct IceRestartAttributes {
 )]
 #[wire_transient(
     whitespace,
+    domain = Reserved,
     doc = "Leading or trailing linear whitespace surrounding a line or attribute value."
 )]
 #[wire_opaque(
@@ -64,11 +79,13 @@ pub struct IceRestartAttributes {
 )]
 #[wire_transient(
     attr_prefix,
-    doc = "Attribute line prefix introducing an SDP attribute."
+    domain = Fixed,
+    doc = "Literal a= introducing an SDP attribute."
 )]
-#[wire_transient(attr_name, doc = "Name token of a colon-delimited SDP attribute.")]
+#[wire_transient(attr_name, values = IceAttribute, doc = "Name token of a colon-delimited SDP attribute.")]
 #[wire_transient(
     attr_sep,
+    domain = Fixed,
     doc = "Colon delimiter separating an attribute name from its value."
 )]
 #[wire_scope(
@@ -77,7 +94,8 @@ pub struct IceRestartAttributes {
 )]
 #[wire_transient(
     end_of_candidates,
-    doc = "Attribute signaling that ICE candidate gathering has completed."
+    domain = Flag,
+    doc = "Presence of end-of-candidates signals that candidate gathering has completed."
 )]
 #[wire_opaque(
     unknown_attr,
@@ -91,6 +109,7 @@ pub struct TrickleIceSdpFrag {
     #[wire(skip)]
     pub credentials: ScopedIceCredentials,
     /// Media identification token associating fragment candidates with an offer or answer media section.
+    #[wire(domain = Identifier)]
     pub mid: Option<String>,
     #[wire(skip)]
     pub candidates: Vec<Candidate>,

@@ -77,6 +77,7 @@ mod tests {
         assert_eq!(ETSI_TS_102_366_V141.kind, DocumentKind::Specification);
         for (old, current) in [
             (&VP_ISOBMFF_1_0, &VP_ISOBMFF_1_1),
+            (&AV1_ISOBMFF, &AV1_ISOBMFF_V1_3),
             (&ISO_14496_12_2022, &ISO_14496_12_2026),
             (&ISO_14496_15_2022, &ISO_14496_15_2024),
             (&ISO_23009_1_2022, &ISO_23009_1_2026),

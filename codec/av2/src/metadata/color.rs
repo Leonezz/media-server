@@ -11,10 +11,10 @@ use crate::errors::{Av2CodecError, Av2CodecResult};
 #[wire(name = "metadata_hdr_cll", spec = media_standards::AV2, syntax = "5.17.5", semantics = "6.16.5")]
 pub struct Av2HdrCll {
     /// Maximum individual content light level.
-    #[wire(unit = "cd/m²")]
+    #[wire(unit = "cd/m²", domain = Numeric)]
     pub max_cll: u16,
     /// Maximum frame-average light level.
-    #[wire(unit = "cd/m²")]
+    #[wire(unit = "cd/m²", domain = Numeric)]
     pub max_fall: u16,
 }
 
@@ -33,10 +33,10 @@ impl Av2HdrCll {
 #[wire(name = "av2_mastering_primary", spec = media_standards::AV2, syntax = "5.17.6", semantics = "6.16.6")]
 pub struct Av2MasteringPrimary {
     /// Horizontal coordinate of one mastering display primary.
-    #[wire(unit = "0.00002")]
+    #[wire(unit = "0.00002", domain = Numeric)]
     pub primary_chromaticity_x: u16,
     /// Vertical coordinate of one mastering display primary.
-    #[wire(unit = "0.00002")]
+    #[wire(unit = "0.00002", domain = Numeric)]
     pub primary_chromaticity_y: u16,
 }
 
@@ -59,19 +59,19 @@ impl Av2MasteringPrimary {
 #[wire(name = "metadata_hdr_mdcv", spec = media_standards::AV2, syntax = "5.17.6", semantics = "6.16.6")]
 pub struct Av2HdrMdcv {
     /// Primaries in transmission order. Green, blue, red is suggested for RGB.
-    #[wire(rename = "primary")]
+    #[wire(rename = "primary", domain = Structure)]
     pub primaries: [Av2MasteringPrimary; 3],
     /// Horizontal coordinate of the mastering display white point.
-    #[wire(unit = "0.00002")]
+    #[wire(unit = "0.00002", domain = Numeric)]
     pub white_point_chromaticity_x: u16,
     /// Vertical coordinate of the mastering display white point.
-    #[wire(unit = "0.00002")]
+    #[wire(unit = "0.00002", domain = Numeric)]
     pub white_point_chromaticity_y: u16,
     /// Nominal maximum luminance, including unspecified codes.
-    #[wire(unit = "0.0001 cd/m²")]
+    #[wire(unit = "0.0001 cd/m²", domain = Numeric)]
     pub luminance_max: u32,
     /// Nominal minimum luminance, including unspecified codes.
-    #[wire(unit = "0.0001 cd/m²")]
+    #[wire(unit = "0.0001 cd/m²", domain = Numeric)]
     pub luminance_min: u32,
 }
 
@@ -143,18 +143,22 @@ pub enum Av2IccInterpretation {
 #[wire_scope(version, doc = "Minor version and remaining version bits.")]
 pub struct Av2IccProfile {
     /// Complete byte range in the OBU payload, including the version.
+    #[wire(domain = Structure)]
     pub icc_profile_data_payload_bytes: Range<u32>,
     /// Externally defined ICC header fields before the major version.
+    #[wire(domain = Opaque)]
     pub header_prefix: Range<u32>,
     /// Major version in byte eight.
-    #[wire(rename = "ICCmajorVer")]
+    #[wire(rename = "ICCmajorVer", domain = Numeric)]
     pub major: u8,
     /// High four bits of byte nine.
-    #[wire(rename = "ICCminorVer")]
+    #[wire(rename = "ICCminorVer", domain = Numeric)]
     pub minor: u8,
     /// Low four bits of byte nine.
+    #[wire(domain = Numeric)]
     pub revision: u8,
     /// Remaining externally defined profile data.
+    #[wire(domain = Opaque)]
     pub profile_tail: Range<u32>,
 }
 

@@ -63,11 +63,13 @@ pub struct Fragment {
 #[wire(name = "ogg_page")]
 #[wire_transient(
     capture_pattern,
+    domain = Fixed,
     doc = "The four ASCII bytes OggS mark a potential page boundary."
 )]
 #[wire_transient(
     version,
-    doc = "Ogg bitstream format version, zero for the original page layout."
+    domain = Fixed,
+    doc = "The bitstream format version must be zero for this page layout."
 )]
 #[wire_scope(
     header_type,
@@ -75,41 +77,53 @@ pub struct Fragment {
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Five high bits of the header type with no assigned flags in version zero."
 )]
 #[wire_transient(
     page_segments,
+    domain = Numeric,
     doc = "Number of lacing values in the segment table, one per segment on this page."
 )]
 #[wire_transient(
     lacing_value,
+    domain = Numeric,
     unit = "bytes",
     semantics = "5",
     doc = "Segment length in bytes. A value below 255 terminates a packet, including a zero-length final segment."
 )]
 #[wire_transient(
     packet_fragment,
+    domain = Opaque,
     semantics = "5",
-    doc = "Contiguous segments of one packet carried by this page, possibly spanning a page boundary."
+    doc = "Contiguous bytes of one packet. The logical stream reassembles and interprets them across pages."
 )]
 #[wire_computed(
     checksum_valid,
+    domain = Flag,
     doc = "Whether the stored checksum equals the CRC computed over the page."
 )]
 pub struct Page {
     /// The first packet fragment continues a packet from the preceding page of this logical stream.
+    #[wire(domain = Flag)]
     pub continued: bool,
     /// Marks the first page of the logical bitstream.
+    #[wire(domain = Flag)]
     pub beginning: bool,
     /// Marks the last page of the logical bitstream.
+    #[wire(domain = Flag)]
     pub end: bool,
-    /// The all-ones value denotes a page without a completed packet.
+    /// Position interpreted by the logical stream's codec mapping. All ones means no packet completed on this page.
+    #[wire(domain = Contextual)]
     pub granule_position: u64,
     /// Identifies the logical bitstream to which the page belongs.
+    #[wire(domain = Identifier)]
     pub serial_number: u32,
     /// Consecutive page number within the logical bitstream, used to detect missing pages.
+    #[wire(domain = Numeric)]
     pub sequence_number: u32,
     /// CRC of the entire page with the checksum field treated as zero.
+    #[wire(domain = Bytes)]
     pub checksum: u32,
     #[wire(skip)]
     calculated_checksum: u32,

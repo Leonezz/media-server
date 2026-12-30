@@ -1,6 +1,9 @@
 use std::net::Ipv4Addr;
 
-use sdp_formats::{attributes::extension::SdpAttributeExtension, session::Sdp};
+use sdp_formats::{
+    attributes::extension::SdpAttributeExtension,
+    session::{RtpMapSource, RtpPayloadSource, Sdp},
+};
 use webrtc_formats::sdp_extension::rfc8285::EXTMAP_URI_TRANSPORT_WIDE_CC;
 
 use super::*;
@@ -528,6 +531,23 @@ a=simulcast:send h;m;~l\r\n";
     assert_eq!(layers[2].rid, "l");
     assert!(layers[2].paused);
 
+    // An invalid RID cannot claim its slot or shift the remaining SIM bindings.
+    let partial = negotiate(&format!(
+        "{}a=ssrc-group:SIM 1001 2001 3001\r\n",
+        sim_offer.replace("a=rid:m send ", "a=rid:m SeNd ")
+    ));
+    let video = partial.video.unwrap();
+    assert!(video.rids.iter().map(|r| r.id.as_str()).eq(["h", "l"]));
+    assert!(
+        video
+            .simulcast_layers
+            .iter()
+            .map(|l| (l.rid.as_str(), l.ssrc))
+            .eq([("h", Some(1001)), ("l", Some(3001))])
+    );
+    assert!(!partial.answer_sdp.contains("a=rid:m "));
+    assert!(partial.answer_sdp.contains("a=simulcast:recv h;~l\r\n"));
+
     let (prefix, _) = sim_offer.split_once("a=rid:").unwrap();
     let ids: Vec<_> = (0..=MAX_SIMULCAST_LAYERS)
         .map(|i| format!("r{i}"))
@@ -559,6 +579,17 @@ a=simulcast:send h;m;~l\r\n";
     let video = fallback.video.unwrap();
     assert_eq!(video.simulcast_layers.len(), MAX_SIMULCAST_LAYERS);
     assert!(video.rids.is_empty());
+
+    // A rejected simulcast attribute still permits independent SIM sources.
+    let rejected = negotiate(&format!(
+        "{}a=ssrc-group:SIM {sources}\r\n",
+        sim_offer.replace("a=simulcast:send ", "a=simulcast:SEND ")
+    ));
+    let track = rejected.video.unwrap();
+    assert_eq!(track.simulcast_layers, video.simulcast_layers);
+    assert!(track.simulcast.is_none() && track.rids.is_empty());
+    assert!(!rejected.answer_sdp.contains("a=rid:"));
+    assert!(!rejected.answer_sdp.contains("a=simulcast:"));
 }
 
 #[test]
@@ -573,6 +604,8 @@ fn whip_single_rid_needs_one_declared_sender_and_a_compatible_stream_id_extensio
         ("4/recvonly", "a=rid:f send\r\n", false),
         ("4/inactive", "a=rid:f send\r\n", false),
         ("4", "a=rid:f recv\r\n", false),
+        ("4", "a=rid:f SEND\r\n", false),
+        ("4", "a=rid:f send\r\na=simulcast:SeNd f\r\n", false),
         ("4", "a=rid:f send\r\na=rid:h send\r\n", false),
         ("4", "a=rid:f send\r\na=rid:f send\r\n", false),
         ("4", "a=rid:f send pt=97\r\n", false),
@@ -769,6 +802,7 @@ a=fmtp:99 apt=98\r\n";
 #[test]
 fn whip_simulcast_answer_rejects_inconsistent_layers_before_commit() {
     use crate::errors::WebRtcProtoError;
+    use sdp_formats::errors::SDPError;
 
     let fp = "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99";
     let layers = [
@@ -811,10 +845,30 @@ fn whip_simulcast_answer_rejects_inconsistent_layers_before_commit() {
     })
     .unwrap();
     let answer = &server.answer_sdp;
-    let offered = offer.video.as_ref().unwrap().simulcast_layers.clone();
+    let pending = offer.video.as_ref().unwrap().clone();
+    let offered = pending.simulcast_layers.as_slice();
+    let pending_fec = offer.video_fec;
     let rid = "a=rid:l recv\r\n";
     let sim = "a=simulcast:recv l;h\r\n";
     assert!(answer.contains(rid) && answer.contains(sim));
+    for (malformed, field) in [
+        (answer.replace(rid, "a=rid:l ReCv\r\n"), "rid.direction"),
+        (
+            answer.replace(sim, "a=simulcast:RECV l;h\r\n"),
+            "simulcast.direction",
+        ),
+    ] {
+        assert!(matches!(
+            apply_client_offer_answer(&mut offer, &malformed),
+            Err(WebRtcProtoError::Sdp(SDPError::InvalidAttributeExtension(name))) if name == field
+        ));
+        assert!(offer.remote_ufrag.is_empty() && offer.remote_pwd.is_empty());
+        assert_eq!(offer.video_fec, pending_fec);
+        let video = offer.video.as_ref().unwrap();
+        assert_eq!(video.rids, pending.rids);
+        assert_eq!(video.simulcast, pending.simulcast);
+        assert_eq!(video.simulcast_layers, offered);
+    }
     for malformed in [
         answer.replace(rid, ""),
         answer.replace(rid, "a=rid:l send\r\n"),
@@ -2317,6 +2371,96 @@ fn sendonly_offers_reject_incompatible_answer_directions_without_committing() {
 }
 
 #[test]
+fn whep_answer_binds_the_committed_media_and_rtx_declarations_across_retries() {
+    let mut client = build_whep_client_offer(WhepClientOfferParams {
+        local_ufrag: "playU",
+        local_pwd: "playPassword123456789012",
+        cert_fingerprint: restart_params(IceMode::Full).cert_fingerprint,
+        local_candidates: &[],
+        want_video: true,
+        want_audio: true,
+        preferred_video_codec: None,
+        enable_trickle: false,
+    })
+    .unwrap();
+    let proposed = client.video.as_ref().unwrap();
+    assert!(proposed.remote_source.is_none());
+    assert!(proposed.rtx.unwrap().remote_source.is_none());
+    let answer = recvonly_answer(
+        9,
+        9,
+        concat!(
+            "a=fmtp:96 packetization-mode=1\r\n",
+            "a=rtpmap:101 rtx/90000\r\na=fmtp:101 apt=97\r\n",
+            "a=rtpmap:99 rtx/90000\r\na=fmtp:99 apt=invalid\r\n",
+            "a=rtpmap:97 rtx/90000\r\na=fmtp:97 apt=96;rtx-time=0\r\n",
+            "a=rtpmap:96 h264/90000\r\na=fmtp:96 packetization-mode=1\r\n",
+            "a=fmtp:97 apt=96;rtx-time=0\r\n",
+        ),
+    )
+    .replace("a=recvonly", "a=sendonly")
+    .replace("SAVPF 111\r\n", "SAVPF 127 0 0\r\n")
+    .replace("SAVPF 96\r\n", "SAVPF 95 96 101 99 97 97\r\n");
+    let conflict = format!("{answer}a=fmtp:97 apt=101\r\n");
+    assert!(apply_client_offer_answer(&mut client, &conflict).is_err());
+    assert!(client.video.as_ref().unwrap().remote_source.is_none());
+    assert!(client.audio.as_ref().unwrap().remote_source.is_none());
+    apply_client_offer_answer(&mut client, &answer).unwrap();
+    let video = client.video.as_ref().unwrap();
+    let audio = client.audio.as_ref().unwrap();
+    assert_ne!(video.ssrc, audio.ssrc);
+    assert_eq!(audio.payload_type, 0);
+    assert_eq!(
+        audio.remote_source,
+        Some(RemoteRtpSource {
+            media_index: 0,
+            payload: RtpPayloadSource {
+                format_index: 1,
+                rtpmap: RtpMapSource::Static,
+                fmtp_index: None,
+            },
+        })
+    );
+    let primary = RemoteRtpSource {
+        media_index: 1,
+        payload: RtpPayloadSource {
+            format_index: 1,
+            rtpmap: RtpMapSource::Attribute(11),
+            fmtp_index: Some(12),
+        },
+    };
+    assert_eq!(video.remote_source, Some(primary));
+    let rtx = video.rtx.unwrap();
+    assert_eq!((rtx.payload_type, rtx.rtx_time_ms), (97, Some(0)));
+    assert_eq!(
+        rtx.remote_source,
+        Some(RemoteRtxSource {
+            payload: RtpPayloadSource {
+                format_index: 4,
+                rtpmap: RtpMapSource::Attribute(9),
+                fmtp_index: Some(13),
+            },
+            apt: 96,
+        })
+    );
+    // An error after selecting video must also leave the committed association intact.
+    let rejected = answer.replacen("a=sendonly", "a=recvonly", 1);
+    assert!(apply_client_offer_answer(&mut client, &rejected).is_err());
+    let current = client.video.as_ref().unwrap();
+    assert_eq!(current.remote_source, Some(primary));
+    assert_eq!(current.rtx, Some(rtx));
+    let replaced = recvonly_answer(9, 9, "").replace("a=recvonly", "a=sendonly");
+    apply_client_offer_answer(&mut client, &replaced).unwrap();
+    let current = client.video.as_ref().unwrap();
+    assert!(current.rtx.is_none());
+    let replacement = current.remote_source.unwrap();
+    assert_eq!(replacement.media_index, 1);
+    assert_eq!(replacement.payload.rtpmap, RtpMapSource::Attribute(2));
+    assert_eq!(replacement.payload.fmtp_index, None);
+    assert_eq!(current.payload_type, 96);
+}
+
+#[test]
 fn recvonly_whep_offer_requires_a_sender_and_accepts_inherited_sendonly_on_retry() {
     use crate::errors::WebRtcProtoError;
     use sdp_formats::attributes::media_direction::MediaDirection;
@@ -2463,6 +2607,17 @@ fn optional_payloads_do_not_block_a_supported_offer_alternative() {
     let video = answer.video.unwrap();
     assert_eq!(video.payload_type, 102);
     assert_eq!(video.codec, RtpVideoCodec::H264);
+    assert_eq!(
+        video.remote_source,
+        Some(RemoteRtpSource {
+            media_index: 0,
+            payload: RtpPayloadSource {
+                format_index: 2,
+                rtpmap: RtpMapSource::Attribute(9),
+                fmtp_index: Some(12),
+            },
+        })
+    );
     assert!(video.rtx.is_none());
     assert!(answer.audio.is_some());
 }
@@ -2498,7 +2653,32 @@ fn rtcp_mux_skips_conflicting_primary_and_optional_payloads_before_selection() {
         (video.payload_type, video.rtx.unwrap().payload_type),
         (102, 103)
     );
+    assert_eq!(
+        video.remote_source,
+        Some(RemoteRtpSource {
+            media_index: 0,
+            payload: RtpPayloadSource {
+                format_index: 1,
+                rtpmap: RtpMapSource::Attribute(8),
+                fmtp_index: Some(9),
+            },
+        })
+    );
+    assert_eq!(
+        video.rtx.unwrap().remote_source,
+        Some(RemoteRtxSource {
+            payload: RtpPayloadSource {
+                format_index: 3,
+                rtpmap: RtpMapSource::Attribute(12),
+                fmtp_index: Some(13),
+            },
+            apt: 102,
+        })
+    );
     let audio = answer.audio.unwrap();
+    assert_ne!(video.ssrc, audio.ssrc);
+    assert_eq!(audio.remote_source.unwrap().media_index, 1);
+    assert_eq!(audio.remote_source.unwrap().payload.format_index, 1);
     assert_eq!(
         (
             audio.payload_type,

@@ -28,6 +28,7 @@ pub use tiles::{
 
 use wire_codec::{BitCursor, FieldSpec, WireSchema};
 
+use crate::codes::Av2Tier;
 pub use crate::codes::{
     Av2BitDepth, Av2ChromaFormat, Av2Level, Av2Profile, ReservedLevel, ReservedProfile,
 };
@@ -93,12 +94,16 @@ pub(crate) fn sequence_id<B: BitCursor>(
 #[wire(name = "seq_cropping_window", spec = media_standards::AV2, syntax = "5.4.1", semantics = "6.4.1")]
 pub struct Av2CroppingWindow {
     /// Offset from the left edge in luma samples.
+    #[wire(domain = Numeric)]
     pub seq_cropping_win_left_offset: u16,
     /// Offset from the right edge in luma samples.
+    #[wire(domain = Numeric)]
     pub seq_cropping_win_right_offset: u16,
     /// Offset from the top edge in luma samples.
+    #[wire(domain = Numeric)]
     pub seq_cropping_win_top_offset: u16,
     /// Offset from the bottom edge in luma samples.
+    #[wire(domain = Numeric)]
     pub seq_cropping_win_bottom_offset: u16,
 }
 
@@ -145,10 +150,13 @@ impl Av2CroppingWindow {
 #[wire(name = "seq_decoder_model_info", spec = media_standards::AV2, syntax = "5.4.13", semantics = "6.4.13")]
 pub struct Av2DecoderModelInfo {
     /// Smoothing buffer delay in units of 1/90000 seconds.
+    #[wire(domain = Numeric)]
     pub decoder_buffer_delay: u32,
     /// Encoder buffer delay in units of 1/90000 seconds.
+    #[wire(domain = Numeric)]
     pub encoder_buffer_delay: u32,
-    /// Operation in low-delay mode.
+    /// Allow buffer underflow and late decoding in low-delay mode. Clear for strict timing.
+    #[wire(domain = Flag)]
     pub low_delay_mode_flag: bool,
 }
 
@@ -179,12 +187,15 @@ impl Av2DecoderModelInfo {
 #[wire(name = "decoder_model", spec = media_standards::AV2, syntax = "5.4.1", semantics = "6.4.1")]
 #[wire_transient(
     seq_decoder_model_info_present_flag,
+    domain = Flag,
     doc = "Presence of sequence-specific decoder buffer parameters."
 )]
 pub struct Av2DecoderModel {
     /// Nonzero number of time units per decoding tick.
+    #[wire(domain = Numeric)]
     pub num_units_in_decoding_tick: std::num::NonZeroU32,
     /// Optional buffering parameters.
+    #[wire(domain = Structure)]
     pub seq_decoder_model_info: Option<Av2DecoderModelInfo>,
 }
 
@@ -213,60 +224,79 @@ impl Av2DecoderModel {
 #[wire(name = "sequence_header_prefix", spec = media_standards::AV2, syntax = "5.4.1", semantics = "6.4.1")]
 #[wire_transient(
     seq_cropping_window_present_flag,
+    domain = Flag,
     doc = "Presence of all four sequence crop offsets."
 )]
 #[wire_transient(
     seq_initial_display_delay_present_flag,
+    domain = Flag,
     doc = "Presence of an explicit initial display delay."
 )]
 #[wire_transient(
     decoder_model_info_present_flag,
+    domain = Flag,
     doc = "Presence of the decoding tick and optional buffer parameters."
 )]
 pub struct Av2SequenceHeaderPrefix {
     /// Sequence identifier referenced directly or via a multi-frame header.
+    #[wire(domain = Identifier)]
     pub seq_header_id: u8,
     /// Profile carrying tool, chroma and interoperability constraints.
     #[wire(values = Av2Profile)]
     pub seq_profile_idc: Av2Profile,
     /// Omits syntax unnecessary for a single still image.
+    #[wire(domain = Flag)]
     pub single_picture_header_flag: bool,
     /// Level in Annex A, including the maximum-parameters level.
     #[wire(values = Av2Level)]
     pub seq_level_idx: Av2Level,
-    /// False for Main tier, true for High tier.
+    /// Main or High tier, inferred as Main for a single picture or levels below 4.0.
+    #[wire(values = Av2Tier)]
     pub seq_tier: bool,
     /// Chroma subsampling in Table 6.2.
-    #[wire(values = Av2ChromaFormat)]
+    #[wire(values = Av2ChromaFormat, table = "Table 6.2")]
     pub chroma_format_idc: Av2ChromaFormat,
     /// Sample bit depth in Table 6.3.
-    #[wire(values = Av2BitDepth)]
+    #[wire(values = Av2BitDepth, table = "Table 6.3", constraint = "4.11.3")]
     pub bit_depth_idc: Av2BitDepth,
-    /// Layer configuration record identifier.
+    /// Layer configuration record identifier, with zero indicating no associated record.
+    #[wire(domain = Identifier)]
     pub seq_lcr_id: u8,
     /// The sequence contains exactly one coded frame when set.
+    #[wire(domain = Flag)]
     pub still_picture: bool,
-    /// Maximum temporal layer identifier.
+    /// Upper bound on the temporal layer identifiers in this sequence.
+    #[wire(domain = Numeric)]
     pub max_tlayer_id: u8,
-    /// Maximum embedded layer identifier.
+    /// Upper bound on the embedded layer identifiers in this sequence.
+    #[wire(domain = Numeric)]
     pub max_mlayer_id: u8,
     /// Maximum number of distinct embedded layers minus one.
+    #[wire(domain = Numeric)]
     pub seq_max_mlayer_cnt_minus_1: u8,
-    /// Output order equals decoding order when set.
+    /// Require decoding order for output when set, otherwise allow reordering.
+    #[wire(domain = Flag)]
     pub monotonic_output_order_flag: bool,
     /// Width field size minus one in bits.
+    #[wire(domain = Numeric)]
     pub frame_width_bits_minus_1: u8,
     /// Height field size minus one in bits.
+    #[wire(domain = Numeric)]
     pub frame_height_bits_minus_1: u8,
     /// Maximum coded width minus one in luma samples.
+    #[wire(domain = Numeric)]
     pub max_frame_width_minus_1: u16,
     /// Maximum coded height minus one in luma samples.
+    #[wire(domain = Numeric)]
     pub max_frame_height_minus_1: u16,
     /// Optional offsets applicable to a maximum-size frame.
+    #[wire(domain = Structure)]
     pub cropping_window: Option<Av2CroppingWindow>,
     /// Explicit initial display delay minus one, when signalled.
+    #[wire(domain = Numeric)]
     pub seq_initial_display_delay_minus_1: Option<u8>,
     /// Timing and buffer information for the decoder.
+    #[wire(domain = Structure)]
     pub decoder_model: Option<Av2DecoderModel>,
 }
 
@@ -412,18 +442,22 @@ impl Av2SequenceHeaderPrefix {
 #[wire(name = "sequence_header_obu", spec = media_standards::AV2, syntax = "5.4.1", semantics = "6.4.1")]
 #[wire_transient(
     mlayer_dependency_present_flag,
+    domain = Flag,
     doc = "An explicit embedded-layer dependency map follows."
 )]
 #[wire_transient(
     tlayer_dependency_present_flag,
+    domain = Flag,
     doc = "An explicit temporal-layer dependency map follows."
 )]
 #[wire_transient(
     multi_tlayer_dependency_map_present_flag,
+    domain = Flag,
     doc = "Each embedded layer has an independent temporal dependency map."
 )]
 #[wire_transient(
     seq_tile_info_present_flag,
+    domain = Flag,
     syntax = "5.4.2",
     doc = "Tile parameters are signalled at sequence level."
 )]
@@ -437,27 +471,38 @@ pub struct Av2SequenceHeader {
     /// Configuration fields preceding the dependency maps.
     #[wire(skip)]
     pub prefix: Av2SequenceHeaderPrefix,
-    /// Each element is a reference-layer bitset indexed by current embedded layer.
+    /// Each set bit permits the current embedded layer to depend on the indexed reference layer.
+    #[wire(domain = Flag)]
     pub mlayer_dependency_map: Option<Vec<u8>>,
-    /// One shared temporal dependency map or one per embedded layer.
+    /// Each set bit permits a temporal-layer dependency in the shared or per-embedded-layer map.
+    #[wire(domain = Flag)]
     pub tlayer_dependency_map: Vec<Vec<u8>>,
     /// Block size and partitioning constraints.
+    #[wire(domain = Structure)]
     pub sequence_partition_config: Av2SequencePartitionConfig,
     /// Optional segment feature data.
+    #[wire(domain = Structure)]
     pub sequence_segment_config: Av2SequenceSegmentConfig,
     /// Intra prediction tools.
+    #[wire(domain = Structure)]
     pub sequence_intra_config: Av2SequenceIntraConfig,
     /// Inter prediction and motion tools.
+    #[wire(domain = Structure)]
     pub sequence_inter_config: Av2SequenceInterConfig,
     /// Screen-content tool selection.
+    #[wire(domain = Structure)]
     pub sequence_scc_config: Av2SequenceSccConfig,
     /// Transform, quantizer and entropy settings.
+    #[wire(domain = Structure)]
     pub sequence_transform_quant_entropy_config: Av2SequenceTransformQuantEntropyConfig,
     /// Loop filter selection.
+    #[wire(domain = Structure)]
     pub sequence_filter_config: Av2SequenceFilterConfig,
     /// Optional sequence-wide tile arrangement.
+    #[wire(domain = Structure)]
     pub sequence_tile_config: Option<Av2SequenceTileConfig>,
     /// Film grain may be present in this sequence.
+    #[wire(domain = Flag)]
     pub film_grain_params_present: bool,
 }
 

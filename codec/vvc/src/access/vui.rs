@@ -1,5 +1,8 @@
 //! H.274 V4 §§7.2–7.3 in the byte-delimited H.266 VUI payload.
-use codec_h26x::{ColourDescription, VideoSignal, VvcSourceScanType, vui::AspectRatioIdc};
+use codec_h26x::{
+    ColourDescription, VideoSignal, VvcSourceScanType,
+    vui::{AspectRatioIdc, H274ChromaSampleLocType},
+};
 use wire_codec::{
     BitCursor, RbspByteCursor, WireCodecError, WireSchema,
     cicp::{CicpColorPrimaries, CicpMatrixCoefficientsV4, CicpTransferCharacteristics},
@@ -98,38 +101,50 @@ pub(super) enum SourceScan {
 #[wire(name = "vui_parameters", spec = media_standards::H274_V4, syntax = "7.2", semantics = "7.3")]
 #[wire_transient(
     vui_aspect_ratio_info_present_flag,
+    domain = Flag,
     doc = "Sample aspect ratio information follows."
 )]
-#[wire_transient(vui_overscan_info_present_flag, doc = "Overscan suitability follows.")]
+#[wire_transient(vui_overscan_info_present_flag, domain = Flag, doc = "Overscan suitability follows.")]
 #[wire_transient(
     vui_colour_description_present_flag,
+    domain = Flag,
     doc = "Colour codes and sample range follow."
 )]
 #[wire_transient(
     vui_chroma_loc_info_present_flag,
+    domain = Flag,
     doc = "Frame or field chroma locations follow."
 )]
 #[wire_opaque(vui_reserved_payload_extension_data, doc = "Reserved bits preceding payload alignment.", spec = media_standards::H266_V4, syntax = "7.3.2.21", semantics = "7.4.3.21")]
-#[wire_transient(vui_payload_bit_equal_to_one, doc = "Stop bit for a nonempty VUI suffix.", spec = media_standards::H266_V4, syntax = "7.3.2.21", semantics = "7.4.3.21")]
-#[wire_transient(vui_payload_bit_equal_to_zero, doc = "VUI byte alignment padding.", spec = media_standards::H266_V4, syntax = "7.3.2.21", semantics = "7.4.3.21")]
+#[wire_transient(vui_payload_bit_equal_to_one, domain = Fixed, doc = "Stop bit for a nonempty VUI suffix.", spec = media_standards::H266_V4, syntax = "7.3.2.21", semantics = "7.4.3.21")]
+#[wire_transient(vui_payload_bit_equal_to_zero, domain = Reserved, doc = "VUI byte alignment padding.", spec = media_standards::H266_V4, syntax = "7.3.2.21", semantics = "7.4.3.21")]
 pub struct VvcVuiParameters {
     /// Progressive source scan indication.
+    #[wire(domain = Flag)]
     pub vui_progressive_source_flag: bool,
     /// Interlaced source scan indication.
+    #[wire(domain = Flag)]
     pub vui_interlaced_source_flag: bool,
     /// Frame packing arrangement SEI is excluded.
+    #[wire(domain = Flag)]
     pub vui_non_packed_constraint_flag: bool,
     /// Projection SEI messages are excluded.
+    #[wire(domain = Flag)]
     pub vui_non_projected_constraint_flag: bool,
     /// The signalled sample aspect ratio applies throughout the CLVS.
+    #[wire(domain = Flag)]
     pub vui_aspect_ratio_constant_flag: Option<bool>,
     /// H.273 sample aspect ratio code, including extended and reserved values.
+    #[wire(values = AspectRatioIdc)]
     pub vui_aspect_ratio_idc: Option<AspectRatioIdc>,
     /// Horizontal size of a sample in an explicitly coded aspect ratio.
+    #[wire(domain = Numeric)]
     pub vui_sar_width: Option<u16>,
     /// Vertical size of a sample in an explicitly coded aspect ratio.
+    #[wire(domain = Numeric)]
     pub vui_sar_height: Option<u16>,
     /// Cropped output is suitable for an overscanning display.
+    #[wire(domain = Flag)]
     pub vui_overscan_appropriate_flag: Option<bool>,
     /// Source colour primaries as specified by H.273.
     #[wire(values = wire_codec::cicp::CicpColorPrimariesV4)]
@@ -141,12 +156,16 @@ pub struct VvcVuiParameters {
     #[wire(values = wire_codec::cicp::CicpMatrixCoefficientsV4)]
     pub vui_matrix_coeffs: Option<CicpMatrixCoefficientsV4>,
     /// Full range when true, limited range when false.
+    #[wire(domain = Flag)]
     pub vui_full_range_flag: Option<bool>,
     /// Chroma location shared by both fields of progressive frames.
+    #[wire(values = H274ChromaSampleLocType, note = "Ignored unless the chroma format is 4:2:0.")]
     pub vui_chroma_sample_loc_type_frame: Option<u8>,
     /// Chroma location for top fields.
+    #[wire(values = H274ChromaSampleLocType, note = "Ignored unless the chroma format is 4:2:0.")]
     pub vui_chroma_sample_loc_type_top_field: Option<u8>,
     /// Chroma location for bottom fields.
+    #[wire(values = H274ChromaSampleLocType, note = "Ignored unless the chroma format is 4:2:0.")]
     pub vui_chroma_sample_loc_type_bottom_field: Option<u8>,
     /// Logical length of the ignored H.266 reserved extension before alignment.
     #[wire(skip)]

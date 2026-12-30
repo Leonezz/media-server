@@ -20,6 +20,19 @@ use super::{BitExtent, ByteCursor, InspectByteReader};
 impl ByteCursor for InspectByteReader {
     const TRACING: bool = true;
 
+    fn select_fields<T, E>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        select: impl FnOnce(&T) -> &'static [(FieldSpec, FieldSpec)],
+    ) -> Result<T, E> {
+        let first = self.builder.next_node_id();
+        let parsed = read(self)?;
+        if first != self.builder.next_node_id() {
+            self.builder.select_fields_since(first, select(&parsed));
+        }
+        Ok(parsed)
+    }
+
     type Sub = InspectByteReader;
     type MsbArray<const N: usize> = InspectBitReader<OwnedMsbBitReader<[u8; N]>>;
     type LsbArray<const N: usize> = InspectBitReader<OwnedLsbBitReader<[u8; N]>>;
@@ -641,6 +654,39 @@ impl ByteCursor for InspectByteReader {
         self.run_scope(scope.scope_descriptor(), Some(index), f)
     }
 
+    fn delegated_text<T: AsRef<str>, U, E: fmt::Display>(
+        &mut self,
+        source: crate::ScopeSpec,
+        index: u32,
+        field: FieldSpec,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        apply: impl FnOnce(&mut Self, T) -> Result<U, E>,
+        selected: impl FnOnce(&U) -> bool,
+    ) -> Result<U, E> {
+        if self.silent || self.builder.output_omitted() {
+            let token = read(self)?;
+            return apply(self, token);
+        }
+        // Keep the handle local. A later read may have the same spelling,
+        // descriptor or byte offset in a different arena.
+        let id = self.builder.next_node_id();
+        let token = self.scope_indexed(source, index, read)?;
+        let key = if !self.builder.output_omitted()
+            && let Some(table) = field.descriptor().semantics.values
+            && let Some(row) = table.lookup_text(token.as_ref())
+            && let crate::ValueKey::Text(key) = row.key
+        {
+            Some(key)
+        } else {
+            None
+        };
+        let result = apply(self, token)?;
+        if !self.builder.output_omitted() && selected(&result) {
+            self.builder.bind_delegated_text(id, field, key);
+        }
+        Ok(result)
+    }
+
     fn packed_u4_table<E, F>(
         &mut self,
         field: FieldSpec,
@@ -875,6 +921,11 @@ impl ByteCursor for InspectByteReader {
         let full_slice_logical_bits = child.logical_bits + (unread_bytes * 8) as u32;
         self.logical_bits += full_slice_logical_bits;
         let (scope_end, eff) = if res.is_ok() {
+            self.builder.record_unread_tail(
+                scope_id,
+                BitPos::from_byte(child.pos),
+                BitPos::from_byte(end_byte),
+            );
             (BitPos::from_byte(end_byte), full_slice_logical_bits)
         } else {
             (BitPos::from_byte(child.pos), child.logical_bits)
@@ -997,6 +1048,13 @@ impl ByteCursor for InspectByteReader {
         self.logical_bits = self
             .logical_bits
             .saturating_sub(newly_inserted.saturating_mul(8));
+    }
+
+    fn inspect_last_bytes(&mut self, field: FieldSpec, build: impl FnOnce() -> SyntaxTree) {
+        if !self.silent {
+            let inserted = self.builder.inspect_last_bytes(field, build);
+            self.logical_bits = self.logical_bits.saturating_sub(inserted.saturating_mul(8));
+        }
     }
 
     fn attach_decoded_to_last(&mut self, label: &'static str, bytes: Bytes, tree: SyntaxTree) {

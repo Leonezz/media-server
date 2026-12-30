@@ -26,6 +26,50 @@ const II_DC_PRED: u8 = 0;
 const II_V_PRED: u8 = 1;
 const II_H_PRED: u8 = 2;
 
+wire_codec::value_table! {
+    pub(super) ChromaPrediction, "av1.uv_mode", media_standards::AV1, "6.10.6",
+    [
+        (Exact(DC_PRED as u64), Assigned, "DC_PRED", "Predict the block from the mean of available edge samples."),
+        (Exact(V_PRED as u64), Assigned, "V_PRED", "Predict vertically."),
+        (Exact(H_PRED as u64), Assigned, "H_PRED", "Predict horizontally."),
+        (Exact(3), Assigned, "D45_PRED", "Predict at a base angle of 45 degrees."),
+        (Exact(4), Assigned, "D135_PRED", "Predict at a base angle of 135 degrees."),
+        (Exact(5), Assigned, "D113_PRED", "Predict at a base angle of 113 degrees."),
+        (Exact(6), Assigned, "D157_PRED", "Predict at a base angle of 157 degrees."),
+        (Exact(7), Assigned, "D203_PRED", "Predict at a base angle of 203 degrees."),
+        (Exact(D67_PRED as u64), Assigned, "D67_PRED", "Predict at a base angle of 67 degrees."),
+        (Exact(SMOOTH_PRED as u64), Assigned, "SMOOTH_PRED", "Smooth in both directions."),
+        (Exact(SMOOTH_V_PRED as u64), Assigned, "SMOOTH_V_PRED", "Smooth vertically."),
+        (Exact(SMOOTH_H_PRED as u64), Assigned, "SMOOTH_H_PRED", "Smooth horizontally."),
+        (Exact(12), Assigned, "PAETH_PRED", "Select the edge sample closest to the planar estimate."),
+        (Exact(UV_CFL_PRED as u64), Assigned, "UV_CFL_PRED", "Predict chroma from reconstructed luma."),
+    ]
+}
+
+// The luma modes share the same codes up to, but excluding, chroma from luma.
+pub(super) struct LumaPrediction;
+
+impl wire_codec::InspectValues for LumaPrediction {
+    const TABLE: &'static wire_codec::ValueTable = &wire_codec::ValueTable::new(
+        "av1.y_mode",
+        ChromaPrediction::TABLE.refs,
+        ChromaPrediction::TABLE
+            .entries()
+            .split_at(UV_CFL_PRED as usize)
+            .0,
+    );
+}
+
+wire_codec::value_table! {
+    pub(super) InterIntraMode, "av1.interintra_mode", media_standards::AV1, "6.10.27",
+    [
+        (Exact(II_DC_PRED as u64), Assigned, "II_DC_PRED", "Blend with DC prediction."),
+        (Exact(II_V_PRED as u64), Assigned, "II_V_PRED", "Blend with vertical prediction."),
+        (Exact(II_H_PRED as u64), Assigned, "II_H_PRED", "Blend with horizontal prediction."),
+        (Exact(3), Assigned, "II_SMOOTH_PRED", "Blend with smooth prediction."),
+    ]
+}
+
 pub(super) fn round2(v: i32, bits: u32) -> i32 {
     (v + ((1 << bits) >> 1)) >> bits
 }

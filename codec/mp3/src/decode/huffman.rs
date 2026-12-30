@@ -67,12 +67,7 @@ fn book(id: u8, bit: usize) -> Result<(Book, usize), DecodeError> {
         24..=31 => &BOOK_24.0,
         _ => return Err(DecodeError::InvalidTable { table: id, bit }),
     };
-    let escape = match id {
-        16..=23 => [1, 2, 3, 4, 6, 8, 10, 13][usize::from(id - 16)],
-        24..=31 => [4, 5, 6, 7, 8, 9, 11, 13][usize::from(id - 24)],
-        _ => 0,
-    };
-    Ok((tree, escape))
+    Ok((tree, crate::side_info::PairCodebook::linbits(id)))
 }
 
 /// Probe just the prefix length before committing the variable-width
@@ -118,49 +113,59 @@ fn probe(tree: Book, budget: &Budget<'_>) -> (u8, usize) {
 )]
 #[wire_transient(
     code,
+    domain = Contextual,
     binary,
-    doc = "Variable-length Huffman prefix codeword (up to 19 bits) indexing either a big_values (x, y) magnitude pair or a count1 (v, w, x, y) nonzero mask."
+    doc = "Variable-length Huffman codeword (up to 19 bits). Its bit length and the active table_select or count1table_select determine the pair magnitudes or quadruple mask."
 )]
 #[wire_transient(
     linbits_x,
+    domain = Numeric,
     doc = "Unsigned linear escape bits added to x magnitude 15 when the selected table (16..=31) specifies nonzero linbits."
 )]
 #[wire_transient(
     linbits_y,
+    domain = Numeric,
     doc = "Unsigned linear escape bits added to y magnitude 15 when the selected table (16..=31) specifies nonzero linbits."
 )]
-#[wire_transient(sign_v, doc = "Sign bit for nonzero count1 sample v (0 = +1, 1 = -1).")]
-#[wire_transient(sign_w, doc = "Sign bit for nonzero count1 sample w (0 = +1, 1 = -1).")]
+#[wire_transient(sign_v, domain = Flag, doc = "Sign bit for nonzero count1 sample v (0 = +1, 1 = -1).")]
+#[wire_transient(sign_w, domain = Flag, doc = "Sign bit for nonzero count1 sample w (0 = +1, 1 = -1).")]
 #[wire_transient(
     sign_x,
+    domain = Flag,
     doc = "Sign bit for nonzero big_values or count1 sample x (0 = positive, 1 = negative)."
 )]
 #[wire_transient(
     sign_y,
+    domain = Flag,
     doc = "Sign bit for nonzero big_values or count1 sample y (0 = positive, 1 = negative)."
 )]
 #[wire_computed(
     table,
+    values = crate::side_info::PairCodebook,
     doc = "Active big_values Huffman codebook number (1..=31, excluding reserved 4 and 14) selected for this pair from side_info table_select and region boundaries.",
     semantics = "2.4.2.7"
 )]
 #[wire_computed(
     v,
+    domain = Numeric,
     doc = "Decoded signed count1 spectral value v (-1, 0, or +1) derived from the count1 codeword mask and sign_v.",
     semantics = "2.4.3.4.6"
 )]
 #[wire_computed(
     w,
+    domain = Numeric,
     doc = "Decoded signed count1 spectral value w (-1, 0, or +1) derived from the count1 codeword mask and sign_w.",
     semantics = "2.4.3.4.6"
 )]
 #[wire_computed(
     x,
+    domain = Numeric,
     doc = "Decoded signed spectral value x derived from the Huffman codeword magnitude, optional linbits_x escape value, and sign_x.",
     semantics = "2.4.3.4.6"
 )]
 #[wire_computed(
     y,
+    domain = Numeric,
     doc = "Decoded signed spectral value y derived from the Huffman codeword magnitude, optional linbits_y escape value, and sign_y.",
     semantics = "2.4.3.4.6"
 )]
@@ -171,6 +176,7 @@ fn probe(tree: Book, budget: &Budget<'_>) -> (u8, usize) {
 )]
 #[wire_transient(
     bits,
+    domain = Reserved,
     binary,
     doc = "Unused stuffing bits (up to 64 bits per chunk) remaining within the channel's part2_3_length bit budget.",
     semantics = "2.4.2.7"

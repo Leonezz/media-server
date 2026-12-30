@@ -8,16 +8,22 @@ use wire_codec::{BitCursor, FieldSpec, ScopeSpec, WireSchema};
 #[wire(name = "subpicture", spec = media_standards::H266_V4, syntax = "7.3.2.4", semantics = "7.4.3.4")]
 pub struct VvcSubpicture {
     /// Left CTU coordinate, including inferred positions.
+    #[wire(domain = Numeric)]
     pub sps_subpic_ctu_top_left_x: u32,
     /// Top CTU coordinate, including inferred positions.
+    #[wire(domain = Numeric)]
     pub sps_subpic_ctu_top_left_y: u32,
     /// Width in CTUs minus one, including inferred extents.
+    #[wire(domain = Numeric)]
     pub sps_subpic_width_minus1: u32,
     /// Height in CTUs minus one, including inferred extents.
+    #[wire(domain = Numeric)]
     pub sps_subpic_height_minus1: u32,
     /// Treat as a picture outside in-loop filtering.
+    #[wire(domain = Flag)]
     pub sps_subpic_treated_as_pic_flag: Option<bool>,
     /// Allow filtering across the subpicture boundary.
+    #[wire(domain = Flag)]
     pub sps_loop_filter_across_subpic_enabled_flag: Option<bool>,
 }
 
@@ -85,24 +91,30 @@ impl VvcSubpicture {
 
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "subpicture_layout", spec = media_standards::H266_V4, syntax = "7.3.2.4", semantics = "7.4.3.4")]
-#[wire_transient(sps_num_subpics_minus1, doc = "Number of subpictures minus one.")]
+#[wire_transient(sps_num_subpics_minus1, domain = Numeric, doc = "Number of subpictures minus one.")]
 #[wire_transient(
     sps_subpic_id_mapping_present_flag,
+    domain = Flag,
     doc = "Subpicture IDs are signalled in the SPS."
 )]
 #[wire_scope(mapping, doc = "One SPS subpicture ID.")]
 pub struct VvcSubpictureLayout {
     /// Picture boundaries for all subpictures with no cross-boundary filtering.
+    #[wire(domain = Flag)]
     pub sps_independent_subpics_flag: Option<bool>,
     /// Derive a uniform grid using the first subpicture's dimensions.
+    #[wire(domain = Flag)]
     pub sps_subpic_same_size_flag: Option<bool>,
     #[wire(skip)]
     pub regions: Vec<VvcSubpicture>,
     /// Subpicture ID bit count minus one.
+    #[wire(domain = Numeric)]
     pub sps_subpic_id_len_minus1: u8,
     /// Require explicit IDs in either the SPS or the PPS.
+    #[wire(domain = Flag)]
     pub sps_subpic_id_mapping_explicitly_signalled_flag: bool,
     /// Explicit IDs in subpicture order when signalled in the SPS.
+    #[wire(domain = Identifier)]
     pub sps_subpic_id: Vec<u16>,
 }
 

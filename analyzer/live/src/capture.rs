@@ -15,9 +15,9 @@ pub use recording::{open_recording, open_recording_observed, recording_manifest_
 
 use analyzer_core::{
     AnalysisSession, CaptureBoundary, CaptureEnd, CaptureInput, CaptureLimit, CaptureRejection,
-    InputFormat,
+    InputFormat, RtpUnitLinks,
 };
-pub use analyzer_core::{CaptureLimits, CaptureUsage, LiveProtocol};
+pub use analyzer_core::{CaptureDelivery, CaptureLimits, CaptureUsage, LiveProtocol};
 use analyzer_inputs::{VideoInput, ingest::moq::MoqSignaling};
 use client_utils::{
     errors::{ClientUtilsError, ClientUtilsResult},
@@ -176,6 +176,8 @@ impl LiveStatus {
 #[derive(Debug, Clone, Default)]
 pub struct CaptureOptions {
     pub protocol: Option<LiveProtocol>,
+    /// Ordered by default. Live permits recovery at decodable boundaries.
+    pub delivery: CaptureDelivery,
     pub limits: CaptureLimits,
     pub strip_transport: bool,
     /// Explicit SHA-256 leaf certificate pins for this MoQ connection only.
@@ -183,6 +185,20 @@ pub struct CaptureOptions {
     pub moq_cert_sha256: Vec<String>,
     /// Optional STUN/TURN server URIs for WHEP capture only.
     pub ice_servers: Vec<String>,
+}
+
+impl CaptureOptions {
+    /// Resolve the same capture contract for interactive and headless hosts
+    /// before starting the client or allocating its feed.
+    pub fn validate_protocol(&self, protocol: LiveProtocol) -> LiveCaptureResult<()> {
+        if self.strip_transport && !protocol.supports_strip() {
+            return Err(LiveCaptureError::StripTransportUnsupported);
+        }
+        if self.delivery == CaptureDelivery::Live && !protocol.live_delivery {
+            return Err(LiveCaptureError::LiveDeliveryUnsupported { protocol });
+        }
+        Ok(())
+    }
 }
 
 enum Input {
@@ -320,6 +336,15 @@ impl Input {
                 };
                 (0, 1 + units.len() + extra)
             }
+            Self::Tap(
+                _,
+                TapEvent::Signaling(TapSignalingEvent::Sdp {
+                    direction: TapDir::Rx,
+                    negotiation: Some(_),
+                    sdp_text,
+                    ..
+                }),
+            ) => (sdp_text.len(), 2), // Signal and its negotiation link.
             Self::Tap(_, TapEvent::Signaling(sig)) => (
                 match sig {
                     TapSignalingEvent::SipControl { .. } => 0,
@@ -346,6 +371,25 @@ impl Input {
             ),
             Self::Tap(_, TapEvent::Qos(TapQosEvent::LiveQueue(decision))) => {
                 (0, 1 + decision.related_frames().count())
+            }
+            // Charge both negotiation and track lookups before admission.
+            // A decision owns its input and any distinct window origin,
+            // including references that arrive before the physical packet.
+            Self::Tap(_, TapEvent::Qos(TapQosEvent::RtpTrackConfigured(_))) => (0, 3),
+            Self::Tap(
+                _,
+                TapEvent::Qos(
+                    TapQosEvent::SequenceGap { source, .. }
+                    | TapQosEvent::RtpAdmission { source, .. }
+                    | TapQosEvent::RtxRecovered { source, .. }
+                    | TapQosEvent::RtxSkipped { source, .. },
+                ),
+            ) => {
+                let units = RtpUnitLinks::new(source.unit, source.generation);
+                (
+                    0,
+                    1 + units.links().count() + 2 * usize::from(source.negotiation.is_some()),
+                )
             }
             // One runtime decision and its explicit input link, including
             // a link waiting for the datagram to arrive.
@@ -590,6 +634,7 @@ impl WireTap for CaptureWriter {
                     TapQosEvent::FrameLineage { .. }
                         | TapQosEvent::FrameDelivery { .. }
                         | TapQosEvent::LiveQueue(_)
+                        | TapQosEvent::RtpTrackConfigured(_)
                         | TapQosEvent::SequenceGap { .. }
                         | TapQosEvent::RtxRecovered { .. }
                         | TapQosEvent::RtxSkipped { .. }
@@ -902,9 +947,7 @@ impl LiveCaptureHandle {
         let driver = resolve_driver(&parsed_url, options.protocol)?;
         let protocol = driver.protocol;
         let format = protocol.input_format();
-        if options.strip_transport && !protocol.supports_strip() {
-            return Err(LiveCaptureError::StripTransportUnsupported);
-        }
+        options.validate_protocol(protocol)?;
         if !parsed_url.has_host() {
             return Err(LiveCaptureError::MissingHost);
         }
@@ -912,8 +955,19 @@ impl LiveCaptureHandle {
         let ice_servers = drivers::ice_servers(protocol, options.ice_servers)?;
         let display_name = redact_url_for_debug(&parsed_url);
         let drivers::PreparedPull { transport, start } = (driver.prepare)(url, parsed_url)?;
-        let accumulator =
-            LiveSessionAccumulator::for_capture(display_name.clone(), protocol, transport);
+        let session = SessionOptions {
+            delivery: match options.delivery {
+                CaptureDelivery::Ordered => media_core::delivery::DeliveryPolicy::ordered(),
+                CaptureDelivery::Live => media_core::delivery::DeliveryPolicy::live(),
+            },
+            ..Default::default()
+        };
+        let accumulator = LiveSessionAccumulator::for_capture(
+            display_name.clone(),
+            protocol,
+            transport,
+            options.delivery,
+        );
         // Reconstructed inputs (e.g. FLV) already carry a header before
         // connecting. Charge it before handing ownership to the pull task.
         let initial_bytes = accumulator.stats().2;
@@ -940,6 +994,7 @@ impl LiveCaptureHandle {
         })?;
         let worker = rt.spawn(start(Pull {
             strip: options.strip_transport,
+            session,
             moq_verification,
             ice_servers,
             feed: feed.clone(),
@@ -1369,22 +1424,97 @@ mod tests {
     }
 
     #[test]
+    fn negotiation_links_are_charged_before_any_of_the_event_is_visible() {
+        use crate::tests::rtp_negotiation::{description, receive, selected};
+        use analyzer_core::{RtpLookup, RtpNegotiationId, SignalingId, TransportId};
+
+        let id = RtpNegotiationId(1);
+        let now = Instant::now();
+        let events = [
+            description(Some(id), TapDir::Rx),
+            selected(id, 0),
+            receive(Some(id), 1),
+        ];
+        // One SDP and its identity, a configuration with two indexes, and a
+        // decision with an input link plus the same two indexes.
+        for (records, accepted, used, rejected) in [
+            (1, 0, 0, Some(2)),
+            (4, 1, 2, Some(3)),
+            (8, 2, 5, Some(4)),
+            (9, 3, 9, None),
+        ] {
+            let limits = CaptureLimits {
+                max_records: records,
+                ..Default::default()
+            };
+            let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
+            let mut tap = CaptureWriter(feed.clone());
+            for event in &events {
+                tap.on_event(now, event.clone());
+            }
+            let mut inbox = feed.inbox.lock().unwrap();
+            assert_eq!((inbox.accepted_inputs, inbox.records), (accepted, used));
+            assert_eq!(inbox.first_rejected.and_then(|r| r.records), rejected);
+            let mut acc = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
+            for input in std::mem::take(&mut inbox.pending) {
+                input.apply(&mut acc, None);
+            }
+            let session = acc.snapshot().unwrap();
+            let q = session.queries();
+            assert_eq!(
+                q.rtp_remote_sdp(id),
+                if accepted > 0 {
+                    RtpLookup::Unique(SignalingId(0))
+                } else {
+                    RtpLookup::Missing
+                }
+            );
+            assert_eq!(
+                q.rtp_configuration(id, 0),
+                if accepted > 1 {
+                    RtpLookup::Unique(TransportId(0))
+                } else {
+                    RtpLookup::Missing
+                }
+            );
+            assert_eq!(q.rtp_evidence(TransportId(1)).is_some(), accepted > 2);
+            assert_eq!(
+                q.rtp_track_events(id, Some(0))
+                    .map_or(0, |events| events.len()),
+                session.transport.len()
+            );
+        }
+    }
+
+    #[test]
     fn rtp_evidence_charges_each_input_link_before_admission_and_omits_feedback_text() {
         use client_utils::tap::{TapRtpAdmission, TapRtpSource};
 
         let limits = CaptureLimits {
             max_bytes: 0,
-            max_records: 5,
+            max_records: 6,
         };
         let feed = Arc::new(Feed::new(analyzer_inputs::formats::RTSP, limits, 0));
         let mut tap = CaptureWriter(feed.clone());
         let source = TapRtpSource {
+            negotiation: None,
             unit: TapUnitId(9),
             track_key: 1,
             media_ssrc: Some(7),
             generation: Some(TapUnitId(4)),
         };
         let now = Instant::now();
+        for (generation, records) in [(None, 2), (Some(source.unit), 2), (source.generation, 3)] {
+            let event = TapEvent::Qos(TapQosEvent::RtpAdmission {
+                source: TapRtpSource {
+                    generation,
+                    ..source
+                },
+                seq: 12,
+                decision: TapRtpAdmission::Accepted,
+            });
+            assert_eq!(Input::Tap(now, event).cost(), (0, records));
+        }
         for event in [
             TapQosEvent::Feedback {
                 kind: "NACK",
@@ -1414,14 +1544,14 @@ mod tests {
         let mut inbox = feed.inbox.lock().unwrap();
         let boundary = inbox.boundary(limits);
         assert_eq!(boundary.accepted_inputs, 2);
-        assert_eq!(boundary.usage.records, 4);
+        assert_eq!(boundary.usage.records, 6);
         assert_eq!(
             boundary.first_rejected,
             Some(CaptureRejection {
                 input: CaptureInput::Qos,
                 exceeded: CaptureLimit::Records,
                 bytes: 0,
-                records: Some(2),
+                records: Some(3),
             })
         );
         let mut acc = LiveSessionAccumulator::new("rtp", analyzer_inputs::formats::RTSP);
@@ -2155,6 +2285,25 @@ mod tests {
                 b"4\r\nabcd"
             );
             assert!(handle.snapshot_if_changed(revision).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn only_explicitly_supported_drivers_accept_live_delivery() {
+        use analyzer_inputs::protocols::{RTSP, WHEP};
+        for protocol in available_protocols() {
+            let mut options = CaptureOptions::default();
+            assert_eq!(options.delivery, CaptureDelivery::Ordered);
+            options.validate_protocol(protocol).unwrap();
+            options.delivery = CaptureDelivery::Live;
+            if [RTSP, WHEP].contains(&protocol) {
+                options.validate_protocol(protocol).unwrap();
+            } else {
+                assert!(matches!(
+                    options.validate_protocol(protocol),
+                    Err(LiveCaptureError::LiveDeliveryUnsupported { protocol: selected }) if selected == protocol
+                ));
+            }
         }
     }
 

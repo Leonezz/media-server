@@ -20,55 +20,73 @@ pub enum VvcFacePupils {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="generative_enhancement_face_video",spec=media_standards::H274_V4,syntax="8.36.2.1",semantics="8.36.2.2",reference(spec=media_standards::H266_V4,clause="Annex D.12.19",role=semantics))]
-#[wire_transient(gefv_nn_present_flag, doc = "The enhancement network is signalled.")]
-#[wire_transient(gefv_nn_alignment_zero_bit_a, doc = "Align the two URI strings.")]
+#[wire_transient(gefv_nn_present_flag, domain = Flag, doc = "The enhancement network is signalled.")]
+#[wire_transient(gefv_nn_alignment_zero_bit_a, domain = Reserved, doc = "Align the two URI strings.")]
 #[wire_transient(
     gefv_nn_alignment_zero_bit_b,
+    domain = Reserved,
     doc = "Align the embedded network bytes."
 )]
-#[wire_transient(gefv_matrix_present_flag, doc = "Matrix parameters are present.")]
+#[wire_transient(gefv_matrix_present_flag, domain = Flag, doc = "Matrix parameters are present.")]
 #[wire_scope(uri_alignment, doc = "Zero alignment bits before the two URI strings.")]
 #[wire_scope(data_alignment, doc = "Zero alignment bits before the network bytes.")]
 pub struct VvcGenerativeEnhancementFaceVideo {
     /// Enhancement identifier local to the current layer's CLVS.
+    #[wire(domain = Identifier)]
     pub gefv_id: u32,
     /// Identifier of the corresponding face video message in the same PU.
+    #[wire(domain = Identifier)]
     pub gefv_gfv_id: u32,
     /// Count of that message within the PU.
+    #[wire(domain = Numeric)]
     pub gefv_gfv_cnt: u16,
     /// Explicit base picture declaration, only at count zero.
+    #[wire(domain = Flag)]
     pub gefv_base_pic_flag: Option<bool>,
     /// Enhancement network transport.
     #[wire(values=VvcNeuralMode)]
     pub gefv_nn_mode_idc: Option<VvcNeuralMode>,
     /// Format identifier for external data.
+    #[wire(domain = Text)]
     pub gefv_nn_tag_uri: Option<VvcNeuralText>,
     /// External data location, never accessed.
+    #[wire(domain = Text)]
     pub gefv_nn_uri: Option<VvcNeuralText>,
     /// Absolute or predicted enhancement matrices.
+    #[wire(domain = Structure)]
     pub matrices: Option<VvcEnhancementMatrices>,
     /// None if a missing matrix layout precludes parsing this field.
     #[wire(values=VvcFacePupils)]
     pub gefv_pupil_coordinate_present_idx: Option<VvcFacePupils>,
     /// Present only on a base message with pupil coordinates.
+    #[wire(domain = Numeric)]
     pub gefv_pupil_coordinate_precision_factor_minus1: Option<u8>,
     /// Horizontal magnitude for the left pupil.
+    #[wire(domain = Numeric)]
     pub gefv_pupil_left_eye_dx_coordinate_abs: Option<u64>,
     /// Horizontal sign, only for a nonzero magnitude.
+    #[wire(domain = Flag)]
     pub gefv_pupil_left_eye_dx_coordinate_sign_flag: Option<bool>,
     /// Vertical magnitude for the left pupil.
+    #[wire(domain = Numeric)]
     pub gefv_pupil_left_eye_dy_coordinate_abs: Option<u64>,
     /// Vertical sign, only for a nonzero magnitude.
+    #[wire(domain = Flag)]
     pub gefv_pupil_left_eye_dy_coordinate_sign_flag: Option<bool>,
     /// Horizontal magnitude for the right pupil.
+    #[wire(domain = Numeric)]
     pub gefv_pupil_right_eye_dx_coordinate_abs: Option<u64>,
     /// Horizontal sign, only for a nonzero magnitude.
+    #[wire(domain = Flag)]
     pub gefv_pupil_right_eye_dx_coordinate_sign_flag: Option<bool>,
     /// Vertical magnitude for the right pupil.
+    #[wire(domain = Numeric)]
     pub gefv_pupil_right_eye_dy_coordinate_abs: Option<u64>,
     /// Vertical sign, only for a nonzero magnitude.
+    #[wire(domain = Flag)]
     pub gefv_pupil_right_eye_dy_coordinate_sign_flag: Option<bool>,
     /// Logical payload-relative range for the embedded bitstream.
+    #[wire(domain = Opaque)]
     pub gefv_nn_payload_byte: Option<VvcNeuralBitstream>,
 }
 

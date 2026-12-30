@@ -58,39 +58,49 @@ fn component(
 #[wire(name = "intrinsic_view", spec = media_standards::H274_V4, syntax = "8.20.1", semantics = "8.20.2")]
 pub struct VvcIntrinsicView {
     /// True for a negative horizontal focal length.
+    #[wire(domain = Flag)]
     pub sign_focal_length_x: bool,
     /// Exponent code of the horizontal focal length.
     #[wire(values = VvcCameraExponent)]
     pub exponent_focal_length_x: VvcCameraExponent,
     /// Variable-width mantissa of the horizontal focal length.
+    #[wire(domain = Numeric)]
     pub mantissa_focal_length_x: u64,
     /// True for a negative vertical focal length.
+    #[wire(domain = Flag)]
     pub sign_focal_length_y: bool,
     /// Exponent code of the vertical focal length.
     #[wire(values = VvcCameraExponent)]
     pub exponent_focal_length_y: VvcCameraExponent,
     /// Variable-width mantissa of the vertical focal length.
+    #[wire(domain = Numeric)]
     pub mantissa_focal_length_y: u64,
     /// True for a negative horizontal principal point coordinate.
+    #[wire(domain = Flag)]
     pub sign_principal_point_x: bool,
     /// Exponent code of the horizontal principal point coordinate.
     #[wire(values = VvcCameraExponent)]
     pub exponent_principal_point_x: VvcCameraExponent,
     /// Variable-width mantissa of the horizontal principal point coordinate.
+    #[wire(domain = Numeric)]
     pub mantissa_principal_point_x: u64,
     /// True for a negative vertical principal point coordinate.
+    #[wire(domain = Flag)]
     pub sign_principal_point_y: bool,
     /// Exponent code of the vertical principal point coordinate.
     #[wire(values = VvcCameraExponent)]
     pub exponent_principal_point_y: VvcCameraExponent,
     /// Variable-width mantissa of the vertical principal point coordinate.
+    #[wire(domain = Numeric)]
     pub mantissa_principal_point_y: u64,
     /// True for a negative skew factor.
+    #[wire(domain = Flag)]
     pub sign_skew_factor: bool,
     /// Exponent code of the skew factor.
     #[wire(values = VvcCameraExponent)]
     pub exponent_skew_factor: VvcCameraExponent,
     /// Variable-width mantissa of the skew factor.
+    #[wire(domain = Numeric)]
     pub mantissa_skew_factor: u64,
 }
 
@@ -158,15 +168,19 @@ impl VvcIntrinsicView {
 #[wire(name = "intrinsic_parameters", spec = media_standards::H274_V4, syntax = "8.20.1", semantics = "8.20.2")]
 pub struct VvcIntrinsicParameters {
     /// One set can apply to every camera, including a single camera.
+    #[wire(domain = Flag)]
     pub intrinsic_params_equal_flag: bool,
     /// Negative binary exponent of the maximum focal length truncation error.
+    #[wire(domain = Numeric)]
     pub prec_focal_length: u8,
     /// Negative binary exponent of the maximum principal point truncation error.
+    #[wire(domain = Numeric)]
     pub prec_principal_point: u8,
     /// Negative binary exponent of the maximum skew truncation error.
+    #[wire(domain = Numeric)]
     pub prec_skew_factor: u8,
     /// Exactly the sets present in syntax order, without expanding shared data.
-    #[wire(rename = "view")]
+    #[wire(domain = Structure, rename = "view")]
     pub views: Box<[VvcIntrinsicView]>,
 }
 
@@ -198,11 +212,13 @@ impl VvcIntrinsicParameters {
 #[wire(name = "rotation_element", spec = media_standards::H274_V4, syntax = "8.20.1", semantics = "8.20.2")]
 pub struct VvcRotationElement {
     /// True for a negative rotation matrix entry.
+    #[wire(domain = Flag)]
     pub sign_r: bool,
     /// Exponent code of the rotation matrix entry.
     #[wire(values = VvcCameraExponent)]
     pub exponent_r: VvcCameraExponent,
     /// Variable-width mantissa of the rotation matrix entry.
+    #[wire(domain = Numeric)]
     pub mantissa_r: u64,
 }
 
@@ -211,14 +227,16 @@ pub struct VvcRotationElement {
 #[wire(name = "extrinsic_row", spec = media_standards::H274_V4, syntax = "8.20.1", semantics = "8.20.2")]
 pub struct VvcExtrinsicRow {
     /// Three columns of the rotation matrix in Table 16 order.
-    #[wire(rename = "column")]
+    #[wire(domain = Structure, rename = "column")]
     pub columns: [VvcRotationElement; 3],
     /// True for a negative translation vector component.
+    #[wire(domain = Flag)]
     pub sign_t: bool,
     /// Exponent code of the translation vector component.
     #[wire(values = VvcCameraExponent)]
     pub exponent_t: VvcCameraExponent,
     /// Variable-width mantissa of the translation vector component.
+    #[wire(domain = Numeric)]
     pub mantissa_t: u64,
 }
 
@@ -253,7 +271,7 @@ impl VvcExtrinsicRow {
 #[wire(name = "extrinsic_view", spec = media_standards::H274_V4, syntax = "8.20.1", semantics = "8.20.2")]
 pub struct VvcExtrinsicView {
     /// Rotation matrix and translation vector in row order.
-    #[wire(rename = "row")]
+    #[wire(domain = Structure, rename = "row")]
     pub rows: [VvcExtrinsicRow; 3],
 }
 
@@ -289,11 +307,13 @@ impl VvcExtrinsicView {
 #[wire(name = "extrinsic_parameters", spec = media_standards::H274_V4, syntax = "8.20.1", semantics = "8.20.2")]
 pub struct VvcExtrinsicParameters {
     /// Negative binary exponent of the maximum rotation truncation error.
+    #[wire(domain = Numeric)]
     pub prec_rotation_param: u8,
     /// Negative binary exponent of the maximum translation truncation error.
+    #[wire(domain = Numeric)]
     pub prec_translation_param: u8,
     /// One extrinsic parameter set per camera in SDI view order.
-    #[wire(rename = "view")]
+    #[wire(domain = Structure, rename = "view")]
     pub views: Box<[VvcExtrinsicView]>,
 }
 
@@ -318,14 +338,17 @@ impl VvcExtrinsicParameters {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "multiview_acquisition_info", spec = media_standards::H274_V4, syntax = "8.20.1", semantics = "8.20.2")]
-#[wire_transient(intrinsic_param_flag, doc = "Intrinsic camera parameters follow.")]
-#[wire_transient(extrinsic_param_flag, doc = "Extrinsic camera parameters follow.")]
+#[wire_transient(intrinsic_param_flag, domain = Flag, doc = "Intrinsic camera parameters follow.")]
+#[wire_transient(extrinsic_param_flag, domain = Flag, doc = "Extrinsic camera parameters follow.")]
 pub struct VvcMultiviewAcquisitionInfo {
     /// Always present, including when both sets are absent or shared.
+    #[wire(domain = Numeric)]
     pub num_views_minus1: u8,
     /// Optional intrinsics, shared by all views or signalled separately.
+    #[wire(domain = Structure)]
     pub intrinsic: Option<VvcIntrinsicParameters>,
     /// Optional rotation matrices and translation vectors.
+    #[wire(domain = Structure)]
     pub extrinsic: Option<VvcExtrinsicParameters>,
 }
 

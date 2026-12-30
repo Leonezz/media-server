@@ -37,50 +37,68 @@ pub enum VvcNeuralPadding {
 #[wire(name="filter_format",spec=media_standards::H274_V4,syntax="8.28.1.1",semantics="8.28.1.2")]
 #[wire_transient(
     nnpfc_num_input_pics_minus1,
+    domain = Numeric,
     doc = "Number of input pictures minus one. A single input has no explicit flags."
 )]
 #[wire_scope(inputs, doc = "Pictures in reverse output order.")]
 #[wire_scope(intervals, doc = "Consecutive picture pairs in reverse output order.")]
 pub struct VvcNeuralFormat {
     /// Ordered input-to-output flags. Omitted for a single input.
+    #[wire(domain = Flag)]
     pub nnpfc_input_pic_filtering_flag: Option<Box<[bool]>>,
     /// Replace absent inputs with zeros instead of a neighbouring picture.
+    #[wire(domain = Flag)]
     pub nnpfc_absent_input_pic_zero_flag: Option<bool>,
     /// Chroma upsampling output, true for 4:4:4, false for 4:2:2.
+    #[wire(domain = Flag)]
     pub nnpfc_out_sub_c_flag: Option<bool>,
     /// Chroma format following colourization.
     #[wire(values=VvcNeuralColourFormat)]
     pub nnpfc_out_colour_format_idc: Option<VvcNeuralColourFormat>,
     /// Resampling factors before any spatial extrapolation.
+    #[wire(domain = Structure)]
     pub resampling: Option<VvcNeuralResampling>,
     /// Number of interpolated pictures between adjacent inputs.
+    #[wire(domain = Numeric)]
     pub nnpfc_interpolated_pics: Box<[u8]>,
     /// Extrapolated picture count minus one.
+    #[wire(domain = Numeric)]
     pub nnpfc_extrapolated_pics_minus1: Option<u8>,
     /// Signed spatial extrapolation offsets.
+    #[wire(domain = Structure)]
     pub spatial: Option<VvcNeuralSpatialOffsets>,
     /// Tensor formatting and auxiliary data.
+    #[wire(domain = Structure)]
     pub tensor: VvcNeuralTensor,
     /// Overlap in luma samples. Inferred zero for spatial extrapolation.
+    #[wire(domain = Numeric)]
     pub nnpfc_overlap: Option<u16>,
     /// A fixed patch size is inferred for spatial extrapolation.
+    #[wire(domain = Flag)]
     pub nnpfc_constant_patch_size_flag: Option<bool>,
     /// Width of a fixed input patch minus one.
+    #[wire(domain = Numeric)]
     pub nnpfc_patch_width_minus1: Option<u16>,
     /// Height of a fixed input patch minus one.
+    #[wire(domain = Numeric)]
     pub nnpfc_patch_height_minus1: Option<u16>,
     /// Extended width step excluding overlap, minus one.
+    #[wire(domain = Numeric)]
     pub nnpfc_extended_patch_width_cd_delta_minus1: Option<u16>,
     /// Extended height step excluding overlap, minus one.
+    #[wire(domain = Numeric)]
     pub nnpfc_extended_patch_height_cd_delta_minus1: Option<u16>,
     /// Table 23 sample padding process.
     #[wire(values=VvcNeuralPadding)]
     pub nnpfc_padding_type: VvcNeuralPadding,
     /// Fixed luma padding in the input picture's sample domain.
+    #[wire(domain = Numeric)]
     pub nnpfc_luma_padding_val: Option<u32>,
     /// Fixed Cb padding in the input picture's sample domain.
+    #[wire(domain = Numeric)]
     pub nnpfc_cb_padding_val: Option<u32>,
     /// Fixed Cr padding in the input picture's sample domain.
+    #[wire(domain = Numeric)]
     pub nnpfc_cr_padding_val: Option<u32>,
 }
 
@@ -88,12 +106,16 @@ pub struct VvcNeuralFormat {
 #[wire(name="resampling",spec=media_standards::H274_V4,syntax="8.28.1.1",semantics="8.28.1.2")]
 pub struct VvcNeuralResampling {
     /// Horizontal numerator minus one.
+    #[wire(domain = Numeric)]
     pub nnpfc_pic_width_num_minus1: u16,
     /// Horizontal denominator minus one.
+    #[wire(domain = Numeric)]
     pub nnpfc_pic_width_denom_minus1: u16,
     /// Vertical numerator minus one.
+    #[wire(domain = Numeric)]
     pub nnpfc_pic_height_num_minus1: u16,
     /// Vertical denominator minus one.
+    #[wire(domain = Numeric)]
     pub nnpfc_pic_height_denom_minus1: u16,
 }
 
@@ -101,12 +123,16 @@ pub struct VvcNeuralResampling {
 #[wire(name="spatial_extrapolation",spec=media_standards::H274_V4,syntax="8.28.1.1",semantics="8.28.1.2")]
 pub struct VvcNeuralSpatialOffsets {
     /// Left offset in output chroma sample spacing.
+    #[wire(domain = Numeric)]
     pub nnpfc_spatial_extrapolation_left_offset: i32,
     /// Right offset in output chroma sample spacing.
+    #[wire(domain = Numeric)]
     pub nnpfc_spatial_extrapolation_right_offset: i32,
     /// Top offset in output chroma sample spacing.
+    #[wire(domain = Numeric)]
     pub nnpfc_spatial_extrapolation_top_offset: i32,
     /// Bottom offset in output chroma sample spacing.
+    #[wire(domain = Numeric)]
     pub nnpfc_spatial_extrapolation_bottom_offset: i32,
 }
 

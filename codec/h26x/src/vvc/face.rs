@@ -147,10 +147,12 @@ pub enum VvcFaceChromaKeyPurpose {
 #[wire(name="chroma_key",spec=media_standards::H274_V4,syntax="8.36.1.1",semantics="8.36.1.2")]
 #[wire_transient(
     gfv_chroma_key_value_present_flag,
+    domain = Flag,
     doc = "An explicit value for this component follows."
 )]
 #[wire_transient(
     gfv_chroma_key_thr_present_flag,
+    domain = Flag,
     doc = "The thresholds are present as a pair."
 )]
 #[wire_scope(component, doc = "One of the three colour components.")]
@@ -159,10 +161,13 @@ pub struct VvcFaceChromaKey {
     #[wire(values=VvcFaceChromaKeyPurpose)]
     pub gfv_chroma_key_purpose_idc: VvcFaceChromaKeyPurpose,
     /// Original component values, prior to applying defaults.
+    #[wire(domain = Numeric)]
     pub gfv_chroma_key_value: [Option<u8>; 3],
     /// Lower threshold if explicitly signalled.
+    #[wire(domain = Numeric)]
     pub gfv_chroma_key_thr_lower: Option<u8>,
     /// Difference between the two thresholds minus one.
+    #[wire(domain = Numeric)]
     pub gfv_chroma_key_thr_upper_delta_minus1: Option<u8>,
 }
 
@@ -267,42 +272,54 @@ impl Network {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="generative_face_video",spec=media_standards::H274_V4,syntax="8.36.1.1",semantics="8.36.1.2",reference(spec=media_standards::H266_V4,clause="Annex D.12.18",role=semantics))]
-#[wire_transient(gfv_nn_present_flag, doc = "The translator network is signalled.")]
-#[wire_transient(gfv_nn_alignment_zero_bit_a, doc = "Align the two URI strings.")]
-#[wire_transient(gfv_nn_alignment_zero_bit_b, doc = "Align the embedded network bytes.")]
+#[wire_transient(gfv_nn_present_flag, domain = Flag, doc = "The translator network is signalled.")]
+#[wire_transient(gfv_nn_alignment_zero_bit_a, domain = Reserved, doc = "Align the two URI strings.")]
+#[wire_transient(gfv_nn_alignment_zero_bit_b, domain = Reserved, doc = "Align the embedded network bytes.")]
 #[wire_transient(
     gfv_chroma_key_info_present_flag,
+    domain = Flag,
     doc = "Chroma key information is present."
 )]
-#[wire_transient(gfv_coordinate_present_flag, doc = "Facial keypoints are present.")]
-#[wire_transient(gfv_matrix_present_flag, doc = "Matrix parameters are present.")]
+#[wire_transient(gfv_coordinate_present_flag, domain = Flag, doc = "Facial keypoints are present.")]
+#[wire_transient(gfv_matrix_present_flag, domain = Flag, doc = "Matrix parameters are present.")]
 #[wire_scope(uri_alignment, doc = "Zero alignment bits before the two URI strings.")]
 #[wire_scope(data_alignment, doc = "Zero alignment bits before the network bytes.")]
 pub struct VvcGenerativeFaceVideo {
     /// Identifier local to this layer's CLVS.
+    #[wire(domain = Identifier)]
     pub gfv_id: u32,
     /// Instance of this identifier in the picture unit.
+    #[wire(domain = Numeric)]
     pub gfv_cnt: u16,
     /// Explicit base picture declaration, only at count zero.
+    #[wire(domain = Flag)]
     pub gfv_base_pic_flag: Option<bool>,
     /// Fusion picture flag for a non-base instance at count zero.
+    #[wire(domain = Flag)]
     pub gfv_fusion_pic_flag: Option<bool>,
     /// Translator network transport. No network is accessed.
     #[wire(values=VvcNeuralMode)]
     pub gfv_nn_mode_idc: Option<VvcNeuralMode>,
     /// Format identifier for external data.
+    #[wire(domain = Text)]
     pub gfv_nn_tag_uri: Option<VvcNeuralText>,
     /// Location of external data.
+    #[wire(domain = Text)]
     pub gfv_nn_uri: Option<VvcNeuralText>,
     /// Chroma key information in the base picture.
+    #[wire(domain = Structure)]
     pub chroma_key: Option<VvcFaceChromaKey>,
     /// Low confidence in the signalled parameters.
+    #[wire(domain = Flag)]
     pub gfv_low_confidence_face_parameter_flag: bool,
     /// Absolute or predicted coordinates.
+    #[wire(domain = Structure)]
     pub keypoints: Option<VvcFaceKeypoints>,
     /// Unread if keypoint prediction requires an unknown layout.
+    #[wire(domain = Structure)]
     pub matrices: Option<VvcFaceMatrices>,
     /// Logical payload-relative range for the embedded bitstream.
+    #[wire(domain = Opaque)]
     pub gfv_nn_payload_byte: Option<VvcNeuralBitstream>,
 }
 

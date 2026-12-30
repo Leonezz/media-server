@@ -108,13 +108,13 @@ impl<T: Eq> Declaration<T> {
 #[wire(name = "decoded_picture_hash_components", spec = media_standards::H274_V4, syntax = "8.8.1", semantics = "8.8.2")]
 pub struct VvcPictureHashes {
     /// One of sixteen MD5 digest octets for the current component, in bitstream order.
-    #[wire(rename = "dph_sei_picture_md5", hex)]
+    #[wire(domain = Bytes, rename = "dph_sei_picture_md5", hex)]
     md5: Declaration<[u8; 16]>,
     /// Cyclic redundancy check of the current decoded component.
-    #[wire(rename = "dph_sei_picture_crc", hex)]
+    #[wire(domain = Bytes, rename = "dph_sei_picture_crc", hex)]
     crc: Declaration<u16>,
     /// Position-dependent checksum of the current decoded component.
-    #[wire(rename = "dph_sei_picture_checksum", hex)]
+    #[wire(domain = Bytes, rename = "dph_sei_picture_checksum", hex)]
     checksum: Declaration<u32>,
     #[wire(skip)]
     reserved: Option<(u8, bool)>,
@@ -187,15 +187,17 @@ impl VvcPictureHashes {
 #[wire_transient(dph_sei_hash_type, values = HashMethod, doc = "Method used for every component in this declaration.")]
 #[wire_transient(
     dph_sei_single_component_flag,
+    domain = Flag,
     doc = "One component when set and three components otherwise."
 )]
 #[wire_scope(component, doc = "Decoded component in luma, Cb, Cr order.")]
 #[wire_scope(octet, doc = "Octet index within one component digest.")]
 pub struct VvcDecodedPictureHash {
     /// Method and signalled component count, independent of the active SPS.
-    #[wire(rename = "decoded_picture_hash")]
+    #[wire(domain = Structure, rename = "decoded_picture_hash")]
     hash: VvcPictureHash,
     /// Reserved bits ignored by decoders, including when nonzero.
+    #[wire(domain = Reserved)]
     pub dph_sei_reserved_zero_7bits: u8,
 }
 

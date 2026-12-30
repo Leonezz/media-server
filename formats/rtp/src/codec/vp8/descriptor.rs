@@ -330,59 +330,72 @@ impl From<Vp8TemporalKeyField> for u8 {
 #[wire(name = "vp8_payload_descriptor", spec = media_standards::RFC7741, syntax = "4.2")]
 #[wire_transient(
     header_byte,
+    domain = Structure,
     doc = "Required first descriptor octet packing X, reserved, N, S, reserved, and 3-bit PID fields."
 )]
 #[wire_transient(
     x,
+    domain = Flag,
     doc = "Signals an extension octet containing the I, L, T and K presence flags."
 )]
 #[wire_transient(
     r1,
+    domain = Reserved,
     doc = "First reserved bit in the descriptor. Senders write zero and receivers ignore it."
 )]
 #[wire_transient(
     r2,
+    domain = Reserved,
     doc = "Second reserved bit in the descriptor. Senders write zero and receivers ignore it."
 )]
 #[wire_transient(
     ext_byte,
+    domain = Bitmask,
     doc = "Optional extension control octet (present when X=1) packing I, L, T, K flags and 4 reserved bits."
 )]
 #[wire_transient(
     i,
+    domain = Flag,
     doc = "Signals a PictureID, with its M bit selecting a 7-bit or 15-bit identifier."
 )]
 #[wire_transient(
     l,
+    domain = Flag,
     doc = "Signals the eight-bit index of the associated temporal base-layer picture."
 )]
 #[wire_transient(
     t,
+    domain = Flag,
     doc = "Makes TID and the layer-sync bit meaningful in the shared extension octet. K alone also carries the octet."
 )]
 #[wire_transient(
     k,
+    domain = Flag,
     doc = "Makes the five-bit keyframe index meaningful in the shared extension octet. T alone also carries the octet."
 )]
 #[wire_transient(
     rsv,
+    domain = Reserved,
     doc = "Four reserved extension bits that senders set to zero and receivers ignore."
 )]
 pub struct Vp8PayloadDescriptor {
     /// `N`: Non-reference frame (`true` => frame may be discarded without affecting other frames).
-    #[wire(rename = "n")]
+    #[wire(domain = Flag, rename = "n")]
     pub non_reference: bool,
     /// `S`: Start of VP8 partition (`true` when the first payload octet is the start of partition `PID`).
-    #[wire(rename = "s")]
+    #[wire(domain = Flag, rename = "s")]
     pub start_of_partition: bool,
     /// `PID`: Partition index (`0..=7`).
-    #[wire(rename = "pid")]
+    #[wire(domain = Numeric, rename = "pid")]
     pub partition_index: Vp8PartitionIndex,
     /// `I`: Optional 7-bit or 15-bit PictureID.
+    #[wire(domain = Identifier)]
     pub picture_id: Option<Vp8PictureId>,
     /// `L`: Optional 8-bit temporal level zero index (`TL0PICIDX`).
+    #[wire(domain = Numeric)]
     pub tl0_pic_idx: Option<u8>,
-    /// `T`/`K`: Optional temporal layer ID (`TID` + `Y`) and/or 5-bit `KEYIDX`.
+    /// Shared octet. T enables the 2-bit temporal layer ID and layer-sync flag, K enables the low 5-bit keyframe index.
+    #[wire(domain = Contextual)]
     pub temporal_key: Option<Vp8TemporalKeyField>,
 }
 

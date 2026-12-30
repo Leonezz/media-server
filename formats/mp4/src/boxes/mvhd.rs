@@ -13,38 +13,44 @@ pub const IDENTITY_MATRIX: [i32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 
 /// `MovieHeaderBox` (`mvhd` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "mvhd", spec = media_standards::ISO_14496_12_2026, syntax = "8.2.2.2")]
-#[wire_transient(reserved_16, doc = "2-byte reserved zero padding following volume.")]
+#[wire_transient(reserved_16, domain = Reserved, doc = "2-byte reserved zero padding following volume.")]
 #[wire_transient(
     reserved_64,
+    domain = Reserved,
     doc = "8-byte reserved zero padding preceding the transformation matrix."
 )]
 #[wire_transient(
     pre_defined,
+    domain = Fixed,
     doc = "24-byte pre-defined zero block between matrix and next_track_id."
 )]
 pub struct MovieHeaderBox {
     /// FullBox header. Version 0 uses 32-bit and version 1 uses 64-bit timestamps and duration.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Movie creation time in seconds since midnight 1904-01-01 UTC (32-bit in version 0, 64-bit in version 1).
+    #[wire(domain = Numeric)]
     pub creation_time: u64,
     /// Movie last modification time in seconds since midnight 1904-01-01 UTC (32-bit in version 0, 64-bit in version 1).
+    #[wire(domain = Numeric)]
     pub modification_time: u64,
     /// Nonzero movie clock frequency in ticks per second used by mvhd, tkhd, and elst durations.
-    #[wire(unit = "ticks/s")]
+    #[wire(domain = Numeric, unit = "ticks/s")]
     pub timescale: NonZeroU32,
     /// Presentation duration of the longest track in movie timescale ticks (32-bit in version 0, 64-bit in version 1).
-    #[wire(unit = "ticks")]
+    #[wire(domain = Numeric, unit = "ticks")]
     pub duration: u64,
     /// Preferred playback rate as a signed 16.16 fixed-point value (0x00010000 for 1.0 normal speed).
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub rate: i32,
     /// Preferred playback volume as a signed 8.8 fixed-point value (0x0100 for 1.0 full volume).
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub volume: i16,
     /// Nine 32-bit entries (indexed 0..9) forming the 3x3 video transformation matrix (16.16, last column 2.30 fixed-point).
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub matrix: [i32; 9],
     /// Nonzero integer greater than every track_id currently in the movie, reserved for the next added track.
+    #[wire(domain = Identifier)]
     pub next_track_id: u32,
 }
 

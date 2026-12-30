@@ -81,6 +81,24 @@ fn mirrored(field: FieldSpec, actual: u8, expected: Option<u8>) -> Result<u8, Id
     Ok(actual)
 }
 
+#[derive(wire_codec::InspectLabel)]
+#[repr(u8)]
+#[inspect(table = "id3v2.major")]
+enum MajorVersion {
+    /// Header with unsynchronisation and compression flags.
+    #[inspect(label = "ID3v2.2", spec = media_standards::ID3V2_2, clause = "3.1")]
+    V22 = 2,
+    /// Header with extended header and experimental flags.
+    #[inspect(label = "ID3v2.3", spec = media_standards::ID3V2_3, clause = "3.1")]
+    V23 = 3,
+    /// Header with an optional mirrored footer.
+    #[inspect(label = "ID3v2.4", spec = media_standards::ID3V2_4, clause = "3.1")]
+    V24 = 4,
+    /// Neither version octet may contain this value.
+    #[inspect(status = forbidden, spec = media_standards::ID3V2_4, clause = "3.1")]
+    Forbidden = 0xff,
+}
+
 /// Version-dependent 8-bit ID3v2 header or footer flags bitfield.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -92,17 +110,20 @@ fn mirrored(field: FieldSpec, actual: u8, expected: Option<u8>) -> Result<u8, Id
 )]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "Trailing reserved flag bits (6 bits in v2.2, 5 in v2.3, 4 in v2.4).",
     note = "All undefined flag bits must be zero."
 )]
 pub struct Id3v2Flags {
     /// Indicates whether tag-level unsynchronisation was applied (bit 7).
+    #[wire(domain = Flag)]
     pub unsynchronisation: bool,
-    /// Defined only in v2.2 (bit 6). The body remains opaque when this flag is set.
-    #[wire(direct_only, spec = media_standards::ID3V2_2, syntax = "3.1")]
+    /// Set when ID3v2.2 tag compression is indicated (bit 6).
+    #[wire(domain = Flag, direct_only, spec = media_standards::ID3V2_2, syntax = "3.1")]
     pub compression: bool,
     /// Indicates whether an extended header precedes the frames (bit 6 in v2.3 and v2.4).
     #[wire(
+        domain = Flag,
         direct_only,
         reference(spec = media_standards::ID3V2_4, clause = "3.1", role = syntax),
         reference(spec = media_standards::ID3V2_3, clause = "3.1", role = syntax)
@@ -110,6 +131,7 @@ pub struct Id3v2Flags {
     pub extended_header: bool,
     /// Marks the tag as experimental (bit 5 in v2.3 and v2.4).
     #[wire(
+        domain = Flag,
         direct_only,
         reference(spec = media_standards::ID3V2_4, clause = "3.1", role = syntax),
         reference(spec = media_standards::ID3V2_3, clause = "3.1", role = syntax)
@@ -117,6 +139,7 @@ pub struct Id3v2Flags {
     pub experimental: bool,
     /// Indicates whether a 10-byte mirrored footer follows the tag body (bit 4 in v2.4 only).
     #[wire(
+        domain = Flag,
         direct_only,
         spec = media_standards::ID3V2_4,
         syntax = "3.1",
@@ -135,11 +158,12 @@ impl Id3v2Flags {
             })
         };
         let unsynchronisation = flag(f.unsynchronisation, mirror.map(|m| m.unsynchronisation))?;
-        let compression = major == 2 && flag(f.compression, None)?;
-        let extended_header =
-            major >= 3 && flag(f.extended_header, mirror.map(|m| m.extended_header))?;
-        let experimental = major >= 3 && flag(f.experimental, mirror.map(|m| m.experimental))?;
-        let footer = major == 4 && flag(f.footer, mirror.map(|m| m.footer))?;
+        let compression = major == MajorVersion::V22 as u8 && flag(f.compression, None)?;
+        let extended_header = major >= MajorVersion::V23 as u8
+            && flag(f.extended_header, mirror.map(|m| m.extended_header))?;
+        let experimental = major >= MajorVersion::V23 as u8
+            && flag(f.experimental, mirror.map(|m| m.experimental))?;
+        let footer = major == MajorVersion::V24 as u8 && flag(f.footer, mirror.map(|m| m.footer))?;
         b.try_map_bits(f.reserved, 8 - u32::from(major), |raw| {
             if raw == 0 {
                 Ok(0u8)
@@ -171,6 +195,7 @@ impl Id3v2Flags {
 )]
 #[wire_transient(
     signature,
+    domain = Fixed,
     doc = "3-byte ASCII identifier: ID3 for a tag header or 3DI for a mirrored v2.4 footer.",
     note = "Must be ID3 at the tag start or 3DI in an ID3v2.4 footer.",
     reference(spec = media_standards::ID3V2_4, clause = "3.4", role = syntax)
@@ -186,17 +211,20 @@ impl Id3v2Flags {
 )]
 #[wire_transient(
     high_bit,
+    domain = Fixed,
     doc = "Most significant bit (bit 7) of a synchsafe size octet.",
     constraint = "6.2",
     note = "Must be zero to prevent false MPEG frame synchronization patterns."
 )]
 #[wire_transient(
     part,
+    domain = Numeric,
     doc = "7-bit big-endian payload digit contributing to the 28-bit synchsafe tag body size.",
     reference(spec = media_standards::ID3V2_4, clause = "6.2", role = semantics)
 )]
 #[wire_computed(
     body_size,
+    domain = Numeric,
     unit = "bytes",
     doc = "Derived 28-bit physical tag body byte length assembled from the four 7-bit synchsafe size parts, excluding the 10-byte header and optional 10-byte v2.4 footer.",
     semantics = "3.1",
@@ -204,12 +232,13 @@ impl Id3v2Flags {
 )]
 pub struct Id3v2Header {
     /// ID3v2 major version number identifying the tag structure.
-    #[wire(note = "The major version byte must not be 255.")]
+    #[wire(values = MajorVersion, note = "The major version byte must not be 255.")]
     pub major: u8,
     /// Minor revision of the ID3v2 tag format.
-    #[wire(note = "Must never be 255.")]
+    #[wire(domain = Numeric, note = "Must never be 255.")]
     pub revision: u8,
     /// Version-dependent 8-bit header or footer flags bitfield.
+    #[wire(domain = Bitmask)]
     pub flags: Id3v2Flags,
     /// Physical size excluding the header and optional footer.
     #[wire(skip)]
@@ -227,13 +256,13 @@ impl Id3v2Header {
         let f = Self::F;
         signature(c, f.signature, if mirror.is_some() { "3DI" } else { "ID3" })?;
         let major = c.try_map_u8(f.major, |v| {
-            if !(2..=4).contains(&v) {
+            if !(MajorVersion::V22 as u8..=MajorVersion::V24 as u8).contains(&v) {
                 return Err(Id3Error::Major(v));
             }
             mirrored(f.major, v, mirror.map(|header| header.major))
         })?;
         let revision = c.try_map_u8(f.revision, |v| {
-            if v == 0xff {
+            if v == MajorVersion::Forbidden as u8 {
                 return Err(Id3Error::Revision);
             }
             mirrored(f.revision, v, mirror.map(|header| header.revision))
@@ -308,6 +337,7 @@ impl WireDecode for Id3v2Header {
 pub struct Id3v2Tag {
     /// Leading 10-byte ID3v2 header declaring version, flags, and synchsafe body size.
     #[wire(
+        domain = Structure,
         direct_only,
         reference(spec = media_standards::ID3V2_4, clause = "3.1", role = syntax),
         reference(spec = media_standards::ID3V2_3, clause = "3.1", role = syntax),
@@ -315,6 +345,7 @@ pub struct Id3v2Tag {
     )]
     pub header: Id3v2Header,
     /// Raw tag body bytes of length header.body_size (including any extended header, frames, unsynchronisation bytes, and padding).
+    #[wire(domain = Opaque)]
     pub body: Bytes,
 }
 
@@ -351,6 +382,59 @@ impl WireFrame for Id3v2Tag {
     }
 }
 
+// Appendix A separates the 80 original genre codes from the Winamp extension.
+// Codes beyond this edition are retained without assuming a later vendor list.
+macro_rules! genres {
+    (standard { $($code:literal => $name:literal),+ $(,)? }
+     winamp { $($ext:literal => $extra:literal),+ $(,)? }) => {
+        wire_codec::value_table! {
+            Genre, "id3v1.genre", media_standards::ID3V2_3, "Appendix A",
+            [
+                $((Exact($code), Assigned, $name, "Original ID3v1 genre."),)+
+                $((Exact($ext), Private, $extra, "Winamp extension to the ID3v1 genre list."),)+
+            ]
+        }
+    };
+}
+
+genres! {
+    standard {
+        0 => "Blues", 1 => "Classic Rock", 2 => "Country", 3 => "Dance", 4 => "Disco",
+        5 => "Funk", 6 => "Grunge", 7 => "Hip-Hop", 8 => "Jazz", 9 => "Metal",
+        10 => "New Age", 11 => "Oldies", 12 => "Other", 13 => "Pop", 14 => "R&B",
+        15 => "Rap", 16 => "Reggae", 17 => "Rock", 18 => "Techno", 19 => "Industrial",
+        20 => "Alternative", 21 => "Ska", 22 => "Death Metal", 23 => "Pranks",
+        24 => "Soundtrack", 25 => "Euro-Techno", 26 => "Ambient", 27 => "Trip-Hop",
+        28 => "Vocal", 29 => "Jazz+Funk", 30 => "Fusion", 31 => "Trance",
+        32 => "Classical", 33 => "Instrumental", 34 => "Acid", 35 => "House",
+        36 => "Game", 37 => "Sound Clip", 38 => "Gospel", 39 => "Noise",
+        40 => "AlternRock", 41 => "Bass", 42 => "Soul", 43 => "Punk", 44 => "Space",
+        45 => "Meditative", 46 => "Instrumental Pop", 47 => "Instrumental Rock",
+        48 => "Ethnic", 49 => "Gothic", 50 => "Darkwave", 51 => "Techno-Industrial",
+        52 => "Electronic", 53 => "Pop-Folk", 54 => "Eurodance", 55 => "Dream",
+        56 => "Southern Rock", 57 => "Comedy", 58 => "Cult", 59 => "Gangsta",
+        60 => "Top 40", 61 => "Christian Rap", 62 => "Pop/Funk", 63 => "Jungle",
+        64 => "Native American", 65 => "Cabaret", 66 => "New Wave", 67 => "Psychadelic",
+        68 => "Rave", 69 => "Showtunes", 70 => "Trailer", 71 => "Lo-Fi", 72 => "Tribal",
+        73 => "Acid Punk", 74 => "Acid Jazz", 75 => "Polka", 76 => "Retro",
+        77 => "Musical", 78 => "Rock & Roll", 79 => "Hard Rock",
+    }
+    winamp {
+        80 => "Folk", 81 => "Folk-Rock", 82 => "National Folk", 83 => "Swing",
+        84 => "Fast Fusion", 85 => "Bebob", 86 => "Latin", 87 => "Revival",
+        88 => "Celtic", 89 => "Bluegrass", 90 => "Avantgarde", 91 => "Gothic Rock",
+        92 => "Progressive Rock", 93 => "Psychedelic Rock", 94 => "Symphonic Rock",
+        95 => "Slow Rock", 96 => "Big Band", 97 => "Chorus", 98 => "Easy Listening",
+        99 => "Acoustic", 100 => "Humour", 101 => "Speech", 102 => "Chanson",
+        103 => "Opera", 104 => "Chamber Music", 105 => "Sonata", 106 => "Symphony",
+        107 => "Booty Bass", 108 => "Primus", 109 => "Porn Groove", 110 => "Satire",
+        111 => "Slow Jam", 112 => "Club", 113 => "Tango", 114 => "Samba",
+        115 => "Folklore", 116 => "Ballad", 117 => "Power Ballad", 118 => "Rhythmic Soul",
+        119 => "Freestyle", 120 => "Duet", 121 => "Punk Rock", 122 => "Drum Solo",
+        123 => "Acapella", 124 => "Euro-House", 125 => "Dance Hall",
+    }
+}
+
 /// Fixed 128-byte ID3v1 / ID3v1.1 metadata trailer retaining original code page and padding.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(
@@ -359,29 +443,37 @@ impl WireFrame for Id3v2Tag {
 )]
 #[wire_transient(
     signature,
+    domain = Fixed,
     doc = "3-byte ASCII magic signature identifying the 128-byte ID3v1 trailer.",
     note = "Must be the three ASCII bytes TAG."
 )]
 #[wire_transient(
     separator,
+    domain = Fixed,
     doc = "Zero separator byte at offset 125 delimiting the 28-byte ID3v1.1 comment from the track number.",
     note = "Present only in ID3v1.1 when byte 125 is 0x00 and byte 126 is nonzero."
 )]
 pub struct Id3v1Tag {
     /// 30-byte fixed-width song title field retaining raw code-page bytes and trailing padding.
+    #[wire(domain = Text)]
     pub title: Bytes,
     /// 30-byte fixed-width artist name field retaining raw code-page bytes and trailing padding.
+    #[wire(domain = Text)]
     pub artist: Bytes,
     /// 30-byte fixed-width album title field retaining raw code-page bytes and trailing padding.
+    #[wire(domain = Text)]
     pub album: Bytes,
     /// 4-byte fixed-width ASCII release year field.
+    #[wire(domain = Text)]
     pub year: Bytes,
     /// Fixed-width comment field: 30 bytes in ID3v1, or 28 bytes in ID3v1.1 when a nonzero track follows a zero separator.
+    #[wire(domain = Text)]
     pub comment: Bytes,
     /// 1-based album track number at offset 126, present only in ID3v1.1 when preceded by a zero separator and nonzero.
-    #[wire(note = "Present only in ID3v1.1 (1..=255).")]
+    #[wire(domain = Numeric, note = "Present only in ID3v1.1 (1..=255).")]
     pub track: Option<u8>,
-    /// Single-byte numeric genre index (0..=255; 255 conventionally indicates none or unknown).
+    /// ID3v1 genre code. The conventional unknown marker 255 is outside the published list.
+    #[wire(values = Genre)]
     pub genre: u8,
 }
 

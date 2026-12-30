@@ -15,10 +15,12 @@ use super::{
 )]
 #[wire_transient(
     tx_depth,
+    domain = Numeric,
     doc = "Adaptive symbol for non-lossless intra blocks (> 4x4) in TX_MODE_SELECT specifying how many times to halve the maximum luma transform size (0-1 for max dim 8, 0-2 otherwise)."
 )]
 #[wire_transient(
     txfm_split,
+    domain = Flag,
     doc = "Adaptive flag for non-skip, non-lossless inter blocks in TX_MODE_SELECT at transform depths 0-1. True recursively splits the luma transform region and false keeps the current size."
 )]
 struct Residual;

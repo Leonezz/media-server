@@ -14,26 +14,41 @@ use crate::{
     packet::RtpTrivialPacket,
 };
 
-/// Well-known RFC 4733 §3.2 DTMF telephone event codes (`0..=16`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// DTMF events from RFC 4733 §3.2 and the legacy line flash code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
 #[repr(u8)]
+#[inspect(table = "rtp.telephone_event.dtmf", spec = media_standards::RFC4733, clause = "3.2")]
 pub enum DtmfDigit {
+    #[inspect(label = "0")]
     D0 = 0,
+    #[inspect(label = "1")]
     D1 = 1,
+    #[inspect(label = "2")]
     D2 = 2,
+    #[inspect(label = "3")]
     D3 = 3,
+    #[inspect(label = "4")]
     D4 = 4,
+    #[inspect(label = "5")]
     D5 = 5,
+    #[inspect(label = "6")]
     D6 = 6,
+    #[inspect(label = "7")]
     D7 = 7,
+    #[inspect(label = "8")]
     D8 = 8,
+    #[inspect(label = "9")]
     D9 = 9,
+    #[inspect(label = "*")]
     Star = 10,
+    #[inspect(label = "#")]
     Pound = 11,
     A = 12,
     B = 13,
     C = 14,
     D = 15,
+    /// The former line flash event is deprecated and its code is reserved.
+    #[inspect(status = reserved, clause = "Table 8")]
     Flash = 16,
 }
 
@@ -73,17 +88,19 @@ impl DtmfDigit {
     flags,
     doc = "Packed end-of-event flag, reserved bit, and volume octet."
 )]
-#[wire_transient(reserved, doc = "Reserved bit that must be set to zero.")]
+#[wire_transient(reserved, domain = Reserved, doc = "Reserved bit that must be set to zero.")]
 pub struct DtmfEventPayload {
     /// Eight-bit telephone event code identifying the digit or tone.
+    #[wire(values = DtmfDigit)]
     pub event: u8,
     /// End-of-event flag marking the final packets of a tone.
+    #[wire(domain = Flag)]
     pub end: bool,
     /// Power level of the tone expressed as negative dBm0 (0..=63).
-    #[wire(unit = "dBm0")]
+    #[wire(domain = Numeric, unit = "dBm0")]
     pub volume: u8,
     /// Duration of the tone so far in RTP timestamp units.
-    #[wire(unit = "ticks")]
+    #[wire(domain = Numeric, unit = "ticks")]
     pub duration: u16,
 }
 
@@ -151,9 +168,10 @@ impl WireEncode for DtmfEventPayload {
 /// Validated `a=fmtp` event-code list for `telephone-event`.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "telephone_event_fmtp", spec = media_standards::RFC4733, syntax = "2.4.1")]
-#[wire_transient(comma, doc = "Comma separator between event code entries or ranges.")]
+#[wire_transient(comma, domain = Fixed, doc = "Comma separator between event code entries or ranges.")]
 pub struct TelephoneEventFmtp {
     /// Supported inclusive telephone-event code ranges.
+    #[wire(domain = Structure)]
     pub ranges: Vec<(u8, u8)>,
 }
 
@@ -539,6 +557,21 @@ impl RtpDtmfPacketizer {
 mod tests {
     use super::*;
     use wire_codec::{BitHit, BitPos, NodeStatus, SyntaxValue};
+
+    #[test]
+    fn dtmf_event_codes_resolve_only_the_declared_assignments() {
+        use wire_codec::ValueStatus;
+        for (event, expected) in [
+            (11, Some(("#", ValueStatus::Assigned))),
+            (16, Some(("Flash", ValueStatus::Reserved))),
+            (255, None),
+        ] {
+            let report = DtmfEventPayload::inspect_bytes(vec![event, 0, 0, 1].into());
+            assert_eq!(report.parsed.unwrap().event, event);
+            let node = report.tree.find_by_path("event").unwrap();
+            assert_eq!(node.value_info().map(|v| (v.label, v.status)), expected);
+        }
+    }
 
     #[test]
     fn dtmf_payload_wire_inspect_and_roundtrip() {

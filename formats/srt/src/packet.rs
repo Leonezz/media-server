@@ -17,8 +17,10 @@ use crate::{
 #[wire(name = "srt_data_packet", spec = media_standards::SRT_DRAFT_01)]
 pub struct SrtDataPacket {
     /// Fixed 16-byte SRT data packet header.
+    #[wire(domain = Structure)]
     pub header: DataPacketHeader,
     /// Data payload bytes carried by the packet.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -52,8 +54,10 @@ impl WireEncode for SrtDataPacket {
 #[wire(name = "srt_control_packet", spec = media_standards::SRT_DRAFT_01)]
 pub struct SrtControlPacket {
     /// Fixed 16-byte SRT control packet header.
+    #[wire(domain = Structure)]
     pub header: ControlPacketHeader,
     /// Control Information Field determined by the header type and subtype.
+    #[wire(domain = Structure)]
     pub cif: SrtControlCif,
 }
 

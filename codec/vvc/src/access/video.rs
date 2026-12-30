@@ -18,8 +18,10 @@ use wire_codec::{
 #[wire(name = "profile", spec = media_standards::H266_V4, syntax = "7.3.2.3", semantics = "7.4.3.3")]
 pub struct VvcVpsProfile {
     /// Signal profile and tier explicitly, inferred true for the first PTL.
+    #[wire(domain = Flag)]
     pub vps_pt_present_flag: bool,
     /// Highest temporal sublayer covered by this PTL.
+    #[wire(domain = Numeric)]
     pub vps_ptl_max_tid: u8,
     #[wire(skip)]
     pub profile_tier_level: VvcProfileTierLevel,
@@ -29,6 +31,7 @@ pub struct VvcVpsProfile {
 #[wire(name = "dpb", spec = media_standards::H266_V4, syntax = "7.3.2.3", semantics = "7.4.3.3")]
 pub struct VvcVpsDpb {
     /// Highest temporal sublayer covered by this DPB table.
+    #[wire(domain = Numeric)]
     pub vps_dpb_max_tid: u8,
     #[wire(skip)]
     pub sublayers: Vec<VvcDpbParameters>,
@@ -38,14 +41,19 @@ pub struct VvcVpsDpb {
 #[wire(name = "ols_dpb", spec = media_standards::H266_V4, syntax = "7.3.2.3", semantics = "7.4.3.3")]
 pub struct VvcOlsDpb {
     /// Maximum coded picture width in luma samples.
+    #[wire(domain = Numeric)]
     pub vps_ols_dpb_pic_width: u32,
     /// Maximum coded picture height in luma samples.
+    #[wire(domain = Numeric)]
     pub vps_ols_dpb_pic_height: u32,
     /// Highest permitted chroma format.
+    #[wire(values = VvcChromaFormat)]
     pub vps_ols_dpb_chroma_format: VvcChromaFormat,
     /// Highest permitted sample depth minus eight.
+    #[wire(domain = Numeric)]
     pub vps_ols_dpb_bitdepth_minus8: u8,
     /// Effective index into the VPS DPB tables.
+    #[wire(domain = Numeric)]
     pub vps_ols_dpb_params_idx: u8,
 }
 
@@ -59,6 +67,7 @@ pub struct VvcOlsDpb {
 )]
 pub struct VvcVpsTiming {
     /// Highest temporal sublayer covered by these timing parameters.
+    #[wire(domain = Numeric)]
     pub vps_hrd_max_tid: u8,
     #[wire(skip)]
     pub sublayers: Vec<VvcHrdSublayer>,
@@ -73,26 +82,32 @@ pub struct VvcVpsTiming {
 #[wire_scope(ols_timing, doc = "Explicit timing index in multi-layer OLS order.")]
 #[wire_transient(
     vps_num_output_layer_sets_minus2,
+    domain = Numeric,
     doc = "Number of output layer sets minus two."
 )]
 #[wire_transient(
     vps_num_ptls_minus1,
+    domain = Numeric,
     doc = "Number of profile-tier-level structures minus one."
 )]
 #[wire_transient(
     vps_ptl_alignment_zero_bit,
+    domain = Reserved,
     doc = "Zero padding before profile-tier-level."
 )]
 #[wire_transient(
     vps_num_dpb_params_minus1,
+    domain = Numeric,
     doc = "Number of DPB parameter tables minus one."
 )]
 #[wire_transient(
     vps_timing_hrd_params_present_flag,
+    domain = Flag,
     doc = "Timing and HRD parameters follow."
 )]
 #[wire_transient(
     vps_num_ols_timing_hrd_params_minus1,
+    domain = Numeric,
     doc = "Number of OLS timing tables minus one."
 )]
 #[wire_opaque(vps_extension_data_flag, doc = "Reserved VPS extension data bits.")]
@@ -103,24 +118,29 @@ pub struct VvcVideoParameters {
     #[wire(skip)]
     pub additional_layers: Vec<VvcVpsLayer>,
     /// Effective flag selecting a separate output layer set for every layer.
+    #[wire(domain = Flag)]
     pub vps_each_layer_is_an_ols_flag: bool,
     /// Output layer selection mode when layers are grouped.
+    #[wire(values = VvcOlsMode)]
     pub vps_ols_mode_idc: Option<VvcOlsMode>,
     #[wire(skip)]
     pub output_layer_sets: Vec<VvcOutputLayerSet>,
     #[wire(skip)]
     pub profiles: Vec<VvcVpsProfile>,
     /// All temporal sublayers carry explicit DPB parameters.
+    #[wire(domain = Flag)]
     pub vps_sublayer_dpb_params_present_flag: Option<bool>,
     #[wire(skip)]
     pub dpb_parameters: Vec<VvcVpsDpb>,
     #[wire(skip)]
     pub general_timing_hrd: Option<VvcGeneralTimingHrd>,
     /// All temporal sublayers carry explicit HRD timing.
+    #[wire(domain = Flag)]
     pub vps_sublayer_cpb_params_present_flag: Option<bool>,
     #[wire(skip)]
     pub timing_parameters: Vec<VvcVpsTiming>,
     /// VPS extension syntax is present.
+    #[wire(domain = Flag)]
     pub vps_extension_flag: bool,
     #[wire(skip)]
     pub extension_data_bits: u32,

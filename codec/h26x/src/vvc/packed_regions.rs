@@ -17,36 +17,47 @@ const LAYER_CODES: u64 = 64;
  reference(spec=media_standards::H266_V4,clause="Annex D.12.20",role=semantics))]
 #[wire_transient(
     pri_cancel_flag,
+    domain = Flag,
     doc = "Cancel an earlier persistent PRI in this CLVS."
 )]
-#[wire_transient(pri_num_regions_minus1, doc = "Number of regions minus one.")]
+#[wire_transient(pri_num_regions_minus1, domain = Numeric, doc = "Number of regions minus one.")]
 #[wire_transient(
     pri_multilayer_flag,
+    domain = Flag,
     doc = "Layer identifiers and whole-layer flags are explicit."
 )]
-#[wire_transient(pri_region_id_present_flag, doc = "Region identifiers are explicit.")]
+#[wire_transient(pri_region_id_present_flag, domain = Flag, doc = "Region identifiers are explicit.")]
 #[wire_transient(
     pri_target_pic_params_present_flag,
+    domain = Flag,
     doc = "Target picture size and region positions are explicit."
 )]
 #[wire_transient(
     pri_num_resampling_ratios_minus1,
+    domain = Numeric,
     doc = "Number of explicit ratios. Index zero is unity."
 )]
 pub struct VvcPackedRegionsInfo {
     /// Applies in output order until superseded in this CLVS or the CVS ends.
+    #[wire(domain = Flag)]
     pub pri_persistence_flag: bool,
     /// Scale source coordinates from maximum to current cropped dimensions.
+    #[wire(domain = Flag)]
     pub pri_use_max_dimensions_flag: bool,
     /// Base-2 logarithm of the region unit size in luma samples.
+    #[wire(domain = Numeric)]
     pub pri_log2_unit_size: u8,
     /// Number of bits per position and dimension minus one.
+    #[wire(domain = Numeric)]
     pub pri_region_size_len_minus1: u8,
     /// Signalled dimensions for the optional reconstructed target.
+    #[wire(domain = Structure)]
     pub target: Option<VvcPriTarget>,
     /// Explicit ratios only. The first entry has syntax index 1.
+    #[wire(domain = Structure)]
     pub ratios: Box<[VvcPriRatio]>,
     /// Coded order, independent of region identifier.
+    #[wire(domain = Structure)]
     pub regions: Box<[VvcPriRegion]>,
 }
 
@@ -54,8 +65,10 @@ pub struct VvcPackedRegionsInfo {
 #[wire(name="pri_target",spec=media_standards::H274_V4,syntax="8.39.1",semantics="8.39.2")]
 pub struct VvcPriTarget {
     /// Target width in luma samples minus one.
+    #[wire(domain = Numeric)]
     pub pri_target_pic_width_minus1: u16,
     /// Target height in luma samples minus one.
+    #[wire(domain = Numeric)]
     pub pri_target_pic_height_minus1: u16,
 }
 
@@ -63,16 +76,21 @@ pub struct VvcPriTarget {
 #[wire(name="pri_ratio",spec=media_standards::H274_V4,syntax="8.39.1",semantics="8.39.2")]
 #[wire_transient(
     pri_fixed_aspect_ratio_flag,
+    domain = Flag,
     doc = "Infer the vertical ratio from the horizontal ratio."
 )]
 pub struct VvcPriRatio {
     /// Horizontal numerator minus one.
+    #[wire(domain = Numeric)]
     pub pri_resampling_width_num_minus1: u16,
     /// Horizontal denominator minus one.
+    #[wire(domain = Numeric)]
     pub pri_resampling_width_denom_minus1: u16,
     /// Vertical numerator minus one, inferred from the width when absent.
+    #[wire(domain = Numeric)]
     pub pri_resampling_height_num_minus1: Option<u16>,
     /// Vertical denominator minus one, inferred from the width when absent.
+    #[wire(domain = Numeric)]
     pub pri_resampling_height_denom_minus1: Option<u16>,
 }
 
@@ -80,18 +98,24 @@ pub struct VvcPriRatio {
 #[wire(name="pri_region",spec=media_standards::H274_V4,syntax="8.39.1",semantics="8.39.2")]
 #[wire_transient(
     pri_region_is_a_layer_flag,
+    domain = Flag,
     doc = "The entire cropped layer is the source region."
 )]
 pub struct VvcPriRegion {
     /// Absent means the zero-based region index.
+    #[wire(domain = Identifier)]
     pub pri_region_id: Option<u16>,
     /// Absent means the layer of the containing PU's VCL NAL units.
+    #[wire(domain = Identifier)]
     pub pri_region_layer_id: Option<u8>,
     /// Absent means the whole cropped layer.
+    #[wire(domain = Structure)]
     pub source: Option<VvcPriRectangle>,
     /// Absent means index zero (unity).
+    #[wire(domain = Identifier)]
     pub pri_resampling_ratio_idx: Option<u8>,
     /// Position in the optional reconstructed target.
+    #[wire(domain = Structure)]
     pub target: Option<VvcPriOrigin>,
 }
 
@@ -99,12 +123,16 @@ pub struct VvcPriRegion {
 #[wire(name="pri_rectangle",spec=media_standards::H274_V4,syntax="8.39.1",semantics="8.39.2")]
 pub struct VvcPriRectangle {
     /// Source column in region units.
+    #[wire(domain = Numeric)]
     pub pri_region_top_left_in_units_x: u16,
     /// Source row in region units.
+    #[wire(domain = Numeric)]
     pub pri_region_top_left_in_units_y: u16,
     /// Source width in region units minus one.
+    #[wire(domain = Numeric)]
     pub pri_region_width_in_units_minus1: u16,
     /// Source height in region units minus one.
+    #[wire(domain = Numeric)]
     pub pri_region_height_in_units_minus1: u16,
 }
 
@@ -112,8 +140,10 @@ pub struct VvcPriRectangle {
 #[wire(name="pri_origin",spec=media_standards::H274_V4,syntax="8.39.1",semantics="8.39.2")]
 pub struct VvcPriOrigin {
     /// Target column in region units.
+    #[wire(domain = Numeric)]
     pub pri_target_region_top_left_in_units_x: u16,
     /// Target row in region units.
+    #[wire(domain = Numeric)]
     pub pri_target_region_top_left_in_units_y: u16,
 }
 

@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, WireSchema};
+use wire_codec::{InspectLabel, StructSchema, TextCursor, TextInspect, ValueKey, WireSchema};
 
 use crate::{
     errors::{SipFormatError, SipFormatResult},
@@ -15,61 +15,138 @@ pub const MAX_SIP_HEADER_BYTES: usize = 8 * 1024;
 pub const MAX_SIP_HEADERS: usize = 64;
 pub const MAX_SIP_CONTENT_LENGTH: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
-pub enum SipMethod {
-    Register,
-    Invite,
-    Ack,
-    Bye,
-    Cancel,
-    Message,
-    Info,
-    Subscribe,
-    Notify,
-    Options,
+macro_rules! sip_methods {
+    ($($(#[$attr:meta])* $variant:ident = $token:literal,)+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+        #[inspect(table = "sip.method")]
+        pub enum SipMethod {
+            $(
+                $(#[$attr])*
+                #[inspect(value = $token)]
+                $variant,
+            )+
+        }
+
+        impl SipMethod {
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $token,)+
+                }
+            }
+
+            pub fn parse(raw: &str) -> SipFormatResult<Self> {
+                match raw {
+                    $($token => Ok(Self::$variant),)+
+                    _ => Err(SipFormatError::UnsupportedMethod),
+                }
+            }
+        }
+    };
 }
 
-impl SipMethod {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Register => "REGISTER",
-            Self::Invite => "INVITE",
-            Self::Ack => "ACK",
-            Self::Bye => "BYE",
-            Self::Cancel => "CANCEL",
-            Self::Message => "MESSAGE",
-            Self::Info => "INFO",
-            Self::Subscribe => "SUBSCRIBE",
-            Self::Notify => "NOTIFY",
-            Self::Options => "OPTIONS",
-        }
-    }
+sip_methods! {
+    /// Create, refresh, remove or query address bindings.
+    #[inspect(spec = media_standards::RFC3261, clause = "10")]
+    Register = "REGISTER",
+    /// Establish or modify a session.
+    #[inspect(spec = media_standards::RFC3261, clause = "13")]
+    Invite = "INVITE",
+    /// Acknowledge a final response to INVITE.
+    #[inspect(spec = media_standards::RFC3261, clause = "13")]
+    Ack = "ACK",
+    /// Terminate an established dialog's session.
+    #[inspect(spec = media_standards::RFC3261, clause = "15")]
+    Bye = "BYE",
+    /// Request cancellation of a pending request.
+    #[inspect(spec = media_standards::RFC3261, clause = "9")]
+    Cancel = "CANCEL",
+    /// Deliver a message, including a GB/T 28181 device query or response.
+    #[inspect(spec = media_standards::GB_T_28181_2022, clause = "9.5.1")]
+    Message = "MESSAGE",
+    /// Carry application information within a dialog.
+    #[inspect(spec = media_standards::RFC3261, clause = "27.4")]
+    Info = "INFO",
+    /// Request or update an event subscription.
+    #[inspect(spec = media_standards::GB_T_28181_2022, clause = "9.11.1")]
+    Subscribe = "SUBSCRIBE",
+    /// Report the state of a subscribed event.
+    #[inspect(spec = media_standards::GB_T_28181_2022, clause = "9.11.2")]
+    Notify = "NOTIFY",
+    /// Query capabilities without establishing a session.
+    #[inspect(spec = media_standards::RFC3261, clause = "11")]
+    Options = "OPTIONS",
+}
 
-    pub fn parse(raw: &str) -> SipFormatResult<Self> {
-        match raw {
-            "REGISTER" => Ok(Self::Register),
-            "INVITE" => Ok(Self::Invite),
-            "ACK" => Ok(Self::Ack),
-            "BYE" => Ok(Self::Bye),
-            "CANCEL" => Ok(Self::Cancel),
-            "MESSAGE" => Ok(Self::Message),
-            "INFO" => Ok(Self::Info),
-            "SUBSCRIBE" => Ok(Self::Subscribe),
-            "NOTIFY" => Ok(Self::Notify),
-            "OPTIONS" => Ok(Self::Options),
-            _ => Err(SipFormatError::UnsupportedMethod),
-        }
-    }
+// RFC 3261 §7.3.1 governs field names, including compact spellings from §25.1.
+// A later extension stays visible as an unrecognized token.
+wire_codec::value_table! {
+    HeaderName, "sip.header_name", media_standards::RFC3261, "25.1", ascii_case_insensitive,
+    [
+        (Text("Accept"), Assigned, "Accept", "Media types acceptable in the response."),
+        (Text("Accept-Encoding"), Assigned, "Accept-Encoding", "Content codings acceptable in the response."),
+        (Text("Accept-Language"), Assigned, "Accept-Language", "Languages preferred for the response."),
+        (Text("Alert-Info"), Assigned, "Alert-Info", "Alternative alerting signal for an incoming or outgoing call."),
+        (Text("Allow"), Assigned, "Allow", "Methods supported by the sender."),
+        (Text("Authentication-Info"), Assigned, "Authentication-Info", "Authentication information about a successful request."),
+        (Text("Authorization"), Assigned, "Authorization", "Credentials for the user agent server."),
+        (Text("CSeq"), Assigned, "CSeq", "Request sequence number and method."),
+        (Text("Call-ID"), Assigned, "Call-ID", "Identifier shared by messages in a dialog or registration."),
+        (Text("Call-Info"), Assigned, "Call-Info", "URIs conveying additional information about a party."),
+        (Text("Contact"), Assigned, "Contact", "URI at which this party can be reached."),
+        (Text("Content-Disposition"), Assigned, "Content-Disposition", "How to handle the message body."),
+        (Text("Content-Encoding"), Assigned, "Content-Encoding", "Coding applied to the message body."),
+        (Text("Content-Language"), Assigned, "Content-Language", "Language of the message body."),
+        (Text("Content-Length"), Assigned, "Content-Length", "Message body length in octets."),
+        (Text("Content-Type"), Assigned, "Content-Type", "Media type of the message body."),
+        (Text("Date"), Assigned, "Date", "Message creation time."),
+        (Text("Error-Info"), Assigned, "Error-Info", "URIs giving further information about an error."),
+        (Text("Expires"), Assigned, "Expires", "Validity interval for the request or response."),
+        (Text("From"), Assigned, "From", "Logical originator of the request."),
+        (Text("In-Reply-To"), Assigned, "In-Reply-To", "Call identifiers of requests related to this call."),
+        (Text("MIME-Version"), Assigned, "MIME-Version", "MIME protocol version used for the message."),
+        (Text("Max-Forwards"), Assigned, "Max-Forwards", "Remaining forwarding hops."),
+        (Text("Min-Expires"), Assigned, "Min-Expires", "Minimum acceptable expiration interval."),
+        (Text("Organization"), Assigned, "Organization", "Organization of the originating user."),
+        (Text("Priority"), Assigned, "Priority", "Urgency assigned to the request."),
+        (Text("Proxy-Authenticate"), Assigned, "Proxy-Authenticate", "Authentication challenge issued by a proxy."),
+        (Text("Proxy-Authorization"), Assigned, "Proxy-Authorization", "Credentials submitted to a proxy."),
+        (Text("Proxy-Require"), Assigned, "Proxy-Require", "Extensions required of proxy servers."),
+        (Text("Record-Route"), Assigned, "Record-Route", "Proxy addresses to retain on the dialog route."),
+        (Text("Reply-To"), Assigned, "Reply-To", "Address suggested for a subsequent reply."),
+        (Text("Require"), Assigned, "Require", "Extensions required of the receiving user agent."),
+        (Text("Retry-After"), Assigned, "Retry-After", "Suggested delay before retrying."),
+        (Text("Route"), Assigned, "Route", "Next hops to visit when routing the request."),
+        (Text("Server"), Assigned, "Server", "Software processing the request as a server."),
+        (Text("Subject"), Assigned, "Subject", "Short description of the session."),
+        (Text("Supported"), Assigned, "Supported", "Extensions supported by the sender."),
+        (Text("Timestamp"), Assigned, "Timestamp", "Originator timestamp and optional response delay."),
+        (Text("To"), Assigned, "To", "Intended recipient of the request."),
+        (Text("Unsupported"), Assigned, "Unsupported", "Required extensions the server does not support."),
+        (Text("User-Agent"), Assigned, "User-Agent", "Software originating the request."),
+        (Text("Via"), Assigned, "Via", "Transport and return route through a hop."),
+        (Text("WWW-Authenticate"), Assigned, "WWW-Authenticate", "Authentication challenge issued by the server."),
+        (Text("Warning"), Assigned, "Warning", "Additional information about a response."),
+        (Text("c"), Assigned, "Content-Type", "Compact form of Content-Type."),
+        (Text("e"), Assigned, "Content-Encoding", "Compact form of Content-Encoding."),
+        (Text("f"), Assigned, "From", "Compact form of From."),
+        (Text("i"), Assigned, "Call-ID", "Compact form of Call-ID."),
+        (Text("k"), Assigned, "Supported", "Compact form of Supported."),
+        (Text("l"), Assigned, "Content-Length", "Compact form of Content-Length."),
+        (Text("m"), Assigned, "Contact", "Compact form of Contact."),
+        (Text("s"), Assigned, "Subject", "Compact form of Subject."),
+        (Text("t"), Assigned, "To", "Compact form of To."),
+        (Text("v"), Assigned, "Via", "Compact form of Via."),
+    ]
 }
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="sip_header",spec=media_standards::RFC3261,syntax="7.3")]
 pub struct SipHeader {
     /// Case-insensitive SIP header field name.
-    #[wire(rename = "header_name")]
+    #[wire(rename = "header_name", values = HeaderName)]
     pub name: String,
-    /// Field value without surrounding whitespace.
-    #[wire(rename = "header_value")]
+    /// Grammar selected by header_name. Content-Length is a byte count and other headers are parsed on demand.
+    #[wire(rename = "header_value", domain = Contextual)]
     pub value: String,
 }
 
@@ -166,24 +243,80 @@ impl SipHeader {
     }
 }
 
+// These open token sets mix RFC 3261 assignments with extensions. Cite
+// RFC 3261 only on its own rows. Keep the spelling used by the parser and
+// the lookup table in one place, including for the GB 35114 parameters.
+macro_rules! sip_tokens {
+    ($ty:ident, $name:literal, [$(($symbol:ident, $key:literal, $summary:literal $(, $clause:literal)?)),+ $(,)?]) => {
+        struct $ty;
+
+        impl $ty {
+            $(const $symbol: &'static str = $key;)+
+        }
+
+        impl wire_codec::InspectValues for $ty {
+            const TABLE: &'static wire_codec::ValueTable = {
+                use wire_codec::{RefRole, ValueInfo, ValueStatus, ValueTable};
+                static TABLE: ValueTable = ValueTable::new_ascii_case_insensitive($name, &[], &[
+                    $(ValueInfo {
+                        key: ValueKey::Text($ty::$symbol),
+                        label: $ty::$symbol,
+                        summary: Some($summary),
+                        status: ValueStatus::Assigned,
+                        refs: &[$(media_standards::RFC3261.reference(RefRole::ValueTable, Some($clause)))?],
+                    },)+
+                ]);
+                &TABLE
+            };
+        }
+    };
+}
+
+sip_tokens! {
+    ViaParameter, "sip.via_parameter",
+    [
+        (BRANCH, "branch", "Transaction branch identifier.", "20.42"),
+        (MADDR, "maddr", "Multicast destination address.", "20.42"),
+        (RECEIVED, "received", "Address from which the request was received.", "20.42"),
+        (RPORT, "rport", "RFC 3581 symmetric response routing request or observed source port."),
+        (TTL, "ttl", "Multicast time to live.", "20.42"),
+    ]
+}
+
+wire_codec::value_table! {
+    ViaTransport, "sip.via_transport", media_standards::RFC3261, "25.1", ascii_case_insensitive,
+    [
+        (Text("SCTP"), Assigned, "SCTP", "Stream Control Transmission Protocol."),
+        (Text("TCP"), Assigned, "TCP", "Transmission Control Protocol."),
+        (Text("TLS"), Assigned, "TLS", "Transport Layer Security over TCP."),
+        (Text("UDP"), Assigned, "UDP", "User Datagram Protocol."),
+    ]
+}
+
 /// Parsed SIP `Via` header (first/top hop).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sip_via", spec = media_standards::RFC3261, syntax = "20.42")]
 #[wire_scope(param, doc = "One semicolon-delimited Via parameter.")]
 #[wire_opaque(extension, doc = "Unrecognized Via extension parameter.")]
-#[wire_transient(name, doc = "Literal parameter name before an equals sign.")]
+#[wire_transient(name, values = ViaParameter, doc = "Literal parameter name before an equals sign.")]
 pub struct SipVia {
     /// Transport protocol of the sending hop.
+    #[wire(values = ViaTransport)]
     pub transport: String,
     /// Sent-by host name or IP literal.
+    #[wire(domain = Identifier)]
     pub host: String,
     /// Optional sent-by port number.
+    #[wire(domain = Identifier)]
     pub port: Option<u16>,
     /// Transaction branch identifier.
+    #[wire(domain = Identifier)]
     pub branch: Option<String>,
     /// Source address observed by the receiving hop.
+    #[wire(domain = Identifier)]
     pub received: Option<String>,
-    /// Request for symmetric routing or the observed source port.
+    /// Bare rport requests symmetric routing. In a response its value identifies the observed source port.
+    #[wire(domain = Contextual)]
     pub rport: Option<Option<u16>>,
 }
 
@@ -242,13 +375,13 @@ impl TextInspect for SipVia {
                 if let Some((k, v)) = p.split_once('=') {
                     let key = k.trim();
                     let val = v.trim();
-                    if key.eq_ignore_ascii_case("branch") {
+                    if key.eq_ignore_ascii_case(ViaParameter::BRANCH) {
                         pc.record_str(f.name, key);
                         branch = Some(pc.record_str(f.branch, val).to_owned());
-                    } else if key.eq_ignore_ascii_case("received") {
+                    } else if key.eq_ignore_ascii_case(ViaParameter::RECEIVED) {
                         pc.record_str(f.name, key);
                         received = Some(pc.record_str(f.received, val).to_owned());
-                    } else if key.eq_ignore_ascii_case("rport") {
+                    } else if key.eq_ignore_ascii_case(ViaParameter::RPORT) {
                         pc.record_str(f.name, key);
                         let port = pc.try_map_uint_str(f.rport, val, |raw| {
                             let n = raw
@@ -260,7 +393,7 @@ impl TextInspect for SipVia {
                     } else {
                         pc.try_map_redacted_str(f.extension, p, |_| Ok::<_, SipFormatError>(()))?;
                     }
-                } else if p.eq_ignore_ascii_case("rport") {
+                } else if p.eq_ignore_ascii_case(ViaParameter::RPORT) {
                     pc.record_str(f.rport, p);
                     rport = Some(None);
                 } else {
@@ -288,10 +421,13 @@ impl TextInspect for SipVia {
 #[wire_opaque(extension, doc = "Additional address header parameter.")]
 pub struct SipAddress {
     /// Optional display name of the addressed party.
+    #[wire(domain = Text)]
     pub display_name: Option<String>,
     /// SIP or SIPS URI of the addressed party.
+    #[wire(domain = Text)]
     pub uri: SipUri,
     /// Dialog tag associated with the address.
+    #[wire(domain = Identifier)]
     pub tag: Option<String>,
 }
 
@@ -382,8 +518,10 @@ impl TextInspect for SipAddress {
 #[wire(name = "sip_cseq", spec = media_standards::RFC3261, syntax = "20.16")]
 pub struct SipCSeq {
     /// Unsigned 32-bit command sequence number.
+    #[wire(domain = Numeric)]
     pub number: u32,
     /// SIP request method token associated with this sequence number.
+    #[wire(values = SipMethod)]
     pub method: SipMethod,
 }
 
@@ -428,6 +566,57 @@ impl fmt::Display for SipCSeq {
     }
 }
 
+sip_tokens! {
+    AuthScheme, "sip.auth_scheme",
+    [
+        (BIDIRECTIONAL, "Bidirectional", "GB 35114 bidirectional authentication."),
+        (CAPABILITY, "Capability", "GB 35114 authentication capability exchange."),
+        (DIGEST, "Digest", "Digest challenge and response authentication.", "22"),
+    ]
+}
+
+sip_tokens! {
+    AuthParameter, "sip.auth_parameter",
+    [
+        (ALGORITHM, "algorithm", "Digest calculation algorithm.", "25.1"),
+        (CNONCE, "cnonce", "Nonce supplied by the client.", "25.1"),
+        (DOMAIN, "domain", "URIs in the authentication protection space.", "25.1"),
+        (KEYVERSION, "keyversion", "GB 35114 signing key version."),
+        (NC, "nc", "Hexadecimal request count for the nonce.", "25.1"),
+        (NONCE, "nonce", "Nonce issued by the server.", "25.1"),
+        (OPAQUE, "opaque", "Server data returned unchanged by the client.", "25.1"),
+        (QOP, "qop", "Quality of protection offered or selected.", "25.1"),
+        (RANDOM1, "random1", "First GB 35114 random challenge."),
+        (RANDOM2, "random2", "Second GB 35114 random challenge."),
+        (REALM, "realm", "Authentication protection space.", "25.1"),
+        (RESPONSE, "response", "Digest response to the server challenge.", "25.1"),
+        (SIGNATURE, "signature", "GB 35114 signature."),
+        (STALE, "stale", "Indicates whether a previous nonce expired.", "25.1"),
+        (URI, "uri", "URI used in the response calculation.", "25.1"),
+        (USERNAME, "username", "User identifier in the challenge realm.", "25.1"),
+    ]
+}
+
+sip_tokens! {
+    DigestAlgorithm, "sip.digest_algorithm",
+    [
+        (MD5, "MD5", "Original MD5 digest algorithm.", "25.1"),
+        (MD5_SESS, "MD5-sess", "Session variant of MD5.", "25.1"),
+        (SHA256, "SHA-256", "SHA-256 digest defined by RFC 8760 section 2.7."),
+        (SHA256_SESS, "SHA-256-sess", "Session variant of SHA-256 in RFC 8760 section 2.7."),
+        (SHA512_256, "SHA-512-256", "SHA-512/256 digest defined by RFC 8760 section 2.7."),
+        (SHA512_256_SESS, "SHA-512-256-sess", "Session variant of SHA-512/256 in RFC 8760 section 2.7."),
+    ]
+}
+
+wire_codec::value_table! {
+    DigestProtection, "sip.digest_protection", media_standards::RFC3261, "25.1",
+    [
+        (Text("auth"), Assigned, "auth", "Authenticate the request."),
+        (Text("auth-int"), Assigned, "auth-int", "Authenticate the request and protect the body integrity."),
+    ]
+}
+
 /// Parsed `Authorization` / `WWW-Authenticate` parameters.
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sip_auth_header", spec = media_standards::RFC3261, syntax = "20.7")]
@@ -436,42 +625,58 @@ impl fmt::Display for SipCSeq {
     doc = "One attribute of an authentication challenge or credential."
 )]
 #[wire_transient(
-    name,
+    name, values = AuthParameter,
     doc = "Literal attribute name identifying a challenge or response field."
 )]
 #[wire_opaque(extension, doc = "Value of an unrecognized authentication attribute.")]
 pub struct SipAuthHeader {
     /// Authentication scheme name such as Digest.
+    #[wire(values = AuthScheme)]
     pub scheme: String,
     /// User identity for the challenge realm.
+    #[wire(domain = Identifier)]
     pub username: Option<String>,
     /// Authentication protection space.
+    #[wire(domain = Identifier)]
     pub realm: Option<String>,
     /// Server nonce associated with the challenge.
+    #[wire(domain = Identifier)]
     pub nonce: Option<String>,
     /// Request URI covered by the authorization response.
+    #[wire(domain = Text)]
     pub uri: Option<String>,
     /// Digest response for the challenge.
+    #[wire(domain = Bytes)]
     pub response: Option<String>,
     /// Digest algorithm identifier.
+    #[wire(values = DigestAlgorithm)]
     pub algorithm: Option<String>,
-    /// Quality of protection selection or offer.
+    /// Quality of protection token or a challenge list of these tokens.
+    #[wire(values = DigestProtection)]
     pub qop: Option<String>,
     /// Number of requests using this nonce.
+    #[wire(domain = Numeric)]
     pub nc: Option<String>,
     /// Client nonce.
+    #[wire(domain = Identifier)]
     pub cnonce: Option<String>,
     /// Opaque challenge data echoed by the client.
+    #[wire(domain = Opaque)]
     pub opaque: Option<String>,
-    /// Whether the previous challenge nonce has expired.
+    /// True for an expired challenge nonce, false when expiry did not cause the challenge.
+    #[wire(domain = Flag)]
     pub stale: Option<bool>,
     /// GB 35114 `Capability` / `Bidirectional` signature parameters.
+    #[wire(domain = Bytes)]
     pub signature: Option<String>,
     /// Version of the GB 35114 signing key.
+    #[wire(domain = Identifier)]
     pub keyversion: Option<String>,
     /// First random challenge in bidirectional authentication.
+    #[wire(domain = Bytes)]
     pub random1: Option<String>,
     /// Second random challenge in bidirectional authentication.
+    #[wire(domain = Bytes)]
     pub random2: Option<String>,
 }
 
@@ -481,8 +686,8 @@ impl SipAuthHeader {
     }
 
     pub fn is_gb35114(&self) -> bool {
-        self.scheme.eq_ignore_ascii_case("Capability")
-            || self.scheme.eq_ignore_ascii_case("Bidirectional")
+        self.scheme.eq_ignore_ascii_case(AuthScheme::CAPABILITY)
+            || self.scheme.eq_ignore_ascii_case(AuthScheme::BIDIRECTIONAL)
     }
 }
 
@@ -620,21 +825,21 @@ impl SipAuthHeader {
         c.record_str(f.name, key);
         let lower = key.to_ascii_lowercase();
         let (field, slot) = match lower.as_str() {
-            "username" => (f.username, &mut self.username),
-            "realm" => (f.realm, &mut self.realm),
-            "nonce" => (f.nonce, &mut self.nonce),
-            "uri" => (f.uri, &mut self.uri),
-            "response" => (f.response, &mut self.response),
-            "algorithm" => (f.algorithm, &mut self.algorithm),
-            "qop" => (f.qop, &mut self.qop),
-            "nc" => (f.nc, &mut self.nc),
-            "cnonce" => (f.cnonce, &mut self.cnonce),
-            "opaque" => (f.opaque, &mut self.opaque),
-            "signature" => (f.signature, &mut self.signature),
-            "keyversion" => (f.keyversion, &mut self.keyversion),
-            "random1" => (f.random1, &mut self.random1),
-            "random2" => (f.random2, &mut self.random2),
-            "stale" => {
+            AuthParameter::USERNAME => (f.username, &mut self.username),
+            AuthParameter::REALM => (f.realm, &mut self.realm),
+            AuthParameter::NONCE => (f.nonce, &mut self.nonce),
+            AuthParameter::URI => (f.uri, &mut self.uri),
+            AuthParameter::RESPONSE => (f.response, &mut self.response),
+            AuthParameter::ALGORITHM => (f.algorithm, &mut self.algorithm),
+            AuthParameter::QOP => (f.qop, &mut self.qop),
+            AuthParameter::NC => (f.nc, &mut self.nc),
+            AuthParameter::CNONCE => (f.cnonce, &mut self.cnonce),
+            AuthParameter::OPAQUE => (f.opaque, &mut self.opaque),
+            AuthParameter::SIGNATURE => (f.signature, &mut self.signature),
+            AuthParameter::KEYVERSION => (f.keyversion, &mut self.keyversion),
+            AuthParameter::RANDOM1 => (f.random1, &mut self.random1),
+            AuthParameter::RANDOM2 => (f.random2, &mut self.random2),
+            AuthParameter::STALE => {
                 self.stale = Some(c.try_map_redacted_str(f.stale, raw, |text| {
                     let value = auth_attribute_value(text)?;
                     if value.eq_ignore_ascii_case("true") {
@@ -704,11 +909,13 @@ impl fmt::Debug for SipStartLine {
 #[wire(name = "sip_message", spec = media_standards::RFC3261, syntax = "7")]
 pub struct SipMessage {
     /// Request line or response status line.
+    #[wire(domain = Structure)]
     pub start_line: SipStartLine,
     /// Header fields including repetitions in message order.
-    #[wire(rename = "header")]
+    #[wire(rename = "header", domain = Structure)]
     pub headers: Vec<SipHeader>,
     /// Payload delimited by Content-Length or the end of the datagram.
+    #[wire(domain = Opaque)]
     pub body: String,
 }
 
@@ -1020,21 +1227,85 @@ impl SipMessage {
 #[wire(name="sip_request_line",spec=media_standards::RFC3261,syntax="7.1")]
 struct RequestLine {
     /// Operation to perform on the addressed resource.
+    #[wire(values = SipMethod)]
     method: SipMethod,
     /// Request target URI.
+    #[wire(domain = Text)]
     uri: SipUri,
-    /// SIP protocol version.
+    /// Fixed request version SIP/2.0.
+    #[wire(domain = Fixed)]
     version: String,
+}
+
+// The response class does not assign a meaning to an unknown extension code.
+// Bind only the codes specified by RFC 3261 and keep the reason phrase private.
+wire_codec::value_table! {
+    SipStatusCode, "sip.status_code", media_standards::RFC3261, "21",
+    [
+        (Exact(100), Assigned, "Trying", "The next hop is processing the request."),
+        (Exact(180), Assigned, "Ringing", "The recipient is being alerted."),
+        (Exact(181), Assigned, "CallIsBeingForwarded", "The request is being forwarded to another destination."),
+        (Exact(182), Assigned, "Queued", "The call is waiting for the recipient to become available."),
+        (Exact(183), Assigned, "SessionProgress", "Other preliminary information about session establishment."),
+        (Exact(200), Assigned, "OK", "The request succeeded."),
+        (Exact(300), Assigned, "MultipleChoices", "Several alternatives are available for the requested resource."),
+        (Exact(301), Assigned, "MovedPermanently", "Use the new address for this and future requests."),
+        (Exact(302), Assigned, "MovedTemporarily", "Use an alternative address temporarily."),
+        (Exact(305), Assigned, "UseProxy", "Reach the resource through the specified proxy."),
+        (Exact(380), Assigned, "AlternativeService", "Other services may be available for this call."),
+        (Exact(400), Assigned, "BadRequest", "The request could not be understood."),
+        (Exact(401), Assigned, "Unauthorized", "The user agent server requires authentication."),
+        (Exact(402), Reserved, "PaymentRequired", "Reserved for future use by section 21.4.3."),
+        (Exact(403), Assigned, "Forbidden", "The server understood the request and refuses it."),
+        (Exact(404), Assigned, "NotFound", "The requested user or domain could not be located."),
+        (Exact(405), Assigned, "MethodNotAllowed", "This method is not allowed at the request URI."),
+        (Exact(406), Assigned, "NotAcceptable", "No response representation satisfies the request preferences."),
+        (Exact(407), Assigned, "ProxyAuthenticationRequired", "The client must authenticate to the proxy."),
+        (Exact(408), Assigned, "RequestTimeout", "The server could not produce a response in time."),
+        (Exact(410), Assigned, "Gone", "The resource is permanently unavailable at this address."),
+        (Exact(413), Assigned, "RequestEntityTooLarge", "The request body exceeds the server limit."),
+        (Exact(414), Assigned, "RequestUriTooLong", "The request URI exceeds the server limit."),
+        (Exact(415), Assigned, "UnsupportedMediaType", "The server cannot process this body format."),
+        (Exact(416), Assigned, "UnsupportedUriScheme", "The server does not support this request URI scheme."),
+        (Exact(420), Assigned, "BadExtension", "The server does not support a required extension."),
+        (Exact(421), Assigned, "ExtensionRequired", "The server requires an extension missing from the request."),
+        (Exact(423), Assigned, "IntervalTooBrief", "The requested expiration interval is too short."),
+        (Exact(480), Assigned, "TemporarilyUnavailable", "The recipient is temporarily unavailable."),
+        (Exact(481), Assigned, "CallOrTransactionDoesNotExist", "No matching dialog or transaction exists."),
+        (Exact(482), Assigned, "LoopDetected", "The server detected a routing loop."),
+        (Exact(483), Assigned, "TooManyHops", "The forwarding hop limit has been reached."),
+        (Exact(484), Assigned, "AddressIncomplete", "The request URI needs more address information."),
+        (Exact(485), Assigned, "Ambiguous", "The address can refer to more than one recipient."),
+        (Exact(486), Assigned, "BusyHere", "The recipient is busy at this endpoint."),
+        (Exact(487), Assigned, "RequestTerminated", "The pending request was terminated."),
+        (Exact(488), Assigned, "NotAcceptableHere", "This endpoint cannot accept the proposed session."),
+        (Exact(491), Assigned, "RequestPending", "Another request is outstanding in this dialog."),
+        (Exact(493), Assigned, "Undecipherable", "The recipient could not read the encrypted message body."),
+        (Exact(500), Assigned, "ServerInternalError", "An unexpected server condition prevented processing."),
+        (Exact(501), Assigned, "NotImplemented", "The server lacks functionality required by the request."),
+        (Exact(502), Assigned, "BadGateway", "A downstream server returned an invalid response."),
+        (Exact(503), Assigned, "ServiceUnavailable", "The server is temporarily unable to handle the request."),
+        (Exact(504), Assigned, "ServerTimeout", "A required external server failed to respond in time."),
+        (Exact(505), Assigned, "VersionNotSupported", "The server does not support the requested SIP version."),
+        (Exact(513), Assigned, "MessageTooLarge", "The entire message exceeds the processing limit."),
+        (Exact(600), Assigned, "BusyEverywhere", "The recipient is busy at all available endpoints."),
+        (Exact(603), Assigned, "Decline", "The recipient declines the call at all endpoints."),
+        (Exact(604), Assigned, "DoesNotExistAnywhere", "The addressed user does not exist at any endpoint."),
+        (Exact(606), Assigned, "NotAcceptable", "No endpoint can accept the proposed session."),
+    ]
 }
 
 #[derive(WireSchema)]
 #[wire(name="sip_status_line",spec=media_standards::RFC3261,syntax="7.2")]
 struct StatusLine {
-    /// SIP protocol version.
+    /// Fixed response version SIP/2.0.
+    #[wire(domain = Fixed)]
     version: String,
     /// Three-digit response status.
+    #[wire(values = SipStatusCode)]
     status_code: u16,
     /// Human-readable text associated with the response.
+    #[wire(domain = Text)]
     reason: String,
 }
 
@@ -1208,7 +1479,139 @@ pub fn extract_sip_frame(buf: &[u8]) -> SipFormatResult<SipFrameStatus> {
 #[cfg(test)]
 mod field_tests {
     use super::*;
-    use wire_codec::{BitHit, NodeStatus};
+    use wire_codec::{BitHit, NodeStatus, ValueDomain, ValueStatus};
+
+    #[test]
+    fn method_and_status_codes_are_independent_of_labels_and_reason_phrases() {
+        for token in [
+            "REGISTER",
+            "INVITE",
+            "ACK",
+            "BYE",
+            "CANCEL",
+            "MESSAGE",
+            "INFO",
+            "SUBSCRIBE",
+            "NOTIFY",
+            "OPTIONS",
+        ] {
+            let method = SipMethod::parse(token).unwrap();
+            assert_eq!(method.as_str(), token);
+            let line = format!("{token} sip:cam@host SIP/2.0\r\n\r\n");
+            let request = SipMessage::inspect_text(&line);
+            assert_eq!(
+                request.parsed.unwrap(),
+                SipMessage::parse_text(&line).unwrap()
+            );
+            let request_method = request.tree.find_by_path("start_line.method").unwrap();
+            let cseq = SipCSeq::inspect_text(&format!("1 {token}"));
+            assert_eq!(cseq.parsed.unwrap().method, method);
+            let seq_method = cseq.tree.find_by_path("method").unwrap();
+            let row = method.value_info().unwrap();
+            assert_eq!(row.key, ValueKey::Text(method.as_str()));
+            assert_eq!(request_method.value_info(), Some(row));
+            assert_eq!(seq_method.value_info(), Some(row));
+        }
+        let wrong_case = SipCSeq::inspect_text("1 invite");
+        assert!(wrong_case.parsed.is_err());
+        assert!(
+            wrong_case
+                .tree
+                .find_by_path("method")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+        for (code, expected) in [
+            (100, Some(("Trying", ValueStatus::Assigned))),
+            (200, Some(("OK", ValueStatus::Assigned))),
+            (402, Some(("PaymentRequired", ValueStatus::Reserved))),
+            (486, Some(("BusyHere", ValueStatus::Assigned))),
+            (606, Some(("NotAcceptable", ValueStatus::Assigned))),
+            (699, None),
+        ] {
+            let wire = format!("SIP/2.0 {code} PRIVATE\r\n\r\n");
+            let report = SipMessage::inspect_text(&wire);
+            assert_eq!(
+                report.parsed.unwrap(),
+                SipMessage::parse_text(&wire).unwrap()
+            );
+            let status = report.tree.find_by_path("start_line.status_code").unwrap();
+            assert_eq!(
+                status.value_info().map(|row| (row.label, row.status)),
+                expected
+            );
+            assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn case_insensitive_names_preserve_spans_and_redacted_parameters() {
+        let msg = "SIP/2.0 200 OK\r\nvIa: test\r\nX-vendor: PRIVATE\r\nL: 0\r\n\r\n";
+        let report = SipMessage::inspect_text(msg);
+        assert_eq!(report.parsed.unwrap(), SipMessage::parse_text(msg).unwrap());
+        for (i, raw, label) in [
+            (0, "vIa", Some("Via")),
+            (1, "X-vendor", None),
+            (2, "L", Some("Content-Length")),
+        ] {
+            let node = report
+                .tree
+                .find_by_path(&format!("header[{i}].header_name"))
+                .unwrap();
+            assert_eq!(&msg[node.span.byte_range()], raw);
+            assert!(matches!(&node.value, wire_codec::SyntaxValue::Text(value) if value == raw));
+            assert_eq!(node.value_info().map(|r| r.label), label);
+        }
+        let len = report.tree.find_by_path("header[2].header_value").unwrap();
+        assert_eq!(len.desc.semantics.domain, Some(ValueDomain::Contextual));
+        assert_eq!(len.value, wire_codec::SyntaxValue::UInt(0));
+        let via = SipVia::inspect_text("SIP/2.0/tCp host;BrAnCh=test;RPORT=5070");
+        assert_eq!(via.parsed.unwrap().rport, Some(Some(5070)));
+        for (path, key) in [
+            ("transport", "TCP"),
+            ("param[0].name", "branch"),
+            ("param[1].name", "rport"),
+        ] {
+            assert_eq!(
+                via.tree
+                    .find_by_path(path)
+                    .unwrap()
+                    .value_info()
+                    .unwrap()
+                    .key,
+                ValueKey::Text(key)
+            );
+        }
+        let raw = "dIgEsT ALGORITHM=SHA-256, qop=auth, nonce=PRIVATE";
+        let auth = SipAuthHeader::inspect_text(raw);
+        assert_eq!(auth.parsed.unwrap(), SipAuthHeader::parse(raw).unwrap());
+        let field = |path| auth.tree.find_by_path(path).unwrap();
+        assert_eq!(
+            field("scheme").value_info().unwrap().key,
+            ValueKey::Text("Digest")
+        );
+        assert_eq!(
+            field("param[0].name").value_info().unwrap().key,
+            ValueKey::Text("algorithm")
+        );
+        for (path, known) in [("param[0].algorithm", "SHA-256"), ("param[1].qop", "auth")] {
+            let node = field(path);
+            assert!(
+                node.desc
+                    .semantics
+                    .values
+                    .unwrap()
+                    .lookup_text(known)
+                    .is_some()
+            );
+            assert!(
+                node.value_info().is_none(),
+                "redaction must survive table binding"
+            );
+        }
+        assert!(!format!("{:?}", auth.tree).contains("PRIVATE"));
+    }
 
     #[test]
     fn request_fields_are_lazy_and_keep_ranges_without_copying_private_text() {

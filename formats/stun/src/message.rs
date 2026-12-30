@@ -29,8 +29,10 @@ use crate::{
 #[wire(name = "stun_message", spec = media_standards::RFC8489, syntax = "5")]
 pub struct Message {
     /// Fixed 20-byte STUN header carrying message type, body length, magic cookie, and transaction ID.
+    #[wire(domain = Structure)]
     header: MessageHeader,
     /// Sequence of 4-byte-aligned STUN attribute TLVs indexed by appearance within the header-declared body length.
+    #[wire(domain = Structure)]
     attributes: Vec<RawAttribute>,
 }
 
@@ -310,10 +312,17 @@ mod tests {
         );
         let kind = valid.tree.find_by_path("stun_message_type").unwrap();
         assert_eq!(kind.value, wire_codec::SyntaxValue::UInt(1));
-        assert!(kind.value_info().is_none());
-        assert_eq!(
-            kind.semantics().refs().next().unwrap().citation(),
-            "RFC 8489 §5"
+        assert_eq!(kind.value_info().unwrap().label, "Binding Request");
+        assert!(
+            kind.semantics()
+                .refs()
+                .any(|r| r.citation() == "RFC 8489 §5")
+        );
+        assert!(
+            kind.semantics()
+                .refs()
+                .any(|r| r.spec == &media_standards::IANA_STUN_PARAMETERS
+                    && r.role == wire_codec::RefRole::ValueTable)
         );
         bytes[7] ^= 1;
         let invalid = MessageHeader::inspect_slice(&bytes);
@@ -326,6 +335,61 @@ mod tests {
             cookie.semantics().refs().next().unwrap().role,
             wire_codec::RefRole::Constraint
         );
+    }
+
+    #[test]
+    fn type_tables_use_complete_interleaved_types_and_raw_attribute_codes() {
+        use wire_codec::ValueStatus;
+
+        for (raw, label) in [
+            (0x0016u16, "Send Indication"),
+            (0x0101, "Binding Success Response"),
+            (0x011b, "ConnectionBind Error Response"),
+            (0x0200, "GOOG-PING Request"),
+        ] {
+            let mut bytes = [0; 20];
+            bytes[..2].copy_from_slice(&raw.to_be_bytes());
+            bytes[4..8].copy_from_slice(&[0x21, 0x12, 0xa4, 0x42]);
+            let report = MessageHeader::inspect_slice(&bytes);
+            assert_eq!(u16::from(report.parsed.unwrap().stun_message_type), raw);
+            let node = report.tree.find_by_path("stun_message_type").unwrap();
+            assert_eq!(node.span.byte_range(), 0..2);
+            assert_eq!(node.value_info().unwrap().label, label);
+        }
+        let short = MessageHeader::inspect_slice(&[1]);
+        assert!(short.parsed.is_err());
+        assert!(
+            short
+                .tree
+                .find_by_path("stun_message_type")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+
+        for (code, label, status) in [
+            (0x0016u16, "XOR-RELAYED-ADDRESS", ValueStatus::Assigned),
+            (0x0024, "PRIORITY", ValueStatus::Assigned),
+            (0x002a, "CONNECTION-ID", ValueStatus::Assigned),
+            (0x8024, "Reserved", ValueStatus::Reserved),
+            (
+                0xc071,
+                "META-DTLS-IN-STUN-ACKNOWLEDGEMENT",
+                ValueStatus::Assigned,
+            ),
+            (0xc072, "Unassigned", ValueStatus::Unassigned),
+        ] {
+            let [high, low] = code.to_be_bytes();
+            let report = RawAttribute::inspect_slice(&[high, low, 0, 0]);
+            assert_eq!(report.parsed.unwrap().attr_type, code);
+            let info = report
+                .tree
+                .find_by_path("attr_type")
+                .unwrap()
+                .value_info()
+                .unwrap();
+            assert_eq!((info.label, info.status), (label, status));
+        }
     }
 
     #[test]

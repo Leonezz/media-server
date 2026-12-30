@@ -25,20 +25,24 @@ pub enum WebVttBlock {
 #[wire(name = "webvtt_cue", spec = media_standards::W3C_WEBVTT_2019, syntax = "4.1")]
 #[wire_transient(
     arrow,
+    domain = Fixed,
     doc = "Cue timing separator token (`-->`) between start and end timestamps."
 )]
 pub struct WebVttCue {
     /// Optional cue identifier line preceding the cue timing line.
+    #[wire(domain = Identifier)]
     pub id: Option<String>,
     /// Cue start timestamp relative to the media timeline.
-    #[wire(unit = "ms")]
+    #[wire(domain = Numeric, unit = "ms")]
     pub start_ms: u64,
     /// Cue end timestamp relative to the media timeline, not earlier than start_ms.
-    #[wire(unit = "ms")]
+    #[wire(domain = Numeric, unit = "ms")]
     pub end_ms: u64,
     /// Optional cue settings list following the end timestamp.
+    #[wire(domain = Text)]
     pub settings: Option<String>,
     /// Cue text payload lines displayed during the cue interval.
+    #[wire(domain = Text)]
     pub payload: String,
 }
 
@@ -47,16 +51,19 @@ pub struct WebVttCue {
 #[wire(name = "webvtt_document", spec = media_standards::W3C_WEBVTT_2019, syntax = "4.1")]
 #[wire_transient(
     magic,
+    domain = Fixed,
     doc = "Leading `WEBVTT` signature token identifying a WebVTT document."
 )]
-#[wire_transient(block, doc = "Raw non-cue NOTE, STYLE, or REGION block text.")]
+#[wire_transient(block, domain = Text, doc = "Raw non-cue NOTE, STYLE, or REGION block text.")]
 pub struct WebVttDocument {
     /// Optional header description text trailing the `WEBVTT` signature on the first line.
+    #[wire(domain = Text)]
     pub header: Option<String>,
     /// Non-cue metadata blocks (`NOTE`, `STYLE`, or `REGION`) appearing in document order.
+    #[wire(domain = Structure)]
     pub blocks: Vec<WebVttBlock>,
     /// Timed subtitle cues carried by the document.
-    #[wire(rename = "cue")]
+    #[wire(domain = Structure, rename = "cue")]
     pub cues: Vec<WebVttCue>,
 }
 
@@ -516,6 +523,8 @@ mod tests {
 
     #[test]
     fn webvtt_roundtrip_and_text_inspect_spans() {
+        use wire_codec::ValueDomain;
+
         let src = "\u{FEFF}WEBVTT - Demo\n\nNOTE comment block\n\ncue-1\n00:01.250 --> 00:03.500 align:middle\nHello\nWorld\n\n00:00:04.000 --> 00:00:06.000\nSecond\n";
         let rep = WebVttDocument::inspect_text(src);
         let doc = rep.parsed.unwrap();
@@ -529,13 +538,20 @@ mod tests {
         assert_eq!(doc.cues[0].payload, "Hello\nWorld");
         assert_eq!(doc.cues[1].start_ms, 4000);
         assert_eq!(doc.cues[1].end_ms, 6000);
-        assert!(rep.tree.find_by_path("magic").is_some());
-        assert!(
-            rep.tree
-                .nodes
-                .iter()
-                .any(|n| n.name() == "start_ms" && n.span.byte_range().start > 0)
-        );
+        for (path, raw, domain) in [
+            ("magic", "WEBVTT", ValueDomain::Fixed),
+            ("block[0]", "NOTE comment block", ValueDomain::Text),
+            ("cue[0].id", "cue-1", ValueDomain::Identifier),
+            ("cue[0].start_ms", "00:01.250", ValueDomain::Numeric),
+            ("cue[0].arrow", "-->", ValueDomain::Fixed),
+            ("cue[0].settings", "align:middle", ValueDomain::Text),
+            ("cue[1].payload", "Second", ValueDomain::Text),
+        ] {
+            let node = rep.tree.find_by_path(path).unwrap();
+            assert_eq!(&src[node.span.byte_range()], raw);
+            assert_eq!(node.desc.semantics.domain, Some(domain), "{path}");
+        }
+        assert_eq!(rep.tree.coverage().opaque_ranges, 0);
         let rendered = doc.to_vtt();
         let reparsed = WebVttDocument::parse(&rendered).unwrap();
         assert_eq!(reparsed.cues, doc.cues);

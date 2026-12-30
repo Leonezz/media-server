@@ -36,8 +36,10 @@ fn invalid(field: &'static str, reason: &'static str) -> Mp4FormatError {
 #[wire(name = "sap_grouping_type_parameter", spec = media_standards::ISO_14496_12_2026, syntax = "10.6.1")]
 pub struct SapGroupParameter {
     /// Target identifier, reserved when the method selects the entire track.
+    #[wire(domain = Contextual)]
     target_layers: u32,
     /// Zero selects every layer represented by the track.
+    #[wire(domain = Contextual)]
     layer_id_method_idc: u8,
 }
 
@@ -196,10 +198,11 @@ impl SapType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "SAPEntry", spec = media_standards::ISO_14496_12_2026, syntax = "10.6.2", semantics = "10.6.3")]
 #[wire_scope(bits, doc = "Packed access point description.")]
-#[wire_transient(reserved, doc = "Ignored when reading and set to zero when writing.")]
+#[wire_transient(reserved, domain = Reserved, doc = "Ignored when reading and set to zero when writing.")]
 pub struct SapEntry {
     /// Whether accessing the targets can require decoding reference layers.
     /// The track binding must disallow this flag for non-layered media.
+    #[wire(domain = Flag)]
     pub dependent_flag: bool,
     /// Type of stream access point for the indicated targets.
     #[wire(rename = "SAP_type", values = SapType)]

@@ -115,24 +115,27 @@ fn storage<T>(items: &Vec<T>) -> usize {
 )]
 #[wire_transient(
     ats_signaled_atlas_segment_ids_flag,
+    domain = Flag,
     syntax = "5.9.1",
     semantics = "6.9.2",
     doc = "Explicit labels replace the implicit segment indices."
 )]
-#[wire_computed(atlas_width, doc = "Width of the atlas canvas in samples.")]
-#[wire_computed(atlas_height, doc = "Height of the atlas canvas in samples.")]
+#[wire_computed(atlas_width, domain = Numeric, doc = "Width of the atlas canvas in samples.")]
+#[wire_computed(atlas_height, domain = Numeric, doc = "Height of the atlas canvas in samples.")]
 #[wire_computed(
     num_segments,
+    domain = Numeric,
     doc = "Number of segments to label in the selected layout."
 )]
 pub struct Av2AtlasSegment {
     /// Three-bit identifier of this atlas within its extended layer.
+    #[wire(domain = Identifier)]
     pub atlas_segment_id: u8,
     /// Mode code and its corresponding spatial layout.
     #[wire(rename = "ats_atlas_segment_mode_idc", values = Av2AtlasMode)]
     pub layout: Av2AtlasLayout,
     /// Explicit segment labels in order. Absent when each label equals its index.
-    #[wire(rename = "ats_atlas_segment_id", syntax = "5.9.1", semantics = "6.9.2")]
+    #[wire(rename = "ats_atlas_segment_id", syntax = "5.9.1", semantics = "6.9.2", domain = Identifier)]
     pub segment_ids: Option<Vec<u8>>,
 }
 
@@ -150,8 +153,10 @@ pub enum Av2AtlasLayout {
 #[wire(name = "av2_single_atlas", spec = media_standards::AV2, syntax = "5.9", semantics = "6.9.1")]
 pub struct Av2SingleAtlas {
     /// Nominal canvas width minus one.
+    #[wire(domain = Numeric)]
     pub ats_nominal_width_minus_1: u32,
     /// Nominal canvas height minus one.
+    #[wire(domain = Numeric)]
     pub ats_nominal_height_minus_1: u32,
 }
 

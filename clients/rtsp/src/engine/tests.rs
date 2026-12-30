@@ -3,7 +3,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use client_utils::tap::{MemoryTap, TapQosEvent};
+use client_utils::tap::{MemoryTap, NoopTap, TapQosEvent};
 use codec_common::{
     FrameType, MediaFrameTimestamp,
     video::{VideoCodecCommon, VideoConfig, VideoFrameInfo, VideoFrameUnit, Vp8VideoConfig},
@@ -466,7 +466,9 @@ fn aggregated_audio_config_and_samples_share_the_source_packet() {
             .unwrap()
             .build()
             .unwrap();
-        engine.commit_track_setup(now, 0, &setup).unwrap();
+        engine
+            .commit_track_setup(now, 0, &setup, &mut NoopTap)
+            .unwrap();
         engine.phase = RtspClientPhase::Playing;
 
         payload.extend_from_slice(sample);
@@ -561,7 +563,9 @@ fn play_engine_with_sdp(now: Instant, sdp: &str) -> RtspClientEngine {
             .unwrap()
             .build()
             .unwrap();
-        engine.commit_track_setup(now, idx, &setup).unwrap();
+        engine
+            .commit_track_setup(now, idx, &setup, &mut NoopTap)
+            .unwrap();
     }
     engine.phase = RtspClientPhase::Playing;
     engine
@@ -1489,6 +1493,8 @@ fn rtp_receive_wrap_and_reset_do_not_reopen_a_filled_gap() {
         .collect::<Vec<_>>();
     assert_eq!(admissions.len(), 5);
     let first = admissions[0].0;
+    // This fixture installs its receiver without a DESCRIBE capture.
+    assert!(first.negotiation.is_none());
     assert!(
         admissions[..4]
             .iter()
@@ -1584,6 +1590,142 @@ fn interleaved_aac_retains_aggregate_lineage_until_release_or_eof() {
             delivered.push(id);
         }
         assert_eq!(delivered, (u8::from(eof)..=80).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn receive_config_is_bound_to_the_committed_setup_and_the_original_description() {
+    use client_utils::tap::{TapRtpCodec, TapRtpMapSource};
+    use rtp_formats::payload_types::RtpAudioCodec;
+
+    fn setup(tap: &mut impl WireTap, fail: bool) -> Vec<String> {
+        let now = Instant::now();
+        let mut engine = RtspClientEngine::new_play(
+            RtspTargetUrl::parse("rtsp://127.0.0.1/live").unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            RtspClientEngineConfig {
+                send_options: false,
+                ..Default::default()
+            },
+            ClockAnchor::new(now, UNIX_EPOCH),
+            now,
+        );
+        let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=live\r\nt=0 0\r\n\
+            m=audio 0 RTP/AVP 96\r\na=rtpmap:96 opus/44100/2\r\n\
+            m=audio 0 RTP/AVP 110 96 96\r\na=rtpmap:110 opus/8000/2\r\n\
+            a=rtpmap:96 opus/48000/2\r\na=fmtp:96 stereo=1\r\na=control:audio\r\n\
+            a=rtpmap:96 oPuS/48000/2\r\na=fmtp:96 stereo=1\r\n\
+            m=video 0 RTP/AVP 96\r\na=control:video\r\na=rtpmap:96 VP8/90000\r\n\
+            m=audio 0 RTP/AVP 0\r\na=control:pcmu\r\n";
+        engine.step(now, tap).unwrap();
+        drain_client_messages(&mut engine, now);
+        let describe = RtspResponse::builder(RtspStatus::OK)
+            .header(RtspHeader::CSeq, "1")
+            .unwrap()
+            .body(rtsp_formats::header::ContentType::Sdp, sdp.to_owned())
+            .build()
+            .unwrap();
+        engine.feed_inbound(now, &encode_server_msg(RtspMessage::Response(describe)));
+        engine.step(now, tap).unwrap();
+        let mut selected = Vec::new();
+        for index in 0..3 {
+            drain_client_messages(&mut engine, now);
+            let transport = if fail {
+                "RTP/AVP;unicast;server_port=6000-6001".to_owned()
+            } else {
+                format!(
+                    "RTP/AVP/TCP;unicast;interleaved={}-{}",
+                    index * 2,
+                    index * 2 + 1
+                )
+            };
+            let response = RtspResponse::builder(RtspStatus::OK)
+                .header(RtspHeader::CSeq, (index + 2).to_string())
+                .unwrap()
+                .header(RtspHeader::Session, "s1")
+                .unwrap()
+                .header(RtspHeader::Transport, transport)
+                .unwrap()
+                .build()
+                .unwrap();
+            engine.feed_inbound(now, &encode_server_msg(RtspMessage::Response(response)));
+            let result = engine.step(now, tap);
+            if fail {
+                assert!(matches!(
+                    result,
+                    Err(RtspClientError::UnsupportedTransport { .. })
+                ));
+                assert!(engine.tracks.is_empty());
+                break;
+            }
+            let Some(RtspClientEvent::TrackSetupCompleted {
+                track_index,
+                encoding_name,
+                ..
+            }) = result.unwrap()
+            else {
+                panic!("expected committed SETUP")
+            };
+            assert_eq!(track_index, index);
+            selected.push(encoding_name);
+        }
+        selected
+    }
+
+    let mut tap = MemoryTap::new();
+    assert!(setup(&mut tap, true).is_empty());
+    let selected = setup(&mut tap, false);
+    assert_eq!(selected, setup(&mut NoopTap, false));
+    assert_eq!(selected, setup(&mut tap, false));
+    let mut descriptions = Vec::new();
+    let mut installed = Vec::new();
+    for (_, event) in tap.snapshot() {
+        match event {
+            TapEvent::Signaling(TapSignalingEvent::Sdp {
+                negotiation: Some(id),
+                ..
+            }) => {
+                assert!(!descriptions.contains(&id));
+                descriptions.push(id);
+            }
+            TapEvent::Qos(TapQosEvent::RtpTrackConfigured(config)) => {
+                assert_eq!(Some(&config.negotiation), descriptions.last());
+                installed.push(config);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(descriptions.len(), 3);
+    assert_eq!(installed.len(), 6);
+    for (tracks, id) in installed.as_chunks::<3>().0.iter().zip(&descriptions[1..]) {
+        let [audio, video, static_audio] = tracks;
+        for (index, track) in tracks.iter().enumerate() {
+            assert_eq!((track.negotiation, track.track_key), (*id, index as u64));
+            assert_eq!(track.media_index, index + 1);
+            assert!(track.rtx.is_none());
+        }
+        assert_eq!(audio.primary.payload_type, 96);
+        assert_eq!(audio.primary.format_index, 1);
+        assert_eq!(audio.primary.rtpmap, TapRtpMapSource::Attribute(4));
+        assert_eq!(audio.primary.fmtp_index, Some(5));
+        assert_eq!(
+            audio.codec,
+            TapRtpCodec::Audio(RtpAudioCodec::Opus.as_sdp_name())
+        );
+        assert_eq!((audio.clock_rate, audio.channels), (48_000, Some(2)));
+        assert!(audio.initial_config);
+        assert_eq!(video.primary.payload_type, 96);
+        assert_eq!(video.primary.rtpmap, TapRtpMapSource::Attribute(1));
+        assert_eq!(video.primary.fmtp_index, None);
+        assert_eq!(video.codec, TapRtpCodec::Video("VP8"));
+        assert!(!video.initial_config);
+        assert_eq!(static_audio.primary.payload_type, 0);
+        assert_eq!(static_audio.primary.rtpmap, TapRtpMapSource::Static);
+        assert_eq!(
+            (static_audio.clock_rate, static_audio.channels),
+            (8_000, Some(1))
+        );
+        assert!(static_audio.initial_config);
     }
 }
 
@@ -1816,12 +1958,20 @@ a=control:control=video\r\n";
 
     // Verify WireTap captured SequenceGap AND 3-packet FrameLineage in exact sequence order!
     let events = tap.snapshot();
+    let config = events
+        .iter()
+        .find_map(|(_, e)| match e {
+            TapEvent::Qos(TapQosEvent::RtpTrackConfigured(config)) => Some(config),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(config.track_key, 0);
     assert!(events.iter().any(|(_, e)| matches!(
         e,
         TapEvent::Qos(TapQosEvent::SequenceGap {
-            source: client_utils::tap::TapRtpSource { track_key: 0, .. },
+            source,
             ..
-        })
+        }) if source.negotiation == Some(config.negotiation) && source.track_key == config.track_key
     )));
     let kf_lineage = events
         .iter()
@@ -2110,7 +2260,9 @@ pub(crate) fn recording_engine(
             .unwrap()
             .build()
             .unwrap();
-        engine.commit_track_setup(now, index, &setup).unwrap();
+        engine
+            .commit_track_setup(now, index, &setup, &mut NoopTap)
+            .unwrap();
         engine.phase = RtspClientPhase::Recording;
         assert!(matches!(
             engine.step(now, &mut tap).unwrap(),
@@ -3040,7 +3192,9 @@ impl SyncPlayback {
                 .build()
                 .unwrap();
             assert!(setup.headers().transport().unwrap().ssrc_list.is_empty());
-            engine.commit_track_setup(now, index, &setup).unwrap();
+            engine
+                .commit_track_setup(now, index, &setup, &mut NoopTap)
+                .unwrap();
         }
         engine.start_playout();
         engine.phase = RtspClientPhase::Playing;

@@ -5,10 +5,21 @@ use wire_codec::{BitCursor, WireSchema};
 use super::{Eac3StreamType, bitstream_id, mixing};
 use crate::{
     Ac3Error,
-    config::{FULL_BAND_CHANNELS, SAMPLE_RATES, checked},
+    config::{
+        AudioCodingMode, FULL_BAND_CHANNELS, Karaoke, SAMPLE_RATES, ServiceBindings, ServiceMode,
+        VoiceOver, checked,
+    },
 };
 
-const BLOCK_COUNTS: [u8; 4] = [1, 2, 3, 6];
+crate::config::indexed_codes! {
+    BlockCount, "eac3.numblkscod", "Table E.1.3", BLOCK_COUNTS: [u8; 4],
+    [
+        (1, "1 block", "256 samples per channel."),
+        (2, "2 blocks", "512 samples per channel."),
+        (3, "3 blocks", "768 samples per channel."),
+        (6, "6 blocks", "1536 samples per channel."),
+    ]
+}
 
 pub(super) struct Coding {
     fscod: u8,
@@ -28,106 +39,126 @@ impl Coding {
 #[wire(spec = media_standards::ETSI_TS_102_366_V141, syntax = "Annex E.1.2.2", semantics = "Annex E.1.3.1")]
 #[wire_transient(
     compre,
+    domain = Flag,
     semantics = "4.4.2.9",
     doc = "Signals a compression gain word for the programme or first mono channel."
 )]
 #[wire_transient(
     compr2e,
+    domain = Flag,
     semantics = "4.4.2.17",
     doc = "Signals a compression gain word for the second mono channel."
 )]
 #[wire_transient(
     chanmape,
+    domain = Flag,
     semantics = "Annex E.1.3.1.7",
     doc = "Indicates a custom speaker assignment for this dependent substream."
 )]
 #[wire_transient(
     mixmdate,
+    domain = Flag,
     semantics = "Annex E.1.3.1.9",
     doc = "Indicates that programme mixing and downmix metadata follow."
 )]
 #[wire_transient(
     infomdate,
+    domain = Flag,
     semantics = "Annex E.1.3.1.62",
     doc = "Indicates that service and production metadata follow."
 )]
 #[wire_transient(
     copyrightb,
+    domain = Flag,
     semantics = "4.4.2.24",
     doc = "Indicates that the audio bitstream is protected by copyright."
 )]
 #[wire_transient(
     origbs,
+    domain = Flag,
     semantics = "4.4.2.25",
-    doc = "Distinguishes an original bitstream from a copy."
+    doc = "Set for an original bitstream, clear for a copy."
 )]
 #[wire_transient(
     dsurmod,
+    values = crate::bsi::SurroundMode,
     semantics = "4.4.2.6",
     doc = "Indicates Dolby Surround matrix encoding of a two-channel programme."
 )]
 #[wire_transient(
     dheadphonmod,
+    values = crate::bsi::HeadphoneMode,
     semantics = "Annex D.1",
     doc = "Indicates whether headphone virtualization was applied to the stereo programme."
 )]
 #[wire_transient(
     dsurexmod,
+    values = crate::bsi::SurroundExMode,
     semantics = "Annex D.1",
     doc = "Indicates Dolby Surround EX encoding in the surround channels."
 )]
 #[wire_transient(
     audprodie,
+    domain = Flag,
     semantics = "4.4.2.13",
     semantics = "4.4.2.21",
     doc = "Signals production parameters for the indexed programme."
 )]
 #[wire_transient(
     mixlevel,
+    domain = Numeric,
     semantics = "4.4.2.14",
     semantics = "4.4.2.22",
     doc = "Mixing monitor reference sound pressure level in decibels relative to 80 dB SPL."
 )]
 #[wire_transient(
     roomtyp,
+    values = crate::bsi::RoomType,
     semantics = "4.4.2.15",
     semantics = "4.4.2.23",
     doc = "Identifies the acoustic characteristics of the original mixing environment."
 )]
 #[wire_transient(
     adconvtyp,
+    values = crate::bsi::ConverterType,
     semantics = "Annex D.1",
     doc = "Identifies the analogue-to-digital converter type used for the recording."
 )]
 #[wire_transient(
     sourcefscod,
+    domain = Flag,
     semantics = "Annex E.1.3.1.63",
     doc = "Indicates source material sampled at twice the coded rate when set."
 )]
 #[wire_transient(
     blkid,
+    domain = Flag,
     semantics = "Annex E.1.3.1.65",
     doc = "Indicates that this converted frame starts with the first block of the original AC-3 frame."
 )]
 #[wire_transient(
     frmsizecod,
+    values = crate::config::FrameSizeCode,
     semantics = "4.4.1.4",
     doc = "Frame size code of the original AC-3 stream before conversion."
 )]
 #[wire_transient(
     addbsie,
+    domain = Flag,
     semantics = "4.4.2.29",
     doc = "Indicates the presence of additional bitstream information."
 )]
 #[wire_transient(
     addbsil,
+    domain = Numeric,
     semantics = "4.4.2.30",
     doc = "Length of the additional bitstream information in bytes minus one."
 )]
-#[wire_transient(reserved, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "8.3.1", doc = "Seven bits reserved before the Type A extension flag.")]
-#[wire_transient(flag_ec3_extension_type_a, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "8.3.1", semantics = "8.3.2.1", doc = "Signals the Enhanced AC-3 Type A object audio extension in the additional bitstream information.")]
+#[wire_transient(reserved, domain = Reserved, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "8.3.1", doc = "Seven bits reserved before the Type A extension flag.")]
+#[wire_transient(flag_ec3_extension_type_a, domain = Flag, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "8.3.1", semantics = "8.3.2.1", doc = "Signals the Enhanced AC-3 Type A object audio extension in the additional bitstream information.")]
 #[wire_transient(
     addbsi_byte,
+    domain = Opaque,
     semantics = "4.4.2.31",
     doc = "One additional information byte beyond any assigned extension fields."
 )]
@@ -152,43 +183,46 @@ impl Coding {
 )]
 pub struct EnhancedBitStreamInfo {
     /// Sampling frequency code for the audio in the syncframe.
-    #[wire(semantics = "Annex E.1.3.1.4")]
+    #[wire(values = crate::config::SampleRate, table = "Table E.1.2", semantics = "Annex E.1.3.1.4")]
     fscod: u8,
     /// Selects one, two, three or six 256-sample audio blocks in this syncframe.
-    #[wire(semantics = "Annex E.1.3.1.5")]
+    #[wire(values = BlockCount, semantics = "Annex E.1.3.1.5")]
     numblkscod: u8,
     /// Channel configuration of the full-bandwidth channels, including dual mono.
-    #[wire(semantics = "4.4.2.3")]
+    #[wire(values = AudioCodingMode, semantics = "4.4.2.3")]
     acmod: u8,
     /// Signals a low-frequency effects channel in addition to the full-bandwidth channels.
-    #[wire(semantics = "4.4.2.7")]
+    #[wire(domain = Flag, semantics = "4.4.2.7")]
     pub lfeon: bool,
     /// Identifies the bitstream syntax version and its decoder compatibility.
-    #[wire(semantics = "Annex E.1.3.1.6")]
+    #[wire(values = crate::config::BitstreamId, semantics = "Annex E.1.3.1.6")]
     pub bsid: u8,
     /// Dialogue level below digital full scale used for programme loudness normalization.
-    #[wire(semantics = "4.4.2.8")]
+    #[wire(values = crate::bsi::DialogueLevel, semantics = "4.4.2.8")]
     pub dialnorm: u8,
     /// Optional compression gain word for the programme or first dual-mono channel.
-    #[wire(semantics = "4.4.2.10")]
+    #[wire(domain = Numeric, semantics = "4.4.2.10")]
     pub compr: Option<u8>,
     /// Dialogue normalization level for the second independent mono programme.
-    #[wire(semantics = "4.4.2.16")]
+    #[wire(values = crate::bsi::DialogueLevel, semantics = "4.4.2.16")]
     pub dialnorm2: Option<u8>,
     /// Optional compression gain word for the second independent mono programme.
-    #[wire(semantics = "4.4.2.18")]
+    #[wire(domain = Numeric, semantics = "4.4.2.18")]
     pub compr2: Option<u8>,
-    /// Bit mask assigning the channels in a dependent substream to speaker positions.
-    #[wire(semantics = "Annex E.1.3.1.8", table = "Table E.1.4")]
+    /// Dependent speaker mask from MSB to LSB: L, C, R, Ls, Rs, Lc/Rc, Lrs/Rrs, Cs, Ts, Lsd/Rsd, Lw/Rw, Vhl/Vhr, Vhc, Lts/Rts, LFE2, LFE.
+    #[wire(domain = Bitmask, semantics = "Annex E.1.3.1.8", table = "Table E.1.4")]
     pub chanmap: Option<u16>,
-    /// Identifies the audio service carried by the bitstream.
-    #[wire(semantics = "4.4.2.2")]
+    /// Service type, with mode 7 distinguished by acmod (1 for voice-over, 2 through 7 for karaoke).
+    #[wire(
+        contextual_values(ServiceMode, VoiceOver, Karaoke),
+        semantics = "4.4.2.2"
+    )]
     pub bsmod: Option<u8>,
     /// Marks a synchronization point for combining short frames during conversion to AC-3.
-    #[wire(semantics = "Annex E.1.3.1.64")]
+    #[wire(domain = Flag, semantics = "Annex E.1.3.1.64")]
     pub convsync: Option<bool>,
     /// Type A decoder complexity given by the total number of bed, ISF and dynamic objects, at most 16.
-    #[wire(direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "8.3.1", semantics = "8.3.2.2")]
+    #[wire(domain = Numeric, direct_only, spec = media_standards::ETSI_TS_103_420_V121, syntax = "8.3.1", semantics = "8.3.2.2")]
     pub complexity_index_type_a: Option<u8>,
 }
 
@@ -282,14 +316,15 @@ impl EnhancedBitStreamInfo {
             })?;
         }
         let bsmod = if b.bit(f.infomdate)? {
-            let mode = b.u8_bits(f.bsmod, 3)?;
+            const SERVICE: ServiceBindings = ServiceBindings::new(EnhancedBitStreamInfo::F.bsmod);
+            let mode = SERVICE.read(b, Some(acmod))?;
             b.bit(f.copyrightb)?;
             b.bit(f.origbs)?;
-            if acmod == 2 {
+            if AudioCodingMode::stereo(acmod) {
                 b.u8_bits(f.dsurmod, 2)?;
                 b.u8_bits(f.dheadphonmod, 2)?;
             }
-            if acmod >= 6 {
+            if AudioCodingMode::stereo_surround(acmod) {
                 b.u8_bits(f.dsurexmod, 2)?;
             }
             for i in 0..=u32::from(acmod == 0) {

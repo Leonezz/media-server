@@ -27,15 +27,18 @@ pub const MAX_ANNEX_B_UNITS: usize = 16_384;
 #[wire(name = "byte_stream_nal_unit", spec = media_standards::H266_V4, syntax = "Annex B.2.1", semantics = "Annex B.2.2")]
 #[wire_transient(
     zero_byte,
-    doc = "Required before the first NAL in an AU and selected non-VCL units."
+    domain = Fixed,
+    doc = "A 0x00 byte required before the first NAL in an AU and selected non-VCL units."
 )]
 #[wire_transient(
     start_code_prefix_one_3bytes,
+    domain = Fixed,
     hex,
-    doc = "Fixed three-byte start code."
+    doc = "Fixed start code 0x000001."
 )]
 #[wire_transient(
     trailing_zero_8bits,
+    domain = Reserved,
     doc = "Zero-valued padding before the next start code or end of stream."
 )]
 pub struct VvcAnnexBUnit {
@@ -46,13 +49,15 @@ pub struct VvcAnnexBUnit {
     #[wire(skip)]
     pub nal_range: Range<usize>,
     /// NAL unit carried between the start code and any trailing zero bytes.
+    #[wire(domain = Structure)]
     pub nal: VvcNalUnit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "vvc_annex_b", spec = media_standards::H266_V4, syntax = "Annex B.2.1", semantics = "Annex B.2.2")]
 pub struct VvcAnnexB {
-    /// Number of leading zero bytes before the first start code.
+    /// Zero-valued padding before the first byte-stream NAL unit.
+    #[wire(domain = Reserved)]
     leading_zero_8bits: usize,
     #[wire(skip)]
     units: Vec<VvcAnnexBUnit>,

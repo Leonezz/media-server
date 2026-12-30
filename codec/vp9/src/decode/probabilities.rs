@@ -128,9 +128,9 @@ model! {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ReferenceMode {
-    Single,
-    Compound,
-    Select,
+    Single = 0,
+    Compound = 1,
+    Select = 2,
 }
 
 pub(super) struct Coding {

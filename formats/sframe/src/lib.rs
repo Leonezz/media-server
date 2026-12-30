@@ -23,6 +23,22 @@ mod tests {
         let report = SFrameHeader::inspect_bytes(bytes.clone());
         let header = report.parsed.unwrap();
         assert_eq!(header.key_id(), 3);
+        for (path, domain) in [
+            ("config_byte.x_extended_kid", wire_codec::ValueDomain::Flag),
+            (
+                "config_byte.k_kid_or_len",
+                wire_codec::ValueDomain::Contextual,
+            ),
+            (
+                "config_byte.c_ctr_or_len",
+                wire_codec::ValueDomain::Contextual,
+            ),
+            ("key_id", wire_codec::ValueDomain::Identifier),
+            ("counter", wire_codec::ValueDomain::Numeric),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.desc.semantics.domain, Some(domain), "{path}");
+        }
         assert_eq!(header.counter(), 7);
         assert_eq!(
             report

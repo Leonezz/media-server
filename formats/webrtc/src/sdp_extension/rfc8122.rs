@@ -7,12 +7,27 @@ use sdp_formats::{
     errors::SDPError,
 };
 
+wire_codec::value_table! {
+    FingerprintHash, "sdp.fingerprint.hash", media_standards::RFC8122, "5", ascii_case_insensitive,
+    [
+        (Text("md2"), Assigned, "md2", "MD2 certificate digest."),
+        (Text("md5"), Assigned, "md5", "MD5 certificate digest."),
+        (Text("sha-1"), Assigned, "sha-1", "SHA-1 certificate digest."),
+        (Text("sha-224"), Assigned, "sha-224", "SHA-224 certificate digest."),
+        (Text("sha-256"), Assigned, "sha-256", "SHA-256 certificate digest."),
+        (Text("sha-384"), Assigned, "sha-384", "SHA-384 certificate digest."),
+        (Text("sha-512"), Assigned, "sha-512", "SHA-512 certificate digest."),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, wire_codec::WireSchema)]
 #[wire(name = "sdp_fingerprint", spec = media_standards::RFC8122, syntax = "5")]
 pub struct Fingerprint {
     /// Hash algorithm token identifying the digest function used over the certificate (normalized to lowercase, e.g., sha-256).
+    #[wire(values = FingerprintHash)]
     pub hash_func: String,
     /// Colon-separated hexadecimal certificate digest for comparison with the peer certificate, normalized to uppercase.
+    #[wire(domain = Bytes)]
     pub value: String,
 }
 

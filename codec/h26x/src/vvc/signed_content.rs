@@ -65,19 +65,22 @@ type Dependencies = [u64; MAX_SUBSTREAMS / 64];
 #[wire(name="digitally_signed_content_initialization",spec=media_standards::H274_V4,syntax="8.37.2.1",semantics="8.37.2.2")]
 #[wire_transient(
     dsci_use_key_register_idx_flag,
+    domain = Flag,
     doc = "Certificate register index follows."
 )]
-#[wire_transient(dsci_content_uuid_present_flag, doc = "Content UUID follows.")]
+#[wire_transient(dsci_content_uuid_present_flag, domain = Flag, doc = "Content UUID follows.")]
 #[wire_transient(
     dsci_num_verification_substreams_minus1,
+    domain = Numeric,
     doc = "Number of verification substreams minus one."
 )]
 #[wire_scope(substreams, doc = "Non-base verification substreams.")]
 #[wire_scope(references, doc = "Dependencies on lower numbered substreams.")]
 #[wire_scope(alignment, doc = "URI byte alignment.")]
-#[wire_transient(dsci_alignment_zero_bit, doc = "Zero alignment bit.")]
+#[wire_transient(dsci_alignment_zero_bit, domain = Reserved, doc = "Zero alignment bit.")]
 pub struct VvcSignedContentInitialization {
     /// Verification system identifier.
+    #[wire(domain = Identifier)]
     pub dsci_id: u8,
     /// Original method from Table 34, including reserved codes.
     #[wire(values=VvcSignedContentHash)]
@@ -86,18 +89,25 @@ pub struct VvcSignedContentInitialization {
     #[wire(values=VvcSignedContentMode)]
     pub dsci_key_retrieval_mode_idc: VvcSignedContentMode,
     /// Optional certificate register entry, present only in certificate mode.
+    #[wire(domain = Identifier)]
     pub dsci_key_register_idx: Option<u16>,
     /// Raw UUID bits in transmission order.
+    #[wire(domain = Identifier)]
     pub dsci_content_uuid: Option<u128>,
     /// Bit j in row i-1 signals a reference from i to j (i > j).
+    #[wire(domain = Flag)]
     dsci_ref_substream_flag: Box<[Dependencies]>,
     /// Infer a substream from the layer and temporal identifier if DSCS is absent.
+    #[wire(domain = Flag)]
     pub dsci_vss_implicit_association_mode_flag: bool,
     /// Intended beginning of signed content.
+    #[wire(domain = Flag)]
     pub dsci_signed_content_start_flag: bool,
     /// Include SEI NAL units containing matching selections.
+    #[wire(domain = Flag)]
     pub dsci_sei_signing_flag: bool,
     /// Unresolved URI, including syntax validation after detail omission.
+    #[wire(domain = Text)]
     dsci_key_source_uri: Uri,
 }
 
@@ -284,8 +294,10 @@ impl VvcSignedContentInitialization {
 #[wire(name="digitally_signed_content_selection",spec=media_standards::H274_V4,syntax="8.37.3.1",semantics="8.37.3.2")]
 pub struct VvcSignedContentSelection {
     /// Verification system identifier.
+    #[wire(domain = Identifier)]
     pub dscs_id: u8,
     /// Verification substream identifier.
+    #[wire(domain = Identifier)]
     pub dscs_verification_substream_id: u8,
 }
 
@@ -311,16 +323,21 @@ pub struct VvcSignatureRange {
 #[wire(name="digitally_signed_content_verification",spec=media_standards::H274_V4,syntax="8.37.4.1",semantics="8.37.4.2")]
 #[wire_transient(
     dscv_signature_length_in_octets_minus1,
+    domain = Numeric,
     doc = "Signature length in octets minus one."
 )]
 pub struct VvcSignedContentVerification {
     /// Verification system identifier.
+    #[wire(domain = Identifier)]
     pub dscv_id: u8,
     /// Verification substream identifier.
+    #[wire(domain = Identifier)]
     pub dscv_verification_substream_id: u8,
     /// Unverified byte range, relative to the payload body.
+    #[wire(domain = Bytes)]
     pub dscv_signature: VvcSignatureRange,
     /// Intended end of the verification substream.
+    #[wire(domain = Flag)]
     pub dscv_signed_content_end_flag: bool,
 }
 

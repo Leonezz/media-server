@@ -4,15 +4,15 @@ use std::borrow::Cow;
 
 use bytes::{Buf, Bytes, BytesMut};
 use wire_codec::{
-    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, StructSchema, SyntaxValue,
-    WireDecode, WireEncode, WireInspect, WireSchema,
+    BitCursor, ByteCursor, ByteReader, ByteWriter, InspectLabel, InspectValues, StructSchema,
+    SyntaxValue, ValueInfo, ValueTable, WireDecode, WireEncode, WireInspect, WireSchema,
 };
 
 use crate::errors::{WsFormatError, WsFormatResult};
 
 pub const MAX_CONTROL_FRAME_PAYLOAD: usize = 125;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum WsOpcode {
     Continuation = 0x0,
@@ -21,6 +21,49 @@ pub enum WsOpcode {
     Close = 0x8,
     Ping = 0x9,
     Pong = 0xA,
+}
+
+// The wire code space also describes reserved opcodes that cannot be
+// constructed as WsOpcode. Invalid complete reads still retain the raw nibble.
+wire_codec::value_table! {
+    FrameOpcodes, "ws.opcode", media_standards::RFC6455, "5.2",
+    [
+        (Exact(WsOpcode::Continuation as u64), Assigned, "Continuation", "Further fragment of a data message."),
+        (Exact(WsOpcode::Text as u64), Assigned, "Text", "Start of a UTF-8 text message."),
+        (Exact(WsOpcode::Binary as u64), Assigned, "Binary", "Start of a binary message."),
+        (Range(0x3, 0x7), Reserved, "ReservedNonControl", "Reserved for additional non-control frames."),
+        (Exact(WsOpcode::Close as u64), Assigned, "Close", "Start or acknowledge the closing handshake."),
+        (Exact(WsOpcode::Ping as u64), Assigned, "Ping", "Request a Pong response."),
+        (Exact(WsOpcode::Pong as u64), Assigned, "Pong", "Ping response or unsolicited heartbeat."),
+        (Range(0xB, 0xF), Reserved, "ReservedControl", "Reserved for additional control frames."),
+    ]
+}
+
+impl InspectValues for WsOpcode {
+    const TABLE: &'static ValueTable = FrameOpcodes::TABLE;
+}
+
+impl InspectLabel for WsOpcode {
+    fn inspect_label(&self) -> Option<Cow<'static, str>> {
+        self.value_info().map(|info| Cow::Borrowed(info.label))
+    }
+
+    fn value_info(&self) -> Option<&'static ValueInfo> {
+        Self::TABLE.lookup(*self as u64)
+    }
+}
+
+const INLINE_LENGTH_MAX: u8 = 125;
+const LENGTH_16: u8 = 126;
+const LENGTH_64: u8 = 127;
+
+wire_codec::value_table! {
+    PayloadLengthCode, "ws.payload_length_code", media_standards::RFC6455, "5.2",
+    [
+        (Range(0, INLINE_LENGTH_MAX as u64), Assigned, "Inline", "The code itself is the payload byte count."),
+        (Exact(LENGTH_16 as u64), Assigned, "Extended16", "The following two bytes give the payload length."),
+        (Exact(LENGTH_64 as u64), Assigned, "Extended64", "The following eight bytes give the length with the high bit clear."),
+    ]
 }
 
 impl WsOpcode {
@@ -82,30 +125,41 @@ pub fn is_valid_close_code(code: u16) -> bool {
 )]
 #[wire_computed(
     payload_len,
+    domain = Numeric,
     doc = "Resolved payload length in bytes from inline or extended length fields."
 )]
 #[wire_transient(
     masked,
+    domain = Flag,
     doc = "Mask flag indicating whether a 4-byte masking key follows and payload is masked."
 )]
 pub struct WsFrameHeader {
     /// Final fragment flag indicating whether this frame completes a message.
+    #[wire(domain = Flag)]
     pub fin: bool,
     /// Extension reservation bit 1, required to be zero unless negotiated.
+    #[wire(domain = Negotiated)]
     pub rsv1: bool,
     /// Extension reservation bit 2, required to be zero unless negotiated.
+    #[wire(domain = Negotiated)]
     pub rsv2: bool,
     /// Extension reservation bit 3, required to be zero unless negotiated.
+    #[wire(domain = Negotiated)]
     pub rsv3: bool,
     /// Four-bit opcode identifying frame interpretation.
+    #[wire(values = WsOpcode)]
     pub opcode: WsOpcode,
     /// Seven-bit payload length or sentinel selecting 16-bit (126) or 64-bit (127) extended length.
+    #[wire(values = PayloadLengthCode)]
     pub payload_len_code: u8,
     /// Unsigned 16-bit extended payload length present when length code is 126.
+    #[wire(domain = Numeric)]
     pub ext_payload_len_16: Option<u16>,
     /// Unsigned 64-bit extended payload length present when length code is 127.
+    #[wire(domain = Numeric)]
     pub ext_payload_len_64: Option<u64>,
     /// Four-byte client masking key present when the MASK bit is set.
+    #[wire(domain = Bytes)]
     pub masking_key: Option<RedactedMaskKey>,
 }
 
@@ -151,11 +205,11 @@ impl WsFrameHeader {
                 Ok::<_, WsFormatError>((masked, len_code))
             })?;
         let (ext_payload_len_16, ext_payload_len_64, resolved_len) = match payload_len_code {
-            0..=125 => (None, None, u64::from(payload_len_code)),
-            126 => {
+            0..=INLINE_LENGTH_MAX => (None, None, u64::from(payload_len_code)),
+            LENGTH_16 => {
                 let v = cursor.try_map_bytes(Self::F.ext_payload_len_16, 2, |b| {
                     let n = u16::from_be_bytes([b[0], b[1]]);
-                    if n < 126 {
+                    if n <= u16::from(INLINE_LENGTH_MAX) {
                         Err(WsFormatError::InvalidLength("non-minimal 16-bit length"))
                     } else {
                         Ok(n)
@@ -163,7 +217,7 @@ impl WsFrameHeader {
                 })?;
                 (Some(v), None, u64::from(v))
             }
-            127 => {
+            LENGTH_64 => {
                 let v = cursor.try_map_bytes(Self::F.ext_payload_len_64, 8, |b| {
                     let n = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
                     if (n & (1 << 63)) != 0 || n <= 65_535 {
@@ -259,8 +313,10 @@ impl WireEncode for WsFrameHeader {
 #[wire(name = "ws_frame", spec = media_standards::RFC6455, syntax = "5.2")]
 pub struct WsFrame {
     /// Base frame header specifying framing flags, opcode, length, and optional masking key.
+    #[wire(domain = Structure)]
     pub header: WsFrameHeader,
-    /// Frame payload bytes as carried on the wire (masked if a masking key is present).
+    /// Wire bytes interpreted by opcode and fragmentation state after removing any mask.
+    #[wire(domain = Contextual)]
     pub payload: Bytes,
 }
 
@@ -277,12 +333,12 @@ impl WsFrame {
                 "control frames must be final and <= 125 bytes",
             ));
         }
-        let (code, ext16, ext64) = if len <= 125 {
+        let (code, ext16, ext64) = if len <= u64::from(INLINE_LENGTH_MAX) {
             (len as u8, None, None)
         } else if len <= u16::MAX as u64 {
-            (126, Some(len as u16), None)
+            (LENGTH_16, Some(len as u16), None)
         } else {
-            (127, None, Some(len))
+            (LENGTH_64, None, Some(len))
         };
         let wire_payload = if let Some(key) = mask {
             let mut v = payload.to_vec();

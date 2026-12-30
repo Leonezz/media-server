@@ -14,12 +14,13 @@ use crate::errors::Av2CodecResult;
 #[wire(name = "metadata_itut_t35", spec = media_standards::AV2, syntax = "5.17.4", semantics = "6.16.4")]
 pub struct Av2ItutT35 {
     /// Country code, optional extension, and known provider fields.
+    #[wire(domain = Structure)]
     pub registered: Box<RegisteredData>,
     /// Whole provider region, including any interpreted provider fields.
     #[wire(skip)]
     pub itu_t_t35_payload_bytes: Range<u32>,
     /// Bytes beyond the recognized registration, if any.
-    #[wire(rename = "itu_t_t35_payload_bytes")]
+    #[wire(rename = "itu_t_t35_payload_bytes", domain = Opaque)]
     pub unparsed: Option<Range<u32>>,
 }
 
@@ -72,9 +73,10 @@ impl Av2ItutT35 {
 #[wire(name = "metadata_user_data_unregistered", spec = media_standards::AV2, syntax = "5.17.13", semantics = "6.16.12")]
 pub struct Av2UserDataUnregistered {
     /// UUID in original network byte order.
-    #[wire(hex)]
+    #[wire(hex, domain = Identifier)]
     pub uuid_iso_iec_11578: [u8; 16],
     /// Private extensible data after the UUID.
+    #[wire(domain = Opaque)]
     pub user_data_payload_byte: Range<u32>,
 }
 

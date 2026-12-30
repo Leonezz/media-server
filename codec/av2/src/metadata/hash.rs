@@ -23,6 +23,7 @@ type Digest = [u8; 16];
 #[wire(name = "av2_frame_hash", spec = media_standards::AV2, syntax = "5.17.12", semantics = "6.16.13")]
 struct FrameDigest {
     /// Sixteen bytes in transmitted order for all planes combined.
+    #[wire(domain = Bytes)]
     frame_hash: Digest,
 }
 
@@ -37,6 +38,7 @@ enum Planes {
 #[wire_scope(plane, doc = "One plane in Y, U, V order.")]
 struct PlaneDigests {
     /// Sixteen bytes per output plane in transmitted order.
+    #[wire(domain = Bytes)]
     plane_hash: Planes,
 }
 
@@ -51,15 +53,17 @@ enum Digests {
 #[derive(Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "metadata_decoded_frame_hash", spec = media_standards::AV2, syntax = "5.17.12", semantics = "6.16.13")]
 #[wire_scope(flags, doc = "Hash algorithm, scope and output plane flags.")]
-#[wire_transient(per_plane, doc = "Separate digest per output plane.")]
-#[wire_transient(reserved, doc = "Reserved bit, required to be zero.")]
+#[wire_transient(per_plane, domain = Flag, doc = "Separate digest per output plane.")]
+#[wire_transient(reserved, domain = Reserved, doc = "Reserved bit, required to be zero.")]
 pub struct Av2DecodedFrameHash {
     /// Hash algorithm selected by the encoder.
     #[wire(values = Av2HashType)]
     pub hash_type: Av2HashType,
     /// Hash after the grain stage. Legal even when grain is disabled.
+    #[wire(domain = Flag)]
     pub has_grain: bool,
     /// Controls the number of entries only in per-plane mode.
+    #[wire(domain = Flag)]
     pub is_monochrome: bool,
     #[wire(skip)]
     digests: Digests,

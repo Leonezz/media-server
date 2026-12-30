@@ -13,14 +13,16 @@ use std::{
 use client_utils::{
     auth::ClientAuth,
     sink::{RtpPlayout, SequencedMediaFrame},
-    tap::{TapDir, TapEvent, TapSequencer, TapSignalingEvent, WireTap},
+    tap::{TapDir, TapEvent, TapRtpNegotiationId, TapSequencer, TapSignalingEvent, WireTap},
 };
 use rtp_formats::codec::vvc::VvcSendMode;
 use rtp_session::{
     clock::{ClockAnchor, SenderTimeline, local_cname},
     srtp::SrtpProfile,
 };
-use rtsp_formats::{RtspMessage, RtspMessageFramed, consts::methods::RtspMethod};
+use rtsp_formats::{
+    RtspMessage, RtspMessageFramed, consts::methods::RtspMethod, response::RtspResponse,
+};
 use sdp_formats::session::SDPMediaType;
 use tokio_util::{
     bytes::{Bytes, BytesMut},
@@ -335,6 +337,7 @@ pub struct RtspClientEngine {
     transactions: Transactions,
     server_methods: Vec<RtspMethod>,
     presentation: Option<RtspPresentationPlan>,
+    rtp_negotiation: Option<TapRtpNegotiationId>,
     staged_udp_ports: HashMap<usize, UdpOffer>,
     staged_srtp_requests: HashMap<usize, bool>,
     session_id: Option<String>,
@@ -498,6 +501,7 @@ impl RtspClientEngine {
             transactions: Transactions::new(auth),
             server_methods: Vec::new(),
             presentation,
+            rtp_negotiation: None,
             staged_udp_ports: HashMap::new(),
             staged_srtp_requests: HashMap::new(),
             session_id: None,
@@ -941,15 +945,7 @@ impl RtspClientEngine {
                             Some(b) => b,
                             None => response.encode_to_bytes()?,
                         };
-                        let summary = format!(
-                            "{} (CSeq={})",
-                            response.status(),
-                            response
-                                .headers()
-                                .cseq()
-                                .map(|c| c.to_string())
-                                .unwrap_or_else(|| "?".to_owned())
-                        );
+                        let summary = response_summary(&response);
                         let raw_bytes = dialog::redact_sdes_crypto_bytes(raw_bytes);
                         tap.on_event(
                             now,
@@ -983,6 +979,37 @@ impl RtspClientEngine {
             }
         }
     }
+}
+
+fn response_summary(response: &RtspResponse) -> String {
+    let code = u16::from(response.status());
+    let cseq = response
+        .headers()
+        .cseq()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "?".to_owned());
+    match response.default_reason_phrase() {
+        Some(phrase) => format!("{code} {phrase} (CSeq={cseq})"),
+        None => format!("{code} (CSeq={cseq})"),
+    }
+}
+
+#[test]
+fn received_status_summary_uses_only_a_versioned_static_phrase() {
+    for (version, code, expected) in [
+        ("1.0", 452, "452 Conference Not Found"),
+        ("2.0", 452, "452 reserved"),
+        ("1.0", 463, "463 Key Management Failure"),
+        ("2.0", 463, "463 Destination Prohibited"),
+        ("1.0", 464, "464"),
+        ("2.1", 452, "452"),
+    ] {
+        let input = format!("RTSP/{version} {code} PRIVATE\r\nCSeq: 7\r\n\r\n");
+        let response = RtspResponse::parse(&input).unwrap();
+        assert_eq!(response_summary(&response), format!("{expected} (CSeq=7)"));
+    }
+    let missing_cseq = RtspResponse::parse("RTSP/1.0 200 PRIVATE\r\n\r\n").unwrap();
+    assert_eq!(response_summary(&missing_cseq), "200 OK (CSeq=?)");
 }
 
 #[cfg(test)]

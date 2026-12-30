@@ -123,7 +123,8 @@ pub enum Declaration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::H265_V10, syntax = "Annex D.2.20", semantics = "Annex D.3.20")]
 pub struct ComponentDigest(
-    #[wire(name = "byte", hex, doc = "One octet of the component MD5 digest.")] pub [u8; 16],
+    #[wire(name = "byte", domain = Bytes, hex, doc = "One octet of the component MD5 digest.")]
+    pub [u8; 16],
 );
 
 /// The CRC of a single decoded picture component.
@@ -132,6 +133,7 @@ pub struct ComponentDigest(
 pub struct ComponentCrc(
     #[wire(
         name = "picture_crc",
+        domain = Bytes,
         hex,
         doc = "16-bit cyclic redundancy check of the decoded component samples."
     )]
@@ -144,6 +146,7 @@ pub struct ComponentCrc(
 pub struct ComponentChecksum(
     #[wire(
         name = "picture_checksum",
+        domain = Bytes,
         hex,
         doc = "32-bit checksum using decoded samples and their positions within this component."
     )]

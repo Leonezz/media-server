@@ -169,6 +169,14 @@ fn explicit_output_sets_pair_dpb_timing_and_profiles_in_the_correct_index_domain
     }
     assert_eq!(sets[3].sublayers, [Some(1), Some(3), Some(3)]);
     let report = VvcVideoParameters::inspect_bytes(Bytes::from_static(EXPLICIT));
+    for (path, label) in [
+        ("rbsp.vps_ols_mode_idc", "Explicit output layers"),
+        ("rbsp.ols_dpb[1].vps_ols_dpb_chroma_format", "4:2:0"),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.desc.semantics.domain, Some(ValueDomain::Code));
+        assert_eq!(node.value_info().unwrap().label, label);
+    }
     for (path, offset) in [
         (
             "layer[2].reference_layer[1].vps_max_tid_il_ref_pics_plus1",

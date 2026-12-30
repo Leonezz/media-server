@@ -90,10 +90,12 @@ fn leb<C: ByteCursor>(c: &mut C, field: FieldSpec, name: &'static str) -> Av2Cod
 )]
 #[wire_transient(
     metadata_unit_cnt_minus_1,
+    domain = Numeric,
     doc = "Unit count minus one for grouped metadata."
 )]
 pub struct Av2Metadata {
     /// True after the coded picture, false before it.
+    #[wire(domain = Flag)]
     pub metadata_is_suffix: bool,
     /// Essentiality of the metadata units. Undefined for the short form.
     #[wire(values = Av2MetadataNecessity)]
@@ -102,7 +104,7 @@ pub struct Av2Metadata {
     #[wire(values = Av2MetadataApplication)]
     pub metadata_application_id: Av2MetadataApplication,
     /// One entry in the short form or a bounded list in the group form.
-    #[wire(rename = "metadata_unit")]
+    #[wire(rename = "metadata_unit", domain = Structure)]
     pub units: Vec<Av2MetadataUnit>,
 }
 
@@ -121,13 +123,15 @@ impl fmt::Debug for Av2Metadata {
 #[wire_scope(header, doc = "Exactly muh_header_size bytes, including extensions.")]
 #[wire_scope(target, doc = "Layer, persistence, priority and alignment.")]
 #[wire_scope(layer, doc = "One embedded layer map.")]
-#[wire_transient(muh_cancel_flag, doc = "Cancellation omits the metadata payload.")]
+#[wire_transient(muh_cancel_flag, domain = Flag, doc = "Cancellation omits the metadata payload.")]
 #[wire_transient(
     muh_payload_size,
+    domain = Numeric,
     doc = "Size of the bounded metadata payload in bytes."
 )]
 #[wire_transient(
     muh_reserved_zero_2bits,
+    domain = Reserved,
     doc = "Reserved two bits, required to be zero."
 )]
 pub struct Av2MetadataUnit {
@@ -135,27 +139,32 @@ pub struct Av2MetadataUnit {
     #[wire(values = Av2MetadataType)]
     pub metadata_type: Av2MetadataType,
     /// Original size of the grouped unit header, excluding the descriptor.
+    #[wire(domain = Numeric)]
     pub muh_header_size: Option<u8>,
-    /// Layer selection, absent for cancelled grouped units.
+    /// Layer selection. Explicit maps are available only in grouped metadata.
     #[wire(values = Av2MetadataLayer)]
     pub muh_layer_idc: Option<Av2MetadataLayer>,
     /// Persistence, absent for cancelled grouped units.
     #[wire(values = Av2MetadataPersistence)]
     pub muh_persistence_idc: Option<Av2MetadataPersistence>,
-    /// Explicit priority in grouped metadata.
+    /// Grouped metadata priority. Lower numbers indicate higher priority.
+    #[wire(domain = Numeric)]
     pub muh_priority: Option<u8>,
-    /// Explicit global extended-layer selection.
+    /// Bit x selects extended layer x for this unit. Bit 31 must be clear.
+    #[wire(domain = Bitmask)]
     pub muh_xlayer_map: Option<u32>,
-    /// Embedded-layer maps in ascending selected extended-layer order.
+    /// Bit m selects embedded layer m, with one map per selected extended layer in ascending order.
+    #[wire(domain = Bitmask)]
     pub muh_mlayer_map: Vec<u8>,
-    /// Reserved extension bytes of a grouped header.
+    /// Additional grouped header bytes ignored by AV2 v1.0.0 decoders.
+    #[wire(domain = Opaque)]
     pub muh_header_extension_byte: Option<Range<u32>>,
     /// Bounded type-specific metadata. Absent for cancellation.
-    #[wire(rename = "metadata_payload", syntax = "5.17.1", semantics = "6.16.1")]
+    #[wire(rename = "metadata_payload", syntax = "5.17.1", semantics = "6.16.1", domain = Structure)]
     pub payload: Option<Range<u32>>,
     /// Reserved bits after the last known field, or the full extent of an
     /// unknown unit. Half-open bit range in the original OBU payload.
-    #[wire(syntax = "5.17.1", semantics = "6.16.1", unit = "bits")]
+    #[wire(syntax = "5.17.1", semantics = "6.16.1", unit = "bits", domain = Reserved)]
     pub metadata_unit_remaining_bit: Option<Range<u64>>,
     #[wire(skip)]
     syntax: Option<Av2MetadataPayload>,

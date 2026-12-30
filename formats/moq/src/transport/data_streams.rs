@@ -44,14 +44,16 @@ fn peek_type<C: ByteCursor>(cursor: &C) -> Option<(u64, usize)> {
 
 fn read_flags<C: ByteCursor, T>(
     cursor: &mut C,
-    width: usize,
+    (code, width): (u64, usize),
     field: FieldSpec,
     prefix: FieldSpec,
     read: impl for<'a> FnOnce(&mut C::MsbPrefix<'a>) -> MoqFormatResult<T>,
 ) -> MoqFormatResult<T> {
     cursor.msb_prefix::<MAX_VI64_BYTES, _, _, _, _>(field, |bits| {
         bits.bit_range(prefix, (width * 8 - 7) as u32)?;
-        read(bits)
+        let fields = read(bits)?;
+        bits.record_scope_uint(field, code);
+        Ok(fields)
     })
 }
 
@@ -73,37 +75,109 @@ impl SubgroupIdMode {
     const EXPLICIT: u8 = 2;
 }
 
+// The low field-presence bits span eight blocks, one for each combination
+// of FIRST_OBJECT, DEFAULT_PRIORITY and END_OF_GROUP. In every block the
+// last two values select the reserved subgroup ID mode, with or without
+// properties. Do not describe those two encodings as assigned.
+impl wire_codec::InspectValues for UniStreamHeader {
+    const TABLE: &'static wire_codec::ValueTable = {
+        use wire_codec::{RefRole, ValueInfo, ValueKey, ValueStatus, ValueTable};
+        const ROWS: [ValueInfo; 18] = {
+            let mut rows = [ValueInfo {
+                key: ValueKey::Exact(STREAM_TYPE_FETCH_HEADER),
+                label: "FETCH_HEADER",
+                summary: Some("Correlates this fetch stream with its request."),
+                status: ValueStatus::Assigned,
+                refs: &[],
+            }; 18];
+            let mut start = SubgroupHeader::BIT_SUBGROUP_MARKER;
+            let mut i = 1;
+            while start <= SubgroupHeader::KNOWN_BITS_MASK {
+                let reserved = start | SubgroupHeader::MASK_SUBGROUP_ID_MODE;
+                rows[i] = ValueInfo {
+                    key: ValueKey::Range(start, reserved - 1),
+                    label: "SUBGROUP_HEADER",
+                    summary: Some(
+                        "The subgroup flags select the identifier, priority and object fields.",
+                    ),
+                    status: ValueStatus::Assigned,
+                    refs: &[],
+                };
+                rows[i + 1] = ValueInfo {
+                    key: ValueKey::Range(reserved, reserved | SubgroupHeader::BIT_PROPERTIES),
+                    label: "Reserved",
+                    summary: Some("Subgroup ID mode 0b11 is reserved."),
+                    status: ValueStatus::Reserved,
+                    refs: &[],
+                };
+                start = (start + SubgroupHeader::BIT_END_OF_GROUP)
+                    | SubgroupHeader::BIT_SUBGROUP_MARKER;
+                i += 2;
+            }
+            rows[i] = ValueInfo {
+                key: ValueKey::Exact(STREAM_TYPE_PADDING),
+                label: "PADDING",
+                summary: Some("Padding stream discarded before object dispatch."),
+                status: ValueStatus::Assigned,
+                refs: &[],
+            };
+            rows
+        };
+        static TABLE: ValueTable = ValueTable::new(
+            "moqt.23.data_stream_type",
+            &[media_standards::MOQT_23.reference(RefRole::ValueTable, Some("11"))],
+            &ROWS,
+        );
+        &TABLE
+    };
+}
+
+wire_codec::value_table! {
+    SubscriptionSubgroupMode, "moqt.23.subgroup_id_mode", media_standards::MOQT_23, "11.3.1",
+    [
+        (Exact(SubgroupIdMode::ZERO as u64), Assigned, "Zero", "The subgroup identifier is zero."),
+        (Exact(SubgroupIdMode::FIRST as u64), Assigned, "First Object ID", "Use the first transmitted object's identifier."),
+        (Exact(SubgroupIdMode::EXPLICIT as u64), Assigned, "Explicit", "Read the subgroup identifier from the header."),
+        (Exact(3), Reserved, "Reserved", "Reserved subgroup identifier encoding."),
+    ]
+}
+
 /// `SUBGROUP_HEADER` flags and fields from MOQT draft-23, section 11.3.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, WireSchema)]
 #[wire(name = "subgroup_header", spec = media_standards::MOQT_23, syntax = "11.3.1")]
-#[wire_transient(vi64_prefix, doc = "Width and leading zero bits of the stream type.")]
+#[wire_transient(vi64_prefix, domain = Contextual, doc = "The stream type's vi64 width determines how many high zero bits follow the width prefix before the seven flags.")]
 #[wire_transient(
     default_priority,
-    doc = "Omit the priority byte and use the track default."
+    domain = Flag,
+    doc = "A set bit omits the priority byte and selects the track default."
 )]
-#[wire_transient(subgroup_marker, doc = "Fixed SUBGROUP_HEADER marker bit.")]
+#[wire_transient(subgroup_marker, domain = Fixed, doc = "The SUBGROUP_HEADER marker bit must be one.")]
 #[wire_transient(
     subgroup_mode,
+    values = SubscriptionSubgroupMode,
     doc = "Subgroup ID encoding selected by the two mode bits."
 )]
 pub struct SubgroupHeader {
     /// Track alias identifying the subscribed track.
-    #[wire(direct_only, syntax = "11.3.1")]
+    #[wire(domain = Identifier, direct_only, syntax = "11.3.1")]
     pub track_alias: TrackAlias,
     /// Group shared by all objects on this stream.
-    #[wire(direct_only, syntax = "11.3.1")]
+    #[wire(domain = Identifier, direct_only, syntax = "11.3.1")]
     pub group_id: GroupId,
     /// Explicit Subgroup ID when the mode bits equal 0b10.
-    #[wire(name = "subgroup_id", direct_only, syntax = "11.3.1")]
+    #[wire(domain = Identifier, name = "subgroup_id", direct_only, syntax = "11.3.1")]
     pub subgroup_id_mode: SubgroupIdMode,
     /// `None` when `DEFAULT_PRIORITY` bit (`0x20`) is set, inheriting track default priority.
-    #[wire(direct_only, syntax = "11.3.1")]
+    #[wire(domain = Numeric, direct_only, syntax = "11.3.1")]
     pub publisher_priority: Option<PublisherPriority>,
     /// `PROPERTIES` bit (`0x01`): Whether each object on this stream precedes its payload with a LOC/MOQT Properties block.
+    #[wire(domain = Flag)]
     pub has_properties: bool,
     /// `END_OF_GROUP` bit (`0x08`): Whether stream FIN implicitly marks the end of `group_id`.
+    #[wire(domain = Flag)]
     pub end_of_group_on_fin: bool,
     /// The first object in this stream is the first published in the subgroup.
+    #[wire(domain = Flag)]
     pub first_object: bool,
 }
 
@@ -181,7 +255,7 @@ impl WireEncode for SubgroupHeader {
 #[wire(name = "fetch_header", spec = media_standards::MOQT_23, syntax = "11.4.1")]
 pub struct FetchHeader {
     /// ID of the FETCH request, the subscription requesting an initial fill, or the update requesting a later fill.
-    #[wire(direct_only, syntax = "11.4.1", semantics = "3.4")]
+    #[wire(domain = Identifier, direct_only, syntax = "11.4.1", semantics = "3.4")]
     pub request_id: RequestId,
 }
 
@@ -209,6 +283,7 @@ impl WireEncode for FetchHeader {
 )]
 #[wire_transient(
     stream_type,
+    values = UniStreamHeader,
     hex,
     doc = "Unidirectional stream type varint (0x05 FETCH_HEADER, or 0b0XX1XXXX SUBGROUP_HEADER flags).",
     note = "Bit 0x10 identifies a subgroup, 0x40 signals First Object. Values above 0x7F and subgroup ID mode 0b11 are invalid."
@@ -278,7 +353,7 @@ impl WireInspect for UniStreamHeader {
 
         let s = &SubgroupHeader::F;
         let (first_object, default_priority, marker, end_of_group_on_fin, mode, has_properties) =
-            read_flags(cursor, width, f.stream_type, s.vi64_prefix, |bits| {
+            read_flags(cursor, (raw, width), f.stream_type, s.vi64_prefix, |bits| {
                 Ok((
                     bits.bit(s.first_object)?,
                     bits.bit(s.default_priority)?,
@@ -398,25 +473,29 @@ impl ObjectStatus {
 )]
 #[wire_transient(
     prop_len,
+    domain = Numeric,
     unit = "bytes",
     syntax = "11.1.2",
     doc = "Byte length of the object properties block (present when SUBGROUP_HEADER PROPERTIES bit is set)."
 )]
 #[wire_transient(
     payload_len,
+    domain = Numeric,
     unit = "bytes",
     doc = "Object payload byte length (0 selects an explicit status varint instead of payload bytes)."
 )]
 pub struct SubgroupObjectRecord {
     /// Delta relative to `prev_object_id + 1` (or absolute `ObjectId` for the first object on stream).
+    #[wire(domain = Numeric)]
     pub object_id_delta: u64,
     /// Object properties with delta-coded keys, including any LOC metadata.
-    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, clause = "2.3", role = semantics))]
+    #[wire(domain = Structure, syntax = "11.1.2", reference(spec = media_standards::LOC_05, clause = "2.3", role = semantics))]
     pub properties: Vec<LocProperty>,
     /// Object status code encoded when `payload_len` is zero.
     #[wire(semantics = "11.1.1", values = ObjectStatus)]
     pub status: ObjectStatus,
     /// Raw object payload bytes (present when `payload_len > 0`).
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -884,18 +963,20 @@ impl WireDecodeWith<(bool, ObjectPropertyMode)> for SubgroupObjectRecord {
     spec = media_standards::MOQT_23,
     syntax = "11.2.1"
 )]
-#[wire_transient(vi64_prefix, doc = "Width and leading zero bits of the datagram type.")]
-#[wire_transient(reserved_high, doc = "Fixed zero in bit 6.")]
+#[wire_transient(vi64_prefix, domain = Contextual, doc = "The datagram type's vi64 width determines how many high zero bits follow the width prefix before the seven flags.")]
+#[wire_transient(reserved_high, domain = Fixed, doc = "Fixed zero in bit 6.")]
 #[wire_transient(
     status_mode,
+    domain = Flag,
     doc = "The datagram carries a status instead of a payload."
 )]
-#[wire_transient(reserved_low, doc = "Fixed zero in bit 4.")]
-#[wire_transient(default_priority, doc = "The publisher priority is omitted.")]
-#[wire_transient(zero_object_id, doc = "Object ID zero does not occupy an ID field.")]
-#[wire_transient(has_properties, doc = "A nonempty properties block is present.")]
+#[wire_transient(reserved_low, domain = Fixed, doc = "Fixed zero in bit 4.")]
+#[wire_transient(default_priority, domain = Flag, doc = "The publisher priority is omitted.")]
+#[wire_transient(zero_object_id, domain = Flag, doc = "Object ID zero does not occupy an ID field.")]
+#[wire_transient(has_properties, domain = Flag, doc = "A nonempty properties block is present.")]
 #[wire_transient(
     flags,
+    domain = Bitmask,
     hex,
     doc = "OBJECT_DATAGRAM Type Flags bitfield (0x01 Properties, 0x02 EndOfGroup, 0x04 ZeroObjectId, 0x08 DefaultPriority, 0x20 Status).",
     constraint = "11.2.1",
@@ -903,28 +984,35 @@ impl WireDecodeWith<(bool, ObjectPropertyMode)> for SubgroupObjectRecord {
 )]
 #[wire_transient(
     prop_len,
+    domain = Numeric,
     unit = "bytes",
     syntax = "11.1.2",
     doc = "Byte length of the datagram properties block when the Properties flag is set."
 )]
 pub struct ObjectDatagram {
     /// Track alias identifying the subscribed track.
+    #[wire(domain = Identifier)]
     pub track_alias: TrackAlias,
     /// Group identifier of the datagram object.
+    #[wire(domain = Identifier)]
     pub group_id: GroupId,
     /// Object identifier (omitted on wire and implicitly 0 when ZeroObjectId bit 0x04 is set).
+    #[wire(domain = Identifier)]
     pub object_id: Option<ObjectId>,
     /// Publisher delivery priority byte (0 highest .. 255 lowest), omitted when DefaultPriority bit 0x08 is set.
+    #[wire(domain = Numeric)]
     pub publisher_priority: Option<PublisherPriority>,
     /// This datagram carries the last object in the group.
+    #[wire(domain = Flag)]
     pub end_of_group: bool,
     /// Object properties with delta-coded keys, present when the Properties flag is set.
-    #[wire(syntax = "11.1.2", reference(spec = media_standards::LOC_05, clause = "2.3", role = semantics))]
+    #[wire(domain = Structure, syntax = "11.1.2", reference(spec = media_standards::LOC_05, clause = "2.3", role = semantics))]
     pub properties: Vec<LocProperty>,
     /// Object status code (present instead of payload when Status bit 0x20 is set).
     #[wire(semantics = "11.1.1", values = ObjectStatus)]
     pub status: ObjectStatus,
     /// Remaining datagram payload bytes (present when Status bit 0x20 is clear).
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
 }
 
@@ -1097,14 +1185,14 @@ impl ObjectDatagram {
         let f = &Self::F;
         let start = cursor.remaining();
         checked_object_len(0, start as u64)?;
-        let Some((_, width)) =
+        let Some(flags) =
             peek_type(cursor).filter(|(value, _)| Self::validate_flags(*value).is_ok())
         else {
             let raw = read_vi64_cursor(cursor, f.flags, "datagram.flags")?;
             return Err(cursor.field_error(f.flags, MoqFormatError::InvalidStreamHeader(raw)));
         };
         let (status_mode, default_priority, zero_object_id, end_of_group, has_properties) =
-            read_flags(cursor, width, f.flags, f.vi64_prefix, |bits| {
+            read_flags(cursor, flags, f.flags, f.vi64_prefix, |bits| {
                 bits.bit(f.reserved_high)?;
                 let status_mode = bits.bit(f.status_mode)?;
                 bits.bit(f.reserved_low)?;

@@ -31,6 +31,7 @@ pub(super) fn mastering_display(
 #[wire(name = "parameter_sets_inclusion_indication", spec = media_standards::H274_V4, syntax = "8.7.1", semantics = "8.7.2")]
 pub struct VvcParameterSetsInclusion {
     /// Parameter sets are available within this CLVS under the specified switching constraints.
+    #[wire(domain = Flag)]
     pub psii_self_contained_clvs_flag: bool,
 }
 
@@ -71,13 +72,13 @@ impl VvcAlternativeTransfer {
 #[wire(name = "ambient_viewing_environment", spec = media_standards::H274_V4, syntax = "8.13.1", semantics = "8.13.2")]
 pub struct VvcAmbientViewing {
     /// Environmental illuminance of the nominal viewing environment.
-    #[wire(unit = "0.0001 lux")]
+    #[wire(domain = Numeric, unit = "0.0001 lux")]
     pub ambient_illuminance: u32,
     /// CIE 1931 x coordinate of ambient light.
-    #[wire(unit = "0.00002")]
+    #[wire(domain = Numeric, unit = "0.00002")]
     pub ambient_light_x: u16,
     /// CIE 1931 y coordinate of ambient light.
-    #[wire(unit = "0.00002")]
+    #[wire(domain = Numeric, unit = "0.00002")]
     pub ambient_light_y: u16,
 }
 
@@ -109,10 +110,10 @@ impl VvcAmbientViewing {
 #[wire(name = "content_colour_primary", spec = media_standards::H274_V4, syntax = "8.14.1", semantics = "8.14.2")]
 pub struct VvcContentPrimary {
     /// CIE 1931 x coordinate of the content primary.
-    #[wire(unit = "0.00002")]
+    #[wire(domain = Numeric, unit = "0.00002")]
     pub ccv_primaries_x: i32,
     /// CIE 1931 y coordinate of the content primary.
-    #[wire(unit = "0.00002")]
+    #[wire(domain = Numeric, unit = "0.00002")]
     pub ccv_primaries_y: i32,
 }
 
@@ -135,40 +136,47 @@ pub(super) fn signed_in_range(
 #[wire(name = "content_colour_volume", spec = media_standards::H274_V4, syntax = "8.14.1", semantics = "8.14.2")]
 #[wire_transient(
     ccv_cancel_flag,
+    domain = Flag,
     doc = "Cancels previously persistent content colour volume information."
 )]
 #[wire_transient(
     ccv_primaries_present_flag,
+    domain = Flag,
     doc = "Three content primary coordinate pairs follow."
 )]
 #[wire_transient(
     ccv_min_luminance_value_present_flag,
+    domain = Flag,
     doc = "A minimum luminance value follows."
 )]
 #[wire_transient(
     ccv_max_luminance_value_present_flag,
+    domain = Flag,
     doc = "A maximum luminance value follows."
 )]
 #[wire_transient(
     ccv_avg_luminance_value_present_flag,
+    domain = Flag,
     doc = "An average luminance value follows."
 )]
 pub struct VvcContentColourVolume {
     /// The volume persists beyond the current picture in output order.
+    #[wire(domain = Flag)]
     pub ccv_persistence_flag: bool,
     /// Reserved bits ignored by decoders.
+    #[wire(domain = Reserved)]
     pub ccv_reserved_zero_2bits: u8,
     /// Content primaries in signalled order, if explicitly provided.
-    #[wire(rename = "primary")]
+    #[wire(domain = Structure, rename = "primary")]
     pub primaries: Option<[VvcContentPrimary; 3]>,
     /// Normalized minimum content luminance.
-    #[wire(unit = "0.0000001")]
+    #[wire(domain = Numeric, unit = "0.0000001")]
     pub ccv_min_luminance_value: Option<u32>,
     /// Normalized maximum content luminance.
-    #[wire(unit = "0.0000001")]
+    #[wire(domain = Numeric, unit = "0.0000001")]
     pub ccv_max_luminance_value: Option<u32>,
     /// Normalized average content luminance.
-    #[wire(unit = "0.0000001")]
+    #[wire(domain = Numeric, unit = "0.0000001")]
     pub ccv_avg_luminance_value: Option<u32>,
 }
 
@@ -245,8 +253,10 @@ impl VvcContentColourVolume {
 #[wire(name = "extended_sample_aspect_ratio", spec = media_standards::H274_V4, syntax = "8.17.1", semantics = "8.17.2")]
 pub struct VvcExtendedSar {
     /// Horizontal sample size. Zero indicates an unspecified aspect ratio.
+    #[wire(domain = Numeric)]
     pub sari_sar_width: u16,
     /// Vertical sample size. Zero indicates an unspecified aspect ratio.
+    #[wire(domain = Numeric)]
     pub sari_sar_height: u16,
 }
 
@@ -254,12 +264,15 @@ pub struct VvcExtendedSar {
 #[wire(name = "sample_aspect_ratio_info", spec = media_standards::H274_V4, syntax = "8.17.1", semantics = "8.17.2")]
 #[wire_transient(
     sari_cancel_flag,
+    domain = Flag,
     doc = "Cancels previously persistent sample aspect ratio information."
 )]
 pub struct VvcSampleAspectRatio {
     /// The signalled aspect ratio persists beyond this picture.
+    #[wire(domain = Flag)]
     pub sari_persistence_flag: bool,
     /// H.273 aspect ratio code. Reserved codes are retained and interpreted as unspecified.
+    #[wire(values = AspectRatioIdc)]
     pub sari_aspect_ratio_idc: AspectRatioIdc,
     /// Explicit horizontal and vertical sizes for the extended aspect ratio code.
     #[wire(skip)]
@@ -318,12 +331,16 @@ impl VvcSampleAspectRatio {
 #[wire(name = "phase_indication", spec = media_standards::H274_V4, syntax = "8.29.1", semantics = "8.29.2")]
 pub struct VvcPhaseIndication {
     /// Horizontal position numerator in units of the horizontal sample spacing.
+    #[wire(domain = Numeric)]
     pub pi_hor_phase_num: u8,
     /// Denominator of the horizontal sampling phase minus one.
+    #[wire(domain = Numeric)]
     pub pi_hor_phase_den_minus1: u8,
     /// Vertical position numerator in units of the vertical sample spacing.
+    #[wire(domain = Numeric)]
     pub pi_ver_phase_num: u8,
     /// Denominator of the vertical sampling phase minus one.
+    #[wire(domain = Numeric)]
     pub pi_ver_phase_den_minus1: u8,
 }
 
@@ -419,15 +436,18 @@ impl From<VvcDisplayTransform> for u8 {
 #[wire(name = "display_orientation", spec = media_standards::H274_V4, syntax = "8.25.1", semantics = "8.25.2")]
 #[wire_transient(
     display_orientation_cancel_flag,
+    domain = Flag,
     doc = "Cancels previously persistent display orientation information."
 )]
 pub struct VvcDisplayOrientation {
     /// The recommended transform persists beyond this picture.
+    #[wire(domain = Flag)]
     pub display_orientation_persistence_flag: bool,
     /// Transformation of the cropped picture before display.
     #[wire(values = VvcDisplayTransform)]
     pub display_orientation_transform_type: VvcDisplayTransform,
     /// Reserved bits ignored by decoders.
+    #[wire(domain = Reserved)]
     pub display_orientation_reserved_zero_3bits: u8,
 }
 
@@ -487,12 +507,15 @@ impl From<VvcSourceScanType> for u8 {
 #[wire(name = "field_info", spec = media_standards::H274_V4, syntax = "8.16.1", semantics = "8.16.2")]
 #[wire_transient(
     ffi_pairing_indicated_flag,
+    domain = Flag,
     doc = "Indicates that a field pairing direction follows."
 )]
 pub struct VvcFieldInfo {
     /// Whether this field is a bottom field.
+    #[wire(domain = Flag)]
     pub ffi_bottom_field_flag: bool,
     /// Paired with the next rather than the preceding field, when pairing is indicated.
+    #[wire(domain = Flag)]
     pub ffi_paired_with_next_field_flag: Option<bool>,
 }
 
@@ -500,12 +523,15 @@ pub struct VvcFieldInfo {
 #[wire(name = "frame_info", spec = media_standards::H274_V4, syntax = "8.16.1", semantics = "8.16.2")]
 #[wire_transient(
     ffi_display_fields_from_frame_flag,
+    domain = Flag,
     doc = "Display individual fields sequentially from this frame."
 )]
 pub struct VvcFrameInfo {
     /// Whether the first displayed field is the top field, if displayed sequentially.
+    #[wire(domain = Flag)]
     pub ffi_top_field_first_flag: Option<bool>,
     /// Number of elemental picture display periods minus one.
+    #[wire(domain = Numeric)]
     pub ffi_display_elemental_periods_minus1: u8,
 }
 
@@ -520,6 +546,7 @@ pub enum VvcPictureStructure {
     reference(spec = media_standards::H266_V4, clause = "Annex D.12.6", role = semantics))]
 #[wire_transient(
     ffi_field_pic_flag,
+    domain = Flag,
     doc = "The picture is a field when set and a frame otherwise."
 )]
 pub struct VvcFrameFieldInfo {
@@ -530,6 +557,7 @@ pub struct VvcFrameFieldInfo {
     #[wire(values = VvcSourceScanType)]
     pub ffi_source_scan_type: VvcSourceScanType,
     /// This picture duplicates an earlier picture in output order.
+    #[wire(domain = Flag)]
     pub ffi_duplicate_flag: bool,
 }
 
@@ -631,10 +659,10 @@ pub struct VvcGuardBand {
     #[wire(values = VvcGuardBandType)]
     pub erp_guard_band_type: VvcGuardBandType,
     /// Width on the left of the constituent picture.
-    #[wire(unit = "luma samples")]
+    #[wire(domain = Numeric, unit = "luma samples")]
     pub erp_left_guard_band_width: u8,
     /// Width on the right of the constituent picture.
-    #[wire(unit = "luma samples")]
+    #[wire(domain = Numeric, unit = "luma samples")]
     pub erp_right_guard_band_width: u8,
 }
 
@@ -643,15 +671,19 @@ pub struct VvcGuardBand {
     reference(spec = media_standards::H266_V4, clause = "Annex D.12.5", role = semantics))]
 #[wire_transient(
     erp_cancel_flag,
+    domain = Flag,
     doc = "Cancels a previous equirectangular projection."
 )]
-#[wire_transient(erp_guard_band_flag, doc = "Guard band attributes are present.")]
+#[wire_transient(erp_guard_band_flag, domain = Flag, doc = "Guard band attributes are present.")]
 pub struct VvcEquirectangularProjection {
     /// Projection persists in output order beyond this picture.
+    #[wire(domain = Flag)]
     pub erp_persistence_flag: bool,
     /// Reserved bits ignored by decoders.
+    #[wire(domain = Reserved)]
     pub erp_reserved_zero_2bits: u8,
     /// Absent guard bands have zero width.
+    #[wire(domain = Structure)]
     pub guard_band: Option<VvcGuardBand>,
 }
 
@@ -690,21 +722,24 @@ impl VvcEquirectangularProjection {
 #[wire(name = "sphere_rotation", spec = media_standards::H274_V4, syntax = "8.15.4.1", semantics = "8.15.4.2")]
 #[wire_transient(
     sphere_rotation_cancel_flag,
+    domain = Flag,
     doc = "Cancels a previous sphere rotation."
 )]
 pub struct VvcSphereRotation {
     /// The rotation persists in output order beyond this picture.
+    #[wire(domain = Flag)]
     pub sphere_rotation_persistence_flag: bool,
     /// Reserved bits ignored by decoders.
+    #[wire(domain = Reserved)]
     pub sphere_rotation_reserved_zero_6bits: u8,
     /// Yaw angle of the sphere rotation.
-    #[wire(unit = "2^-16 degree")]
+    #[wire(domain = Numeric, unit = "2^-16 degree")]
     pub yaw_rotation: i32,
     /// Pitch angle of the sphere rotation.
-    #[wire(unit = "2^-16 degree")]
+    #[wire(domain = Numeric, unit = "2^-16 degree")]
     pub pitch_rotation: i32,
     /// Roll angle of the sphere rotation.
-    #[wire(unit = "2^-16 degree")]
+    #[wire(domain = Numeric, unit = "2^-16 degree")]
     pub roll_rotation: i32,
 }
 
@@ -736,9 +771,10 @@ impl VvcSphereRotation {
 #[wire_scope(sublayer, doc = "Shutter interval for a temporal sublayer.")]
 pub struct VvcShutterLayers {
     /// Highest temporal sublayer with a shutter interval.
+    #[wire(domain = Numeric)]
     sii_max_sub_layers_minus1: u8,
     /// Shutter duration in time units for this temporal sublayer.
-    #[wire(unit = "clock ticks")]
+    #[wire(domain = Numeric, unit = "clock ticks")]
     sii_sub_layer_num_units_in_shutter_interval: [u32; MAX_SUBLAYERS],
 }
 
@@ -762,14 +798,15 @@ pub enum VvcShutterDuration {
     reference(spec = media_standards::H266_V4, clause = "Annex D.12.10", role = semantics))]
 #[wire_transient(
     sii_fixed_shutter_interval_within_clvs_flag,
+    domain = Flag,
     doc = "One duration applies to every temporal sublayer."
 )]
 pub struct VvcShutterInterval {
     /// Time units per second of the shutter clock.
-    #[wire(unit = "Hz")]
+    #[wire(domain = Numeric, unit = "Hz")]
     pub sii_time_scale: u32,
     /// Fixed duration for the CLVS or individual durations for each temporal sublayer.
-    #[wire(rename = "sii_num_units_in_shutter_interval", unit = "clock ticks")]
+    #[wire(domain = Numeric, rename = "sii_num_units_in_shutter_interval", unit = "clock ticks")]
     pub duration: VvcShutterDuration,
 }
 
@@ -869,22 +906,28 @@ impl From<VvcAlphaUse> for u8 {
 #[wire(name = "alpha_channel_info", spec = media_standards::H274_V4, syntax = "8.23.1", semantics = "8.23.2")]
 #[wire_transient(
     alpha_channel_cancel_flag,
+    domain = Flag,
     doc = "Cancels previous alpha channel information."
 )]
-#[wire_transient(alpha_channel_clip_flag, doc = "An alpha clipping mode follows.")]
+#[wire_transient(alpha_channel_clip_flag, domain = Flag, doc = "An alpha clipping mode follows.")]
 pub struct VvcAlphaChannel {
     /// How primary picture samples participate in alpha blending.
     #[wire(values = VvcAlphaUse)]
     pub alpha_channel_use_idc: VvcAlphaUse,
     /// Bit depth of the auxiliary luma plane minus eight.
+    #[wire(domain = Numeric)]
     pub alpha_channel_bit_depth_minus8: u8,
     /// Interpretation sample corresponding to a transparent primary sample.
+    #[wire(domain = Numeric)]
     pub alpha_transparent_value: u16,
     /// Interpretation sample corresponding to an opaque primary sample.
+    #[wire(domain = Numeric)]
     pub alpha_opaque_value: u16,
     /// Increment samples above the lower endpoint.
+    #[wire(domain = Flag)]
     pub alpha_channel_incr_flag: bool,
     /// No clipping when absent, midpoint threshold when false, range clamp when true.
+    #[wire(domain = Flag)]
     pub alpha_channel_clip_type_flag: Option<bool>,
 }
 
@@ -952,14 +995,19 @@ impl VvcAlphaChannel {
 #[wire_scope(reference, doc = "A referenceable IRAP or EDRAP picture.")]
 pub struct VvcExtendedDrap {
     /// Current EDRAP picture identifier minus one.
+    #[wire(domain = Identifier)]
     pub edrap_rap_id_minus1: u16,
     /// Additional constraints apply to decoding leading pictures.
+    #[wire(domain = Flag)]
     pub edrap_leading_pictures_decodable_flag: bool,
     /// Reserved bits ignored by decoders.
+    #[wire(domain = Reserved)]
     pub edrap_reserved_zero_12bits: u16,
     /// Index of the last reference in the fixed storage.
+    #[wire(domain = Numeric)]
     edrap_num_ref_rap_pics_minus1: u8,
     /// RAP picture identifier. The associated IRAP uses identifier zero.
+    #[wire(domain = Identifier)]
     edrap_ref_rap_id: [u16; 8],
 }
 
@@ -1122,12 +1170,16 @@ pub enum VvcConstituentFrame {
 #[wire(name = "packing_grid", spec = media_standards::H274_V4, syntax = "8.6.1", semantics = "8.6.2")]
 pub struct VvcPackingGrid {
     /// Horizontal position of constituent frame zero.
+    #[wire(domain = Numeric)]
     pub fp_frame0_grid_position_x: u8,
     /// Vertical position of constituent frame zero.
+    #[wire(domain = Numeric)]
     pub fp_frame0_grid_position_y: u8,
     /// Horizontal position of constituent frame one.
+    #[wire(domain = Numeric)]
     pub fp_frame1_grid_position_x: u8,
     /// Vertical position of constituent frame one.
+    #[wire(domain = Numeric)]
     pub fp_frame1_grid_position_y: u8,
 }
 
@@ -1138,27 +1190,37 @@ pub struct VvcPackingParameters {
     #[wire(values = VvcPackingType)]
     pub fp_arrangement_type: VvcPackingType,
     /// Quincunx sampling replaces explicit grid positions.
+    #[wire(domain = Flag)]
     pub fp_quincunx_sampling_flag: bool,
     /// Relationship of the two constituent frames.
     #[wire(values = VvcStereoViews)]
     pub fp_content_interpretation_type: VvcStereoViews,
     /// Spatial reversal of one constituent frame, ignored for temporal packing.
+    #[wire(domain = Flag)]
     pub fp_spatial_flipping_flag: bool,
     /// Selects the reversed frame if spatial flipping is indicated.
+    #[wire(domain = Flag)]
     pub fp_frame0_flipped_flag: bool,
     /// Reserved and ignored by current decoders.
+    #[wire(domain = Flag)]
     pub fp_field_views_flag: bool,
     /// Identifies constituent frame zero in temporal interleaving.
+    #[wire(domain = Flag)]
     pub fp_current_frame_is_frame0_flag: bool,
     /// Frame zero can be predicted without samples of frame one.
+    #[wire(domain = Flag)]
     pub fp_frame0_self_contained_flag: bool,
     /// Frame one can be predicted without samples of frame zero.
+    #[wire(domain = Flag)]
     pub fp_frame1_self_contained_flag: bool,
     /// Explicit sampling positions for spatial packing without quincunx sampling.
+    #[wire(domain = Structure)]
     pub grid: Option<VvcPackingGrid>,
     /// Reserved byte ignored by decoders.
+    #[wire(domain = Reserved)]
     pub fp_arrangement_reserved_byte: u8,
     /// Packing persists in output order beyond the current frame.
+    #[wire(domain = Flag)]
     pub fp_arrangement_persistence_flag: bool,
 }
 
@@ -1278,6 +1340,7 @@ impl VvcPackingParameters {
 #[wire(name = "frame_packing_arrangement", spec = media_standards::H274_V4, syntax = "8.6.1", semantics = "8.6.2")]
 #[wire_transient(
     fp_arrangement_cancel_flag,
+    domain = Flag,
     doc = "Cancels a previous frame packing arrangement."
 )]
 pub struct VvcFramePacking {
@@ -1285,8 +1348,10 @@ pub struct VvcFramePacking {
     #[wire(values = VvcPackingId)]
     pub fp_arrangement_id: VvcPackingId,
     /// Absent when the previous arrangement is cancelled.
+    #[wire(domain = Structure)]
     pub arrangement: Option<VvcPackingParameters>,
     /// The indicated sample aspect ratio applies after upconversion.
+    #[wire(domain = Flag)]
     pub fp_upsampled_aspect_ratio_flag: bool,
 }
 

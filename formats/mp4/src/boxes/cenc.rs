@@ -16,21 +16,26 @@ use crate::{
 #[wire(name = "pssh", spec = media_standards::ISO_23001_7_2023, syntax = "8.1")]
 #[wire_transient(
     kid_count,
+    domain = Numeric,
     doc = "Number of 16-byte key identifiers in key_ids, present only in version 1."
 )]
 #[wire_transient(
     data_size,
+    domain = Numeric,
     doc = "Byte length of the system-specific data payload that follows."
 )]
 pub struct ProtectionSystemSpecificHeaderBox {
     /// FullBox version and flags. Version 0 omits key_ids, while version 1 includes kid_count and key_ids.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// 16-byte UUID identifying the content protection system that interprets data.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub system_id: [u8; 16],
     /// List of 16-byte content key identifiers (KIDs) referenced by this header, present only in version 1.
+    #[wire(domain = Identifier)]
     pub key_ids: Vec<[u8; 16]>,
     /// Protection-system-specific payload bytes of length data_size.
+    #[wire(domain = Opaque)]
     pub data: Bytes,
 }
 
@@ -131,7 +136,7 @@ impl WireEncode for ProtectionSystemSpecificHeaderBox {
 #[wire(name = "frma", spec = media_standards::ISO_14496_12_2026, syntax = "13.4.3.2")]
 pub struct OriginalFormatBox {
     /// FourCC of the original unprotected sample entry format replaced by the protected sample entry.
-    #[wire(fourcc)]
+    #[wire(values = crate::box_type::SampleEntryFormat, fourcc)]
     pub data_format: FourCC,
 }
 
@@ -165,18 +170,75 @@ impl WireEncode for OriginalFormatBox {
     }
 }
 
+// Protection/restriction schemes and per-sample auxiliary formats are
+// separate MP4RA registries. Only their common encryption entries overlap.
+const SVE1: FourCC = FourCC(*b"sve1");
+struct SchemeType;
+struct AuxiliaryInfoType;
+
+crate::fourcc::fourcc_table! {
+    SchemeType, "mp4.schm.scheme_type",
+    [
+        (media_standards::ISO_14496_12_2026, Some("13.4.6.3")),
+        (media_standards::MP4RA_SCHEMES_20261120, None),
+    ],
+    [
+        FourCC::CENC.value("Common encryption with AES in counter mode."),
+        FourCC::CENS.value("Pattern encryption with AES in counter mode."),
+        FourCC::CBC1.value("Common encryption with AES in CBC mode."),
+        FourCC::CBCS.value("Pattern encryption with AES in CBC mode."),
+        SVE1.value("Content-sensitive encryption in counter mode."),
+        FourCC::registered(b"cpcm", "DVB content protection and copy management."),
+        FourCC::registered(b"cva1", "CBC-mode sample variants."),
+        FourCC::registered(b"cva2", "Counter-mode sample variants, superseding cvar."),
+        FourCC::registered(b"cvar", "Original counter-mode sample variant scheme."),
+        FourCC::registered(b"odkm", "OMA DRM key management."),
+        FourCC::registered(b"aSEI", "Video restricted by supplemental enhancement information."),
+        FourCC::registered(b"ecov", "Region-wise packed omnidirectional video allowing overlays."),
+        FourCC::registered(b"erc2", "Equirectangular or cubemap video with derived region packing."),
+        FourCC::registered(b"ercm", "Equirectangular or cubemap video with signalled region packing."),
+        FourCC::registered(b"erpv", "Equirectangular video without region packing."),
+        FourCC::registered(b"fodv", "Extensible fisheye omnidirectional video."),
+        FourCC::registered(b"meov", "Closed mesh omnidirectional video scheme."),
+        FourCC::registered(b"modv", "Extensible mesh omnidirectional video scheme."),
+        FourCC::registered(b"podv", "Projection-based omnidirectional video."),
+        FourCC::registered(b"stvi", "Restricted stereoscopic video."),
+        FourCC::registered(b"vvvc", "Restricted video component of V3C content."),
+        FourCC::registered(b"csch", "A compatible restriction scheme."),
+        FourCC::registered(b"spkt", "A track carrying packed samples."),
+        FourCC::registered(b"essg", "Samples using essential sample groups."),
+    ]
+}
+
+crate::fourcc::fourcc_table! {
+    AuxiliaryInfoType, "mp4.aux_info_type",
+    [(media_standards::MP4RA_AUX_INFO_TYPES_20261120, None)],
+    [
+        FourCC::CENC.value("Auxiliary data for counter-mode sample encryption."),
+        FourCC::CENS.value("Auxiliary data for counter-mode pattern encryption."),
+        FourCC::CBC1.value("Auxiliary data for CBC sample encryption."),
+        FourCC::CBCS.value("Auxiliary data for CBC pattern encryption."),
+        SVE1.value("Auxiliary data for content-sensitive encryption."),
+        FourCC::registered(b"stai", "Per-sample International Atomic Time timestamp."),
+        FourCC::registered(b"suid", "Per-sample content UUID."),
+    ]
+}
+
 /// `SchemeTypeBox` (`schm` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "schm", spec = media_standards::ISO_14496_12_2026, syntax = "13.4.6.2")]
 pub struct SchemeTypeBox {
     /// FullBox version (must be 0) and flags. Bit 0 (0x000001) indicates that scheme_uri is present.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
-    /// FourCC identifying the protection scheme (for example, cenc or cbcs).
-    #[wire(fourcc)]
+    /// FourCC selecting the protection or restriction scheme (for example, cenc or cbcs).
+    #[wire(values = SchemeType, fourcc)]
     pub scheme_type: FourCC,
     /// 32-bit scheme version number defined by scheme_type.
+    #[wire(domain = Contextual)]
     pub scheme_version: u32,
     /// Optional NUL-terminated UTF-8 URI for obtaining scheme support, present when flags bit 0 (0x000001) is set.
+    #[wire(domain = Text)]
     pub scheme_uri: Option<String>,
 }
 
@@ -265,6 +327,7 @@ impl WireEncode for SchemeTypeBox {
 #[wire(name = "tenc", spec = media_standards::ISO_23001_7_2023, syntax = "8.2")]
 #[wire_transient(
     reserved,
+    domain = Reserved,
     doc = "First reserved byte before the pattern byte (written as 0)."
 )]
 #[wire_scope(
@@ -273,27 +336,35 @@ impl WireEncode for SchemeTypeBox {
 )]
 #[wire_transient(
     pattern_reserved,
+    domain = Reserved,
     doc = "8-bit reserved pattern byte present in version 0 in place of crypt and skip block counts."
 )]
 #[wire_transient(
     constant_iv_size,
+    domain = Numeric,
     doc = "Byte length of default_constant_iv, present only when default_is_protected is 1 and default_per_sample_iv_size is 0."
 )]
 pub struct TrackEncryptionBox {
     /// FullBox version and flags. Version 0 reserves the pattern byte, while version 1 enables 4-bit crypt and skip pattern fields.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Number of 16-byte blocks encrypted per pattern cycle, taken from the upper nibble in version 1 and zero in version 0.
+    #[wire(domain = Numeric)]
     pub default_crypt_byte_block: u8,
     /// Number of 16-byte blocks left clear per pattern cycle, taken from the lower nibble in version 1 and zero in version 0.
+    #[wire(domain = Numeric)]
     pub default_skip_byte_block: u8,
     /// Selects protected (1) or clear (0) samples by default. Protected samples with a per-sample IV size of zero use a constant IV.
+    #[wire(domain = Flag)]
     pub default_is_protected: u8,
     /// Default per-sample initialization vector length in bytes (typically 0, 8, or 16). 0 with default_is_protected == 1 selects default_constant_iv.
+    #[wire(domain = Numeric)]
     pub default_per_sample_iv_size: u8,
     /// 16-byte default content key identifier (KID) applied to protected samples in this track.
-    #[wire(hex)]
+    #[wire(domain = Identifier, hex)]
     pub default_kid: [u8; 16],
     /// Constant initialization vector of length constant_iv_size, present only when default_is_protected is 1 and default_per_sample_iv_size is 0.
+    #[wire(domain = Bytes)]
     pub default_constant_iv: Option<Bytes>,
 }
 
@@ -423,8 +494,10 @@ impl WireEncode for TrackEncryptionBox {
 )]
 pub struct SchemeInformationBox {
     /// Optional TrackEncryptionBox (tenc) carrying default track encryption parameters.
+    #[wire(domain = Structure)]
     pub tenc: Option<TrackEncryptionBox>,
     /// Additional or unrecognized child boxes inside schi preserved as raw headers and payloads.
+    #[wire(domain = Opaque)]
     pub children: Vec<RawBox>,
 }
 
@@ -496,12 +569,16 @@ impl WireEncode for SchemeInformationBox {
 )]
 pub struct ProtectionSchemeInfoBox {
     /// Required OriginalFormatBox (frma) recording the original unprotected sample entry FourCC.
+    #[wire(domain = Structure)]
     pub frma: OriginalFormatBox,
     /// Scheme type, version and optional URI. Present together with schi for scheme signalling.
+    #[wire(domain = Structure)]
     pub schm: Option<SchemeTypeBox>,
     /// Scheme-specific children such as tenc. Present together with schm for scheme signalling.
+    #[wire(domain = Structure)]
     pub schi: Option<SchemeInformationBox>,
     /// Additional or unrecognized child boxes inside sinf preserved as raw headers and payloads.
+    #[wire(domain = Opaque)]
     pub children: Vec<RawBox>,
 }
 
@@ -605,17 +682,22 @@ impl WireEncode for ProtectionSchemeInfoBox {
 #[wire(name = "saiz", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.8.2")]
 pub struct SampleAuxiliaryInformationSizesBox {
     /// FullBox versions 0, 1 and 2 select 8-, 16- and 32-bit sizes respectively. Bit 0 (0x000001) indicates aux_info_type and aux_info_type_parameter are present.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Optional FourCC identifying the sample auxiliary information type, present when flags bit 0 (0x000001) is set.
-    #[wire(fourcc)]
+    #[wire(values = AuxiliaryInfoType, fourcc)]
     pub aux_info_type: Option<FourCC>,
-    /// Optional 32-bit qualifier for aux_info_type, present when flags bit 0 (0x000001) is set.
+    /// Qualifier defined by aux_info_type. The pair identifies an auxiliary stream when flags bit 0 is set.
+    #[wire(domain = Contextual)]
     pub aux_info_type_parameter: Option<u32>,
     /// Uniform auxiliary information size in bytes per sample, or 0 when per-sample sizes are listed in sample_info_sizes.
+    #[wire(domain = Numeric)]
     pub default_sample_info_size: u32,
     /// Number of samples described by this box, and the entry count of sample_info_sizes when default_sample_info_size is 0.
+    #[wire(domain = Numeric)]
     pub sample_count: u32,
     /// Per-sample auxiliary information sizes in bytes, indexed by sample order, present only when default_sample_info_size is 0.
+    #[wire(domain = Numeric)]
     pub sample_info_sizes: Vec<u32>,
 }
 
@@ -766,17 +848,21 @@ impl WireEncode for SampleAuxiliaryInformationSizesBox {
 #[wire(name = "saio", spec = media_standards::ISO_14496_12_2026, syntax = "8.7.9.2")]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "Number of offset entries in offsets (1 for contiguous auxiliary data, or one per chunk or track run)."
 )]
 pub struct SampleAuxiliaryInformationOffsetsBox {
     /// FullBox version and flags. Version 0 uses 32-bit offsets and version 1 uses 64-bit offsets, while bit 0 (0x000001) enables aux_info_type fields.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Optional FourCC identifying the sample auxiliary information type, present when flags bit 0 (0x000001) is set.
-    #[wire(fourcc)]
+    #[wire(values = AuxiliaryInfoType, fourcc)]
     pub aux_info_type: Option<FourCC>,
-    /// Optional 32-bit qualifier for aux_info_type, present when flags bit 0 (0x000001) is set.
+    /// Qualifier defined by aux_info_type. The pair identifies an auxiliary stream when flags bit 0 is set.
+    #[wire(domain = Contextual)]
     pub aux_info_type_parameter: Option<u32>,
     /// Byte offsets to sample auxiliary information blocks (32-bit in v0, 64-bit in v1), file-relative in moov or relative to the fragment base data offset in traf.
+    #[wire(domain = Numeric)]
     pub offsets: Vec<u64>,
 }
 
@@ -913,10 +999,13 @@ pub struct SampleEncryptionEntry {
 )]
 pub struct SampleEncryptionBox {
     /// FullBox version (must be 0) and flags. Bit 1 (0x000002) indicates per-sample subsample encryption tables follow each IV in payload.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Number of per-sample encryption entries packed sequentially inside payload.
+    #[wire(domain = Numeric)]
     pub sample_count: u32,
-    /// Unparsed per-sample IVs and optional subsample clear/protected byte-count tables, requiring the track's per-sample IV size (from tenc) to split.
+    /// The track's tenc per-sample IV size delimits the entries. With that context the IVs and optional subsample tables are decoded, otherwise the payload is retained together.
+    #[wire(domain = Contextual)]
     pub payload: Bytes,
 }
 
@@ -1115,8 +1204,10 @@ impl WireDecode for SampleEncryptionBox {
 #[wire(name = "senc_subsample", spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
 pub struct SencSubsampleInspect {
     /// Count of leading unencrypted bytes in this subsample.
+    #[wire(domain = Numeric)]
     pub bytes_of_clear_data: u16,
     /// Count of trailing encrypted bytes in this subsample.
+    #[wire(domain = Numeric)]
     pub bytes_of_protected_data: u32,
 }
 
@@ -1125,13 +1216,15 @@ pub struct SencSubsampleInspect {
 #[wire(name = "senc_entry", spec = media_standards::ISO_23001_7_2023, syntax = "7.2")]
 #[wire_transient(
     subsample_count,
+    domain = Numeric,
     doc = "Number of subsample encryption records following the initialization vector."
 )]
 pub struct SencEntryInspect {
     /// Per-sample initialization vector bytes (0, 8, or 16 bytes according to track encryption defaults).
-    #[wire(hex)]
+    #[wire(domain = Bytes, hex)]
     pub iv: Bytes,
     /// Clear and protected byte-count pairs dividing the sample payload.
+    #[wire(domain = Structure)]
     pub subsamples: Vec<SencSubsampleInspect>,
 }
 
@@ -1206,6 +1299,43 @@ mod tests {
     use wire_codec::{BitHit, NodeStatus, SyntaxValue};
 
     use super::*;
+
+    #[test]
+    fn auxiliary_info_types_are_independent_of_protection_schemes() {
+        let auxiliary = SampleAuxiliaryInformationSizesBox::inspect_slice(
+            b"\0\0\0\x01stai\0\0\0\0\x08\0\0\0\x01",
+        );
+        assert!(auxiliary.is_ok());
+        let aux = auxiliary.tree.find_by_path("aux_info_type").unwrap();
+        assert_eq!(aux.value_info().unwrap().label, "stai");
+        let raw = b"\0\0\0\x01cenc\0\0\0\0\0\0\0\x01\0\0\0\x20";
+        let report = SampleAuxiliaryInformationOffsetsBox::inspect_slice(raw);
+        let offsets = report.parsed.unwrap();
+        assert_eq!(
+            offsets,
+            SampleAuxiliaryInformationOffsetsBox::decode_exact(raw.as_slice()).unwrap()
+        );
+        assert_eq!(offsets.aux_info_type, Some(FourCC::CENC));
+        assert_eq!(offsets.aux_info_type_parameter, Some(0));
+        assert_eq!(offsets.offsets, [32]);
+        let offset_type = report.tree.find_by_path("aux_info_type").unwrap();
+        assert_eq!(offset_type.span.byte_range(), 4..8);
+        assert_eq!(offset_type.value_info().unwrap().label, "cenc");
+
+        let scheme = SchemeTypeBox::inspect_slice(b"\0\0\0\0cenc\0\x01\0\0");
+        assert!(scheme.is_ok());
+        let kind = scheme.tree.find_by_path("scheme_type").unwrap();
+        assert_eq!(kind.value_info().unwrap().label, "cenc");
+        let schemes = kind.desc.semantics.values.unwrap();
+        assert!(
+            schemes
+                .lookup(u32::from_be_bytes(*b"stai").into())
+                .is_none()
+        );
+        let types = aux.desc.semantics.values.unwrap();
+        assert_eq!(offset_type.desc.semantics.values, Some(types));
+        assert_ne!(types.name, schemes.name);
+    }
 
     #[test]
     fn scheme_signalling_needs_both_boxes_or_neither() {

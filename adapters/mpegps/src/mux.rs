@@ -270,6 +270,7 @@ impl MpegPsMuxer {
             if let Some(vt) = self.video_stream_type {
                 bounds.push(PsStreamBound {
                     stream_id: DEFAULT_VIDEO_STREAM_ID,
+                    stream_id_extension: None,
                     buffer_bound_scale: true,
                     buffer_size_bound: 232,
                 });
@@ -278,6 +279,7 @@ impl MpegPsMuxer {
             if let Some(at) = self.audio_stream_type {
                 bounds.push(PsStreamBound {
                     stream_id: DEFAULT_AUDIO_STREAM_ID,
+                    stream_id_extension: None,
                     buffer_bound_scale: false,
                     buffer_size_bound: 32,
                 });

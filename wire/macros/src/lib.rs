@@ -15,6 +15,8 @@ use syn::{
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ItemRole {
     Stored,
+    /// A stored member with zero-bit syntax, emitted through a ComputedSpec.
+    Derived,
     Transient,
     Opaque,
     Scope,
@@ -57,9 +59,14 @@ impl SchemaItem {
         self.id.as_deref().unwrap_or(&self.wire_name)
     }
 
+    fn definition_problems(&self, owner: &Metadata) -> impl Iterator<Item = &'static str> {
+        self.metadata
+            .definition_problems(self.doc.as_deref(), Some((owner, self.role)))
+    }
+
     fn role_tokens(&self) -> TokenStream2 {
         match self.role {
-            ItemRole::Stored => quote!(::wire_codec::FieldRole::Stored),
+            ItemRole::Stored | ItemRole::Derived => quote!(::wire_codec::FieldRole::Stored),
             ItemRole::Transient => quote!(::wire_codec::FieldRole::Transient),
             ItemRole::Opaque => quote!(::wire_codec::FieldRole::Opaque),
             ItemRole::Scope => quote!(::wire_codec::FieldRole::Scope),
@@ -68,22 +75,49 @@ impl SchemaItem {
     }
 
     fn handle_type_tokens(&self) -> TokenStream2 {
+        if !self.metadata.alternatives().is_empty() {
+            let count = self.metadata.alternatives().len();
+            return quote!(::wire_codec::ContextualField<#count>);
+        }
         match self.role {
             ItemRole::Stored | ItemRole::Transient | ItemRole::Opaque => {
                 quote!(::wire_codec::FieldSpec)
             }
             ItemRole::Scope => quote!(::wire_codec::ScopeSpec),
-            ItemRole::Computed => quote!(::wire_codec::ComputedSpec),
+            ItemRole::Computed | ItemRole::Derived => quote!(::wire_codec::ComputedSpec),
         }
     }
 
     fn handle_ctor_tokens(&self, desc_expr: TokenStream2) -> TokenStream2 {
+        let alternatives = self.metadata.alternatives();
+        if !alternatives.is_empty() {
+            let count = alternatives.len();
+            return quote!({
+                static VARIANTS: &[::wire_codec::FieldSpec; #count] = &[#(
+                    {
+                        static SEMANTICS: ::wire_codec::Semantics = ::wire_codec::Semantics {
+                            domain: ::core::option::Option::Some(::wire_codec::ValueDomain::Code),
+                            values: ::core::option::Option::Some(<#alternatives as ::wire_codec::InspectValues>::TABLE),
+                            ..*(#desc_expr).semantics
+                        };
+                        static FIELD: ::wire_codec::FieldDescriptor = ::wire_codec::FieldDescriptor {
+                            semantics: &SEMANTICS,
+                            ..*(#desc_expr)
+                        };
+                        ::wire_codec::FieldSpec::from_static(&FIELD)
+                    }
+                ),*];
+                ::wire_codec::ContextualField::from_static(#desc_expr, VARIANTS)
+            });
+        }
         match self.role {
             ItemRole::Stored | ItemRole::Transient | ItemRole::Opaque => {
                 quote!(::wire_codec::FieldSpec::from_static(#desc_expr))
             }
             ItemRole::Scope => quote!(::wire_codec::ScopeSpec::from_static(#desc_expr)),
-            ItemRole::Computed => quote!(::wire_codec::ComputedSpec::from_static(#desc_expr)),
+            ItemRole::Computed | ItemRole::Derived => {
+                quote!(::wire_codec::ComputedSpec::from_static(#desc_expr))
+            }
         }
     }
 
@@ -118,6 +152,24 @@ fn valid_id(id: &str) -> bool {
     !id.trim().is_empty() && !id.contains(['@', '/'])
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum FieldAccess {
+    #[default]
+    Direct,
+    Derived,
+    Skip,
+}
+
+impl FieldAccess {
+    fn member_role(self) -> Option<ItemRole> {
+        match self {
+            Self::Direct => Some(ItemRole::Stored),
+            Self::Derived => Some(ItemRole::Derived),
+            Self::Skip => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct FieldModifiers {
     rename: Option<String>,
@@ -126,7 +178,7 @@ struct FieldModifiers {
     doc: Option<String>,
     metadata: Metadata,
     id: Option<String>,
-    skip: bool,
+    access: FieldAccess,
 }
 
 fn apply_modifier_meta(mods: &mut FieldModifiers, meta: &Meta) -> syn::Result<()> {
@@ -141,12 +193,22 @@ fn apply_modifier_meta(mods: &mut FieldModifiers, meta: &Meta) -> syn::Result<()
                 mods.display = DisplayMode::Binary;
             } else if path.is_ident("fourcc") {
                 mods.display = DisplayMode::FourCc;
-            } else if path.is_ident("skip") {
-                mods.skip = true;
+            } else if path.is_ident("skip") || path.is_ident("derived") {
+                if mods.access != FieldAccess::Direct {
+                    return Err(Error::new_spanned(
+                        path,
+                        "choose only one of `derived` or `skip`",
+                    ));
+                }
+                mods.access = if path.is_ident("derived") {
+                    FieldAccess::Derived
+                } else {
+                    FieldAccess::Skip
+                };
             } else {
                 return Err(Error::new_spanned(
                     path,
-                    "unknown wire modifier (expected `hex`, `binary`, `fourcc`, `skip`, `rename = ...`, `unit = ...`, or `doc = ...`)",
+                    "unknown wire modifier (expected `hex`, `binary`, `fourcc`, `derived`, `skip`, `rename = ...`, `unit = ...`, or `doc = ...`)",
                 ));
             }
         }
@@ -228,8 +290,14 @@ fn field_modifiers(attrs: &[Attribute]) -> syn::Result<FieldModifiers> {
 
 fn variant_scope(variant: &syn::Variant) -> syn::Result<Option<SchemaItem>> {
     let mods = field_modifiers(&variant.attrs)?;
-    if mods.skip {
+    if mods.access == FieldAccess::Skip {
         return Ok(None);
+    }
+    if mods.access == FieldAccess::Derived {
+        return Err(Error::new_spanned(
+            variant,
+            "`derived` requires a stored member",
+        ));
     }
     if mods.unit.is_some() || !matches!(mods.display, DisplayMode::Default) {
         return Err(Error::new_spanned(
@@ -282,10 +350,10 @@ fn parse_extra_attr(attr: &Attribute, role: ItemRole) -> syn::Result<SchemaItem>
     for meta in iter {
         apply_modifier_meta(&mut mods, meta)?;
     }
-    if mods.skip {
+    if mods.access != FieldAccess::Direct {
         return Err(Error::new_spanned(
             attr,
-            "`skip` is only valid on fields and enum variants",
+            "`derived` is only valid on stored members and `skip` on members or variants",
         ));
     }
     let wire_name = mods.rename.unwrap_or_else(|| ident.to_string());
@@ -359,11 +427,15 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///     and fields sharing a display name in one definition with explicit `id` values.
 ///   - `#[wire(spec = path::SPEC, syntax = "5.1", semantics = "5.2")]`
 ///   - Fields and roots may declare `clause`, `constraint` or `note`.
-///     Roots and structural scopes have no value domain. Scalar fields may bind
-///     either a code table (`values = MyEnum`) or a measure (`quantity = PayloadBytes`).
+///     Roots and structural scopes have no value domain. Every other field with
+///     a standard source must declare a domain or a binding that supplies one.
 ///     `values = T`, `quantity = Q` and `wire_opaque` imply Code, Numeric and Opaque.
-///     Use `domain = Negotiated` for a session binding, even with a static table,
-///     or declare `domain = Code`, `Numeric` or `Opaque` without a redundant table.
+///     `contextual_values = T` generates a contextual handle. Select the table with
+///     `.when(condition)`, optionally declaring `fallback_values = U` for false.
+///     For more alternatives, use `contextual_values(T, U, V)` and destructure `.variants()`.
+///     Code requires `values = T`. A citation such as `table = "Table 2"` does
+///     not supply a lookup. Use `domain = Negotiated` for a session binding,
+///     with or without a static table, or `domain = Numeric` for a scalar.
 ///     Use `reference(spec = path::OTHER, clause = "4", role = semantics)`
 ///     for another document. A bare spec cites the complete document.
 ///   - Every field requires a nonblank first doc line or `doc = "..."` and
@@ -381,6 +453,9 @@ fn to_screaming_snake_case(s: &str) -> String {
 ///   - `#[wire_opaque(ident, rename = "...", doc = "...")]`
 ///   - `#[wire_computed(ident, rename = "...", unit = "...", doc = "...")]`
 /// - Struct fields (named & tuple):
+///   - `#[wire(derived)]` keeps the stored member's descriptor and gives it
+///     a `ComputedSpec`. Emit its value with `computed` after all inputs succeed.
+///     It cannot be passed to a physical read.
 ///   - `#[wire(rename = "...", name = "...", hex, binary, fourcc, unit = "...", doc = "...", skip)]`
 #[proc_macro_derive(
     WireSchema,
@@ -415,10 +490,7 @@ impl ParsedSchema {
             ));
         }
         for item in &self.items {
-            for problem in item
-                .metadata
-                .definition_problems(item.doc.as_deref(), Some(&self.root_metadata))
-            {
+            for problem in item.definition_problems(&self.root_metadata) {
                 errors.push(Error::new_spanned(
                     &item.rust_ident,
                     format!("wire field {ident}.{} {problem}", item.key()),
@@ -516,14 +588,14 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
                 for field in &named.named {
                     let ident = field.ident.clone().unwrap();
                     let mods = field_modifiers(&field.attrs)?;
-                    if mods.skip {
+                    let Some(role) = mods.access.member_role() else {
                         continue;
-                    }
+                    };
                     let wire_name = mods.rename.unwrap_or_else(|| ident.to_string());
                     items.push(SchemaItem {
                         rust_ident: ident,
                         wire_name,
-                        role: ItemRole::Stored,
+                        role,
                         display: mods.display,
                         unit: mods.unit,
                         doc: mods.doc,
@@ -540,9 +612,9 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
                         continue;
                     }
                     let mods = field_modifiers(&field.attrs)?;
-                    if mods.skip {
+                    let Some(role) = mods.access.member_role() else {
                         continue;
-                    }
+                    };
                     let Some(name) = mods.rename else {
                         return Err(Error::new_spanned(
                             field,
@@ -558,7 +630,7 @@ fn parse_schema(input: &DeriveInput) -> syn::Result<ParsedSchema> {
                     items.push(SchemaItem {
                         rust_ident,
                         wire_name: name,
-                        role: ItemRole::Stored,
+                        role,
                         display: mods.display,
                         unit: mods.unit,
                         doc: mods.doc,
@@ -762,6 +834,9 @@ impl RenameRule {
 ///   clause = "Table 1")]`. Give variants numeric or literal text `value` keys,
 ///   inclusive `range` keys or explicit numeric Rust discriminants. Rust variant
 ///   order is never used to infer a wire code.
+/// - For text codes whose grammar ignores ASCII case, use
+///   `#[inspect(table = "example.transport", ascii_case_insensitive)]`.
+///   Each code still has one registered spelling.
 #[proc_macro_derive(InspectLabel, attributes(inspect))]
 pub fn derive_inspect_label(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -789,7 +864,7 @@ mod tests {
         let summary = forwarded(quote!(#doc));
         let input = parse_quote! {
             #[wire(spec = #spec, version = #version)]
-            #[wire_transient(code, semantics = #clause, doc = #summary)]
+            #[wire_transient(code, domain = Identifier, semantics = #clause, doc = #summary)]
             struct Record;
         };
         let schema = parse_schema(&input).unwrap();
@@ -810,7 +885,7 @@ mod tests {
         ] {
             let input = parse_quote! {
                 #[wire(spec = #spec)]
-                #[wire_transient(code, doc = #bad)]
+                #[wire_transient(code, domain = Identifier, doc = #bad)]
                 struct Record;
             };
             let error = expand_wire_schema(&input).unwrap_err();
@@ -941,7 +1016,7 @@ mod tests {
         }
         let valid = parse_quote! {
             #[wire(spec = A, semantics = "3")]
-            #[wire_transient(flag, doc = "Presence of a length prefix.")]
+            #[wire_transient(flag, domain = Flag, doc = "Presence of a length prefix.")]
             #[wire_computed(size, local, doc = "Measured record length.")]
             struct Packet { #[wire(skip)] cache: usize }
         };
@@ -1024,6 +1099,36 @@ mod tests {
                 struct S;
             ),
             parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, fallback_values = T, doc = "Missing primary table.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, contextual_values = T, values = U, doc = "Two bindings.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, contextual_values(), doc = "Empty list.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, contextual_values(T, U), fallback_values = W, doc = "Ambiguous fallback.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_computed(x, contextual_values = V, doc = "Computed tag.")]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(spec = A)]
+                #[wire_transient(x, contextual_values = V, domain = Flag, doc = "Wrong domain.")]
+                struct S;
+            ),
+            parse_quote!(
                 #[wire(spec = A, quantity = PayloadBytes)]
                 struct S;
             ),
@@ -1073,6 +1178,53 @@ mod tests {
     }
 
     #[test]
+    fn derived_is_exclusive_to_stored_members() {
+        for input in [
+            parse_quote!(
+                struct S {
+                    #[wire(derived, skip)]
+                    value: u8,
+                }
+            ),
+            parse_quote!(
+                struct S {
+                    #[wire(skip, derived)]
+                    value: u8,
+                }
+            ),
+            parse_quote!(
+                struct S {
+                    #[wire(derived, derived)]
+                    value: u8,
+                }
+            ),
+            parse_quote!(
+                #[wire_transient(code, derived)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire_computed(code, derived)]
+                struct S;
+            ),
+            parse_quote!(
+                #[wire(variant_scopes)]
+                enum E {
+                    #[wire(derived)]
+                    A,
+                }
+            ),
+        ] {
+            let error = parse_schema(&input).err().expect("invalid member modifier");
+            assert!(error.to_string().contains("derived"), "{error}");
+        }
+        let input = parse_quote!(
+            #[wire(local, doc = "Local derived values.")]
+            struct Values(#[wire(derived, local, name = "depth", doc = "Sample depth.")] u8);
+        );
+        assert!(parse_schema(&input).unwrap().items[0].role == ItemRole::Derived);
+    }
+
+    #[test]
     fn definition_keys_are_unambiguous_across_roles() {
         for input in [
             parse_quote!(
@@ -1089,16 +1241,17 @@ mod tests {
             ),
             parse_quote!(
                 #[wire(spec = A)]
-                #[wire_computed(derived, id = "raw", doc = "Normalized value.")]
+                #[wire_computed(derived, id = "raw", domain = Numeric, doc = "Normalized value.")]
                 struct S {
                     /// Encoded value.
+                    #[wire(domain = Numeric)]
                     raw: u8,
                 }
             ),
             parse_quote!(
                 #[wire(spec = A)]
                 #[wire_scope(group, doc = "Record group.")]
-                #[wire_transient(flag, rename = "group", doc = "Presence of a group.")]
+                #[wire_transient(flag, rename = "group", domain = Flag, doc = "Presence of a group.")]
                 struct S;
             ),
         ] {
@@ -1106,8 +1259,8 @@ mod tests {
         }
         let alias = parse_quote! {
             #[wire(name = "a/b", id = "header", spec = A)]
-            #[wire_computed(derived, rename = "raw", id = "normalized", doc = "Normalized value.")]
-            struct S { #[wire(doc = "Encoded value.")] raw: u8 }
+            #[wire_computed(derived, rename = "raw", id = "normalized", domain = Numeric, doc = "Normalized value.")]
+            struct S { #[wire(domain = Numeric, doc = "Encoded value.")] raw: u8 }
         };
         expand_wire_schema(&alias).unwrap();
     }
@@ -1115,6 +1268,25 @@ mod tests {
     #[test]
     fn indexed_enums_need_explicit_unambiguous_keys() {
         for input in [
+            parse_quote!(
+                #[inspect(ascii_case_insensitive)]
+                enum E {
+                    A,
+                }
+            ),
+            parse_quote!(
+                #[inspect(table = "e", ascii_case_insensitive)]
+                enum E {
+                    A = 1,
+                }
+            ),
+            parse_quote!(
+                #[inspect(table = "e", ascii_case_insensitive, ascii_case_insensitive)]
+                enum E {
+                    #[inspect(value = "a")]
+                    A,
+                }
+            ),
             parse_quote!(
                 enum E {
                     #[inspect(value = 1)]

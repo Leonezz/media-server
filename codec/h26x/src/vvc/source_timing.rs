@@ -22,8 +22,10 @@ pub enum VvcSourceCharacteristic {
 #[wire(name = "source_timing_sublayer", spec = media_standards::H274_V4, syntax = "8.32.1", semantics = "8.32.2")]
 pub struct VvcSourceSublayer {
     /// Multiplier for the elemental source picture interval. Zero is allowed.
+    #[wire(domain = Numeric)]
     pub spti_sublayer_interval_scale_factor: u32,
     /// A true value identifies synthesized pictures in this temporal sublayer.
+    #[wire(domain = Flag)]
     pub spti_sublayer_synthesized_picture_flag: bool,
 }
 
@@ -32,24 +34,27 @@ pub struct VvcSourceSublayer {
     reference(spec = media_standards::H266_V4, clause = "Annex D.12.15", role = semantics))]
 #[wire_transient(
     spti_source_type_present_flag,
+    domain = Flag,
     doc = "A source type bit mask is present."
 )]
 pub struct VvcSourceIntervals {
     /// Original bit mask including any reserved upper byte.
-    #[wire(reference(spec = media_standards::H274_V4, clause = "Table 29", role = value_table))]
+    #[wire(domain = Bitmask, reference(spec = media_standards::H274_V4, clause = "Table 29", role = value_table))]
     pub spti_source_type: Option<u16>,
     /// Time units per second of the source picture clock.
-    #[wire(unit = "Hz")]
+    #[wire(domain = Numeric, unit = "Hz")]
     pub spti_time_scale: u32,
     /// Duration of one elemental source picture interval.
-    #[wire(unit = "clock ticks")]
+    #[wire(domain = Numeric, unit = "clock ticks")]
     pub spti_num_units_in_elemental_interval: u32,
     /// False selects the preceding eligible output picture, true the following one.
+    #[wire(domain = Flag)]
     pub spti_direction_flag: bool,
     /// Largest signalled temporal ID. Absent for a current-picture-only message.
+    #[wire(domain = Numeric)]
     pub spti_max_sublayers_minus1: Option<u8>,
     /// Scale factor and synthesis indication in order of increasing TemporalId.
-    #[wire(rename = "sublayer")]
+    #[wire(domain = Structure, rename = "sublayer")]
     sublayers: [VvcSourceSublayer; MAX_SUBLAYERS],
 }
 
@@ -171,16 +176,20 @@ impl VvcSourceSublayer {
     reference(spec = media_standards::H266_V4, clause = "Annex D.12.15", role = semantics))]
 #[wire_transient(
     spti_cancel_flag,
+    domain = Flag,
     doc = "Cancels previous source picture timing information."
 )]
 #[wire_transient(
     spti_source_timing_equals_output_timing_flag,
+    domain = Flag,
     doc = "Source timing matches decoded output timing."
 )]
 pub struct VvcSourcePictureTiming {
     /// The message persists beyond the current picture in output order.
+    #[wire(domain = Flag)]
     pub spti_persistence_flag: bool,
     /// None indicates that the source and output timing are equal.
+    #[wire(domain = Structure)]
     pub intervals: Option<VvcSourceIntervals>,
 }
 

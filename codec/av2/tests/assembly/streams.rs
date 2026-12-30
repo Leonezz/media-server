@@ -45,12 +45,29 @@ fn unbound_context_cannot_reuse_another_extended_layers_parameters_or_history() 
 }
 
 fn assert_partition(tree: &SyntaxTree, len: usize) {
-    assert_eq!(tree.coverage().opaque_ranges, 0);
+    // The syntax reader bounds each entropy payload without decoding its symbols.
+    let coverage = tree.coverage_map();
+    let tile_data = codec_av2::frame::Av2Tile::F.data.descriptor().key;
+    assert_eq!(coverage.summary.omitted_ranges, 0);
     assert!(tree.diagnostics.is_empty() && !tree.output_budget_exhausted);
     assert_eq!(tree.root().unwrap().span.end, BitPos::from_byte(len));
     let mut ends = vec![None; tree.nodes.len()];
     for node in &tree.nodes {
         assert_eq!(node.status, NodeStatus::Ok);
+        assert_eq!(
+            coverage.is_opaque(node.id),
+            node.desc.key == tile_data,
+            "{}",
+            node.desc.key
+        );
+        if node.desc.key == tile_data {
+            let SyntaxValue::BytesRange { start, len } = node.value else {
+                panic!("expected a physical tile range");
+            };
+            assert!(len > 0);
+            assert_eq!(node.span.start, BitPos::from_byte(start as usize));
+            assert_eq!(node.span.end, BitPos::from_byte((start + len) as usize));
+        }
         if let Some(id) = node.parent
             && node.span.effective_bits != 0
         {
@@ -381,6 +398,10 @@ fn tip_outputs_select_the_last_two_past_pictures_and_keep_the_weight_bits() {
                     .unwrap();
                 let start = starts[i - 2];
                 assert_eq!(field.value, SyntaxValue::UInt(weight.into()));
+                assert_eq!(
+                    field.value_info().unwrap().label,
+                    ["8", "12"][usize::from(weight)]
+                );
                 assert_eq!(field.span.start, BitPos::from_total_bits(0, start));
                 assert_eq!(field.span.end, BitPos::from_total_bits(0, start + 3));
                 for bit in start..start + 3 {

@@ -15,12 +15,15 @@ use crate::{errors::RtpError, header::RtpHeader, util::padding::rtp_get_padding_
 #[wire(name = "rtp_trivial_packet", spec = media_standards::RFC3550, syntax = "5.1")]
 #[wire_transient(
     padding_bytes,
+    domain = Reserved,
     doc = "Trailing RTP padding octets present when the header P bit is set. The final octet holds the total padding length."
 )]
 pub struct RtpTrivialPacket {
     /// Fixed RTP header with optional CSRC list and header extension.
+    #[wire(domain = Structure)]
     pub header: RtpHeader,
     /// Unparsed RTP payload bytes bounded by the packet end and any P-bit padding trailer.
+    #[wire(domain = Opaque)]
     pub payload: Bytes,
     /// Exact length for decoded packets and padding probes. Packetizers align
     /// new media packets to a 32-bit boundary, even after replacing a payload.

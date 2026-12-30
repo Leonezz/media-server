@@ -250,6 +250,7 @@ domains!(
 /// A field cannot bind both, regardless of the order of its attributes.
 enum Binding {
     Values(Path),
+    Contextual(Vec<Path>),
     Quantity(Ident),
 }
 
@@ -259,6 +260,7 @@ pub(super) struct Metadata {
     policy: Option<Ident>,
     note: Option<String>,
     binding: Option<Binding>,
+    fallback: Option<Path>,
     domain: Option<Domain>,
 }
 
@@ -273,6 +275,23 @@ impl Metadata {
             }
             Meta::NameValue(nv) if nv.path.is_ident("values") => {
                 self.bind(Binding::Values(path(&nv.value)?), meta)?;
+            }
+            Meta::NameValue(nv) if nv.path.is_ident("contextual_values") => {
+                self.bind(Binding::Contextual(vec![path(&nv.value)?]), meta)?;
+            }
+            Meta::List(list) if list.path.is_ident("contextual_values") => {
+                let tables =
+                    list.parse_args_with(Punctuated::<Path, Token![,]>::parse_terminated)?;
+                if tables.is_empty() {
+                    return Err(Error::new_spanned(
+                        meta,
+                        "expected at least one value table",
+                    ));
+                }
+                self.bind(Binding::Contextual(tables.into_iter().collect()), meta)?;
+            }
+            Meta::NameValue(nv) if nv.path.is_ident("fallback_values") => {
+                set(&mut self.fallback, path(&nv.value)?, meta)?;
             }
             Meta::NameValue(nv) if nv.path.is_ident("domain") => {
                 set(&mut self.domain, Domain::parse(&nv.value)?, meta)?;
@@ -294,7 +313,7 @@ impl Metadata {
         if self.binding.is_some() {
             return Err(Error::new_spanned(
                 meta,
-                "a field can declare only one binding (`values` or `quantity`)",
+                "a field can declare only one binding (`values`, `contextual_values` or `quantity`)",
             ));
         }
         self.binding = Some(binding);
@@ -302,13 +321,45 @@ impl Metadata {
     }
 
     pub fn has_table(&self) -> bool {
-        matches!(self.binding, Some(Binding::Values(_)))
+        matches!(
+            self.binding,
+            Some(Binding::Values(_) | Binding::Contextual(_))
+        )
+    }
+
+    pub fn alternatives(&self) -> &[Path] {
+        match &self.binding {
+            Some(Binding::Contextual(tables)) => tables,
+            _ => &[],
+        }
     }
 
     /// Resolve once, before both token generation and the source inventory.
     /// A unit, a citation or the Rust storage type alone cannot determine a domain.
     pub fn resolve_domain(&mut self, role: ItemRole, ident: &Ident) -> syn::Result<()> {
+        if let Some(fallback) = self.fallback.take() {
+            match &mut self.binding {
+                Some(Binding::Contextual(tables)) if tables.len() == 1 => tables.push(fallback),
+                _ => {
+                    return Err(Error::new_spanned(
+                        fallback,
+                        "fallback_values requires one contextual_values table",
+                    ));
+                }
+            }
+        }
         let domain = match (&self.binding, self.domain) {
+            (Some(Binding::Contextual(_)), None | Some(Domain::Contextual))
+                if matches!(role, ItemRole::Stored | ItemRole::Transient) =>
+            {
+                Some(Domain::Contextual)
+            }
+            (Some(Binding::Contextual(_)), _) => {
+                return Err(Error::new_spanned(
+                    ident,
+                    "contextual_values requires a stored or transient contextual field",
+                ));
+            }
             (None, domain) => domain,
             (Some(Binding::Values(_)), None | Some(Domain::Code)) => Some(Domain::Code),
             (Some(Binding::Values(_)), Some(Domain::Negotiated)) => Some(Domain::Negotiated),
@@ -364,7 +415,7 @@ impl Metadata {
     pub fn definition_problems(
         &self,
         doc: Option<&str>,
-        owner: Option<&Self>,
+        owner: Option<(&Self, ItemRole)>,
     ) -> impl Iterator<Item = &'static str> {
         // Keep the check narrow. Normative text may discuss receiver behaviour.
         fn implementation_detail(text: &str) -> bool {
@@ -384,8 +435,8 @@ impl Metadata {
         }
 
         let standard = !self.is_local();
-        let source = match owner {
-            Some(owner) => (
+        let (missing_source, source_message) = match owner {
+            Some((owner, _)) => (
                 self.field_source(owner).is_none(),
                 "requires a direct or inherited source, or an explicit local definition",
             ),
@@ -394,6 +445,10 @@ impl Metadata {
                 "requires a source or an explicit local definition",
             ),
         };
+        // Classify the field at the declaration that knows its role. Scopes
+        // group children and a local owner may still contain sourced fields.
+        let standard_value =
+            standard && !missing_source && owner.is_some_and(|(_, role)| role != ItemRole::Scope);
         [
             (
                 doc.map_or(owner.is_some(), |s| s.trim().is_empty()),
@@ -411,7 +466,15 @@ impl Metadata {
                 standard && self.note.as_deref().is_some_and(implementation_detail),
                 "describes implementation behavior in its note",
             ),
-            source,
+            (missing_source, source_message),
+            (
+                standard_value && self.domain.is_none(),
+                "requires a value domain: declare `domain = ...`, `values = T` or `quantity = Q`",
+            ),
+            (
+                standard_value && self.domain == Some(Domain::Code) && !self.has_table(),
+                "declares `domain = Code` without a value table: bind `values = T`, a table citation alone is insufficient",
+            ),
         ]
         .into_iter()
         .filter_map(|(invalid, message)| invalid.then_some(message))
@@ -463,8 +526,9 @@ impl Metadata {
         let (table, measure) = match &self.binding {
             Some(Binding::Values(ty)) => (Some(ty), None),
             Some(Binding::Quantity(q)) => (None, Some(q)),
-            None => (None, None),
+            None | Some(Binding::Contextual(_)) => (None, None),
         };
+        let alternatives = self.alternatives();
         let quantity = option(measure.map(|q| quote!(::wire_codec::FieldQuantity::#q)));
         let refs = self.refs.tokens(parent, "Semantics")?;
         let values = option(table.map(|ty| quote!(<#ty as ::wire_codec::InspectValues>::TABLE)));
@@ -473,6 +537,7 @@ impl Metadata {
                 citation_policy: ::wire_codec::CitationPolicy::#policy,
                 summary: #summary, note: #note, refs: #refs, domain: #domain,
                 values: #values, quantity: #quantity,
+                contextual_values: &[#(<#alternatives as ::wire_codec::InspectValues>::TABLE),*],
             }
         })
     }

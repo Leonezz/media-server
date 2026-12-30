@@ -35,8 +35,8 @@ use crate::{
     errors::{Mp4FormatError, Mp4FormatResult},
     fourcc::FourCC,
     header::{
-        FullBoxHeader, RawBox, decode_child_boxes, decode_child_boxes_at, decode_list_at,
-        encode_box, encode_raw_box, finish_exact_sub,
+        BoxHeader, FullBoxHeader, ListEnd, RawBox, decode_child_boxes, decode_list_at, encode_box,
+        encode_raw_box, finish_exact_sub,
     },
 };
 
@@ -45,10 +45,10 @@ use crate::{
 #[wire(name = "pasp", spec = media_standards::ISO_14496_12_2026, syntax = "12.1.4.2", semantics = "12.1.4.3", constraint = "12.1.4.1")]
 pub struct PixelAspectRatioBox {
     /// Horizontal spacing of adjacent pixels. Dividing by the vertical spacing gives the pixel aspect ratio.
-    #[wire(constraint = "12.1.4.1")]
+    #[wire(domain = Numeric, constraint = "12.1.4.1")]
     pub h_spacing: u32,
     /// Vertical spacing of adjacent pixels, used as the denominator of the pixel aspect ratio.
-    #[wire(constraint = "12.1.4.1")]
+    #[wire(domain = Numeric, constraint = "12.1.4.1")]
     pub v_spacing: u32,
 }
 
@@ -104,13 +104,13 @@ impl WireEncode for PixelAspectRatioBox {
 #[wire(name = "btrt", spec = media_standards::ISO_14496_12_2026, syntax = "8.5.2.2", semantics = "8.5.2.3")]
 pub struct BitRateBox {
     /// Size of the decoding buffer for the elementary stream.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub buffer_size_db: u32,
     /// Maximum bitrate over any one-second window.
-    #[wire(unit = "bps")]
+    #[wire(domain = Numeric, unit = "bps")]
     pub max_bitrate: u32,
     /// Average bit rate over the presentation or the configured target average for a stream.
-    #[wire(unit = "bps")]
+    #[wire(domain = Numeric, unit = "bps")]
     pub avg_bitrate: u32,
 }
 
@@ -148,58 +148,82 @@ impl WireEncode for BitRateBox {
     }
 }
 
+wire_codec::value_table! {
+    VisualDepth, "mp4.visual_sample_entry.depth", media_standards::QTFF, None,
+    [
+        (Exact(1), Assigned, "Color1", "One-bit colour image."),
+        (Exact(2), Assigned, "Color2", "Two-bit colour image."),
+        (Exact(4), Assigned, "Color4", "Four-bit colour image."),
+        (Exact(8), Assigned, "Color8", "Eight-bit colour image."),
+        (Exact(16), Assigned, "Color16", "Sixteen-bit colour image."),
+        (Exact(24), Assigned, "Color24", "Twenty-four-bit colour image without alpha."),
+        (Exact(32), Assigned, "Color32Alpha", "Thirty-two-bit colour image with alpha."),
+        (Exact(34), Assigned, "Gray2", "Two-bit greyscale image."),
+        (Exact(36), Assigned, "Gray4", "Four-bit greyscale image."),
+        (Exact(40), Assigned, "Gray8", "Eight-bit greyscale image."),
+    ]
+}
+
 /// Common 78-byte `VisualSampleEntry` header.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::ISO_14496_12_2026, syntax = "12.1.3.2", semantics = "12.1.3.3")]
 #[wire(name = "visual_sample_entry_header")]
 #[wire_transient(
     reserved_6,
+    domain = Reserved,
     direct_only,
     syntax = "8.5.2.2",
     doc = "Six reserved bytes of the base `SampleEntry` header, normally zero."
 )]
 #[wire_transient(
     pre_defined_2,
+    domain = Fixed,
     doc = "Two predefined bytes preceding `reserved_2`, normally zero."
 )]
 #[wire_transient(
     reserved_2,
+    domain = Reserved,
     doc = "Two reserved bytes following `pre_defined_2`, normally zero."
 )]
 #[wire_transient(
     pre_defined_12,
+    domain = Fixed,
     doc = "Twelve predefined bytes (three 32-bit values) preceding `width`, normally zero."
 )]
 #[wire_transient(
     reserved_4,
+    domain = Reserved,
     doc = "Four reserved bytes following `vert_resolution`, normally zero."
 )]
 #[wire_transient(
     pre_defined_trailing,
+    domain = Fixed,
     doc = "Two trailing predefined bytes at the end of the visual header, normally `0xFFFF` (`-1`)."
 )]
 pub struct VisualSampleEntryHeader {
     /// One-based index into the data reference box for this track.
-    #[wire(direct_only, syntax = "8.5.2.2", semantics = "8.5.2.3", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "8.7.2"))]
+    #[wire(domain = Numeric, direct_only, syntax = "8.5.2.2", semantics = "8.5.2.3", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "8.7.2"))]
     pub data_reference_index: u16,
     /// Maximum visual width of the stream described by this sample entry.
-    #[wire(unit = "px")]
+    #[wire(domain = Numeric, unit = "px")]
     pub width: u16,
     /// Maximum visual height of the stream described by this sample entry.
-    #[wire(unit = "px")]
+    #[wire(domain = Numeric, unit = "px")]
     pub height: u16,
     /// Horizontal display resolution as a 16.16 fixed-point value in pixels per inch (typically `0x00480000` for 72 dpi).
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub horiz_resolution: u32,
     /// Vertical display resolution as a 16.16 fixed-point value in pixels per inch (typically `0x00480000` for 72 dpi).
-    #[wire(hex)]
+    #[wire(domain = Numeric, hex)]
     pub vert_resolution: u32,
     /// Compressed frame count per sample. One unless the media format specifies otherwise.
-    #[wire(constraint = "12.1.3.1")]
+    #[wire(domain = Numeric, constraint = "12.1.3.1")]
     pub frame_count: u16,
     /// Length-prefixed UTF-8 compressor name and padding, occupying 32 bytes in total.
+    #[wire(domain = Text)]
     pub compressor_name: [u8; 32],
     /// Pixel colour depth code (`0x0018` indicates colour images with no alpha channel).
+    #[wire(values = VisualDepth)]
     pub depth: u16,
 }
 
@@ -313,9 +337,10 @@ impl WireEncode for VisualSampleEntryHeader {
 #[wire(name = "srat", spec = media_standards::ISO_14496_12_2026, syntax = "12.2.3.2")]
 struct SamplingRateBox {
     /// Version 0 and flags of the sampling rate box.
+    #[wire(domain = Structure)]
     full_header: FullBoxHeader,
     /// Actual sampling frequency, separate from the 16.16 compatibility field.
-    #[wire(unit = "Hz", semantics = "12.2.3.3")]
+    #[wire(domain = Numeric, unit = "Hz", semantics = "12.2.3.3")]
     sampling_rate: u32,
 }
 
@@ -394,65 +419,76 @@ enum QuickTimeExtension {
 )]
 #[wire_transient(
     reserved_6,
+    domain = Reserved,
     direct_only,
     syntax = "8.5.2.2",
     doc = "Six reserved bytes of the base `SampleEntry` header, normally zero."
 )]
 #[wire_transient(
     revision,
+    domain = Contextual,
     reference(spec = media_standards::QT_SOUND_V1, role = syntax),
     doc = "Two-byte QuickTime revision level field (reserved as zero in ISO BMFF)."
 )]
 #[wire_transient(
     vendor,
+    domain = Contextual,
     reference(spec = media_standards::QT_SOUND_V1, role = syntax),
     doc = "Four-byte QuickTime vendor identifier (reserved as zero in ISO BMFF)."
 )]
 #[wire_transient(
     pre_defined,
+    domain = Contextual,
     reference(spec = media_standards::QT_SOUND_V1, role = syntax),
-    doc = "Two predefined bytes following `sample_size` (QuickTime compression ID, normally zero)."
+    doc = "ISO audio descriptions prescribe zero. QuickTime sound descriptions use this word for the compression ID."
 )]
 #[wire_transient(
     reserved_2,
+    domain = Contextual,
     reference(spec = media_standards::QT_SOUND_V1, role = syntax),
-    doc = "Two reserved bytes preceding `sample_rate_fixed` (QuickTime packet size, normally zero)."
+    doc = "ISO audio descriptions reserve this word as zero. QuickTime sound descriptions use it for packet size."
 )]
 #[wire_transient(
     qt_v1_ext,
+    domain = Opaque,
     direct_only,
     reference(spec = media_standards::QT_SOUND_V1, role = syntax),
-    doc = "QuickTime version 1 adds four 32-bit counts for samples per packet, bytes per packet, bytes per frame and bytes per sample."
+    doc = "QuickTime version 1 retains four 32-bit counts as one unparsed block. They describe samples per packet, bytes per packet, bytes per frame and bytes per sample."
 )]
 #[wire_transient(
     qt_v2_struct_size,
+    domain = Numeric,
     direct_only,
     reference(spec = media_standards::QT_SOUND_V2, role = syntax),
     doc = "Offset from the start of the QuickTime v2 sound description to its extension atoms, including the sample entry box header."
 )]
 #[wire_transient(
     qt_v2_extra,
+    domain = Opaque,
     direct_only,
     reference(spec = media_standards::QT_SOUND_V2, role = syntax),
     doc = "Additional bytes of the v2 sound description structure before the extension atoms at sizeOfStructOnly."
 )]
 #[wire_transient(
     qt_v2_sample_rate,
+    domain = Numeric,
     direct_only,
     reference(spec = media_standards::QT_SOUND_V2, role = syntax),
     doc = "IEEE 754 64-bit floating-point audio sample rate in Hz that overrides `sample_rate_fixed` when finite and positive, present only when `version` is 2."
 )]
 #[wire_transient(
     qt_v2_channels,
+    domain = Numeric,
     direct_only,
     reference(spec = media_standards::QT_SOUND_V2, role = syntax),
     doc = "Number of audio channels in the QuickTime version 2 description."
 )]
 #[wire_transient(
     qt_v2_ext,
+    domain = Opaque,
     direct_only,
     reference(spec = media_standards::QT_SOUND_V2, role = syntax),
-    doc = "Remaining 20 bytes of the QuickTime Sound Sample Description v2 extension before child boxes, present only when `version` is 2."
+    doc = "QuickTime version 2 retains five words as one unparsed block. They carry a constant, bits per channel, format flags, bytes per packet and frames per packet."
 )]
 #[wire_computed(
     computed_sample_rate_hz,
@@ -462,22 +498,23 @@ enum QuickTimeExtension {
 )]
 pub struct AudioSampleEntryHeader {
     /// One-based index into the data reference box for this track.
-    #[wire(direct_only, syntax = "8.5.2.2", semantics = "8.5.2.3", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "8.7.2"))]
+    #[wire(domain = Numeric, direct_only, syntax = "8.5.2.2", semantics = "8.5.2.3", reference(spec = media_standards::ISO_14496_12_2026, role = informative, clause = "8.7.2"))]
     pub data_reference_index: u16,
-    /// ISO AudioSampleEntry reserves this word as zero. AudioSampleEntryV1 sets it to one within stsd version one.
-    #[wire(reference(spec = media_standards::QT_SOUND_V1, role = syntax),
+    /// Zero selects the base header. Within stsd version zero, 1 and 2 add QuickTime extensions. Within stsd version one, 1 selects ISO AudioSampleEntryV1 without a QuickTime extension.
+    #[wire(domain = Contextual, reference(spec = media_standards::QT_SOUND_V1, role = syntax),
            reference(spec = media_standards::QT_SOUND_V2, role = syntax))]
     pub version: u16,
     /// Output channel count. Zero means unknown or inapplicable, one means mono and two means stereo.
+    #[wire(domain = Numeric)]
     pub channel_count: u16,
     /// Sample bit depth declared in the audio sample entry header (typically 16).
-    #[wire(unit = "bits")]
+    #[wire(domain = Numeric, unit = "bits")]
     pub sample_size: u16,
     /// Effective integer sample rate in Hz, including any SamplingRateBox override.
     #[wire(skip)]
     pub sample_rate_hz: u32,
     /// Unsigned 16.16 sample rate. With srat it represents an integer multiple or division of the actual frequency.
-    #[wire(hex, constraint = "12.2.3.1")]
+    #[wire(domain = Numeric, hex, constraint = "12.2.3.1")]
     sample_rate_fixed: u32,
     #[wire(skip)]
     has_srat: bool,
@@ -870,7 +907,7 @@ impl VvcSampleEntryKind {
     syntax = "12.1.3.2",
     doc = "Common 78-byte visual sample entry header for video and `encv` entries."
 )]
-#[wire_transient(terminator, direct_only, spec = media_standards::QTFF, doc = "Optional four-byte zero terminating the QuickTime image description extensions.")]
+#[wire_transient(terminator, domain = Fixed, direct_only, spec = media_standards::QTFF, doc = "Optional four-byte zero terminating the QuickTime image description extensions.")]
 #[wire_scope(
     audio,
     direct_only,
@@ -905,6 +942,7 @@ impl VvcSampleEntryKind {
 )]
 #[wire_transient(
     codec_config,
+    domain = Opaque,
     direct_only,
     semantics = "8.5.2.1",
     doc = "Raw codec-specific configuration box payload (`avcC`, `hvcC`, `av1C`, `vpcC`, `dOps`, 3-byte `dac3`, or variable-length `dec3`)."
@@ -986,6 +1024,7 @@ impl VvcSampleEntryKind {
 )]
 #[wire_transient(
     enc_child,
+    domain = Opaque,
     direct_only,
     syntax = "13.4.1",
     doc = "Raw payload of an additional child box preserved verbatim inside an encrypted (`encv` or `enca`) sample entry."
@@ -997,16 +1036,19 @@ impl VvcSampleEntryKind {
 )]
 #[wire_transient(
     reserved_6,
+    domain = Reserved,
     direct_only,
     syntax = "8.5.2.2",
     doc = "Six reserved bytes of the base `SampleEntry` header in an opaque unrecognized entry when at least 8 bytes are available."
 )]
 #[wire_transient(
     data_reference_index,
+    domain = Numeric,
     doc = "One-based index into the track's data reference box for an opaque unrecognized entry when at least 8 bytes are available."
 )]
 #[wire_transient(
     unknown_payload,
+    domain = Opaque,
     direct_only,
     semantics = "8.5.2.1",
     doc = "Remaining unparsed bytes of an unrecognized sample entry after its base header, or full payload if shorter than 8 bytes."
@@ -1018,18 +1060,21 @@ impl VvcSampleEntryKind {
 )]
 #[wire_transient(
     stpp_namespace,
+    domain = Text,
     direct_only,
     syntax = "12.6.3.2",
     doc = "Null-terminated XML namespace URI inside an `stpp` subtitle sample entry."
 )]
 #[wire_transient(
     stpp_schema_location,
+    domain = Text,
     direct_only,
     syntax = "12.6.3.2",
     doc = "Optional null-terminated XML schema location string inside an `stpp` subtitle sample entry."
 )]
 #[wire_transient(
     stpp_auxiliary_mime_types,
+    domain = Text,
     direct_only,
     syntax = "12.6.3.2",
     doc = "Optional null-terminated list of auxiliary MIME types inside an `stpp` subtitle sample entry."
@@ -2379,8 +2424,8 @@ impl VisualChildren {
         mut entry: VisualEntry<'_>,
     ) -> Mp4FormatResult<()> {
         let f = &SampleEntry::F;
-        let terminator =
-            matches!(entry, VisualEntry::QuickTime(_)).then_some((parent, f.terminator));
+        let terminator = matches!(entry, VisualEntry::QuickTime(_))
+            .then_some(ListEnd::ZeroTerminator(parent, f.terminator));
         // Check the original type field while the header is still in scope,
         // including for a large-size box whose size follows the FourCC.
         let (required, is_av2) = match entry {
@@ -2396,6 +2441,7 @@ impl VisualChildren {
             (f.child_box, f.box_header, f.box_payload),
             0,
             terminator,
+            BoxHeader::F.box_type,
             |t| {
                 let Some(expected) = required else {
                     return Ok(());
@@ -2499,6 +2545,7 @@ impl VisualChildren {
 #[wire(name = "stsd", spec = media_standards::ISO_14496_12_2026, syntax = "8.5.2.2", semantics = "8.5.2.3")]
 #[wire_transient(
     entry_count,
+    domain = Numeric,
     doc = "Declared number of sample descriptions following the count.",
     unit = "entries"
 )]
@@ -2508,22 +2555,36 @@ impl VisualChildren {
     syntax = "4.2.2",
     doc = "Box header of each child sample entry inside `stsd`, whose `box_type` selects the entry format."
 )]
+#[wire_transient(
+    box_type,
+    fourcc,
+    values = crate::box_type::SampleEntryBoxType,
+    syntax = "4.2.2",
+    doc = "Child FourCC selecting a sample entry format, free space, or an extended UUID header."
+)]
 #[wire_scope(
     box_payload,
     direct_only,
     syntax = "4.2.2",
     doc = "Bounded payload of each child sample entry box inside `stsd`."
 )]
-#[wire_transient(
+#[wire_opaque(
+    trailing_bytes,
+    direct_only,
+    syntax = "4.2.2",
+    doc = "Unrecognized FullBox extension bytes following the declared sample descriptions."
+)]
+#[wire_opaque(
     extra_entry,
     local,
-    doc = "Skipped bytes of a child box beyond `entry_count`, or the remainder of a malformed entry kept as an opaque placeholder during movie scanning."
+    doc = "Unparsed remainder of a malformed entry kept as a placeholder during movie scanning."
 )]
 pub struct SampleDescriptionBox {
     /// Version zero or one uses the same description table. ISO AudioSampleEntryV1 requires version one.
-    #[wire(constraint = "12.2.3.2")]
+    #[wire(domain = Structure, constraint = "12.2.3.2")]
     pub full_header: FullBoxHeader,
     /// Descriptions indexed from one by sample-to-chunk or fragment metadata.
+    #[wire(domain = Structure)]
     pub entries: Vec<SampleEntry>,
 }
 
@@ -2561,48 +2622,45 @@ impl SampleDescriptionBox {
             return Err(Mp4FormatError::SizeOverflow("expanded sample descriptions"));
         }
         let mut entries = Vec::with_capacity(entry_count);
-        decode_child_boxes_at(
+        decode_list_at(
             c,
-            f.entries,
-            f.box_header,
-            f.box_payload,
+            (f.entries, f.box_header, f.box_payload),
             base + 8,
+            Some(ListEnd::EntryCount(entry_count)),
+            f.box_type,
+            |_| Ok(()),
             |hdr, sub, payload| {
-                if entries.len() < entry_count {
-                    let parsed = SampleEntry::decode_payload(
-                        sub,
-                        hdr.box_type,
-                        full_header.version,
-                        hdr.header_size,
-                    )
-                    .and_then(|entry| {
-                        finish_exact_sub(sub)?;
-                        Ok(entry)
-                    });
-                    let Some(scan) = &mut scan else {
-                        entries.push(parsed?);
-                        return Ok(());
-                    };
-                    let mut extent = super::moov::DescriptionExtent {
-                        range: payload.start - hdr.header_size as usize..payload.end,
-                        format: hdr.box_type,
-                        error: None,
-                    };
-                    match parsed {
-                        Ok(entry) => entries.push(entry),
-                        Err(error) => {
-                            // Preserve the physical slot. Otherwise every later
-                            // stsc/tfhd index would address the wrong description.
-                            extent.error = Some(error);
-                            sub.advance(f.extra_entry, sub.remaining())?;
-                            let mut raw = ByteReader::from_bytes(scan.input.slice(payload));
-                            entries.push(SampleEntry::opaque(&mut raw, hdr.box_type)?);
-                        }
+                let parsed = SampleEntry::decode_payload(
+                    sub,
+                    hdr.box_type,
+                    full_header.version,
+                    hdr.header_size,
+                )
+                .and_then(|entry| {
+                    finish_exact_sub(sub)?;
+                    Ok(entry)
+                });
+                let Some(scan) = &mut scan else {
+                    entries.push(parsed?);
+                    return Ok(());
+                };
+                let mut extent = super::moov::DescriptionExtent {
+                    range: payload.start - hdr.header_size as usize..payload.end,
+                    format: hdr.box_type,
+                    error: None,
+                };
+                match parsed {
+                    Ok(entry) => entries.push(entry),
+                    Err(error) => {
+                        // Preserve the physical slot. Otherwise every later
+                        // stsc/tfhd index would address the wrong description.
+                        extent.error = Some(error);
+                        sub.advance(f.extra_entry, sub.remaining())?;
+                        let mut raw = ByteReader::from_bytes(scan.input.slice(payload));
+                        entries.push(SampleEntry::opaque(&mut raw, hdr.box_type)?);
                     }
-                    scan.track().entries.push(extent);
-                } else {
-                    sub.advance(f.extra_entry, sub.remaining())?;
                 }
+                scan.track().entries.push(extent);
                 Ok(())
             },
         )?;
@@ -2612,6 +2670,9 @@ impl SampleDescriptionBox {
                 expected: entry_count as u64,
                 actual: entries.len() as u64,
             });
+        }
+        if c.has_remaining() {
+            c.advance(f.trailing_bytes, c.remaining())?;
         }
         Ok(Self {
             full_header,
@@ -2908,6 +2969,95 @@ mod tests {
                 })
             ));
             assert_eq!(&buf[..], b"prefix");
+        }
+    }
+
+    #[test]
+    fn sample_description_count_ends_the_list_before_any_extension_bytes() {
+        let sample = b"\0\0\0\x10resa\0\0\0\0\0\0\0\x01";
+        let extra = b"\0\0\0\x0cavc1abc!";
+        for (count, entry) in [(0, &[][..]), (1, &sample[..])] {
+            let prefix = [&[0, 0, 0, 0, 0, 0, 0, count][..], entry].concat();
+            let expected = SampleDescriptionBox::decode_exact(prefix.as_slice()).unwrap();
+            for len in 0..=extra.len() {
+                let input = [prefix.as_slice(), &extra[..len]].concat();
+                let report = SampleDescriptionBox::inspect_slice(&input);
+                let decoded = SampleDescriptionBox::decode_exact(input.as_slice()).unwrap();
+                assert_eq!(decoded, expected);
+                assert_eq!(report.parsed.unwrap(), expected);
+                assert_eq!(decoded.entries.len(), usize::from(count));
+                assert!(report.tree.diagnostics.is_empty());
+                assert_eq!(
+                    report.tree.root().unwrap().span.byte_range(),
+                    0..input.len()
+                );
+                assert!(
+                    report
+                        .tree
+                        .find_by_path(&format!("entries[{count}]"))
+                        .is_none()
+                );
+                let tail = report.tree.find_by_path("trailing_bytes");
+                if len == 0 {
+                    assert!(tail.is_none());
+                    continue;
+                }
+                let tail = tail.unwrap();
+                assert_eq!(tail.span.byte_range(), prefix.len()..input.len());
+                assert_eq!(tail.status, NodeStatus::Ok);
+                assert!(report.tree.coverage_map().is_opaque(tail.id));
+                assert_eq!(
+                    report.tree.node_at_bit(tail.span.start),
+                    BitHit::Node(tail.id)
+                );
+                assert_eq!(&input[tail.span.byte_range()], &extra[..len]);
+            }
+            let input = [prefix.as_slice(), extra].concat();
+            for split in 1..input.len() {
+                let (a, b) = input.split_at(split);
+                let mut segmented = std::collections::VecDeque::from([b, a].concat());
+                segmented.rotate_right(split);
+                assert_eq!(segmented.as_slices(), (a, b));
+                assert_eq!(
+                    SampleDescriptionBox::decode_exact(segmented).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn declared_sample_description_still_reports_short_header_and_payload() {
+        // Leave enough bytes in the first description to pass the table's
+        // aggregate minimum size check even when the second header is short.
+        let first = b"\0\0\0\0\0\0\0\x02\0\0\0\x20resa\0\0\0\0\0\0\0\x01abcdefghijklmnop";
+        for (tail, field, start) in [
+            (&b"\0\0\0\x0cavc"[..], "box_header.box_type", 4),
+            (
+                &b"\0\0\0\x0cavc1abc!"[..],
+                "box_payload.visual.reserved_6",
+                8,
+            ),
+        ] {
+            let raw = [first.as_slice(), tail].concat();
+            let report = SampleDescriptionBox::inspect_slice(&raw);
+            for error in [
+                SampleDescriptionBox::decode_exact(raw.as_slice()).unwrap_err(),
+                report.parsed.unwrap_err(),
+            ] {
+                assert!(matches!(
+                    error,
+                    Mp4FormatError::Wire(wire_codec::WireCodecError::UnexpectedEof { .. })
+                ));
+            }
+            let node = report
+                .tree
+                .find_by_path(&format!("entries[1].{field}"))
+                .unwrap();
+            assert_eq!(node.span.byte_range(), first.len() + start..raw.len());
+            assert_eq!(node.status, NodeStatus::Truncated);
+            assert!(node.value_info().is_none());
+            assert!(report.tree.find_by_path("trailing_bytes").is_none());
         }
     }
 

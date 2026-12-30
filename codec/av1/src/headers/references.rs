@@ -12,14 +12,17 @@ use crate::{
 #[wire(name = "frame_references", spec = media_standards::AV1, syntax = "5.9.2")]
 #[wire_transient(
     frame_refs_short_signaling,
+    domain = Flag,
     doc = "Uses the LAST and GOLDEN slot indices and order hints to derive the remaining reference slots."
 )]
 #[wire_transient(
     last_frame_idx,
+    domain = Numeric,
     doc = "Reference slot selected as LAST in short signaling. Its order hint must precede that of the current frame."
 )]
 #[wire_transient(
     gold_frame_idx,
+    domain = Numeric,
     doc = "Reference slot selected as GOLDEN in short signaling. Its order hint must precede that of the current frame."
 )]
 #[wire_scope(
@@ -28,10 +31,12 @@ use crate::{
 )]
 #[wire_transient(
     ref_frame_idx,
+    domain = Numeric,
     doc = "Explicit 3-bit physical reference slot index (0..=7) for this logical reference when short signaling is not used."
 )]
 #[wire_computed(
     derived_ref_frame_idx,
+    domain = Numeric,
     rename = "ref_frame_idx",
     id = "derived_ref_frame_idx",
     semantics = "7.8",
@@ -39,10 +44,12 @@ use crate::{
 )]
 #[wire_transient(
     delta_frame_id_minus_1,
+    domain = Numeric,
     doc = "Raw unsigned frame ID offset biased by -1 validating the selected reference slot's frame ID when frame IDs are enabled."
 )]
 #[wire_computed(
     order_hint,
+    domain = Numeric,
     doc = "Order hint read from the stored header of the selected reference slot."
 )]
 #[wire_scope(
@@ -51,44 +58,54 @@ use crate::{
 )]
 #[wire_transient(
     found_ref,
+    domain = Flag,
     doc = "Stops the size reference search and inherits upscaled and render dimensions from the enclosing reference slot."
 )]
 #[wire_transient(
     frame_width_minus_1,
+    domain = Numeric,
     doc = "Frame width in pixels minus one, before super-resolution downscaling. The decoded width cannot exceed the sequence maximum."
 )]
 #[wire_transient(
     frame_height_minus_1,
+    domain = Numeric,
     doc = "Frame height in pixels minus one. The decoded height cannot exceed the sequence maximum."
 )]
 #[wire_transient(
     use_superres,
+    domain = Flag,
     doc = "Enables horizontal super-resolution downscaling of coded width when allowed by the sequence and gates coded_denom."
 )]
 #[wire_transient(
     coded_denom,
+    domain = Numeric,
     doc = "Add 9 to this three-bit code to obtain the super-resolution denominator used to compute the coded width."
 )]
 #[wire_transient(
     render_and_frame_size_different,
+    domain = Flag,
     doc = "Signals explicit render dimensions. A clear bit uses the upscaled frame dimensions."
 )]
 #[wire_transient(
     render_width_minus_1,
+    domain = Numeric,
     doc = "Raw 16-bit render width biased by -1 in pixels when render_and_frame_size_different is set."
 )]
 #[wire_transient(
     render_height_minus_1,
+    domain = Numeric,
     doc = "Raw 16-bit render height biased by -1 in pixels when render_and_frame_size_different is set."
 )]
 #[wire_computed(
     frame_width,
+    domain = Numeric,
     unit = "px",
     syntax = "5.9.8",
     doc = "Coded width, rounded from upscaled width times eight divided by the super-resolution denominator."
 )]
 #[wire_computed(
     frame_height,
+    domain = Numeric,
     unit = "px",
     syntax = "5.9.5",
     syntax = "5.9.7",
@@ -96,6 +113,7 @@ use crate::{
 )]
 #[wire_computed(
     upscaled_width,
+    domain = Numeric,
     unit = "px",
     syntax = "5.9.5",
     syntax = "5.9.7",

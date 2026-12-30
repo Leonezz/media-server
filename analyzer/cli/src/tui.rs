@@ -45,6 +45,7 @@ impl Request {
             }
             let mut options = self.connection.options();
             let (protocol, _) = analyzer_live::resolve_protocol(url, options.protocol)?;
+            options.validate_protocol(protocol)?;
             options.protocol = Some(protocol);
             return Ok(Source::Live {
                 url: url.to_owned(),
@@ -129,6 +130,8 @@ mod tests {
         for invalid in [
             &["--demo", "--max-bytes", "8"][..],
             &["clip.mp4", "--strip-transport"],
+            &["clip.mp4", "--delivery", "ordered"],
+            &[url, "--protocol", "httpflv", "--delivery", "live"],
             &[url, "--record", "1"],
             &[url, "--init", "init.mp4"],
             &[url, "--vvc-operating-point", "0:0"],
@@ -154,6 +157,15 @@ mod tests {
         assert_eq!(options.limits.max_records, 19);
         assert_eq!(options.limits.max_bytes, 2048);
         assert_eq!(options.protocol.unwrap().id.as_str(), "httpflv");
+        assert_eq!(options.delivery, analyzer_live::CaptureDelivery::Ordered);
+        let Source::Live { options, .. } =
+            request(&["rtsp://localhost/stream", "--delivery", "live"])
+                .source()
+                .unwrap()
+        else {
+            panic!("expected RTSP")
+        };
+        assert_eq!(options.delivery, analyzer_live::CaptureDelivery::Live);
         let Source::Live { options, .. } =
             request(&["rtmp://localhost/app/stream"]).source().unwrap()
         else {

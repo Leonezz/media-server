@@ -52,16 +52,20 @@ impl VvcDecodingUnitLayout {
 #[wire_scope(sublayer, doc = "Delay signalling for this temporal sublayer.")]
 #[wire_transient(
     dui_sublayer_delays_present_flag,
+    domain = Flag,
     doc = "An increment for this lower sublayer follows."
 )]
 #[wire_transient(
     dui_dpb_output_du_delay_present_flag,
+    domain = Flag,
     doc = "This DUI carries the AU output delay."
 )]
 pub struct VvcDecodingUnitDelays {
     /// Explicit increments by TemporalId, in clock sub-ticks.
+    #[wire(domain = Numeric)]
     pub dui_du_cpb_removal_delay_increment: [Option<u32>; MAX_SUBLAYERS],
     /// Explicit output delay in clock sub-ticks.
+    #[wire(domain = Numeric)]
     pub dui_dpb_output_du_delay: Option<u32>,
 }
 
@@ -117,8 +121,10 @@ impl VvcDecodingUnitDelays {
 #[wire(name = "decoding_unit_info", spec = media_standards::H266_V4, syntax = "Annex D.5.1", semantics = "Annex D.5.2")]
 pub struct VvcDecodingUnitInfo {
     /// Zero-based index of a decoding unit in the current access unit.
+    #[wire(domain = Identifier)]
     pub dui_decoding_unit_idx: u32,
     /// None until the active BP selects an unambiguous layout.
+    #[wire(domain = Structure)]
     pub delays: Option<Box<VvcDecodingUnitDelays>>,
     #[wire(skip)]
     index_bits: u8,

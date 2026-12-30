@@ -7,14 +7,18 @@ use super::{
 #[wire(name="keypoint_layout",spec=media_standards::H274_V4,syntax="8.36.1.1",semantics="8.36.1.2")]
 #[wire_transient(
     gfv_coordinate_z_present_flag,
+    domain = Flag,
     doc = "Z coordinates and their maximum extent are present."
 )]
 pub struct VvcFaceKeypointLayout {
     /// Fixed-point precision minus one.
+    #[wire(domain = Numeric)]
     pub gfv_coordinate_precision_factor_minus1: u8,
     /// Number of keypoints minus one, also used for matrix count derivation.
+    #[wire(domain = Numeric)]
     pub gfv_num_kps_minus1: u16,
     /// Z maximum minus one. Absent for 2D data.
+    #[wire(domain = Numeric)]
     pub gfv_coordinate_z_max_value_minus1: Option<u16>,
 }
 
@@ -49,11 +53,13 @@ pub enum VvcFacePointData {
 #[wire(name="keypoints",spec=media_standards::H274_V4,syntax="8.36.1.1",semantics="8.36.1.2")]
 pub struct VvcFaceKeypoints {
     /// Deltas instead of absolute coordinates.
+    #[wire(domain = Flag)]
     pub gfv_kps_pred_flag: bool,
     /// Signalled on a base or absolute instance, inherited otherwise.
+    #[wire(domain = Structure)]
     pub layout: Option<VvcFaceKeypointLayout>,
     /// Values follow in point order when the point count is known.
-    #[wire(rename = "point")]
+    #[wire(domain = Structure, rename = "point")]
     pub points: Option<VvcFacePointData>,
 }
 
@@ -63,16 +69,22 @@ macro_rules! points {
         #[wire(name=$label,spec=media_standards::H274_V4,syntax="8.36.1.1",semantics="8.36.1.2")]
         pub struct $name {
             /// Absolute horizontal magnitude, before applying the precision factor.
+            #[wire(domain = Numeric)]
             pub $x: u64,
             /// Present for nonzero horizontal values.
+            #[wire(domain = Flag)]
             pub $xs: Option<bool>,
             /// Absolute vertical magnitude, before applying the precision factor.
+            #[wire(domain = Numeric)]
             pub $y: u64,
             /// Present for nonzero vertical values.
+            #[wire(domain = Flag)]
             pub $ys: Option<bool>,
             /// Absolute depth magnitude in 3D data only.
+            #[wire(domain = Numeric)]
             pub $z: Option<u64>,
             /// Present for nonzero depth values.
+            #[wire(domain = Flag)]
             pub $zs: Option<bool>,
         }
 

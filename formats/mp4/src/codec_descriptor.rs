@@ -21,11 +21,21 @@ const SUBSAMPLE: &str = "subsample";
 const SEPARATOR: char = '+';
 const EQUALS: char = '=';
 
+wire_codec::value_table! {
+    CodecAttribute, "mp4.codec_attribute", media_standards::MPEG_W25931, "Table K.1",
+    [
+        (Text(CODEC), Assigned, "Codec", "A component codec identifier."),
+        (Text(COLOUR), Assigned, "Colour", "Colour primaries, transfer characteristics and matrix coefficients."),
+        (Text(SUBSAMPLE), Assigned, "Subsampling", "Subsampling method token."),
+        (Text(USE_CASE), Assigned, "Use case", "Intended use of the coded media."),
+    ]
+}
+
 /// The CICP triplet has no range flag. The sample entry supplies that
 /// separate property when resolving the presentation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "codec_colour", spec = media_standards::MPEG_W25931, syntax = "Annex K.2.3.1", semantics = "Table K.1")]
-#[wire_transient(dot, doc = "Period separating two decimal code points.")]
+#[wire_transient(dot, domain = Fixed, doc = "Period separating two decimal code points.")]
 pub struct CodecColour {
     /// Chromaticity coordinates of the primaries.
     #[wire(
@@ -137,23 +147,25 @@ impl fmt::Debug for CodecIdentifier {
 #[wire(name = "codec_descriptor", spec = media_standards::MPEG_W25931, syntax = "Annex K.2.3.1", semantics = "Annex K.2.3")]
 #[wire_transient(
     prefix,
+    domain = Fixed,
     doc = "Literal desc FourCC and period introducing the attributes."
 )]
-#[wire_transient(separator, doc = "Plus sign separating adjacent attributes.")]
+#[wire_transient(separator, domain = Fixed, doc = "Plus sign separating adjacent attributes.")]
 #[wire_scope(attribute, doc = "One processing requirement in declaration order.")]
-#[wire_transient(key, doc = "Attribute name selecting the value syntax.")]
-#[wire_transient(equals, doc = "Equals sign between name and value.")]
+#[wire_transient(key, values = CodecAttribute, doc = "Attribute name selecting the value syntax.")]
+#[wire_transient(equals, domain = Fixed, doc = "Equals sign between name and value.")]
 pub struct CodecDescriptor {
     /// Identifiers of the associated coded layers or streams.
-    #[wire(rename = "codec")]
+    #[wire(domain = Structure, rename = "codec")]
     codecs: Vec<CodecIdentifier>,
     /// Colour of the texture layer.
-    #[wire(rename = "colr")]
+    #[wire(domain = Structure, rename = "colr")]
     colour: Option<CodecColour>,
     /// Intended processing for the media resource.
     #[wire(rename = "usecase", values = CodecUseCase)]
     use_case: Option<CodecUseCase>,
     /// Original subsampling method token.
+    #[wire(domain = Text)]
     subsample: Option<Box<str>>,
 }
 

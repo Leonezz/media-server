@@ -13,13 +13,16 @@ const MAX_TILE_ROWS: u32 = 64;
 #[wire(name = "sequence_tile_config", spec = media_standards::AV2, syntax = "5.4.2", semantics = "6.4.2")]
 #[wire_transient(
     uniform_tile_spacing_flag,
+    domain = Flag,
     syntax = "5.18.7.3",
     doc = "Select uniform spacing instead of explicit tile sizes."
 )]
 pub struct Av2SequenceTileConfig {
     /// Allow per-frame overrides.
+    #[wire(domain = Flag)]
     pub allow_tile_info_change: bool,
     /// Uniform increment flags or explicit tile dimensions.
+    #[wire(domain = Structure)]
     pub layout: Av2TileLayout,
 }
 
@@ -36,8 +39,10 @@ pub enum Av2TileLayout {
 #[wire_scope(row, doc = "A possible increment of the row count exponent.")]
 pub struct Av2UniformTiles {
     /// Each set bit increments the column exponent, a clear bit terminates it.
+    #[wire(domain = Flag)]
     pub increment_tile_cols_log2: Vec<bool>,
     /// Each set bit increments the row exponent, a clear bit terminates it.
+    #[wire(domain = Flag)]
     pub increment_tile_rows_log2: Vec<bool>,
 }
 
@@ -48,8 +53,10 @@ pub struct Av2UniformTiles {
 #[wire_scope(row, doc = "One tile row height.")]
 pub struct Av2ExplicitTiles {
     /// Column widths minus one, in superblocks.
+    #[wire(domain = Numeric)]
     pub width_in_sbs_minus_1: Vec<u16>,
     /// Row heights minus one, in superblocks.
+    #[wire(domain = Numeric)]
     pub height_in_sbs_minus_1: Vec<u16>,
 }
 
@@ -345,19 +352,24 @@ impl super::Av2SequenceHeader {
 #[wire(name = "av2_tile_info", spec = media_standards::AV2, syntax = "5.18.7.2", semantics = "6.17.7.2")]
 #[wire_transient(
     reuse_tile_info,
+    domain = Flag,
     doc = "Reuse an eligible sequence grid instead of signalling a frame layout."
 )]
 #[wire_transient(
     uniform_tile_spacing_flag,
+    domain = Flag,
     syntax = "5.18.7.3",
     doc = "Use uniform spacing in the frame layout."
 )]
 pub struct Av2TileInfo {
     /// Frame-local parameters, absent for reuse and inferred bridge layouts.
+    #[wire(domain = Structure)]
     pub layout: Option<Av2TileLayout>,
     /// Tile whose probability model updates the frame context.
+    #[wire(domain = Numeric)]
     pub context_update_tile_id: Option<u16>,
     /// Encoded size field width minus one, in bytes.
+    #[wire(domain = Numeric)]
     pub tile_size_bytes_minus_1: Option<u8>,
     #[wire(skip)]
     grid: Av2TileGrid,

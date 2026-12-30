@@ -143,6 +143,66 @@ fn dac3_exact_bits_derived_layout_and_rejections() {
 }
 
 #[test]
+fn dac3_codes_are_resolved_only_from_complete_raw_bits() {
+    use wire_codec::{ValueDomain, ValueStatus};
+
+    let report = Ac3Config::inspect_slice(&[0x10, 0x3d, 0xa0]);
+    assert!(report.parsed.is_ok());
+    for (path, expected) in [
+        ("fscod", "48 kHz"),
+        ("bsid", "AC-3"),
+        ("bsmod", "Complete main"),
+        ("acmod", "3/2"),
+        ("bit_rate_code", "320 kbit/s"),
+    ] {
+        let node = report.tree.find_by_path(path).unwrap();
+        assert_eq!(node.value_info().unwrap().label, expected, "{path}");
+    }
+    assert_eq!(
+        report
+            .tree
+            .find_by_path("reserved")
+            .unwrap()
+            .desc
+            .semantics
+            .domain,
+        Some(ValueDomain::Reserved)
+    );
+
+    // Table 4.2 has no entry for bsmod 7 in dual mono.
+    for (second, acmod, label) in [
+        (0xc1, 0, None),
+        (0xc9, 1, Some("Voice-over")),
+        (0xd1, 2, Some("Karaoke")),
+        (0xf9, 7, Some("Karaoke")),
+    ] {
+        let raw = [0x11, second, 0xc0];
+        let service = Ac3Config::inspect_slice(&raw);
+        let parsed = service.parsed.unwrap();
+        assert_eq!(parsed, Ac3Config::decode_exact(&raw[..]).unwrap());
+        assert_eq!(parsed.acmod(), acmod);
+        assert_eq!(parsed.encode_to_bytes().unwrap().as_ref(), raw);
+        field(&service.tree, "bsmod", 7, 3, SyntaxValue::UInt(7));
+        let mode = service.tree.find_by_path("bsmod").unwrap();
+        assert_eq!(mode.desc.key, "codec-ac3/ac3_specific_box@1.bsmod");
+        assert_eq!(mode.value_info().map(|info| info.label), label);
+    }
+
+    let invalid = Ac3Config::inspect_slice(&[0xd0, 0x3d, 0xa0]);
+    assert!(invalid.parsed.is_err());
+    let fs = invalid.tree.find_by_path("fscod").unwrap();
+    assert_eq!(fs.status, NodeStatus::Invalid);
+    assert_eq!(fs.value_info().unwrap().status, ValueStatus::Reserved);
+
+    let short = Ac3Config::inspect_slice(&[0x10, 0x3d]);
+    assert!(short.parsed.is_err());
+    let rate = short.tree.find_by_path("bit_rate_code").unwrap();
+    assert_eq!(rate.status, NodeStatus::Truncated);
+    assert!(rate.value_info().is_none());
+    assert!(rate.desc.semantics.values.unwrap().lookup(19).is_none());
+}
+
+#[test]
 fn configuration_identity_excludes_bitrate_and_service_but_preserves_layout() {
     for (acmod, count) in [2, 1, 2, 3, 3, 4, 4, 5].into_iter().enumerate() {
         let cfg = Ac3Config::try_new(1, 8, 0, acmod as u8, false, 12).unwrap();
@@ -351,6 +411,114 @@ fn dual_mono_optional_fields_and_alternate_bitstream_cover_all_bits() {
 }
 
 #[test]
+fn annex_d_resolves_only_the_metadata_defined_for_the_channel_mode() {
+    // Independently packed BSI, both 14-bit groups present, no addbsi.
+    // Fields are always consumed, including those reserved for this acmod.
+    for (mode, start, bsi) in [
+        (0, 71, [0x0f, 0x8f, 0x82, 0x96, 0xa6, 0xa0, 0]),
+        (1, 63, [0x2f, 0x82, 0x96, 0xa6, 0xa0, 0, 0]),
+        (2, 65, [0x43, 0xe0, 0xa5, 0xa9, 0xa8, 0, 0]),
+        (3, 65, [0x63, 0xe0, 0xa5, 0xa9, 0xa8, 0, 0]),
+        (4, 65, [0x83, 0xe0, 0xa5, 0xa9, 0xa8, 0, 0]),
+        (5, 67, [0xa0, 0xf8, 0x29, 0x6a, 0x6a, 0, 0]),
+        (6, 65, [0xc3, 0xe0, 0xa5, 0xa9, 0xa8, 0, 0]),
+        (7, 67, [0xe0, 0xf8, 0x29, 0x6a, 0x6a, 0, 0]),
+    ] {
+        let mut raw = [0; 128];
+        raw[..6].copy_from_slice(&[0x0b, 0x77, 0, 0, 0, 0x37]); // bsid 6, bsmod 7
+        raw[6..13].copy_from_slice(&bsi);
+        let report = Ac3Frame::inspect_slice(&raw);
+        let frame = report.parsed.unwrap();
+        assert_eq!(frame, Ac3Frame::decode_exact(&raw[..]).unwrap());
+        assert_eq!(frame.bsi().acmod, mode);
+        coverage(&report.tree, raw.len());
+        let centre = matches!(mode, 3 | 5 | 7);
+        for (path, offset, width, code, expected) in [
+            ("dmixmod", 0, 2, 1, (mode >= 3).then_some("Lt/Rt")),
+            ("ltrtcmixlev", 2, 3, 1, centre.then_some("+1.5 dB")),
+            ("ltrtsurmixlev", 5, 3, 3, (mode >= 4).then_some("-1.5 dB")),
+            ("lorocmixlev", 8, 3, 2, centre.then_some("0 dB")),
+            ("lorosurmixlev", 11, 3, 4, (mode >= 4).then_some("-3 dB")),
+            (
+                "dsurexmod",
+                15,
+                2,
+                2,
+                (mode >= 6).then_some("Surround EX or Pro Logic IIx"),
+            ),
+            (
+                "dheadphonmod",
+                17,
+                2,
+                2,
+                (mode == 2).then_some("Dolby Headphone"),
+            ),
+            ("adconvtyp", 19, 1, 1, Some("HDCD")),
+        ] {
+            let value = if width == 1 {
+                SyntaxValue::Bool(true)
+            } else {
+                SyntaxValue::UInt(code)
+            };
+            field(&report.tree, path, start + offset, width, value);
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.desc.key, format!("codec-ac3/bit_stream_info@1.{path}"));
+            assert_eq!(
+                node.value_info().map(|info| info.label),
+                expected,
+                "{mode}: {path}"
+            );
+        }
+        let service = report.tree.find_by_path("header.codes.bsmod").unwrap();
+        let label = match mode {
+            0 => None,
+            1 => Some("Voice-over"),
+            _ => Some("Karaoke"),
+        };
+        assert_eq!(service.value_info().map(|info| info.label), label);
+        // The first three BSI bits suffice, even when the rest of the BSI
+        // or the audio payload is truncated.
+        for n in [7, 10, 125] {
+            let input = Bytes::copy_from_slice(&raw[..n]);
+            let mut reader = ByteReader::from_bytes(input.clone());
+            let plain = Ac3Frame::decode(&mut reader).unwrap_err();
+            let (short, tail) = Ac3Frame::inspect_prefix(input);
+            assert_eq!(
+                plain.diagnostic().unwrap().fields(),
+                short.parsed.unwrap_err().diagnostic().unwrap().fields()
+            );
+            assert_eq!(reader.into_inner(), tail);
+            field(&short.tree, "acmod", 48, 3, SyntaxValue::UInt(mode.into()));
+            let service = short.tree.find_by_path("header.codes.bsmod").unwrap();
+            assert_eq!(service.value_info().map(|info| info.label), label, "at {n}");
+            assert_eq!(service.meaning.as_deref(), label);
+        }
+        if mode == 5 {
+            // The Lo/Ro surround gain spans bits 78..81, past this cut.
+            let cut = &raw[..10];
+            let short = Ac3Frame::inspect_slice(cut);
+            assert!(short.parsed.is_err() && Ac3Frame::decode_exact(cut).is_err());
+            let gain = short.tree.find_by_path("lorosurmixlev").unwrap();
+            assert_eq!(gain.status, NodeStatus::Truncated);
+            assert_eq!(gain.span.start.to_wire_bits(), 78);
+            assert_eq!(short.tree.diagnostics[0].node_id, gain.id);
+            assert!(gain.value_info().is_none());
+        }
+    }
+    for (code, label) in [(7, None), (0, Some("Complete main"))] {
+        let prefix = [0x0b, 0x77, 0, 0, 0, 0x30 | code];
+        let short = Ac3Frame::inspect_slice(&prefix);
+        assert!(short.parsed.is_err() && Ac3Frame::decode_exact(&prefix[..]).is_err());
+        let service = short.tree.find_by_path("header.codes.bsmod").unwrap();
+        assert_eq!(service.value, SyntaxValue::UInt(code.into()));
+        assert_eq!(service.value_info().map(|info| info.label), label);
+        let acmod = short.tree.find_by_path("acmod").unwrap();
+        assert_eq!(acmod.status, NodeStatus::Truncated);
+        assert_eq!(short.tree.diagnostics[0].node_id, acmod.id);
+    }
+}
+
+#[test]
 fn all_frame_size_codes_include_both_44100_word_counts() {
     let short_words = [
         69, 87, 104, 121, 139, 174, 208, 243, 278, 348, 417, 487, 557, 696, 835, 975, 1114, 1253,
@@ -361,6 +529,14 @@ fn all_frame_size_codes_include_both_44100_word_counts() {
     ];
     for code in 0..38 {
         let idx = code / 2;
+        let label = format!("{} kbit/s", kbps[idx]);
+        let rate = Ac3Config::F
+            .bit_rate_code
+            .descriptor()
+            .semantics
+            .values
+            .unwrap();
+        assert_eq!(rate.lookup(idx as u64).unwrap().label, label);
         for (fs, bytes) in [
             (0, kbps[idx] * 4),
             (1, 2 * (short_words[idx] + code % 2)),
@@ -369,6 +545,13 @@ fn all_frame_size_codes_include_both_44100_word_counts() {
             let mut data = vec![0; bytes];
             data[..6].copy_from_slice(&[0x0b, 0x77, 0, 0, fs << 6 | code as u8, 0x40]);
             assert_eq!(Ac3Frame::peek_frame_len(&data).unwrap(), Some(bytes));
+            let report = Ac3Frame::inspect_slice(&data);
+            assert_eq!(report.parsed.unwrap().frame_size(), bytes);
+            let size = report.tree.find_by_path("frmsizecod").unwrap();
+            let info = size.value_info().unwrap();
+            assert_eq!(info.key, wire_codec::ValueKey::Exact(code as u64));
+            assert_eq!(info.label, label);
+            assert!(size.desc.semantics.values.unwrap().lookup(38).is_none());
             assert_eq!(
                 Ac3Frame::decode_exact(&data[..]).unwrap().frame_size(),
                 bytes
@@ -392,6 +575,15 @@ fn surround_and_stereo_have_distinct_conditional_bsi_fields() {
     coverage(&report.tree, data.len());
     field(&report.tree, "cmixlev", 51, 2, SyntaxValue::UInt(1));
     field(&report.tree, "surmixlev", 53, 2, SyntaxValue::UInt(1));
+    for (path, level) in [("cmixlev", "-4.5 dB"), ("surmixlev", "-6 dB")] {
+        let gain = report.tree.find_by_path(path).unwrap();
+        assert_eq!(gain.value_info().unwrap().label, level);
+        let codes = gain.desc.semantics.values.unwrap();
+        assert_eq!(
+            codes.lookup(3).unwrap().status,
+            wire_codec::ValueStatus::Reserved
+        );
+    }
     field(&report.tree, "lfeon", 55, 1, SyntaxValue::Bool(true));
     assert!(report.tree.find_by_path("dsurmod").is_none());
 

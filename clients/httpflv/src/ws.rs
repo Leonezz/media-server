@@ -48,12 +48,16 @@ pub(crate) async fn pull_ws<S: FrameSink, T: WireTap>(
     };
     let response_head = ws.response_head().clone();
     let mut demux = FlvStreamDemuxEngine::new(config.demux);
+    demux.sequencer_mut().bind(&tap);
     let mut batch = Vec::with_capacity(8);
     let mut delivery = DeliveryDriver::new(sink, config.session.delivery, true)?;
 
     let read_body = async {
         loop {
-            while let Some(chunk) = ws.poll_buffered_binary(&mut tap).await? {
+            while let Some(chunk) = ws
+                .poll_buffered_binary(&mut tap, demux.sequencer_mut())
+                .await?
+            {
                 let awaiting_header = demux.flv_header().is_none();
                 let decoded = demux.push_bytes(&chunk, Instant::now(), &mut tap, &mut batch);
                 if awaiting_header && demux.flv_header().is_some_and(|h| h.has_video()) {

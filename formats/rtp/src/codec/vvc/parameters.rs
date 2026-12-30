@@ -201,6 +201,7 @@ impl VvcSendMode {
 #[wire_scope(ptl, doc = "PTL flags and byte-aligned general_constraints_info().")]
 pub struct VvcInteropConstraints {
     /// Original PTL constraint bytes for re-emission, including reserved bits.
+    #[wire(domain = Structure)]
     encoded: Bytes,
     #[wire(skip)]
     frame_only: bool,
@@ -269,68 +270,69 @@ impl WireDecode for VvcInteropConstraints {
 #[wire(name = "vvc_fmtp", spec = media_standards::RFC9328, syntax = "7.3", semantics = "7.2")]
 #[wire_transient(
     list_separator,
+    domain = Fixed,
     doc = "Comma separating Base64 entries in the same parameter."
 )]
 pub struct RtpVvcFmtp {
     /// Explicit general_profile_idc. Main 10 is inferred when absent.
-    #[wire(rename = "profile-id")]
+    #[wire(values = media_standards::VvcProfileIdc, rename = "profile-id")]
     pub profile_id: Option<u8>,
     /// Explicit general_tier_flag (0 main, 1 high).
-    #[wire(rename = "tier-flag")]
+    #[wire(domain = Flag, rename = "tier-flag")]
     pub tier_flag: Option<bool>,
     /// Additional 32-bit profile identifiers, sent without Base64 padding.
-    #[wire(rename = "sub-profile-id")]
+    #[wire(domain = Identifier, rename = "sub-profile-id")]
     pub sub_profile_id: Vec<u32>,
     /// PTL constraint flags and general_constraints_info().
-    #[wire(rename = "interop-constraints")]
+    #[wire(domain = Structure, rename = "interop-constraints")]
     pub interop_constraints: Option<VvcInteropConstraints>,
     /// Explicit general_level_idc.
-    #[wire(rename = "level-id")]
+    #[wire(values = media_standards::VvcLevelIdc, rename = "level-id")]
     pub level_id: Option<u8>,
     /// Highest temporal sublayer sent.
-    #[wire(rename = "sprop-sublayer-id")]
+    #[wire(domain = Numeric, rename = "sprop-sublayer-id")]
     pub sprop_sublayer_id: Option<u8>,
     /// Sender output layer set index.
-    #[wire(rename = "sprop-ols-id")]
+    #[wire(domain = Numeric, rename = "sprop-ols-id")]
     pub sprop_ols_id: Option<u16>,
     /// Highest temporal sublayer requested.
-    #[wire(rename = "recv-sublayer-id")]
+    #[wire(domain = Numeric, rename = "recv-sublayer-id")]
     pub recv_sublayer_id: Option<u8>,
     /// Receiver output layer set index.
-    #[wire(rename = "recv-ols-id")]
+    #[wire(domain = Numeric, rename = "recv-ols-id")]
     pub recv_ols_id: Option<u16>,
     /// Receiver level above the default level.
-    #[wire(rename = "max-recv-level-id")]
+    #[wire(values = media_standards::VvcLevelIdc, rename = "max-recv-level-id")]
     pub max_recv_level_id: Option<u8>,
     /// Decoding capability information NAL unit.
-    #[wire(rename = "sprop-dci")]
+    #[wire(domain = Structure, rename = "sprop-dci")]
     pub sprop_dci: Option<VvcNalUnit>,
     /// Video parameter sets sent out of band.
-    #[wire(rename = "sprop-vps")]
+    #[wire(domain = Structure, rename = "sprop-vps")]
     pub sprop_vps: Vec<VvcNalUnit>,
     /// Sequence parameter sets sent out of band.
-    #[wire(rename = "sprop-sps")]
+    #[wire(domain = Structure, rename = "sprop-sps")]
     pub sprop_sps: Vec<VvcNalUnit>,
     /// Picture parameter sets sent out of band.
-    #[wire(rename = "sprop-pps")]
+    #[wire(domain = Structure, rename = "sprop-pps")]
     pub sprop_pps: Vec<VvcNalUnit>,
     /// Prefix or suffix SEI NAL units.
-    #[wire(rename = "sprop-sei")]
+    #[wire(domain = Structure, rename = "sprop-sei")]
     pub sprop_sei: Vec<VvcNalUnit>,
     /// Maximum processing rate. Level-specific limits require the chosen operating point.
-    #[wire(rename = "max-lsr", unit = "luma samples per second")]
+    #[wire(domain = Numeric, rename = "max-lsr", unit = "luma samples per second")]
     pub max_lsr: Option<u64>,
     /// Maximum picture rate advertised by the receiver.
-    #[wire(rename = "max-fps", unit = "pictures per 100 seconds")]
+    #[wire(domain = Numeric, rename = "max-fps", unit = "pictures per 100 seconds")]
     pub max_fps: Option<NonZeroU32>,
     /// Maximum reordering distance. Zero or absent means decoding order.
-    #[wire(rename = "sprop-max-don-diff")]
+    #[wire(domain = Numeric, rename = "sprop-max-don-diff")]
     pub sprop_max_don_diff: Option<u16>,
     /// Required de-packetization buffer size.
-    #[wire(rename = "sprop-depack-buf-bytes", unit = "bytes")]
+    #[wire(domain = Numeric, rename = "sprop-depack-buf-bytes", unit = "bytes")]
     pub sprop_depack_buf_bytes: Option<u32>,
     /// Available receiver buffer size.
-    #[wire(rename = "depack-buf-cap", unit = "bytes")]
+    #[wire(domain = Numeric, rename = "depack-buf-cap", unit = "bytes")]
     pub depack_buf_cap: Option<NonZeroU32>,
 }
 

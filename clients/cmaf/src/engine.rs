@@ -39,9 +39,13 @@ pub struct CmafIngestMuxEngine {
 
 impl CmafIngestMuxEngine {
     pub fn new(config: Fmp4StreamMuxConfig) -> CmafClientResult<Self> {
+        Self::for_tap(config, &client_utils::tap::NoopTap)
+    }
+
+    pub fn for_tap(config: Fmp4StreamMuxConfig, tap: &impl WireTap) -> CmafClientResult<Self> {
         Ok(Self {
             mux: Fmp4StreamMuxEngine::new_cmaf(config)?,
-            sequencer: TapSequencer::new(),
+            sequencer: TapSequencer::for_tap(tap),
             frames_published: 0,
             first_buffered_at: None,
             pending_init_frames: SmallVec::new(),

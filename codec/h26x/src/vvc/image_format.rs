@@ -137,16 +137,20 @@ impl VvcImageFormatRef<'_> {
 #[wire(name="image_format_metadata",spec=media_standards::H274_V4,syntax="8.40.1",semantics="8.40.2")]
 #[wire_transient(
     ifm_cancel_flag,
+    domain = Flag,
     doc = "Cancel the preceding persistent image metadata."
 )]
 #[wire_transient(
     ifm_num_metadata_payloads_minus1,
+    domain = Numeric,
     doc = "Number of image metadata payloads minus one."
 )]
 pub struct VvcImageFormatMetadata {
     /// The group persists for subsequent output pictures of this layer.
+    #[wire(domain = Flag)]
     pub ifm_persistence_flag: bool,
     /// One to 64 ordered entries. Types may repeat.
+    #[wire(domain = Structure)]
     pub payloads: Box<[VvcImageMetadataPayload]>,
 }
 
@@ -230,17 +234,19 @@ impl fmt::Debug for VvcImageMetadataData<'_> {
 
 #[derive(Clone, PartialEq, Eq, WireSchema)]
 #[wire(name="image_metadata_payload",spec=media_standards::H274_V4,syntax="8.40.1",semantics="8.40.2")]
-#[wire_transient(ifm_uri_present_flag, doc = "Select the URI instead of inline bytes.")]
-#[wire_transient(ifm_payload_len_minus1, doc = "Inline byte count minus one.")]
+#[wire_transient(ifm_uri_present_flag, domain = Flag, doc = "Select the URI instead of inline bytes.")]
+#[wire_transient(ifm_payload_len_minus1, domain = Numeric, doc = "Inline byte count minus one.")]
 #[wire_scope(alignment, doc = "One alignment zero bit.")]
 #[wire_transient(
     ifm_bit_equal_to_zero_a,
+    domain = Reserved,
     doc = "Zero padding before inline image metadata."
 )]
-#[wire_transient(ifm_bit_equal_to_zero_b, doc = "Zero padding before the URI.")]
-#[wire_computed(icc_major_ver, doc = "ICCmajorVer from inline byte 8.")]
+#[wire_transient(ifm_bit_equal_to_zero_b, domain = Reserved, doc = "Zero padding before the URI.")]
+#[wire_computed(icc_major_ver, domain = Numeric, doc = "ICCmajorVer from inline byte 8.")]
 #[wire_computed(
     icc_minor_ver,
+    domain = Numeric,
     doc = "ICCminorVer from the high nibble of inline byte 9."
 )]
 pub struct VvcImageMetadataPayload {
@@ -248,8 +254,10 @@ pub struct VvcImageMetadataPayload {
     #[wire(values=VvcImageMetadataType)]
     pub ifm_type_id: VvcImageMetadataType,
     /// Embedded image metadata in unescaped byte order.
+    #[wire(domain = Opaque)]
     ifm_data_payload_byte: Option<Inline>,
     /// Original URI without normalization or dereferencing.
+    #[wire(domain = Text)]
     ifm_data_uri: Option<Uri>,
 }
 

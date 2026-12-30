@@ -17,12 +17,17 @@ use yams_diagnostics::{Diagnostic, Reason, reason};
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, WireSchema, InspectLabel,
 )]
 #[wire(name = "ice_mode", spec = media_standards::RFC8445, syntax = "2.5")]
-#[wire_transient(value, doc = "Discriminant selecting the ICE implementation.")]
-#[wire_transient(padding, doc = "Surrounding whitespace.")]
+#[wire_transient(value, values = IceMode, doc = "Discriminant selecting the ICE implementation.")]
+#[wire_transient(padding, domain = Reserved, doc = "Surrounding whitespace.")]
 #[serde(rename_all = "lowercase")]
+#[inspect(table = "ice.mode", spec = media_standards::RFC8445, clause = "2.5")]
 pub enum IceMode {
+    /// Respond to connectivity checks without initiating them.
     #[default]
+    #[inspect(value = "lite")]
     Lite,
+    /// Initiate and respond to connectivity checks.
+    #[inspect(value = "full")]
     Full,
 }
 
@@ -121,18 +126,22 @@ pub enum IceWireTransport {
 /// ICE server advertisement & Full-ICE gatherer entry (`stun:` or `turn:` URI).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, WireSchema)]
 #[wire(name = "ice_server", spec = media_standards::RFC9725, syntax = "4.6")]
-#[wire_transient(padding, doc = "Surrounding whitespace.")]
+#[wire_transient(padding, domain = Reserved, doc = "Surrounding whitespace.")]
 pub struct IceServerConfig {
     /// URI of a STUN or TURN server.
+    #[wire(domain = Structure)]
     pub url: String,
     #[serde(default)]
     /// User name for TURN authentication.
+    #[wire(domain = Identifier)]
     pub username: Option<String>,
     #[serde(default)]
     /// Credential presented to the relay.
+    #[wire(domain = Text)]
     pub credential: Option<String>,
     #[serde(default)]
-    /// Kind of TURN credential, such as password.
+    /// Credential type name supplied by an extension to the ICE server link.
+    #[wire(domain = Text)]
     pub credential_type: Option<String>,
 }
 
@@ -372,6 +381,88 @@ mod tests {
             raw.rfind("turn:host").unwrap()
         );
         assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+    }
+
+    #[test]
+    fn uri_tokens_match_ascii_case_without_changing_the_requested_transport() {
+        use wire_codec::{SyntaxValue, ValueKey};
+
+        let input = "TuRnS:example.test?transport=UdP";
+        let report = IceServerConfig::inspect_text(input);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(parsed, IceServerConfig::parse_entry(input).unwrap());
+        assert_eq!(parsed.wire_transport().unwrap(), IceWireTransport::Dtls);
+        for (path, raw, key) in [
+            ("ice_server.url.scheme", "TuRnS", "turns"),
+            ("ice_server.url.parameter[0].transport", "UdP", "udp"),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(&input[node.span.byte_range()], raw);
+            assert!(matches!(&node.value, SyntaxValue::Text(value) if value == raw));
+            assert_eq!(node.value_info().unwrap().key, ValueKey::Text(key));
+        }
+        let input = r#"<turn:example.test>; ReL="ice-server"; CrEdEnTiAl="PRIVATE""#;
+        let report = IceLinkHeader::inspect_text(input);
+        assert!(report.parsed.unwrap().links[0].has_rel("ice-server"));
+        let field = report
+            .tree
+            .find_by_path("ice_link_header.links[0].params[1].name")
+            .unwrap();
+        assert_eq!(&input[field.span.byte_range()], "CrEdEnTiAl");
+        assert_eq!(
+            field.value_info().unwrap().key,
+            ValueKey::Text("credential")
+        );
+        assert!(!format!("{:?}", report.tree).contains("PRIVATE"));
+    }
+
+    #[test]
+    fn inspection_distinguishes_uri_tokens_from_resolved_transport() {
+        let report = IceServerConfig::inspect_text("turns:example.test?transport=udp");
+        assert_eq!(
+            report.parsed.unwrap().wire_transport().unwrap(),
+            IceWireTransport::Dtls
+        );
+        let scheme = report.tree.find_by_path("ice_server.url.scheme").unwrap();
+        assert_eq!(
+            scheme.value_info().unwrap().key,
+            wire_codec::ValueKey::Text("turns")
+        );
+        let transport = report
+            .tree
+            .find_by_path("ice_server.url.parameter[0].transport")
+            .unwrap();
+        assert_eq!(transport.value_info().unwrap().label, "UDP");
+        assert!(
+            transport
+                .desc
+                .semantics
+                .values
+                .unwrap()
+                .lookup_text("dtls")
+                .is_none()
+        );
+
+        let alias = IceMode::inspect_text("ice-lite");
+        assert_eq!(alias.parsed.unwrap(), IceMode::Lite);
+        assert!(
+            alias
+                .tree
+                .find_by_path("value")
+                .unwrap()
+                .value_info()
+                .is_none()
+        );
+        let mode = IceMode::inspect_text("lite");
+        assert_eq!(
+            mode.tree
+                .find_by_path("value")
+                .unwrap()
+                .value_info()
+                .unwrap()
+                .label,
+            "Lite"
+        );
     }
 
     #[test]

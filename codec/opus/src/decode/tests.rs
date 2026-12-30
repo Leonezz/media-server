@@ -20,6 +20,25 @@ fn mono() -> Decoder {
 }
 
 #[test]
+fn short_celt_bands_report_the_signed_unit_coefficients() {
+    // First 2.5 ms of a 440 Hz tone at 48 kHz, encoded by FFmpeg libopus
+    // with -application lowdelay -frame_duration 2.5 -b:a 64k -vbr off.
+    let packet = Bytes::from_static(&[
+        0xe0, 0x73, 0xf6, 0x70, 0x46, 0x04, 0xc8, 0x84, 0xa4, 0x74, 0x6d, 0x82, 0x10, 0x93, 0xea,
+        0xb1, 0x61, 0x9e, 0x3a, 0x81,
+    ]);
+    let report = mono().inspect(packet.clone(), InspectOptions::default());
+    assert_eq!(report.parsed.unwrap(), mono().decode(packet).unwrap());
+    for (band, code, label) in [(0, 1, "Negative"), (1, 0, "Positive")] {
+        let path = format!("raw_bits.spectral_shape[{band}].sign");
+        let node = report.tree.find_by_path(&path).unwrap();
+        assert_eq!(node.desc.key, "codec-opus/celt_symbols@1.sign");
+        assert_eq!(node.value, wire_codec::SyntaxValue::UInt(code));
+        assert_eq!(node.value_info().unwrap().label, label);
+    }
+}
+
+#[test]
 fn missing_and_present_frames_share_one_packet_clock() {
     for (bytes, missing, real) in [
         (&[0xfa, 0, 0xff, 0xfe][..], 0, 1),
@@ -319,11 +338,18 @@ fn decode_trace_nodes_expose_silk_celt_range_and_switch_semantics() {
             .unwrap_or_else(|| panic!("missing {path} in hybrid tree"));
         let sem = node.semantics();
         assert!(sem.field.semantics.summary.is_some(), "{path}");
-        assert_eq!(
-            sem.refs().next().unwrap().citation(),
-            expected_citation,
-            "{path}"
-        );
+        let mut refs = sem.refs();
+        let table = match path {
+            "silk_frame[0].frame_type" => Some("RFC 6716 Table 10"),
+            "silk_frame[0].rate_level" => Some("RFC 6716 Table 46"),
+            "celt_allocation[0].spread" => Some("RFC 6716 Table 59"),
+            _ => None,
+        };
+        if let Some(table) = table {
+            assert_eq!(refs.next().unwrap().citation(), table, "{path}");
+            assert!(node.value_info().is_some(), "{path}");
+        }
+        assert_eq!(refs.next().unwrap().citation(), expected_citation, "{path}");
     }
     assert_eq!(
         hybrid_report
@@ -353,6 +379,23 @@ fn decode_trace_nodes_expose_silk_celt_range_and_switch_semantics() {
     low.extend([0; 20]);
     let switch_report = mono().inspect(Bytes::from(low), InspectOptions::default());
     assert!(switch_report.parsed.is_ok());
+    let position = switch_report
+        .tree
+        .find_by_path("transition[0].redundancy_position")
+        .unwrap();
+    assert_eq!(position.value, wire_codec::SyntaxValue::Bool(false));
+    assert_eq!(position.value_info().unwrap().label, "End");
+    assert_eq!(
+        position
+            .desc
+            .semantics
+            .values
+            .unwrap()
+            .lookup(1)
+            .unwrap()
+            .label,
+        "Beginning"
+    );
     for path in ["transition[0].redundancy_position", "redundant_celt"] {
         let node = switch_report
             .tree

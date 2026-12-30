@@ -146,8 +146,10 @@ impl Default for PublisherPriority {
 #[wire(name = "location", spec = media_standards::MOQT_23, syntax = "8.2")]
 pub struct Location {
     /// Group identifier within the track.
+    #[wire(domain = Identifier)]
     pub group: GroupId,
     /// Object identifier within the group.
+    #[wire(domain = Identifier)]
     pub object: ObjectId,
 }
 
@@ -216,16 +218,19 @@ impl WireEncode for Location {
 )]
 #[wire_transient(
     count,
+    domain = Numeric,
     doc = "Number of fields in the namespace tuple, from zero through 32.",
     constraint = "8.7"
 )]
 #[wire_transient(
     segment_len,
+    domain = Numeric,
     unit = "bytes",
     doc = "Byte length of the following nonempty namespace field. All field values together occupy at most 4,096 bytes."
 )]
 pub struct TrackNamespace(
-    #[wire(name = "segment", doc = "Opaque bytes of one namespace field.")] pub Vec<Bytes>,
+    #[wire(name = "segment", domain = Identifier, doc = "Byte string identifying one namespace component.")]
+    pub Vec<Bytes>,
 );
 
 impl TrackNamespace {
@@ -415,12 +420,13 @@ impl fmt::Display for TrackNamespace {
     spec = media_standards::MOQT_23,
     semantics = "2.4",
 )]
-#[wire_transient(name_len, unit = "bytes", doc = "Byte length of the track name.")]
+#[wire_transient(name_len, domain = Numeric, unit = "bytes", doc = "Byte length of the track name.")]
 pub struct FullTrackName {
     /// Hierarchical track namespace prefix.
-    #[wire(syntax = "8.7")]
+    #[wire(domain = Structure, syntax = "8.7")]
     pub namespace: TrackNamespace,
     /// Nonempty opaque byte sequence identifying a single track within the namespace.
+    #[wire(domain = Identifier)]
     pub name: Bytes,
 }
 

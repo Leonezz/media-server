@@ -296,6 +296,8 @@ pub enum FLVTagType {
 
 [主线语义查询](https://github.com/Leonezz/media-server/blob/50c3f0c744081556e987e36c67d883dd79f29398/wire/src/inspect/semantics.rs)中，`descriptor.resolve(None)` 可浏览静态定义，`node.value_info()` 查询本次完整码值，`node.semantics().sources()` 区分表项、值表、字段和声明结构的出处，`refs()` 用于去重展示。表中没有命中只说明未查到。完整读到但被拒绝的码仍可解释，截断的码不能拼值查表。
 
+文本码表默认精确匹配。协议按 ASCII 大小写不敏感的规则识别记号时，在所属枚举的 `#[inspect(table = …, ascii_case_insensitive, …)]` 或 `value_table!` 中显式声明 `ascii_case_insensitive`。声明和查询共用同一比较规则，编译时拒绝折叠后重复的键。节点保留实际拼写与原始字节范围，`value_info()` 返回登记表中的规范键。区分大小写的记号及未约定匹配规则的扩展保持精确匹配。
+
 `ValueStatus` 表示码表分配状态。`Assigned` 有指定含义，`Unspecified` 表示规范明定的“未指定”，`Reserved` 留作保留用途，`Forbidden` 表示规范明确禁止该取值，`Unassigned` 尚未分配，`Deprecated` 已弃用，`Private` 用于私有约定，`Dynamic` 需要动态绑定。解析器是否接受取决于适用规则，不能仅按状态名推断。例如动态 PT 可先读出编号，只有同一协商代次、同一媒体段的实际绑定才能确定编码。
 
 **用 `Semantics.domain` 指明字段怎样解释。** 复用已有声明能确定的取值类别。遇到下表中的例外，在原字段或产生它的宏上写 `#[wire(domain = ...)]`。这项声明不参与读写、校验或会话选择。
@@ -316,9 +318,22 @@ pub enum FLVTagType {
 | `Contextual` | 含义取决于另一语法元素或配置 | 摘要指明依赖项。在作出实际选择的语法或状态所有者处记录依据。独立查表会错误解释时保留未决 |
 | `Opaque` | 这一层只保留字节或文本供其他语法解释 | `wire_opaque` 自动给出。需要在业务类型里存储的原始内容用 `domain = Opaque`，如 RTP 扩展项的内容 |
 
+判断一次检查是否仍有未解释范围时，使用 `SyntaxTree::coverage_map()`。字段声明的 `SyntaxNode::is_opaque()` 只描述这一层的职责。例如容器读出载荷后，编码层可能把一条或多条记录挂入同一字节域。只有成功的直接子记录在物理坐标上恰好无缝、不重叠地覆盖整个范围，外层才不再计作未解释。子记录内部残留的未知内容仍独立计数。另一字节域的解码附件不能证明原范围已经解释。延迟挂载或折叠后重新取得覆盖结果，行标记、摘要和严格模式使用同一份结果。
+
 没有对应业务枚举的固定码域可在原语法旁用 [`value_table!`](../../wire/src/inspect/semantics.rs) 声明。每一行使用 `Exact(n)`、含端点的 `Range(lo, hi)` 或 `Text("token")`，随后给出分配状态、标签与含义。同一表中的键保持同类、有序且互斥。引用固定版次和条款，仅在来源没有编号时才传 `None`。多个格式共享同一码域时把定义放到共同依赖中。开放登记表只列已核实的赋义，查不到时保留原值。这里的声明不改变接收策略，也不让解释层重新执行协商。
 
-按定义键查看分类时，先核对 `CodeWithoutTable` 和只有表格出处、尚未声明类别的 `TableCitationOnly`。表格也可列出约束或计算步骤。只有引用时需回到原始定义判断它是否适合做码表。`Unclassified` 表示声明不足，既不计作已覆盖，也不自动要求补表。结构分组与本地定义分别列出。审计不按字段名、整数宽度、显示进制或文案猜测含义，也不以绑定数量代替取值完备性测试。
+**取值依赖同一条语法中的其他字段时**，把候选表声明在原字段上。宏生成的 `ContextualField` 必须显式选择后才能交给游标。所有变种共用稳定键、声明者、原始取值和输入位置。静态浏览可枚举 `contextual_values`，只有已选择的 `values` 才用于解释具体输入。
+
+- 一张表有适用条件时用 `#[wire(contextual_values = T)]`，在计算出条件的位置传 `f.code.when(applies)`。例如 HEVC 的 profile 仅在对应 profile space 内可解释。
+- 两个取值域互斥时可声明 `fallback_values = U`。条件为假时选择 U。版本未知、上下文冲突或判别字段尚未读取时，使用 `f.code.unresolved()` 保留原码，禁止按默认版本解释。多张表用 `contextual_values(A, B, C)` 并解构 `f.code.variants()`。例如 AVC 的等级同时取决于 profile 和约束位。
+- 判别字段在后时，用字节、位或文本游标的 `select_fields` 包住能够确定选择的最小语法单元，在读取成功后返回静态字段对。用 `binding()` 或 `binding_when(condition)` 把未决字段关联到已有声明。只处理此次读取中成功记录的字段，保留原码、范围、子树和脱敏状态。普通游标跳过选表。后续无关内容失败时保留已经得到的判别结果。跨记录的协商、配置或引用仍交给相应状态所有者。
+- 原始字节需要继续解析时，紧随读取调用 `inspect_last_bytes`。子树相对最后一个成功读取的字节字段挂载，基址取自实际读取范围。未知正文和有界游标的未读尾段保持 `Opaque`。混合位序的物理定位用 `node_at_bit_in(pos, order)` 明确输入位序。
+
+**新增字段的验收。** 每个有标准来源、独立承载取值的字段都要在声明处给出值域。写出 `values = T` 即得到 `Code`，写出 `quantity = Q` 即得到 `Numeric`，其他类别在原字段声明。结构分组没有独立取值。只有确实没有规范定义的本地字段才能使用 `local`。本地结构里的标准字段同样需要值域。
+
+`WireSchema` 在实际宏展开时检查所有生效的字段。未分类、单独声明 `Code` 却没有值表、仅引用表格条款却没有说明值域都会编译失败。表格也可以描述计算规则，此时应按实际含义选择值域。开放码表允许查不到，动态协商也可以没有静态码表。测试必须分别验证正常取值、未知或保留项，以及截断输入不产生含义。
+
+`cargo test -p wire-macros` 还扫描工作区各包源码，覆盖未开启的模块和附加的 `cfg_attr` 字段。用 `cargo test -p wire-macros list_field_domains -- --ignored --nocapture` 按稳定定义键查看直接声明与条件声明。宏生成的字段要实际编译其所属包和相关特性，例如 `codec-hevc/decode`。审计分别统计直接声明、条件字段和生成字段，按稳定键去重。字段全部分类只说明解释方式明确，取值表的逐项正确性和特定输入的解析覆盖仍需独立验证。
 
 <a name="wire-values"></a>
 
@@ -338,6 +353,10 @@ pub enum FLVTagType {
 
 `#[wire(skip)]` 只控制派生时省略自动描述。检查被跳过的成员、元组项、枚举载荷与宏生成项是否有独立线上含义，有则指明实际语法承载处。主线 `variant_scopes` 只生成变体分组，解析器仍须读取判别项，并把实际选择与载荷相连。空分支也有选择依据，无需虚构载荷。
 
+**结构体保存由其他字段得到的结果时**，在原成员上写 `#[wire(derived, values = T)]` 或 `#[wire(derived, domain = Numeric)]`。成员保持 `Stored`，宏为它生成只能用于 `computed` 的 `ComputedSpec`。例如 [VP9 Profile](../../codec/vp9/src/header.rs) 由低位和高位组合，[AV1 位深](../../codec/av1/src/seq.rs) 来自 Profile 和实际出现的标志位。在业务代码已计算出结果的位置，用 `b.computed(f.profile, || (SyntaxValue::UInt(profile.as_u8().into()), None))` 记录零位结果。构成位保留原路径，条件未满足时不补读，计算失败不产生结果。只用于展示、没有结构体成员的派生值仍用 `#[wire_computed(...)]`。
+
+**同一码值拆成多个位段时**，用原字段句柄打开位作用域。所有组成位都成功读取后，在校验完整码值前调用 `bits.record_scope_uint(field, code)`。例如 [Matroska 元素 ID](../../formats/matroska/src/vint.rs) 包括标记位，[MoQ 流类型](../../formats/moq/src/transport/data_streams.rs) 使用同一次分派取得的完整整数。父节点以 `BitCoding::Group` 保存整体边界和码值，子节点保留各自的物理位。判定有无子节点要看树结构，不能只看 `SyntaxValue::Group`。短读时不提交码值，完整读取后被拒绝的保留码仍可查表。不得为取值再读输入，或把整个码表绑在某个子位段上。
+
 **值的来源说明该结果怎样取得。** 这些是描述生产操作的词汇，允许串联。普通标量由读取操作直接确定为 `Direct`。复杂关系通过领域类型和操作表达，无需逐字段再维护一张分类表。
 
 | 来源 | 判断方法 | 接入例子 |
@@ -353,6 +372,8 @@ pub enum FLVTagType {
 
 **解释阶段**区分 `Raw` 原始编码或拼写、`Canonical` 按适用语法解码或规范化后的值、`Effective` 本次实际采用的值。相同阶段可以共用存储。不同阶段可有不同类型、合法性和来源，不能强制三者同时存在。
 
+- 当另一种字节语法已经读取了公开文本码，且需要后续分派才能决定它属于哪个字段时，用 [`ByteCursor::delegated_text`](../../wire/src/inspect/byte_cursor.rs) 包住这一次读取。传入源结构、从零开始的参数序号、目标字段、读取函数、消费原值的业务逻辑和结果判定。源组只覆盖该参数，类型标志、长度和内容仍由源语法记录。业务成功且选中该角色后，组使用目标字段，只有命中的登记键能成为组值。其余分派、失败与裁剪不产生该绑定。普通游标只执行读取与业务逻辑。被保护的字段不得走这条公开码路径。例如 RTMP 的 `_result` 在收到后续参数前可能属于多种响应，只有选中了 Call 才能把参数 0 关联到 `CallCommandResponse.command_name`。
+- 如果文本对象的判别字段可能晚于公共成员出现，用 [`TextCursor::select_fields`](../../wire/src/inspect/text_cursor.rs) 包住一次对象解析。按解析成功的类型化变体选择同一语法成员的声明句柄对，限定在本次新增的节点内。保留原值、脱敏、顺序、位置和下级结构。普通游标只执行解析，解析失败不切换声明。比如 [MSF 增量操作](../../formats/moq/src/msf/document.rs) 的 `tracks` 可以出现在 `op` 之前，新增轨道、更新属性和删除引用分别归入自己的定义。共享字段对随原始字段声明一起生成。
 - 文本解析用 `scope_str`、`record_str`、`try_map_str` 绑定真实 UTF-8 子切片。若语法先转换文本，用 [`try_map_token(field, source, token, parse)`](../../wire/src/inspect/text_cursor.rs)。`source` 决定原文范围，`token` 同时交给解析函数和成功节点的值表查询。失败节点保留原文和诊断。禁止从转换后的文本搜索第一个同名片段，也不能用展示标签或兼容别名反推标准码。
 - 例如 [DASH 读取器](../../formats/dash/src/parser.rs) 将 `type="st&#97;tic"` 解码为 `static`，范围仍覆盖完整的 `st&#97;tic`。按 [PresentationType 定义](https://github.com/MPEGGroup/DASHSchema/blob/cc941bd4e2e4fb3ea6c7b1c37d3d5edf2ef3fbfe/DASH-MPD.xsd#L147-L155) 和 [xs:string 空白规则](https://www.w3.org/TR/2004/REC-xmlschema-2-20041028/#rf-whiteSpace)，XML 属性处理后不再裁剪 `MPD@type` 的空白。显式写错应定位到该属性，省略时沿用规范缺省值且不产生物理节点。
 - [Enhanced FLV](../../formats/flv/src/tag/enhanced/ex_video/reader.rs) 可以从 `ModEx` 进入 `Multitrack`，再得到实际包类型。每一层都是不同的判别实例。标注具体位段，后一个选择不能覆盖前一个判别码。

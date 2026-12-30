@@ -64,6 +64,20 @@ fn unpack_u4(bytes: &[u8], count: usize) -> (Vec<u16>, Option<u8>) {
 pub trait ByteCursor {
     const TRACING: bool = false;
 
+    /// Read shared members once when their discriminator may arrive last.
+    /// On success, select the declaring fields from the parsed variant. Pairs
+    /// identify the original and selected handles of the same wire member.
+    /// Only this read's nodes are eligible, with their values (including
+    /// redaction), spans, and children intact. Plain cursors skip selection.
+    #[inline]
+    fn select_fields<T, E>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        _select: impl FnOnce(&T) -> &'static [(FieldSpec, FieldSpec)],
+    ) -> Result<T, E> {
+        read(self)
+    }
+
     type Sub: ByteCursor;
     type MsbArray<const N: usize>: BitCursor;
     type LsbArray<const N: usize>: BitCursor;
@@ -293,6 +307,27 @@ pub trait ByteCursor {
         E: fmt::Display,
         F: FnOnce(&mut Self) -> Result<T, E>;
 
+    /// Read one delegated string argument, then let its owner consume it and
+    /// finish dispatch. Only the selected result gives the argument a role.
+    /// The argument index belongs to the source grammar. Its group spans the
+    /// read alone, including the original children, never the later dispatch.
+    /// Only a registered text key may be copied to the group. Use this for
+    /// public tokens, never for fields protected by the source grammar.
+    /// Plain cursors run only `read` and `apply`, each exactly once.
+    #[inline]
+    fn delegated_text<T: AsRef<str>, U, E: fmt::Display>(
+        &mut self,
+        _source: crate::ScopeSpec,
+        _index: u32,
+        _field: FieldSpec,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        apply: impl FnOnce(&mut Self, T) -> Result<U, E>,
+        _selected: impl FnOnce(&U) -> bool,
+    ) -> Result<U, E> {
+        let token = read(self)?;
+        apply(self, token)
+    }
+
     /// Read high-nibble-first packed values, with a trailing padding nibble for odd counts.
     /// Table windows, spans and indices refer to individual four-bit values.
     /// The format checks the low nibble only when it is padding, regardless of the table window.
@@ -485,6 +520,12 @@ pub trait ByteCursor {
     /// observational only. Plain, folded and exhausted cursors never run it.
     #[inline(always)]
     fn mount_subtree_with(&mut self, _base_byte_offset: u32, _build: impl FnOnce() -> SyntaxTree) {}
+
+    /// Interpret the most recently read byte field in its own physical range.
+    /// The builder derives the base from the actual read. Plain and folded
+    /// cursors, omitted output and mismatched handles never run the callback.
+    #[inline(always)]
+    fn inspect_last_bytes(&mut self, _field: FieldSpec, _build: impl FnOnce() -> SyntaxTree) {}
 
     #[inline(always)]
     fn attach_decoded_to_last(&mut self, _label: &'static str, _bytes: Bytes, _tree: SyntaxTree) {}
@@ -1247,6 +1288,54 @@ mod tests {
         assert_eq!(tree.diagnostics.len(), 1);
         assert_eq!(tree.diagnostics[0].node_id, bad.id);
         assert_eq!(tree.diagnostics[0].span, bad.span);
+    }
+
+    #[test]
+    fn split_codes_keep_their_children_and_cannot_label_another_scope() {
+        use crate::{BitCoding, BitHit};
+
+        fn parse(c: &mut impl ByteCursor) -> WireCodecResult<u64> {
+            let f = Packet::F;
+            c.msb_fields::<1, _, _, WireCodecError, _>(f.byte, |b| {
+                b.record_scope_uint(f.byte, 0xff); // No children yet.
+                let hi = b.bits(f.other, 3)?;
+                let lo = b.scope(f.group, |nested| {
+                    let lo = nested.bits(f.byte, 5)?;
+                    nested.record_scope_uint(f.byte, lo); // An ancestor is not the active scope.
+                    Ok::<_, WireCodecError>(lo)
+                })?;
+                let value = (hi << 5) | lo;
+                b.record_scope_uint(f.other, hi); // The same descriptor as a child.
+                b.record_scope_uint(f.byte, value);
+                Ok(value)
+            })
+        }
+
+        let input = Bytes::from_static(&[0xa6, 0x3f]);
+        let mut plain = ByteReader::from_bytes(input.clone());
+        let mut traced = InspectByteReader::new_root(Packet::SCHEMA.root, input);
+        let result = parse(&mut traced);
+        let (report, rest) = traced.finish_prefix(result);
+        assert_eq!(report.parsed.unwrap(), parse(&mut plain).unwrap());
+        assert_eq!(rest, plain.into_inner());
+        let tree = report.tree;
+        assert_eq!(tree.nodes.len(), 5);
+        let code = tree.find_by_path("byte").unwrap();
+        assert_eq!(code.coding, BitCoding::Group);
+        assert_eq!(code.value, SyntaxValue::UInt(0xa6));
+        assert_eq!(code.span.byte_range(), 0..1);
+        assert_eq!(
+            tree.find_by_path("byte.group").unwrap().value,
+            SyntaxValue::Group
+        );
+        for (name, start, raw) in [("byte.other", 0, 5), ("byte.group.byte", 3, 6)] {
+            let part = tree.find_by_path(name).unwrap();
+            assert_eq!(part.value, SyntaxValue::UInt(raw));
+            assert_eq!(
+                tree.node_at_bit(BitPos::new(0, start)),
+                BitHit::Node(part.id)
+            );
+        }
     }
 
     #[test]

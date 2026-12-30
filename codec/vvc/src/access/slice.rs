@@ -15,18 +15,23 @@ use wire_codec::{BitCursor, RbspBitCursor, WireSchema};
 #[wire_scope(long_term, doc = "Long-term reference supplement.")]
 #[wire_transient(
     delta_poc_msb_cycle_present_flag,
+    domain = Flag,
     doc = "A delta POC MSB cycle follows."
 )]
 pub struct VvcReferenceSelection {
     /// Select an SPS reference list instead of coding a local list.
+    #[wire(domain = Flag)]
     pub rpl_sps_flag: Option<bool>,
     /// Explicit SPS list index.
+    #[wire(domain = Numeric)]
     pub rpl_idx: Option<u8>,
     #[wire(skip)]
     pub local: Option<VvcRefPicList>,
     /// POC low bits signalled here for long-term references.
+    #[wire(domain = Numeric)]
     pub poc_lsb_lt: Vec<u16>,
     /// Optional POC MSB cycle distances in long-term entry order.
+    #[wire(domain = Numeric)]
     pub delta_poc_msb_cycle_lt: Vec<Option<u32>>,
     // §7.4.10: resolved once while the previous list and PPS are in scope.
     #[wire(skip)]
@@ -189,18 +194,21 @@ impl VvcReferenceSelection {
 #[wire_scope(entry, doc = "One slice entry point.")]
 #[wire_transient(
     byte_alignment_bit_equal_to_one,
-    doc = "Start of byte alignment.",
+    domain = Fixed,
+    doc = "Fixed one bit marking the start of byte alignment.",
     syntax = "7.3.2.17",
     semantics = "7.4.3.17"
 )]
 #[wire_transient(
     byte_alignment_bit_equal_to_zero,
+    domain = Reserved,
     doc = "Zero alignment padding.",
     syntax = "7.3.2.17",
     semantics = "7.4.3.17"
 )]
 #[wire_transient(
     sh_slice_header_extension_length,
+    quantity = PayloadBytes,
     doc = "Number of reserved header extension bytes."
 )]
 #[wire_scope(extension, doc = "One reserved header extension byte.")]
@@ -208,68 +216,96 @@ pub struct VvcSliceControls {
     #[wire(skip)]
     pub lists: Vec<VvcReferenceSelection>,
     /// Override the default active reference counts.
+    #[wire(domain = Flag)]
     pub sh_num_ref_idx_active_override_flag: Option<bool>,
     /// Explicit active counts minus one per reference list.
+    #[wire(domain = Numeric)]
     pub sh_num_ref_idx_active_minus1: [Option<u8>; 2],
     /// Effective reference counts from Eq. (139), including PPS defaults.
     #[wire(skip)]
     pub(super) active_counts: [u8; 2],
-    /// Swap the CABAC initialization table.
+    /// Exchange the P and B slice CABAC initialization tables when set.
+    #[wire(domain = Flag)]
     pub sh_cabac_init_flag: Option<bool>,
-    /// Select the collocated picture from reference list zero.
+    /// Select the collocated picture from list 0 when set and list 1 when clear.
+    #[wire(domain = Flag)]
     pub sh_collocated_from_l0_flag: Option<bool>,
     /// Active reference index for the collocated picture.
+    #[wire(domain = Numeric)]
     pub sh_collocated_ref_idx: Option<u8>,
     #[wire(skip)]
     pub weights: Option<Box<super::VvcPredictionWeights>>,
     /// Initial slice luma QP delta.
+    #[wire(domain = Numeric)]
     pub sh_qp_delta: Option<i32>,
     /// Slice Cb QP offset.
+    #[wire(domain = Numeric)]
     pub sh_cb_qp_offset: Option<i32>,
     /// Slice Cr QP offset.
+    #[wire(domain = Numeric)]
     pub sh_cr_qp_offset: Option<i32>,
     /// Slice joint CbCr QP offset.
+    #[wire(domain = Numeric)]
     pub sh_joint_cbcr_qp_offset: Option<i32>,
     /// Allow CU-level selection from the chroma QP offset list.
+    #[wire(domain = Flag)]
     pub sh_cu_chroma_qp_offset_enabled_flag: Option<bool>,
     /// Use luma SAO.
+    #[wire(domain = Flag)]
     pub sh_sao_luma_used_flag: Option<bool>,
     /// Use chroma SAO.
+    #[wire(domain = Flag)]
     pub sh_sao_chroma_used_flag: Option<bool>,
-    /// Override deblocking parameters in this slice.
+    /// Deblocking parameters may be present in this slice header when set and are absent when clear.
+    #[wire(domain = Flag)]
     pub sh_deblocking_params_present_flag: Option<bool>,
     /// Logical suffix at the inferred enable flag (§7.4.8).
     #[wire(skip)]
     pub(crate) dbf_suffix_bits: Option<std::num::NonZeroU32>,
     /// Disable deblocking for this slice.
+    #[wire(domain = Flag)]
     pub sh_deblocking_filter_disabled_flag: Option<bool>,
     /// Luma beta offset divided by two.
+    #[wire(domain = Numeric)]
     pub sh_luma_beta_offset_div2: Option<i32>,
     /// Luma tc offset divided by two.
+    #[wire(domain = Numeric)]
     pub sh_luma_tc_offset_div2: Option<i32>,
     /// Cb beta offset divided by two.
+    #[wire(domain = Numeric)]
     pub sh_cb_beta_offset_div2: Option<i32>,
     /// Cb tc offset divided by two.
+    #[wire(domain = Numeric)]
     pub sh_cb_tc_offset_div2: Option<i32>,
     /// Cr beta offset divided by two.
+    #[wire(domain = Numeric)]
     pub sh_cr_beta_offset_div2: Option<i32>,
     /// Cr tc offset divided by two.
+    #[wire(domain = Numeric)]
     pub sh_cr_tc_offset_div2: Option<i32>,
     /// Reserved extension bytes when the PPS enables this syntax.
+    #[wire(domain = Reserved)]
     pub sh_slice_header_extension_data_byte: Option<Vec<u8>>,
     /// Use dependent quantization.
+    #[wire(domain = Flag)]
     pub sh_dep_quant_used_flag: Option<bool>,
     /// Hide coefficient sign data.
+    #[wire(domain = Flag)]
     pub sh_sign_data_hiding_used_flag: Option<bool>,
     /// Disable transform skip residual coding.
+    #[wire(domain = Flag)]
     pub sh_ts_residual_coding_disabled_flag: Option<bool>,
     /// Rice parameter for transform skip coding minus one.
+    #[wire(domain = Numeric)]
     pub sh_ts_residual_coding_rice_idx_minus1: Option<u8>,
     /// Reverse the last significant coefficient coding order.
+    #[wire(domain = Flag)]
     pub sh_reverse_last_sig_coeff_flag: Option<bool>,
     /// Entry point offset bit length minus one.
+    #[wire(domain = Numeric)]
     pub sh_entry_offset_len_minus1: Option<u8>,
-    /// Coded subset byte lengths minus one.
+    /// Coded subset byte length minus one, including emulation prevention bytes.
+    #[wire(domain = Numeric)]
     pub sh_entry_point_offset_minus1: Vec<u32>,
 }
 

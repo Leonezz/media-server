@@ -422,20 +422,15 @@ mod tests {
     }
 
     #[test]
-    fn caller_rejects_missing_kmrsp_when_encryption_configured() {
+    fn caller_distinguishes_kmrsp_failure_states_and_missing_response() {
+        use srt_formats::{HsExtension, KmErrorCode, KmPayload};
+
         let t0 = Instant::now();
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        let pass = Passphrase::try_new("super-secret-pass").unwrap();
         let mut caller_cfg = SrtSessionConfig::caller(101, ip, ip);
-        caller_cfg.passphrase = Some(pass);
-        let mut caller = SrtSessionEngine::new(caller_cfg, SeqNumber::new(10).unwrap(), t0);
+        caller_cfg.passphrase = Some(Passphrase::try_new("super-secret-pass").unwrap());
 
-        let _ = caller.start(t0).unwrap();
-        let ind_rsp = SrtSessionEngine::build_induction_response(ip, 202, 0x1111, 101, 10, 0);
-        let _ = caller.on_packet(ind_rsp, t0).unwrap();
-
-        // Rogue listener omits KMRSP completely.
-        let rogue_concl = SrtPacket::Control(srt_formats::SrtControlPacket {
+        let conclusion = srt_formats::SrtControlPacket {
             header: srt_formats::ControlPacketHeader {
                 control_type: srt_formats::ControlType::Handshake,
                 subtype: 0,
@@ -463,13 +458,44 @@ mod tests {
                     },
                 )],
             })),
-        });
-        assert!(matches!(
-            caller.on_packet(rogue_concl, t0),
-            Err(SrtProtoError::Unsecure)
-        ));
-        assert_eq!(caller.state(), SrtState::Closed);
-        assert!(!caller.is_encrypted());
+        };
+        for status in [
+            None,
+            Some(KmErrorCode::Unsecured),
+            Some(KmErrorCode::NoSecret),
+            Some(KmErrorCode::BadSecret),
+            Some(KmErrorCode::BadCryptoMode),
+            Some(KmErrorCode::Unknown(99)),
+        ] {
+            let mut caller =
+                SrtSessionEngine::new(caller_cfg.clone(), SeqNumber::new(10).unwrap(), t0);
+            caller.start(t0).unwrap();
+            let induction = SrtSessionEngine::build_induction_response(ip, 202, 0x1111, 101, 10, 0);
+            caller.on_packet(induction, t0).unwrap();
+            let mut response = conclusion.clone();
+            if let Some(code) = status {
+                let SrtControlCif::Handshake(hs) = &mut response.cif else {
+                    unreachable!()
+                };
+                hs.extension_field |= srt_formats::hs_ext_flags::KMREQ;
+                hs.extensions
+                    .push(HsExtension::KmRsp(KmPayload::Error(code)));
+            }
+            let error = caller
+                .on_packet(SrtPacket::Control(response), t0)
+                .unwrap_err();
+            match status {
+                None | Some(KmErrorCode::Unsecured | KmErrorCode::NoSecret) => {
+                    assert!(matches!(error, SrtProtoError::Unsecure));
+                }
+                Some(KmErrorCode::BadSecret) => assert!(matches!(error, SrtProtoError::BadSecret)),
+                Some(KmErrorCode::BadCryptoMode | KmErrorCode::Unknown(_)) => {
+                    assert!(matches!(error, SrtProtoError::Crypto(_)));
+                }
+            }
+            assert_eq!(caller.state(), SrtState::Closed);
+            assert!(!caller.is_encrypted());
+        }
     }
 
     #[test]
@@ -784,6 +810,37 @@ mod tests {
             .unwrap();
         caller.on_packet(rsp, t0).unwrap();
         (caller, listener)
+    }
+
+    #[test]
+    fn refresh_without_a_secret_replies_with_libsrt_nosecret() {
+        use wire_codec::{WireDecode, WireEncode};
+
+        let now = Instant::now();
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (_, mut receiver) = connect_pair(
+            SrtSessionConfig::caller(10, ip, ip),
+            SrtSessionConfig::listener(20, ip, ip),
+            1,
+            now,
+        );
+        // A full KMREQ envelope. No material needs to be processed on this path.
+        let mut request = [0; 16 + 56];
+        request[0..4].copy_from_slice(&[0xff, 0xff, 0, 3]);
+        request[15] = 20;
+        request[16..32].copy_from_slice(&[0x12, 0x20, 0x29, 1, 0, 0, 0, 0, 2, 0, 2, 0, 0, 0, 4, 4]);
+        let packet = SrtPacket::decode_exact(&request[..]).unwrap();
+        let actions = receiver.on_packet(packet, now).unwrap();
+        let [SrtAction::SendPacket(reply)] = actions.as_slice() else {
+            panic!("expected KMRSP")
+        };
+        let bytes = reply.encode_to_bytes().unwrap();
+        assert_eq!(
+            bytes.as_ref(),
+            &[
+                0xff, 0xff, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 3, 0, 0, 0
+            ]
+        );
     }
 
     #[test]
@@ -1289,11 +1346,10 @@ mod tests {
                 srt_formats::KmErrorCode::BadSecret,
             )),
         });
-        assert!(
-            caller
-                .on_packet(err_rsp, t0 + Duration::from_millis(305))
-                .is_err()
-        );
+        assert!(matches!(
+            caller.on_packet(err_rsp, t0 + Duration::from_millis(305)),
+            Err(SrtProtoError::BadSecret)
+        ));
         let pkt_still_odd = caller
             .send_payload(
                 Bytes::from_static(b"stay-odd"),

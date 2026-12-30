@@ -89,6 +89,10 @@ pub struct HttpFmp4DemuxEngine {
 }
 
 impl HttpFmp4DemuxEngine {
+    pub(crate) fn sequencer_mut(&mut self) -> &mut TapSequencer {
+        &mut self.sequencer
+    }
+
     pub fn new(config: Fmp4StreamDemuxConfig) -> Self {
         Self::from_backend(DemuxBackend::Fmp4(Box::new(
             Fmp4StreamDemuxEngine::new_http(config),
@@ -447,6 +451,9 @@ impl HttpFmp4DemuxEngine {
         tap: &mut T,
         out: &mut Vec<SequencedMediaFrame>,
     ) -> HttpFmp4ClientResult<()> {
+        if self.bytes_received() == 0 {
+            self.sequencer.bind(tap);
+        }
         let mut seq = std::mem::take(&mut self.sequencer);
         let res = self.push_bytes_with_sequencer(chunk, now, &mut seq, None, tap, out);
         self.sequencer = seq;
@@ -1372,6 +1379,27 @@ mod tests {
         let info = engine.file_info().unwrap();
         assert_eq!(info.audio_codec, Some(codec));
         assert_eq!((info.sample_rate, info.channels), (Some(48_000), Some(2)));
+    }
+
+    #[test]
+    fn independent_demuxers_share_the_recorders_ids() {
+        let mut tap = client_utils::tap::MemoryTap::new();
+        let ftyp = b"\0\0\0\x10ftypisom\0\0\0\0";
+        for _ in 0..2 {
+            let mut engine = HttpFmp4DemuxEngine::new(Fmp4StreamDemuxConfig::default());
+            engine
+                .push_bytes(ftyp, Instant::now(), &mut tap, &mut Vec::new())
+                .unwrap();
+        }
+        let units = tap
+            .snapshot()
+            .into_iter()
+            .filter_map(|(_, e)| match e {
+                TapEvent::TransportUnit { id, .. } => Some(id.0),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(units, [0, 1]);
     }
 
     #[test]

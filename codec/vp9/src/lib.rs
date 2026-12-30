@@ -473,6 +473,35 @@ mod tests {
         };
         let raw2 = kf2.encode_prefix_with_tail(&[0x55]).unwrap();
         assert_eq!(Vp9FrameHeader::inspect(&raw2).unwrap(), kf2);
+        let trace = <Vp9FrameHeader as wire_codec::WireInspect>::inspect_slice(&raw2);
+        let profile = trace.tree.find_by_path("header_bits.profile").unwrap();
+        assert_eq!(profile.role(), wire_codec::FieldRole::Stored);
+        assert_eq!(profile.coding, wire_codec::BitCoding::Computed);
+        assert_eq!(profile.span.wire_bits(), 0);
+        assert_eq!(
+            profile.value_info().unwrap().key,
+            wire_codec::ValueKey::Exact(2)
+        );
+        for (part, bit) in [("profile_low_bit", 2), ("profile_high_bit", 3)] {
+            let child = trace
+                .tree
+                .find_by_path(&format!("header_bits.{part}"))
+                .unwrap();
+            let start = wire_codec::BitPos::new(0, bit);
+            assert_eq!(child.span.start, start);
+            assert_eq!(
+                trace.tree.node_at_bit(start),
+                wire_codec::BitHit::Node(child.id)
+            );
+        }
+        let selector = trace
+            .tree
+            .find_by_path("header_bits.color_config.ten_or_twelve_bit")
+            .unwrap();
+        assert_eq!(selector.value_info().unwrap().label, "10-bit");
+        let depths = selector.desc.semantics.values.unwrap();
+        assert_eq!(depths.lookup(1).unwrap().label, "12-bit");
+        assert!(depths.lookup(10).is_none());
 
         // Profile 0 + sRGB must be rejected per §6.2.2
         let invalid_srgb = Vp9FrameHeader {
@@ -646,6 +675,7 @@ mod tests {
         );
         let tail = tree.find_by_path("coded_frame.frame_data").unwrap();
         assert_eq!(tail.span.byte_range(), 3..4);
+        assert!(tail.is_opaque());
     }
 
     #[test]
@@ -819,6 +849,20 @@ mod tests {
         assert_eq!(field.value, SyntaxValue::UInt(4));
         assert_eq!(field.span.start, BitPos::new(1, 3));
         assert_eq!(
+            field.desc.semantics.domain,
+            Some(wire_codec::ValueDomain::Bitmask)
+        );
+        let reset = report
+            .tree
+            .find_by_path("header_bits.reset_frame_context")
+            .unwrap();
+        assert_eq!(reset.value_info().unwrap().label, "No reset");
+        let contexts = reset.desc.semantics.values.unwrap();
+        assert_eq!(contexts.lookup(1), reset.value_info());
+        assert_eq!(contexts.lookup(2).unwrap().label, "Reset selected");
+        assert_eq!(contexts.lookup(3).unwrap().label, "Reset all");
+        assert!(contexts.lookup(4).is_none());
+        assert_eq!(
             report.tree.node_at_bit(field.span.start),
             BitHit::Node(field.id)
         );
@@ -828,6 +872,20 @@ mod tests {
             0xc9, 0xf3, 0x0b, 0xa1, 2, 0xc9,
         ]));
         assert_eq!(index.parsed.unwrap().frame_sizes(), &[3059, 673]);
+        let leading = index.tree.find_by_path("superframe_header").unwrap();
+        let trailing = index.tree.find_by_path("superframe_footer").unwrap();
+        let markers = leading.desc.semantics.values.unwrap();
+        assert_eq!(markers.entries().len(), 32);
+        assert_eq!(leading.value_info().unwrap().label, "2 × 2-byte sizes");
+        assert_eq!(trailing.value_info(), leading.value_info());
+        assert!(markers.lookup(0xbf).is_none());
+        assert_eq!(markers.lookup(0xc0).unwrap().label, "1 × 1-byte sizes");
+        assert_eq!(markers.lookup(0xdf).unwrap().label, "8 × 4-byte sizes");
+        assert!(markers.lookup(0xe0).is_none());
+        let short = Vp9SuperframeIndex::inspect_slice(&[0xc0, 5]);
+        let footer = short.tree.find_by_path("superframe_footer").unwrap();
+        assert_eq!(footer.status, wire_codec::NodeStatus::Truncated);
+        assert!(footer.value_info().is_none());
         assert_eq!(
             index
                 .tree

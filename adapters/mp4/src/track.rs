@@ -10,7 +10,7 @@ use codec_aac::mpeg4_configuration::audio_specific_config::{
     sampling_frequency_index::SamplingFrequency,
 };
 use codec_ac3::{Ac3Config, Eac3Config, Eac3Packet};
-use codec_av1::av1c::Av1CodecConfigurationRecord;
+use codec_av1::av1c::{Av1CodecConfigurationRecord, Av01CodecStringParams};
 use codec_av2::assembly::{Av2Output, Av2TemporalUnit};
 use codec_common::{
     audio::{AudioCodecCommon, AudioConfig, AudioFormat, AudioPresentation},
@@ -26,12 +26,15 @@ use mp4_formats::{
     av2_codec::Av2CodecString,
     boxes::{
         AudioSampleEntryHeader, Av2CodecConfiguration, Av2PixelInformationBox, AvcSampleEntryKind,
-        HandlerType, HevcSampleEntryKind, SampleEntry, VisualSampleEntryHeader,
+        ColourType, HandlerType, HevcSampleEntryKind, SampleEntry, VisualSampleEntryHeader,
         VisualSampleExtensions,
     },
     descriptors::{EsdsBox, ObjectTypeIndication, StreamType},
 };
-use wire_codec::{WireDecode, WireEncode};
+use wire_codec::{
+    WireDecode, WireEncode,
+    cicp::{CicpColorPrimaries, CicpMatrixCoefficients, CicpTransferCharacteristics},
+};
 
 use crate::errors::{Mp4AdapterError, Mp4AdapterResult};
 
@@ -985,13 +988,30 @@ pub fn rfc6381_codec_string(entry: &SampleEntry) -> Option<String> {
             let declared = Av2CodecString::from_configuration(config)?;
             declared.has_defined_limits().then(|| declared.to_string())
         }
-        SampleEntry::Av1 { av1c, .. } => {
-            let record = Av1CodecConfigurationRecord::decode_checked(av1c.clone()).ok()?;
-            let profile = record.seq_profile.as_u8();
-            let level = record.seq_level_idx_0.get();
-            let tier = record.seq_tier_0.as_char();
-            let bit_depth = record.bit_depth.as_u8();
-            Some(format!("av01.{profile}.{level:02}{tier}.{bit_depth:02}"))
+        SampleEntry::Av1 {
+            av1c, visual_ext, ..
+        } => {
+            let record = Av1CodecConfigurationRecord::decode_exact(av1c.clone()).ok()?;
+            // AV1-ISOBMFF §5 gives only nclx precedence over the sequence header.
+            let params = match visual_ext.colr.as_ref().map(|colr| &colr.colour_type) {
+                Some(ColourType::Nclx {
+                    colour_primaries,
+                    transfer_characteristics,
+                    matrix_coefficients,
+                    full_range_flag,
+                }) => Av01CodecStringParams::from_record_with_color(
+                    &record,
+                    CicpColorPrimaries::from_u8_opt(u8::try_from(*colour_primaries).ok()?)?,
+                    CicpTransferCharacteristics::from_u8_opt(
+                        u8::try_from(*transfer_characteristics).ok()?,
+                    )?,
+                    CicpMatrixCoefficients::from_u8_opt(u8::try_from(*matrix_coefficients).ok()?)?,
+                    *full_range_flag,
+                ),
+                _ => Av01CodecStringParams::try_from(&record),
+            }
+            .ok()?;
+            Some(format!("av01.{params}"))
         }
         SampleEntry::Vp9 { vpcc, .. } | SampleEntry::Vp8 { vpcc, .. } => {
             let (prefix, codec) = match entry {

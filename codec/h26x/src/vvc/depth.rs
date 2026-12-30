@@ -61,13 +61,16 @@ pub enum VvcDepthExponent {
 #[wire(name = "depth_rep_info_element", spec = media_standards::H274_V4, syntax = "8.22.1.1", semantics = "8.22.2.1")]
 pub struct VvcDepthElement {
     /// True for a negative depth or disparity.
+    #[wire(domain = Flag)]
     pub da_sign_flag: bool,
     /// Biased binary exponent, with a separate rule for zero.
     #[wire(values = VvcDepthExponent)]
     pub da_exponent: VvcDepthExponent,
     /// Mantissa width in bits minus one.
+    #[wire(domain = Numeric)]
     pub da_mantissa_len_minus1: u8,
     /// Exact mantissa, including leading zeros implied by its width.
+    #[wire(domain = Numeric)]
     pub da_mantissa: u32,
 }
 
@@ -131,12 +134,13 @@ impl VvcDepthParameter {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name = "depth_representation_info", spec = media_standards::H274_V4, syntax = "8.22.1", semantics = "8.22.2")]
-#[wire_transient(z_near_flag, doc = "Nearest depth is signalled.")]
-#[wire_transient(z_far_flag, doc = "Farthest depth is signalled.")]
-#[wire_transient(d_min_flag, doc = "Minimum disparity is signalled.")]
-#[wire_transient(d_max_flag, doc = "Maximum disparity is signalled.")]
+#[wire_transient(z_near_flag, domain = Flag, doc = "Nearest depth is signalled.")]
+#[wire_transient(z_far_flag, domain = Flag, doc = "Farthest depth is signalled.")]
+#[wire_transient(d_min_flag, domain = Flag, doc = "Minimum disparity is signalled.")]
+#[wire_transient(d_max_flag, domain = Flag, doc = "Maximum disparity is signalled.")]
 #[wire_transient(
     depth_nonlinear_representation_num_minus1,
+    domain = Numeric,
     doc = "Interior point count minus one."
 )]
 #[wire_scope(point, doc = "One interior point of the nonlinear disparity mapping.")]
@@ -145,16 +149,22 @@ pub struct VvcDepthRepresentationInfo {
     #[wire(values = VvcDepthRepresentationType)]
     pub depth_representation_type: VvcDepthRepresentationType,
     /// View identifier for disparities, independent of the SDI layer index.
+    #[wire(domain = Identifier)]
     pub disparity_ref_view_id: Option<u16>,
     /// Nearest depth, in the same unspecified units as z_far.
+    #[wire(domain = Structure)]
     pub z_near: VvcDepthParameter,
     /// Farthest depth, in the same unspecified units as z_near.
+    #[wire(domain = Structure)]
     pub z_far: VvcDepthParameter,
     /// Minimum disparity in primary-picture luma sample widths.
+    #[wire(domain = Structure)]
     pub d_min: VvcDepthParameter,
     /// Maximum disparity in primary-picture luma sample widths.
+    #[wire(domain = Structure)]
     pub d_max: VvcDepthParameter,
     /// Transmitted deviations in order, beginning at syntax index one.
+    #[wire(domain = Numeric)]
     pub depth_nonlinear_representation_model: Box<[u16]>,
 }
 

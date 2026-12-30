@@ -6,8 +6,8 @@ use sdp_formats::{
     session::Sdp,
 };
 use wire_codec::{
-    ByteReader, ByteWriter, StructSchema, TextCursor, TextInspect, TextInspectWith, WireDecode,
-    WireEncode, WireFrame,
+    ByteReader, ByteWriter, FieldSpec, StructSchema, TextCursor, TextInspect, TextInspectWith,
+    WireDecode, WireEncode, WireFrame,
 };
 
 use crate::{
@@ -119,26 +119,42 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
             .ok_or(RtspMessageError::InvalidRtspMessageFormat(
                 "rtsp request is not complete",
             ))?;
-        let (method, uri, original_target, version) =
-            c.scope_str(f.request_line, first_line, |rc| {
-                let Some((method_tok, rest)) = rc.remaining_str().split_once(SPACE_STR) else {
-                    return Err(RtspMessageError::InvalidRtspMessageFormat(
-                        "invalid request line",
-                    ));
-                };
-                let method =
-                    rc.parse_from_str::<RtspMethod, _, _>(f.method, method_tok, |err| err)?;
-                let parts: Vec<&'a str> = rest.trim().split(SPACE_STR).collect();
-                if parts.len() != 2 {
-                    return Err(RtspMessageError::InvalidRtspMessageFormat(
-                        "invalid request line",
-                    ));
-                }
-                let uri = rc.try_map_str(f.uri, parts[0], |u| RtspTarget::parse(method, u))?;
-                let version = rc.parse_from_str::<RtspVersion, _, _>(f.version, parts[1], |e| e)?;
-                let original_target = original_target(parts[0], &uri)?;
-                Ok((method, uri, original_target, version))
-            })?;
+        // The method precedes the version. Resolve it only after this entire
+        // request line has been parsed successfully.
+        const V1: &[(FieldSpec, FieldSpec)] = &[RtspRequest::F.method.binding_when(false)];
+        const V2: &[(FieldSpec, FieldSpec)] = &[RtspRequest::F.method.binding()];
+        let (method, uri, original_target, version) = c.select_fields(
+            |c| {
+                c.scope_str(f.request_line, first_line, |rc| {
+                    let Some((method_tok, rest)) = rc.remaining_str().split_once(SPACE_STR) else {
+                        return Err(RtspMessageError::InvalidRtspMessageFormat(
+                            "invalid request line",
+                        ));
+                    };
+                    let method = rc.parse_from_str::<RtspMethod, _, _>(
+                        f.method.unresolved(),
+                        method_tok,
+                        |err| err,
+                    )?;
+                    let parts: Vec<&'a str> = rest.trim().split(SPACE_STR).collect();
+                    if parts.len() != 2 {
+                        return Err(RtspMessageError::InvalidRtspMessageFormat(
+                            "invalid request line",
+                        ));
+                    }
+                    let uri = rc.try_map_str(f.uri, parts[0], |u| RtspTarget::parse(method, u))?;
+                    let version =
+                        rc.parse_from_str::<RtspVersion, _, _>(f.version, parts[1], |e| e)?;
+                    let original_target = original_target(parts[0], &uri)?;
+                    Ok((method, uri, original_target, version))
+                })
+            },
+            |(_, _, _, version)| match version {
+                RtspVersion::V1 => V1,
+                RtspVersion::V2 => V2,
+                RtspVersion::Other(_) => &[],
+            },
+        )?;
 
         let mut entries = Vec::new();
         let mut hdr_idx = 0u32;
@@ -161,7 +177,7 @@ impl TextInspectWith<&dyn SdpExtensionInspector> for RtspRequest {
                 };
                 let key = ec.parse_from_str::<RtspHeader, _, _>(f.header_name, raw_key, |e| e)?;
                 let val_trimmed = raw_value.trim();
-                let _ = ec.record_str(f.header_value, val_trimmed);
+                key.inspect_value(ec, f.header_value, val_trimmed, &version);
                 Ok::<_, RtspMessageError>((key, val_trimmed.to_owned()))
             })?;
             entries.push(pair);

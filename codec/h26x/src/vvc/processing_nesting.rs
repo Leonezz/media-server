@@ -10,14 +10,17 @@ use crate::{Sei, SeiData, SeiMessage, SeiPayload, SeiReader, extended_value};
 #[wire(name="processing_order_nesting",spec=media_standards::H274_V4,syntax="8.30.2.1",semantics="8.30.2.2")]
 #[wire_transient(
     pon_num_po_ids_minus1,
+    domain = Numeric,
     doc = "Number of target chain identifiers minus one."
 )]
-#[wire_transient(pon_num_seis_minus1, doc = "Number of PON-nested messages minus one.")]
+#[wire_transient(pon_num_seis_minus1, domain = Numeric, doc = "Number of PON-nested messages minus one.")]
 #[wire_scope(targets, doc = "Target chain identifiers in bitstream order.")]
 pub struct VvcProcessingOrderNesting {
     /// Target IDs in the containing CLVS. Not every chain has to be present.
+    #[wire(domain = Identifier)]
     pub pon_target_po_id: Box<[u8]>,
     /// Each child starts with its own processing order.
+    #[wire(domain = Structure)]
     pub entries: Box<[VvcProcessingChild]>,
 }
 
@@ -25,9 +28,10 @@ pub struct VvcProcessingOrderNesting {
 #[wire(name="pon_entry",spec=media_standards::H274_V4,syntax="8.30.2.1",semantics="8.30.2.2")]
 pub struct VvcProcessingChild {
     /// Stage within each associated processing chain.
+    #[wire(domain = Numeric)]
     pub pon_processing_order: u8,
     /// One sei_message() with a bounded payload in the same RBSP.
-    #[wire(rename = "sei_pon_nested_message")]
+    #[wire(domain = Structure, rename = "sei_pon_nested_message")]
     pub message: VvcProcessingMessage,
 }
 

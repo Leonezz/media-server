@@ -82,38 +82,47 @@ impl VvcNeuralTensorOrder {
 
 #[derive(Clone, Debug, PartialEq, Eq, WireSchema)]
 #[wire(name="tensor",spec=media_standards::H274_V4,syntax="8.28.1.1",semantics="8.28.1.2")]
-#[wire_transient(nnpfc_alignment_zero_bit_c, doc = "Byte alignment before the prompt.")]
+#[wire_transient(nnpfc_alignment_zero_bit_c, domain = Reserved, doc = "Byte alignment before the prompt.")]
 #[wire_scope(prompt_alignment, doc = "Zero alignment bits.")]
 #[wire_transient(
     nnpfc_separate_colour_description_present_flag,
+    domain = Flag,
     doc = "Separate colour information follows."
 )]
 pub struct VvcNeuralTensor {
     /// Store component channels in the last tensor dimension.
+    #[wire(domain = Flag)]
     pub nnpfc_component_last_flag: bool,
     /// Numeric representation of input samples.
     #[wire(values=VvcNeuralTensorFormat)]
     pub nnpfc_inp_format_idc: VvcNeuralTensorFormat,
     /// Auxiliary inputs. Bits 0, 1 and 2 request strength, prompt and seed.
+    #[wire(domain = Bitmask)]
     pub nnpfc_auxiliary_inp_idc: u8,
     /// Request the prompt from the bitstream.
+    #[wire(domain = Flag)]
     pub nnpfc_inband_prompt_flag: Option<bool>,
     /// A null prompt requires a prompt update at activation.
+    #[wire(domain = Text)]
     pub nnpfc_prompt: Option<VvcNeuralText>,
     // Starting byte of the actual st(v), relative to the containing payload.
     // Comparison still needs this range if optional text details were omitted.
     #[wire(skip)]
     pub(super) prompt_byte: Option<u32>,
     /// Request the seed from the bitstream.
+    #[wire(domain = Flag)]
     pub nnpfc_inband_seed_flag: Option<bool>,
     /// Seed before any per-activation replacement.
+    #[wire(domain = Numeric)]
     pub nnpfc_seed: Option<u16>,
     /// Input channel layout.
     #[wire(values=VvcNeuralTensorOrder)]
     pub nnpfc_inp_order_idc: VvcNeuralTensorOrder,
     /// Integer input luma precision minus eight.
+    #[wire(domain = Numeric)]
     pub nnpfc_inp_tensor_luma_bitdepth_minus8: Option<u8>,
     /// Integer input chroma precision minus eight.
+    #[wire(domain = Numeric)]
     pub nnpfc_inp_tensor_chroma_bitdepth_minus8: Option<u8>,
     /// Numeric representation of output samples.
     #[wire(values=VvcNeuralTensorFormat)]
@@ -122,14 +131,19 @@ pub struct VvcNeuralTensor {
     #[wire(values=VvcNeuralTensorOrder)]
     pub nnpfc_out_order_idc: VvcNeuralTensorOrder,
     /// Integer output luma precision minus eight.
+    #[wire(domain = Numeric)]
     pub nnpfc_out_tensor_luma_bitdepth_minus8: Option<u8>,
     /// Integer output chroma precision minus eight.
+    #[wire(domain = Numeric)]
     pub nnpfc_out_tensor_chroma_bitdepth_minus8: Option<u8>,
     /// Colour description of the output, not the VCL picture.
+    #[wire(domain = Structure)]
     pub colour: Option<VvcNeuralColour>,
     /// Explicit only for non-luma output.
+    #[wire(domain = Flag)]
     pub nnpfc_chroma_loc_info_present_flag: Option<bool>,
     /// Chroma sample location in the generated picture.
+    #[wire(values = crate::vui::H274ChromaSampleLocType)]
     pub nnpfc_chroma_sample_loc_type_frame: Option<u8>,
 }
 
@@ -290,6 +304,7 @@ pub struct VvcNeuralColour {
     )]
     pub nnpfc_matrix_coeffs: Option<CicpMatrixCoefficientsV4>,
     /// Range for integer tensor output.
+    #[wire(domain = Flag)]
     pub nnpfc_full_range_flag: Option<bool>,
 }
 

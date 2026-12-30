@@ -6,11 +6,17 @@ use rtp_formats::{
     codec::{
         flexfec::FlexFecFmtp, red::RedFmtp, rtx::RtxFmtp, telephone_event::TelephoneEventFmtp,
     },
-    payload_types::{RtpAudioCodec, RtpVideoCodec},
+    payload_types::{
+        RtpAudioCodec, RtpVideoCodec,
+        rtp_payload_type::{G722_AUDIO, PCMA_AUDIO, PCMU_AUDIO},
+    },
 };
-use sdp_formats::session::{RtpPayload, SDPMediaDescription, SDPMediaType};
+use sdp_formats::session::{
+    RtpMapSource, RtpPayload, RtpPayloadSource, SDPMediaDescription, SDPMediaType,
+};
 use yams_diagnostics::{Diagnostic, ResultExt, frame};
 
+use super::{NegotiatedRtx, RemoteRtxSource};
 use crate::errors::{WebRtcProtoError, WebRtcProtoResult};
 
 pub(super) const VIDEO_CODECS: [RtpVideoCodec; 5] = [
@@ -123,7 +129,18 @@ pub(super) fn rtp_payloads(
     Ok(payloads)
 }
 
-fn video_candidate(candidate: &RtpPayload<'_>) -> Option<(u8, RtpVideoCodec, Option<String>)> {
+/// Keep the provenance beside the candidate throughout ranking. The SDP
+/// parameters may be normalized (notably AAC) before they reach a receiver.
+pub(super) struct MatchedCodec<C> {
+    pub pt: u8,
+    pub codec: C,
+    pub clock_rate: u32,
+    pub channels: Option<u8>,
+    pub fmtp: Option<String>,
+    pub source: RtpPayloadSource,
+}
+
+fn video_candidate(candidate: &RtpPayload<'_>) -> Option<MatchedCodec<RtpVideoCodec>> {
     let map = candidate.map;
     let codec = map.encoding_name.parse::<RtpVideoCodec>().ok()?;
     if !VIDEO_CODECS.contains(&codec)
@@ -146,12 +163,19 @@ fn video_candidate(candidate: &RtpPayload<'_>) -> Option<(u8, RtpVideoCodec, Opt
             return None;
         }
     }
-    Some((map.payload_type, codec, params))
+    Some(MatchedCodec {
+        pt: map.payload_type,
+        codec,
+        clock_rate: codec.clock_rate(),
+        channels: None,
+        fmtp: params,
+        source: candidate.source,
+    })
 }
 
 pub(super) fn match_first_video_in_media(
     payloads: &[RtpPayload<'_>],
-) -> Option<(u8, RtpVideoCodec, Option<String>)> {
+) -> Option<MatchedCodec<RtpVideoCodec>> {
     payloads.iter().find_map(video_candidate)
 }
 
@@ -160,13 +184,13 @@ pub(super) fn match_first_video_in_media(
 pub(super) fn match_video_codec(
     payloads: &[RtpPayload<'_>],
     preferred: Option<VideoCodecCommon>,
-) -> Option<(u8, RtpVideoCodec, Option<String>)> {
+) -> Option<MatchedCodec<RtpVideoCodec>> {
     let preferred = preferred.map(webrtc_video_codec).transpose().ok()?;
     payloads
         .iter()
         .filter_map(video_candidate)
-        .filter(|(_, codec, _)| preferred.is_none_or(|wanted| wanted == *codec))
-        .min_by_key(|(_, codec, fmtp)| {
+        .filter(|candidate| preferred.is_none_or(|wanted| wanted == candidate.codec))
+        .min_by_key(|MatchedCodec { codec, fmtp, .. }| {
             let fmtp = fmtp.as_deref().unwrap_or_default();
             let profile_rank = match codec {
                 RtpVideoCodec::H264 if !fmtp.contains("packetization-mode=1") => 2,
@@ -182,41 +206,31 @@ pub(super) fn match_video_codec(
         })
 }
 
-pub(super) type MatchedAudioCodec = (u8, RtpAudioCodec, u32, Option<u8>, Option<String>);
-
 pub(super) fn match_audio_codec(
     media: &SDPMediaDescription,
     payloads: &[RtpPayload<'_>],
     source: Option<&super::WhepMsidConfig>,
-) -> Option<MatchedAudioCodec> {
+) -> Option<MatchedCodec<RtpAudioCodec>> {
     let preferred = source
         .and_then(|s| s.preferred_audio_codec)
         .map(RtpAudioCodec::try_from)
         .transpose()
         .ok()?;
-    let mut candidates: Vec<MatchedAudioCodec> = Vec::new();
-    for candidate in payloads {
+    let explicit = payloads.iter().filter_map(|candidate| {
         let map = candidate.map;
-        let Ok(codec) = map.encoding_name.parse::<RtpAudioCodec>() else {
-            continue;
-        };
+        let codec = map.encoding_name.parse::<RtpAudioCodec>().ok()?;
         if codec == RtpAudioCodec::Mpeg4Generic {
-            let Some(aac) = candidate
-                .fmtp
-                .and_then(|f| super::AacHbrParameters::from_sdp(map, f).ok())
-            else {
-                continue;
-            };
-            if source.is_none_or(|s| s.aac.as_deref() == Some(&aac)) {
-                candidates.push((
-                    map.payload_type,
+            let aac = super::AacHbrParameters::from_sdp(map, candidate.fmtp?).ok()?;
+            return source
+                .is_none_or(|s| s.aac.as_deref() == Some(&aac))
+                .then(|| MatchedCodec {
+                    pt: map.payload_type,
                     codec,
-                    aac.clock_rate(),
-                    Some(aac.channels()),
-                    Some(aac.fmtp()),
-                ));
-            }
-            continue;
+                    clock_rate: aac.clock_rate(),
+                    channels: Some(aac.channels()),
+                    fmtp: Some(aac.fmtp()),
+                    source: candidate.source,
+                });
         }
         let valid = match codec {
             RtpAudioCodec::Opus => map.clock_rate == 48_000 && map.encoding_params == Some(2),
@@ -229,43 +243,54 @@ pub(super) fn match_audio_codec(
             }
             _ => false,
         };
-        if valid {
-            candidates.push((
-                map.payload_type,
-                codec,
-                map.clock_rate as u32,
-                map.encoding_params.and_then(|n| u8::try_from(n).ok()),
-                candidate.fmtp.map(|f| f.params.clone()),
-            ));
-        }
-    }
-    // RFC 3551 static audio payload types (PCMU=0, PCMA=8, G722=9) may omit a=rtpmap.
-    for fmt in &media.media_line.format {
-        let Ok(pt) = fmt.parse::<u8>() else { continue };
-        if payloads.iter().any(|p| p.map.payload_type == pt) {
-            continue;
-        }
-        let codec = match pt {
-            0 => RtpAudioCodec::Pcmu,
-            8 => RtpAudioCodec::Pcma,
-            9 => RtpAudioCodec::G722,
-            _ => continue,
-        };
-        candidates.push((
-            pt,
+        valid.then(|| MatchedCodec {
+            pt: map.payload_type,
             codec,
-            codec.default_clock_rate(),
-            codec.rtp_channels(),
-            None,
-        ));
-    }
-    candidates
-        .into_iter()
-        .filter(|(_, codec, _, _, _)| preferred.is_none_or(|wanted| wanted == *codec))
-        .min_by_key(|(_, codec, _, _, _)| {
+            clock_rate: map.clock_rate as u32,
+            channels: map.encoding_params.and_then(|n| u8::try_from(n).ok()),
+            fmtp: candidate.fmtp.map(|f| f.params.clone()),
+            source: candidate.source,
+        })
+    });
+    // Keep the existing preference for explicit offers at equal codec rank.
+    // RFC 3551 static audio payloads may omit a=rtpmap. The static branch
+    // uses only the m= format and codec defaults, not a remote fmtp.
+    let implicit = media
+        .media_line
+        .format
+        .iter()
+        .enumerate()
+        .filter_map(|(format_index, fmt)| {
+            let pt = fmt.parse::<u8>().ok()?;
+            if payloads.iter().any(|p| p.map.payload_type == pt) {
+                return None;
+            }
+            let codec = match pt {
+                PCMU_AUDIO => RtpAudioCodec::Pcmu,
+                PCMA_AUDIO => RtpAudioCodec::Pcma,
+                G722_AUDIO => RtpAudioCodec::G722,
+                _ => return None,
+            };
+            Some(MatchedCodec {
+                pt,
+                codec,
+                clock_rate: codec.default_clock_rate(),
+                channels: codec.rtp_channels(),
+                fmtp: None,
+                source: RtpPayloadSource {
+                    format_index,
+                    rtpmap: RtpMapSource::Static,
+                    fmtp_index: None,
+                },
+            })
+        });
+    explicit
+        .chain(implicit)
+        .filter(|candidate| preferred.is_none_or(|wanted| wanted == candidate.codec))
+        .min_by_key(|candidate| {
             AUDIO_CODECS
                 .iter()
-                .position(|c| c == codec)
+                .position(|c| *c == candidate.codec)
                 .unwrap_or(AUDIO_CODECS.len())
         })
 }
@@ -328,11 +353,32 @@ pub(super) fn match_telephone_event(
     })
 }
 
+pub(super) struct MatchedRtx {
+    pt: u8,
+    params: RtxFmtp,
+    source: RtpPayloadSource,
+}
+
+impl MatchedRtx {
+    pub fn bind(self, ssrc: u32, remote_ssrc: Option<u32>) -> NegotiatedRtx {
+        NegotiatedRtx {
+            payload_type: self.pt,
+            ssrc,
+            remote_ssrc,
+            rtx_time_ms: self.params.rtx_time,
+            remote_source: Some(RemoteRtxSource {
+                payload: self.source,
+                apt: self.params.apt,
+            }),
+        }
+    }
+}
+
 pub(super) fn match_rtx_for_pt(
     payloads: &[RtpPayload<'_>],
     primary_pt: u8,
     clock_rate: u64,
-) -> Option<(u8, Option<u32>)> {
+) -> Option<MatchedRtx> {
     if !payloads.iter().any(|p| {
         p.map.payload_type == primary_pt
             && p.map.clock_rate == clock_rate
@@ -350,7 +396,11 @@ pub(super) fn match_rtx_for_pt(
         let Ok(params) = candidate.fmtp?.params.parse::<RtxFmtp>() else {
             return None;
         };
-        (params.apt == primary_pt).then_some((map.payload_type, params.rtx_time))
+        (params.apt == primary_pt).then_some(MatchedRtx {
+            pt: map.payload_type,
+            params,
+            source: candidate.source,
+        })
     })
 }
 

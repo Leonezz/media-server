@@ -54,24 +54,92 @@ impl From<HandlerType> for FourCC {
     }
 }
 
+crate::fourcc::fourcc_table! {
+    HandlerType, "mp4.handler_type",
+    [
+        (media_standards::ISO_14496_12_2026, Some("8.4.3.3")),
+        (media_standards::MP4RA_HANDLERS_20261120, None),
+    ],
+    [
+        FourCC::VIDE.value("Video track."),
+        FourCC::SOUN.value("Audio track."),
+        FourCC::HINT.value("Hint track describing media transport."),
+        FourCC::META.value("Metadata track or metadata handler."),
+        FourCC::SUBT.value("Subtitle track."),
+        FourCC::SBTL.value("QuickTime subtitle track."),
+        FourCC::TEXT.value("Text track."),
+        FourCC::registered(b"auxv", "Auxiliary video track."),
+        FourCC::registered(b"pict", "Image items or image sequences."),
+        FourCC::registered(b"null", "Metadata requiring no handler."),
+        FourCC::registered(b"tmcd", "QuickTime timecode track."),
+        FourCC::registered(b"clcp", "QuickTime closed captions."),
+        FourCC::registered(b"3gsd", "3GPP scene descriptions."),
+        FourCC::registered(b"avmd", "Avid metadata."),
+        FourCC::registered(b"cpad", "DVB CPCM auxiliary metadata."),
+        FourCC::registered(b"crsm", "MPEG-4 clock reference stream."),
+        FourCC::registered(b"dmbd", "DVB mandatory metadata."),
+        FourCC::registered(b"dtva", "DVB TV-Anytime metadata."),
+        FourCC::registered(b"fdsm", "Font data."),
+        FourCC::registered(b"gesm", "MPEG-4 Systems data without a specialized handler."),
+        FourCC::registered(b"GRAP", "Subtitle graphics."),
+        FourCC::registered(b"hpix", "Hipix rich pictures."),
+        FourCC::registered(b"ID32", "ID3v2 metadata within meta."),
+        FourCC::registered(b"ipdc", "DVB IP datacast service guide."),
+        FourCC::registered(b"ipsm", "MPEG-4 IPMP stream."),
+        FourCC::registered(b"m7sm", "MPEG-7 descriptions."),
+        FourCC::registered(b"mjsm", "MPEG-J application stream."),
+        FourCC::registered(b"mp21", "MPEG-21 digital item."),
+        FourCC::registered(b"mp7b", "Binary MPEG-7 metadata."),
+        FourCC::registered(b"mp7t", "Textual MPEG-7 metadata."),
+        FourCC::registered(b"mpd ", "DASH presentation description in meta."),
+        FourCC::registered(b"mpdl", "Link to a DASH presentation description."),
+        FourCC::registered(b"MPEG", "QuickTime MPEG track."),
+        FourCC::registered(b"musi", "QuickTime music track."),
+        FourCC::registered(b"nrtm", "Non-real-time XAVC metadata."),
+        FourCC::registered(b"ocsm", "MPEG-4 object content information."),
+        FourCC::registered(b"odsm", "MPEG-4 object descriptor stream."),
+        FourCC::registered(b"qd3d", "QuickTime QuickDraw 3D track."),
+        FourCC::registered(b"sdsm", "MPEG-4 scene description stream."),
+        FourCC::registered(b"skmm", "DVB key management messages."),
+        FourCC::registered(b"smhr", "Samsung video metadata."),
+        FourCC::registered(b"sprt", "QuickTime sprite track."),
+        FourCC::registered(b"strm", "QuickTime streaming track."),
+        FourCC::registered(b"twen", "QuickTime tween track."),
+        FourCC::registered(b"uri ", "Metadata identified by a URI."),
+        FourCC::registered(b"volv", "Volumetric visual media."),
+        FourCC::registered(b"hapt", "Haptic media."),
+        FourCC::registered(b"nnet", "Neural network items within meta."),
+        wire_codec::ValueInfo {
+            status: wire_codec::ValueStatus::Deprecated,
+            ..FourCC::registered(b"dvmd", "The Dolby Vision metadata handler has been withdrawn.")
+        },
+    ]
+}
+
 /// `HandlerBox` (`hdlr` FullBox payload).
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "hdlr", spec = media_standards::ISO_14496_12_2026, syntax = "8.4.3.2")]
 #[wire_transient(
     pre_defined,
-    doc = "4-byte pre-defined field, written as 0 and skipped on decode."
+    domain = Contextual,
+    reference(spec = media_standards::QTFF, role = informative),
+    doc = "ISO BMFF pre-defined field set to zero. The QuickTime layout uses this word for the component type."
 )]
 #[wire_transient(
     reserved,
-    doc = "12-byte reserved zero padding following handler_type."
+    domain = Reserved,
+    reference(spec = media_standards::QTFF, role = informative),
+    doc = "ISO BMFF reserves twelve zero bytes. QuickTime reserves the component manufacturer, flags and flags mask at the same offsets."
 )]
 pub struct HandlerBox {
-    /// Version and flags preceding the handler type and its display name.
+    /// Version zero and flags preceding the handler type and its display name.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Four-character media or metadata handler type code (such as 'vide', 'soun', 'hint', or 'meta').
-    #[wire(fourcc)]
+    #[wire(values = HandlerType, fourcc)]
     pub handler_type: HandlerType,
     /// Human-readable handler name spanning remaining bytes (UTF-8 NUL-terminated in ISO BMFF, or legacy length-prefixed Pascal string).
+    #[wire(domain = Text)]
     pub name: String,
 }
 
@@ -204,6 +272,13 @@ mod tests {
         let report = HandlerBox::inspect_slice(raw);
         let parsed = HandlerBox::decode_exact(&raw[..]).unwrap();
         assert_eq!(parsed.name, "name");
+        let handler = report.tree.find_by_path("handler_type").unwrap();
+        assert_eq!(handler.value_info().unwrap().label, "vide");
+        let handlers = handler.desc.semantics.values.unwrap();
+        let deprecated = handlers
+            .lookup(u32::from_be_bytes(*b"dvmd").into())
+            .unwrap();
+        assert_eq!(deprecated.status, wire_codec::ValueStatus::Deprecated);
         assert_eq!(report.parsed.unwrap(), parsed);
         assert_eq!(
             report.tree.find_by_path("name").unwrap().span.byte_range(),

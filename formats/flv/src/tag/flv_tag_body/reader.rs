@@ -57,10 +57,12 @@ impl WireInspect for Filter {
             f.filter_params,
             tag_header.length as usize,
             |sub| match tag_header.filter_name.as_str() {
-                "Encryption" => Ok(Either::Left(EncryptionFilterParams::decode_wire(sub)?)),
-                "SE" => Ok(Either::Right(SelectiveEncryptionFilterParams::decode_wire(
-                    sub,
-                )?)),
+                EncryptionTagHeader::ENCRYPTION => {
+                    Ok(Either::Left(EncryptionFilterParams::decode_wire(sub)?))
+                }
+                EncryptionTagHeader::SELECTIVE_ENCRYPTION => Ok(Either::Right(
+                    SelectiveEncryptionFilterParams::decode_wire(sub)?,
+                )),
                 name => Err(FLVError::UnexpectedValue(format!(
                     "expect Encryption or SE for filter name, got {} instead",
                     name

@@ -93,6 +93,7 @@ fn rtp_evidence_links_only_exact_units_and_survives_out_of_order_snapshots() {
         payload: Bytes::from_static(b"PRIVATE_MEDIA"),
     };
     let source = |unit| TapRtpSource {
+        negotiation: None,
         unit: TapUnitId(unit),
         track_key: 1,
         media_ssrc: Some(7),
@@ -318,6 +319,15 @@ fn ice_server_validation_rejects_unsupported_protocol_and_bad_entries_safely() {
 
 #[test]
 fn whep_live_capture_indexes_lineage_and_redacts_secrets() {
+    for delivery in [
+        crate::CaptureDelivery::Ordered,
+        crate::CaptureDelivery::Live,
+    ] {
+        check_whep_capture(delivery);
+    }
+}
+
+fn check_whep_capture(delivery: crate::CaptureDelivery) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -431,6 +441,7 @@ fn whep_live_capture_indexes_lineage_and_redacts_secrets() {
         url,
         CaptureOptions {
             protocol: Some(analyzer_inputs::protocols::WHEP),
+            delivery,
             ..Default::default()
         },
     )
@@ -469,6 +480,33 @@ fn whep_live_capture_indexes_lineage_and_redacts_secrets() {
 
     let session =
         session.unwrap_or_else(|| panic!("WHEP session snapshot missing; status={status:?}"));
+    assert_eq!(session.summary.live_source.unwrap().delivery, delivery);
+    let tracks = super::rtp_negotiation::bound_tracks(&session);
+    assert_eq!(tracks.len(), 2);
+    assert_ne!(tracks[0].0.codec.media, tracks[1].0.codec.media);
+    for (config, admitted) in tracks {
+        assert!(admitted > 0);
+        match config.codec.media {
+            analyzer_core::RtpMediaKind::Audio => {
+                assert_eq!((config.clock_rate, config.channels), (48_000, Some(2)));
+                assert!(config.initial_config && config.rtx.is_none());
+            }
+            analyzer_core::RtpMediaKind::Video => {
+                assert_eq!((config.clock_rate, config.codec.name), (90_000, "H264"));
+                let repair = config.rtx.expect("negotiated video RTX");
+                assert_eq!(repair.apt, config.primary.payload_type);
+                assert_ne!(repair.payload.payload_type, repair.apt);
+                assert!(repair.payload.fmtp_index.is_some());
+            }
+        }
+    }
+    assert_eq!(
+        session
+            .transport
+            .iter()
+            .any(|event| session.queries().live_queue_decision(event.id).is_some()),
+        delivery == crate::CaptureDelivery::Live,
+    );
     assert!(
         session.frames.iter().any(|f| f.kind == FrameKind::VideoKey),
         "expected video keyframe; frames={}, status={status:?}, logs={}",

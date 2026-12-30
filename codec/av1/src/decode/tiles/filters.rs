@@ -5,6 +5,16 @@ use crate::headers::{SGR_EPSILON, inverse_recenter};
 
 use super::{Cdef, Leaf, Restoration, Result, TileError, cdf::Model, state::Reader};
 
+// These are FrameRestorationType values after the plane-level lr_type remapping.
+wire_codec::value_table! {
+    UnitRestoration, "av1.restoration_type", media_standards::AV1, "6.10.41",
+    [
+        (Exact(0), Assigned, "RESTORE_NONE", "Leave this unit unfiltered."),
+        (Exact(1), Assigned, "RESTORE_WIENER", "Use Wiener restoration for this unit."),
+        (Exact(2), Assigned, "RESTORE_SGRPROJ", "Use self-guided restoration for this unit."),
+    ]
+}
+
 #[derive(WireSchema)]
 #[wire(spec = media_standards::AV1, syntax = "5.11")]
 #[wire_scope(
@@ -21,34 +31,42 @@ use super::{Cdef, Leaf, Restoration, Result, TileError, cdf::Model, state::Reade
 )]
 #[wire_transient(
     cdef_idx,
+    domain = Numeric,
     doc = "Equiprobable bypass literal of cdef_bits bits selecting the CDEF filter strength preset for a 64x64 block on its first non-skip coding block."
 )]
 #[wire_transient(
     use_wiener,
+    domain = Flag,
     doc = "Adaptive flag for a Wiener-configured plane selecting whether this restoration unit applies Wiener filtering (true) or no restoration (false)."
 )]
 #[wire_transient(
     use_sgrproj,
+    domain = Flag,
     doc = "Adaptive flag for an SGRPROJ-configured plane selecting whether this restoration unit applies self-guided restoration (true) or no restoration (false)."
 )]
 #[wire_transient(
     restoration_type,
+    values = UnitRestoration,
     doc = "Adaptive symbol for a switchable plane selecting the unit's restoration filter (0 = none, 1 = Wiener, 2 = self-guided projection)."
 )]
 #[wire_transient(
     lr_sgr_set,
+    values = crate::headers::SgrSet,
     doc = "4-bit equiprobable bypass literal indexing the 16-entry self-guided restoration parameter table that sets filter radii and which sgr_xqd weights are coded."
 )]
 #[wire_transient(
     subexp_more_bools,
+    domain = Flag,
     doc = "Equiprobable bypass continuation flag in signed sub-exponential coding. True advances to the next bucket and false selects subexp_bools in the current bucket."
 )]
 #[wire_transient(
     subexp_bools,
+    domain = Numeric,
     doc = "Equiprobable bypass literal giving the unsigned offset within the selected sub-exponential bucket before inverse recentering around the previous tap or weight."
 )]
 #[wire_transient(
     subexp_unif_bools,
+    domain = Numeric,
     doc = "Non-symmetric unsigned bypass code in 0..(count - start) giving the offset in the final sub-exponential bucket before inverse recentering."
 )]
 struct Filter;
@@ -194,4 +212,31 @@ impl Reader<'_> {
         };
         Ok(low + code as i16)
     }
+}
+
+#[test]
+fn switchable_units_signal_a_filter_and_never_another_switchable_mode() {
+    let unit = Filter::F
+        .restoration_type
+        .descriptor()
+        .semantics
+        .values
+        .unwrap();
+    assert_eq!(unit.lookup(1).unwrap().label, "RESTORE_WIENER");
+    assert_eq!(unit.lookup(2).unwrap().label, "RESTORE_SGRPROJ");
+    assert!(unit.lookup(3).is_none());
+
+    let sets = Filter::F.lr_sgr_set.descriptor().semantics.values.unwrap();
+    assert_eq!(sets.entries().len(), 16);
+    for (code, epsilons) in [(0, [12, 4]), (10, [0, 5]), (15, [75, 0])] {
+        assert_eq!(SGR_EPSILON[code], epsilons);
+        let row = sets.lookup(code as u64).unwrap();
+        assert_eq!(row.label, format!("SGR {code}"));
+        assert!(
+            row.summary
+                .unwrap()
+                .contains(&format!("{} and {}", epsilons[0], epsilons[1]))
+        );
+    }
+    assert!(sets.lookup(16).is_none());
 }

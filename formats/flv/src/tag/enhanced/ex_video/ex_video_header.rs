@@ -7,7 +7,7 @@ use wire_codec::{InspectLabel, WireSchema};
 use crate::{
     errors::FLVError,
     tag::{
-        enhanced::AvMultiTrackType,
+        enhanced::{AvMultiTrackType, ModExSize},
         video_tag_header::{AVCPacketType, FrameTypeFLV, VideoCommand},
     },
 };
@@ -215,10 +215,12 @@ impl TryFrom<u32> for VideoFourCC {
 )]
 #[wire_transient(
     mod_ex_data_size,
+    values = ModExSize,
     doc = "Modifier payload byte length minus one, or 255 to signal an extended length."
 )]
 #[wire_transient(
     mod_ex_data_size_extended,
+    domain = Numeric,
     doc = "16-bit modifier payload byte length minus one following the 255 escape."
 )]
 #[wire_opaque(
@@ -240,7 +242,7 @@ impl TryFrom<u32> for VideoFourCC {
 )]
 pub struct VideoModEx {
     /// Unsigned 24-bit offset added to the millisecond timestamp of the video message.
-    #[wire(unit = "ns", note = "The offset is less than one millisecond.")]
+    #[wire(domain = Numeric, unit = "ns", note = "The offset is less than one millisecond.")]
     timestamp_nano: u32,
     // Preserve the length form even when a short payload used the UI16 escape.
     #[wire(skip)]
@@ -398,7 +400,8 @@ impl fmt::Debug for VideoTrackInfo {
 )]
 #[wire_transient(
     is_ex_header,
-    doc = "Set when the low nibble signals a video packet type instead of a legacy CodecID.",
+    domain = Fixed,
+    doc = "Must be 1 in an extended video header. A zero bit selects the legacy CodecID format.",
     reference(spec = media_standards::ENHANCED_RTMP_V1, clause = "Table 4", role = syntax)
 )]
 #[wire_scope(
@@ -415,6 +418,7 @@ impl fmt::Debug for VideoTrackInfo {
 )]
 #[wire_transient(
     track_id,
+    domain = Identifier,
     doc = "8-bit video track identifier distinguishing concurrent tracks within a multitrack stream."
 )]
 #[wire_transient(

@@ -29,6 +29,13 @@ macro_rules! tables {
 
 include!("defaults.rs");
 
+impl Model {
+    /// Number of raw symbols in each row, including the implicit last symbol.
+    pub(super) const fn alphabet(self) -> usize {
+        SEEDS[self as usize].alphabet
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Layout {
     start: usize,

@@ -3,6 +3,38 @@ use wire_codec::{BitCursor, FieldSpec, WireSchema};
 use super::{SpectrumInfo, block::invalid, coupling::Coupling, remaining};
 use crate::Ac3Error;
 
+#[derive(wire_codec::InspectLabel)]
+#[inspect(table = "ac3.exponent_strategy", spec = media_standards::ETSI_TS_102_366_V141, clause = "Table 6.4")]
+#[repr(u8)]
+pub(super) enum ExponentStrategy {
+    /// Reuse the exponents from the preceding block.
+    Reuse = 0,
+    /// Three exponents per differential group, one transform bin each.
+    D15 = 1,
+    /// Six exponents per group, two bins per differential step.
+    D25 = 2,
+    /// Twelve exponents per group, four bins per differential step.
+    D45 = 3,
+}
+
+wire_codec::value_table! {
+    pub(super) LfeExponentStrategy, "ac3.lfeexpstr", media_standards::ETSI_TS_102_366_V141, "Table 6.5",
+    [
+        (Exact(ExponentStrategy::Reuse as u64), Assigned, "Reuse", "Reuse the preceding LFE exponents."),
+        (Exact(ExponentStrategy::D15 as u64), Assigned, "D15", "Two groups of three follow the absolute exponent for bin zero."),
+    ]
+}
+
+wire_codec::value_table! {
+    GainRange, "ac3.gainrng", media_standards::ETSI_TS_102_366_V141, "Table 6.33a",
+    [
+        (Exact(0), Assigned, "At least 0.5 or unknown", "Peak magnitude is at least one half, or the encoder did not measure the peak."),
+        (Exact(1), Assigned, "0.25 to <0.5", "Peak magnitude is at least one quarter and below one half."),
+        (Exact(2), Assigned, "0.125 to <0.25", "Peak magnitude is at least one eighth and below one quarter."),
+        (Exact(3), Assigned, "Below 0.125", "Peak magnitude is below one eighth."),
+    ]
+}
+
 /// AC-3 audio block spectral exponent strategies, channel bandwidth codes, differential exponent groups, gain ranges, and quantized mantissas.
 #[derive(WireSchema)]
 #[wire(
@@ -14,6 +46,7 @@ use crate::Ac3Error;
 )]
 #[wire_transient(
     cplexpstr,
+    values = ExponentStrategy,
     doc = "Two-bit coupling exponent strategy (0 = reuse, 1 = D15, 2 = D25, 3 = D45).",
     table = "Table 6.4",
     constraint = "4.4.3",
@@ -22,6 +55,7 @@ use crate::Ac3Error;
 #[wire_scope(strategy, doc = "Per-full-bandwidth-channel exponent strategy entry.")]
 #[wire_transient(
     chexpstr,
+    values = ExponentStrategy,
     doc = "Two-bit full-bandwidth channel exponent strategy (0 = reuse, 1 = D15, 2 = D25, 3 = D45).",
     table = "Table 6.4",
     constraint = "4.4.3",
@@ -29,10 +63,12 @@ use crate::Ac3Error;
 )]
 #[wire_transient(
     lfeexpstr,
+    values = LfeExponentStrategy,
     doc = "One-bit LFE exponent strategy (0 = reuse, 1 = D15); always covers bins 0..7.",
-    table = "Table 6.4",
+    table = "Table 6.5",
+    informative = "Table 6.4",
     constraint = "4.4.3",
-    note = "Cannot be 0 (reuse) in block 0."
+    note = "Only reuse and D15 are shared with the full-bandwidth strategies. Block 0 cannot reuse exponents."
 )]
 #[wire_scope(
     bandwidth,
@@ -40,6 +76,7 @@ use crate::Ac3Error;
 )]
 #[wire_transient(
     chbwcod,
+    domain = Numeric,
     doc = "Six-bit channel bandwidth code setting the exclusive end transform bin to 73 + 3 * chbwcod.",
     constraint = "4.4.3",
     note = "Valid values are 0..=60 (end bin 73..=253)."
@@ -58,14 +95,17 @@ use crate::Ac3Error;
 )]
 #[wire_transient(
     cplabsexp,
+    domain = Numeric,
     doc = "Four-bit coupling absolute reference exponent (multiplied by 2 with an implicit zero LSB; does not itself encode a bin)."
 )]
 #[wire_transient(
     absexp,
+    domain = Numeric,
     doc = "Four-bit absolute exponent for transform bin 0 of a full-bandwidth channel and starting point for differential groups."
 )]
 #[wire_transient(
     lfeabsexp,
+    domain = Numeric,
     doc = "Four-bit absolute exponent for transform bin 0 of the LFE channel and starting point for differential groups."
 )]
 #[wire_scope(
@@ -74,24 +114,28 @@ use crate::Ac3Error;
 )]
 #[wire_transient(
     cplexps,
-    doc = "Seven-bit packed base-5 differential exponent triplet for the coupling channel.",
+    domain = Contextual,
+    doc = "Three base-5 steps relative to the previous coupling exponent. cplexpstr sets the bins per step.",
     constraint = "6.3",
     note = "Must be < 125 and keep every decoded exponent in 0..=24."
 )]
 #[wire_transient(
     exps,
-    doc = "Seven-bit packed base-5 differential exponent triplet for a full-bandwidth channel.",
+    domain = Contextual,
+    doc = "Three base-5 steps relative to the previous channel exponent. chexpstr sets the bins per step.",
     constraint = "6.3",
     note = "Must be < 125 and keep every decoded exponent in 0..=24."
 )]
 #[wire_transient(
     lfeexps,
-    doc = "Seven-bit packed base-5 differential exponent triplet for the LFE channel.",
+    domain = Contextual,
+    doc = "Three base-5 steps from the preceding LFE exponent, each changing the exponent by digit minus two.",
     constraint = "6.3",
     note = "Must be < 125 and keep every decoded exponent in 0..=24."
 )]
 #[wire_transient(
     gainrng,
+    values = GainRange,
     doc = "Two-bit channel gain range code transmitted after each full-bandwidth channel's exponents."
 )]
 #[wire_scope(
@@ -100,13 +144,15 @@ use crate::Ac3Error;
 )]
 #[wire_transient(
     group_code,
-    doc = "Packed multi-mantissa symmetric quantizer group word (5 bits for 3-level triplet < 27, 7 bits for 5-level triplet < 125 or 11-level pair < 121), recorded on the first bin that consumes it.",
+    domain = Contextual,
+    doc = "The bin BAP selects a triplet in base 3 (1), a triplet in base 5 (2) or a pair in base 11 (4). Only the first bin consumes the group.",
     table = "Table 6.17",
     constraint = "6.3",
     note = "Code must be strictly less than 27 (BAP 1), 125 (BAP 2), or 121 (BAP 4)."
 )]
 #[wire_transient(
     mantissa_code,
+    domain = Contextual,
     doc = "Ungrouped symmetric quantizer code (3 bits < 7 for BAP 3; 4 bits < 15 for BAP 5).",
     table = "Table 6.17",
     constraint = "6.3",
@@ -114,7 +160,8 @@ use crate::Ac3Error;
 )]
 #[wire_transient(
     mantissa,
-    doc = "Two's-complement asymmetric quantized mantissa (5..=16 bits for BAP 6..=15).",
+    domain = Contextual,
+    doc = "Signed mantissa scaled by 2^(1 - width). The bin BAP selects the width from 5 through 16 bits.",
     table = "Table 6.17"
 )]
 struct Syntax;

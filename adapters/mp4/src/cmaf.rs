@@ -88,12 +88,17 @@ pub struct CmafInitSegment {
 
 impl CmafInitSegment {
     /// Format combined RFC 6381 `CODECS` attribute value (e.g. `"avc1.64001f,mp4a.40.2"`).
+    /// RFC 8216 §6.2.4 requires every format in the variant when the attribute is present.
     pub fn codecs_attr(&self) -> Option<String> {
-        match (&self.video_codec_rfc6381, &self.audio_codec_rfc6381) {
-            (Some(v), Some(a)) => Some(format!("{v},{a}")),
-            (Some(v), None) => Some(v.clone()),
-            (None, Some(a)) => Some(a.clone()),
-            (None, None) => None,
+        match (self.has_video, self.has_audio) {
+            (true, true) => Some(format!(
+                "{},{}",
+                self.video_codec_rfc6381.as_deref()?,
+                self.audio_codec_rfc6381.as_deref()?
+            )),
+            (true, false) => self.video_codec_rfc6381.clone(),
+            (false, true) => self.audio_codec_rfc6381.clone(),
+            (false, false) => None,
         }
     }
 }

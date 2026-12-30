@@ -343,9 +343,86 @@ fn malformed_restart_fragment_never_returns_remote_credentials_or_candidate() {
 }
 
 #[test]
+fn whep_reports_only_installed_receivers_and_never_reuses_a_rebuilt_binding() {
+    use client_utils::tap::{TapRtpCodec, TapRtpMapSource};
+
+    let tap = MemoryTap::new();
+    let WhepPair {
+        cli_engine, now, ..
+    } = connect_whep_av(tap.clone());
+    let negotiated = cli_engine.negotiated();
+    let video = negotiated.video.as_ref().unwrap();
+    let audio = negotiated.audio.as_ref().unwrap();
+    let configs = || {
+        tap.snapshot()
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                TapEvent::Qos(TapQosEvent::RtpTrackConfigured(config)) => Some(config),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = configs();
+    let [v, a] = first.as_slice() else {
+        panic!("expected one binding per receiver")
+    };
+    assert_eq!(v.negotiation, a.negotiation);
+    assert_ne!(v.track_key, a.track_key);
+    assert_eq!(v.track_key, u64::from(video.ssrc));
+    assert_eq!(a.track_key, u64::from(audio.ssrc));
+    assert_eq!(v.media_index, video.remote_source.unwrap().media_index);
+    assert_eq!(a.media_index, audio.remote_source.unwrap().media_index);
+    assert_eq!(v.codec, TapRtpCodec::Video(video.codec.as_sdp_name()));
+    assert_eq!(a.codec, TapRtpCodec::Audio(audio.codec.as_sdp_name()));
+    assert!(!v.initial_config);
+    assert!(a.initial_config);
+    assert!(a.rtx.is_none());
+    let rtx = v.rtx.unwrap();
+    let repair = video.rtx.unwrap();
+    let remote = repair.remote_source.unwrap();
+    assert_eq!(rtx.apt, remote.apt);
+    assert_eq!(rtx.apt, v.primary.payload_type);
+    assert_eq!(rtx.rtx_time_ms, repair.rtx_time_ms);
+    assert_eq!(rtx.payload.payload_type, repair.payload_type);
+    assert_eq!(rtx.payload.format_index, remote.payload.format_index);
+    assert!(matches!(rtx.payload.rtpmap, TapRtpMapSource::Attribute(_)));
+    assert_eq!(rtx.payload.fmtp_index, remote.payload.fmtp_index);
+    assert!(rtx.payload.fmtp_index.is_some());
+
+    let rebuild = |session| {
+        WebRtcClientEngine::new(
+            now,
+            ClockAnchor::new(now, UNIX_EPOCH),
+            IceAgent::new(now, IceAgentConfig::default()),
+            WebRtcCertificate::generate().unwrap(),
+            session,
+            1200,
+            tap.clone(),
+        )
+    };
+    // The video reader has been prepared when the second mapping fails.
+    let mut bad = negotiated.clone();
+    bad.audio.as_mut().unwrap().clock_rate = 0;
+    assert!(rebuild(bad).is_err());
+    assert_eq!(configs(), first);
+    let _rebuilt = rebuild(negotiated.clone()).unwrap();
+    let all = configs();
+    assert_eq!(all.len(), 4);
+    for (old, new) in first.iter().zip(&all[2..]) {
+        assert_ne!(old.negotiation, new.negotiation);
+        assert_eq!(old.track_key, new.track_key);
+        assert_eq!(old.primary, new.primary);
+    }
+}
+
+#[test]
 fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
+    let capture = MemoryTap::new();
+    let mut next_unit = 0;
+    let mut next_frame = 0;
     for export_keylog in [false, true] {
-        let tap = MemoryTap::new().with_keylog(export_keylog);
+        let tap = capture.clone().with_keylog(export_keylog);
+        let start = tap.len();
         let WhepPair {
             mut cli_engine,
             mut srv_engine,
@@ -426,7 +503,22 @@ fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
         assert_eq!(cli_engine.rtp_sequence_gaps(), 0);
 
         // Verify WireTap telemetry: keylog gating, RtxRecovered, SequenceGap, and 3-unit FrameLineage!
-        let events = tap.snapshot();
+        // Rebuilding the engine changes the negotiation but this capture
+        // must retain unambiguous packet and frame identities across both.
+        let events = &tap.snapshot()[start..];
+        for (_, event) in events {
+            match event {
+                TapEvent::TransportUnit { id, .. } => {
+                    assert_eq!(id.0, next_unit);
+                    next_unit += 1;
+                }
+                TapEvent::Qos(TapQosEvent::FrameLineage { frame_seq, .. }) => {
+                    assert_eq!(*frame_seq, next_frame);
+                    next_frame += 1;
+                }
+                _ => {}
+            }
+        }
         let dtls_ev = events
             .iter()
             .find_map(|(_, ev)| match ev {
@@ -444,11 +536,18 @@ fn sans_io_whep_client_engine_rtx_recovery_frame_lineage_and_keylog_gating() {
                 .iter()
                 .any(|(_, ev)| matches!(ev, TapEvent::Qos(TapQosEvent::SequenceGap { .. })))
         );
-        assert!(
-            events
-                .iter()
-                .any(|(_, ev)| matches!(ev, TapEvent::Qos(TapQosEvent::RtxRecovered { .. })))
-        );
+        let config = events
+            .iter()
+            .find_map(|(_, event)| match event {
+                TapEvent::Qos(TapQosEvent::RtpTrackConfigured(config)) => Some(config),
+                _ => None,
+            })
+            .unwrap();
+        assert!(events.iter().any(|(_, ev)| matches!(
+            ev,
+            TapEvent::Qos(TapQosEvent::RtxRecovered { source, .. })
+                if source.negotiation == Some(config.negotiation) && source.track_key == config.track_key
+        )));
         let kf_frame_seq = received_video[0].0;
         let lineage = events
             .iter()

@@ -17,9 +17,14 @@ pub fn is_valid_rid_id(s: &str) -> bool {
 }
 
 /// Direction of an RFC 8851 `a=rid` restriction line (`send` or `recv`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
+#[inspect(table = "sdp.rid_direction", spec = media_standards::RFC8851, clause = "4")]
 pub enum RidDirection {
+    /// References outgoing RTP streams.
+    #[inspect(value = "send")]
     Send,
+    /// References incoming RTP streams.
+    #[inspect(value = "recv")]
     Recv,
 }
 
@@ -43,7 +48,8 @@ impl FromStr for RidDirection {
     type Err = SDPError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        // RFC 8851 §10 and RFC 8853 §5.1 both use case-sensitive literals.
+        match s.trim() {
             "send" => Ok(Self::Send),
             "recv" => Ok(Self::Recv),
             _ => Err(SDPError::InvalidAttributeExtension("rid.direction")),
@@ -62,10 +68,13 @@ impl fmt::Display for RidDirection {
 #[wire(name = "sdp_rid", spec = media_standards::RFC8851, syntax = "4")]
 pub struct Rid {
     /// Restriction identifier (1-255 ASCII alphanumeric, "-", or "_" chars) referenced by simulcast and RTP stream ID headers.
+    #[wire(domain = Identifier)]
     pub id: String,
     /// Direction ("send" or "recv") indicating whether this restriction applies to outgoing or incoming streams in the media section.
+    #[wire(values = RidDirection)]
     pub direction: RidDirection,
     /// Optional semicolon-separated restriction parameters (such as payload type bindings and max-width, max-height, or max-br limits).
+    #[wire(domain = Text)]
     pub params: Option<String>,
 }
 
@@ -145,8 +154,6 @@ impl SdpAttributeExtension for Rid {
         super::attribute_value(attr, Self::attr_name())?.parse()
     }
 }
-
-impl wire_codec::InspectLabel for RidDirection {}
 
 impl wire_codec::TextInspect for Rid {
     type Error = SDPError;

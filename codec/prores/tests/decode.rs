@@ -59,6 +59,15 @@ fn ramp_and_scan_order_are_in_the_entropy_partition() {
         assert_eq!(v.blocks.iter().flatten().filter(|&&v| v != 0).count(), 1);
         cover(&r.tree, 40);
         check(&r.tree, "data.first_dc_coeff.suffix", 1, 5, 0);
+        assert_eq!(
+            r.tree
+                .find_by_path("data.first_dc_coeff.suffix")
+                .unwrap()
+                .desc
+                .semantics
+                .domain,
+            Some(wire_codec::ValueDomain::Contextual)
+        );
         check(&r.tree, "data.dc_coeff_difference[1].suffix", 7, 3, 0);
         check(&r.tree, "data.padding_byte[2].zero_byte", 32, 8, 0);
         for i in 0..2 {
@@ -119,6 +128,39 @@ fn pack(bits: &str) -> Vec<u8> {
                 .fold(0u8, |n, (i, &ch)| n | ((ch - b'0') << (7 - i)))
         })
         .collect()
+}
+
+#[test]
+fn alpha_run_lengths_use_a_flag_then_numeric_minus_one_fields() {
+    use wire_codec::ValueDomain::{Flag, Numeric};
+
+    for (bits, samples, short) in [
+        ("00000 0 1111", 16, 15),
+        ("00000 0 0000 00000010000", 17, 0),
+    ] {
+        let raw = pack(bits);
+        let ctx = AlphaLayout::exact(Alpha::Eight, samples);
+        let report = AlphaSamples::inspect_slice_with(&raw, ctx);
+        let parsed = report.parsed.unwrap();
+        assert_eq!(
+            parsed,
+            AlphaSamples::decode_with_exact(&raw[..], ctx).unwrap()
+        );
+        assert_eq!(parsed.samples, vec![0; samples]);
+        let entry = |name| report.tree.find_by_path(&format!("data.entry[0].{name}"));
+        assert_eq!(entry("single").unwrap().desc.semantics.domain, Some(Flag));
+        let n = entry("short_run").unwrap();
+        assert_eq!(n.desc.semantics.domain, Some(Numeric));
+        assert_eq!(n.value, SyntaxValue::UInt(short));
+        assert!(n.value_info().is_none());
+        if short == 0 {
+            let n = entry("long_run").unwrap();
+            assert_eq!(n.desc.semantics.domain, Some(Numeric));
+            assert_eq!(n.value, SyntaxValue::UInt(16));
+        } else {
+            assert!(entry("long_run").is_none());
+        }
+    }
 }
 
 #[test]

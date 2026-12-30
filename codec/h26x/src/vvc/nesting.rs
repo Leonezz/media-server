@@ -49,15 +49,17 @@ enum Targets {
 #[wire(name = "nesting_olss", spec = media_standards::H266_V4, syntax = "Annex D.6.1", semantics = "Annex D.6.2")]
 #[wire_transient(
     sn_num_olss_minus1,
+    domain = Numeric,
     doc = "Number of explicitly targeted output layer sets minus one."
 )]
 #[wire_computed(
     nesting_ols_idx,
+    domain = Identifier,
     doc = "Absolute output layer set index derived by Equation (1635)."
 )]
 struct OutputLayerSets {
     /// The first coded delta is absolute. Later deltas omit the mandatory increment.
-    #[wire(rename = "sn_ols_idx_delta_minus1")]
+    #[wire(domain = Numeric, rename = "sn_ols_idx_delta_minus1")]
     indices: Vec<u16>,
 }
 
@@ -65,10 +67,12 @@ struct OutputLayerSets {
 #[wire(name = "nesting_layers", spec = media_standards::H266_V4, syntax = "Annex D.6.1", semantics = "Annex D.6.2")]
 #[wire_transient(
     sn_num_layers_minus1,
+    domain = Numeric,
     doc = "Number of additional layers after the implicit SEI NAL layer."
 )]
 struct ExplicitLayers {
     /// Explicit layer identifiers starting at index one. Index zero is nuh_layer_id.
+    #[wire(domain = Identifier)]
     sn_layer_id: Vec<u8>,
 }
 
@@ -76,13 +80,15 @@ struct ExplicitLayers {
 #[wire(name = "nesting_subpictures", spec = media_standards::H266_V4, syntax = "Annex D.6.1", semantics = "Annex D.6.2")]
 #[wire_transient(
     sn_num_subpics_minus1,
+    domain = Numeric,
     doc = "Number of selected subpictures minus one."
 )]
 struct Subpictures {
     /// Width of the following subpicture identifiers minus one.
-    #[wire(unit = "bits")]
+    #[wire(domain = Numeric, unit = "bits")]
     sn_subpic_id_len_minus1: u8,
     /// Subpicture identifier, distinct from a subpicture index.
+    #[wire(domain = Identifier)]
     sn_subpic_id: Vec<u16>,
 }
 
@@ -93,21 +99,25 @@ struct Subpictures {
     reference(spec = media_standards::H266_V4, clause = "Annex D.2.2", role = constraint))]
 #[wire_transient(
     sn_ols_flag,
+    domain = Flag,
     doc = "Targets output layer sets instead of individual layers."
 )]
 #[wire_transient(
     sn_subpic_flag,
+    domain = Flag,
     doc = "Explicit subpicture identifiers follow the layer selection."
 )]
 #[wire_transient(
     sn_all_layers_flag,
+    domain = Flag,
     doc = "Selects the SEI NAL layer and all higher layers."
 )]
 #[wire_transient(
     sn_num_seis_minus1,
+    domain = Numeric,
     doc = "Number of directly contained SEI messages minus one."
 )]
-#[wire_transient(sn_zero_bit, doc = "Zero padding before the first nested SEI message.")]
+#[wire_transient(sn_zero_bit, domain = Reserved, doc = "Zero padding before the first nested SEI message.")]
 #[wire_scope(ols, doc = "A targeted output layer set.")]
 #[wire_scope(layer, doc = "An additional explicitly signalled layer.")]
 #[wire_scope(subpicture, doc = "One targeted subpicture identifier.")]

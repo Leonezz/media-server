@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use bytes::{Buf, Bytes, BytesMut};
+use media_standards::{Mpeg4ObjectTypeIndication, Mpeg4StreamType};
 use wire_codec::{
     BitCursor, ByteCursor, ByteReader, ByteWriter, ComputedSpec, FieldSpec, InspectLabel,
     StructSchema, SyntaxValue, WireDecode, WireEncode, WireInspect, WireSchema,
@@ -14,6 +15,114 @@ use crate::{
     fourcc::FourCC,
     header::{FullBoxHeader, finish_exact_sub},
 };
+
+// Project the same assignments in both directions. The typed variants
+// cover the formats handled here. Inspection also describes assigned codes
+// which the decoder intentionally preserves in its raw fallback variant.
+macro_rules! descriptor_codes {
+    ($ty:ident, $fallback:ident, $registry:ident, [$($code:ident => $variant:ident),+ $(,)?]) => {
+        impl From<u8> for $ty {
+            #[inline]
+            fn from(raw: u8) -> Self {
+                match raw {
+                    $($registry::$code => Self::$variant,)+
+                    other => Self::$fallback(other),
+                }
+            }
+        }
+
+        impl From<$ty> for u8 {
+            #[inline]
+            fn from(value: $ty) -> Self {
+                match value {
+                    $($ty::$variant => $registry::$code,)+
+                    $ty::$fallback(raw) => raw,
+                }
+            }
+        }
+
+        impl wire_codec::InspectValues for $ty {
+            const TABLE: &'static wire_codec::ValueTable =
+                <$registry as wire_codec::InspectValues>::TABLE;
+        }
+    };
+}
+
+wire_codec::value_table! {
+    DescriptorClass, "mpeg4.descriptor_tag", media_standards::ISO_14496_1_2010, "Table 1",
+    [
+        (Exact(0), Forbidden, "Forbidden", "Forbidden descriptor tag."),
+        (Exact(0x01), Assigned, "ObjectDescr", "Media object and its elementary streams."),
+        (Exact(0x02), Assigned, "InitialObjectDescr", "Initial object and profile information."),
+        (Exact(DescriptorClass::ES as u64), Assigned, "EsDescr", "Elementary stream description."),
+        (Exact(DescriptorClass::DECODER_CONFIG as u64), Assigned, "DecoderConfigDescr", "Decoder configuration and buffer requirements."),
+        (Exact(DescriptorClass::DECODER_SPECIFIC_INFO as u64), Assigned, "DecSpecificInfo", "Codec-specific initialization data."),
+        (Exact(DescriptorClass::SL_CONFIG as u64), Assigned, "SlConfigDescr", "Synchronization layer configuration."),
+        (Exact(0x07), Assigned, "ContentIdent", "Content identification."),
+        (Exact(0x08), Assigned, "SupplContentIdent", "Supplemental content identification."),
+        (Exact(0x09), Assigned, "IpiDescrPointer", "Reference to intellectual property identification."),
+        (Exact(0x0a), Assigned, "IpmpDescrPointer", "Reference to an IPMP descriptor."),
+        (Exact(0x0b), Assigned, "IpmpDescr", "Intellectual property management and protection."),
+        (Exact(0x0c), Assigned, "QoS", "Quality-of-service requirements."),
+        (Exact(0x0d), Assigned, "Registration", "Registered format identification."),
+        (Exact(0x0e), Assigned, "EsIdInc", "Elementary stream inclusion in an MP4 file."),
+        (Exact(0x0f), Assigned, "EsIdRef", "Elementary stream reference in an MP4 file."),
+        (Exact(0x10), Assigned, "Mp4InitialObject", "Initial object descriptor for an MP4 file."),
+        (Exact(0x11), Assigned, "Mp4Object", "Object descriptor for an MP4 file."),
+        (Exact(0x12), Assigned, "IpiDescrPointerRef", "MP4 reference to an identification descriptor pointer."),
+        (Exact(0x13), Assigned, "ExtensionProfileLevel", "Additional profile and level description."),
+        (Exact(0x14), Assigned, "ProfileLevelIndicationIndex", "Index of a profile and level indication."),
+        (Range(0x15, 0x3f), Reserved, "Reserved", "Reserved for ISO descriptor classes."),
+        (Exact(0x40), Assigned, "ContentClassification", "Content classification information."),
+        (Exact(0x41), Assigned, "Keyword", "Keywords describing the content."),
+        (Exact(0x42), Assigned, "Rating", "Content rating."),
+        (Exact(0x43), Assigned, "Language", "Language information."),
+        (Exact(0x44), Assigned, "ShortTextual", "Short textual description."),
+        (Exact(0x45), Assigned, "ExpandedTextual", "Expanded textual description."),
+        (Exact(0x46), Assigned, "ContentCreatorName", "Name of the content creator."),
+        (Exact(0x47), Assigned, "ContentCreationDate", "Date of content creation."),
+        (Exact(0x48), Assigned, "OciCreatorName", "Creator of object content information."),
+        (Exact(0x49), Assigned, "OciCreationDate", "Creation date of object content information."),
+        (Exact(0x4a), Assigned, "SmpteCameraPosition", "Camera position in SMPTE coordinates."),
+        (Exact(0x4b), Assigned, "Segment", "A segment of the media object."),
+        (Exact(0x4c), Assigned, "MediaTime", "Media timeline point."),
+        (Range(0x4d, 0x5f), Reserved, "Reserved", "Reserved for extensions of object content information."),
+        (Exact(0x60), Assigned, "IpmpToolsList", "List of IPMP tools."),
+        (Exact(0x61), Assigned, "IpmpTool", "IPMP tool identification."),
+        (Exact(0x62), Assigned, "M4MuxTiming", "Timing for an MPEG-4 multiplex."),
+        (Exact(0x63), Assigned, "M4MuxCodeTable", "Code table for multiplexed streams."),
+        (Exact(0x64), Assigned, "ExtSlConfig", "Extended synchronization layer configuration."),
+        (Exact(0x65), Assigned, "M4MuxBufferSize", "Multiplex buffer size."),
+        (Exact(0x66), Assigned, "M4MuxIdent", "Multiplex identification."),
+        (Exact(0x67), Assigned, "DependencyPointer", "Pointer to a dependency."),
+        (Exact(0x68), Assigned, "DependencyMarker", "Dependency marker."),
+        (Exact(0x69), Assigned, "M4MuxChannel", "Multiplex channel description."),
+        (Range(0x6a, 0xbf), Reserved, "Reserved", "Reserved for ISO descriptor classes."),
+        (Range(0xc0, 0xfe), Private, "Private", "User-defined descriptor class."),
+        (Exact(0xff), Forbidden, "Forbidden", "Forbidden descriptor tag."),
+    ]
+}
+
+impl DescriptorClass {
+    const ES: u8 = 0x03;
+    const DECODER_CONFIG: u8 = 0x04;
+    const DECODER_SPECIFIC_INFO: u8 = 0x05;
+    const SL_CONFIG: u8 = 0x06;
+}
+
+impl SlPredefined {
+    const MP4: u8 = 2;
+}
+
+wire_codec::value_table! {
+    SlPredefined, "mpeg4.sl_config.predefined", media_standards::ISO_14496_1_2010, "Table 13",
+    [
+        (Exact(0), Assigned, "Custom", "The descriptor supplies explicit synchronization layer parameters."),
+        (Exact(1), Assigned, "Null", "An empty synchronization layer packet header."),
+        (Exact(SlPredefined::MP4 as u64), Assigned, "Mp4", "The predefined synchronization layer configuration for MP4 files."),
+        (Range(3, 255), Reserved, "Reserved", "Reserved for ISO synchronization layer configurations."),
+    ]
+}
 
 /// MPEG-4 Systems descriptor tags (ISO/IEC 14496-1 §7.2.2.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
@@ -26,31 +135,12 @@ pub enum DescriptorTag {
     Unknown(u8),
 }
 
-impl From<u8> for DescriptorTag {
-    #[inline]
-    fn from(tag: u8) -> Self {
-        match tag {
-            0x03 => Self::EsDescr,
-            0x04 => Self::DecoderConfigDescr,
-            0x05 => Self::DecSpecificInfo,
-            0x06 => Self::SlConfigDescr,
-            other => Self::Unknown(other),
-        }
-    }
-}
-
-impl From<DescriptorTag> for u8 {
-    #[inline]
-    fn from(tag: DescriptorTag) -> Self {
-        match tag {
-            DescriptorTag::EsDescr => 0x03,
-            DescriptorTag::DecoderConfigDescr => 0x04,
-            DescriptorTag::DecSpecificInfo => 0x05,
-            DescriptorTag::SlConfigDescr => 0x06,
-            DescriptorTag::Unknown(v) => v,
-        }
-    }
-}
+descriptor_codes!(DescriptorTag, Unknown, DescriptorClass, [
+    ES => EsDescr,
+    DECODER_CONFIG => DecoderConfigDescr,
+    DECODER_SPECIFIC_INFO => DecSpecificInfo,
+    SL_CONFIG => SlConfigDescr,
+]);
 
 /// MPEG-4 `objectTypeIndication` values (ISO/IEC 14496-1 §7.2.6.6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
@@ -81,37 +171,15 @@ impl ObjectTypeIndication {
     }
 }
 
-impl From<u8> for ObjectTypeIndication {
-    #[inline]
-    fn from(val: u8) -> Self {
-        match val {
-            0x20 => Self::Mpeg4Visual,
-            0x40 => Self::Mpeg4Audio,
-            0x66 => Self::Mpeg2AudioAacMain,
-            0x67 => Self::Mpeg2AudioAacLc,
-            0x68 => Self::Mpeg2AudioAacSsr,
-            0x69 => Self::Mpeg2Audio,
-            0x6B => Self::Mpeg1Audio,
-            other => Self::Other(other),
-        }
-    }
-}
-
-impl From<ObjectTypeIndication> for u8 {
-    #[inline]
-    fn from(val: ObjectTypeIndication) -> Self {
-        match val {
-            ObjectTypeIndication::Mpeg4Visual => 0x20,
-            ObjectTypeIndication::Mpeg4Audio => 0x40,
-            ObjectTypeIndication::Mpeg2AudioAacMain => 0x66,
-            ObjectTypeIndication::Mpeg2AudioAacLc => 0x67,
-            ObjectTypeIndication::Mpeg2AudioAacSsr => 0x68,
-            ObjectTypeIndication::Mpeg2Audio => 0x69,
-            ObjectTypeIndication::Mpeg1Audio => 0x6B,
-            ObjectTypeIndication::Other(v) => v,
-        }
-    }
-}
+descriptor_codes!(ObjectTypeIndication, Other, Mpeg4ObjectTypeIndication, [
+    MPEG4_VISUAL => Mpeg4Visual,
+    MPEG4_AUDIO => Mpeg4Audio,
+    MPEG2_AUDIO_AAC_MAIN => Mpeg2AudioAacMain,
+    MPEG2_AUDIO_AAC_LC => Mpeg2AudioAacLc,
+    MPEG2_AUDIO_AAC_SSR => Mpeg2AudioAacSsr,
+    MPEG2_AUDIO => Mpeg2Audio,
+    MPEG1_AUDIO => Mpeg1Audio,
+]);
 
 /// MPEG-4 `streamType` values (ISO/IEC 14496-1 §7.2.6.6.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, InspectLabel)]
@@ -122,32 +190,16 @@ pub enum StreamType {
     Other(u8),
 }
 
-impl From<u8> for StreamType {
-    #[inline]
-    fn from(val: u8) -> Self {
-        match val {
-            0x04 => Self::VisualStream,
-            0x05 => Self::AudioStream,
-            other => Self::Other(other),
-        }
-    }
-}
-
-impl From<StreamType> for u8 {
-    #[inline]
-    fn from(val: StreamType) -> Self {
-        match val {
-            StreamType::VisualStream => 0x04,
-            StreamType::AudioStream => 0x05,
-            StreamType::Other(v) => v,
-        }
-    }
-}
+descriptor_codes!(StreamType, Other, Mpeg4StreamType, [
+    VISUAL_STREAM => VisualStream,
+    AUDIO_STREAM => AudioStream,
+]);
 
 #[derive(WireSchema)]
 #[wire(spec = media_standards::ISO_14496_1_2010)]
 #[wire_transient(
     size_byte,
+    domain = Bitmask,
     hex,
     doc = "One byte of a 1-to-4-byte variable-length descriptor size, indexed from zero. Bit 7 (`0x80`) signals continuation and bits 6..0 carry 7 size bits, MSB-first."
 )]
@@ -229,6 +281,7 @@ fn write_tagged_descriptor(
 )]
 #[wire_transient(
     reserved_1bit,
+    domain = Reserved,
     doc = "Trailing reserved bit in `stream_flags`, normally set to 1."
 )]
 #[wire_scope(
@@ -237,41 +290,48 @@ fn write_tagged_descriptor(
 )]
 #[wire_transient(
     sub_tag,
+    values = DescriptorTag,
     hex,
     doc = "Descriptor class tag byte identifying the child descriptor type (such as `0x05` for `DecoderSpecificInfo`)."
 )]
 #[wire_transient(
     sub_size_byte,
+    domain = Bitmask,
     hex,
     doc = "One byte of the child descriptor's 1-to-4-byte variable-length body size, indexed from zero. Bit 7 signals continuation and bits 6..0 carry 7 size bits, MSB-first."
 )]
 #[wire_computed(
     sub_size,
+    domain = Numeric,
     unit = "bytes",
     doc = "Child descriptor body length from the low seven bits of successive size bytes, most significant group first."
 )]
 #[wire_transient(
     unknown_sub_descriptor,
+    domain = Opaque,
     doc = "Skipped payload bytes of a child descriptor that is unrecognized or a duplicate `DecoderSpecificInfo`."
 )]
 pub struct DecoderConfigDescriptor {
     /// MPEG-4 object type code identifying the codec family (for example `0x40` for MPEG-4 Audio or `0x20` for MPEG-4 Visual).
-    #[wire(hex)]
+    #[wire(values = ObjectTypeIndication, hex)]
     pub object_type_indication: ObjectTypeIndication,
     /// Six-bit elementary stream class code (such as `0x04` for visual or `0x05` for audio).
+    #[wire(values = StreamType)]
     pub stream_type: StreamType,
-    /// One-bit flag indicating an upstream-only elementary stream when set.
+    /// One signals upstream information. Zero indicates a downstream elementary stream.
+    #[wire(domain = Flag)]
     pub up_stream: bool,
     /// 24-bit size of the decoding buffer for the elementary stream.
-    #[wire(unit = "bytes")]
+    #[wire(domain = Numeric, unit = "bytes")]
     pub buffer_size_db: u32,
     /// Maximum bitrate of the elementary stream over any one-second window.
-    #[wire(unit = "bps")]
+    #[wire(domain = Numeric, unit = "bps")]
     pub max_bitrate: u32,
     /// Average bitrate of the elementary stream, or 0 for variable bitrate streams with unspecified average.
-    #[wire(unit = "bps")]
+    #[wire(domain = Numeric, unit = "bps")]
     pub avg_bitrate: u32,
     /// Raw `DecoderSpecificInfo` (`0x05`) payload bytes (for AAC: `AudioSpecificConfig`).
+    #[wire(domain = Opaque)]
     pub decoder_specific_info: Option<Bytes>,
 }
 
@@ -372,6 +432,7 @@ impl DecoderConfigDescriptor {
 )]
 #[wire_transient(
     url_length,
+    domain = Numeric,
     unit = "bytes",
     doc = "Byte length of the following UTF-8 `url` string, present only when `url_flag` is set."
 )]
@@ -381,43 +442,57 @@ impl DecoderConfigDescriptor {
 )]
 #[wire_transient(
     sub_tag,
+    values = DescriptorTag,
     hex,
     doc = "Descriptor class tag byte identifying the child descriptor (such as `0x04` for `DecoderConfigDescriptor` or `0x06` for `SLConfigDescriptor`)."
 )]
 #[wire_transient(
     sub_size_byte,
+    domain = Bitmask,
     hex,
     doc = "One byte of the child descriptor's 1-to-4-byte variable-length body size, indexed from zero. Bit 7 signals continuation and bits 6..0 carry 7 size bits, MSB-first."
 )]
 #[wire_computed(
     sub_size,
+    domain = Numeric,
     unit = "bytes",
     doc = "Child descriptor body length from the low seven bits of successive size bytes, most significant group first."
 )]
 #[wire_transient(
     unknown_sub_descriptor,
+    domain = Opaque,
     doc = "Skipped bytes of an unrecognized child descriptor, a duplicate `DecoderConfigDescriptor`, or trailing bytes after `sl_config_predefined`."
 )]
 pub struct EsDescriptor {
     /// Elementary stream identifier within the presentation (typically 0 in MP4 `esds`).
+    #[wire(domain = Identifier)]
     pub es_id: u16,
-    /// One-bit flag indicating that `depends_on_es_id` follows.
+    /// One supplies `depends_on_es_id`. Zero omits the dependency reference.
+    #[wire(domain = Flag)]
     pub stream_dependence_flag: bool,
-    /// One-bit flag indicating that `url_length` and `url` follow.
+    /// One supplies `url_length` and `url`. Zero omits both fields.
+    #[wire(domain = Flag)]
     pub url_flag: bool,
-    /// One-bit flag indicating that `ocr_es_id` follows.
+    /// One supplies `ocr_es_id`. Zero omits the clock reference stream identifier.
+    #[wire(domain = Flag)]
     pub ocr_stream_flag: bool,
     /// Five-bit relative priority of the elementary stream (0 is lowest, 31 is highest).
+    #[wire(domain = Numeric)]
     pub stream_priority: u8,
     /// Identifier of another elementary stream that this stream depends on, present only when `stream_dependence_flag` is set.
+    #[wire(domain = Identifier)]
     pub depends_on_es_id: Option<u16>,
     /// UTF-8 URL string referencing the elementary stream location, present only when `url_flag` is set.
+    #[wire(domain = Text)]
     pub url: Option<String>,
     /// Identifier of the elementary stream carrying the object clock reference, present only when `ocr_stream_flag` is set.
+    #[wire(domain = Identifier)]
     pub ocr_es_id: Option<u16>,
     /// Nested `DecoderConfigDescriptor` (tag `0x04`) carrying codec type, bitrates, and optional `DecoderSpecificInfo`.
+    #[wire(domain = Structure)]
     pub decoder_config: Option<DecoderConfigDescriptor>,
     /// First byte (`predefined` profile code, typically `2` for MP4) of a nested `SLConfigDescriptor` (tag `0x06`) when non-empty.
+    #[wire(values = SlPredefined)]
     pub sl_config_predefined: Option<u8>,
 }
 
@@ -574,19 +649,23 @@ impl EsDescriptor {
 #[wire(name = "esds", spec = media_standards::ISO_14496_14_2020, syntax = "6.7.2")]
 #[wire_transient(
     descriptor_tag,
+    values = DescriptorTag,
     hex,
     doc = "Top-level MPEG-4 descriptor tag identifying an elementary stream descriptor (0x03)."
 )]
 #[wire_transient(
     descriptor_size_byte,
+    domain = Bitmask,
     hex,
     doc = "One byte of the `ES_Descriptor` 1-to-4-byte variable-length body size, indexed from zero. Bit 7 signals continuation and bits 6..0 carry 7 size bits, MSB-first."
 )]
-#[wire_computed(descriptor_size, unit = "bytes", spec = media_standards::ISO_14496_1_2010, doc = "ES descriptor body length from the low seven bits of successive size bytes, most significant group first.")]
+#[wire_computed(descriptor_size, domain = Numeric, unit = "bytes", spec = media_standards::ISO_14496_1_2010, doc = "ES descriptor body length from the low seven bits of successive size bytes, most significant group first.")]
 pub struct EsdsBox {
     /// Version 0 and the 24-bit FullBox flags.
+    #[wire(domain = Structure)]
     pub full_header: FullBoxHeader,
     /// Top-level `ES_Descriptor` payload bounded by `descriptor_size`.
+    #[wire(domain = Structure)]
     pub es_descriptor: EsDescriptor,
 }
 
@@ -642,7 +721,7 @@ impl EsdsBox {
                     avg_bitrate,
                     decoder_specific_info,
                 }),
-                sl_config_predefined: Some(2),
+                sl_config_predefined: Some(SlPredefined::MP4),
             },
         }
     }
@@ -701,5 +780,52 @@ impl WireEncode for EsdsBox {
         self.full_header.encode_v0(writer, FourCC::ESDS)?;
         let body = self.es_descriptor.encode_body()?;
         write_tagged_descriptor(writer, DescriptorTag::EsDescr, &body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::{InspectValues, NodeStatus};
+
+    #[test]
+    fn descriptors_share_mpeg4_assignments_and_preserve_unsupported_codes() {
+        for raw in 0..=u8::MAX {
+            assert_eq!(u8::from(DescriptorTag::from(raw)), raw);
+            assert_eq!(u8::from(ObjectTypeIndication::from(raw)), raw);
+            assert_eq!(u8::from(StreamType::from(raw)), raw);
+        }
+        assert!(std::ptr::eq(
+            ObjectTypeIndication::TABLE,
+            Mpeg4ObjectTypeIndication::TABLE
+        ));
+        assert!(std::ptr::eq(StreamType::TABLE, Mpeg4StreamType::TABLE));
+        let mut raw = [0; 13];
+        raw[..2].copy_from_slice(&[0xad, 0x15]);
+        let report = DecoderConfigDescriptor::inspect_slice(&raw);
+        let config = report.parsed.unwrap();
+        assert_eq!(
+            config.object_type_indication,
+            ObjectTypeIndication::Other(0xad)
+        );
+        assert_eq!(config.stream_type, StreamType::AudioStream);
+        for (path, label) in [
+            ("object_type_indication", "Opus"),
+            ("stream_flags.stream_type", "AudioStream"),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.value_info().unwrap().label, label);
+        }
+
+        // A decoder configuration has a real descriptor tag even though it
+        // cannot replace the mandatory top-level ES descriptor.
+        let report = EsdsBox::inspect_slice(b"\0\0\0\0\x04");
+        let node = report.tree.find_by_path("descriptor_tag").unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.value_info().unwrap().label, "DecoderConfigDescr");
+        let short = EsdsBox::inspect_slice(b"\0\0\0\0");
+        let node = short.tree.find_by_path("descriptor_tag").unwrap();
+        assert_eq!(node.status, NodeStatus::Truncated);
+        assert!(node.value_info().is_none());
     }
 }

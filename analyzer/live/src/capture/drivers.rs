@@ -61,6 +61,7 @@ pub(super) struct Driver {
 }
 pub(super) struct Pull {
     pub strip: bool,
+    pub session: SessionOptions,
     pub moq_verification: MoqCertVerification,
     pub ice_servers: Vec<IceServerConfig>,
     pub feed: Arc<Feed>,
@@ -153,13 +154,13 @@ const DRIVERS: &[Driver] = &[
 async fn http_flv(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         feed,
         mut control_rx,
         ..
     } = pull;
     let mut sink = CaptureWriter(feed.clone());
     let tap = CaptureWriter(feed);
-    let session = SessionOptions::ordered();
     let control = Some(&mut control_rx);
 
     let client = HttpFlvClient::<NativeHttp1Backend>::new(HttpFlvClientConfig {
@@ -183,13 +184,13 @@ async fn http_flv(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
 async fn http_fmp4(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         feed,
         mut control_rx,
         ..
     } = pull;
     let mut sink = CaptureWriter(feed.clone());
     let tap = CaptureWriter(feed);
-    let session = SessionOptions::ordered();
     let control = Some(&mut control_rx);
     capture_result(
         HttpFmp4Client::<NativeHttp1Backend>::new(HttpFmp4ClientConfig {
@@ -207,13 +208,13 @@ async fn http_fmp4(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
 async fn http_ts(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         feed,
         mut control_rx,
         ..
     } = pull;
     let mut sink = CaptureWriter(feed.clone());
     let tap = CaptureWriter(feed);
-    let session = SessionOptions::ordered();
     let control = Some(&mut control_rx);
     capture_result(
         mpegts_client::HttpTsClient::<NativeHttp1Backend>::new(mpegts_client::HttpTsClientConfig {
@@ -231,13 +232,13 @@ async fn http_ts(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
 async fn hls(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         feed,
         mut control_rx,
         ..
     } = pull;
     let mut sink = CaptureWriter(feed.clone());
     let tap = CaptureWriter(feed);
-    let session = SessionOptions::ordered();
     let control = Some(&mut control_rx);
     capture_result(
         HlsClient::<NativeHttp1Backend>::new(HlsClientConfig {
@@ -255,13 +256,13 @@ async fn hls(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
 async fn dash(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         feed,
         mut control_rx,
         ..
     } = pull;
     let mut sink = CaptureWriter(feed.clone());
     let tap = CaptureWriter(feed);
-    let session = SessionOptions::ordered();
     let control = Some(&mut control_rx);
     capture_result(
         DashClient::<NativeHttp1Backend>::new(DashClientConfig {
@@ -279,13 +280,13 @@ async fn dash(parsed_url: Url, pull: Pull) -> Result<(), CaptureFailure> {
 async fn rtmp(target: RtmpTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         feed,
         mut control_rx,
         ..
     } = pull;
     let mut sink = CaptureWriter(feed.clone());
     let tap = CaptureWriter(feed);
-    let session = SessionOptions::ordered();
     let control = Some(&mut control_rx);
     capture_result(
         RtmpClient::new(RtmpClientConfig {
@@ -303,13 +304,13 @@ async fn rtmp(target: RtmpTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
 async fn rtsp(target: RtspTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         feed,
         mut control_rx,
         ..
     } = pull;
     let mut sink = CaptureWriter(feed.clone());
     let tap = CaptureWriter(feed);
-    let session = SessionOptions::ordered();
     let control = Some(&mut control_rx);
     capture_result(
         RtspClient::new(RtspClientConfig {
@@ -711,10 +712,12 @@ impl<W: WireTap> WireTap for WhepCaptureTap<W> {
                 raw_head: redact_http_head(&raw_head),
             }),
             TapEvent::Signaling(TapSignalingEvent::Sdp {
+                negotiation,
                 kind,
                 direction,
                 sdp_text,
             }) => TapEvent::Signaling(TapSignalingEvent::Sdp {
+                negotiation,
                 kind,
                 direction,
                 sdp_text: redact_sdp_ice_pwd(&sdp_text),
@@ -728,6 +731,7 @@ impl<W: WireTap> WireTap for WhepCaptureTap<W> {
 async fn whep(url: String, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         ice_servers,
         feed,
         control_rx,
@@ -736,7 +740,7 @@ async fn whep(url: String, pull: Pull) -> Result<(), CaptureFailure> {
     let mut sink = CaptureWriter(feed.clone());
     let tap = WhepCaptureTap(CaptureWriter(feed));
     let client = WebRtcClient::<NativeHttp1Backend>::with_backend(WebRtcClientConfig {
-        session: SessionOptions::ordered(),
+        session,
         ice_servers,
         preflight_options: true,
         ..Default::default()
@@ -754,6 +758,7 @@ async fn whep(url: String, pull: Pull) -> Result<(), CaptureFailure> {
 async fn moq(target: MoqTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         feed,
         control_rx,
         moq_verification,
@@ -761,7 +766,6 @@ async fn moq(target: MoqTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
     } = pull;
     let sink = CaptureWriter(feed.clone());
     let tap = CaptureWriter(feed);
-    let session = SessionOptions::ordered();
     capture_result(
         MoqClient::new(MoqClientConfig {
             session,
@@ -779,6 +783,7 @@ async fn moq(target: MoqTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
 async fn srt(target: srt_proto::SrtTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         feed,
         mut control_rx,
         ..
@@ -788,7 +793,6 @@ async fn srt(target: srt_proto::SrtTargetUrl, pull: Pull) -> Result<(), CaptureF
         inner: CaptureWriter(feed),
         strip,
     };
-    let session = SessionOptions::ordered();
     let control = Some(&mut control_rx);
     capture_result(
         srt_client::SrtClient::new(srt_client::SrtClientConfig {
@@ -806,6 +810,7 @@ async fn srt(target: srt_proto::SrtTargetUrl, pull: Pull) -> Result<(), CaptureF
 async fn rist(target: rist_proto::RistTargetUrl, pull: Pull) -> Result<(), CaptureFailure> {
     let Pull {
         strip,
+        session,
         feed,
         mut control_rx,
         ..
@@ -815,7 +820,6 @@ async fn rist(target: rist_proto::RistTargetUrl, pull: Pull) -> Result<(), Captu
         inner: CaptureWriter(feed),
         strip,
     };
-    let session = SessionOptions::ordered();
     let control = Some(&mut control_rx);
     capture_result(
         rist_client::RistClient::new(rist_client::RistClientConfig {
@@ -881,8 +885,12 @@ mod tests {
             let driver = resolve_driver(&parsed, Some(protocol)).unwrap();
             let prepared = (driver.prepare)(url.to_owned(), parsed).unwrap();
             assert_eq!(prepared.transport, transport);
-            let mut live =
-                LiveSessionAccumulator::for_capture("capture", driver.protocol, prepared.transport);
+            let mut live = LiveSessionAccumulator::for_capture(
+                "capture",
+                driver.protocol,
+                prepared.transport,
+                CaptureDelivery::Ordered,
+            );
             let mut boundary = CaptureBoundary {
                 usage: CaptureUsage {
                     bytes: 0,
@@ -1041,6 +1049,7 @@ mod tests {
             now,
             TapEvent::Qos(TapQosEvent::RtxRecovered {
                 source: client_utils::tap::TapRtpSource {
+                    negotiation: None,
                     unit: TapUnitId(22),
                     track_key: 2,
                     media_ssrc: Some(0x0102_0304),
@@ -1080,6 +1089,7 @@ mod tests {
         tap.on_event(
             now,
             TapEvent::Signaling(TapSignalingEvent::Sdp {
+                negotiation: None,
                 kind: "trickle-ice-sdpfrag",
                 direction: TapDir::Tx,
                 sdp_text: Arc::from(sdpfrag),

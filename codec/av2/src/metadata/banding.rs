@@ -14,14 +14,18 @@ const MAX_COMPONENTS: usize = 3;
 #[wire(name = "metadata_banding_hints", spec = media_standards::AV2, syntax = "5.17.8", semantics = "6.16.8")]
 #[wire_transient(
     banding_hints_flag,
+    domain = Flag,
     doc = "Presence of component and optional spatial detail."
 )]
 pub struct Av2BandingHints {
     /// Compression introduced banding into this picture.
+    #[wire(domain = Flag)]
     pub coding_banding_present_flag: bool,
     /// Source patterns might be detected as banding.
+    #[wire(domain = Flag)]
     pub source_banding_present_flag: bool,
     /// Additional information, only possible when coding banding is present.
+    #[wire(domain = Structure)]
     pub hints: Option<Box<Av2BandingDetails>>,
 }
 
@@ -73,21 +77,25 @@ impl Av2BandingHints {
 #[wire(name = "av2_banding_details", spec = media_standards::AV2, syntax = "5.17.8", semantics = "6.16.8")]
 #[wire_transient(
     three_color_components_flag,
+    domain = Flag,
     doc = "Three component entries instead of just component zero."
 )]
 #[wire_transient(
     banding_in_component_present_flag,
+    domain = Flag,
     doc = "Width and step follow for this component."
 )]
 #[wire_transient(
     band_units_information_present_flag,
+    domain = Flag,
     doc = "A grid of spatial banding indications follows."
 )]
 pub struct Av2BandingDetails {
     /// One or three component slots. Absent components retain their index.
-    #[wire(rename = "component")]
+    #[wire(rename = "component", domain = Structure)]
     pub components: Box<[Option<Av2BandingComponent>]>,
     /// Optional banding indications per spatial unit.
+    #[wire(domain = Structure)]
     pub band_units: Option<Av2BandUnits>,
 }
 
@@ -131,9 +139,10 @@ impl Av2BandingDetails {
 #[wire(name = "av2_banding_component", spec = media_standards::AV2, syntax = "5.17.8", semantics = "6.16.8")]
 pub struct Av2BandingComponent {
     /// Typical maximum width minus four in samples of this component.
-    #[wire(unit = "samples")]
+    #[wire(unit = "samples", domain = Numeric)]
     pub max_band_width_minus_4: u8,
     /// Typical maximum step between two adjacent bands minus one.
+    #[wire(domain = Numeric)]
     pub max_band_step_minus_1: u8,
 }
 
@@ -151,17 +160,21 @@ impl Av2BandingComponent {
 #[wire(name = "av2_band_units", spec = media_standards::AV2, syntax = "5.17.8", semantics = "6.16.8")]
 #[wire_scope(row, doc = "One band-unit row.")]
 #[wire_scope(column, doc = "One band-unit column in this row.")]
-#[wire_transient(num_band_units_rows_minus_1, doc = "Number of row masks minus one.")]
+#[wire_transient(num_band_units_rows_minus_1, domain = Numeric, doc = "Number of row masks minus one.")]
 #[wire_transient(
     varying_size_band_units_flag,
+    domain = Flag,
     doc = "Block size and explicit row and column extents follow."
 )]
 pub struct Av2BandUnits {
     /// Signalled width of every row mask minus one, including clear bits.
+    #[wire(domain = Numeric)]
     pub num_band_units_cols_minus_1: u8,
     /// Explicit extents. Absence indicates a uniform grid.
+    #[wire(domain = Structure)]
     pub sizes: Option<Av2BandUnitSizes>,
     /// The indicated cell contains banding.
+    #[wire(domain = Flag)]
     pub banding_in_band_unit_present_flag: Vec<u32>,
 }
 
@@ -220,10 +233,13 @@ impl Av2BandUnits {
 #[wire_scope(column, doc = "Explicit width of one band-unit column.")]
 pub struct Av2BandUnitSizes {
     /// Block dimension in luma samples is 16 shifted left by this exponent.
+    #[wire(domain = Numeric)]
     pub band_block_in_luma_samples: u8,
     /// Row height minus one in band blocks.
+    #[wire(domain = Numeric)]
     pub vert_size_in_band_blocks_minus_1: Vec<u8>,
     /// Column width minus one in band blocks.
+    #[wire(domain = Numeric)]
     pub horz_size_in_band_blocks_minus_1: Vec<u8>,
 }
 

@@ -9,10 +9,10 @@ use yams_diagnostics::SourceLocation;
 
 use super::{
     ClientNegotiatedSession, NegotiatedAudioFec, NegotiatedDataChannel, NegotiatedExtMap,
-    NegotiatedSession, NegotiatedTrack, NegotiatedVideoFec, SessionRole,
+    NegotiatedSession, NegotiatedTrack, NegotiatedVideoFec, RemoteRtpSource, SessionRole,
     codec::{
-        match_audio_codec, match_audio_red, match_first_video_in_media, match_flexfec,
-        match_red_ulpfec, match_rtx_for_pt, rtp_payloads,
+        MatchedCodec, match_audio_codec, match_audio_red, match_first_video_in_media,
+        match_flexfec, match_red_ulpfec, match_rtx_for_pt, rtp_payloads,
     },
     media::{direction, has_rtcp_rsize},
     remote::{RemoteKind, RemoteTransport, SelectedTransport},
@@ -178,7 +178,7 @@ impl Answer {
         let mut video_fec = None;
         let mut audio_fec = None;
         let video = if let Some(video) = video
-            && let Some((pt, codec, fmtp)) = match_first_video_in_media(&video.payloads)
+            && let Some(MatchedCodec { pt, codec, fmtp, source, .. }) = match_first_video_in_media(&video.payloads)
             // Only a WHEP client offers a list. Senders already have a packetizer
             // configured for the exact codec and payload they offered.
             && (receiving || (pt == video.offered.payload_type && codec == video.offered.codec))
@@ -193,9 +193,14 @@ impl Answer {
                     offered,
                     media,
                     payloads,
+                    index,
                     ..
                 } = video;
                 let mut track = offered.clone();
+                track.remote_source = Some(RemoteRtpSource {
+                    media_index: index,
+                    payload: source,
+                });
                 let (ssrc, rtx_ssrc) = extract_media_ssrcs(media);
                 track.remote_ssrc = ssrc;
                 if receiving {
@@ -205,13 +210,9 @@ impl Answer {
                 track.codec = codec;
                 track.clock_rate = codec.clock_rate();
                 track.fmtp = fmtp;
-                track.rtx = offered.rtx.and_then(|mut rtx| {
-                    let (rtx_pt, time_ms) =
-                        match_rtx_for_pt(&payloads, pt, track.clock_rate.into())?;
-                    rtx.payload_type = rtx_pt;
-                    rtx.remote_ssrc = rtx_ssrc;
-                    rtx.rtx_time_ms = time_ms;
-                    Some(rtx)
+                track.rtx = offered.rtx.and_then(|rtx| {
+                    let matched = match_rtx_for_pt(&payloads, pt, track.clock_rate.into())?;
+                    Some(matched.bind(rtx.ssrc, rtx_ssrc))
                 });
                 video_fec = match offered_video_fec {
                     Some(NegotiatedVideoFec::FlexFec { ssrc: fec_ssrc, .. }) => {
@@ -259,8 +260,14 @@ impl Answer {
             None
         };
         let audio = if let Some(audio) = audio
-            && let Some((pt, codec, clock_rate, channels, fmtp)) =
-                match_audio_codec(audio.media, &audio.payloads, None)
+            && let Some(MatchedCodec {
+                pt,
+                codec,
+                clock_rate,
+                channels,
+                fmtp,
+                source,
+            }) = match_audio_codec(audio.media, &audio.payloads, None)
             && (receiving
                 || (audio.offered.codec == codec && audio.offered.payload_type == pt)
                 || codec == RtpAudioCodec::Mpeg4Generic)
@@ -291,9 +298,14 @@ impl Answer {
                     offered,
                     media,
                     payloads,
+                    index,
                     ..
                 } = audio;
                 let mut track = offered.clone();
+                track.remote_source = Some(RemoteRtpSource {
+                    media_index: index,
+                    payload: source,
+                });
                 let (ssrc, _) = extract_media_ssrcs(media);
                 track.remote_ssrc = ssrc;
                 if receiving {

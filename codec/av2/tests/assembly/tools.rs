@@ -35,6 +35,28 @@ fn context(sequence: &Av2Obu) -> Av2FrameContext<'_> {
 }
 
 #[test]
+fn filter_codes_resolve_raw_indices_and_the_forbidden_ccso_position() {
+    use codec_av2::frame::{Av2CcsoParameters, Av2CdefStrength, Av2RestorationPlane};
+    use wire_codec::ValueStatus;
+
+    let ccso = Av2CcsoParameters::F.ccso_ext_filter.descriptor();
+    let classes = Av2RestorationPlane::F.num_filter_classes_idx.descriptor();
+    for (field, code, label) in [
+        (Av2CdefStrength::F.cdef_y_sec_strength.descriptor(), 3, "4"),
+        (Av2CdefStrength::F.cdef_uv_sec_strength.descriptor(), 3, "4"),
+        (classes, 6, "12"),
+        (classes, 7, "16"),
+        (ccso, 6, "(0, 2)"),
+    ] {
+        let info = field.resolve(Some(&SyntaxValue::UInt(code))).value.unwrap();
+        assert_eq!(info.status, ValueStatus::Assigned);
+        assert_eq!(info.label, label);
+    }
+    let info = ccso.resolve(Some(&SyntaxValue::UInt(7))).value.unwrap();
+    assert_eq!(info.status, ValueStatus::Forbidden);
+}
+
+#[test]
 fn lossless_key_omits_delta_q_filter_and_tx_selection_bits() {
     let mut bits = key_prefix(None);
     bits.write_bits(8, 0).unwrap();

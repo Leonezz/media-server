@@ -182,8 +182,10 @@ impl SdpAttributeExtension for IcePwd {
 #[wire(name = "ice_credential_attributes", spec = media_standards::RFC8839, syntax = "5.4")]
 pub struct IceCredentialAttributes {
     /// Username fragment identifying the ICE generation.
+    #[wire(domain = Identifier)]
     pub ice_ufrag: Option<String>,
     /// Password for the same ICE generation.
+    #[wire(domain = Text)]
     pub ice_pwd: Option<String>,
 }
 
@@ -229,7 +231,7 @@ impl ScopedIceCredentials {
 #[wire_transient(padding, local, doc = "Whitespace surrounding the attribute value.")]
 pub struct IcePacing {
     /// Desired connectivity-check pacing interval, encoded as one to ten digits.
-    #[wire(unit = "ms")]
+    #[wire(domain = Numeric, unit = "ms")]
     millis: u64,
 }
 
@@ -302,17 +304,23 @@ impl FromStr for IcePacing {
 }
 
 /// Strongly-typed SDP `a=ice-options` token (IANA `ice-options` registry + RFC 8839 §5.6).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
+#[inspect(table = "ice.option", spec = media_standards::RFC8839, clause = "5.6", reference(spec = media_standards::IANA_ICE))]
 pub enum IceOption {
     /// RFC 6679 ECN connectivity testing for RTP over UDP.
+    #[inspect(value = "rtp+ecn")]
     RtpEcn,
     /// RFC 8838 Trickle ICE (`trickle`).
+    #[inspect(value = "trickle")]
     Trickle,
     /// RFC 8445 ICE2 (`ice2`).
+    #[inspect(value = "ice2")]
     Ice2,
     /// ICE Renomination (`renomination`).
+    #[inspect(value = "renomination", status = private)]
     Renomination,
     /// Forward-compatible unknown option token per RFC 8839 §5.6.
+    #[inspect(none)]
     Unknown(String),
 }
 
@@ -364,16 +372,15 @@ impl fmt::Display for IceOption {
     }
 }
 
-impl wire_codec::InspectLabel for IceOption {}
-
 /// Ordered list of ICE options advertised for a transport.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "sdp_ice_options", spec = media_standards::RFC8839, syntax = "5.6")]
-#[wire_transient(separator, doc = "Space separating ICE option tags.")]
+#[wire_transient(separator, domain = Fixed, doc = "Space separating ICE option tags.")]
 #[wire_transient(padding, local, doc = "Whitespace surrounding the attribute value.")]
 pub struct IceOptions(
     #[wire(
         name = "option",
+        values = IceOption,
         doc = "Ordered ICE extension tag advertised by the sender."
     )]
     pub Vec<IceOption>,
@@ -450,10 +457,16 @@ impl FromStr for IceOptions {
 }
 
 /// RFC 8839 §5.1 ICE Candidate component ID (`1` = RTP, `2` = RTCP).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
+#[inspect(table = "ice.component", spec = media_standards::RFC8839, clause = "5.1")]
 pub enum CandidateComponent {
+    /// First component, carrying RTP when the media uses RTP.
+    #[inspect(value = 1)]
     Rtp,
+    /// Second component, carrying RTCP when transported separately.
+    #[inspect(value = 2)]
     Rtcp,
+    #[inspect(none)]
     Other(u16),
 }
 
@@ -502,10 +515,16 @@ impl fmt::Display for CandidateComponent {
 }
 
 /// RFC 8839 §5.1 / RFC 6544 §4.5 ICE Candidate transport protocol.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
+#[inspect(table = "ice.transport", ascii_case_insensitive, spec = media_standards::IANA_ICE)]
 pub enum CandidateTransport {
+    /// ICE over UDP.
+    #[inspect(value = "UDP", label = "UDP", spec = media_standards::RFC8839, clause = "5.1")]
     Udp,
+    /// ICE over TCP.
+    #[inspect(value = "TCP", label = "TCP", spec = media_standards::RFC6544, clause = "4.5")]
     Tcp,
+    #[inspect(none)]
     Other(String),
 }
 
@@ -591,12 +610,22 @@ impl fmt::Display for CandidateAddress {
 }
 
 /// RFC 8839 §5.1 ICE Candidate type (`host`, `srflx`, `prflx`, `relay`).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
+#[inspect(table = "ice.candidate_type", ascii_case_insensitive, spec = media_standards::RFC8839, clause = "5.1")]
 pub enum CandidateType {
+    /// Local interface address.
+    #[inspect(value = "host")]
     Host,
+    /// Server-reflexive address learned through a server.
+    #[inspect(value = "srflx")]
     Srflx,
+    /// Peer-reflexive address learned by a connectivity check.
+    #[inspect(value = "prflx")]
     Prflx,
+    /// Address provided by a relay.
+    #[inspect(value = "relay")]
     Relay,
+    #[inspect(none)]
     Unknown(String),
 }
 
@@ -641,10 +670,17 @@ impl fmt::Display for CandidateType {
 }
 
 /// RFC 6544 §4.5 TCP candidate role (`tcptype active | passive | so`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, wire_codec::InspectLabel)]
+#[inspect(table = "ice.tcp_type", ascii_case_insensitive, spec = media_standards::RFC6544, clause = "4.5")]
 pub enum CandidateTcpType {
+    /// Initiates a TCP connection.
+    #[inspect(value = "active")]
     Active,
+    /// Accepts an incoming TCP connection.
+    #[inspect(value = "passive")]
     Passive,
+    /// Uses TCP simultaneous open.
+    #[inspect(value = "so")]
     So,
 }
 
@@ -742,24 +778,34 @@ impl CandidateExtension {
 #[wire(name = "sdp_ice_candidate", spec = media_standards::RFC8839, syntax = "5.1")]
 pub struct Candidate {
     /// Opaque token grouping candidates that share type, base address, server, and transport for ICE freezing.
+    #[wire(domain = Identifier)]
     pub foundation: String,
     /// ICE component number from 1 to 256, conventionally 1 for RTP and 2 for separate RTCP.
+    #[wire(values = CandidateComponent)]
     pub component: CandidateComponent,
     /// Transport protocol token used by this candidate (such as udp or tcp).
+    #[wire(values = CandidateTransport)]
     pub transport: CandidateTransport,
     /// 32-bit candidate priority combining type preference, local preference and component ID, used to compute pair priority.
+    #[wire(domain = Numeric)]
     pub priority: u32,
     /// Candidate IP address or FQDN (including mDNS hostnames) for ICE checks and media transport.
+    #[wire(domain = Identifier)]
     pub connection_address: CandidateAddress,
     /// Candidate transport port number (e.g., port 9 for active-only TCP candidates).
+    #[wire(domain = Identifier)]
     pub port: u16,
     /// Candidate type token following "typ" (host, srflx, prflx, relay, or an extension type).
+    #[wire(values = CandidateType)]
     pub candidate_type: CandidateType,
     /// Optional related address following "raddr", conveying the base or reflexive address for non-host candidates.
+    #[wire(domain = Identifier)]
     pub rel_addr: Option<CandidateAddress>,
     /// Optional related transport port following "rport", paired with rel_addr for non-host candidates.
+    #[wire(domain = Identifier)]
     pub rel_port: Option<u16>,
     /// Optional TCP role following "tcptype" (active, passive, or simultaneous-open "so") for TCP candidates.
+    #[wire(values = CandidateTcpType)]
     pub tcp_type: Option<CandidateTcpType>,
     #[wire(skip)]
     pub extensions: Vec<CandidateExtension>,
@@ -986,11 +1032,7 @@ impl SdpAttributeExtension for Candidate {
     }
 }
 
-impl wire_codec::InspectLabel for CandidateComponent {}
-impl wire_codec::InspectLabel for CandidateTransport {}
 impl wire_codec::InspectLabel for CandidateAddress {}
-impl wire_codec::InspectLabel for CandidateType {}
-impl wire_codec::InspectLabel for CandidateTcpType {}
 
 impl wire_codec::TextInspect for Candidate {
     type Error = SDPError;

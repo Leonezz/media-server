@@ -1158,7 +1158,7 @@ impl VvcPayloadSyntax {
 
 #[derive(WireSchema)]
 #[wire(name = "filler_payload", spec = media_standards::H274_V4, syntax = "8.2.1", semantics = "8.2.2")]
-#[wire_transient(ff_byte, hex, doc = "Filler octets, each equal to 0xFF.")]
+#[wire_transient(ff_byte, domain = Fixed, hex, doc = "Filler octets, each equal to 0xFF.")]
 struct Filler;
 
 // H.266 D.2.1 prefix-only H.274 syntax. Use the schema name for the type

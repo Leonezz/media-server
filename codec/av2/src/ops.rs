@@ -136,7 +136,7 @@ byte_codes! {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "operating_point_set_obu", spec = media_standards::AV2, syntax = "5.10", semantics = "6.10.2")]
 #[wire_scope(descriptor, doc = "Reset, set identifier and operating point count.")]
-#[wire_transient(ops_cnt, doc = "Number of operating points, zero to clear the set.")]
+#[wire_transient(ops_cnt, domain = Numeric, doc = "Number of operating points, zero to clear the set.")]
 #[wire_scope(
     suffix,
     syntax = "5.2.1",
@@ -144,13 +144,16 @@ byte_codes! {
 )]
 pub struct Av2OperatingPointSet {
     /// Reset all sets in scope before applying this update.
+    #[wire(domain = Flag)]
     pub ops_reset_flag: bool,
     /// Identifier scoped by the extended layer.
+    #[wire(domain = Identifier)]
     pub ops_id: u8,
     /// Set-wide parameters are omitted on cancellation.
+    #[wire(domain = Structure)]
     pub parameters: Option<Av2OpsParameters>,
     /// Independently byte-bounded operating points in signalling order.
-    #[wire(rename = "operating_point_payload")]
+    #[wire(rename = "operating_point_payload", domain = Structure)]
     operating_points: Vec<Av2OperatingPoint>,
     // Header-derived identity prevents accidental installation in another layer.
     #[wire(skip)]
@@ -162,22 +165,27 @@ pub struct Av2OperatingPointSet {
 #[wire(name = "av2_ops_parameters", spec = media_standards::AV2, syntax = "5.10", semantics = "6.10.2")]
 #[wire_transient(
     ops_intent_present_flag,
+    domain = Flag,
     doc = "Every point contains an individual intent."
 )]
 #[wire_transient(
     ops_ptl_present_flag,
+    domain = Flag,
     doc = "Every point contains profile, tier and level information."
 )]
 #[wire_transient(
     ops_color_info_present_flag,
+    domain = Flag,
     doc = "Every point contains a colour description."
 )]
 #[wire_transient(
     ops_reserved_2bits,
+    domain = Reserved,
     doc = "Reserved local set bits, required to be zero."
 )]
 pub struct Av2OpsParameters {
     /// Lower values indicate higher priority.
+    #[wire(domain = Numeric)]
     pub ops_priority: u8,
     /// Common purpose of the set.
     #[wire(values = Av2OpsIntent)]
@@ -304,27 +312,32 @@ impl Av2OperatingPointSet {
 #[wire(name = "operating_point_payload", spec = media_standards::AV2, syntax = "5.11", semantics = "6.10.2")]
 #[wire_scope(data, doc = "Exactly ops_data_size bytes, including alignment bits.")]
 #[wire_scope(byte_alignment, syntax = "5.2.4", doc = "One byte-alignment bit.")]
-#[wire_transient(zero_bit, syntax = "5.2.4", doc = "Required zero alignment bit.")]
+#[wire_transient(zero_bit, domain = Reserved, syntax = "5.2.4", doc = "Required zero alignment bit.")]
 #[wire_transient(
     ops_decoder_model_info_for_this_op_present_flag,
+    domain = Flag,
     doc = "Presence of decoder model parameters for this point."
 )]
 #[wire_transient(
     ops_initial_display_delay_present_flag,
+    domain = Flag,
     doc = "Presence of the initial display delay for this point."
 )]
 pub struct Av2OperatingPoint {
     /// Declared number of payload bytes excluding the LEB128 length itself.
-    #[wire(unit = "bytes", syntax = "4.11.6")]
+    #[wire(unit = "bytes", syntax = "4.11.6", domain = Numeric)]
     pub ops_data_size: u32,
     /// Optional purpose of this particular point.
     #[wire(values = Av2OpsIntent)]
     pub ops_op_intent: Option<Av2OpsIntent>,
     /// Optional colour description.
+    #[wire(domain = Structure)]
     pub ops_color_info: Option<Av2OpsColorInfo>,
     /// Optional decoder scheduling parameters.
+    #[wire(domain = Structure)]
     pub ops_decoder_model_info: Option<Av2OpsDecoderModelInfo>,
     /// Decoded frames to buffer before first presentation, minus one.
+    #[wire(domain = Numeric)]
     pub ops_initial_display_delay_minus_1: Option<u8>,
     /// Physical fields belong to the local or global syntax selected by the OBU header.
     #[wire(skip)]
@@ -343,8 +356,10 @@ pub enum Av2OperatingPointLayers {
 #[wire(name = "av2_ops_local_layer", spec = media_standards::AV2, syntax = "5.11", semantics = "6.10.2")]
 pub struct Av2OpsLocalLayer {
     /// Sequence requirements of the implicit extended layer.
+    #[wire(domain = Structure)]
     pub ops_seq_profile_tier_level_info: Option<Av2OpsProfileTierLevel>,
     /// Local layer maps are always explicit.
+    #[wire(domain = Structure)]
     pub ops_mlayer_info: Av2OpsMlayerInfo,
 }
 
@@ -353,12 +368,13 @@ pub struct Av2OpsLocalLayer {
 #[wire(name = "av2_ops_global_layers", spec = media_standards::AV2, syntax = "5.11", semantics = "6.10.2")]
 pub struct Av2OpsGlobalLayers {
     /// Aggregate profile, tier and level of the point.
+    #[wire(domain = Structure)]
     pub ops_aggregate_info: Option<Av2OpsAggregateInfo>,
     /// Bit j selects extended layer j.
-    #[wire(binary)]
+    #[wire(binary, domain = Bitmask)]
     pub ops_xlayer_map: u32,
     /// Per-layer declarations in ID order, empty when the map is the only signalling.
-    #[wire(rename = "extended_layer")]
+    #[wire(rename = "extended_layer", domain = Structure)]
     pub layers: Vec<Av2OpsExtendedLayer>,
 }
 
@@ -367,6 +383,7 @@ pub struct Av2OpsGlobalLayers {
 #[wire(name = "av2_ops_extended_layer", spec = media_standards::AV2, syntax = "5.11", semantics = "6.10.2")]
 #[wire_transient(
     ops_mlayer_explicit_info_flag,
+    domain = Flag,
     doc = "An explicit map replaces the reference to another operating point."
 )]
 pub struct Av2OpsExtendedLayer {
@@ -374,8 +391,10 @@ pub struct Av2OpsExtendedLayer {
     #[wire(skip)]
     pub xlayer_id: u8,
     /// Sequence requirements of this extended layer.
+    #[wire(domain = Structure)]
     pub ops_seq_profile_tier_level_info: Option<Av2OpsProfileTierLevel>,
     /// Explicit map, inheritance reference, or no map in this OPS.
+    #[wire(domain = Structure)]
     pub ops_mlayer_info: Av2OpsLayerSource,
 }
 
@@ -392,8 +411,10 @@ pub enum Av2OpsLayerSource {
 #[wire(name = "av2_ops_layer_reference", spec = media_standards::AV2, syntax = "5.11", semantics = "6.10.2")]
 pub struct Av2OpsLayerReference {
     /// Identifier of the referenced operating point set.
+    #[wire(domain = Identifier)]
     pub ops_embedded_ops_id: u8,
     /// Zero-based index of the source operating point.
+    #[wire(domain = Numeric)]
     pub ops_embedded_op_index: u8,
 }
 

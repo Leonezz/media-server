@@ -181,6 +181,10 @@ pub enum ParameterOutcome {
 pub struct ParameterChange {
     pub unit: Option<SubUnitId>,
     pub ordinal: u32,
+    /// Index of the producer decision in this RTP record. A config or
+    /// sample ordinal can denote several decisions or no surviving NAL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rtp_commit: Option<u32>,
     pub phase: ParameterPhase,
     pub kind: ParameterKind,
     pub id: Option<u8>,
@@ -376,6 +380,17 @@ impl ParameterTimeline {
         phase: ParameterPhase,
         effect: ParameterEffect,
     ) {
+        self.apply_decision(snapshot, at, phase, effect, None);
+    }
+
+    fn apply_decision(
+        &mut self,
+        snapshot: &mut ParameterSnapshot,
+        at: Position,
+        phase: ParameterPhase,
+        effect: ParameterEffect,
+        rtp_commit: Option<u32>,
+    ) {
         use ParameterEffect as E;
         use ParameterOutcome as O;
         let (kind, id, outcome) = match effect {
@@ -394,6 +409,7 @@ impl ParameterTimeline {
             Arc::make_mut(changes).push(ParameterChange {
                 unit: at.unit,
                 ordinal,
+                rtp_commit,
                 phase,
                 kind,
                 id,
@@ -726,6 +742,43 @@ impl ParameterQuery for AnalysisSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_requires_a_complete_original_observation() {
+        use rtp::RtpParameterDelivery::{Awaiting, Observed, Replay};
+        let replay = Replay {
+            original: FrameId(7),
+        };
+        for original in [
+            None,
+            Some(Awaiting),
+            Some(replay),
+            Some(Observed { incomplete: None }),
+            Some(Observed {
+                incomplete: Some(true),
+            }),
+            Some(Observed {
+                incomplete: Some(false),
+            }),
+        ] {
+            let expected = matches!(
+                original,
+                Some(Observed {
+                    incomplete: Some(false)
+                })
+            );
+            assert_eq!(
+                replay.has_complete_evidence(|id| {
+                    assert_eq!(id, FrameId(7));
+                    original
+                }),
+                expected
+            );
+            if let Some(delivery @ (Observed { .. } | Awaiting)) = original {
+                assert_eq!(delivery.has_complete_evidence(|_| unreachable!()), expected);
+            }
+        }
+    }
 
     #[test]
     fn rtsp_updates_only_announced_ids_while_flv_replaces_all_sets() {

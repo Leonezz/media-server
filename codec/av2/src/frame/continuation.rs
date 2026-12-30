@@ -11,9 +11,13 @@ use crate::{
 /// Continuation range and group flags returned with the source OBU index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Av2Continuation {
+    /// Group header. This form has no frame header copy.
     pub prefix: Av2FrameHeaderPrefix,
+    /// Explicit start and end indices are required for a continuation.
     pub tile_start_and_end_present_flag: bool,
+    /// First tile number, inclusive.
     pub tg_start: u16,
+    /// Last tile number, inclusive.
     pub tg_end: u16,
 }
 

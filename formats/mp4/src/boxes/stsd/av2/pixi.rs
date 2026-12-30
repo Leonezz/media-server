@@ -44,7 +44,7 @@ fn invalid(field: &'static str, reason: &'static str) -> Mp4FormatError {
 pub enum PixelChannelId {
     #[inspect(value = 0)]
     Unused = 0,
-    #[inspect(value = 1)]
+    #[inspect(value = 1, status = unspecified)]
     Unspecified = 1,
     #[inspect(value = 2)]
     FirstColour = 2,
@@ -87,13 +87,39 @@ impl PixelChannelId {
     }
 }
 
+// MPEG w25891 delegates the component representation to ISO/IEC
+// 23001-17:2024 Table 2. The AV2 binding further requires code zero.
+wire_codec::value_table! {
+    PixelComponentFormat, "mp4.pixi.component_format", media_standards::MPEG_W25891, "12.1.10.3",
+    [
+        (Exact(UNSIGNED_INTEGER as u64), Assigned, "UnsignedInteger", "Unsigned samples with the declared channel depth, required for AV2."),
+        (Exact(1), Assigned, "BinaryFloat", "IEEE 754 binary floating-point component, excluded by AV2."),
+        (Exact(2), Assigned, "Complex", "Equal-width real and imaginary floating-point components, excluded by AV2."),
+        (Exact(3), Reserved, "Reserved", "Reserved in ISO/IEC 23001-17:2024 Table 2 and excluded by AV2."),
+    ]
+}
+
+wire_codec::value_table! {
+    SubsamplingType, "mp4.pixi.subsampling_type", media_standards::MPEG_W25891, "12.1.10.3",
+    [
+        (Exact(PixelSubsampling::FULL as u64), Assigned, "Full", "Full horizontal and vertical resolution (4:4:4)."),
+        (Exact(PixelSubsampling::YUV422 as u64), Assigned, "HalfHorizontal", "Half horizontal resolution (4:2:2)."),
+        (Exact(PixelSubsampling::YUV420 as u64), Assigned, "HalfBoth", "Half horizontal and vertical resolution (4:2:0)."),
+        (Exact(3), Assigned, "QuarterHorizontal", "Quarter horizontal resolution (4:1:1)."),
+        (Exact(4), Assigned, "HalfVertical", "Half vertical resolution (4:4:0)."),
+        (Range(5, 15), Reserved, "Reserved", "Reserved sampling factors."),
+    ]
+}
+
 /// Both four-bit code points are preserved, including reserved combinations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "pixel_subsampling", spec = media_standards::MPEG_W25891, syntax = "12.1.10.2", semantics = "12.1.10.3")]
 pub struct PixelSubsampling {
     /// Horizontal and vertical sampling factors relative to the reference grid.
+    #[wire(values = SubsamplingType)]
     pub subsampling_type: u8,
-    /// Sample centre position on that grid.
+    /// Sample centre from the row selected by subsampling_type in Table XX2. For 4:2:0, codes 0 to 5 mean left, centre, top left, top, bottom left and bottom. Codes 6 to 15 are reserved.
+    #[wire(domain = Contextual)]
     pub subsampling_location: u8,
 }
 
@@ -155,17 +181,19 @@ impl PixelSubsampling {
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "pixel_channel", spec = media_standards::MPEG_W25891, syntax = "12.1.10.2", semantics = "12.1.10.3", reference(spec = media_standards::AV2_ISOBMFF_20261221, role = constraint, clause = "3.2.3.2"))]
 #[wire_scope(descriptor, doc = "Packed channel descriptor.")]
-#[wire_transient(reserved, doc = "Reserved zero bit.")]
-#[wire_transient(component_format, doc = "AV2 requires unsigned integer components.")]
-#[wire_transient(subsampling_flag, doc = "Presence of sampling factors and location.")]
-#[wire_transient(channel_label_flag, doc = "Presence of a channel label.")]
+#[wire_transient(reserved, domain = Reserved, doc = "Reserved zero bit.")]
+#[wire_transient(component_format, values = PixelComponentFormat, doc = "Component representation for this channel. AV2 requires code 0 (unsigned integer).")]
+#[wire_transient(subsampling_flag, domain = Flag, doc = "One includes sampling factors and a location. Zero omits both fields.")]
+#[wire_transient(channel_label_flag, domain = Flag, doc = "One adds a NUL-terminated channel label. Zero omits the label.")]
 pub struct Av2PixelChannel {
     /// Meaning of this component.
     #[wire(values = PixelChannelId)]
     pub channel_idc: PixelChannelId,
     /// Explicit sampling pattern, when signalled.
+    #[wire(domain = Structure)]
     pub subsampling: Option<PixelSubsampling>,
     /// NUL-terminated UTF-8 description, without the terminator.
+    #[wire(domain = Text)]
     pub channel_label: Option<String>,
 }
 
@@ -237,20 +265,23 @@ impl Av2PixelChannel {
 /// describe one layer, hence share a single AV2 depth.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "pixi", spec = media_standards::MPEG_W25891, syntax = "12.1.10.2", semantics = "12.1.10.3", reference(spec = media_standards::AV2_ISOBMFF_20261221, role = constraint, clause = "3.2.3.2"))]
-#[wire_transient(version, doc = "Version zero of the PixelInformationBox FullBox.")]
+#[wire_transient(version, domain = Fixed, doc = "Version zero of the PixelInformationBox FullBox.")]
 #[wire_scope(px_flags, doc = "Pixel information flags in the FullBox header.")]
-#[wire_transient(extended_channels, doc = "The low flag bit is always set for AV2.")]
+#[wire_transient(extended_channels, domain = Fixed, doc = "The low flag bit is always set for AV2.")]
 #[wire_transient(
     num_channels,
+    domain = Numeric,
     doc = "Number of depths followed by the same number of channel records."
 )]
 pub struct Av2PixelInformationBox {
-    /// Remaining FullBox flags, preserved without assigning new meanings.
+    /// Bits 1 to 23 of px_flags, preserved independently of the required extended_channels bit.
+    #[wire(domain = Bitmask)]
     other_flags: u32,
     /// Component depth in bits, repeated for each channel.
+    #[wire(domain = Numeric)]
     bits_per_channel: Av2BitDepth,
     /// Extended channel descriptors, in the same order as the depths.
-    #[wire(rename = "channel")]
+    #[wire(domain = Structure, rename = "channel")]
     channels: Vec<Av2PixelChannel>,
 }
 
@@ -545,5 +576,52 @@ impl Av2CodecConfiguration {
             pixi.validate_sequence(seq)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wire_codec::{NodeStatus, ValueDomain, ValueStatus};
+
+    #[test]
+    fn extended_channel_distinguishes_depth_format_and_sampling_grid() {
+        let mut raw = [0, 0, 0, 1, 1, 10, 0x63, 0x23, b'U', 0];
+        let report = Av2PixelInformationBox::inspect_slice(&raw);
+        assert_eq!(report.parsed.unwrap().bits_per_channel(), 10);
+        let depth = report.tree.find_by_path("bits_per_channel[0]").unwrap();
+        assert_eq!(depth.desc.semantics.domain, Some(ValueDomain::Numeric));
+        let format = "channel[0].descriptor.component_format";
+        let sampling = "channel[0].subsampling.subsampling_type";
+        for (path, label) in [
+            ("channel[0].descriptor.channel_idc", "SecondColour"),
+            (format, "UnsignedInteger"),
+            (sampling, "HalfBoth"),
+        ] {
+            let node = report.tree.find_by_path(path).unwrap();
+            assert_eq!(node.value_info().unwrap().label, label);
+        }
+        let location = report
+            .tree
+            .find_by_path("channel[0].subsampling.subsampling_location")
+            .unwrap();
+        assert_eq!(
+            location.desc.semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
+        assert!(location.value_info().is_none());
+
+        raw[7] = 0x53;
+        let reserved = Av2PixelInformationBox::inspect_slice(&raw);
+        assert!(reserved.is_ok());
+        let node = reserved.tree.find_by_path(sampling).unwrap();
+        assert_eq!(node.value_info().unwrap().status, ValueStatus::Reserved);
+
+        // The general representation is assigned, but AV2 excludes it.
+        raw[6] |= 4;
+        let invalid = Av2PixelInformationBox::inspect_slice(&raw);
+        let node = invalid.tree.find_by_path(format).unwrap();
+        assert_eq!(node.status, NodeStatus::Invalid);
+        assert_eq!(node.value_info().unwrap().label, "BinaryFloat");
     }
 }

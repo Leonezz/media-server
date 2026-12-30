@@ -94,11 +94,13 @@ pub struct VvcNeuralBitstream {
 reference(spec=media_standards::H266_V4,clause="Annex D.12.11",role=semantics))]
 #[wire_transient(
     nnpfc_property_present_flag,
+    domain = Flag,
     doc = "Filter properties are present in this message."
 )]
-#[wire_transient(nnpfc_alignment_zero_bit_a, doc = "Align the two URI strings.")]
+#[wire_transient(nnpfc_alignment_zero_bit_a, domain = Reserved, doc = "Align the two URI strings.")]
 #[wire_transient(
     nnpfc_alignment_zero_bit_b,
+    domain = Reserved,
     doc = "Align the ISO/IEC 15938-17 bitstream."
 )]
 #[wire_scope(uri_alignment, doc = "Zero alignment bits before the tag URI.")]
@@ -108,21 +110,28 @@ reference(spec=media_standards::H266_V4,clause="Annex D.12.11",role=semantics))]
 )]
 pub struct VvcNeuralFilterCharacteristics {
     /// Table 20 bit mask. Zero denotes an application-defined purpose.
+    #[wire(domain = Bitmask)]
     pub nnpfc_purpose: u16,
     /// Identifier local to a CLVS.
+    #[wire(domain = Identifier)]
     pub nnpfc_id: u32,
     /// True for a base filter. An update is relative to that base.
+    #[wire(domain = Flag)]
     pub nnpfc_base_flag: bool,
     /// Transport for the filter information.
     #[wire(values=VvcNeuralMode)]
     pub nnpfc_mode_idc: VvcNeuralMode,
     /// Tag URI naming the format of external data.
+    #[wire(domain = Text)]
     pub nnpfc_tag_uri: Option<VvcNeuralText>,
     /// Location as signalled, never accessed.
+    #[wire(domain = Text)]
     pub nnpfc_uri: Option<VvcNeuralText>,
     /// Absence on an update means inheritance from the base.
+    #[wire(domain = Structure)]
     pub properties: Option<VvcNeuralProperties>,
     /// Location of the external format within the payload, without copying.
+    #[wire(domain = Opaque)]
     pub nnpfc_payload_byte: Option<VvcNeuralBitstream>,
 }
 

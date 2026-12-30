@@ -9,10 +9,13 @@ use crate::errors::{Av2CodecError, Av2CodecResult};
 #[wire(name = "av2_gdf_params", spec = media_standards::AV2, syntax = "5.18.7.9", semantics = "6.17.7.5")]
 pub struct Av2Gdf {
     /// Enable selection per block rather than for the entire frame.
+    #[wire(domain = Flag)]
     pub gdf_per_block: bool,
     /// Picture quantizer adjustment.
+    #[wire(domain = Numeric)]
     pub gdf_pic_qc_idx: u8,
     /// Picture adjustment scale index.
+    #[wire(domain = Numeric)]
     pub gdf_pic_scale_idx: u8,
 }
 
@@ -41,20 +44,34 @@ impl Av2Gdf {
     }
 }
 
+wire_codec::value_table! {
+    CdefSecondaryStrength, "av2.cdef_secondary_strength", media_standards::AV2, "5.18.7.10",
+    [
+        (Exact(0), Assigned, "0", "Secondary filter strength 0 before bit-depth scaling."),
+        (Exact(1), Assigned, "1", "Secondary filter strength 1 before bit-depth scaling."),
+        (Exact(2), Assigned, "2", "Secondary filter strength 2 before bit-depth scaling."),
+        (Exact(3), Assigned, "4", "Secondary filter strength 4 before bit-depth scaling."),
+    ]
+}
+
 /// One CDEF strength pair. Secondary values retain the raw two-bit code
 /// (including code three for effective strength four).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_cdef_strength", spec = media_standards::AV2, syntax = "5.18.7.10", semantics = "6.17.7.6")]
-#[wire_transient(cdef_y_pri_zero, doc = "Infer zero primary luma strength.")]
-#[wire_transient(cdef_uv_pri_zero, doc = "Infer zero primary chroma strength.")]
+#[wire_transient(cdef_y_pri_zero, domain = Flag, doc = "Infer zero primary luma strength.")]
+#[wire_transient(cdef_uv_pri_zero, domain = Flag, doc = "Infer zero primary chroma strength.")]
 pub struct Av2CdefStrength {
     /// Explicit primary luma strength, absent for inferred zero.
+    #[wire(domain = Numeric)]
     pub cdef_y_pri_strength: Option<u8>,
     /// Secondary luma strength code.
+    #[wire(values = CdefSecondaryStrength)]
     pub cdef_y_sec_strength: u8,
     /// Explicit primary chroma strength, absent on monochrome or inferred zero.
+    #[wire(domain = Numeric)]
     pub cdef_uv_pri_strength: Option<u8>,
     /// Secondary chroma strength code.
+    #[wire(values = CdefSecondaryStrength)]
     pub cdef_uv_sec_strength: Option<u8>,
 }
 
@@ -79,13 +96,16 @@ impl Av2CdefStrength {
 /// Directional enhancement filter controls.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_cdef_params", spec = media_standards::AV2, syntax = "5.18.7.10", semantics = "6.17.7.6")]
-#[wire_transient(cdef_strengths_minus_1, doc = "Number of strength settings minus one.")]
+#[wire_transient(cdef_strengths_minus_1, domain = Numeric, doc = "Number of strength settings minus one.")]
 pub struct Av2Cdef {
     /// Damping value minus three.
+    #[wire(domain = Numeric)]
     pub cdef_damping_minus_3: u8,
     /// Effective CDEF setting for skipped transforms.
+    #[wire(domain = Flag)]
     pub cdef_on_skip_txfm_frame_enable: bool,
     /// Strength settings in coding order.
+    #[wire(domain = Structure)]
     pub strengths: Vec<Av2CdefStrength>,
 }
 
@@ -119,6 +139,7 @@ impl Av2Cdef {
 #[wire(name = "av2_ccso_parameters", spec = media_standards::AV2, syntax = "5.18.7.12", semantics = "6.17.7.8")]
 #[wire_transient(
     tu_bit,
+    domain = Flag,
     syntax = "4.11.9",
     doc = "One truncated-unary bit of a CCSO offset index."
 )]
@@ -129,31 +150,45 @@ impl Av2Cdef {
 )]
 pub struct Av2CcsoParameters {
     /// Only band offsets are used.
+    #[wire(domain = Flag)]
     pub ccso_bo_only: bool,
-    /// Offset scaling index.
+    /// Offset scaling index and row of the quantization-step table.
+    #[wire(domain = Contextual)]
     pub ccso_scale_idx: u8,
-    /// Edge quantizer index.
+    /// Column of the quantization-step table selected by ccso_scale_idx.
+    #[wire(domain = Contextual)]
     pub ccso_quant_idx: Option<u8>,
     /// Extended filter type.
+    #[wire(values = CcsoFilterPosition)]
     pub ccso_ext_filter: Option<u8>,
     /// Reduce the number of edge classes.
+    #[wire(domain = Flag)]
     pub ccso_edge_clf: bool,
     /// Logarithm of the number of bands.
+    #[wire(domain = Numeric)]
     pub ccso_max_band_log2: u8,
     /// Offset indices in edge-class pair and band order.
+    #[wire(domain = Structure)]
     pub ccso_offset_idx: Vec<u8>,
 }
 
-// §7.19.1 Ccso_Pos, in (dy, dx) order, and CCSO_Quant_Sz.
-const CCSO_POS: [(i8, i8); 7] = [
-    (-1, 0),
-    (0, -1),
-    (-1, -1),
-    (-1, 1),
-    (-1, -2),
-    (1, -2),
-    (0, 2),
-];
+// §6.17.7.8 excludes the last three-bit code.
+const FORBIDDEN_CCSO_FILTER: u64 = 7;
+wire_codec::value_table! {
+    CcsoFilterPosition, "av2.ccso_ext_filter", media_standards::AV2, "7.19.1",
+    [
+        (Exact(0), Assigned, "(-1, 0)", "CCSO vertical and horizontal sample offsets."),
+        (Exact(1), Assigned, "(0, -1)", "CCSO vertical and horizontal sample offsets."),
+        (Exact(2), Assigned, "(-1, -1)", "CCSO vertical and horizontal sample offsets."),
+        (Exact(3), Assigned, "(-1, 1)", "CCSO vertical and horizontal sample offsets."),
+        (Exact(4), Assigned, "(-1, -2)", "CCSO vertical and horizontal sample offsets."),
+        (Exact(5), Assigned, "(1, -2)", "CCSO vertical and horizontal sample offsets."),
+        (Exact(6), Assigned, "(0, 2)", "CCSO vertical and horizontal sample offsets."),
+        (Exact(FORBIDDEN_CCSO_FILTER), Forbidden, "Forbidden", "AV2 prohibits filter index 7."),
+    ]
+}
+
+// §7.19.1 CCSO_Quant_Sz.
 const CCSO_QUANT_SZ: [[u16; 4]; 4] = [
     [16, 8, 32, 0],
     [56, 40, 64, 128],
@@ -174,7 +209,7 @@ impl Av2CcsoParameters {
         } else {
             let q = b.u8_bits(f.ccso_quant_idx, 2)?;
             let ext = b.try_map_bits(f.ccso_ext_filter, 3, |v| {
-                if v >= CCSO_POS.len() as u64 {
+                if v == FORBIDDEN_CCSO_FILTER {
                     return Err(Av2CodecError::invalid("ccso_ext_filter", v));
                 }
                 Ok(v as u8)
@@ -225,14 +260,18 @@ impl Av2CcsoParameters {
 #[wire(name = "av2_ccso_plane", spec = media_standards::AV2, syntax = "5.18.7.12", semantics = "6.17.7.8")]
 #[wire_transient(
     reuse_ccso,
+    domain = Flag,
     doc = "Inherit filter parameters instead of signalling them."
 )]
 pub struct Av2CcsoPlane {
     /// Inherit the reference's block enable map.
+    #[wire(domain = Flag)]
     pub sb_reuse_ccso: bool,
     /// Reference list index used for either kind of reuse.
+    #[wire(domain = Numeric)]
     pub ccso_ref_idx: Option<u8>,
     /// Local parameter set, absent when parameters are inherited.
+    #[wire(domain = Structure)]
     pub parameters: Option<Av2CcsoParameters>,
 }
 
@@ -285,10 +324,11 @@ impl Av2CcsoPlane {
 /// Cross-component sample offsets for the coded planes.
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_ccso", spec = media_standards::AV2, syntax = "5.18.7.12", semantics = "6.17.7.8")]
-#[wire_transient(ccso_planes, doc = "Enable CCSO for this plane.")]
+#[wire_transient(ccso_planes, domain = Flag, doc = "Enable CCSO for this plane.")]
 #[wire_scope(plane, doc = "One plane's CCSO enable and parameters.")]
 pub struct Av2Ccso {
     /// Parameters for enabled planes in Y, U, V order.
+    #[wire(domain = Structure)]
     pub planes: [Option<Av2CcsoPlane>; 3],
     #[wire(skip)]
     size_log2: u8,

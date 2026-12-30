@@ -108,9 +108,31 @@ fn compare_conditional_syntax_uses_paths_with_independent_origins() {
         row["left"]["span"]["media_bits"],
         row["right"]["span"]["media_bits"]
     );
-    let only = fields("slice_header.direct_spatial_mv_pred_flag");
-    assert_eq!(only["data"]["counts"]["left_only"], 1);
-    assert!(only["data"]["rows"][0]["right"].is_null());
+    // The headers have comparable scalars, but the coded slice data is still opaque.
+    // A path filter cannot turn an incomplete read into proof of absence.
+    assert_eq!(r["status"], "partial");
+    let unresolved = fields("slice_header.direct_spatial_mv_pred_flag");
+    assert_eq!(unresolved["data"]["counts"], json!({"unavailable": 1}));
+    let flag = &unresolved["data"]["rows"][0];
+    assert_eq!(flag["left"]["value"], true);
+    assert!(flag["right"].is_null());
+    for side in ["left", "right"] {
+        assert!(
+            unresolved["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| {
+                    d["code"] == "incomplete_syntax"
+                        && d["side"] == side
+                        && d["diagnostics"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|reason| reason["code"] == "opaque_payload")
+                })
+        );
+    }
     let identical = report(&[
         "compare",
         "fields",
@@ -127,7 +149,7 @@ fn compare_conditional_syntax_uses_paths_with_independent_origins() {
     assert_eq!(identical["data"]["counts"]["equal"], 1);
     assert_eq!(identical["data"]["rows"], json!([]));
     assert_eq!(identical["selection"]["right_record"], 453);
-    probe(
+    let missing = json_status(
         &[
             "compare",
             "fields",
@@ -136,12 +158,62 @@ fn compare_conditional_syntax_uses_paths_with_independent_origins() {
             "453",
             "--right-record",
             "451",
+            "--layer",
+            "unit",
+            "--path",
+            "absent",
+            "--require-complete",
+        ],
+        5,
+    );
+    assert_eq!(missing["status"], "partial");
+    assert_eq!(missing["data"]["rows"], json!([]));
+    probe(&["compare", "fields", TRAIN, "--left-record", "453"], 2);
+}
+
+#[test]
+fn complete_parameter_sets_distinguish_one_sided_fields_from_unknown_paths() {
+    // An SPS and a PPS, with both RBSPs completely accounted for.
+    for (left, right, status, side) in [
+        ("0", "1", "left_only", "left"),
+        ("1", "0", "right_only", "right"),
+    ] {
+        let result = report(&[
+            "compare",
+            "fields",
+            RAW,
+            "--left-record",
+            left,
+            "--right-record",
+            right,
+            "--layer",
+            "frame",
+            "--path",
+            "h264_sps.rbsp.profile_idc",
+            "--require-complete",
+        ]);
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["data"]["counts"][status], 1);
+        let row = &result["data"]["rows"][0];
+        assert_eq!(row["status"], status);
+        assert_eq!(row[side]["value"], 66);
+    }
+    probe(
+        &[
+            "compare",
+            "fields",
+            RAW,
+            "--left-record",
+            "0",
+            "--right-record",
+            "1",
+            "--layer",
+            "frame",
             "--path",
             "absent",
         ],
         2,
     );
-    probe(&["compare", "fields", TRAIN, "--left-record", "453"], 2);
 }
 
 #[cfg(feature = "deep-analysis")]

@@ -22,11 +22,12 @@ pub(super) fn index<B: BitCursor>(b: &mut B, field: FieldSpec, count: usize) -> 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "av2_decode_subexp", spec = media_standards::AV2, syntax = "5.18.9.5", semantics = "6.17.9.5")]
 #[wire_scope(bucket, doc = "One subexponential bucket decision.")]
-#[wire_transient(subexp_more_bits, doc = "Advance to the next bucket.")]
-#[wire_transient(subexp_final_bits, doc = "Non-symmetric remainder in the last bucket.")]
-#[wire_transient(subexp_bits, doc = "Fixed-width remainder in a preceding bucket.")]
+#[wire_transient(subexp_more_bits, domain = Flag, doc = "Advance to the next bucket.")]
+#[wire_transient(subexp_final_bits, domain = Numeric, doc = "Non-symmetric remainder in the last bucket.")]
+#[wire_transient(subexp_bits, domain = Numeric, doc = "Fixed-width remainder in a preceding bucket.")]
 pub struct Av2Subexp {
     /// Combined bucket offset and remainder.
+    #[wire(domain = Structure)]
     pub symbol: u16,
 }
 
