@@ -2,8 +2,8 @@
 //! path. Syntax inspection can use these without linking the filterbank.
 use super::{
     ChannelPrefix, CoreElement, CoreMode, EnvelopeData, Extension, FdChannel, FrameContext,
-    FrameElement, FrameEnd, InterTesMode, PvcMode, SbrPrefix, SecondChannel, UsacConfig, UsacFrame,
-    extension::PreRoll,
+    FrameElement, FrameEnd, InterTesMode, Patching, PvcMode, SbrChannels, SbrPrefix, SecondChannel,
+    UsacConfig, UsacFrame, extension::PreRoll,
 };
 use crate::mpeg4_configuration::usac_specific_config::{
     Element, ExtensionType, FrameLength, StereoConfig,
@@ -25,6 +25,8 @@ pub enum UnsupportedTool {
     Crossfade,
     #[error("predictive vector coding")]
     Pvc,
+    #[error("harmonic SBR transposition")]
+    HarmonicSbr,
     #[error("SBR pre-processing")]
     SbrPreprocessing,
     #[error("inter-frame temporal envelope shaping")]
@@ -39,8 +41,6 @@ pub enum SynthesisLimit {
     Sbr(FrameLength),
     #[error("USAC stereo synthesis unavailable for {0:?}")]
     Mps(StereoConfig),
-    #[error("USAC harmonic SBR requires a delayed analysis filterbank")]
-    HarmonicSbr,
     #[error("USAC SBR with LFE is unsupported")]
     SbrLfe,
     #[error("USAC time-warped MDCT is unsupported")]
@@ -58,7 +58,6 @@ impl Diagnostic for SynthesisLimit {
         Some(match *self {
             Self::Sbr(frame) => reason!("aac.usac.sbr", index = u8::from(frame)),
             Self::Mps(mode) => reason!("aac.usac.mps", index = u8::from(mode)),
-            Self::HarmonicSbr => reason!("aac.usac.harmonic_sbr"),
             Self::SbrLfe => reason!("aac.usac.sbr_lfe"),
             Self::TimeWarp => reason!("aac.usac.time_warp"),
             Self::Extension(kind) => reason!("aac.usac.extension", kind = u32::from(kind)),
@@ -71,6 +70,7 @@ impl Diagnostic for SynthesisLimit {
                     UnsupportedTool::ConfigurationChange => "configuration_change",
                     UnsupportedTool::Crossfade => "crossfade",
                     UnsupportedTool::Pvc => "pvc",
+                    UnsupportedTool::HarmonicSbr => "harmonic_sbr",
                     UnsupportedTool::SbrPreprocessing => "sbr_preprocessing",
                     UnsupportedTool::InterTes => "inter_tes",
                 };
@@ -110,11 +110,6 @@ impl UsacConfig {
                     kind => return Err(SynthesisLimit::Extension(kind)),
                 },
             };
-            // The HBE flag shifts the QMF input by one core frame even
-            // when this AU explicitly selects conventional patching.
-            if channel.sbr_config.is_some_and(|sbr| sbr.harmonic_sbr) {
-                return Err(SynthesisLimit::HarmonicSbr);
-            }
             if channel.usac_core_config.tw_mdct {
                 return Err(SynthesisLimit::TimeWarp);
             }
@@ -140,11 +135,19 @@ pub enum FdEntry {
 
 impl SbrPrefix {
     // Configuration enables optional tools. Only the AU selects
-    // preprocessing, PVC mode and temporal shaping.
+    // harmonic transposition, preprocessing, PVC mode and temporal shaping.
     fn unsupported_tool(&self) -> Option<UnsupportedTool> {
         let info = self.update.parameters().map(|p| p.info);
         if info.is_some_and(|i| matches!(i.bs_pvc_mode, Some(PvcMode::Mode1 | PvcMode::Mode2))) {
             return Some(UnsupportedTool::Pvc);
+        }
+        if matches!(
+            self.channels,
+            SbrChannels::Single(Patching::Harmonic(_))
+                | SbrChannels::Coupled(Patching::Harmonic(_))
+                | SbrChannels::Separate([Patching::Harmonic(_), _] | [_, Patching::Harmonic(_)])
+        ) {
+            return Some(UnsupportedTool::HarmonicSbr);
         }
         if info.is_some_and(|i| i.bs_sbr_preprocessing) {
             return Some(UnsupportedTool::SbrPreprocessing);

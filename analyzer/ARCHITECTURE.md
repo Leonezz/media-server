@@ -1422,10 +1422,14 @@ predictor, patch construction, high-band adjustment and QMF banks. Coupled
 channels share timing and inverse filtering while retaining separate
 predictors. Embedded pre-roll primes the entire signal path. Publish the
 new history only after all elements have rendered successfully.
-Reject other ratios, LFE with SBR, MPEG Surround and harmonic SBR
-configurations at binding. HBE changes the analysis delay even on frames
-using conventional patching. Check PVC mode, pre-processing and nonzero
-inter-TES on the actual frame, including any required pre-roll children.
+Reject other ratios, LFE with SBR and MPEG Surround at binding. Check
+harmonic transposition, PVC mode, pre-processing and nonzero inter-TES
+on the actual frame, including any required pre-roll children. Enabling
+HBE in the configuration delays the analysis input by one core frame
+even when the frame selects conventional patching. Each affected channel
+retains its overlapped block until the next successful decode. Startup
+without pre-roll feeds silence to the low bands. Current SBR envelopes,
+tones and noise still drive the high bands.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
 reader. The index marks complete, independent FD pre-roll points. Ingestion
 requires increasing presentation timestamps at the same microsecond
@@ -1449,8 +1453,10 @@ synthesis ramp. The AAC and USAC providers project the same WindowSpan
 contract through the sample index for direct overlap-add output. After
 QMF synthesis, the providers share a projection from QMF slots to output
 sample intervals. Keep core measurements separate from final PCM. Map
-the latter to its current core and SBR sources without claiming that a
-pair of transform terms sums to the selected output sample.
+the latter to the current SBR data and the block supplied to the analysis
+bank. For a delayed block, use the preceding sample or the final embedded
+child. Startup silence has no coded core owner. A pair of transform terms
+cannot describe a selected output sample after QMF synthesis.
 An unsupported active codec constrains whole-track playback. Individual
 records use the provider and configuration of their own slot. A recognized
 unsupported coding tool blocks that packet. Missing or damaged media stays
