@@ -61,6 +61,9 @@ pub(super) fn build(
             sources.push(current(packet.bits.clone()));
             inputs.push(sources);
         } else {
+            if ch.core_input != CoreInput::Current {
+                return Err(AudioIssue::InvalidUnit);
+            }
             append_windows(
                 &mut windows,
                 access,

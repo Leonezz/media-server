@@ -407,6 +407,38 @@ fn conventional_patching_with_hbe_uses_the_previous_overlapped_core() {
 }
 
 #[test]
+fn only_the_element_declaring_harmonic_sbr_delays_its_core() {
+    // The SCE declares HBE. Its neighbouring CPE uses ordinary SBR.
+    let mut group = decoder(&[0x1b, 0x18, 0x84, 0x59, 0x10, 0x2c, 0x80]);
+    let mut mono = decoder(HBE);
+    let mut stereo = decoder(&[0x1b, 0x10, 0x20, 0x59, 0]);
+    let packet = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x06, 0, 0x01, 0x91, 0xd0, 0x05, 0xd9, 0x48, 0x01, 0,
+        0, 0, 0, 0, 0x03, 0, 0x02, 0, 0, 0x14, 0x0c, 0, 0x61, 0x80, 0, 0xc0, 0, 0,
+    ];
+    let pair = &[
+        0x80, 0, 0, 0, 0, 0x01, 0x80, 0x01, 0, 0, 0x0a, 0x06, 0, 0x30, 0xc0, 0, 0x60, 0, 0,
+    ];
+    for index in 0..2 {
+        let output = group.decode(Bytes::from_static(packet)).unwrap();
+        let single = mono.decode(Bytes::from_static(HELD)).unwrap();
+        let channels = decode(&mut stereo, pair);
+        assert_eq!(output.channels.len(), 3);
+        assert_eq!(output.channels[0].core_input, single.channels[0].core_input);
+        assert!(
+            output.channels[1..]
+                .iter()
+                .all(|ch| ch.core_input == CoreInput::Current)
+        );
+        assert_eq!(output.pcm.len(), 2048 * 3);
+        for (i, frame) in output.pcm.as_chunks::<3>().0.iter().enumerate() {
+            assert_eq!(frame[0], single.pcm[i], "AU {index}, sample {i}");
+            assert_eq!(&frame[1..], &channels[2 * i..2 * i + 2]);
+        }
+    }
+}
+
+#[test]
 fn failed_extension_cannot_replace_the_held_input() {
     let mut d = decoder(HBE);
     let mut reference = decoder(HBE);

@@ -1107,6 +1107,82 @@ fn enhanced_audio_comparison_and_errors_respect_each_programme_request() {
 }
 
 #[cfg(feature = "deep-analysis")]
+fn packet_start_bit(source: &[u8], packet: &[u8]) -> usize {
+    source
+        .windows(packet.len())
+        .position(|w| w == packet)
+        .unwrap()
+        * 8
+}
+
+#[cfg(feature = "deep-analysis")]
+#[test]
+fn usac_delayed_qmf_distinguishes_the_two_records_and_the_active_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usac-delay.m4a");
+    let file = path.to_str().unwrap();
+    let asc = &[0xf9, 0x46, 0x23, 0x61, 0, 0x8b, 0x20];
+    let first = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x06, 0, 0x01, 0x91, 0xd0, 0x05, 0xd9, 0x48, 0x01,
+    ][..];
+    let next = &[0x14, 0x80, 0x17, 0xd1, 0x71, 0x0e, 0, 0, 0, 0, 0, 0][..];
+    let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, next])], None);
+    let a = packet_start_bit(&source, first);
+    let b = packet_start_bit(&source, next);
+    std::fs::write(file, source).unwrap();
+    let doctor = report(&["doctor", file, "--decode", "--require-complete"]);
+    let coverage = &doctor["coverage"]["decode"];
+    assert_eq!(coverage["selected"], 2);
+    assert_eq!(coverage["checked"], 2);
+    let sample = report(&[
+        "audio", "sample", file, "--record", "2", "--sample", "1477", "--series",
+    ]);
+    assert_eq!(sample["status"], "partial");
+    let data = &sample["data"];
+    assert!((data["value"].as_f64().unwrap() * 32768. + 509.).abs() < 1.2);
+    let row = |name: &str| {
+        data["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["label"].as_str().unwrap().starts_with(name))
+            .unwrap()
+    };
+    assert!(
+        row("USAC FD")["fields"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(["QMF input", "Previous access unit"]))
+    );
+    assert_eq!(
+        row("Output PCM")["sources"],
+        json!([
+            {"record":1, "media_bits":{"start":a + 1,"end":a + 47}},
+            {"record":2, "media_bits":{"start":b + 38,"end":b + 92}}
+        ])
+    );
+
+    let harmonic = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+    ];
+    std::fs::write(
+        file,
+        analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, harmonic])], None),
+    )
+    .unwrap();
+    let doctor = report(&["doctor", file, "--decode"]);
+    let coverage = &doctor["coverage"]["decode"];
+    assert_eq!(coverage["unavailable"], 1);
+    assert_eq!(coverage["failed"], 0);
+    assert_eq!(coverage["checked"], 1);
+    assert_eq!(coverage["exceptions"][0]["record"], 2);
+    assert_eq!(
+        coverage["exceptions"][0]["reason"],
+        "unsupported_configuration"
+    );
+}
+
+#[cfg(feature = "deep-analysis")]
 #[test]
 fn usac_sample_attributes_overlap_to_the_active_transform_inputs() {
     let dir = tempfile::tempdir().unwrap();
@@ -1116,14 +1192,8 @@ fn usac_sample_attributes_overlap_to_the_active_transform_inputs() {
     let first = &[0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c][..];
     let next = &[0x14, 0x80, 0x17, 0xd1, 0x70][..];
     let source = analyzer_inputs::demo::build_mp4a_chunks(&[(asc, &[first, next])], None);
-    let position = |packet: &[u8]| {
-        source
-            .windows(packet.len())
-            .position(|w| w == packet)
-            .unwrap()
-            * 8
-    };
-    let (a, b) = (position(first), position(next));
+    let a = packet_start_bit(&source, first);
+    let b = packet_start_bit(&source, next);
     std::fs::write(file, source).unwrap();
     let read = |id| {
         report(&[
