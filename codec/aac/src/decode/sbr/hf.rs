@@ -1,4 +1,5 @@
-//! §4.6.18.6–7. The inverse filter is fitted to the low-band signal.
+//! §4.6.18.6–7. Fit the inverse filter to the source low bands for
+//! conventional SBR or to the unadjusted transposed signal for HBE.
 //! The envelope adjuster operates on the target high-band grid, with
 //! independent noise, tonal and smoothing state per channel.
 
@@ -7,11 +8,13 @@ use std::ops::Range;
 use num::complex::Complex64 as C;
 
 use super::{
-    EnvelopeCoding, Packet, pvc,
+    BandInput, EnvelopeCoding, Packet, hbe, pvc,
     qmf::{Bank, Row},
     tables::NOISE,
 };
-use crate::{sbr::InverseFilterMode, usac_frame::InterTesMode};
+use crate::{
+    mpeg4_configuration::sbr_header::SbrPatches, sbr::InverseFilterMode, usac_frame::InterTesMode,
+};
 
 fn predictor(low: &[Row], band: usize) -> (C, C) {
     let (mut r01, mut r02, mut r12) = (C::default(), C::default(), C::default());
@@ -150,6 +153,7 @@ type Curve = [Level; 64];
 
 #[derive(Default, Clone)]
 pub(super) struct Adjustment {
+    hbe: Option<Box<hbe::Transposer>>,
     bw: [f64; 5],
     noise_index: usize,
     phase: usize,
@@ -211,15 +215,16 @@ impl Adjustment {
 
     pub fn process(
         &mut self,
-        low: &[Row],
+        input: BandInput<'_>,
         bank: Bank,
         packet: &mut Packet,
-        previous: Option<&Packet>,
         frame_index: u64,
     ) -> Vec<Row> {
+        let previous = input.previous;
+        let low = input.low;
         let slots = low.len() - bank.history();
         self.prepare(slots, packet, previous, frame_index);
-        let mut rows = self.generate(low, bank, packet);
+        let mut rows = self.generate(input, bank, packet);
         let generated = packet.grid.generation();
         // A PVC tail has been transposed but has no gain yet. Only
         // another PVC frame supplies predictions before the grid starts.
@@ -289,33 +294,89 @@ impl Adjustment {
         rows
     }
 
-    fn generate(&self, low: &[Row], bank: Bank, p: &Packet) -> Vec<Row> {
+    fn generate(&mut self, input: BandInput<'_>, bank: Bank, p: &Packet) -> Vec<Row> {
+        let low = input.low;
         let mut rows = low[2..].to_vec();
-        let start = p.bands.range().start;
+        let bands = p.bands.range();
         for row in &mut rows {
-            row[start..].fill(C::default());
+            row[bands.start..].fill(C::default());
         }
-        let mut predictors = [None; 32];
         let time = p.grid.generation();
-        let gains = p.settings.preprocessing.then(|| {
-            let k0 = usize::from(p.bands.frequencies().master()[0]);
-            pre_gains(&rows[time.clone()], k0, bank)
-        });
-        for (m, source) in p.bands.patches().iter().cloned().flatten().enumerate() {
-            let k = start + m;
-            let (a, b) = *predictors[source].get_or_insert_with(|| predictor(low, source));
-            let group = p
-                .bands
-                .frequencies()
+        let frequencies = p.bands.frequencies();
+        let filter = |rows: &mut [Row],
+                      signal: &[Row],
+                      source: usize,
+                      k: usize,
+                      (a, b): (C, C),
+                      gain: f64| {
+            let group = frequencies
                 .noise_borders()
                 .partition_point(|&edge| edge as usize <= k)
                 - 1;
             let bw = self.bw[group];
             let (a, b) = (a * bw, b * bw * bw);
-            let gain = gains.as_ref().map(|g| g[source]);
             for t in time.clone() {
-                let sample = low[t + 2][source] + a * low[t + 1][source] + b * low[t][source];
-                rows[t][k] = gain.map_or(sample, |g| sample * g);
+                let sample =
+                    signal[t + 2][source] + a * signal[t + 1][source] + b * signal[t][source];
+                rows[t][k] = sample * gain;
+            }
+        };
+        match p.bands.patches() {
+            SbrPatches::Conventional(patches) => {
+                // An explicit conventional AU can precede a harmonic AU.
+                // Advance the vocoder on the same clock with no pitch term.
+                if p.lookahead.is_some() && matches!(bank, Bank::Standard | Bank::Usac8To3) {
+                    if let Some(borders) = frequencies.harmonic_borders() {
+                        hbe::Transposer::advance(
+                            &mut self.hbe,
+                            bank,
+                            borders,
+                            hbe::Operation::Prime { pitch: None },
+                            input,
+                        );
+                    } else {
+                        // Do not resume a pre-change vocoder after an
+                        // intervening grid with no harmonic partition.
+                        self.hbe = None;
+                    }
+                }
+                let gains = p.settings.preprocessing.then(|| {
+                    pre_gains(
+                        &rows[time.clone()],
+                        usize::from(frequencies.master()[0]),
+                        bank,
+                    )
+                });
+                let mut predictors = [None; 32];
+                for (k, source) in bands.zip(patches.iter().cloned().flatten()) {
+                    let coefficients =
+                        *predictors[source].get_or_insert_with(|| predictor(low, source));
+                    filter(
+                        &mut rows,
+                        low,
+                        source,
+                        k,
+                        coefficients,
+                        gains.as_ref().map_or(1., |g| g[source]),
+                    );
+                }
+            }
+            SbrPatches::Harmonic {
+                borders,
+                pitch_in_bins,
+            } => {
+                let high = hbe::Transposer::advance(
+                    &mut self.hbe,
+                    bank,
+                    *borders,
+                    hbe::Operation::Render {
+                        pitch: *pitch_in_bins,
+                    },
+                    input,
+                );
+                for k in bands {
+                    filter(&mut rows, &high, k, k, predictor(&high, k), 1.);
+                }
             }
         }
         rows

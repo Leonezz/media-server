@@ -1,6 +1,6 @@
 //! USAC already has a complete, typed parse for both inspection and
 //! synthesis. Reconstruct levels here without consuming a second bitstream.
-//! ISO/IEC 23003-3:2020 §§7.5–7.6, conventional transposition.
+//! ISO/IEC 23003-3:2020 §§7.5–7.6.
 use super::{
     Channel, ChannelMode, Grid, Output, Packet, SbrHeaderSource, Settings, Synthesis, pvc, qmf,
     scale::{Coding, EnvelopeMemory, PredictionError},
@@ -10,8 +10,8 @@ use crate::{
     mpeg4_configuration::usac_specific_config::{FrameLength, UsacConfig},
     sbr::ScaleKind,
     usac_frame::{
-        CoreElement, EnvelopeData, FrameElement, HeaderSource, SbrChannels, SbrGrid, SbrPrefix,
-        SbrScaleFactors, SbrUpdate, UsacFrame,
+        CoreElement, EnvelopeData, FrameElement, HeaderSource, Patching, SbrChannels, SbrGrid,
+        SbrPrefix, SbrScaleFactors, SbrUpdate, UsacFrame,
     },
 };
 
@@ -92,10 +92,22 @@ fn append_element(
         extra2: header.extra2,
     };
     let data = prefix.spectrum().ok_or_else(missing)?;
-    let bands = data
-        .frequencies
-        .synthesis_bands(header.extra2)
-        .ok_or(DecodeError::SbrPatches { bit })?;
+    let plans = prefix
+        .channels
+        .patching()
+        .iter()
+        .map(|mode| {
+            match mode {
+                Patching::Implicit | Patching::Conventional => {
+                    data.frequencies.synthesis_bands(header.extra2)
+                }
+                Patching::Harmonic(parameters) => data
+                    .frequencies
+                    .harmonic_bands(header.extra2, parameters.sbr_pitch_in_bins),
+            }
+            .ok_or(DecodeError::SbrPatches { bit })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let payload = &data.payload;
     let coupled = matches!(prefix.channels, SbrChannels::Coupled(_));
     let packet_start = packets.len();
@@ -136,7 +148,7 @@ fn append_element(
             source,
             coupled,
             settings,
-            bands.clone(),
+            plans[grid_index].clone(),
             grid,
         );
         packet.lookahead = prefix.delays_core().then(|| core_bits.clone());

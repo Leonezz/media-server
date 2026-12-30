@@ -107,6 +107,16 @@ pub enum SbrChannels {
     Separate([Patching; 2]),
 }
 
+impl SbrChannels {
+    /// Each grid selects its own patching. Coupled channels share a grid.
+    pub(crate) fn patching(&self) -> &[Patching] {
+        match self {
+            Self::Single(mode) | Self::Coupled(mode) => std::slice::from_ref(mode),
+            Self::Separate(modes) => modes,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "usac_sbr_data", spec = media_standards::ISO_23003_3_2020, syntax = "Table 44", semantics = "6.2.12")]
 #[wire_transient(sbr_info_present, doc = "New SBR control parameters follow.")]

@@ -3,6 +3,7 @@
 //! Coupling is resolved before any per-channel synthesis.
 
 mod grid;
+mod hbe;
 mod hf;
 mod ps;
 mod pvc;
@@ -13,7 +14,9 @@ mod usac;
 
 use std::ops::Range;
 
-use crate::mpeg4_configuration::sbr_header::{BandParameters, BsHeaderExtra2, SbrBands, SbrHeader};
+use crate::mpeg4_configuration::sbr_header::{
+    BandParameters, BsHeaderExtra2, SbrBands, SbrHeader, SbrPatches,
+};
 use crate::sbr::InverseFilterMode;
 use crate::usac_frame::InterTesMode;
 
@@ -130,6 +133,8 @@ pub enum LowBandInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SbrEvidence {
     pub low_band_input: LowBandInput,
+    /// Selected generator, before inverse filtering and envelope adjustment.
+    pub patches: SbrPatches,
     pub channel: u8,
     /// Nominal QMF block length, excluding overlap and predictor rows.
     pub frame_slots: usize,
@@ -255,6 +260,7 @@ impl Packet {
         });
         SbrEvidence {
             low_band_input,
+            patches: self.bands.patches().clone(),
             pvc_overlap: overlap.map(|(o, inputs_back)| {
                 let frequencies = o.packet.bands.frequencies();
                 PvcOverlap {
@@ -282,7 +288,8 @@ impl Packet {
             bits: self.bits.clone(),
             header: self.header,
             coupled: self.coupled,
-            preprocessing: self.settings.preprocessing,
+            preprocessing: self.settings.preprocessing
+                && matches!(self.bands.patches(), SbrPatches::Conventional(_)),
             low_delay_grid: self.grid.ld,
             kx: self.bands.frequencies().grid(true)[0],
             high_bands: self.bands.frequencies().grid(true).to_vec(),
@@ -359,6 +366,18 @@ impl Packet {
 struct HeldAnalysis {
     bits: Range<usize>,
     rows: Vec<qmf::Row>,
+    // The older analysis required when rebuilding the transposer.
+    prefix: Option<hbe::Prefix>,
+}
+
+#[derive(Clone, Copy)]
+struct BandInput<'a> {
+    /// The low frequencies delivered to this output.
+    low: &'a [qmf::Row],
+    /// The newest analysis. HBE reads it ahead of delivery.
+    current: &'a [qmf::Row],
+    prefix: Option<&'a hbe::Prefix>,
+    previous: Option<&'a Packet>,
 }
 
 #[derive(Default)]
@@ -434,12 +453,12 @@ impl Channel {
             // ISO/IEC 23003-3:2020 §7.5. HBE reserves one frame even
             // when this channel explicitly selects conventional patches.
             let silence;
-            let signal = if let Some(bits) = p.lookahead.take() {
+            let held = previous.and_then(|c| c.held.as_ref());
+            let signal = if p.lookahead.is_some() {
                 let count = low.len();
-                self.held = Some(HeldAnalysis { bits, rows: low });
                 // The decoder's configuration is fixed across an epoch.
                 // Layout changes require a fresh analysis bank.
-                if let Some(held) = previous.and_then(|c| c.held.as_ref()) {
+                if let Some(held) = held {
                     debug_assert_eq!(held.rows.len(), count);
                     &held.rows[..]
                 } else {
@@ -450,13 +469,26 @@ impl Channel {
             } else {
                 &low
             };
-            self.adjustment.process(
-                signal,
+            let rows = self.adjustment.process(
+                BandInput {
+                    low: signal,
+                    current: &low,
+                    prefix: held.and_then(|p| p.prefix.as_ref()),
+                    previous: previous.and_then(|c| c.last.as_ref()),
+                },
                 bank,
                 p,
-                previous.and_then(|c| c.last.as_ref()),
                 frame_index,
-            )
+            );
+            if let Some(bits) = p.lookahead.take() {
+                let prefix = held.and_then(|old| hbe::Prefix::capture(&old.rows, bank));
+                self.held = Some(HeldAnalysis {
+                    bits,
+                    rows: low,
+                    prefix,
+                });
+            }
+            rows
         } else {
             // LFE and channels awaiting a header use the low bands only.
             // Advance the filterbanks at the same cadence as normal SBR.

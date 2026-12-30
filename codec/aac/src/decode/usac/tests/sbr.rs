@@ -1,6 +1,7 @@
-//! Hand-packed conventional SBR. PCM checkpoints are from FDK AAC
+//! Hand-packed USAC SBR. PCM checkpoints are from FDK AAC
 //! 2.0.3, signed 16-bit output with DRC, limiter and concealment disabled.
 use super::*;
+use crate::mpeg4_configuration::sbr_header::SbrPatches;
 use crate::{
     decode::{LowBandInput, SbrHeaderSource},
     mpeg4_configuration::usac_specific_config::StereoConfig,
@@ -828,11 +829,8 @@ fn failed_extension_cannot_replace_the_held_input() {
     assert_eq!(decode(&mut d, HELD), decode(&mut reference, HELD));
     let harmonic = Bytes::from_static(&[0x14, 0x80, 0x17, 0xd1, 0x70, 0x03, 0x80, 0, 0, 0, 0, 0]);
     assert!(matches!(
-        d.decode_pcm(harmonic),
-        Err(DecodeError::Limit(SynthesisLimit::Unsupported {
-            bit: 38,
-            tool: UnsupportedTool::HarmonicSbr
-        }))
+        d.decode_pcm(harmonic.slice(..harmonic.len() - 2)),
+        Err(DecodeError::Syntax(_))
     ));
     let bad_scale = Bytes::from_static(&[
         0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x06, 0, 0x0f, 0xf1, 0xd0, 0x05, 0xd9, 0x48, 0x01,
@@ -845,34 +843,182 @@ fn failed_extension_cannot_replace_the_held_input() {
 }
 
 #[test]
-fn both_patching_choices_in_a_pair_must_be_conventional() {
-    let pair = &[0x1b, 0x10, 0x24, 0x59, 0];
-    for packet in [
-        [
-            0x80, 0, 0, 0, 0, 0x01, 0x80, 0, 0x29, 0, 0x01, 0xa1, 0x2d, 0, 0x76, 0x41, 0, 0x20,
-            0x20, 0,
-        ]
-        .as_slice(), // coupled
+fn qmf_harmonics_follow_pitch_and_keep_history_across_conventional_frames() {
+    // Same six independent AUs on both core clocks. libxaac S16
+    // checkpoints at a transposed transient and its overlap on return
+    // to conventional SBR. Both the signal and pitch change.
+    let frames: [&[u8]; 6] = [
+        HELD,
         &[
-            0x80, 0, 0, 0, 0, 0x01, 0x40, 0, 0, 0, 0x80, 0, 0x03, 0, 0, 0x28, 0x30, 0x60, 0, 0x30,
-            0, 0,
-        ], // right
+            0x93, 0xe0, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xa4, 0, 0, 0xc8, 0xe8, 0x02, 0xec, 0xa4, 0,
+            0x80,
+        ],
         &[
-            0x80, 0, 0, 0, 0, 0x01, 0x08, 0, 0, 0, 0x80, 0, 0x03, 0, 0, 0x28, 0x30, 0x60, 0, 0x30,
-            0, 0,
-        ], // left
+            0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
+        ],
+        &[
+            0x93, 0xe0, 0x10, 0x49, 0xe3, 0x6d, 0x06, 0, 0x01, 0x91, 0xd0, 0x05, 0xd9, 0x48, 0x01,
+        ],
+        &[
+            0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xd0, 0, 0, 0xc8, 0xe8, 0x02, 0xec, 0xa4, 0,
+            0x80,
+        ],
+        &[
+            0x93, 0xe0, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0x94, 0, 0, 0xc8, 0xe8, 0x02, 0xec, 0xa4, 0,
+            0x80,
+        ],
+    ];
+    let pitches = [
+        None,
+        Some(Some(36)),
+        Some(None),
+        None,
+        Some(Some(80)),
+        Some(Some(20)),
+    ];
+    for (config, expected) in [
+        (HBE, [26, 1625, 1043, 1702, 1201]),
+        (&[0x1a, 0x08, 4, 0x59, 0], [14, 2175, 1387, 2262, 1592]),
     ] {
-        let mut d = decoder(pair);
-        let error = d.decode_pcm(Bytes::copy_from_slice(packet)).unwrap_err();
+        let mut detailed = decoder(config);
+        let mut playback = decoder(config);
+        for (i, (au, pitch)) in frames.into_iter().zip(pitches).enumerate() {
+            let out = detailed.decode(Bytes::from_static(au)).unwrap();
+            assert_eq!(out.pcm, decode(&mut playback, au));
+            match &out.sbr[0].patches {
+                SbrPatches::Conventional(_) => assert_eq!(pitch, None),
+                SbrPatches::Harmonic {
+                    borders,
+                    pitch_in_bins,
+                } => {
+                    assert_eq!(borders.as_slice(), &[13, 26, 37, 45]);
+                    assert_eq!(Some(*pitch_in_bins), pitch);
+                }
+            }
+            if i > 0 {
+                let sample = [960, 960, 131, 1091, 323][i - 1];
+                let actual = out.pcm[sample] * 32768.;
+                assert!(
+                    (actual - expected[i - 1] as f32).abs() < 3.0,
+                    "AU {i}: {actual}"
+                );
+            }
+        }
+        detailed.reset();
+        assert_eq!(
+            decode(&mut detailed, frames[1]),
+            decode(&mut decoder(config), frames[1])
+        );
+    }
+}
+
+#[test]
+fn a_grid_change_rebuilds_the_held_overlap_with_its_own_pitch() {
+    let first = &[
+        0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xa4, 0, 0, 0xd0, 0, 0x20, 0,
+    ];
+    let second = &[
+        0x93, 0xe0, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0xa4, 0, 0, 0xd0, 0, 0x20, 0,
+    ];
+    // Both change the high border. Only the latter also moves k_x.
+    // libxaac S16 checkpoints at the exposed overlap transient.
+    for (change, expected) in [
+        (
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x01, 0x60, 0x29, 0, 0, 0xd0, 0, 0x20, 0,
+            ],
+            1491,
+        ),
+        (
+            &[
+                0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x01, 0xa4, 0x29, 0, 0, 0xd0, 0, 0x20, 0,
+            ],
+            1492,
+        ),
+    ] {
+        let mut clean = decoder(HBE);
+        let mut d = decoder(HBE);
+        for au in [first, second] {
+            assert_eq!(decode(&mut d, au), decode(&mut clean, au));
+        }
         assert!(matches!(
-            error,
-            DecodeError::Limit(SynthesisLimit::Unsupported {
-                bit: 41,
-                tool: UnsupportedTool::HarmonicSbr
-            })
+            d.decode_pcm(Bytes::from_static(&change[..10])),
+            Err(DecodeError::Syntax(_))
         ));
-        assert!(error.diagnostic().is_some());
-        assert!(d.history.is_none());
+        let out = d.decode(Bytes::from_static(change)).unwrap();
+        assert_eq!(out.pcm, decode(&mut clean, change));
+        check(out.pcm[707], expected);
+    }
+}
+
+#[test]
+fn patching_follows_the_shared_or_individual_grids() {
+    let pair = &[0x1b, 0x10, 0x24, 0x59, 0];
+    // Distinct nonzero cores. Switch grid ownership in the same run.
+    let frames: [&[u8]; 5] = [
+        &[
+            0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x4d, 0x80, 0x41, 0x27, 0x8d, 0xb0, 0x18, 0, 0x02,
+            0x90, 0, 0x1a, 0x12, 0xd0, 0x07, 0x64, 0x10, 0x02, 0x02, 0,
+        ],
+        &[
+            0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x4d, 0x80, 0x41, 0x27, 0x8d, 0xb0, 0x14, 0, 0, 0,
+            0x08, 0, 0, 0x30, 0, 0x02, 0x83, 0x06, 0, 0x03, 0, 0,
+        ],
+        &[
+            0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x4d, 0x80, 0x41, 0x27, 0x8d, 0xb0, 0x10, 0x80, 0,
+            0, 0x08, 0, 0, 0x30, 0, 0x02, 0x83, 0x06, 0, 0x03, 0, 0,
+        ],
+        &[
+            0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x4d, 0x80, 0x41, 0x27, 0x8d, 0xb0, 0x1c, 0, 0x0a,
+            0x40, 0, 0x68, 0x4b, 0x40, 0x1d, 0x90, 0x40, 0x08, 0x08, 0,
+        ],
+        &[
+            0x85, 0x20, 0x04, 0x12, 0x78, 0xdb, 0x4d, 0x80, 0x41, 0x27, 0x8d, 0xb0, 0x16, 0, 0, 0,
+            0x20, 0, 0, 0xc0, 0, 0x0a, 0x0c, 0x18, 0, 0x0c, 0, 0,
+        ],
+    ];
+    let choices = [
+        [true, true],
+        [false, true],
+        [true, false],
+        [false, false],
+        [false, false],
+    ];
+    // FDK S16 at startup, libxaac S16 after switching.
+    let expected = [
+        [416, -69],
+        [-619, -127],
+        [735, 213],
+        [1653, 178],
+        [1019, 211],
+    ];
+    let mut d = decoder(pair);
+    let mut plain = decoder(pair);
+    for (i, packet) in frames.into_iter().enumerate() {
+        let frame = d.decode(Bytes::from_static(packet)).unwrap();
+        assert_eq!(frame.pcm, decode(&mut plain, packet));
+        assert_eq!(frame.sbr.len(), 2);
+        for (side, e) in frame.sbr.iter().enumerate() {
+            assert_eq!(e.coupled, matches!(i, 0 | 3));
+            assert_eq!(
+                matches!(e.patches, SbrPatches::Harmonic { .. }),
+                choices[i][side]
+            );
+            if i == 0 {
+                assert_eq!(e.low_band_input, LowBandInput::StartupSilence);
+            } else {
+                let LowBandInput::Delayed(ref owner) = e.low_band_input else {
+                    panic!()
+                };
+                assert_eq!(owner.inputs_back, 1);
+                assert_eq!(owner.bits, frame.channels[side].bits);
+            }
+            let sample = frame.pcm[2 * 1477 + side] * 32768.;
+            assert!(
+                (sample - expected[i][side] as f32).abs() < 3.,
+                "AU {i} channel {side}: {sample}"
+            );
+        }
     }
     let coupled = decode(
         &mut decoder(pair),

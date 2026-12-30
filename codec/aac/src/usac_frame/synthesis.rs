@@ -2,10 +2,11 @@
 //! path. Syntax inspection can use these without linking the filterbank.
 use super::{
     ChannelPrefix, CoreElement, CoreMode, Extension, FdChannel, FrameContext, FrameElement,
-    FrameEnd, Patching, SbrChannels, SbrPrefix, SecondChannel, UsacConfig, UsacFrame,
-    extension::PreRoll,
+    FrameEnd, Patching, SbrPrefix, SecondChannel, UsacConfig, UsacFrame, extension::PreRoll,
 };
-use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType, StereoConfig};
+use crate::mpeg4_configuration::usac_specific_config::{
+    Element, ExtensionType, FrameLength, StereoConfig,
+};
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
@@ -115,19 +116,21 @@ pub enum FdEntry {
 impl SbrPrefix {
     // Configuration enables optional tools. Only the AU selects
     // harmonic transposition and PVC mode.
-    fn unsupported_tool(&self) -> Option<UnsupportedTool> {
-        if matches!(
-            self.channels,
-            SbrChannels::Single(Patching::Harmonic(_))
-                | SbrChannels::Coupled(Patching::Harmonic(_))
-                | SbrChannels::Separate([Patching::Harmonic(_), _] | [_, Patching::Harmonic(_)])
-        ) {
-            return Some(UnsupportedTool::HarmonicSbr);
-        }
-        self.spectrum()?
-            .frequencies
-            .patch_limit()
-            .map(|limit| UnsupportedTool::SbrPatchCount { limit })
+    fn unsupported_tool(&self, length: FrameLength) -> Option<UnsupportedTool> {
+        // Patching and the configured clock are already known when
+        // a dependent AU cannot resolve its inherited frequency grid.
+        let spectrum = self.spectrum();
+        self.channels.patching().iter().find_map(|mode| match mode {
+            Patching::Implicit | Patching::Conventional => spectrum?
+                .frequencies
+                .patch_limit()
+                .map(|limit| UnsupportedTool::SbrPatchCount { limit }),
+            Patching::Harmonic(_) => {
+                (!matches!(length, FrameLength::Sbr2To1 | FrameLength::Sbr8To3)
+                    || spectrum.is_some_and(|s| s.frequencies.harmonic_borders().is_none()))
+                .then_some(UnsupportedTool::HarmonicSbr)
+            }
+        })
     }
 }
 
@@ -169,9 +172,9 @@ impl UsacFrame {
             }
         };
         for child in children {
-            child.check_fd_tools()?;
+            child.check_fd_tools(context.config.frame_length())?;
         }
-        self.check_fd_tools()?;
+        self.check_fd_tools(context.config.frame_length())?;
         Ok(children)
     }
 
@@ -202,13 +205,13 @@ impl UsacFrame {
         }
     }
 
-    fn check_fd_tools(&self) -> Result<(), SynthesisLimit> {
+    fn check_fd_tools(&self, length: FrameLength) -> Result<(), SynthesisLimit> {
         for element in &self.elements {
             let FrameElement::Channel { core, sbr, .. } = element else {
                 continue;
             };
             if let Some(prefix) = sbr
-                && let Some(tool) = prefix.unsupported_tool()
+                && let Some(tool) = prefix.unsupported_tool(length)
             {
                 return Err(SynthesisLimit::Unsupported {
                     bit: prefix.bits.start,

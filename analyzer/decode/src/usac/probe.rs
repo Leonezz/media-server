@@ -8,7 +8,7 @@ use codec_aac::{
         LowBandInput, SbrEvidence, WindowInput,
         usac::{ChannelEvidence, DecodedFrame, Windowing},
     },
-    mpeg4_configuration::usac_specific_config::UsacConfig,
+    mpeg4_configuration::{sbr_header::SbrPatches, usac_specific_config::UsacConfig},
 };
 
 use crate::{
@@ -29,7 +29,7 @@ fn current(bits: std::ops::Range<usize>) -> WindowInput {
 fn qmf_sources(
     ch: &ChannelEvidence,
     packet: &SbrEvidence,
-) -> (Vec<WindowInput>, Option<&'static str>) {
+) -> (Vec<WindowInput>, Option<(&'static str, &'static str)>) {
     let mut timing = None;
     let mut sources = Vec::with_capacity(2 + usize::from(packet.pvc_overlap.is_some()));
     match &packet.low_band_input {
@@ -44,6 +44,15 @@ fn qmf_sources(
             sources.push(input.clone());
         }
     }
+    let timing = timing.map(|input| {
+        let core = if matches!(packet.patches, SbrPatches::Harmonic { .. }) {
+            sources.push(current(ch.bits.clone()));
+            "Harmonic analysis and next frame"
+        } else {
+            "Held for the next frame"
+        };
+        (input, core)
+    });
     if let Some(overlap) = &packet.pvc_overlap {
         sources.push(overlap.input.clone());
     }
@@ -127,9 +136,9 @@ pub(super) fn build(
             ("Maximum SFB", ch.info.max_sfb.to_string()),
             ("Global gain", ch.global_gain.to_string()),
         ];
-        if let Some(input) = timing {
+        if let Some((input, core)) = timing {
             fields.push(("QMF input", input.into()));
-            fields.push(("Current core", "Held for the next frame".into()));
+            fields.push(("Current core", core.into()));
         } else if extended && lfe {
             fields.push(("QMF input", "LFE core only".into()));
         }
@@ -161,7 +170,7 @@ pub(super) fn build(
         if has_packets {
             AudioSynthesis {
                 transform: "Inverse MDCT, overlap-add, spectral band replication and QMF synthesis",
-                history: "The core overlap, SBR predictors and QMF filter state can span earlier inputs or embedded pre-roll. Output ranges identify the current extension and the core that supplied the low bands, if present.",
+                history: "The core overlap, SBR predictors and QMF filter state can span earlier inputs or embedded pre-roll. Output ranges identify the current extension, the core supplying the low bands when present, and any lookahead used for harmonic transposition.",
             }
         } else {
             AudioSynthesis {

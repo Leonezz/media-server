@@ -1,6 +1,6 @@
 mod bands;
 pub(crate) use bands::{BandError, BandMode, BandParameters};
-pub use bands::{SbrBands, SbrFrequencies};
+pub use bands::{HarmonicBorders, SbrBands, SbrFrequencies, SbrPatches};
 pub mod reader;
 pub mod writer;
 

@@ -14,6 +14,7 @@ pub(super) type Row = [C; BANDS];
 pub(super) const SILENCE: Row = [C::new(0., 0.); BANDS];
 
 mod cldfb;
+pub(super) mod critical;
 mod mps;
 mod prototype;
 
@@ -62,6 +63,20 @@ impl Bank {
     }
 }
 
+fn prototype_window(n: usize) -> Vec<f64> {
+    (0..n * 10)
+        .map(|i| {
+            let (index, rem) = (i * 64 / n, i * 64 % n);
+            let a = prototype(index);
+            if rem == 0 {
+                a
+            } else {
+                a + (prototype(index + 1) - a) * (rem as f64 / n as f64)
+            }
+        })
+        .collect()
+}
+
 struct Plan {
     window: Vec<f64>,
     fft: Fourier,
@@ -81,17 +96,7 @@ impl Plan {
             Bank::Standard | Bank::Usac8To3 | Bank::Usac4To1 => (
                 -(n as f64 / 64.) * unit,
                 -255. * PI / 128.,
-                (0..n * 10)
-                    .map(|i| {
-                        let (index, rem) = (i * 64 / n, i * 64 % n);
-                        let a = prototype(index);
-                        if rem == 0 {
-                            a
-                        } else {
-                            a + (prototype(index + 1) - a) * (rem as f64 / n as f64)
-                        }
-                    })
-                    .collect(),
+                prototype_window(n),
             ),
             // Low-delay MPEG Surround works directly on these subbands,
             // including when the low bands are supplied by LD-SBR.
@@ -107,18 +112,30 @@ impl Plan {
                 )
             }
         };
+        Self::modulated(
+            n,
+            window,
+            |bin| C::from_polar(64. / n as f64, analysis_phase * bin),
+            |bin| C::from_polar(1. / 64., synthesis_phase * bin),
+        )
+    }
+
+    fn modulated(
+        n: usize,
+        window: Vec<f64>,
+        analysis: impl Fn(f64) -> C,
+        synthesis: impl Fn(f64) -> C,
+    ) -> Self {
+        let size = 2 * n;
+        let unit = PI / size as f64;
         Self {
             window,
             fft: Fourier::new(size),
             rotate: (0..size)
-                .map(|n| C::from_polar(1., n as f64 * unit))
+                .map(|i| C::from_polar(1., i as f64 * unit))
                 .collect(),
-            analysis: (0..n)
-                .map(|k| C::from_polar(64. / n as f64, analysis_phase * (k as f64 + 0.5)))
-                .collect(),
-            synthesis: (0..size / 2)
-                .map(|k| C::from_polar(1. / 64., synthesis_phase * (k as f64 + 0.5)))
-                .collect(),
+            analysis: (0..n).map(|k| analysis(k as f64 + 0.5)).collect(),
+            synthesis: (0..n).map(|k| synthesis(k as f64 + 0.5)).collect(),
         }
     }
 
@@ -148,6 +165,62 @@ impl Plan {
             (Bank::LowDelay, true) => &LD_LARGE,
         };
         plan.get_or_init(|| Self::new(if full_width { 128 } else { 64 }, bank))
+    }
+}
+
+/// Reused for every slot in one analysis or synthesis pass.
+struct Work {
+    input: [C; 2 * BANDS],
+    bins: [C; 2 * BANDS],
+}
+
+impl Work {
+    fn new() -> Self {
+        Self {
+            input: [C::default(); 2 * BANDS],
+            bins: [C::default(); 2 * BANDS],
+        }
+    }
+}
+
+impl Plan {
+    fn analyze(&self, x: &[f64], low: &mut [C], work: &mut Work) {
+        let Work { input, bins } = work;
+        let n = self.analysis.len();
+        let size = 2 * n;
+        for (i, sample) in input[..size].iter_mut().enumerate() {
+            let mut sum = 0.;
+            for j in (i..10 * n).step_by(size) {
+                sum += x[j] * self.window[j];
+            }
+            *sample = self.rotate[i] * sum;
+        }
+        self.fft.run(&input[..size], &mut bins[..size]);
+        for k in 0..n {
+            low[k] = bins[k] * self.analysis[k];
+        }
+    }
+    fn synthesize(&self, v: &mut [f64], row: &[C], work: &mut Work, mut write: impl FnMut(f64)) {
+        let Work { input, bins } = work;
+        let n = self.synthesis.len();
+        let size = 2 * n;
+        v.copy_within(..9 * size, size);
+        input[n..size].fill(C::default());
+        for k in 0..n {
+            input[k] = row[k] * self.synthesis[k];
+        }
+        self.fft.run(&input[..size], &mut bins[..size]);
+        for i in 0..size {
+            v[i] = (bins[i] * self.rotate[i]).re;
+        }
+        for k in 0..n {
+            let mut sum = 0.;
+            for part in 0..10 {
+                let pos = part * size + (part & 1) * n + k;
+                sum += v[pos] * self.window[part * n + k];
+            }
+            write(sum);
+        }
     }
 }
 
@@ -187,28 +260,16 @@ impl Analysis {
         rows: &mut Vec<Row>,
     ) {
         let n = plan.analysis.len();
-        let size = 2 * n;
         let x = &mut self.samples;
         x.resize(plan.window.len(), 0.);
-        let mut input = [C::new(0., 0.); 128];
-        let mut bins = input;
+        let mut work = Work::new();
         for next in pcm.chunks_exact(n * channels) {
             x.copy_within(..9 * n, n);
             for i in 0..n {
                 x[n - 1 - i] = 32768. * f64::from(next[i * channels + channel]);
             }
-            for (i, sample) in input[..size].iter_mut().enumerate() {
-                let mut sum = 0.;
-                for j in (i..10 * n).step_by(size) {
-                    sum += x[j] * plan.window[j];
-                }
-                *sample = plan.rotate[i] * sum;
-            }
-            plan.fft.run(&input[..size], &mut bins[..size]);
             let mut low = SILENCE;
-            for k in 0..n {
-                low[k] = bins[k] * plan.analysis[k];
-            }
+            plan.analyze(x, &mut low, &mut work);
             rows.push(low);
         }
     }
@@ -227,25 +288,9 @@ impl Synthesis {
         let mut output = Vec::with_capacity(n * rows.len());
         let v = &mut self.history;
         v.resize(size * 10, 0.);
-        let mut input = [C::new(0., 0.); 128];
-        let mut bins = input;
+        let mut work = Work::new();
         for row in rows {
-            v.copy_within(..9 * size, size);
-            for k in 0..n {
-                input[k] = row[k] * plan.synthesis[k];
-            }
-            plan.fft.run(&input[..size], &mut bins[..size]);
-            for i in 0..size {
-                v[i] = (bins[i] * plan.rotate[i]).re;
-            }
-            for k in 0..n {
-                let mut sum = 0.;
-                for part in 0..10 {
-                    let pos = part * size + (part & 1) * n + k;
-                    sum += v[pos] * plan.window[part * n + k];
-                }
-                output.push((sum / 32768.) as f32);
-            }
+            plan.synthesize(v, row, &mut work, |sum| output.push((sum / 32768.) as f32));
         }
         output
     }

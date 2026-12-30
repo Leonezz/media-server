@@ -41,13 +41,42 @@ impl SbrFrequencies {
     }
 }
 
-/// Fully prepared conventional SBR synthesis bands.
+/// Complete QMF band partition for harmonic transposition, ordered
+/// from the first generated subband to the exclusive synthesis limit.
+/// The first, second and third intervals use orders two, three and four.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HarmonicBorders {
+    edges: [u8; 4],
+    len: u8,
+}
+
+impl HarmonicBorders {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.edges[..usize::from(self.len)]
+    }
+}
+
+/// Transposition actually selected for this channel. Each plan supplies
+/// the patch borders for its own limiter, including a coupled element's
+/// shared selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SbrPatches {
+    /// Contiguous source runs in ascending target order.
+    Conventional(Arc<[Range<usize>]>),
+    /// QMF borders of the successive harmonic orders, including both
+    /// endpoints. The pitch is absent when no cross products were coded.
+    Harmonic {
+        borders: HarmonicBorders,
+        pitch_in_bins: Option<u8>,
+    },
+}
+
+/// Fully prepared SBR synthesis bands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SbrBands {
     frequencies: Arc<SbrFrequencies>,
     limiter: Vec<u8>,
-    /// Contiguous source runs, in ascending target frequency.
-    patches: Arc<[Range<usize>]>,
+    patches: SbrPatches,
 }
 
 impl SbrHeader {
@@ -85,15 +114,61 @@ impl SbrFrequencies {
         extra2: Option<BsHeaderExtra2>,
     ) -> Option<SbrBands> {
         let patches = self.patches.as_ref().ok()?;
-        let limiter = limiter(
-            self.grid(false),
-            patches,
-            extra2.map_or(2, |s| s.bs_limiter_bands),
-        );
+        let mut borders = vec![self.low[0]];
+        for patch in patches.iter() {
+            borders.push(borders[borders.len() - 1] + patch.len() as u8);
+        }
         Some(SbrBands {
             frequencies: Arc::clone(self),
-            limiter,
-            patches: Arc::clone(patches),
+            limiter: limiter(&self.low, &borders, extra2),
+            patches: SbrPatches::Conventional(Arc::clone(patches)),
+        })
+    }
+
+    // ISO/IEC 23003-3:2020 §§7.5.3.2, 7.5.4.1 and Figure 7.
+    // For each multiple of k_x, prefer a low-resolution boundary within
+    // three subbands. Otherwise take the last high border at or below it.
+    pub(crate) fn harmonic_borders(&self) -> Option<HarmonicBorders> {
+        let high = self.grid(true);
+        let start = self.low[0];
+        let end = self.low[self.low.len() - 1];
+        let mut edges = [0; 4];
+        edges[0] = start;
+        for order in 2..=4 {
+            let target = order * start;
+            let i = usize::from(order - 1);
+            if target >= end {
+                edges[i] = end;
+                return Some(HarmonicBorders { edges, len: order });
+            }
+            let low = self.low[self.low.partition_point(|&x| x <= target) - 1];
+            let edge = if target - low <= 3 {
+                low
+            } else {
+                high[high.partition_point(|&x| x <= target) - 1]
+            };
+            if edge <= edges[i - 1] {
+                return None;
+            }
+            edges[i] = edge;
+        }
+        None
+    }
+
+    #[cfg(feature = "decode")]
+    pub(crate) fn harmonic_bands(
+        self: &Arc<Self>,
+        extra2: Option<BsHeaderExtra2>,
+        pitch_in_bins: Option<u8>,
+    ) -> Option<SbrBands> {
+        let borders = self.harmonic_borders()?;
+        Some(SbrBands {
+            frequencies: Arc::clone(self),
+            limiter: limiter(&self.low, borders.as_slice(), extra2),
+            patches: SbrPatches::Harmonic {
+                borders,
+                pitch_in_bins,
+            },
         })
     }
 }
@@ -105,8 +180,7 @@ impl SbrBands {
     pub fn limiter_borders(&self) -> &[u8] {
         &self.limiter
     }
-    /// Contiguous source runs in ascending target order.
-    pub fn patches(&self) -> &[std::ops::Range<usize>] {
+    pub fn patches(&self) -> &SbrPatches {
         &self.patches
     }
 
@@ -432,17 +506,14 @@ fn patches(
     Ok(output.into())
 }
 
-fn limiter(low: &[u8], patches: &[std::ops::Range<usize>], density: u8) -> Vec<u8> {
+fn limiter(low: &[u8], borders: &[u8], extra2: Option<BsHeaderExtra2>) -> Vec<u8> {
+    let density = extra2.map_or(2, |s| s.bs_limiter_bands);
     if density == 0 {
         return vec![low[0], low[low.len() - 1]];
     }
     let per_octave = [0., 1.2, 2., 3.][density as usize];
-    let mut borders = vec![low[0]];
-    for patch in patches {
-        borders.push(borders[borders.len() - 1] + patch.len() as u8);
-    }
     let mut candidates = low.to_vec();
-    candidates.extend_from_slice(&borders[1..patches.len()]);
+    candidates.extend_from_slice(&borders[1..borders.len() - 1]);
     candidates.sort_unstable();
     candidates.dedup();
     let mut i = 1;
@@ -495,6 +566,28 @@ mod tests {
     }
 
     #[test]
+    fn harmonic_coverage_and_limiter_follow_the_selected_grid() {
+        let mode = BandMode::Usac;
+        for (start, stop, expected) in [
+            (4, 1, &[12, 23][..]),
+            (5, 5, &[13, 26, 32]),
+            (5, 9, &[13, 26, 37, 45]),
+            // At 2*k_x=34 the preceding low edge is 30. Use high edge 32.
+            (9, 6, &[17, 32, 35]),
+        ] {
+            let grid = mode.derive(48_000, params(start, stop)).unwrap();
+            let borders = grid.harmonic_borders().unwrap();
+            assert_eq!(borders.as_slice(), expected);
+            let selected = limiter(&grid.low, borders.as_slice(), None);
+            assert!(expected.iter().all(|b| selected.contains(b)));
+        }
+        let wide = mode.derive(32_000, params(1, 8)).unwrap();
+        assert_eq!(wide.low[0], 12);
+        assert_eq!(wide.low.last(), Some(&49));
+        assert!(wide.harmonic_borders().is_none());
+    }
+
+    #[test]
     fn six_conventional_patches_fit_only_the_quad_rate_budget() {
         let quad = BandMode::Usac4To1;
         let grid = quad.derive(48_000, params(5, 9)).unwrap();
@@ -507,7 +600,10 @@ mod tests {
         assert_eq!(grid.patch_limit(), None);
         let bands = Arc::new(grid).synthesis_bands(None).unwrap();
         assert_eq!(bands.range(), 9..42);
-        assert_eq!(bands.patches(), &[1..8, 2..8, 4..9, 1..8, 4..8, 4..8]);
+        let SbrPatches::Conventional(patches) = bands.patches() else {
+            panic!()
+        };
+        assert_eq!(&**patches, &[1..8, 2..8, 4..9, 1..8, 4..8, 4..8]);
         // Syntax remains inspectable even if the renderer would need seven.
         let wider = quad.derive(48_000, params(7, 13)).unwrap();
         assert_eq!(wider.grid(true).last(), Some(&64));
