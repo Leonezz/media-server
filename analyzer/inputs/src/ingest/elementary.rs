@@ -293,18 +293,26 @@ impl Av2History {
         let x = tu.frames().first()?.header().xlayer_id();
         if tu.waiting_xlayers() != 0
             || tu.ends_previous_multistream()
-            || tu
-                .frames()
-                .iter()
-                .any(|f| f.layer_selection().is_some() || f.is_discarded())
+            || tu.frames().iter().any(|f| {
+                f.is_discarded()
+                    || f.layer_selection().is_some_and(|s| {
+                        s.msdo().is_some()
+                            || s.global().is_some()
+                            || s.local().is_none_or(|l| l.obu().header().xlayer_id() != x)
+                    })
+            })
             || tu.obus().iter().any(|r| {
                 let h = r.obu.header();
                 match h.obu_type {
                     Av2ObuType::TemporalDelimiter | Av2ObuType::Padding => false,
-                    Av2ObuType::LayerConfigurationRecord => true,
-                    // §6.10.1. Local OPS updates and resets only affect
-                    // this X. A global OPS (X=31) still requires full replay.
-                    _ => h.xlayer_id() != x,
+                    // §§6.8.3, 6.10.1. Local OPS and parentless LCRs are
+                    // scoped to this X. A dormant LCR can also name a parent.
+                    _ => {
+                        h.xlayer_id() != x
+                            || r.obu
+                                .layer_configuration_record()
+                                .is_some_and(|lcr| lcr.global_id().is_some())
+                    }
                 }
             })
         {

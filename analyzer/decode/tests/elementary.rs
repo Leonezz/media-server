@@ -1131,6 +1131,94 @@ fn av2_global_point_updates_keep_complete_replay_history() {
 }
 
 #[test]
+fn av2_local_lcr_replay_follows_its_own_x_and_sequence() {
+    use analyzer_inputs::{VideoColor, indexed_video_color};
+
+    let [mut a, mut b, p, q] = independent_av2_units();
+    // §§6.4.1, 6.8.3. Both SHs select local LCR 1 without a parent.
+    // X0 signals BT.709 full, X1 studio. A new X0 CLK selects LCR 2.
+    let mut next = a.clone();
+    a[6] |= 0x08;
+    b[7] |= 0x08;
+    next[6] |= 0x10;
+    a.splice(2..2, [5, 0x40, 4, 0, 0x23, 0x40]);
+    b.splice(2..2, [6, 0xc0, 1, 4, 0, 0x22, 0x40]);
+    next.splice(2..2, [5, 0x40, 8, 0, 0x22, 0x40]);
+    check_independent_av2(
+        &open("local.obu", [&a[..], &b, &p, &q].concat()),
+        [16, 191, 16, 191],
+    );
+
+    let s = open("replace.obu", [&a[..], &b, &p, &next, &q, &p].concat());
+    let graph = s.presentation();
+    assert_eq!(graph.pictures().len(), 6);
+    let mut warm = playback().video();
+    // AVM 1.0.0 on X0 K P K P and X1 K P. Jump back across X0's
+    // declaration change as well as forward through X1's older history.
+    for (i, y, full) in [
+        (0, 16, true),
+        (3, 16, false),
+        (5, 16, false),
+        (1, 191, false),
+        (4, 191, false),
+        (2, 16, true),
+    ] {
+        let picture = &graph.pictures()[i];
+        let record = graph.action(picture.producer).unwrap().record;
+        assert_eq!(
+            indexed_video_color(&s, record),
+            Some(VideoColor::new(1, 1, 1, full))
+        );
+        for video in [&mut warm, &mut playback().video()] {
+            let selected = VideoSelection::Picture(picture.id);
+            let frame = ready(video.decode_selection(&s, record, selected, || false));
+            assert!(frame.planes.as_u8().unwrap()[0].iter().all(|&v| v == y));
+        }
+    }
+}
+
+#[test]
+fn av2_parent_lcr_and_msdo_still_require_physical_replay() {
+    use analyzer_inputs::ingest::elementary::{FrameSyntax, assemblies};
+
+    let [mut a, _, p, _] = independent_av2_units();
+    // Local 1 references global 1 (§7.3.8.3), even with just X0 present.
+    a[6] |= 0x08;
+    a.splice(
+        2..2,
+        [
+            10, 0xc0, 31, 0x20, 0, 0, 0, 0x40, 0, 0, 0x40, 5, 0x40, 0x24, 0, 0, 0x40,
+        ],
+    );
+    let s = open("parent.obu", [a, p].concat());
+    let frames = assemblies(&s).unwrap().frames();
+    assert_eq!(frames.len(), 2);
+    assert!(frames.iter().all(|f| f.av2_branch().is_none()));
+
+    // X0 moves to X2 at a CLK. Reuse local ID 1 with a new colour on X2.
+    // The MSDO still controls the new key and the delayed output from X0.
+    let mut data = include_bytes!("../../../codec/av2/tests/data/avm-x-renumber.obu").to_vec();
+    data[15] = 0x20;
+    data[560] = 0x20;
+    data.splice(555..555, [6, 0xc0, 2, 4, 0, 0x22, 0x40]);
+    data.splice(11..11, [5, 0x40, 4, 0, 0x23, 0x40]);
+    let moved = check_extended_streams(data);
+    for frame in assemblies(&moved).unwrap().frames() {
+        assert!(frame.av2_branch().is_none());
+        let FrameSyntax::Av2 { header, color, .. } = frame.syntax else {
+            panic!("AV2")
+        };
+        let expected = match header.xlayer_id() {
+            0 => Some(true),
+            1 => None,
+            2 => Some(false),
+            _ => panic!("unexpected extended layer"),
+        };
+        assert_eq!(color.map(|c| c.full_range), expected);
+    }
+}
+
+#[test]
 fn av2_independent_x_replay_does_not_treat_an_ivf_tick_as_a_single_layer() {
     let [a, b, p, q] = independent_av2_units();
     // A record can start with X1's key before an X0 delta. Two unrelated
@@ -1323,7 +1411,7 @@ fn av2_extended_layers_keep_separate_producers_through_local_restart_and_seek() 
     }
 }
 
-fn check_extended_streams(data: impl Into<Bytes>) {
+fn check_extended_streams(data: impl Into<Bytes>) -> AnalysisSession {
     let s = open("mixed.obu", data);
     let graph = s.presentation();
     assert_eq!(graph.pictures().len(), 8);
@@ -1373,6 +1461,7 @@ fn check_extended_streams(data: impl Into<Bytes>) {
         format!("{:x}", color.finalize()),
         "038487df30918cc2723a53ecdcad1b4462b8fb5c3238e90c752661b5965020e7"
     );
+    s
 }
 
 #[test]
