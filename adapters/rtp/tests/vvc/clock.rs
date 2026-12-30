@@ -9,13 +9,20 @@ const K4: &[u8] = include_bytes!("../../../../codec/vvc/tests/vvenc-cra.vvc");
 const BASE: u32 = u32::MAX - 15_000;
 
 fn receive(source: &[(&VvcAccessUnit, u32)], don: bool) -> (Vec<RtpIngestFrame>, Vec<RtpError>) {
-    let fmtp = if don {
-        "sprop-sublayer-id=5;sprop-max-don-diff=1;sprop-depack-buf-bytes=65536"
-    } else {
-        "sprop-sublayer-id=5"
-    };
+    receive_at(source, don, 5)
+}
+
+fn receive_at(
+    source: &[(&VvcAccessUnit, u32)],
+    don: bool,
+    tid: u8,
+) -> (Vec<RtpIngestFrame>, Vec<RtpError>) {
+    let mut fmtp = format!("sprop-sublayer-id={tid}");
+    if don {
+        fmtp.push_str(";sprop-max-don-diff=1;sprop-depack-buf-bytes=65536");
+    }
     let spec =
-        RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, Some(fmtp)).unwrap();
+        RtpTrackSpec::negotiated(RtpVideoCodec::H266, 117, 90_000, None, Some(&fmtp)).unwrap();
     let mut tx = spec.packetizer(7, MTU).unwrap();
     let mut rx = receiver(&spec);
     rx.enable_packet_lineage();
@@ -69,6 +76,196 @@ fn mux(frames: &[RtpIngestFrame]) {
         mux.push_frame(&f.frame, &mut bytes).unwrap();
     }
     assert!(!bytes.is_empty());
+}
+
+const TIMED: &[u8] = include_bytes!("../../../../codec/vvc/tests/vtm-hrd-6.vvc");
+#[path = "../../../../codec/vvc/tests/support/hrd.rs"]
+mod hrd;
+const TIMED_T2: &[u8] = &hrd::corrected_t2();
+
+#[test]
+fn rtp_uses_the_bound_removal_schedule_for_vvc_decode_time() {
+    for (data, display, step) in [
+        (TIMED, &[4, 8, 6, 5, 7, 9][..], 1),
+        // OPI selects T2. Removals advance by four ticks even as the
+        // output delays change across the second BP.
+        (TIMED_T2, &[8, 24, 16, 12, 20, 40, 35, 31, 39, 47][..], 4),
+    ] {
+        let units = assemble(data);
+        let source = units
+            .iter()
+            .zip(display)
+            .map(|(u, &t)| (u, t * 3000))
+            .collect::<Vec<_>>();
+        let tid = units[0].operating_point().highest_tid();
+        for don in [false, true] {
+            let (short, errors) = receive_at(&source[..1], don, tid);
+            assert!(errors.is_empty(), "{errors:?}");
+            let (frames, errors) = receive_at(&source, don, tid);
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(short.len(), 2);
+            assert!(short[0].frame.is_sequence_header());
+            assert_eq!(short[0].frame.get_decode_timestamp_ns(), 0);
+            assert_eq!(short[1].frame.get_decode_timestamp_ns(), 0);
+            assert_eq!(
+                short[1].frame.get_presentation_timestamp_ns(),
+                frames[1].frame.get_presentation_timestamp_ns()
+            );
+            let mut video = frames.iter().filter(|f| !f.frame.is_sequence_header());
+            for (i, &pts) in display.iter().enumerate() {
+                let f = video.next().unwrap();
+                assert_eq!(
+                    ns_to_ticks_mod33(f.frame.get_decode_timestamp_ns(), 0).get(),
+                    i as u64 * step * 3000
+                );
+                assert_eq!(
+                    ns_to_ticks_mod33(f.frame.get_presentation_timestamp_ns(), 0).get(),
+                    u64::from(pts) * 3000
+                );
+                assert_eq!(f.rtp_timestamp, Some(BASE.wrapping_add(pts * 3000)));
+            }
+            assert!(video.next().is_none());
+            mux(&frames);
+        }
+    }
+}
+
+#[test]
+fn a_change_of_hrd_sublayer_preserves_the_rtp_epoch_during_repriming() {
+    let units = assemble(TIMED_T2);
+    let display = [8, 24, 16, 12, 20, 40, 35, 31, 39, 47];
+    let source = units
+        .iter()
+        .zip(display.map(|t| t * 3000))
+        .collect::<Vec<_>>();
+    for don in [false, true] {
+        // This SDP allows T4. Only the first CVS explicitly selects
+        // T2 in its first AU, so its delay predictor cannot continue.
+        let (frames, errors) = receive_at(&source, don, 4);
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut last = None;
+        let mut video = frames.iter().filter(|f| !f.frame.is_sequence_header());
+        for (i, t) in display.into_iter().enumerate() {
+            let f = &video.next().unwrap().frame;
+            let MediaFrame::Video {
+                payload: VideoFrameUnit::Vvc { unit },
+                ..
+            } = f
+            else {
+                unreachable!()
+            };
+            assert_eq!(
+                unit.operating_point().highest_tid(),
+                if i < 5 { 2 } else { 4 }
+            );
+            let dt = ns_to_ticks_mod33(f.get_decode_timestamp_ns(), 0).get();
+            let pt = ns_to_ticks_mod33(f.get_presentation_timestamp_ns(), 0).get();
+            assert!(last.is_none_or(|v| v < dt) && dt <= pt);
+            assert_eq!(pt, u64::from(t) * 3000);
+            last = Some(dt);
+        }
+        assert!(video.next().is_none());
+    }
+}
+
+#[test]
+fn hrd_does_not_replace_the_rtp_sampling_instant_or_hide_a_duplicate() {
+    let units = assemble(TIMED);
+    for don in [false, true] {
+        let mut source: Vec<_> = units
+            .iter()
+            .zip([0, 12007, 6000, 3000, 9000, 15000])
+            .collect();
+        let (frames, errors) = receive(&source, don);
+        assert!(errors.is_empty(), "{errors:?}");
+        let stamps = frames
+            .iter()
+            .filter(|f| !f.frame.is_sequence_header())
+            .map(|f| {
+                (
+                    ns_to_ticks_mod33(f.frame.get_decode_timestamp_ns(), 0).get(),
+                    ns_to_ticks_mod33(f.frame.get_presentation_timestamp_ns(), 0).get(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            stamps,
+            [
+                (0, 12000),
+                (3000, 24007),
+                (6000, 18000),
+                (9000, 15000),
+                (12000, 21000),
+                (15000, 27000)
+            ]
+        );
+        // No shift of the RTP epoch, and no use of PT to paper over an
+        // incorrect timestamp when a recording format checks the pair.
+        let mut mux = MpegTsMuxer::new(Default::default()).unwrap();
+        let mut bytes = BytesMut::new();
+        for frame in &frames[..2] {
+            mux.push_frame(&frame.frame, &mut bytes).unwrap();
+        }
+        assert!(mux.push_frame(&frames[2].frame, &mut bytes).is_err());
+        source[4].1 = 0;
+        let (prefix, errors) = receive(&source[..5], don);
+        assert!(
+            matches!(errors.as_slice(), [RtpError::VvcPresentationTime]),
+            "{errors:?}"
+        );
+        assert_eq!(
+            prefix
+                .iter()
+                .filter(|f| !f.frame.is_sequence_header())
+                .count(),
+            4
+        );
+    }
+}
+
+#[test]
+fn an_rtp_pause_or_a_missing_pt_releases_the_remaining_sampling_instants() {
+    let intact = assemble(TIMED);
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(TIMED)).unwrap();
+    let mut reader = VvcAccessUnitAssembler::default();
+    let mut missing = Vec::new();
+    for record in stream.units() {
+        // Remove the final PT, as in the codec's removal-clock regression.
+        if record.nal_range.start != 1159 {
+            missing.extend(reader.push(record.nal.clone(), ()).unwrap());
+        }
+    }
+    missing.extend(reader.finish().unwrap());
+    assert_eq!(missing.len(), intact.len());
+    for (units, pause) in [(&intact, 900_000u32), (&missing, 0)] {
+        let mut display = [0, 12000, 6000, 3000, 9000, 15000];
+        for t in &mut display[1..] {
+            *t += pause;
+        }
+        let source: Vec<_> = units.iter().zip(display).collect();
+        for don in [true, false] {
+            let (frames, errors) = receive(&source, don);
+            assert!(errors.is_empty(), "{errors:?}");
+            let video: Vec<_> = frames
+                .iter()
+                .filter(|f| !f.frame.is_sequence_header())
+                .map(|f| &f.frame)
+                .collect();
+            assert_eq!(video.len(), units.len());
+            for (f, t) in video.iter().zip(display) {
+                assert_eq!(
+                    ns_to_ticks_mod33(f.get_presentation_timestamp_ns(), 0).get(),
+                    12000 + u64::from(t)
+                );
+            }
+            // Releasing K samples eventually consumes the pause. Continuing
+            // the nominal clock here would keep DTS ten seconds behind.
+            assert_eq!(
+                ns_to_ticks_mod33(video[5].get_decode_timestamp_ns(), 0).get(),
+                15000 + u64::from(pause)
+            );
+        }
+    }
 }
 
 #[test]
@@ -128,34 +325,72 @@ fn shrinking_the_window_enforces_the_new_sps_on_the_very_next_picture() {
     }
 }
 
+fn switch_ssrc(
+    first: &VvcAccessUnit,
+    next: &[(&VvcAccessUnit, u32)],
+    send_bye: bool,
+) -> Vec<RtpIngestFrame> {
+    let spec = declared_track(&RtpVvcFmtp::default());
+    let mut rx = receiver(&spec);
+    let mut frames = Vec::new();
+    for (ssrc, units) in [(7, &[(first, 0)][..]), (8, next)] {
+        let mut tx = spec.packetizer(ssrc, MTU).unwrap();
+        for &(unit, ts) in units {
+            for mut pkt in packetize(&mut tx, unit, 0) {
+                pkt.header.timestamp = ts;
+                let mut out = rx.push_rtp(Instant::now(), pkt).unwrap();
+                loop {
+                    assert!(out.rejected_packets.is_empty());
+                    frames.extend(out.frames);
+                    if !out.more {
+                        break;
+                    }
+                    out = rx.poll_watchdog(Instant::now()).unwrap();
+                }
+            }
+        }
+        if ssrc == 7 && send_bye {
+            frames.extend(rx.on_rtcp_bye(Instant::now(), &bye(ssrc)).unwrap().frames);
+        }
+    }
+    frames.extend(rx.finish().frames);
+    frames
+}
+
+#[test]
+fn timed_replacement_reserves_one_removal_interval_after_either_kind_of_source() {
+    let units = assemble(TIMED);
+    let next: Vec<_> = units
+        .iter()
+        .zip([0, 12000, 6000, 3000, 9000, 15000])
+        .collect();
+    for first in [&pictures()[0], &assemble(VVENC_B)[0]] {
+        for send_bye in [false, true] {
+            let frames = switch_ssrc(first, &next, send_bye);
+            let video: Vec<_> = frames
+                .iter()
+                .filter(|f| !f.frame.is_sequence_header())
+                .map(|f| {
+                    (
+                        ns_to_ticks_mod33(f.frame.get_decode_timestamp_ns(), 0).get(),
+                        ns_to_ticks_mod33(f.frame.get_presentation_timestamp_ns(), 0).get(),
+                    )
+                })
+                .collect();
+            assert_eq!(video.len(), next.len() + 1);
+            assert_eq!(video[0], (0, 0));
+            assert_eq!(video[1], (3000, 15000));
+            mux(&frames);
+        }
+    }
+}
+
 #[test]
 fn a_short_ssrc_and_its_reordered_replacement_can_share_the_program_clock() {
     let src = assemble(VVENC_B);
-    let spec = declared_track(&RtpVvcFmtp::default());
+    let next = stream(&src, 0).collect::<Vec<_>>();
     for send_bye in [false, true] {
-        let mut rx = receiver(&spec);
-        let mut frames = Vec::new();
-        for (ssrc, units) in [(7, &src[..1]), (8, &src[..])] {
-            let mut tx = spec.packetizer(ssrc, MTU).unwrap();
-            for (unit, ts) in stream(units, 0) {
-                for mut pkt in packetize(&mut tx, unit, 0) {
-                    pkt.header.timestamp = ts;
-                    let mut out = rx.push_rtp(Instant::now(), pkt).unwrap();
-                    loop {
-                        assert!(out.rejected_packets.is_empty());
-                        frames.extend(out.frames);
-                        if !out.more {
-                            break;
-                        }
-                        out = rx.poll_watchdog(Instant::now()).unwrap();
-                    }
-                }
-            }
-            if ssrc == 7 && send_bye {
-                frames.extend(rx.on_rtcp_bye(Instant::now(), &bye(ssrc)).unwrap().frames);
-            }
-        }
-        frames.extend(rx.finish().frames);
+        let frames = switch_ssrc(&src[0], &next, send_bye);
         let video: Vec<_> = frames
             .iter()
             .filter(|f| !f.frame.is_sequence_header())

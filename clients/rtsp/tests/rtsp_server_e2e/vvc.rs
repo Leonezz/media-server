@@ -382,6 +382,104 @@ async fn vtm_round_trip(
     );
 }
 
+#[path = "../../../../codec/vvc/tests/support/hrd.rs"]
+mod hrd;
+
+#[tokio::test]
+async fn selected_t2_replay_keeps_the_hrd_clock_and_rtp_display_times_across_two_periods() {
+    const STREAM: &[u8] = &hrd::corrected_t2();
+    let stream = VvcAnnexB::decode_exact(Bytes::from_static(STREAM)).unwrap();
+    let mut reader = VvcAccessUnitAssembler::default();
+    let mut units = Vec::new();
+    for record in stream.units() {
+        units.extend(reader.push(record.nal.clone(), ()).unwrap());
+    }
+    units.extend(reader.finish().unwrap());
+    // VTM T2. The second BP has different output delays despite the
+    // same four-tick removal interval. The first IDR comes from replay.
+    let display = [8, 24, 16, 12, 20, 40, 35, 31, 39, 47];
+    assert_eq!(units.len(), display.len());
+    let ns = |ticks: u64| ticks * 1_000_000_000 / 30;
+    let frame = |i: usize| {
+        let mut f = picture(&units[i], ns(display[i]));
+        f.set_decode_timestamp_ns(ns(4 * i as u64));
+        f
+    };
+    let ordered = VvcSendMode::IN_ORDER.with_sublayer_id(2).unwrap();
+    let don = VvcSendMode::slice_first(8192)
+        .unwrap()
+        .with_sublayer_id(2)
+        .unwrap();
+    for (publish, play) in [(ordered, don), (don, ordered)] {
+        let env = TestRtspEnv::start_with_options(None, play).await;
+        let url = format!("rtsp://{}/live/timed", env.addr);
+        let client = |mode| {
+            RtspClient::new(RtspClientConfig {
+                engine: RtspClientEngineConfig {
+                    transport: RtspTransportPreference::TcpInterleaved,
+                    vvc_send_mode: mode,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        };
+        let (tx, publishing) = start_publisher(&url, client(publish), None);
+        tx.send(frame(0)).await.unwrap();
+        tx.send(frame(1)).await.unwrap();
+        env.wait_for("timed", |d| d.video_config.is_some()).await;
+        let (mut rx, playing) = start_player(&format!("{url}?replayGops=1"), client(ordered), None);
+        env.wait_for("timed", subscribed).await;
+        for i in 2..units.len() {
+            tx.send(frame(i)).await.unwrap();
+        }
+        let mut tx = Some(tx);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut i = 0;
+            let mut clock = codec_vvc::access::VvcHrdClock::default();
+            while let Some(item) = rx.next().await {
+                let f = item.frame;
+                if f.is_sequence_header() {
+                    assert_eq!(f.get_decode_timestamp_ns(), ns(i as u64 * 4));
+                    continue;
+                }
+                assert_eq!(
+                    f.get_decode_timestamp_ns(),
+                    ns(i as u64 * 4),
+                    "decode AU {i}"
+                );
+                assert_eq!(
+                    f.get_presentation_timestamp_ns(),
+                    ns(display[i]),
+                    "display AU {i}"
+                );
+                let MediaFrame::Video {
+                    payload: VideoFrameUnit::Vvc { unit },
+                    ..
+                } = f
+                else {
+                    panic!("expected VVC")
+                };
+                assert_eq!(unit.operating_point().highest_tid(), 2);
+                let time = clock.observe(&unit).unwrap().unwrap();
+                assert_eq!((time.removal, time.output), (i as u64 * 4, display[i]));
+                assert_eq!(unit.picture_header(), units[i].picture_header());
+                i += 1;
+                if i == units.len() - 1 {
+                    drop(tx.take()); // release the last interleaved AU
+                }
+            }
+            assert_eq!(i, units.len());
+        })
+        .await
+        .expect("timed VVC replay");
+        assert_eq!(
+            finish(publishing).await.frames_published,
+            units.len() as u64
+        );
+        assert!(finish(playing).await.session_established);
+    }
+}
+
 #[tokio::test]
 async fn vtm_publish_replay_and_live_over_interleaved_tcp() {
     vtm_round_trip(

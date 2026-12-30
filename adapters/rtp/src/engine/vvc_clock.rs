@@ -5,6 +5,11 @@ use super::{
     RtpBufferItem, RtpBufferVideoItem, RtpIngestFrame, RtpIngestOutput, RtpIngestTrackEngine,
 };
 use crate::RtpMediaClock;
+use codec_common::video::VideoFrameUnit;
+use codec_vvc::{
+    VvcAccessUnit,
+    access::{VvcHrdClock, VvcHrdTime},
+};
 use media_core::MediaFrame;
 use rtp_formats::errors::RtpError;
 use std::mem::size_of_val;
@@ -20,6 +25,16 @@ struct Picture {
 }
 
 impl Picture {
+    fn unit(&self) -> Option<&VvcAccessUnit<()>> {
+        match &self.video.frame {
+            MediaFrame::Video {
+                payload: VideoFrameUnit::Vvc { unit },
+                ..
+            } => Some(unit),
+            _ => None,
+        }
+    }
+
     fn bytes(&self) -> usize {
         let mut n = size_of_val(self);
         for f in self.config.iter().chain([&self.video]) {
@@ -71,7 +86,7 @@ impl Anchor {
                 // Growing the window uses only the unassigned decode ticks.
                 (lo - previous.last >= count as i128).then_some(previous.shift)
             }
-            // Successive SSRCs have no common RTP epoch. source_end_ns
+            // Successive SSRCs have no common RTP epoch. next_decode_ns
             // already reserves a tick. Use the new sampling interval once
             // known, keeping that minimum for a single-picture source.
             Self::Replacement if times.len() > 1 => Some(span - lo + (times[1] - lo - 1)),
@@ -80,7 +95,74 @@ impl Anchor {
     }
 }
 
+// The initial BP/PT pair fixes the offset between the first sampling
+// timestamp and removal zero. Keep using the RTP epoch for *every* PTS,
+// including when a later SEI disagrees with its sender (RFC 9328 §4.1).
+struct Signalled {
+    clock: VvcHrdClock,
+    shift: i128,
+    last: Option<i128>,
+    released: Option<i128>,
+}
+
+impl Signalled {
+    fn begin<T>(unit: &VvcAccessUnit<T>, rate: u64) -> Option<Box<Self>> {
+        let mut clock = VvcHrdClock::default();
+        let first = clock.observe(unit).ok()??;
+        Some(Box::new(Self {
+            clock,
+            shift: Self::ticks(first, first.output, rate),
+            last: None,
+            released: None,
+        }))
+    }
+
+    fn anchor(
+        &self,
+        mut source: RtpMediaClock,
+        picture: &Picture,
+        rate: u64,
+        replacing: bool,
+    ) -> Option<RtpMediaClock> {
+        if replacing && let Some((num, den)) = picture.unit()?.fixed_frame_interval() {
+            // As in Anchor::Replacement, next_decode_ns has already reserved
+            // one tick. Here the new fixed cadence is known before the
+            // second picture arrives.
+            let step = (i128::from(num) * i128::from(rate) + i128::from(den) / 2) / i128::from(den);
+            source.origin_ns = source.time_ns(step.max(1) - 1, rate)?;
+        }
+        source.time_ns(self.shift, rate)?;
+        Some(source)
+    }
+
+    // Absolute distances from the BP origin avoid cumulative rounding.
+    fn ticks(time: VvcHrdTime, delay: u64, rate: u64) -> i128 {
+        let scale = i128::from(time.time_scale);
+        (i128::from(delay) * i128::from(time.num_units_in_tick) * i128::from(rate) + scale / 2)
+            / scale
+    }
+
+    fn decode_tick(&mut self, picture: &Picture, tick: i128, rate: u64) -> Option<i128> {
+        let Some(last) = self.last else {
+            // begin() has already observed this AU.
+            return Some(-self.shift);
+        };
+        let time = self.clock.observe(picture.unit()?).ok()??;
+        // Compare absolute offsets from the first sampling instant. A
+        // mismatch in either direction would let the clocks drift apart.
+        // Continue on RTP time alone instead of retiming this picture.
+        if Self::ticks(time, time.output, rate).abs_diff(tick + self.shift) > 1 {
+            return None;
+        }
+        let dt = Self::ticks(time, time.removal, rate) - self.shift;
+        // Independently rounded RTP instants can precede removal by one
+        // tick. Do not move a PTS to make an incompatible schedule fit.
+        (dt <= tick + 1 && dt.min(tick) > last).then_some(dt.min(tick))
+    }
+}
+
 enum Phase {
+    Signalled(Box<Signalled>),
     Priming {
         anchor: Anchor,
         queued: Vec<(i128, Picture)>,
@@ -151,15 +233,53 @@ impl Clock {
         let tick = next
             .extend(timestamp)
             .ok_or(RtpError::VvcPresentationTime)?;
-        let pos = match self.instants.binary_search(&tick) {
+        let mut pos = match self.instants.binary_search(&tick) {
             Ok(_) => return Err(RtpError::VvcPresentationTime),
             Err(pos) => pos,
         };
         // Apply the new bound to this AU. It can overtake at most
         // `depth` of the previous unconsumed presentation instants.
-        let skip = self.instants.len().saturating_sub(depth);
+        let mut skip = self.instants.len().saturating_sub(depth);
         if pos < skip {
             return Err(RtpError::VvcPresentationTime);
+        }
+        if let Phase::Signalled(hrd) = &mut self.phase {
+            if hrd.released.is_some_and(|old| tick <= old) {
+                return Err(RtpError::VvcPresentationTime);
+            }
+            if let Some(dt) = hrd.decode_tick(&picture, tick, self.rate) {
+                let pts = next
+                    .time_ns(tick + hrd.shift, self.rate)
+                    .ok_or(RtpError::VvcPresentationTime)?;
+                let dts = next
+                    .time_ns(dt + hrd.shift, self.rate)
+                    .ok_or(RtpError::VvcPresentationTime)?;
+                self.instants.insert(pos, tick);
+                if self.instants.len() > depth {
+                    let count = self.instants.len() - depth;
+                    hrd.released = Some(self.instants[count - 1]);
+                    self.instants.drain(..count);
+                }
+                hrd.last = Some(dt);
+                self.source = next;
+                picture.emit(pts, dts, out);
+                return Ok(());
+            }
+            // Lost or inapplicable timing cannot be extrapolated. Continue
+            // from the original RTP translation, retaining only instants
+            // still available for assigning strictly increasing DTS.
+            let last = hrd.last.expect("first removal is always available");
+            let last = last.max(hrd.released.unwrap_or(last));
+            self.phase = Phase::Playing(Timeline {
+                shift: hrd.shift,
+                last,
+            });
+            let expired = self.instants.partition_point(|&t| t <= last);
+            self.instants.drain(..expired);
+            pos = pos
+                .checked_sub(expired)
+                .ok_or(RtpError::VvcPresentationTime)?;
+            skip = self.instants.len().saturating_sub(depth);
         }
         if let Phase::Playing(previous) = self.phase
             && depth > self.instants.len()
@@ -221,7 +341,7 @@ impl Clock {
                 timeline.last = first;
                 picture.emit(pts, dts, out);
             }
-            Phase::DiscardUntilRefresh => unreachable!(),
+            Phase::DiscardUntilRefresh | Phase::Signalled(_) => unreachable!(),
         }
         Ok(())
     }
@@ -267,19 +387,28 @@ pub(super) struct Stamp {
     ssrc: u32,
     pt: u8,
     depth: usize,
+    initial: Option<Box<Signalled>>,
 }
 
 impl RtpIngestTrackEngine {
-    pub(super) fn source_end_ns(&self) -> u64 {
-        // Account for one RTP tick between successive decode epochs. Keep
-        // the existing shared anchor policy on non-reordered tracks.
+    fn next_decode_ns(&self) -> u64 {
+        self.timestamp_offset_ns.max(
+            self.latest_pts_ns
+                .saturating_add(1_000_000_000_u64.div_ceil(self.clock_rate)),
+        )
+    }
+
+    /// Return the presentation anchor and the earliest new decode epoch.
+    /// Only two unscheduled sources may share their boundary instant. The
+    /// first AU of the new SSRC decides which anchor applies.
+    pub(super) fn source_boundary_ns(&self) -> (u64, Option<u64>) {
+        let dts = self.primary_ssrc().map(|_| self.next_decode_ns());
         let offset = if self.video_schedule.is_some() {
-            self.latest_pts_ns
-                .saturating_add(1_000_000_000_u64.div_ceil(self.clock_rate))
+            self.next_decode_ns()
         } else {
-            self.latest_pts_ns
+            self.timestamp_offset_ns.max(self.latest_pts_ns)
         };
-        self.timestamp_offset_ns.max(offset)
+        (offset, dts)
     }
 
     pub(super) fn flush_video_schedule(&mut self, out: &mut RtpIngestOutput) {
@@ -302,7 +431,18 @@ impl RtpIngestTrackEngine {
             .dpb_for_tid(tid)
             .map_or(0, |p| usize::from(p.dpb_max_num_reorder_pics));
         let h = &vvc.rtp_header;
-        (depth > 0 || self.video_schedule.is_some()).then_some(Stamp {
+        let fresh = self.clock.is_none()
+            && self
+                .video_schedule
+                .as_ref()
+                .is_none_or(|s| matches!(s.phase, Phase::DiscardUntilRefresh));
+        let initial = if fresh && vvc.unit.config().sequence().timing_hrd.is_some() {
+            Signalled::begin(&vvc.unit, self.clock_rate)
+        } else {
+            None
+        };
+        (depth > 0 || self.video_schedule.is_some() || initial.is_some()).then_some(Stamp {
+            initial,
             timestamp: h.timestamp,
             sequence: h.sequence_number,
             ssrc: h.ssrc,
@@ -313,13 +453,13 @@ impl RtpIngestTrackEngine {
 
     pub(super) fn schedule_picture(
         &mut self,
-        stamp: Stamp,
+        mut stamp: Stamp,
         config: Option<RtpIngestFrame>,
         video: RtpIngestFrame,
         out: &mut RtpIngestOutput,
     ) {
         let start = out.frames.len();
-        if let Err(error) = self.admit_picture(&stamp, Picture { config, video }, out) {
+        if let Err(error) = self.admit_picture(&mut stamp, Picture { config, video }, out) {
             // Preserve the valid earlier prefix. Do not expose a dependent
             // picture or a buffered configuration from the failed epoch.
             if let Some(clock) = &mut self.video_schedule {
@@ -341,7 +481,7 @@ impl RtpIngestTrackEngine {
 
     fn admit_picture(
         &mut self,
-        stamp: &Stamp,
+        stamp: &mut Stamp,
         picture: Picture,
         out: &mut RtpIngestOutput,
     ) -> Result<(), RtpError> {
@@ -366,27 +506,31 @@ impl RtpIngestTrackEngine {
                 }),
             )
         } else {
-            let mut origin = self.timestamp_offset_ns;
-            let replacing = self.source_config.replacement || self.video_schedule.is_some();
-            if self.video_schedule.is_some() {
-                origin = origin.max(
-                    self.latest_pts_ns
-                        .checked_add(1_000_000_000_u64.div_ceil(self.clock_rate))
-                        .ok_or(RtpError::VvcPresentationTime)?,
-                );
-            }
+            let replacement = if self.video_schedule.is_some() {
+                Some(self.next_decode_ns())
+            } else {
+                self.source_config.replacement_dts_ns
+            };
+            let replacing = replacement.is_some();
+            let origin = replacement
+                .unwrap_or(self.timestamp_offset_ns)
+                .max(self.timestamp_offset_ns);
             if origin == u64::MAX && replacing {
                 return Err(RtpError::VvcPresentationTime);
             }
-            let anchor = if replacing {
-                Anchor::Replacement
+            let source = RtpMediaClock::new(stamp.timestamp, origin);
+            if let Some(hrd) = stamp.initial.take()
+                && let Some(bound) = hrd.anchor(source, &picture, self.clock_rate, replacing)
+            {
+                (bound, Phase::Signalled(hrd))
             } else {
-                Anchor::Initial
-            };
-            (
-                RtpMediaClock::new(stamp.timestamp, origin),
-                Phase::priming(anchor),
-            )
+                let anchor = if replacing {
+                    Anchor::Replacement
+                } else {
+                    Anchor::Initial
+                };
+                (source, Phase::priming(anchor))
+            }
         };
         let clock = self.video_schedule.insert(Box::new(Clock {
             source,

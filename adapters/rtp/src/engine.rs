@@ -431,8 +431,9 @@ struct IngestSourceConfig {
     reorder_capacity: usize,
     max_gap_wait: Duration,
     packet_lineage: bool,
-    // Distinct from the retirement lease, which may expire immediately.
-    replacement: bool,
+    // A new decoding schedule needs a distinct first instant even when
+    // two non-reordered sources would share a presentation anchor.
+    replacement_dts_ns: Option<u64>,
 }
 
 struct DtmfIngestState {
@@ -518,7 +519,7 @@ impl RtpIngestTrackEngine {
                 reorder_capacity,
                 max_gap_wait,
                 packet_lineage: false,
-                replacement: false,
+                replacement_dts_ns: None,
             }),
             source: IngestSource::Unbound,
             draining: None,
@@ -650,8 +651,10 @@ impl RtpIngestTrackEngine {
         if cfg.packet_lineage {
             next.enable_packet_lineage();
         }
-        next.source_config.replacement = self.primary_ssrc().is_some();
-        next.timestamp_offset_ns = self.source_end_ns();
+        (
+            next.timestamp_offset_ns,
+            next.source_config.replacement_dts_ns,
+        ) = self.source_boundary_ns();
         if let Some(state) = &self.dtmf {
             next = next.with_telephone_event_pt(state.payload_type, state.sequencer.clock_rate());
         }
@@ -970,7 +973,9 @@ impl RtpIngestTrackEngine {
             };
             out.draining_ssrc = Some(ssrc);
             if !out.more {
-                self.timestamp_offset_ns = self.timestamp_offset_ns.max(previous.source_end_ns());
+                let (offset, dts) = previous.source_boundary_ns();
+                self.timestamp_offset_ns = self.timestamp_offset_ns.max(offset);
+                self.source_config.replacement_dts_ns = dts;
                 self.draining = None;
             }
             // The replacement shares the normal bounded transport queue.
