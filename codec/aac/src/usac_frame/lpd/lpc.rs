@@ -1,6 +1,6 @@
 //! USAC LPC filter parameters in bitstream order, Tables 36, 38 and 148.
 //! Filter numbering follows the superframe boundary rather than transmission order.
-use super::{AACCodecError, AACCodecResult, Division, LineSpectrum, LpcSpectra};
+use super::{AACCodecError, AACCodecResult, Division, LineSpectrum, LpcBoundary, LpcSpectra, Plan};
 use crate::usac_frame::{AvqIndex, avq::NumberCoding};
 use wire_codec::{BitCursor, InspectLabel, SyntaxValue, WireSchema};
 
@@ -29,6 +29,31 @@ pub enum LpcMode {
 #[wire(spec=media_standards::ISO_23003_3_2020,syntax="Table 36",semantics="7.13.7")]
 #[wire_scope(lpc_set, doc = "Index of this filter in the superframe.")]
 #[wire_scope(line, doc = "Reconstructed line in frequency order.")]
+#[wire_scope(
+    acelp_prediction,
+    semantics = "7.13.10",
+    doc = "ACELP division at its original superframe index."
+)]
+#[wire_scope(
+    lp_filter,
+    semantics = "7.13.10",
+    doc = "Prediction filter at the midpoint of a 64-sample subframe."
+)]
+#[wire_scope(
+    tap,
+    semantics = "7.13.11",
+    doc = "Coefficient index in ascending powers of the unit delay."
+)]
+#[wire_computed(
+    lp_coefficient,
+    semantics = "7.13.11",
+    doc = "LP polynomial coefficient including the leading one."
+)]
+#[wire_computed(
+    lp_history_missing,
+    local,
+    doc = "At least one prediction boundary needs the preceding LPC4."
+)]
 #[wire_computed(
     lsf_hz,
     semantics = "7.13.8",
@@ -132,8 +157,7 @@ impl LpcData {
 
     pub(super) fn read<C: BitCursor>(
         b: &mut C,
-        first: bool,
-        divisions: [Division; 4],
+        plan: &Plan,
         previous: Option<&LpcFilter>,
     ) -> AACCodecResult<Self> {
         use LpcSet::*;
@@ -142,7 +166,7 @@ impl LpcData {
         let mut spectra =
             C::TRACING.then(|| LpcSpectra::new(previous.and_then(LineSpectrum::absolute)));
         for set in order {
-            if set.present(first, divisions) {
+            if set.present(plan.first_lpd, plan.divisions) {
                 filters.push(b.scope_indexed(LpcFilter::F.lpc_set, set as u32, |b| {
                     let filter = LpcFilter::read(b, set)?;
                     if let Some(spectra) = &mut spectra {
@@ -150,9 +174,62 @@ impl LpcData {
                     }
                     Ok::<_, AACCodecError>(filter)
                 })?);
+                if let Some(spectra) = &spectra {
+                    spectra.inspect_predictors(b, plan, set)?;
+                }
             }
         }
         Ok(Self { filters })
+    }
+}
+
+impl LpcSpectra {
+    // LPC1 completes both intervals in the first half. LPC3 does the same
+    // for the second. Keep the first half visible if LPC3 is truncated.
+    fn inspect_predictors(
+        &self,
+        b: &mut impl BitCursor,
+        plan: &Plan,
+        set: LpcSet,
+    ) -> AACCodecResult<()> {
+        use LpcSet::*;
+        let intervals = match set {
+            Lpc1 => [(Lpc0, Lpc1), (Lpc1, Lpc2)],
+            Lpc3 => [(Lpc2, Lpc3), (Lpc3, Lpc4)],
+            _ => return Ok(()),
+        };
+        let f = &LpcFilter::F;
+        for (left, right) in intervals {
+            if plan.divisions[left as usize] != Division::Acelp {
+                continue;
+            }
+            b.scope_indexed(f.acelp_prediction, left as u32, |b| {
+                let (LpcBoundary::Available(start), LpcBoundary::Available(end)) =
+                    (self.get(left), self.get(right))
+                else {
+                    b.computed(f.lp_history_missing, || (SyntaxValue::Bool(true), None));
+                    return Ok::<_, AACCodecError>(());
+                };
+                for (j, filter) in start.acelp_filters(end, plan.frame).enumerate() {
+                    b.scope_indexed(f.lp_filter, j as u32, |b| filter.inspect(b))?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl super::LpCoefficients {
+    fn inspect(&self, b: &mut impl BitCursor) -> AACCodecResult<()> {
+        let f = &LpcFilter::F;
+        for (k, &value) in self.coefficients().iter().enumerate() {
+            b.scope_indexed(f.tap, k as u32, |b| {
+                b.computed(f.lp_coefficient, || (SyntaxValue::Float(value), None));
+                Ok::<_, AACCodecError>(())
+            })?;
+        }
+        Ok(())
     }
 }
 

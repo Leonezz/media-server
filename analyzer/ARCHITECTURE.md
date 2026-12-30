@@ -1377,6 +1377,12 @@ indices of each complete LPD channel enter syntax history. They supply
 LPC0 on a continuous transition. Missing history leaves interpolated
 LPC1 unresolved while independently recoverable filters remain available.
 Omitted boundaries inside a long TCX block retain a distinct state.
+For an ACELP division, both boundaries must be available before
+interpolating their cosine roots at the three or four subframe midpoints.
+Inspection attaches the monic LP polynomials at the end of LPC1 or LPC3,
+using the original division indices even in mixed TCX schedules. An
+unresolved boundary prevents only the affected prediction intervals.
+The ordinary reader does no interpolation or polynomial expansion.
 TCX shares the arithmetic decoder with FD. Within a superframe the next
 transform uses the preceding transform's model. An ACELP-only
 superframe carries forward the last available model of that channel,

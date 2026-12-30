@@ -13,7 +13,7 @@ use crate::mpeg4_configuration::usac_specific_config::FrameLength;
 use innovation::Layout;
 pub use innovation::{AcelpIndex, AcelpPulse};
 pub use lpc::{LpcData, LpcFilter, LpcMode, LpcSet};
-pub use lsf::{LineSpectrum, LpcBoundary, LpcSpectra};
+pub use lsf::{LineSpectrum, LpCoefficients, LpcBoundary, LpcSpectra};
 use pitch::PitchBook;
 pub use pitch::{PitchIndex, PitchLag};
 use std::borrow::Cow;
@@ -406,9 +406,7 @@ impl Plan {
             });
             k += count;
         }
-        let lpc_data = b.scope(f.lpc_data, |b| {
-            LpcData::read(b, self.first_lpd, self.divisions, previous.lpc4())
-        })?;
+        let lpc_data = b.scope(f.lpc_data, |b| LpcData::read(b, self, previous.lpc4()))?;
         let transition = (self.first_lpd && self.fac_data_present)
             .then(|| {
                 b.scope(f.fd_transition, |b| {
@@ -489,15 +487,19 @@ pub struct AcelpFrame {
 }
 
 impl AcelpFrame {
+    fn subframe_count(frame: FrameLength) -> u32 {
+        const DIVISIONS: u32 = 4;
+        const SUBFRAME_SAMPLES: u32 = innovation::SAMPLES as u32;
+        frame.core_samples() / DIVISIONS / SUBFRAME_SAMPLES
+    }
+
     fn read(
         b: &mut impl BitCursor,
         frame: FrameLength,
         codebook: Layout<()>,
         initial: PitchBook,
     ) -> AACCodecResult<Self> {
-        const DIVISIONS: u32 = 4;
-        const SUBFRAME_SAMPLES: u32 = innovation::SAMPLES as u32;
-        let count = frame.core_samples() / DIVISIONS / SUBFRAME_SAMPLES;
+        let count = Self::subframe_count(frame);
         let mean_energy = b.u8_bits(Self::F.mean_energy, 2)?;
         let mut subframes = Vec::with_capacity(count as usize);
         let mut pitch = initial;

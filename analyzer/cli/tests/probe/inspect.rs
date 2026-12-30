@@ -1205,6 +1205,8 @@ fn usac_acelp_pitch_survives_a_partial_fixed_codebook() {
                 record,
                 "--layer",
                 "unit",
+                "--limit",
+                "4096",
                 "--require-complete",
             ],
             code,
@@ -1255,6 +1257,20 @@ fn usac_acelp_pitch_survives_a_partial_fixed_codebook() {
         .unwrap();
     assert_eq!(second["value"], 488);
     assert_eq!(second["span"]["bits"], json!([102, 102]));
+    let prediction: Vec<_> = rows
+        .iter()
+        .filter(|row| row["name"] == "lp_coefficient")
+        .collect();
+    assert_eq!(prediction.len(), 4 * 4 * 17);
+    for (division, taps) in prediction.as_chunks::<{ 4 * 17 }>().0.iter().enumerate() {
+        let bit = if division < 2 { 1335 } else { 1338 };
+        assert_eq!(taps[0]["value"], 1.0);
+        assert!((taps[1]["value"].as_f64().unwrap() + 0.557149).abs() < 0.0002);
+        for row in taps {
+            assert_eq!(row["span"]["bits"], json!([bit, bit]));
+            assert_eq!(row["span"]["media_bits"], json!([at + bit, at + bit]));
+        }
+    }
     let partial = inspect("2", 5);
     let rows = partial["data"]["rows"].as_array().unwrap();
     assert!(
