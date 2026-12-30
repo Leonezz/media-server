@@ -251,8 +251,8 @@ fn lfe_restricts_nonzero_lines_without_shortening_the_coded_spectrum() {
 #[test]
 fn compact_history_requires_complete_matching_fd_slots_and_owns_no_frame() {
     let cfg = UsacConfig::decode_exact(MONO).unwrap();
-    let saved = checked(MONO, FIRST).0.fd_history(&cfg).unwrap();
-    let ctx = FrameContext::new(&cfg).with_fd_history(&saved);
+    let saved = checked(MONO, FIRST).0.synthesis_history(&cfg).unwrap();
+    let ctx = FrameContext::new(&cfg).with_synthesis_history(&saved);
     let next = UsacFrame::decode_with_exact(NEXT, ctx).unwrap();
     assert!(window(&next).coefficients().take(4).eq([0, 1, -3, 0]));
     let (full, _) = checked(MONO, FIRST);
@@ -274,13 +274,13 @@ fn compact_history_requires_complete_matching_fd_slots_and_owns_no_frame() {
         &[0x19, 0, 0x46, 0x10],
     ] {
         let other = UsacConfig::decode_exact(config).unwrap();
-        assert!(full.fd_history(&other).is_none());
+        assert!(full.synthesis_history(&other).is_none());
         let cold = FrameContext::new(&other);
-        let empty = cold.with_fd_history(&saved);
+        let empty = cold.with_synthesis_history(&saved);
         assert!(empty.core(0).history(history::Side::First).mode().is_none());
     }
     for bytes in [TCX, NEXT] {
-        assert!(checked(MONO, bytes).0.fd_history(&cfg).is_none());
+        assert!(checked(MONO, bytes).0.synthesis_history(&cfg).is_none());
     }
 }
 
@@ -343,8 +343,8 @@ fn pre_roll_starts_cold_without_replacing_a_continuous_history() {
     );
     assert!(!frame.usac_independency_flag);
     assert_eq!(
-        frame.fd_entry(&UsacConfig::decode_exact(ROLL_MONO).unwrap()),
-        Ok(FdEntry::Initial)
+        frame.synthesis_entry(&UsacConfig::decode_exact(ROLL_MONO).unwrap()),
+        Ok(SynthesisEntry::Initial)
     );
     assert!(window(&frame).coefficients().take(4).eq([0, 1, -3, 0]));
 
@@ -511,13 +511,13 @@ fn wrong_input_slot_cannot_be_reported_as_a_pre_roll_tool() {
         let (frame, _) = checked(config, bytes);
         let input = UsacConfig::decode_exact(config).unwrap();
         assert_eq!(
-            frame.fd_priming(FrameContext::new(&wrong)),
+            frame.synthesis_priming(FrameContext::new(&wrong)),
             Err(SynthesisLimit::Layout)
         );
         assert!(
-            matches!(frame.fd_priming(FrameContext::new(&input)),Err(SynthesisLimit::Unsupported {tool: actual, ..}) if actual == tool)
+            matches!(frame.synthesis_priming(FrameContext::new(&input)),Err(SynthesisLimit::Unsupported {tool: actual, ..}) if actual == tool)
         );
-        assert_ne!(frame.fd_entry(&input), Ok(FdEntry::PreRoll));
+        assert_ne!(frame.synthesis_entry(&input), Ok(SynthesisEntry::PreRoll));
     }
 }
 
@@ -534,7 +534,7 @@ fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
     let (switched, _) = checked(old, bytes);
     let (unchanged, _) = checked(ROLL_MONO, bytes);
     assert!(matches!(
-        switched.fd_priming(FrameContext::new(&input)),
+        switched.synthesis_priming(FrameContext::new(&input)),
         Err(SynthesisLimit::Unsupported {
             tool: UnsupportedTool::ConfigurationChange,
             ..
@@ -542,13 +542,19 @@ fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
     ));
     assert_eq!(
         unchanged
-            .fd_priming(FrameContext::new(&repeated))
+            .synthesis_priming(FrameContext::new(&repeated))
             .unwrap()
             .len(),
         1
     );
-    assert_eq!(unchanged.fd_entry(&repeated), Ok(FdEntry::PreRoll));
-    assert_ne!(switched.fd_entry(&input), Ok(FdEntry::PreRoll));
+    assert_eq!(
+        unchanged.synthesis_entry(&repeated),
+        Ok(SynthesisEntry::PreRoll)
+    );
+    assert_ne!(
+        switched.synthesis_entry(&input),
+        Ok(SynthesisEntry::PreRoll)
+    );
     for (frame, wrong) in [
         (&switched, &repeated),
         (&unchanged, &input),
@@ -561,9 +567,9 @@ fn embedded_pre_roll_layout_does_not_replace_the_input_binding() {
             &UsacConfig::decode_exact(&[0x1b, 8, 0xe6, 0, 0x55, 0x90][..]).unwrap(),
         ),
     ] {
-        assert_ne!(frame.fd_entry(wrong), Ok(FdEntry::PreRoll));
+        assert_ne!(frame.synthesis_entry(wrong), Ok(SynthesisEntry::PreRoll));
         assert_eq!(
-            frame.fd_priming(FrameContext::new(wrong)),
+            frame.synthesis_priming(FrameContext::new(wrong)),
             Err(SynthesisLimit::Layout)
         );
     }
@@ -594,46 +600,49 @@ fn independent_outer_fd_does_not_supply_the_first_childs_history() {
         let child = &pre_roll(&frame).access_units[0];
         assert!(!child.usac_independency_flag);
         assert_eq!(child.end == FrameEnd::Aligned, complete);
-        assert_eq!(frame.fd_entry(&config), Ok(FdEntry::Dependent));
+        assert_eq!(
+            frame.synthesis_entry(&config),
+            Ok(SynthesisEntry::Dependent)
+        );
     }
 }
 
 #[test]
-fn only_contributing_pre_roll_children_restrict_fd_synthesis() {
+fn only_contributing_pre_roll_children_restrict_synthesis() {
     let config = UsacConfig::decode_exact(ROLL_MONO).unwrap();
     let (first, _) = checked(ROLL_MONO, ROLL_FIRST);
-    let saved = first.fd_history(&config).unwrap();
+    let saved = first.synthesis_history(&config).unwrap();
     let cold = FrameContext::new(&config);
-    let warm = cold.with_fd_history(&saved);
+    let warm = cold.with_synthesis_history(&saved);
     let lpd = &[
         0x40, 0xe0, 0x20, 0, 0x84, 0x65, 0, 6, 0x63, 0x20, 5, 0xf4, 0x5c,
     ];
     let (frame, _) = checked(ROLL_MONO, lpd);
     assert_eq!(
-        frame.fd_priming(cold),
+        frame.synthesis_priming(cold),
         Err(SynthesisLimit::Unsupported {
             bit: 37,
-            tool: UnsupportedTool::Lpd
+            tool: UnsupportedTool::Tcx
         })
     );
     let (frame, _) = after(ROLL_MONO, &first, lpd);
-    assert!(frame.fd_priming(warm).unwrap().is_empty());
+    assert!(frame.synthesis_priming(warm).unwrap().is_empty());
     let (frame, _) = checked(
         ROLL_MONO,
         &[
             0xc1, 0x20, 0x20, 0, 0xd0, 0xc8, 1, 4, 0x9e, 0x36, 0xc0, 0, 0,
         ],
     );
-    assert_eq!(frame.fd_entry(&config), Ok(FdEntry::PreRoll));
-    assert_eq!(first.fd_entry(&config), Ok(FdEntry::Initial));
+    assert_eq!(frame.synthesis_entry(&config), Ok(SynthesisEntry::PreRoll));
+    assert_eq!(first.synthesis_entry(&config), Ok(SynthesisEntry::Initial));
     assert_eq!(
-        frame.fd_priming(cold).unwrap(),
+        frame.synthesis_priming(cold).unwrap(),
         pre_roll(&frame).access_units
     );
-    assert!(frame.fd_priming(warm).unwrap().is_empty());
+    assert!(frame.synthesis_priming(warm).unwrap().is_empty());
     let other = UsacConfig::decode_exact(MONO).unwrap();
     assert_eq!(
-        frame.fd_priming(FrameContext::new(&other)),
+        frame.synthesis_priming(FrameContext::new(&other)),
         Err(SynthesisLimit::Layout)
     );
 }

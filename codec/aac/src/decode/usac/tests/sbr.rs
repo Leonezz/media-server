@@ -48,7 +48,7 @@ fn eight_to_three_uses_768_core_samples_and_keeps_a_full_synthesis_block() {
     let mut d = decoder(config);
     let mut plain = decoder(config);
     let first = d.decode(Bytes::from_static(START)).unwrap();
-    assert_eq!(first.channels[0].spectrum.len(), 768);
+    assert_eq!(fd_evidence(&first.channels[0]).spectrum.len(), 768);
     assert_eq!(first.pcm.len(), 2048);
     assert_eq!(first.pcm, decode(&mut plain, START));
     assert_eq!(first.sbr[0].frame_slots, 32);
@@ -91,7 +91,7 @@ fn changing_resolution_preserves_predictors_across_both_decode_paths() {
     let first = d.decode(Bytes::from_static(START)).unwrap();
     assert_eq!(first.pcm, decode(&mut pcm, START));
     assert_eq!(first.pcm.len(), 2048);
-    assert_eq!(first.channels[0].spectrum.len(), 1024);
+    assert_eq!(fd_evidence(&first.channels[0]).spectrum.len(), 1024);
     let a = &first.sbr[0];
     assert_eq!(a.header, SbrHeaderSource::Configuration);
     assert_eq!(a.bits, 47..119);
@@ -146,7 +146,12 @@ fn silent_core_still_renders_noise_and_tones() {
             0x80, 0, 0x04, 0x10, 0, 0x28, 0x8e, 0x80, 0x2e, 0xca, 0x40, 0x08,
         ]))
         .unwrap();
-    assert!(first.channels[0].spectrum.iter().all(|&v| v == 0.));
+    assert!(
+        fd_evidence(&first.channels[0])
+            .spectrum
+            .iter()
+            .all(|&v| v == 0.)
+    );
     for (i, v) in [
         (318, -108),
         (577, -345),
@@ -778,7 +783,7 @@ fn eight_to_three_delays_the_768_sample_core_for_conventional_hbe_patches() {
     let mut d = decoder(&[0x1a, 0x08, 0x04, 0x59, 0]);
     let first = d.decode(Bytes::from_static(HELD)).unwrap();
     assert_eq!(first.sbr[0].low_band_input, LowBandInput::StartupSilence);
-    assert_eq!(first.channels[0].spectrum.len(), 768);
+    assert_eq!(fd_evidence(&first.channels[0]).spectrum.len(), 768);
     check(first.pcm[1477], -6);
     let second = d.decode(Bytes::from_static(FOLLOW)).unwrap();
     let LowBandInput::Delayed(ref owner) = second.sbr[0].low_band_input else {
@@ -1154,7 +1159,7 @@ fn four_to_one_renders_both_halves_and_commits_only_complete_frames() {
     let mut d = decoder(config);
     let mut plain = decoder(config);
     let first = d.decode(Bytes::from_static(START)).unwrap();
-    assert_eq!(first.channels[0].spectrum.len(), 1024);
+    assert_eq!(fd_evidence(&first.channels[0]).spectrum.len(), 1024);
     assert_eq!(first.pcm.len(), 4096);
     assert_eq!(first.pcm, decode(&mut plain, START));
     assert_eq!(first.sbr[0].frame_slots, 64);
@@ -1246,6 +1251,6 @@ fn quad_rate_fixvar_carries_twelve_rows_across_a_preprocessing_change() {
 fn configuration_rejects_spatial_rendering_before_decoding() {
     let cfg = UsacConfig::decode_exact(&[0x1b, 0x10, 0x24, 0x59, 0x22, 0, 4][..]).unwrap();
     let expected = SynthesisLimit::Mps(StereoConfig::ResidualMonoSbr);
-    assert_eq!(cfg.check_fd_synthesis(), Err(expected));
+    assert_eq!(cfg.check_synthesis(), Err(expected));
     assert!(matches!(Decoder::try_new(&cfg), Err(DecodeError::Limit(limit)) if limit == expected));
 }

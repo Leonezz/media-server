@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use super::{
-    ChannelState, FrameContext, FrameEnd, FrameLayout, LpcFilter, Model, Previous, SbrHistory,
-    Side, Slot, UsacConfig, UsacFrame,
+    ChannelState, Division, FrameContext, FrameEnd, FrameLayout, LpcFilter, Model, Previous,
+    SbrHistory, Side, Slot, UsacConfig, UsacFrame,
 };
 use crate::usac_frame::spectral::CarriedModel;
 
@@ -16,9 +16,9 @@ pub struct SyntaxHistory {
     pub(super) slots: Box<[SavedSlot]>,
 }
 
-/// A complete set of FD models for the PCM decoder. These do not
+/// A complete set of channel models for the PCM decoder. These do not
 /// include the decoder's prediction, overlap or noise state.
-pub struct FdHistory(pub(super) SyntaxHistory);
+pub struct SynthesisHistory(pub(super) SyntaxHistory);
 
 pub(super) struct SavedSlot {
     first: ChannelState<CarriedModel, Box<LpcFilter>>,
@@ -47,11 +47,15 @@ impl<M, L> ChannelState<M, L> {
         }
     }
 
-    fn complete_fd(&self) -> bool {
+    fn complete_core(&self) -> bool {
         matches!(
             self,
             Self::Fd {
                 window: Some(_),
+                ..
+            } | Self::Lpd {
+                last: Division::Acelp,
+                lpc4: Some(_),
                 ..
             }
         )
@@ -67,11 +71,11 @@ impl SavedSlot {
         .map_models(Model::Carried, Box::as_ref)
     }
 
-    fn complete_fd(&self, slot: &Slot) -> bool {
+    fn complete_core(&self, slot: &Slot) -> bool {
         match slot {
             Slot::Extension { .. } => true,
-            Slot::Single(_) | Slot::Lfe => self.first.complete_fd(),
-            Slot::Pair(_) => self.first.complete_fd() && self.second.complete_fd(),
+            Slot::Single(_) | Slot::Lfe => self.first.complete_core(),
+            Slot::Pair(_) => self.first.complete_core() && self.second.complete_core(),
         }
     }
 }
@@ -103,9 +107,9 @@ impl UsacFrame {
         })
     }
 
-    /// Each FD channel needs a model. A complete eSBR frame also carries its
-    /// syntax state. The caller checks tool support and owns the QMF history.
-    pub fn fd_history(&self, config: &UsacConfig) -> Option<FdHistory> {
+    /// FD requires an arithmetic model, ACELP a terminal LPC filter.
+    /// The caller checks the tool selection and owns the signal history.
+    pub fn synthesis_history(&self, config: &UsacConfig) -> Option<SynthesisHistory> {
         if self.end != FrameEnd::Aligned {
             return None;
         }
@@ -114,7 +118,7 @@ impl UsacFrame {
             .slots
             .iter()
             .zip(&self.layout.slots)
-            .all(|(state, slot)| state.complete_fd(slot))
-            .then_some(FdHistory(saved))
+            .all(|(state, slot)| state.complete_core(slot))
+            .then_some(SynthesisHistory(saved))
     }
 }

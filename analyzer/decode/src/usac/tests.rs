@@ -279,7 +279,7 @@ fn replacing_nested_usac_limits_keeps_other_samples_and_independent_record_error
 }
 
 #[test]
-fn continuous_fd_history_replaces_a_bad_cold_tcx_transition() {
+fn continuous_synthesis_history_replaces_a_bad_cold_tcx_transition() {
     // An LPD random-access child precedes an outer TCX packet expecting
     // FD. Only the uninterrupted stream supplies that predecessor.
     let s = file(&[(PRE_ROLL, &[ROLL_FIRST, ROLL_TRANSITION])]);
@@ -688,6 +688,78 @@ fn leading_lfe_does_not_delay_or_exchange_the_held_stereo_pair() {
             }
         }
     }
+}
+
+#[test]
+fn acelp_replay_keeps_predictor_sources_without_inventing_transform_windows() {
+    // 24 kHz, 1024 samples, all codebook addresses zero. Both AUs set
+    // the independence flag. Only the first starts with a fresh predictor.
+    let asc = &[0xf9, 0x4c, 0x26, 0x21, 0, 0];
+    let mut first = [0; 80];
+    first[0] = 0xc0;
+    first[74..79].copy_from_slice(&[7, 0xed, 0xfd, 0xbf, 0xb6]);
+    let mut next = [0; 78];
+    next[..2].copy_from_slice(&[0xc0, 0x10]);
+    next[74..].copy_from_slice(&[7, 0xed, 0xfd, 0xb0]);
+    let s = file(&[(asc, &[&first, &next])]);
+    let caps = s.track_capabilities(TrackId(0)).unwrap();
+    assert!(
+        caps.preview_compatible && caps.syntax_inspectable,
+        "{caps:?} {:?}",
+        s.diagnostics
+    );
+    let mut cursor = crate::playback().audio();
+    let selected = cursor.decode_audio(&s, FrameId(2)).unwrap();
+    assert_eq!(
+        (selected.sample_rate, selected.samples.len()),
+        (24_000, 1024)
+    );
+    // FDK AAC 2.0.3, no limiter or DRC.
+    for (&value, expected) in selected.samples.iter().zip([7., 14., 18., 20., 14., 7.]) {
+        assert!((value * 32768. - expected).abs() < 1.);
+    }
+    let probe = selected.probe.as_ref().unwrap();
+    let [core] = probe.regions.as_slice() else {
+        panic!()
+    };
+    assert!(probe.windows.is_empty());
+    assert!(core.label.starts_with("USAC ACELP"));
+    assert_eq!(core.series.len(), 4);
+    assert_eq!(core.series[3].values, selected.samples);
+    assert_eq!(core.sources.len(), 2);
+    for (source, id, end) in [
+        (&core.sources[0], FrameId(2), 623),
+        (&core.sources[1], FrameId(1), 634),
+    ] {
+        let start = s.frame(id).unwrap().payload_range.start as u64 * 8;
+        assert_eq!(source.frame_id, id);
+        assert_eq!(source.bits, start + 1..start + end);
+    }
+    let cold = cursor
+        .decode_request(&s, FrameId(1), AudioPurpose::Pcm, &mut || false)
+        .unwrap();
+    assert!(cold.probe.is_none());
+    assert!(cold.samples[..512].iter().all(|&v| v == 0.));
+    assert_eq!(
+        cursor.decode_audio(&s, FrameId(2)).unwrap().samples,
+        selected.samples
+    );
+
+    let missing = file(&[(asc, &[&next])]);
+    assert!(matches!(
+        UsacDecoder::default().decode_audio(&missing, FrameId(1)),
+        Err(DecodeError::DecoderFailed(_))
+    ));
+    let unsupported = file(&[(MONO, &[&first])]);
+    let caps = unsupported.track_capabilities(TrackId(0)).unwrap();
+    assert!(caps.syntax_inspectable && !caps.preview_compatible);
+    assert!(!unsupported.frame(FrameId(1)).unwrap().is_corrupted);
+    let err = UsacDecoder::default()
+        .decode_audio(&unsupported, FrameId(1))
+        .unwrap_err();
+    assert!(
+        matches!(err,DecodeError::UnsupportedTrack(ref failure) if matches!(find_source::<SynthesisLimit>(failure),Some(SynthesisLimit::Unsupported {bit:1,tool:UnsupportedTool::AcelpRate})))
+    );
 }
 
 #[test]
@@ -1571,7 +1643,7 @@ fn an_unused_lpd_pre_roll_does_not_block_continuous_fd_playback() {
         find_source::<SynthesisLimit>(&failure),
         Some(&SynthesisLimit::Unsupported {
             bit: 37,
-            tool: UnsupportedTool::Lpd
+            tool: UnsupportedTool::Tcx
         })
     );
 }
@@ -1600,7 +1672,7 @@ fn unsupported_tool_preserves_the_sample_and_the_preroll_cause() {
             find_source::<SynthesisLimit>(&failure),
             Some(&SynthesisLimit::Unsupported {
                 bit: 1,
-                tool: UnsupportedTool::Lpd
+                tool: UnsupportedTool::Tcx
             })
         );
         assert!(decoder.active.is_none());

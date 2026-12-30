@@ -1438,9 +1438,9 @@ The lightweight USAC reader and optional codec-aac decoder share the
 configuration gate and the per-AU synthesis checks. Only pre-roll children
 needed for a cold start contribute tool restrictions. Missing history is
 a decode failure, not evidence of an unsupported tool. The decoder owns
-one continuous stream and commits the last window's arithmetic contexts,
-per-channel noise seeds, synthesis tails and per-pair prediction state
-together. The compact FD history preserves each slot and channel without
+one continuous stream. Arithmetic contexts, noise seeds, tails, pair
+prediction, ACELP state and QMF state commit together. The compact
+syntax history preserves each slot and channel without
 retaining a parsed frame, pre-roll children or their spectral pairs. A cold
 start uses embedded pre-roll without emitting child audio. The FD path handles 768 or 1024
 samples per core channel without time warping. TNS runs on the
@@ -1448,6 +1448,16 @@ signalled side of M/S or complex stereo upmix. Each pair keeps its own
 last reconstructed L/R window and final group's prediction coefficients.
 Only short windows within a frame unconditionally reuse the preceding
 window for the imaginary downmix. Unsupported tools fail the whole AU.
+For an all-ACELP superframe the decoder uses the shared pitch, gain,
+codebook and LP models. The 6–24 kHz limit applies to the integer core
+rate. Each SCE or side of an ACELP pair keeps its own unenhanced
+excitation, gain threshold, last line spectrum, synthesis memory and bass
+post-filter delay. The signal entering LP synthesis uses the enhanced
+excitation. Even with bass enhancement disabled, core output is delayed by
+half a frame. A cold initial long overlap can include an FD-to-ACELP FAC
+residual. A short FAC or a signalled preceding LPD needs a predecessor.
+TCX, within-pair mixed domains, internal FAC and live domain changes are
+unsupported. Those checks also apply between contributing pre-roll units.
 Conventional eSBR uses a 1024-sample core with 32 analysis bands at 2:1
 or a 768-sample core with 24 analysis bands at 8:3. Both produce 32 QMF
 slots and 2048 samples per output channel. At 4:1 a 1024-sample core feeds
@@ -1528,11 +1538,11 @@ envelopes replace them or the decoder resets. Reject harmonic grids
 outside the supported partition (four times the crossover, or six at
 4:1) before publishing PCM.
 USAC has its own MP4 audio provider and never enters the GA AAC raw-block
-reader. The index marks complete, independent FD pre-roll points. Ingestion
+reader. The index marks complete, independent synthesis pre-roll points. Ingestion
 requires increasing presentation timestamps at the same microsecond
-resolution as replay. Only a continuous FD run from a binding start or
+resolution as replay. Only a continuous synthesis run from a binding start or
 a complete pre-roll can skip an embedded pre-roll. Resetting arithmetic
-alone does not establish filterbank overlap. An LPD or eSBR predecessor
+alone cannot restore overlap or excitation. A syntax-only predecessor
 can inform syntax checks even when playback must start cold. The playback cursor owns
 the decoder. It replays up to 512 predecessors in coded order within the
 same source and sample description. When a reset is necessary, the cursor
@@ -1541,8 +1551,12 @@ target uses real overlap. Random access can still start a new noise
 sequence. Pre-roll children never emit extra samples. Verification, playback
 and float WAV export keep the original element order. WAVE uses a zero
 channel mask when the layout cannot be represented in speaker-bit order.
-Only a selected analysis captures the quantized lines, reconstructed
-spectrum, inverse transform and windowed samples. The overlap owner stays
+Only a selected analysis captures intermediate signals. ACELP shows
+the original and enhanced excitation, de-emphasized synthesis and
+delayed core PCM. Its current and preceding elements supply the signal
+and state. It has no FD overlap-add decomposition. FD shows quantized
+lines, reconstructed spectrum, inverse transform and windowed samples.
+The overlap owner stays
 with each channel's tail, even across a PCM-only request. Its element
 range refers to the preceding physical sample during continuous playback
 or to the last embedded child on cold entry. Short tails end at the

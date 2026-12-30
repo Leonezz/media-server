@@ -1,8 +1,9 @@
-//! Native USAC frequency-domain synthesis (ISO/IEC 23003-3:2020).
+//! Native USAC frequency-domain and ACELP synthesis (ISO/IEC 23003-3:2020).
 //!
 //! A decoder owns one continuous stream. Output is unclipped, interleaved
 //! in configured element order, before loudness normalization, edit lists
 //! or container trimming. One outer access unit yields one output frame.
+mod acelp;
 mod evidence;
 mod spectrum;
 mod stereo;
@@ -14,13 +15,14 @@ use crate::{
     errors::AACCodecError,
     mpeg4_configuration::usac_specific_config::UsacConfig,
     usac_frame::{
-        BandTable, ChannelPrefix, CoreElement, FdHistory, FdTools, FrameContext, FrameElement,
-        IcsInfo, SecondChannel, Side, SynthesisLimit, TransformShape, UsacFrame, WindowSequence,
+        BandTable, ChannelPrefix, CoreElement, FdTools, FrameContext, FrameElement, IcsInfo,
+        LpdPrefix, SecondChannel, Side, SynthesisHistory, SynthesisLimit, TransformShape,
+        UsacFrame, WindowSequence,
     },
 };
 use bytes::Bytes;
 use evidence::Capture;
-pub use evidence::{ChannelEvidence, DecodedFrame};
+pub use evidence::{AcelpEvidence, ChannelEvidence, CoreEvidence, DecodedFrame, FdEvidence};
 use spectrum::{Channel, Noise};
 use thiserror::Error;
 use wire_codec::WireDecodeWith;
@@ -104,7 +106,7 @@ pub struct Decoder {
 }
 
 struct History {
-    syntax: FdHistory,
+    syntax: SynthesisHistory,
     signal: Signal,
 }
 
@@ -117,6 +119,8 @@ struct Signal {
 enum ElementHistory {
     Single(Overlap),
     Pair(PairHistory),
+    Acelp(Box<acelp::State>),
+    AcelpPair([Box<acelp::State>; 2]),
 }
 
 struct PairHistory {
@@ -139,7 +143,7 @@ struct Overlap {
 
 impl Decoder {
     pub fn try_new(config: &UsacConfig) -> Result<Self, DecodeError> {
-        config.check_fd_synthesis()?;
+        config.check_synthesis()?;
         Ok(Self {
             config: config.clone(),
             history: None,
@@ -155,8 +159,8 @@ impl Decoder {
         self.history = None;
     }
 
-    /// Independent frames still overlap the previous
-    /// transform in a continuous run. Only cold starts consume embedded
+    /// Independent frames still need the previous overlap or predictor
+    /// state in a continuous run. Only cold starts consume embedded
     /// pre-roll for an unchanged configuration (§§4.4.1 and 7.18).
     pub fn decode_pcm(&mut self, bytes: Bytes) -> Result<Vec<f32>, DecodeError> {
         self.decode_inner(bytes, None)
@@ -171,10 +175,10 @@ impl Decoder {
         let ctx = self
             .history
             .as_ref()
-            .map_or(ctx, |h| ctx.with_fd_history(&h.syntax));
+            .map_or(ctx, |h| ctx.with_synthesis_history(&h.syntax));
         let frame = UsacFrame::decode_with_exact(bytes, ctx)?;
         let mut primed = Signal::default();
-        for child in frame.fd_priming(ctx)? {
+        for child in frame.synthesis_priming(ctx)? {
             primed = self.synthesize(child, &primed, None)?.signal;
         }
         let previous = self.history.as_ref().map_or(&primed, |h| &h.signal);
@@ -182,7 +186,9 @@ impl Decoder {
         // Publish both syntax and synthesis state only after the last
         // channel and every contributing child have succeeded.
         self.history = Some(History {
-            syntax: frame.fd_history(&self.config).ok_or(DecodeError::Layout)?,
+            syntax: frame
+                .synthesis_history(&self.config)
+                .ok_or(DecodeError::Layout)?,
             signal: output.signal,
         });
         Ok(output.pcm)
@@ -194,7 +200,7 @@ impl Decoder {
         previous: &Signal,
         mut capture: Option<&mut Capture>,
     ) -> Result<Output, DecodeError> {
-        if let Some(bit) = frame.missing_fd_history(!previous.elements.is_empty()) {
+        if let Some(bit) = frame.missing_synthesis_history(!previous.elements.is_empty()) {
             return Err(DecodeError::MissingHistory { bit });
         }
         let table = BandTable::new(&self.config);
@@ -217,6 +223,44 @@ impl Decoder {
                 output.push(channel, prior, count, &core.bits, capture.as_deref_mut())
             };
             let single = match &core.element {
+                CoreElement::Single(ChannelPrefix::LinearPrediction(lpd)) => {
+                    let previous = match prior {
+                        Some(ElementHistory::Acelp(state)) => Some(state.as_ref()),
+                        None => None,
+                        _ => return Err(DecodeError::Layout),
+                    };
+                    let state = output.push_acelp(
+                        &self.config,
+                        lpd,
+                        previous,
+                        &core.bits,
+                        capture.as_deref_mut(),
+                    )?;
+                    output.signal.elements.push(ElementHistory::Acelp(state));
+                    continue;
+                }
+                CoreElement::Pair {
+                    first: ChannelPrefix::LinearPrediction(left),
+                    second: Some(SecondChannel::Separate(ChannelPrefix::LinearPrediction(right))),
+                } => {
+                    let previous = match prior {
+                        Some(ElementHistory::AcelpPair(pair)) => Some(pair),
+                        None => None,
+                        _ => return Err(DecodeError::Layout),
+                    };
+                    let mut push = |lpd, side: usize| {
+                        output.push_acelp(
+                            &self.config,
+                            lpd,
+                            previous.map(|p| p[side].as_ref()),
+                            &core.bits,
+                            capture.as_deref_mut(),
+                        )
+                    };
+                    let pair = [push(left, 0)?, push(right, 1)?];
+                    output.signal.elements.push(ElementHistory::AcelpPair(pair));
+                    continue;
+                }
                 CoreElement::Lfe(channel) => channel.as_ref(),
                 CoreElement::Single(ChannelPrefix::FrequencyDomain(fd)) => &fd.fd_channel_stream,
                 CoreElement::Pair {
@@ -229,7 +273,7 @@ impl Decoder {
                     let previous = match prior {
                         Some(ElementHistory::Pair(pair)) => Some(pair),
                         None => None,
-                        Some(ElementHistory::Single(_)) => return Err(DecodeError::Layout),
+                        _ => return Err(DecodeError::Layout),
                     };
                     let left = previous.map(|p| &p.left);
                     let right = previous.map(|p| &p.right);
@@ -264,7 +308,7 @@ impl Decoder {
             let left = match prior {
                 Some(ElementHistory::Single(overlap)) => Some(overlap),
                 None => None,
-                Some(ElementHistory::Pair(_)) => return Err(DecodeError::Layout),
+                _ => return Err(DecodeError::Layout),
             };
             let mut channel =
                 Channel::new(table, single, None, Side::First, left.map(|p| p.noise), bit)?;
@@ -300,6 +344,39 @@ struct Output {
 }
 
 impl Output {
+    fn interleave(&mut self, count: usize, block: &[f32]) -> Result<(), DecodeError> {
+        if self.next >= count || block.len() != self.pcm.len() / count {
+            return Err(DecodeError::Layout);
+        }
+        for (sample, &value) in self.pcm.chunks_exact_mut(count).zip(block) {
+            sample[self.next] = value;
+        }
+        self.next += 1;
+        Ok(())
+    }
+
+    fn push_acelp(
+        &mut self,
+        config: &UsacConfig,
+        prefix: &LpdPrefix,
+        previous: Option<&acelp::State>,
+        bits: &std::ops::Range<usize>,
+        capture: Option<&mut Capture>,
+    ) -> Result<Box<acelp::State>, DecodeError> {
+        let out = acelp::decode(config, prefix, previous, bits, self.next, capture.is_some())?;
+        self.interleave(config.core_channels(), &out.pcm)?;
+        if let Some(capture) = capture {
+            capture.record_acelp(
+                bits,
+                previous,
+                prefix.bpf_control_info,
+                out.measurements.ok_or(DecodeError::Layout)?,
+                out.pcm,
+            );
+        }
+        Ok(out.state)
+    }
+
     fn push(
         &mut self,
         channel: &Channel<'_>,
@@ -319,7 +396,7 @@ impl Output {
             info.window_shape.into(),
         );
         if let Some(capture) = capture {
-            capture.record(channel, previous, bits, windowing, imdct, &block);
+            capture.record_fd(channel, previous, bits, windowing, imdct, &block);
         }
         let tail = block.split_off(channel.values.len());
         if let Some(p) = previous {
@@ -331,10 +408,7 @@ impl Output {
         if !block.iter().chain(&tail).all(|v| v.is_finite()) {
             return Err(DecodeError::NonFinite { channel: index });
         }
-        for (sample, value) in self.pcm.chunks_exact_mut(count).zip(block) {
-            sample[index] = value;
-        }
-        self.next += 1;
+        self.interleave(count, &block)?;
         Ok(Overlap {
             bits: bits.clone(),
             info,

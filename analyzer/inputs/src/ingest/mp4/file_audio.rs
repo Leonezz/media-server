@@ -11,7 +11,9 @@ use crate::{
 use analyzer_core::{Key, model::PreviewLimit};
 use codec_aac::{
     mpeg4_configuration::usac_specific_config::UsacConfig,
-    usac_frame::{FdEntry, FdHistory, FrameContext, SyntaxHistory, SynthesisLimit, UsacFrame},
+    usac_frame::{
+        FrameContext, SyntaxHistory, SynthesisEntry, SynthesisHistory, SynthesisLimit, UsacFrame,
+    },
 };
 use codec_ac3::Eac3Config;
 use media_core::sample::{SamplePayload, SourceSpan};
@@ -46,7 +48,7 @@ impl FileAudio {
 
     pub(super) fn preview_limit(&self) -> Option<crate::TrackCapabilityReason> {
         if let Self::Usac(config) = self
-            && let Err(limit) = config.check_fd_synthesis()
+            && let Err(limit) = config.check_synthesis()
         {
             return Some(crate::TrackCapabilityReason::PreviewLimit(
                 PreviewLimit::new(
@@ -163,8 +165,14 @@ impl Packet {
 pub(super) enum UsacSequence {
     Start,
     Interrupted,
-    Fd { pts_us: u64, history: FdHistory },
-    Syntax { pts_us: u64, history: SyntaxHistory },
+    Ready {
+        pts_us: u64,
+        history: SynthesisHistory,
+    },
+    Syntax {
+        pts_us: u64,
+        history: SyntaxHistory,
+    },
 }
 
 impl UsacSequence {
@@ -177,32 +185,34 @@ impl UsacSequence {
         // Use the same strict presentation order as the coded-order reader.
         // Take before parsing so a damaged sample cannot bridge a gap.
         let previous = match std::mem::replace(self, Self::Interrupted) {
-            Self::Fd { pts_us: last, .. } | Self::Syntax { pts_us: last, .. } if last >= pts_us => {
+            Self::Ready { pts_us: last, .. } | Self::Syntax { pts_us: last, .. }
+                if last >= pts_us =>
+            {
                 Self::Interrupted
             }
             prior => prior,
         };
         let cold = FrameContext::new(config);
         let syntax = match &previous {
-            Self::Fd { history, .. } => cold.with_fd_history(history),
+            Self::Ready { history, .. } => cold.with_synthesis_history(history),
             Self::Syntax { history, .. } => cold.with_history(history),
             Self::Start | Self::Interrupted => cold,
         };
         let frame = UsacFrame::decode_with_exact(raw, syntax).map_err(|e| inventory::reason(&e))?;
-        // Only an uninterrupted FD run may ignore unsupported embedded
+        // Only an uninterrupted synthesis run may ignore unsupported embedded
         // children. A syntax-only predecessor cannot prime the filterbank.
-        let entry = frame.fd_entry(config);
+        let entry = frame.synthesis_entry(config);
         let eligible = match previous {
-            Self::Fd { .. } => frame.fd_priming(syntax).map(|_| true),
-            Self::Start => entry.map(|e| e != FdEntry::Dependent),
-            Self::Interrupted | Self::Syntax { .. } => entry.map(|e| e == FdEntry::PreRoll),
+            Self::Ready { .. } => frame.synthesis_priming(syntax).map(|_| true),
+            Self::Start => entry.map(|e| e != SynthesisEntry::Dependent),
+            Self::Interrupted | Self::Syntax { .. } => entry.map(|e| e == SynthesisEntry::PreRoll),
         };
         if matches!(eligible, Ok(true))
-            && let Some(history) = frame.fd_history(config)
+            && let Some(history) = frame.synthesis_history(config)
         {
-            *self = Self::Fd { pts_us, history };
+            *self = Self::Ready { pts_us, history };
             return Ok(Packet::Usac {
-                primed: entry == Ok(FdEntry::PreRoll),
+                primed: entry == Ok(SynthesisEntry::PreRoll),
             });
         }
         if let Some(history) = frame.syntax_history(config) {

@@ -1,0 +1,88 @@
+//! Prediction, de-emphasis and the transition into ACELP. Samples stay
+//! in signed 16-bit units until the core frame leaves the post-filter.
+use super::{ORDER, SAMPLES};
+use crate::{
+    decode::filterbank,
+    usac_frame::{FacData, LpCoefficients},
+};
+
+const EMPHASIS: f64 = 0.68;
+
+#[derive(Clone, Default)]
+pub(super) struct Synthesis {
+    // Most recent pre-emphasized sample first.
+    past: [f64; ORDER],
+    last: f64,
+}
+
+impl Synthesis {
+    fn remember(&mut self, sample: f64) {
+        self.past.copy_within(..ORDER - 1, 1);
+        self.past[0] = sample;
+    }
+
+    fn prediction(&self, filter: &LpCoefficients) -> f64 {
+        filter.coefficients()[1..]
+            .iter()
+            .zip(&self.past)
+            .map(|(a, y)| a * y)
+            .sum()
+    }
+
+    // §7.14.4. The same half-frame seeds both synthesis and the adaptive
+    // codebook. Compute the residual from the *uncorrected* past of each
+    // pre-emphasized sample, before inserting that sample.
+    pub(super) fn prime(&mut self, overlap: &[f32], filter: &LpCoefficients) -> Vec<f32> {
+        overlap
+            .iter()
+            .map(|&v| {
+                let current = f64::from(v) - EMPHASIS * self.last;
+                let residual = current + self.prediction(filter);
+                self.remember(current);
+                self.last = f64::from(v);
+                residual as f32
+            })
+            .collect()
+    }
+
+    pub(super) fn render(
+        &mut self,
+        filter: &LpCoefficients,
+        excitation: &[f32; SAMPLES],
+        output: &mut Vec<f32>,
+    ) {
+        for &value in excitation {
+            let sample = f64::from(value) - self.prediction(filter);
+            self.remember(sample);
+            self.last = sample + EMPHASIS * self.last;
+            output.push(self.last as f32);
+        }
+    }
+}
+
+/// §7.16.3. Only the final FAC-length suffix precedes the first ACELP
+/// sample. FAC has its own weighted filter and starts with zero memory.
+pub(super) fn add_fac(overlap: &mut [f32], fac: &FacData, filter: &LpCoefficients) {
+    const WEIGHT: f64 = 0.92;
+    const GAIN_DIVISOR: f64 = 28.;
+    let spectrum: Vec<_> = fac
+        .code_book_indices
+        .iter()
+        .flat_map(|v| v.coefficients())
+        .map(|x| x as f32)
+        .collect();
+    let residual = filterbank::fac_transform(&spectrum);
+    let gain = 10.0_f64.powf(f64::from(fac.fac_gain) / GAIN_DIVISOR);
+    let taps = std::array::from_fn::<_, ORDER, _>(|i| {
+        filter.coefficients()[i + 1] * WEIGHT.powi((i + 1) as i32)
+    });
+    let start = overlap.len() - residual.len();
+    let mut past = [0.; ORDER];
+    for (dest, value) in overlap[start..].iter_mut().zip(residual) {
+        let predicted: f64 = taps.iter().zip(&past).map(|(a, y)| a * y).sum();
+        let sample = gain * f64::from(value) - predicted;
+        past.copy_within(..ORDER - 1, 1);
+        past[0] = sample;
+        *dest += sample as f32;
+    }
+}

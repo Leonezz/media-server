@@ -95,7 +95,8 @@ fn continuous_prediction_uses_the_live_window_instead_of_an_embedded_child() {
         error,
         DecodeError::Syntax(AACCodecError::InvalidSyntax(_))
     ));
-    let ctx = FrameContext::new(d.config()).with_fd_history(&d.history.as_ref().unwrap().syntax);
+    let ctx =
+        FrameContext::new(d.config()).with_synthesis_history(&d.history.as_ref().unwrap().syntax);
     let report = UsacFrame::inspect_slice_with(roll, ctx);
     assert!(matches!(
         report.parsed,

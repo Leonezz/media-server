@@ -48,7 +48,7 @@ pub use fd::{
     ScaleFactorGroup, ScaleFactors, StereoMask, StereoTns, StereoTools, TimeWarp, TnsCoefficients,
     TnsData, TnsFilter, TnsPlacement, TnsWindow,
 };
-pub use history::{FdHistory, FrameContext, SyntaxHistory};
+pub use history::{FrameContext, SyntaxHistory, SynthesisHistory};
 pub use lpd::{
     AcelpCoreMode, AcelpFrame, AcelpGainIndex, AcelpIndex, AcelpInnovation, AcelpMeanEnergy,
     AcelpPulse, AcelpSubframe, Division, FdTransition, LineSpectrum, LpCoefficients, LpcBoundary,
@@ -67,7 +67,7 @@ pub use sbr::{
     SbrUpdate,
 };
 pub use spectral::{SpectralPair, SpectralWindow, Spectrum};
-pub use synthesis::{FdEntry, SynthesisLimit, UnsupportedTool};
+pub use synthesis::{SynthesisEntry, SynthesisLimit, UnsupportedTool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Placement {
