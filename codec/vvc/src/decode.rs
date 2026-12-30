@@ -527,6 +527,7 @@ impl DecodePlan {
             .prefix
             .sps_ref_pic_resampling_enabled_flag;
         let mut sampling = Sampling::Uniform(Vec::new());
+        let mut mixed_prediction_lists = false;
         let mut native = false;
         let mut filters = FilterPlan::Picture;
         if !batch.skipped_rasl {
@@ -573,11 +574,26 @@ impl DecodePlan {
                     }
                 }
             }
+            if !au.config().is_independent_layer()
+                && let [refs] = batch.references.as_slice()
+            {
+                // §8.5.6.3.1. A shifted base and the native ColPic share a POC.
+                // Only the per-sample walker can select both layers by slot.
+                // Keep the single-source producer's adjusted surface.
+                let shifted_base = matches!(sampling.shifts(), [s] if s.poc == batch.poc)
+                    && !use_subset_reader(au);
+                let walker = Sampling::PerSample(RowSyntax::Walker);
+                mixed_prediction_lists = layered::mixed_prediction_lists(
+                    au,
+                    refs,
+                    if shifted_base { &walker } else { &sampling },
+                );
+                if mixed_prediction_lists && shifted_base {
+                    sampling = walker;
+                }
+            }
             filters = deblocking::plan(au, batch, tiles, slice_regions, &sampling)?;
         }
-        let mixed_prediction_lists = !batch.skipped_rasl
-            && !au.config().is_independent_layer()
-            && matches!(batch.references.as_slice(), [refs] if layered::mixed_prediction_lists(au, refs, &sampling));
         if !sampling.unshifted() {
             // The walker's wraparound and optical-flow gates apply to
             // all active references. Never suppress a native entry's tools.

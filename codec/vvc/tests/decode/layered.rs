@@ -5371,15 +5371,15 @@ fn a_sole_dependent_colpic_distinguishes_const6_from_sbcol_at_index_zero() {
 #[test]
 fn a_translated_base_can_be_active_on_both_colpic_and_consumer() {
     use gpm::SpatialProf;
-    for (case, slot, hashes) in SpatialProf::SHARED_BASE_VTM {
-        let aus = without_suffix_sei(&case.shared_translated_base(2, slot));
+    for (case, left, slot, hashes) in SpatialProf::SHARED_BASE_VTM {
+        let aus = without_suffix_sei(&case.shared_translated_base(left, slot));
         let steps = preflight_three_layers(&aus);
         let refs = &steps[3][2].batch.references[0];
         let [direct, local] = case.pair(0, 1);
         let base = &steps[3][1].batch.references[0].lists[0][0];
         assert!(base.active);
         assert_eq!(base.source, VvcReferenceSource::Picture { id: 9, poc: 3 });
-        assert_eq!(base.scale.unwrap().translation, Some([2, 0]));
+        assert_eq!(base.scale.unwrap().translation, Some([left, 0]));
         assert_eq!(refs.lists[direct][slot], *base);
         let col = &refs.lists[direct][5];
         assert_eq!(col.source, VvcReferenceSource::Picture { id: 10, poc: 3 });
@@ -5413,33 +5413,25 @@ fn a_translated_base_can_be_active_on_both_colpic_and_consumer() {
 }
 
 #[test]
-fn a_shifted_base_cannot_replace_colpic_or_share_a_poc_adjusted_surface() {
+fn a_translated_base_cannot_replace_the_native_colpic() {
     use gpm::SpatialProf;
-    let good = without_suffix_sei(&SpatialProf::L0.shared_translated_base(2, 14));
     let mut decoder = LayeredDecoder::default();
-    for (left, slot) in [(-2, 14), (2, 5)] {
-        let bad = without_suffix_sei(&SpatialProf::L0.shared_translated_base(left, slot));
+    for left in [-2, 2] {
+        let bad = without_suffix_sei(&SpatialProf::L0.shared_translated_base(left, 5));
         for au in &bad[..3] {
             decoder.decode_without_block_maps(au).unwrap();
         }
-        let result = decoder.decode(&bad[3]);
-        if slot == 5 {
-            assert!(matches!(
-                failure(result, None),
-                DecodeError::Syntax(VvcCodecError::InvalidPicture {
-                    reason: "incompatible collocated reference geometry"
-                })
-            ));
-        } else {
-            assert!(matches!(
-                failure(result, Some(2)),
-                DecodeError::Unsupported("multiple inter-layer prediction tools")
-            ));
-        }
+        assert!(matches!(
+            failure(decoder.decode(&bad[3]), None),
+            DecodeError::Syntax(VvcCodecError::InvalidPicture {
+                reason: "incompatible collocated reference geometry"
+            })
+        ));
         assert!(matches!(
             failure(decoder.decode(&bad[4]), None),
             DecodeError::MissingReference
         ));
+        let good = without_suffix_sei(&SpatialProf::L0.shared_translated_base(left, 14));
         for au in &good {
             decoder.decode(au).unwrap();
         }

@@ -1339,8 +1339,8 @@ fn dependent_colpic_replay_attributes_const6_and_sbcol_to_their_actual_layers() 
 #[test]
 fn mixed_translation_keeps_the_base_and_colpic_distinct_at_the_same_poc() {
     use gpm::SpatialProf;
-    for (case, slot, [_, hash]) in SpatialProf::SHARED_BASE_VTM {
-        let data = case.shared_translated_base(2, slot);
+    for (case, left, slot, [_, hash]) in SpatialProf::SHARED_BASE_VTM {
+        let data = case.shared_translated_base(left, slot);
         let s = open("shared.vvc", ended(&without_hashes(&data)));
         let frames = assemblies(&s).unwrap().frames();
         check_layered_displays(&s, hash, &[1, 2, 4, 5, 7, 8, 10, 11, 13, 14], |i, units| {

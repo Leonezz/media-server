@@ -706,6 +706,8 @@ impl SpatialProf {
 
     const TRANSLATED_MIDDLE_X: &str =
         "5e160750452b7bd1357223a368046c3ae1e36ec634ff701f1e157e1f7b0ff73d";
+    const SHIFTED_MIDDLE_X: &str =
+        "2b30d0152608a33dac0adfa01265b7580be34ae834ba792119b62612b564a43c";
 
     // VTM 24.0, OLS 2. Luma translation and ph_prof_disabled_flag
     // at POC 3, followed by the middle and upper output digests.
@@ -751,7 +753,7 @@ impl SpatialProf {
             [-2, 0],
             true,
             [
-                "2b30d0152608a33dac0adfa01265b7580be34ae834ba792119b62612b564a43c",
+                Self::SHIFTED_MIDDLE_X,
                 "a7d7e78d5ec070060cd292276710a0e0ef1c8cc184da663c20d45d435bfb7d1c",
             ],
         ),
@@ -760,7 +762,7 @@ impl SpatialProf {
             [-2, 0],
             false,
             [
-                "2b30d0152608a33dac0adfa01265b7580be34ae834ba792119b62612b564a43c",
+                Self::SHIFTED_MIDDLE_X,
                 "97b4fe4d23bd5bff533b5aa1b9cbdde07e031cc9cb3fce4208dbf8f9af1a6c23",
             ],
         ),
@@ -769,7 +771,7 @@ impl SpatialProf {
             [-2, 0],
             false,
             [
-                "2b30d0152608a33dac0adfa01265b7580be34ae834ba792119b62612b564a43c",
+                Self::SHIFTED_MIDDLE_X,
                 "c514158c6fd0cdc1e6b4e3fe3fa95753095eff389f2533f4a70ace51647bae22",
             ],
         ),
@@ -830,9 +832,10 @@ impl SpatialProf {
 
     // VTM 24.0, OLS 2. The upper PU at POC 3 shares the middle
     // ColPic's translated base at one active slot. Slot 2 is unused.
-    pub const SHARED_BASE_VTM: [(Self, usize, [&str; 2]); 5] = [
+    pub const SHARED_BASE_VTM: [(Self, i32, usize, [&str; 2]); 10] = [
         (
             Self::L0,
+            2,
             14,
             [
                 Self::TRANSLATED_MIDDLE_X,
@@ -841,6 +844,7 @@ impl SpatialProf {
         ),
         (
             Self::L1,
+            2,
             14,
             [
                 Self::TRANSLATED_MIDDLE_X,
@@ -849,6 +853,7 @@ impl SpatialProf {
         ),
         (
             Self::L0,
+            2,
             0,
             [
                 Self::TRANSLATED_MIDDLE_X,
@@ -857,6 +862,7 @@ impl SpatialProf {
         ),
         (
             Self::L1,
+            2,
             0,
             [
                 Self::TRANSLATED_MIDDLE_X,
@@ -866,9 +872,55 @@ impl SpatialProf {
         (
             Self::L0,
             2,
+            2,
             [
                 Self::TRANSLATED_MIDDLE_X,
                 "bf196e328aae9325910fb7ef6c5e2e1389629be934d10c5ad0db791f5a142e0d",
+            ],
+        ),
+        (
+            Self::L0,
+            -2,
+            14,
+            [
+                Self::SHIFTED_MIDDLE_X,
+                "5486c4600370b021745c7571eadff94b5146f36158ca540ebe090b0081d76be9",
+            ],
+        ),
+        (
+            Self::L1,
+            -2,
+            14,
+            [
+                Self::SHIFTED_MIDDLE_X,
+                "61b38aac0b6c19b0243d81419997dbf6196b35d84b9a73d795348f716b42173e",
+            ],
+        ),
+        (
+            Self::L0,
+            -2,
+            0,
+            [
+                Self::SHIFTED_MIDDLE_X,
+                "43b39f1120d1a9ce3e6010c2bc49999cbf6709ba1a3ae87c1cf83b4cac035847",
+            ],
+        ),
+        (
+            Self::L1,
+            -2,
+            0,
+            [
+                Self::SHIFTED_MIDDLE_X,
+                "6cb497c7a5f28b0eadafc27cf95f90fb4c987758c6d713158106273199ac200e",
+            ],
+        ),
+        (
+            Self::L1,
+            -2,
+            2,
+            [
+                Self::SHIFTED_MIDDLE_X,
+                "c514158c6fd0cdc1e6b4e3fe3fa95753095eff389f2533f4a70ace51647bae22",
             ],
         ),
     ];
