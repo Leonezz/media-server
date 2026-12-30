@@ -719,6 +719,113 @@ fn av2_selected_annex_b_preserves_source_obus_and_reopens_without_a_point() {
     }
 }
 
+fn second_ivf_record() -> analyzer_inputs::ExportRequest {
+    analyzer_inputs::ExportRange {
+        start_frame: 1,
+        end_frame: 1,
+        snap_to_gop_idr: true,
+    }
+    .av2_annex_b(TrackId(0))
+}
+
+#[test]
+fn selected_annex_b_restarts_at_a_complete_physical_tu_and_keeps_the_original_end() {
+    use analyzer_inputs::{ExportRange, export_sample_bytes};
+    const TIP: &[u8] = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    // Two CLKs, then a delta and TIP. Only M0 is selected.
+    let raw = [&TIP[..86], TIP].concat();
+    let expected = [&TIP[..74], &TIP[86..100], &TIP[113..122]].concat();
+    let options = complete()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap());
+    for (data, format, start, picture) in [
+        (
+            Bytes::copy_from_slice(&raw),
+            formats::AV2_OBU,
+            6,
+            FrameId(10),
+        ),
+        (
+            ivf_records(&[
+                (0, &TIP[..86]),
+                (1, &TIP[..86]),
+                (2, &TIP[86..113]),
+                (3, &TIP[113..]),
+            ]),
+            formats::IVF,
+            1,
+            FrameId(1),
+        ),
+        // The TD and headers can occupy one record and all pictures the next.
+        (
+            ivf_records(&[(0, &TIP[..86]), (1, &TIP[..42]), (2, &TIP[42..])]),
+            formats::IVF,
+            1,
+            FrameId(2),
+        ),
+    ] {
+        let session = options
+            .open_source(ByteSource::from_bytes("two-keys", data.clone()), format)
+            .unwrap();
+        let mut range = ExportRange {
+            start_frame: start,
+            end_frame: session.frames.len() - 1,
+            snap_to_gop_idr: true,
+        };
+        let request = range.av2_annex_b(TrackId(0));
+        let plan = session.export_plan(request).unwrap();
+        assert_eq!(plan.requested_start, start);
+        assert_eq!(plan.output.start_frame, start);
+        assert_eq!(plan.first_picture, Some(picture));
+        assert_eq!(plan.total_bytes, expected.len());
+        let out = export_sample_bytes(&session, request).unwrap();
+        assert_eq!(out.as_ref(), expected);
+        assert_eq!(
+            open(out, formats::AV2_OBU)
+                .unwrap()
+                .presentation()
+                .displays()
+                .len(),
+            3
+        );
+        assert!(session.export_plan(range).is_err());
+        let mut short = request;
+        short.range.end_frame -= 1;
+        assert!(matches!(
+            session.export_plan(short),
+            Err(AnalyzerError::InvalidRange(_))
+        ));
+        range.start_frame = 0;
+        assert_eq!(export_sample_bytes(&session, range).unwrap(), data);
+    }
+    // A CLK later in a record cannot authorize the leading fragment. A
+    // self-contained SH without its selected in-band OPS cannot restart either.
+    let inherited = [&TIP[..8], &TIP[17..]].concat();
+    for data in [
+        ivf_records(&[(0, &raw[..74]), (1, &raw[74..])]),
+        ivf_records(&[(0, &TIP[..86]), (1, &inherited)]),
+    ] {
+        let s = options
+            .open_source(ByteSource::from_bytes("cut", data), formats::IVF)
+            .unwrap();
+        for snap_to_gop_idr in [true, false] {
+            let cut = ExportRange {
+                start_frame: 1,
+                end_frame: 1,
+                snap_to_gop_idr,
+            }
+            .av2_annex_b(TrackId(0));
+            assert!(matches!(
+                s.export_plan(cut),
+                Err(AnalyzerError::InvalidRange(_))
+            ));
+            assert!(matches!(
+                export_sample_bytes(&s, cut),
+                Err(AnalyzerError::InvalidRange(_))
+            ));
+        }
+    }
+}
+
 #[test]
 fn av2_selected_annex_b_preserves_prefixes_and_rejects_lossy_projections() {
     use analyzer_inputs::{ExportRange, export_sample_bytes};
@@ -773,7 +880,19 @@ fn av2_selected_annex_b_preserves_prefixes_and_rejects_lossy_projections() {
     let prefix = [0x81, 0, 8, 7, 0xa0, 31, 0x11, 3, 0x41, 7, 0x80];
     let raw = [&prefix[..], &tip[2..]].concat();
     assert_eq!(
-        deliver(raw, "0:0:0").unwrap(),
+        deliver(raw.clone(), "0:0:0").unwrap(),
+        [&prefix[..], &tip[2..74], &tip[86..100], &tip[113..122]].concat()
+    );
+    // A non-minimal length prefix and a scoped metadata declaration
+    // also survive an independent restart at the second physical TD.
+    let source = ivf_records(&[(0, &tip[..86]), (1, &raw)]);
+    let selected = complete()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap())
+        .open_source(ByteSource::from_bytes("metadata", source), formats::IVF)
+        .unwrap();
+    let suffix = second_ivf_record();
+    assert_eq!(
+        export_sample_bytes(&selected, suffix).unwrap().as_ref(),
         [&prefix[..], &tip[2..74], &tip[86..100], &tip[113..122]].concat()
     );
     // No M0 frame in the second TU. Its cancellation must not be discarded
@@ -849,7 +968,7 @@ fn av2_selected_annex_b_keeps_redisplays_and_drains_the_same_producers_at_end() 
     let options = complete().with_av2_operating_point(point);
     // The second stream has just M0. Reuse the first one's T0 OPS.
     let tail = [&pending[..2], &order[8..17], &pending[2..]].concat();
-    for (raw, releases) in [(&order[..], &[][..]), (&tail, &[7, 6][..])] {
+    for (raw, first_end, releases) in [(&order[..], 140, &[][..]), (&tail[..], 179, &[7, 6][..])] {
         let source = ByteSource::from_bytes("ordered", Bytes::copy_from_slice(raw));
         let selected = options.open_source(source, formats::AV2_OBU).unwrap();
         let all = ExportRange {
@@ -858,6 +977,16 @@ fn av2_selected_annex_b_keeps_redisplays_and_drains_the_same_producers_at_end() 
             snap_to_gop_idr: false,
         };
         let emitted = export_sample_bytes(&selected, all.av2_annex_b(TrackId(0))).unwrap();
+        // Start again on a fresh key after the original first TU.
+        let file = ivf_records(&[(0, &raw[..first_end]), (1, raw)]);
+        let duplicate = options
+            .open_source(
+                ByteSource::from_bytes("independent key", file),
+                formats::IVF,
+            )
+            .unwrap();
+        let suffix = second_ivf_record();
+        assert_eq!(export_sample_bytes(&duplicate, suffix).unwrap(), emitted);
         let plain = open(emitted, formats::AV2_OBU).unwrap();
         let events = |s: &AnalysisSession| {
             s.presentation()
@@ -885,6 +1014,78 @@ fn av2_selected_annex_b_keeps_redisplays_and_drains_the_same_producers_at_end() 
             assert!(actual.iter().any(|(_, _, redisplay)| *redisplay));
         }
     }
+}
+
+#[test]
+fn selected_annex_b_suffix_cannot_drop_an_earlier_picture_released_by_its_key() {
+    use analyzer_inputs::export_sample_bytes;
+    let order = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-ordering.obu");
+    let pending = include_bytes!("../../../../codec/av2/tests/data/avm-order-projection.obu");
+    let tail = [&pending[..2], &order[8..17], &pending[2..]].concat();
+    let source = ivf_records(&[(0, &tail), (1, &tail)]);
+    let selected = complete()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("0:0:0").unwrap())
+        .open_source(ByteSource::from_bytes("prior", source), formats::IVF)
+        .unwrap();
+    let graph = selected.presentation();
+    let first = selected.frames[1].sub_units[0];
+    assert_eq!(
+        assemblies(&selected)
+            .unwrap()
+            .av2_point_binding(first)
+            .unwrap()
+            .replay_start,
+        first
+    );
+    let first_targets: Vec<_> = graph
+        .displays_for_record(FrameId(1))
+        .take(2)
+        .map(|d| d.target.unwrap().0)
+        .collect();
+    assert_eq!(first_targets, [7, 6]);
+    let suffix = second_ivf_record();
+    assert!(
+        matches!(selected.export_plan(suffix), Err(AnalyzerError::InvalidRange(reason)) if reason.contains("display"))
+    );
+    assert!(matches!(
+        export_sample_bytes(&selected, suffix),
+        Err(AnalyzerError::InvalidRange(_))
+    ));
+}
+
+#[test]
+fn selected_annex_b_suffix_ignores_releases_from_an_unselected_extended_layer() {
+    use analyzer_inputs::export_sample_bytes;
+    let first = include_bytes!("../../../../codec/av2/tests/data/avm-x-restart.obu");
+    let both = include_bytes!("../../../../codec/av2/tests/data/avm-global-ops.obu");
+    // First point selects only X1. X0 leaves a picture pending before
+    // the new closed pair resets the global selection to include both Xs.
+    let only_x1 = [12, 0xc8, 31, 9, 0, 0, 5, 0, 0, 0, 1, 0, 0x40];
+    let prefix = [&both[..11], &only_x1, &first[11..544]].concat();
+    let bytes = ivf_records(&[(0, &prefix), (1, both)]);
+    let source = ByteSource::from_bytes("prior X", bytes);
+    let released = |s: &AnalysisSession| {
+        let graph = s.presentation();
+        graph.displays_for_record(FrameId(1)).any(|event| {
+            let producer = graph.picture(event.target.unwrap()).unwrap().producer;
+            graph.action(producer).unwrap().record == FrameId(0)
+        })
+    };
+    let full = complete()
+        .open_source(source.clone(), formats::IVF)
+        .unwrap();
+    assert!(released(&full));
+    let selected = complete()
+        .with_av2_operating_point(InputOptions::parse_av2_operating_point("31:1:0").unwrap())
+        .open_source(source, formats::IVF)
+        .unwrap();
+    assert!(!released(&selected));
+    let suffix = second_ivf_record();
+    let expected = [&both[..90], &both[102..194], &both[207..242], &both[250..]].concat();
+    assert_eq!(
+        export_sample_bytes(&selected, suffix).unwrap().as_ref(),
+        expected
+    );
 }
 
 // A 50 Hz variable display clock in AV2, independent of DKIF record ticks.

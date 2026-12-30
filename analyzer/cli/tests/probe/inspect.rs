@@ -903,6 +903,54 @@ fn av2_selected_annex_b_preflight_matches_the_stream_and_leaves_source_copy_inta
 }
 
 #[test]
+fn av2_selected_annex_b_suffix_requires_a_clean_start_and_the_real_end() {
+    let temp = tempfile::tempdir().unwrap();
+    let input = temp.path().join("restart.obu");
+    let output = temp.path().join("point.obu");
+    let tip = include_bytes!("../../../../codec/av2/tests/data/avm-mlayer-tip.obu");
+    std::fs::write(&input, [&tip[..86], &tip[..]].concat()).unwrap();
+    let args = |records| {
+        [
+            "extract",
+            input.to_str().unwrap(),
+            "--records",
+            records,
+            "--av2-operating-point",
+            "0:0:0",
+            "--av2-complete-stream",
+            "-o",
+            output.to_str().unwrap(),
+        ]
+    };
+    let selected = |records| [&args(records)[..], &["--av2-annex-b"]].concat();
+    // Neither an incomplete final TU nor the middle of an opening TU
+    // can be made independent by snapping to an earlier record.
+    for range in ["6..15", "7..18", "12..18"] {
+        probe(&selected(range), 2);
+        probe(&[&selected(range)[..], &["--dry-run"]].concat(), 2);
+    }
+    assert!(!output.exists());
+    let request = selected("6..18");
+    let plan = report(&[&request[..], &["--dry-run"]].concat());
+    assert!(!output.exists());
+    let actual = report(&request);
+    for result in [&plan, &actual] {
+        let data = &result["data"];
+        assert_eq!(data["output"]["start"], 6);
+        assert_eq!(data["output"]["end_inclusive"], 17);
+        assert_eq!(data["first_picture"], 10);
+        assert_eq!(data["snapped"], false);
+        assert_eq!(data["file_bytes"], 97);
+    }
+    let expected = [&tip[..74], &tip[86..100], &tip[113..122]].concat();
+    assert_eq!(std::fs::read(&output).unwrap(), expected);
+    // Byte-for-byte extraction still requires the complete source.
+    std::fs::remove_file(&output).unwrap();
+    probe(&args("6..18"), 2);
+    assert!(!output.exists());
+}
+
+#[test]
 fn av2_selected_annex_b_checks_embedded_opacity_before_creating_a_file() {
     use analyzer_core::presentation::AuxiliaryPlane;
     let dir = tempfile::tempdir().unwrap();

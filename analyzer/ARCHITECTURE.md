@@ -475,13 +475,16 @@ configuration. A citation alone says nothing about which checks ran.
   The presentation graph and decoder consume the same selected instructions.
   The [planner](inputs/src/export/plan.rs) requires all records for source
   export and copies every layer. [Explicit Annex B export](inputs/src/export/av2.rs)
-  accepts the entire OBU or AV02 IVF input or all samples of one clear
-  MP4 video track. The latter restores the sample entry's declarations
-  before selecting layers and checks embedded opacity against the original
-  display links. Compare each retained picture's effective metadata with its
-  original, since a removed layer can cancel an earlier declaration. Then
-  reassemble the selected OBUs independently and check references and every
-  display release before writing.
+  accepts a complete OBU or AV02 IVF source or one clear MP4 video track.
+  A suffix must begin at a whole temporal unit, stand alone and run through
+  the final source record or final video sample. The planner does not move
+  the start back to a keyframe. Restore MP4 declarations from the active
+  physical sample entry and check embedded opacity against the original
+  display links. Compare each retained picture's metadata with the original
+  since another layer can cancel a declaration. Reassemble the selected
+  OBUs independently and check references and every display release,
+  including releases triggered at the cut and at end of stream,
+  before writing.
   For a paired MP4 the source writer
   streams the initialization and media sources in that order, including
   original boxes and samples omitted from playback.

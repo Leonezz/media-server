@@ -4,16 +4,21 @@
 use std::io::Write;
 
 use codec_av2::{
-    assembly::{Av2OperatingPointAssembler, Av2OutputOrder, Av2TemporalAssembler, Av2TemporalUnit},
+    assembly::{
+        Av2DecodeStep, Av2OperatingPointAssembler, Av2OutputOrder, Av2RandomAccess,
+        Av2TemporalAssembler, Av2TemporalUnit,
+    },
     decode::ReconstructionHistory,
+    frame::Av2FrameSources,
     obu::Av2Obu,
 };
 use wire_codec::WireDecode;
 use yams_diagnostics::ResultExt;
 
 use crate::{
-    AnalysisSession, AnalyzerError, AnalyzerResult, Av2OperatingPoint,
-    ingest::elementary::{AssemblyIndex, av2_frame_color},
+    AnalysisSession, AnalyzerError, AnalyzerResult, Av2OperatingPoint, FrameId, MediaFrame,
+    ingest::elementary::{AssemblyIndex, FrameSyntax, assemblies, av2_frame_color},
+    presentation::ActionKind,
 };
 
 use super::{ExportPlan, ExportRequest, ExportTarget, PreparedExport, plan::Layout};
@@ -40,19 +45,25 @@ pub(super) fn prepare(
                 .into(),
         ));
     };
-    if range.start_frame != 0 || range.end_frame + 1 != session.frames.len() {
+    if range.end_frame + 1 != session.frames.len() {
         return Err(AnalyzerError::InvalidRange(
-            "AV2 layer extraction requires the entire source record range".into(),
+            "AV2 layer extraction requires the end of the recording".into(),
         ));
     }
-    let first = index
-        .frames()
-        .first()
-        .ok_or(AnalyzerError::EmptyInput("AV2 operating point"))?;
-    let total_bytes = emit(session, point, &mut std::io::sink(), checkpoint)?;
+    let start = range.start_frame;
+    let first = if start == 0 {
+        index
+            .frames()
+            .first()
+            .ok_or(AnalyzerError::EmptyInput("AV2 operating point"))?
+            .record
+    } else {
+        check_suffix(session, &session.frames[start], None, checkpoint)?
+    };
+    let total_bytes = emit(session, point, start, &mut std::io::sink(), checkpoint)?;
     Ok(PreparedExport {
         plan: ExportPlan {
-            requested_start: 0,
+            requested_start: start,
             output: super::ExportRange {
                 snap_to_gop_idr: false,
                 ..range
@@ -62,7 +73,7 @@ pub(super) fn prepare(
             prefix_units: 0,
             damaged_records: 0,
             first_damaged: None,
-            first_picture: Some(first.record),
+            first_picture: Some(first),
             target,
             configurations: Vec::new(),
         },
@@ -70,9 +81,97 @@ pub(super) fn prepare(
     })
 }
 
+/// Cold reassembly alone cannot detect a lost inherited declaration or
+/// an old picture released by the new CLK (§7.4.3). Check the original
+/// selected instructions before projecting a suffix into a fresh history.
+pub(super) fn check_suffix(
+    session: &AnalysisSession,
+    first: &MediaFrame,
+    declaration: Option<FrameId>,
+    checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
+) -> AnalyzerResult<FrameId> {
+    let invalid = || {
+        AnalyzerError::InvalidRange(format!(
+            "AV2 record #{} must start an independent closed temporal unit for the selected operating point",
+            first.id.0,
+        ))
+    };
+    let index = assemblies(session).ok_or_else(invalid)?;
+    let &start = first.sub_units.first().ok_or_else(invalid)?;
+    let key = index.for_unit(start).next().ok_or_else(invalid)?;
+    let binding = index.av2_point_binding(start).ok_or_else(invalid)?;
+    if binding.replay_start != start
+        || key.group.start != start.0 as usize
+        || !matches!(
+            key.syntax,
+            FrameSyntax::Av2 {
+                access: Av2RandomAccess::Closed,
+                step: Av2DecodeStep::Restart,
+                ..
+            }
+        )
+    {
+        return Err(invalid());
+    }
+    // Only the exact sample description can supply earlier physical OBUs.
+    // A moov at the end of the source can have larger byte offsets than mdat.
+    let retained = |id| {
+        id >= start
+            || declaration.is_some_and(|d| session.sub_unit(id).is_some_and(|u| u.frame_id == d))
+    };
+    let graph = session.presentation();
+    let records = session.track_frames(first.track_id);
+    let begin = records.partition_point(|&id| id < first.id);
+    for &record in records.range(begin..) {
+        checkpoint()?;
+        for action in graph.actions_for_record(record).filter(|a| {
+            matches!(
+                a.kind,
+                ActionKind::Reconstruct(_) | ActionKind::ShowExisting { .. }
+            )
+        }) {
+            if !action
+                .configuration
+                .and_then(|id| graph.configuration(id))
+                .is_some_and(|c| c.units.iter().copied().all(retained))
+            {
+                return Err(AnalyzerError::InvalidRange(format!(
+                    "AV2 record #{} requires a parameter from before the requested range",
+                    record.0
+                )));
+            }
+            let sources = action.units.first().and_then(|&id| index.av2_sources(id));
+            let independent = match sources {
+                Some(Av2FrameSources::References(refs)) => {
+                    refs.iter().all(|r| r.is_some_and(|id| id >= start))
+                }
+                Some(Av2FrameSources::ShowExisting(id)) => *id >= start,
+                None => false,
+            };
+            if !independent
+                || graph.displays_for_action(action.id).any(|event| {
+                    event
+                        .target
+                        .ok()
+                        .and_then(|id| graph.picture(id))
+                        .and_then(|p| graph.action(p.producer))
+                        .is_none_or(|producer| producer.record < first.id)
+                })
+            {
+                return Err(AnalyzerError::InvalidRange(format!(
+                    "AV2 reference or display at record #{} requires a picture from before the requested range",
+                    record.0
+                )));
+            }
+        }
+    }
+    Ok(key.record)
+}
+
 pub(super) fn emit(
     session: &AnalysisSession,
     point: Av2OperatingPoint,
+    start: usize,
     output: &mut dyn Write,
     checkpoint: &mut dyn FnMut() -> AnalyzerResult<()>,
 ) -> AnalyzerResult<usize> {
@@ -89,7 +188,11 @@ pub(super) fn emit(
         }
         Ok(())
     };
-    for unit in &session.sub_units {
+    let first = session.frames[start]
+        .sub_units
+        .first()
+        .ok_or(AnalyzerError::EmptyInput("AV2 temporal unit"))?;
+    for unit in session.sub_units.range(first.0 as usize..) {
         checkpoint()?;
         let obu = Av2Obu::decode_exact(session.source.slice_bytes(unit.byte_range.clone())?)
             .diagnose(AnalyzerError::InvalidRecord)?;

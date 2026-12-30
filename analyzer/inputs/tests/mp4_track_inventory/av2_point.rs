@@ -656,6 +656,115 @@ fn selected_annex_b_restores_av2c_or_in_band_headers_before_applying_the_point()
 }
 
 #[test]
+fn selected_annex_b_suffix_uses_only_its_current_declaration_and_in_band_origins() {
+    let config = av2_entry(Av02, [&[0, 2][..], &TIP[2..42]].concat());
+    let bare = &TIP[42..86];
+    let full = &TIP[2..86];
+    let without_ops = [&TIP[2..8], &TIP[17..86]].concat();
+    let expected = [&TIP[..74], &TIP[86..100], &TIP[113..122]].concat();
+    for (entry, key, second, third, external) in [
+        (config.clone(), bare, full, bare, true),
+        (
+            av2_entry(Au02, vec![7, 255]),
+            full,
+            &without_ops[..],
+            full,
+            false,
+        ),
+    ] {
+        let data = tail(
+            entry,
+            &[key, second, third, &TIP[88..113], &TIP[115..]],
+            |table| {
+                table.stss.as_mut().unwrap().sample_numbers =
+                    (1..=3).map(|n| NonZeroU32::new(n).unwrap()).collect();
+            },
+        );
+        let s = open(&data, Some("0:0:0"), true).unwrap();
+        let ids = sample_ids(&s);
+        let mut cut = selected_stream(&s, TrackId(0));
+        cut.range.start_frame = ids[2].0 as usize;
+        let declaration = s.mp4_av2_declaration(ids[2]).unwrap();
+        assert!(
+            s.frame(declaration).unwrap().payload_range.start
+                > s.frame(ids[2]).unwrap().payload_range.end
+        );
+        let plan = s.export_plan(cut).unwrap();
+        assert_eq!(plan.output.start_frame, cut.range.start_frame);
+        assert_eq!(plan.first_picture, Some(ids[2]));
+        assert_eq!(plan.configurations(), &[declaration]);
+        assert_eq!(plan.total_bytes, expected.len());
+        assert_eq!(export_sample_bytes(&s, cut).unwrap().as_ref(), expected);
+        assert!(s.export_plan(cut.range).is_err());
+        // A bare au02 key still borrows the OPS from sample 1. An av02
+        // copy has its own carrier and is stripped once during reconstruction.
+        cut.range.start_frame = ids[1].0 as usize;
+        if external {
+            assert_eq!(
+                export_sample_bytes(&s, cut).unwrap().as_ref(),
+                [&TIP[..74], &expected].concat()
+            );
+        } else {
+            assert!(matches!(
+                s.export_plan(cut),
+                Err(AnalyzerError::InvalidRange(_))
+            ));
+        }
+        cut.range.start_frame = ids[3].0 as usize;
+        assert!(matches!(
+            s.export_plan(cut),
+            Err(AnalyzerError::InvalidRange(_))
+        ));
+        cut.range.start_frame = ids[2].0 as usize;
+        cut.range.end_frame = ids[3].0 as usize;
+        assert!(matches!(
+            s.export_plan(cut),
+            Err(AnalyzerError::InvalidRange(_))
+        ));
+    }
+
+    // Slot 1 returns after a different physical sample description.
+    let data = switched(config, bare, full);
+    let s = open(&data, Some("0:0:0"), true).unwrap();
+    let ids = sample_ids(&s);
+    let mut cut = selected_stream(&s, TrackId(0));
+    cut.range.start_frame = ids[1].0 as usize;
+    assert!(matches!(
+        s.export_plan(cut),
+        Err(AnalyzerError::InvalidRange(_))
+    ));
+    cut.range.start_frame = ids[2].0 as usize;
+    let current = s.mp4_av2_declaration(ids[2]).unwrap();
+    assert_ne!(Some(current), s.mp4_av2_declaration(ids[0]));
+    assert_eq!(s.export_plan(cut).unwrap().configurations(), &[current]);
+    assert_eq!(export_sample_bytes(&s, cut).unwrap().as_ref(), &TIP[..74]);
+}
+
+#[test]
+fn selected_annex_b_suffix_checks_pending_output_before_a_sync_sample() {
+    let pending = include_bytes!("../../../../codec/av2/tests/data/avm-order-projection.obu");
+    let key = [&TIP[8..17], &pending[2..170]].concat();
+    let mut entry = av2_entry(Au02, vec![7, 255]);
+    let SampleEntry::Av2 { visual, .. } = &mut entry else {
+        unreachable!()
+    };
+    *visual = VisualSampleEntryHeader::new(96, 64);
+    let data = layered_bytes(entry, &[&key, &pending[172..200], &key], &[1, 3], |_| {});
+    let s = open(&data, Some("0:0:0"), true).unwrap();
+    let ids = sample_ids(&s);
+    let mut req = selected_stream(&s, TrackId(0));
+    let all = export_sample_bytes(&s, req).unwrap();
+    assert_eq!(
+        all.as_ref(),
+        [&TIP[..2], &key, &pending[170..200], &TIP[..2], &key].concat()
+    );
+    req.range.start_frame = ids[2].0 as usize;
+    assert!(
+        matches!(s.export_plan(req), Err(AnalyzerError::InvalidRange(reason)) if reason.contains("display"))
+    );
+}
+
+#[test]
 fn selected_annex_b_rejects_invalid_standalone_layouts_and_lost_metadata() {
     use mp4_formats::boxes::ContentLightLevelBox;
     let ib = av2_entry(Au02, vec![7, 255]);

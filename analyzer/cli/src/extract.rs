@@ -50,9 +50,10 @@ pub struct Request {
     /// Zero-based MP4 audio track. Omit video for audio only.
     #[arg(long)]
     pub audio_track: Option<u32>,
-    /// Extract AV2 Annex B from one clear MP4 video track. With
-    /// --av2-operating-point, supply --av2-complete-stream and the entire
-    /// MP4 track, raw OBU stream or AV02 IVF file. No audio or timestamps.
+    /// Extract AV2 Annex B from a clear MP4 video track. With an explicit
+    /// --av2-operating-point and --av2-complete-stream, MP4, raw OBU and
+    /// AV02 IVF also accept a self-contained suffix starting at a complete
+    /// temporal unit and continuing to the end. No audio or timestamps.
     #[arg(long = "av2-annex-b", conflicts_with = "audio_track")]
     pub av2_annex_b: bool,
     /// Show the validated plan without opening a destination.

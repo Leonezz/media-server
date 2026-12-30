@@ -923,15 +923,26 @@ pub(super) fn plan(
         let (requested, last, _) = entries
             .within(range)
             .ok_or(AnalyzerError::InvalidTrackSelection)?;
-        // Check the requested span before keyframe snapping can extend it.
-        if point.is_some()
-            && (entries.samples.first().map(|s| s.0) != Some(requested)
-                || entries.samples.last().map(|s| s.0) != Some(last))
-        {
-            return Err(AnalyzerError::InvalidRange(
-                "AV2 layer extraction requires the entire video track".into(),
-            ));
-        }
+        // An explicit selection never widens a cut to borrow an earlier key.
+        let range = if point.is_some() {
+            if entries.samples.last().map(|s| s.0) != Some(last) {
+                return Err(AnalyzerError::InvalidRange(
+                    "AV2 layer extraction requires the end of the video track".into(),
+                ));
+            }
+            if entries.samples.first().map(|s| s.0) != Some(requested) {
+                let (declaration, _) = av2_entry(session, requested)?;
+                super::av2::check_suffix(
+                    session,
+                    session.frame(requested).ok_or_else(missing)?,
+                    Some(declaration),
+                    checkpoint,
+                )?;
+            }
+            output
+        } else {
+            range
+        };
         output.start_frame = match &linked {
             Some(pair) => pair.start(session, entries, range, checkpoint)?,
             None => entries.video_start(session, video, range, checkpoint)?,

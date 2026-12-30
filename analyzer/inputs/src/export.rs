@@ -84,7 +84,9 @@ impl ClipWriter for Layout {
                 std::io::copy(&mut source.reader(), &mut output)?;
             }
             Layout::Mp4(movie) => return mp4::emit(session, plan.output, movie, &mut output),
-            Layout::Av2Point(point) => return av2::emit(session, *point, output, &mut || Ok(())),
+            Layout::Av2Point(point) => {
+                return av2::emit(session, *point, start, output, &mut || Ok(()));
+            }
             Layout::Av2AnnexB(stream) => {
                 return stream.emit(session, plan.output, output, &mut || Ok(()));
             }
