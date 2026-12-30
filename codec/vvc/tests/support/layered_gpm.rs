@@ -71,6 +71,41 @@ pub const BIDIRECTIONAL_RPR: [(&[u8], [i32; 2], &str); 2] = [
     ),
 ];
 
+// Three layers assembled from original VTM 24.0 NAL units. An
+// independent layer with resolution changes replaces the entire
+// ColPic layer. Its POC 0 or 2 is 52×52 or 42×42 before padding.
+// The 48×48 companion and every original DPH are retained.
+pub const MULTI_LAYER_STRPS: [(&[u8], [i32; 2], &str); 2] = [
+    (
+        include_bytes!("../vtm-ilrp-bidir-strp-rpr-l0.vvc"),
+        [32, 0],
+        "7f1790f0470d8d24c695c03e575a202934e2bba04adbc30302aee1be14451e5a",
+    ),
+    (
+        include_bytes!("../vtm-ilrp-bidir-strp-rpr-l1.vvc"),
+        [64, -32],
+        "9b42ebf899b0cf1fa7acb4da70c48790e4e967be227ce85f9dc85d4aa91a390a",
+    ),
+];
+
+// Producer layer, upper ColPic slot, Q14 scale of the producer's
+// selected STRP, and the bitstream with expected motion and display.
+type ColPicCase = (usize, u8, u32, (&'static [u8], [i32; 2], &'static str));
+pub const MULTI_LAYER_COLPICS: [ColPicCase; 4] = [
+    (0, 2, 16384, BIDIRECTIONAL_RPR[0]),
+    (1, 2, 16384, BIDIRECTIONAL_RPR[1]),
+    (0, 1, 13312, MULTI_LAYER_STRPS[0]),
+    (1, 2, 10752, MULTI_LAYER_STRPS[1]),
+];
+
+pub fn wrong_colpic_with_scaled_strps() -> Vec<u8> {
+    let mut data = MULTI_LAYER_STRPS[1].0.to_vec();
+    // Upper POC 1 sh_collocated_ref_idx. Select the 48×48 layer 0
+    // at L0[1] instead of the native layer 1 at L0[2].
+    data[1173] &= !1;
+    data
+}
+
 pub fn scaled_colpic_instead_of_native() -> Vec<u8> {
     let mut data = BIDIRECTIONAL_RPR[0].0.to_vec();
     data[1126] &= !1; // Upper POC 1 sh_collocated_ref_idx, ue(v) 011 → 010.

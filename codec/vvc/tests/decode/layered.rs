@@ -6316,7 +6316,8 @@ fn a_bidirectional_colpic_keeps_the_other_scaled_layer_and_its_original_slots() 
     let (mut decoder, mut support) =
         reject_scaled_colpic(&gpm::scaled_colpic_instead_of_native(), &ids);
 
-    for (n, (data, [dx, dy], _)) in gpm::BIDIRECTIONAL_RPR.into_iter().enumerate() {
+    for (n, slot, ratio, (data, [dx, dy], _)) in gpm::MULTI_LAYER_COLPICS {
+        let col = usize::from(slot);
         for (i, au) in projected(data).iter().enumerate() {
             let steps = preflight(&mut support, au, &ids[i]);
             let pics = decoder.decode(au).unwrap();
@@ -6327,21 +6328,33 @@ fn a_bidirectional_colpic_keeps_the_other_scaled_layer_and_its_original_slots() 
                 let list = 1 - n;
                 assert_eq!(
                     upper.slices()[0].collocated_reference(upper.picture_header()),
-                    Some((list, 2))
+                    Some((list, col))
                 );
                 let rpl = &refs.lists[list];
                 assert_eq!(refs.collocated.unwrap().id(), Some(ids[i][n]));
-                assert!(!rpl[2].scale.unwrap().constraints_active);
-                for r in &rpl[..2] {
+                assert!(!rpl[col].scale.unwrap().constraints_active);
+                for r in &rpl[..col] {
                     assert!(r.active);
                     assert_eq!(r.source.id(), Some(ids[i][1 - n]));
                     let scale = r.scale.unwrap();
                     assert_eq!((scale.x, scale.y), (12288, 12288));
                 }
-                // The symmetric STRP pair skips both scaled slots and
-                // ColPic. Both ILRPs are long-term and share POC 1.
+                // ColPic's own STRP can be scaled. Its own temporal
+                // slot must still be native, on the same layer.
+                let base = &steps[n].batch.references[0];
+                let source = &base.lists[n][0];
+                assert_eq!(source.source.id(), Some(ids[n][n]));
+                let scale = source.scale.unwrap();
+                assert_eq!((scale.x, scale.y), (ratio, ratio));
+                assert_eq!(scale.constraints_active, ratio != 16384);
+                if scale.constraints_active {
+                    assert_eq!(base.collocated.unwrap().id(), Some(ids[1 - n][n]));
+                    assert!(!base.lists[1][n].scale.unwrap().constraints_active);
+                }
+                // Skip the companion slots and ColPic when deriving
+                // the symmetric pair. Both ILRPs are LT at POC 1.
                 let mut slots = [0, 0];
-                slots[list] = 3;
+                slots[list] = slot + 1;
                 let mv = |slot, poc, x, y| {
                     Some(Translation {
                         ref_idx: slot,
@@ -6355,7 +6368,12 @@ fn a_bidirectional_colpic_keeps_the_other_scaled_layer_and_its_original_slots() 
                         mv(slots[1], 2, -dx, -dy)
                     ])
                 );
-                if n == 0 {
+                if col == 1 {
+                    assert_eq!(
+                        map.at(32, 0).unwrap().motion,
+                        InterMotion::Translational([mv(0, 0, 0, 0), mv(0, 1, 0, 0)])
+                    );
+                } else if n == 0 {
                     // Two different direct layers, both at slot 1.
                     assert_eq!(
                         map.at(32, 48).unwrap().motion,
@@ -6376,6 +6394,17 @@ fn a_bidirectional_colpic_keeps_the_other_scaled_layer_and_its_original_slots() 
             }
             verified(pics);
         }
+    }
+}
+
+#[test]
+fn a_resampled_strp_does_not_allow_the_other_layer_to_replace_colpic() {
+    let ids = [[91, 42, 5], [26, 23, 71], [7, 111, 13], [32, 6, 8]];
+    let (mut decoder, mut support) =
+        reject_scaled_colpic(&gpm::wrong_colpic_with_scaled_strps(), &ids);
+    for (i, au) in projected(gpm::MULTI_LAYER_STRPS[1].0).iter().enumerate() {
+        preflight(&mut support, au, &ids[i]);
+        verified(decoder.decode(au).unwrap());
     }
 }
 

@@ -1960,7 +1960,7 @@ fn bidirectional_colpic_replays_both_lists_and_the_reordered_successor() {
     }
 }
 
-fn replay_after_scaled_colpic(layers: usize, bad: &[u8], original: &[u8]) {
+fn replay_after_scaled_colpic(layers: usize, bad: &[u8], original: &[u8]) -> AnalysisSession {
     use codec_vvc::VvcCodecError;
     let session = open(
         "restart.vvc",
@@ -1991,6 +1991,7 @@ fn replay_after_scaled_colpic(layers: usize, bad: &[u8], original: &[u8]) {
             ready(&mut playback().video(), &clean, i)
         );
     }
+    session
 }
 
 #[test]
@@ -2005,7 +2006,7 @@ fn a_scaled_ilrp_cannot_replace_the_native_bidirectional_colpic_on_replay() {
         &gpm::scaled_colpic_instead_of_native(),
         gpm::BIDIRECTIONAL_RPR[0].0,
     );
-    for (n, (data, [dx, dy], digest)) in gpm::BIDIRECTIONAL_RPR.into_iter().enumerate() {
+    for (n, col, _, (data, [dx, dy], digest)) in gpm::MULTI_LAYER_COLPICS {
         let control = open("original.vvc", ended(data));
         let s = open("reordered.vvc", ended(&without_hashes(data)));
         let frames = assemblies(&s).unwrap().frames();
@@ -2014,7 +2015,7 @@ fn a_scaled_ilrp_cannot_replace_the_native_bidirectional_colpic_on_replay() {
             let at = |x, y| units.at(x, y).unwrap().motion;
             if i == 8 {
                 let mut slots = [0, 0];
-                slots[1 - n] = 3;
+                slots[1 - n] = col + 1;
                 assert_eq!(
                     at(0, 0),
                     SpatialMotion::Translational([
@@ -2027,11 +2028,13 @@ fn a_scaled_ilrp_cannot_replace_the_native_bidirectional_colpic_on_replay() {
                         at(32, 0),
                         SpatialMotion::Translational([mv(2, 0, 0, 0, 0), mv(7, 1, 0, 0, 0)])
                     );
-                    // Slot 1 on each list names a different lower PU.
-                    assert_eq!(
-                        at(32, 48),
-                        SpatialMotion::Translational([mv(6, 1, 1, 0, 0), mv(7, 1, 1, 0, 0)])
-                    );
+                    if col == 2 {
+                        // Slot 1 on each list names a different lower PU.
+                        assert_eq!(
+                            at(32, 48),
+                            SpatialMotion::Translational([mv(6, 1, 1, 0, 0), mv(7, 1, 1, 0, 0)])
+                        );
+                    }
                 } else {
                     assert_eq!(
                         at(32, 0),
@@ -2045,6 +2048,37 @@ fn a_scaled_ilrp_cannot_replace_the_native_bidirectional_colpic_on_replay() {
                 );
             }
         });
+    }
+}
+
+#[test]
+fn references_after_a_failed_colpic_stay_in_the_restarted_sequence() {
+    let session = replay_after_scaled_colpic(
+        3,
+        &gpm::wrong_colpic_with_scaled_strps(),
+        gpm::MULTI_LAYER_STRPS[1].0,
+    );
+    let frames = assemblies(&session).unwrap().frames();
+    let mut cursor = playback().video();
+    // The first twelve PUs precede the new CVS. Seek through its
+    // successor first, then verify both reference records on replay.
+    for i in [23, 20, 23] {
+        let DecodeState::Ready(image) = select(&mut cursor, &session, i) else {
+            panic!("missing restarted PU {i}")
+        };
+        let units = image.blocks.as_ref().unwrap().coding_units().unwrap();
+        let (x, source, dx, dy) = if i == 20 {
+            (32, 18, 0, -12) // Layer 0, not ColPic at the same POC.
+        } else {
+            (0, 20, 128, -64) // Upper POC 1.
+        };
+        assert_eq!(
+            units.at(x, 0).unwrap().motion,
+            SpatialMotion::Translational([
+                spatial_vector(frames[source].record, 1, 0, dx, dy),
+                None
+            ])
+        );
     }
 }
 

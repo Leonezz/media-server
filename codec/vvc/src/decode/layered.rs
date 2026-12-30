@@ -667,20 +667,18 @@ fn plan_inter_layer<S, T: Copy + Eq>(
                         && decode.mixed_prediction_lists
                         && decode.sampling.unshifted();
                     // §§7.4.8 and 8.5.2.12. ColPic must match the
-                    // consumer. Its own STRPs can be resampled by
-                    // the producer's walker when this is the sole ILRP.
-                    // With two direct layers only the other ILRP may
-                    // need resampling. Borrow the final field, keeping
+                    // consumer. The two walkers can independently
+                    // resample ColPic's STRPs and the consumer's other
+                    // ILRP (§8.5.6.3.1). Keep the original grid and
                     // each picture's own §8.3.5–6 list choices.
                     let producer = &plans[source.index].0.sampling;
-                    let sampled_strps = sole
-                        && matches!(
-                            producer,
-                            super::Sampling::PerSample(super::RowSyntax::Walker)
-                        );
                     if (sole || mixed)
                         && picture.is_independent_layer()
-                        && (producer.unshifted() || sampled_strps)
+                        && (producer.unshifted()
+                            || matches!(
+                                producer,
+                                super::Sampling::PerSample(super::RowSyntax::Walker)
+                            ))
                         && direct_tools(&picture.coded_picture())
                         && let Some(pocs) =
                             native_strps(&picture.coded_picture(), &earlier[source.index].batch)
