@@ -42,6 +42,18 @@ impl VvcNalHrdLimits {
 }
 
 impl VvcSequenceHeader {
+    /// H.266 §7.4.6.2 (108) and C.1 (1596). One tick is num_units_in_tick / time_scale seconds.
+    pub(super) fn output_interval(&self, htid: u8, periods: u16) -> Option<(u64, u32)> {
+        let hrd = self.timing_hrd.as_ref()?;
+        let row =
+            VvcHrdSublayer::for_tid(&hrd.sublayers, self.prefix.sps_max_sublayers_minus1, htid)?;
+        let ticks = u64::from(row.elemental_duration_in_tc_minus1?) + 1;
+        Some((
+            u64::from(periods) * ticks * u64::from(hrd.general.num_units_in_tick),
+            hrd.general.time_scale,
+        ))
+    }
+
     /// H.266 V4 §§7.4.3.3, 7.4.6.3, equations (109)–(110). Single-layer
     /// OLSs use the SPS, even in a multilayer VPS. Select the lowest-rate
     /// conforming AU schedule, keeping its paired size. With no NAL HRD
@@ -448,6 +460,29 @@ mod tests {
         VvcSequenceHeader::inspect_bytes(sps.nal.payload().clone())
             .parsed
             .unwrap()
+    }
+
+    #[test]
+    fn fixed_frame_intervals_use_the_selected_sublayer_and_repetition_count() {
+        let mut sps = sequence();
+        let hrd = sps.timing_hrd.as_mut().unwrap();
+        hrd.general.num_units_in_tick = 1001;
+        hrd.general.time_scale = 60_000;
+        hrd.sublayers.truncate(1);
+        hrd.sublayers[0].elemental_duration_in_tc_minus1 = Some(1);
+        assert_eq!(sps.output_interval(0, 3), Some((6006, 60_000)));
+        assert_eq!(sps.output_interval(5, 1), Some((2002, 60_000)));
+        assert_eq!(sps.output_interval(6, 1), None);
+
+        let hrd = sps.timing_hrd.as_mut().unwrap();
+        hrd.sps_sublayer_cpb_params_present_flag = Some(true);
+        hrd.sublayers.resize(6, hrd.sublayers[0].clone());
+        hrd.sublayers[0].elemental_duration_in_tc_minus1 = Some(3);
+        hrd.sublayers[5].elemental_duration_in_tc_minus1 = None;
+        assert_eq!(sps.output_interval(0, 1), Some((4004, 60_000)));
+        assert_eq!(sps.output_interval(5, 1), None);
+        sps.timing_hrd = None;
+        assert_eq!(sps.output_interval(0, 1), None);
     }
 
     #[test]

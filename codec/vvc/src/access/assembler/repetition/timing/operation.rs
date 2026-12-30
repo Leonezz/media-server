@@ -214,6 +214,10 @@ impl<'a> BpPictures<'a> {
         }
     }
 
+    pub(in crate::access::assembler::repetition) fn output_periods(&self) -> Option<u16> {
+        self.display.as_ref().and_then(Display::output_periods)
+    }
+
     pub(in crate::access::assembler::repetition) fn check_display(
         &self,
     ) -> Result<(), (&'a VvcNalUnit, VvcCodecError)> {

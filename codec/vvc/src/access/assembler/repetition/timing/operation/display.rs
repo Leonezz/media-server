@@ -67,6 +67,21 @@ impl<'a> Display<'a> {
         })
     }
 
+    // A selected operation point binds this picture to exactly one PT.
+    pub(super) fn output_periods(&self) -> Option<u16> {
+        self.fixed.then(|| {
+            self.pt
+                .or_else(|| {
+                    self.frames
+                        .iter()
+                        .filter(|f| f.output)
+                        .map(|f| f.periods)
+                        .min()
+                })
+                .unwrap_or(1)
+        })
+    }
+
     pub(super) fn picture_period(&mut self, ols: u16, minus1: u8) {
         if ols == self.ols {
             self.pt = Some(u16::from(minus1) + 1);

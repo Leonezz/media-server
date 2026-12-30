@@ -723,6 +723,11 @@ impl<'a> AuSei<'a> {
                 .expect("borrowed SEI in AU");
             return Err((tag, error));
         }
+        self.targets.output_periods = self
+            .timing
+            .pictures
+            .as_ref()
+            .and_then(BpPictures::output_periods);
         let packed = self
             .check_packed(units)
             .map_err(|(raw, e)| (&units[raw].1, e))?;

@@ -791,6 +791,20 @@ impl<T> VvcAccessUnit<T> {
     pub fn picture_header(&self) -> &VvcPictureHeader {
         self.picture.picture_header()
     }
+    /// Nominal output interval in seconds (numerator, denominator) when the
+    /// selected single-layer operation point has a fixed frame rate. Includes
+    /// the applicable display repetition count. This does not assign DTS or PTS.
+    pub fn fixed_frame_interval(&self) -> Option<(u64, u32)> {
+        let sps = self.config().sequence();
+        if sps.sps_field_seq_flag {
+            return None;
+        }
+        sps.output_interval(
+            self.operating_point.highest_tid(),
+            self.targets.output_periods?,
+        )
+    }
+
     /// Effective §8.1.1 selection, including OPI inherited across CVSs.
     pub fn operating_point(&self) -> VvcOperatingPoint {
         self.operating_point
