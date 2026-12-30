@@ -282,10 +282,14 @@ pub(crate) enum ProfileMode {
     Still,
 }
 
-enum ProfileClass {
-    Video(u64, u64),
-    Still,
-    Reserved,
+pub(crate) struct HrdBounds {
+    pub(crate) vcl: CpbBounds,
+    pub(crate) nal: CpbBounds,
+}
+
+pub(crate) struct CpbBounds {
+    pub(crate) bit_rate: Option<u64>,
+    pub(crate) cpb_size_bits: u64,
 }
 
 impl VvcProfileTierLevel {
@@ -335,31 +339,6 @@ impl VvcProfileTierLevel {
         })
     }
 
-    fn profile_class(&self) -> ProfileClass {
-        use ProfileFormat::*;
-        let Some((format, mode)) = self.profile() else {
-            return ProfileClass::Reserved;
-        };
-        if mode == ProfileMode::Still {
-            return ProfileClass::Still;
-        }
-        // §§A.3, A.4.2. High tier doubles the bit rate factor only for
-        // range extension profiles. Table A.2 and §A.4.1 g) still bound
-        // the CPB by CpbNalFactor. Still-picture profiles have no
-        // BrNalFactor in §A.4.2, so cannot supply a transport rate.
-        let high_rate = if self.general_tier_flag { 2 } else { 1 };
-        match (format, mode == ProfileMode::Intra) {
-            (Main10, _) => ProfileClass::Video(1_100, 1),
-            (Main10_444, _) => ProfileClass::Video(2_750, 1),
-            (Main12, false) => ProfileClass::Video(1_320, high_rate),
-            (Main12, true) => ProfileClass::Video(2_640, high_rate),
-            (Main12_444, false) => ProfileClass::Video(3_300, high_rate),
-            (Main12_444, true) => ProfileClass::Video(6_600, high_rate),
-            (Main16_444, false) => ProfileClass::Video(4_400, high_rate),
-            (Main16_444, true) => ProfileClass::Video(8_800, high_rate),
-        }
-    }
-
     /// H.266 V4 §7.4.4.1. An omitted level is inferred from the next
     /// higher sublayer, ultimately from general_level_idc.
     pub fn level_for_sublayer(&self, tid: u8) -> u8 {
@@ -378,10 +357,19 @@ impl VvcProfileTierLevel {
         if tid > MAX_TEMPORAL_ID {
             return Err(VvcCodecError::picture("HRD sublayer out of range"));
         }
-        // general_level_idc -> (MaxBR, MaxCPB), in profile-specific units.
-        use VvcLevelIdc::*;
         let level = VvcLevelIdc::try_from(self.level_for_sublayer(tid))
             .map_err(|_| VvcCodecError::unsupported("unbounded or unknown VVC tier/level"))?;
+        let nal = self.hrd_bounds(level)?.nal;
+        let rate = nal.bit_rate.ok_or_else(|| {
+            VvcCodecError::unsupported("no bit rate factor for VVC still profile")
+        })?;
+        Ok(VvcNalHrdLimits::from_profile(rate, nal.cpb_size_bits))
+    }
+
+    pub(crate) fn hrd_bounds(&self, level: VvcLevelIdc) -> VvcCodecResult<HrdBounds> {
+        use ProfileFormat::*;
+        use VvcLevelIdc::*;
+        // Tables A.2 and A.3, in profile-specific units.
         let (max_br, max_cpb) = match (level, self.general_tier_flag) {
             (L1, false) => (128, 350),
             (L2, false) => (1_500, 1_500),
@@ -411,21 +399,31 @@ impl VvcProfileTierLevel {
                 ));
             }
         };
-        let (cpb_factor, hbr_factor) = match self.profile_class() {
-            ProfileClass::Video(cpb, hbr) => (cpb, hbr),
-            ProfileClass::Still => {
-                return Err(VvcCodecError::unsupported(
-                    "no bit rate factor for VVC still profile",
-                ));
-            }
-            ProfileClass::Reserved => {
-                return Err(VvcCodecError::unsupported("unknown VVC HRD profile"));
-            }
+        let (format, mode) = self
+            .profile()
+            .ok_or_else(|| VvcCodecError::unsupported("unknown VVC HRD profile"))?;
+        // Table A.4. Still pictures share the Intra CPB factors for range
+        // extension profiles. §A.4.2 defines no rate bound for Still.
+        let high_rate = if self.general_tier_flag { 2 } else { 1 };
+        let intra = matches!(mode, ProfileMode::Intra | ProfileMode::Still);
+        let (vcl, nal, hbr) = match (format, intra) {
+            (Main10, _) => (1_000, 1_100, 1),
+            (Main10_444, _) => (2_500, 2_750, 1),
+            (Main12, false) => (1_200, 1_320, high_rate),
+            (Main12, true) => (2_400, 2_640, high_rate),
+            (Main12_444, false) => (3_000, 3_300, high_rate),
+            (Main12_444, true) => (6_000, 6_600, high_rate),
+            (Main16_444, false) => (4_000, 4_400, high_rate),
+            (Main16_444, true) => (8_000, 8_800, high_rate),
         };
-        Ok(VvcNalHrdLimits::from_profile(
-            hbr_factor * cpb_factor * max_br,
-            cpb_factor * max_cpb,
-        ))
+        let limits = |factor: u64| CpbBounds {
+            bit_rate: (mode != ProfileMode::Still).then_some(hbr * factor * max_br),
+            cpb_size_bits: factor * max_cpb,
+        };
+        Ok(HrdBounds {
+            vcl: limits(vcl),
+            nal: limits(nal),
+        })
     }
 
     /// Encode the raw byte-aligned constraint block used by interop-constraints,

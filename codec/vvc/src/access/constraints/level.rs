@@ -4,7 +4,7 @@ use super::{MAX_TEMPORAL_ID, ProfileMode, VvcPictureParameters, VvcSequenceHeade
 use crate::{
     VvcCodecError, VvcCodecResult, VvcNaluHeader, VvcProfileTierLevel,
     access::{
-        VvcDpbParameters, VvcVideoParameters, layers,
+        VvcDpbParameters, VvcGeneralTimingHrd, VvcHrdSublayer, VvcVideoParameters, layers,
         pps::{MAX_SLICES, MAX_TILE_COLS, MAX_TILES},
     },
 };
@@ -71,6 +71,10 @@ enum Issue {
     Slices,
     Partition,
     Dpb,
+    VclRate,
+    NalRate,
+    VclCpb,
+    NalCpb,
 }
 
 impl Issue {
@@ -86,6 +90,10 @@ impl Issue {
             Self::Slices => "rectangular slice count exceeds MaxSlicesPerAu",
             Self::Partition => "picture partition exceeds VPS OLS level limits",
             Self::Dpb => "DPB capacity exceeds MaxDpbSize",
+            Self::VclRate => "VCL HRD BitRate exceeds BrVclFactor * MaxBR",
+            Self::NalRate => "NAL HRD BitRate exceeds BrNalFactor * MaxBR",
+            Self::VclCpb => "VCL HRD CpbSize exceeds CpbVclFactor * MaxCPB",
+            Self::NalCpb => "NAL HRD CpbSize exceeds CpbNalFactor * MaxCPB",
         }
     }
 }
@@ -308,6 +316,55 @@ impl Geometry {
     }
 }
 
+// §C.1 steps 4 and 6 select the applicable OLS and test both AU
+// and (when signalled) DU operation. No clock or in-band BP is needed
+// to check the signalled schedule extrema.
+fn hrd_issue(
+    ptl: &VvcProfileTierLevel,
+    level: VvcLevelIdc,
+    general: &VvcGeneralTimingHrd,
+    row: &VvcHrdSublayer,
+) -> Option<Issue> {
+    // No finite bounds for level 15.5 or unassigned profiles.
+    let limits = ptl.hrd_bounds(level).ok()?;
+    for (schedules, bounds, rate, size) in [
+        (
+            &row.vcl_schedules,
+            limits.vcl,
+            Issue::VclRate,
+            Issue::VclCpb,
+        ),
+        (
+            &row.nal_schedules,
+            limits.nal,
+            Issue::NalRate,
+            Issue::NalCpb,
+        ),
+    ] {
+        let (Some(first), Some(last)) = (schedules.first(), schedules.last()) else {
+            continue;
+        };
+        // §7.4.6.3 already checked increasing rates and non-increasing
+        // sizes. §A.4.1 f/g and §A.4.2 e/f each require at least one
+        // qualifying index. They need not be the same schedule.
+        for (low_rate, small_cpb) in [
+            (first.au_limits(general), last.au_limits(general)),
+            (first.du_limits(general), last.du_limits(general)),
+        ] {
+            if small_cpb.is_some_and(|(_, n)| n > bounds.cpb_size_bits) {
+                return Some(size);
+            }
+            if low_rate
+                .zip(bounds.bit_rate)
+                .is_some_and(|((n, _), max)| n > max)
+            {
+                return Some(rate);
+            }
+        }
+    }
+    None
+}
+
 const TIDS: usize = MAX_TEMPORAL_ID as usize + 1;
 
 #[derive(Default, PartialEq, Eq)]
@@ -344,6 +401,11 @@ impl SingleLayer {
             let check = |code: u8| {
                 let level = ceiling(code, ptl.general_tier_flag)?;
                 size.check(level, ptl.general_tier_flag, mode, dpb, partition)
+                    .or_else(|| {
+                        let hrd = s.timing_hrd.as_ref()?;
+                        let row = VvcHrdSublayer::for_tid(&hrd.sublayers, result.max_tid, tid)?;
+                        hrd_issue(ptl, level, &hrd.general, row)
+                    })
             };
             let id = ptl.level_for_sublayer(tid);
             let problem = check(id);
@@ -496,6 +558,9 @@ impl VpsLevels {
             .dpb_parameters
             .get(usize::from(d.vps_ols_dpb_params_idx));
         let size = Geometry::new(d.vps_ols_dpb_pic_width, d.vps_ols_dpb_pic_height);
+        let hrd = ols
+            .vps_ols_timing_hrd_idx
+            .and_then(|idx| video.timing_parameters.get(usize::from(idx)));
         Self(std::array::from_fn(|i| {
             if i > usize::from(ptl.vps_ptl_max_tid) {
                 return Row::default();
@@ -504,12 +569,18 @@ impl VpsLevels {
                 table.and_then(|v| v.sublayers.get(if v.sublayers.len() == 1 { 0 } else { i }));
             let signalled = profile.and_then(|(_, mode)| {
                 let level = ceiling(p.level_for_sublayer(i as u8), p.general_tier_flag)?;
-                Some(
-                    match size.check(level, p.general_tier_flag, mode, dpb, &Partition::default()) {
-                        None => Ok(level),
-                        Some(problem) => Err(problem),
-                    },
-                )
+                let problem = size
+                    .check(level, p.general_tier_flag, mode, dpb, &Partition::default())
+                    .or_else(|| {
+                        let table = hrd?;
+                        let row = VvcHrdSublayer::for_tid(
+                            &table.sublayers,
+                            table.vps_hrd_max_tid,
+                            i as u8,
+                        )?;
+                        hrd_issue(p, level, video.general_timing_hrd.as_ref()?, row)
+                    });
+                Some(problem.map_or(Ok(level), Err))
             });
             Row {
                 signalled,

@@ -3,6 +3,7 @@ use super::*;
 use wire_codec::WireEncode;
 
 mod dci;
+mod hrd;
 mod profile;
 mod still;
 
