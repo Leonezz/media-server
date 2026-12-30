@@ -75,7 +75,7 @@ fn lpc_prefixes_select_the_set_specific_quantizer() {
                             .as_ref()
                             .unwrap()
                             .iter()
-                            .all(|v| u8::from(v.qn) == 0)
+                            .all(|v| u8::from(v.qn()) == 0)
                     );
                 }
             }
@@ -112,11 +112,13 @@ fn both_codebook_prefixes_precede_extensions_and_indices() {
         let (frame, tree) = checked(MONO, &bytes);
         let [set] = filters(&frame) else { panic!() };
         let [first, second] = set.code_book_indices.as_ref().unwrap();
-        assert_eq!(u8::from(first.qn), qn);
-        assert_eq!(u8::from(second.qn), 2);
-        assert_eq!(second.code_book_index, Some(0x5a));
+        assert_eq!(u8::from(first.qn()), qn);
+        assert_eq!(u8::from(second.qn()), 2);
+        assert_eq!(second.code_book_index(), Some(0x5a));
+        assert_eq!(second.coefficients(), [-1, -1, 1, -1, 1, 1, 1, -1]);
+        span(&tree, "subvector[1].coefficient[7].avq_value", end, end);
         if qn == 36 {
-            assert_eq!(first.kv, Some([u16::MAX; 8]));
+            assert_eq!(first.kv(), Some([u16::MAX; 8]));
         }
         span(&tree, "qn_base[0].qn", 36, 38);
         span(&tree, "qn_base[1].qn", 38, 40);
@@ -124,6 +126,14 @@ fn both_codebook_prefixes_precede_extensions_and_indices() {
         span(&tree, "subvector[1].code_book_index", end - 8, end);
         assert_eq!(frame.tail().start, end);
         let (_, bad) = rejected(MONO, &bytes[..bytes.len() - 1]);
+        assert!(
+            bad.find_by_path("subvector[0].coefficient[7].avq_value")
+                .is_some()
+        );
+        assert!(
+            bad.find_by_path("subvector[1].coefficient[0].avq_value")
+                .is_none()
+        );
         let field = bad.find_by_path("subvector[1].code_book_index").unwrap();
         assert_eq!(field.status, NodeStatus::Truncated);
         assert_eq!(bad.diagnostics[0].node_id, field.id);
@@ -172,12 +182,12 @@ fn relative_refinements_use_their_own_escape_order_and_consume_the_terminal_zero
     let (frame, tree) = checked(MONO, &w.into_vec());
     let sets = filters(&frame);
     let [a, b] = sets[3].code_book_indices.as_ref().unwrap();
-    assert_eq!((u8::from(a.qn), u8::from(b.qn)), (0, 5));
-    assert_eq!(b.code_book_index, Some(0xabc));
+    assert_eq!((u8::from(a.qn()), u8::from(b.qn())), (0, 5));
+    assert_eq!(b.code_book_index(), Some(0xabc));
     let [a, b] = sets[4].code_book_indices.as_ref().unwrap();
-    assert_eq!((u8::from(a.qn), u8::from(b.qn)), (0, 36));
-    assert_eq!(b.code_book_index, Some(0xbeef));
-    assert_eq!(b.kv, Some([0x1234; 8]));
+    assert_eq!((u8::from(a.qn()), u8::from(b.qn())), (0, 36));
+    assert_eq!(b.code_book_index(), Some(0xbeef));
+    assert_eq!(b.kv(), Some([0x1234; 8]));
     span(&tree, "qn_data[1].qn", start, start + 36);
     assert_eq!(frame.tail().start, end);
 }
