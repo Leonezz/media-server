@@ -256,6 +256,20 @@ fn idr_p_b_and_non_idr_i_stop_before_slice_data() {
                 assert_eq!(slice.marking, RefMarking::Idr { long_term: false });
             }
             0 => {
+                for (path, label) in [
+                    ("list0[0].modification_of_pic_nums_idc", "Subtract"),
+                    ("list0[1].modification_of_pic_nums_idc", "End"),
+                    ("adaptive_ref_pic_marking_mode_flag", "Adaptive"),
+                    (
+                        "operation[0].memory_management_control_operation",
+                        "Assign long-term index",
+                    ),
+                    ("operation[1].memory_management_control_operation", "End"),
+                    ("cabac_init_idc", "Initialization set 2"),
+                    ("disable_deblocking_filter_idc", "Enabled"),
+                ] {
+                    assert_eq!(node(path).value_info().unwrap().label, label, "{path}");
+                }
                 assert_eq!(node("long_term_frame_idx").value, SyntaxValue::UInt(2));
                 assert_eq!(node("abs_diff_pic_num_minus1").value, SyntaxValue::UInt(1));
                 assert_eq!(slice.modifications[0], [RefModification::Subtract(2)]);
@@ -1078,13 +1092,13 @@ fn avcc_only_applies_in_band_parameters_to_subsequent_nalus() {
     assert!(
         report
             .tree
-            .find_by_path("entry[0].nalu.slice_header.frame_num")
+            .find_by_path("entry[0].nalu.body.slice_header.frame_num")
             .is_none()
     );
     assert!(
         report
             .tree
-            .find_by_path("entry[3].nalu.slice_header.slice_qp_delta")
+            .find_by_path("entry[3].nalu.body.slice_header.slice_qp_delta")
             .is_some()
     );
     assert!(sets.pictures.is_empty());
@@ -1117,7 +1131,7 @@ fn avcc_committed_picture_keeps_its_pps_for_all_slices() {
     assert_eq!(report.parsed.unwrap(), parsed);
     assert!(report.tree.diagnostics.is_empty());
     let qp = |tree: &wire_codec::SyntaxTree, index| {
-        tree.find_by_path(&format!("entry[{index}].nalu.slice_header.slice_qp_y"))
+        tree.find_by_path(&format!("entry[{index}].nalu.body.slice_header.slice_qp_y"))
             .unwrap()
             .value
             .clone()

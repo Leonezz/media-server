@@ -155,6 +155,38 @@ impl SyntaxTreeBuilder {
         }
     }
 
+    pub(in crate::inspect) fn select_fields_since(
+        &mut self,
+        first: NodeId,
+        fields: &[(FieldSpec, FieldSpec)],
+    ) {
+        if fields.is_empty() {
+            return;
+        }
+        // Keep complete members even if a later sibling hit the output
+        // budget. A missing scope must never redirect us to an earlier item.
+        for node in &mut self.tree.nodes[first.index()..] {
+            if node.status == NodeStatus::Ok
+                && let Some((_, selected)) = fields
+                    .iter()
+                    .find(|(source, _)| std::ptr::eq(node.desc, source.descriptor()))
+                && selected.descriptor().name == node.desc.name
+            {
+                node.desc = selected.descriptor();
+                if !node.desc.semantics.contextual_values.is_empty()
+                    && let Some(info) = node.value_info()
+                {
+                    if info.label.len() <= MAX_DISPLAY_BYTES - self.usage.display {
+                        self.usage.display += info.label.len();
+                        node.meaning = Some(Cow::Borrowed(info.label));
+                    } else {
+                        self.omitted = true;
+                    }
+                }
+            }
+        }
+    }
+
     fn last_field(&self, field: FieldSpec) -> Option<&SyntaxNode> {
         self.tree.nodes.last().filter(|node| {
             !self.omitted
@@ -305,6 +337,13 @@ impl SyntaxTreeBuilder {
         meaning: Option<Cow<'static, str>>,
         status: NodeStatus,
     ) -> NodeId {
+        let meaning = if desc.semantics.contextual_values.is_empty() {
+            meaning
+        } else {
+            desc.resolve((status == NodeStatus::Ok).then_some(&value))
+                .value
+                .map(|entry| Cow::Borrowed(entry.label))
+        };
         // MAX_DEPTH bounds every node, not only scopes.
         if usize::from(self.current_depth()) >= MAX_DEPTH {
             self.omitted = true;
@@ -359,6 +398,11 @@ impl SyntaxTreeBuilder {
         result: &Result<T, E>,
     ) {
         let (meaning, status) = match result {
+            // A generic enum label may contradict the active variant or imply
+            // an assignment before a trailing discriminator has been read.
+            Ok(_) if !field.descriptor().semantics.contextual_values.is_empty() => {
+                (None, NodeStatus::Ok)
+            }
             Ok(value) => (value.inspect_label(), NodeStatus::Ok),
             Err(_) => (None, NodeStatus::Invalid),
         };

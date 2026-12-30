@@ -106,7 +106,6 @@ impl WireInspectWith<Request<'_, '_>> for DecodedPicture {
             .get(index)
             .ok_or(DecodeError::Invalid("inspection slice index"))?;
         let header = cursor.scope(NalUnit::F.header, NaluHeader::decode_wire);
-        let offset = cursor.current_byte_offset() as u32;
         let (body, mut trace) = cursor.take_partition(NalUnit::F.body, None, cursor.remaining())?;
         let (parsed, source, prefix_escapes) = match header {
             Ok(nal) => {
@@ -118,7 +117,7 @@ impl WireInspectWith<Request<'_, '_>> for DecodedPicture {
                     trace.rbsp_escape(byte);
                 }
                 trace.start_after_prefix(source.wire_pos(0).to_wire_bits() as usize);
-                cursor.mount_subtree_here(offset, report.tree);
+                cursor.inspect_last_bytes(NalUnit::F.body, || report.tree);
                 let resolved = match report.parsed {
                     Ok((syntax, sps)) => resolve(input, syntax, sps),
                     Err(error) => Err(error.into()),

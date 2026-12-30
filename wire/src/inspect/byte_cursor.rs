@@ -64,6 +64,20 @@ fn unpack_u4(bytes: &[u8], count: usize) -> (Vec<u16>, Option<u8>) {
 pub trait ByteCursor {
     const TRACING: bool = false;
 
+    /// Read shared members once when their discriminator may arrive last.
+    /// On success, select the declaring fields from the parsed variant. Pairs
+    /// identify the original and selected handles of the same wire member.
+    /// Only this read's nodes are eligible, with their values (including
+    /// redaction), spans, and children intact. Plain cursors skip selection.
+    #[inline]
+    fn select_fields<T, E>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        _select: impl FnOnce(&T) -> &'static [(FieldSpec, FieldSpec)],
+    ) -> Result<T, E> {
+        read(self)
+    }
+
     type Sub: ByteCursor;
     type MsbArray<const N: usize>: BitCursor;
     type LsbArray<const N: usize>: BitCursor;

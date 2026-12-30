@@ -12,6 +12,7 @@ const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 #[wire(spec = media_standards::H265_V10, syntax = "7.3.7", semantics = "7.4.8")]
 #[wire_transient(
     num_short_term_ref_pic_sets,
+    domain = Numeric,
     doc = "Number of short-term reference picture sets defined in the SPS (0..=64)."
 )]
 #[wire_scope(
@@ -20,18 +21,22 @@ const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 )]
 #[wire_transient(
     inter_ref_pic_set_prediction_flag,
+    domain = Flag,
     doc = "Present for set index > 0. True predicts this short-term RPS from a prior SPS set, false codes explicit negative and positive lists."
 )]
 #[wire_transient(
     delta_idx_minus1,
+    domain = Numeric,
     doc = "Backward index offset minus 1 (0..idx) selecting which prior SPS short-term set to predict from when coded inline in a slice."
 )]
 #[wire_transient(
     delta_rps_sign,
+    domain = Flag,
     doc = "Sign of deltaRps for inter-RPS prediction (false = positive, true = negative)."
 )]
 #[wire_transient(
     abs_delta_rps_minus1,
+    domain = Numeric,
     doc = "Magnitude minus 1 (0..=32767, yielding 1..=32768) of deltaRps added to candidate POC deltas during inter-RPS prediction."
 )]
 #[wire_scope(
@@ -40,18 +45,22 @@ const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 )]
 #[wire_transient(
     used_by_curr_pic_flag,
+    domain = Flag,
     doc = "True if the shifted candidate picture is used by the current picture and retained (omitting use_delta_flag). Candidates shifted to POC delta 0 are excluded."
 )]
 #[wire_transient(
     use_delta_flag,
+    domain = Flag,
     doc = "Present when used_by_curr_pic_flag is false. True retains the shifted candidate as an unused reference for future pictures, false discards it."
 )]
 #[wire_transient(
     num_negative_pics,
+    domain = Numeric,
     doc = "Count of explicitly coded negative-delta short-term reference pictures (S0, 0..=15)."
 )]
 #[wire_transient(
     num_positive_pics,
+    domain = Numeric,
     doc = "Count of explicitly coded positive-delta short-term reference pictures (S1, combined total with S0 at most 15)."
 )]
 #[wire_scope(
@@ -60,10 +69,12 @@ const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 )]
 #[wire_transient(
     delta_poc_s0_minus1,
+    domain = Numeric,
     doc = "Step magnitude minus 1 (0..=32767, yielding 1..=32768) cumulatively subtracted from the previous S0 delta POC (starting from 0)."
 )]
 #[wire_transient(
     used_by_curr_pic_s0_flag,
+    domain = Flag,
     doc = "True if this negative-delta short-term picture is used by the current picture. False retains it only for following pictures."
 )]
 #[wire_scope(
@@ -72,18 +83,22 @@ const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 )]
 #[wire_transient(
     delta_poc_s1_minus1,
+    domain = Numeric,
     doc = "Step magnitude minus 1 (0..=32767, yielding 1..=32768) cumulatively added to the previous S1 delta POC (starting from 0)."
 )]
 #[wire_transient(
     used_by_curr_pic_s1_flag,
+    domain = Flag,
     doc = "True if this positive-delta short-term picture is used by the current picture. False retains it only for following pictures."
 )]
 #[wire_transient(
     long_term_ref_pics_present_flag,
+    domain = Flag,
     doc = "Enables long-term reference pictures in the sequence, gating SPS long-term candidates and slice long-term RPS syntax."
 )]
 #[wire_transient(
     num_long_term_ref_pics_sps,
+    domain = Numeric,
     doc = "Number of candidate long-term reference pictures defined in the SPS (0..=32)."
 )]
 #[wire_scope(
@@ -92,26 +107,32 @@ const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 )]
 #[wire_transient(
     lt_ref_pic_poc_lsb_sps,
+    domain = Numeric,
     doc = "POC LSB of an SPS long-term reference candidate, coded in log2_max_pic_order_cnt_lsb_minus4 + 4 bits."
 )]
 #[wire_transient(
     used_by_curr_pic_lt_sps_flag,
+    domain = Flag,
     doc = "True if this SPS long-term candidate is marked as used by a slice that selects it."
 )]
 #[wire_transient(
     short_term_ref_pic_set_sps_flag,
+    domain = Flag,
     doc = "True selects a short-term RPS defined in the SPS. False signals an inline st_ref_pic_set in this slice header."
 )]
 #[wire_transient(
     short_term_ref_pic_set_idx,
+    domain = Numeric,
     doc = "Zero-based index selecting an SPS short-term RPS, coded in ceil(log2(num_short_term_ref_pic_sets)) bits when more than one exists."
 )]
 #[wire_transient(
     num_long_term_sps,
+    domain = Numeric,
     doc = "Number of slice long-term references selected from the SPS table (omitted and inferred 0 when the SPS table is empty)."
 )]
 #[wire_transient(
     num_long_term_pics,
+    domain = Numeric,
     doc = "Number of slice long-term references signalled directly in the slice header (total short-term plus long-term entries at most 15)."
 )]
 #[wire_scope(
@@ -120,26 +141,32 @@ const MAX_DELTA_MINUS1: u32 = (1 << 15) - 1;
 )]
 #[wire_transient(
     lt_idx_sps,
+    domain = Numeric,
     doc = "Zero-based index into the SPS long-term candidate table, coded in ceil(log2(num_long_term_ref_pics_sps)) bits when more than one exists."
 )]
 #[wire_transient(
     poc_lsb_lt,
+    domain = Numeric,
     doc = "POC LSB of a directly signalled long-term reference picture, coded in log2_max_pic_order_cnt_lsb_minus4 + 4 bits."
 )]
 #[wire_transient(
     used_by_curr_pic_lt_flag,
+    domain = Flag,
     doc = "True if this directly signalled long-term reference picture is used by the current picture."
 )]
 #[wire_transient(
     delta_poc_msb_present_flag,
+    domain = Flag,
     doc = "True if delta_poc_msb_cycle_lt follows for full POC matching. False uses LSB-only matching and adds 0 to the group's cumulative cycle."
 )]
 #[wire_transient(
     delta_poc_msb_cycle_lt,
+    domain = Numeric,
     doc = "Wire delta in POC MSB cycles accumulated independently within the SPS-indexed and direct long-term groups to form DeltaPocMsbCycleLt."
 )]
 #[wire_computed(
     num_pic_total_curr,
+    domain = Numeric,
     doc = "Count of short-term and long-term reference pictures marked as used by the current picture."
 )]
 struct Rps;

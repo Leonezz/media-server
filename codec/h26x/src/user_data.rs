@@ -15,7 +15,7 @@ use super::{SeiReader, byte_range, skip_bytes};
     reference(spec = media_standards::H274_V4, clause = "8.4", role = informative)
 )]
 pub struct UserData {
-    #[wire(doc = "128-bit UUID identifying the syntax and owner of an unregistered SEI user-data payload.",
+    #[wire(domain = Identifier, doc = "128-bit UUID identifying the syntax and owner of an unregistered SEI user-data payload.",
     spec = media_standards::H264_V15,
     syntax = "Annex D.1",
     semantics = "Annex D.2",

@@ -5,7 +5,7 @@ use std::num::NonZeroU32;
 
 use codec_h26x::{
     ColourDescription, VideoSignal,
-    vui::{AspectRatioIdc, VideoFormat},
+    vui::{AspectRatioIdc, ChromaSampleLocType, VideoFormat},
 };
 use wire_codec::{BitCursor, FieldSpec, WireCodecError, WireCodecResult, WireSchema};
 
@@ -19,52 +19,69 @@ const MAX_LOG2_MV_LENGTH: u64 = 15;
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 #[wire_transient(
     aspect_ratio_info_present_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether aspect_ratio_idc (and optional extended SAR) follows."
 )]
 #[wire_transient(
     overscan_info_present_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether overscan_appropriate_flag follows."
 )]
 #[wire_transient(
     video_signal_type_present_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether video_format, video_full_range_flag, and colour description flags follow."
 )]
 #[wire_transient(
     chroma_loc_info_present_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether top- and bottom-field 4:2:0 chroma sample siting codes follow."
 )]
 #[wire_transient(
     default_display_window_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether default display window cropping offsets follow."
 )]
 #[wire_transient(
     vui_timing_info_present_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether VUI clock timing, POC proportionality, and HRD presence flags follow."
 )]
 #[wire_transient(
     bitstream_restriction_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether bitstream restriction parameters follow."
 )]
 pub struct Vui {
     /// Sample aspect ratio including explicitly signaled dimensions.
+    #[wire(domain = Structure)]
     pub aspect_ratio: Option<AspectRatio>,
     /// 1-bit flag indicating whether cropped pictures are suitable for overscan display (1) or should avoid overscan (0).
+    #[wire(domain = Flag)]
     pub overscan_appropriate_flag: Option<bool>,
     /// Source signal format, range and optional colour primaries.
+    #[wire(domain = Structure)]
     pub video_signal: Option<Signal>,
     /// Chroma sample location for top and bottom fields.
+    #[wire(domain = Structure)]
     pub chroma_loc: Option<ChromaLocation>,
-    /// 1-bit flag indicating whether decoded chroma values have no shift relative to neutral chroma (1) or unspecified (0).
+    /// When set, all decoded chroma samples equal the neutral value 2^(BitDepthC - 1). When clear, no value is implied.
+    #[wire(domain = Flag)]
     pub neutral_chroma_indication_flag: bool,
     /// 1-bit flag indicating whether coded pictures represent fields (1) or frames (0).
+    #[wire(domain = Flag)]
     pub field_seq_flag: bool,
     /// Whether picture timing SEI carries pic_struct, source_scan_type and duplicate_flag.
+    #[wire(domain = Flag)]
     pub frame_field_info_present_flag: bool,
     /// Recommended display cropping offsets.
+    #[wire(domain = Structure)]
     pub default_display_window: Option<DisplayWindow>,
     /// Clock parameters, POC timing and HRD syntax.
+    #[wire(domain = Structure)]
     pub timing: Option<Timing>,
     /// Bitstream restriction parameters.
+    #[wire(domain = Structure)]
     pub bitstream_restriction: Option<Restrictions>,
 }
 
@@ -72,8 +89,10 @@ pub struct Vui {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 pub struct AspectRatio {
     /// 8-bit sample aspect ratio indicator. Value 255 (Extended_SAR) causes sar_width and sar_height to follow.
+    #[wire(values = AspectRatioIdc)]
     pub aspect_ratio_idc: AspectRatioIdc,
     /// Extended SAR dimensions for aspect_ratio_idc 255.
+    #[wire(domain = Structure)]
     pub extended: Option<ExtendedSar>,
 }
 
@@ -81,8 +100,10 @@ pub struct AspectRatio {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 pub struct ExtendedSar {
     /// 16-bit horizontal sample aspect ratio numerator, present only when aspect_ratio_idc is 255.
+    #[wire(domain = Numeric)]
     pub sar_width: u16,
     /// 16-bit vertical sample aspect ratio denominator, present only when aspect_ratio_idc is 255.
+    #[wire(domain = Numeric)]
     pub sar_height: u16,
 }
 
@@ -90,14 +111,18 @@ pub struct ExtendedSar {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 #[wire_transient(
     colour_description_present_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether colour_primaries, transfer_characteristics, and matrix_coeffs follow."
 )]
 pub struct Signal {
     /// 3-bit pre-coding video representation format (0 = Component, 1 = PAL, 2 = NTSC, 3 = SECAM, 4 = MAC, 5 = Unspecified).
+    #[wire(values = VideoFormat)]
     pub video_format: VideoFormat,
     /// Indicates full-range sample values when set and restricted-range sample values when clear.
+    #[wire(domain = Flag)]
     pub video_full_range_flag: bool,
     /// Explicit H.273 colour description.
+    #[wire(domain = Structure)]
     pub colour: Option<Colour>,
 }
 
@@ -129,8 +154,10 @@ pub struct Colour {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 pub struct ChromaLocation {
     /// 4:2:0 chroma sample siting type for top fields or progressive frames (ue(v), 0..=5).
+    #[wire(values = ChromaSampleLocType)]
     pub chroma_sample_loc_type_top_field: u8,
     /// 4:2:0 chroma sample siting type for bottom fields (ue(v), 0..=5).
+    #[wire(values = ChromaSampleLocType)]
     pub chroma_sample_loc_type_bottom_field: u8,
 }
 
@@ -138,12 +165,16 @@ pub struct ChromaLocation {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 pub struct DisplayWindow {
     /// Left default display window offset in SubWidthC luma-sample units (ue(v)).
+    #[wire(domain = Numeric)]
     pub def_disp_win_left_offset: u32,
     /// Right default display window offset in SubWidthC luma-sample units (ue(v)).
+    #[wire(domain = Numeric)]
     pub def_disp_win_right_offset: u32,
     /// Top default display window offset in SubHeightC luma-sample units (ue(v)).
+    #[wire(domain = Numeric)]
     pub def_disp_win_top_offset: u32,
     /// Bottom default display window offset in SubHeightC luma-sample units (ue(v)).
+    #[wire(domain = Numeric)]
     pub def_disp_win_bottom_offset: u32,
 }
 
@@ -151,20 +182,26 @@ pub struct DisplayWindow {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 #[wire_transient(
     vui_poc_proportional_to_timing_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether POC differences are proportional to output times and vui_num_ticks_poc_diff_one_minus1 follows."
 )]
 #[wire_transient(
     vui_hrd_parameters_present_flag,
+    domain = Flag,
     doc = "1-bit flag indicating whether the VUI hrd_parameters structure follows."
 )]
 pub struct Timing {
     /// Non-zero 32-bit clock units per tick at vui_time_scale Hz (tick duration = vui_num_units_in_tick / vui_time_scale seconds).
+    #[wire(domain = Numeric)]
     pub vui_num_units_in_tick: NonZeroU32,
     /// Non-zero 32-bit timing clock frequency in time units per second (Hz).
+    #[wire(domain = Numeric)]
     pub vui_time_scale: NonZeroU32,
     /// Number of clock ticks per unit POC difference minus 1 (ue(v), ticks = value + 1).
+    #[wire(domain = Numeric)]
     pub vui_num_ticks_poc_diff_one_minus1: Option<u32>,
     /// Hypothetical Reference Decoder timing, delay bit-widths, and per-sub-layer CPB schedule parameters.
+    #[wire(domain = Structure)]
     pub hrd_parameters: Option<Hrd>,
 }
 
@@ -172,20 +209,28 @@ pub struct Timing {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.1", semantics = "Annex E.3.1")]
 pub struct Restrictions {
     /// 1-bit flag indicating whether all active PPSs in the sequence share identical tile boundaries and tile loop-filter settings.
+    #[wire(domain = Flag)]
     pub tiles_fixed_structure_flag: bool,
     /// 1-bit flag indicating whether motion vectors may reference samples outside picture boundaries (1) or stay within them (0).
+    #[wire(domain = Flag)]
     pub motion_vectors_over_pic_boundaries_flag: bool,
     /// 1-bit flag indicating whether all inter slices of a picture share identical reference picture lists (1) or may vary (0).
+    #[wire(domain = Flag)]
     pub restricted_ref_pic_lists_flag: bool,
     /// Minimum spatial segmentation indicator (ue(v), 0..=4095). 0 means no bound, non-zero values cap independent spatial segment area.
+    #[wire(domain = Numeric)]
     pub min_spatial_segmentation_idc: u16,
     /// Divisor limiting the combined VCL NAL unit size of a picture in bytes. Zero disables this bound.
+    #[wire(domain = Numeric)]
     pub max_bytes_per_pic_denom: u8,
     /// Divisor limiting the coded bits of a coding unit based on the minimum coding unit size. Zero disables this bound.
+    #[wire(domain = Numeric)]
     pub max_bits_per_min_cu_denom: u8,
     /// Horizontal motion vector bound n (0..=15). Components range from -2^n to 2^n - 1 in quarter-luma-sample units.
+    #[wire(domain = Numeric)]
     pub log2_max_mv_length_horizontal: u8,
     /// Vertical motion vector bound n (0..=15). Components range from -2^n to 2^n - 1 in quarter-luma-sample units.
+    #[wire(domain = Numeric)]
     pub log2_max_mv_length_vertical: u8,
 }
 
@@ -365,15 +410,16 @@ impl Timing {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
 pub struct SubPicture {
     /// 8-bit clock tick divisor minus 2 (sub-tick = clock tick / (value + 2)) for sub-picture CPB timing.
+    #[wire(domain = Numeric)]
     pub tick_divisor_minus2: u8,
     /// 5-bit bit-width minus 1 (1..=32 bits) of decoding-unit CPB removal delay increments in picture timing SEI.
-    #[wire(rename = "du_cpb_removal_delay_increment_length_minus1")]
+    #[wire(domain = Numeric, rename = "du_cpb_removal_delay_increment_length_minus1")]
     pub du_increment_bits: u32,
     /// 1-bit flag indicating whether sub-picture CPB removal parameters appear in picture timing SEI messages (1) or DU info SEI (0).
-    #[wire(rename = "sub_pic_cpb_params_in_pic_timing_sei_flag")]
+    #[wire(domain = Flag, rename = "sub_pic_cpb_params_in_pic_timing_sei_flag")]
     pub in_pic_timing: bool,
     /// 5-bit bit-width minus 1 (1..=32 bits) of pic_dpb_output_du_delay in picture timing SEI messages.
-    #[wire(rename = "dpb_output_delay_du_length_minus1")]
+    #[wire(domain = Numeric, rename = "dpb_output_delay_du_length_minus1")]
     pub dpb_delay_du_bits: u32,
 }
 
@@ -381,12 +427,13 @@ pub struct SubPicture {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
 pub struct Delays {
     /// 5-bit bit-width minus 1 (1..=32 bits) of access-unit CPB removal delay and delay-offset fields in SEI messages.
-    #[wire(rename = "au_cpb_removal_delay_length_minus1")]
+    #[wire(domain = Numeric, rename = "au_cpb_removal_delay_length_minus1")]
     pub au_bits: u32,
     /// 5-bit bit-width minus 1 (1..=32 bits) of DPB output delay and delay-offset fields in SEI messages.
-    #[wire(rename = "dpb_output_delay_length_minus1")]
+    #[wire(domain = Numeric, rename = "dpb_output_delay_length_minus1")]
     pub dpb_bits: u32,
     /// Decoding-unit timing for sub-picture HRD.
+    #[wire(domain = Structure)]
     pub sub_pic: Option<SubPicture>,
 }
 
@@ -394,19 +441,24 @@ pub struct Delays {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
 #[wire_transient(
     sub_pic_hrd_params_present_flag,
+    domain = Flag,
     doc = "1-bit flag enabling sub-picture (decoding-unit) HRD parameters, DU scale/delay lengths, and DU CPB schedules."
 )]
 pub struct CommonHrd {
     /// 4-bit scale exponent (2^(6 + value)) converting bit_rate_value_minus1 and bit_rate_du_value_minus1 to bits/s.
+    #[wire(domain = Numeric)]
     pub bit_rate_scale: u8,
     /// 4-bit scale exponent (2^(4 + value)) converting cpb_size_value_minus1 to CPB size in bits.
+    #[wire(domain = Numeric)]
     pub cpb_size_scale: u8,
     /// 4-bit scale exponent (2^(4 + value)) converting cpb_size_du_value_minus1 to sub-picture CPB size in bits.
+    #[wire(domain = Numeric)]
     pub cpb_size_du_scale: Option<u8>,
     /// 5-bit bit-width minus 1 (1..=32 bits) of initial CPB removal delay and offset fields in buffering-period SEI.
-    #[wire(rename = "initial_cpb_removal_delay_length_minus1")]
+    #[wire(domain = Numeric, rename = "initial_cpb_removal_delay_length_minus1")]
     pub initial_bits: u32,
     /// Delay widths shared by all sub-layers.
+    #[wire(domain = Structure)]
     pub delays: Delays,
 }
 
@@ -414,16 +466,20 @@ pub struct CommonHrd {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
 #[wire_transient(
     nal_hrd_parameters_present_flag,
+    domain = Flag,
     doc = "Whether NAL CPB schedules are present for every layer."
 )]
 #[wire_transient(
     vcl_hrd_parameters_present_flag,
+    domain = Flag,
     doc = "Whether VCL CPB schedules are present for every layer."
 )]
 pub struct Hrd {
     /// Common HRD scales and delays if at least one schedule type is present.
+    #[wire(domain = Structure)]
     pub common: Option<CommonHrd>,
     /// Per-sub-layer HRD rate flags, CPB count, and optional NAL/VCL CPB schedules, indexed by temporal sub-layer ID (0..=max).
+    #[wire(domain = Structure)]
     pub sub_layer: Vec<HrdLayer>,
 }
 
@@ -431,19 +487,25 @@ pub struct Hrd {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
 pub struct HrdLayer {
     /// 1-bit flag indicating fixed picture rate across the sequence. When 1, fixed_pic_rate_within_cvs_flag is omitted and elemental_duration_in_tc_minus1 follows.
+    #[wire(domain = Flag)]
     pub fixed_pic_rate_general_flag: bool,
     /// Conditional 1-bit flag (when fixed_pic_rate_general_flag is 0) indicating fixed picture rate within each CVS.
+    #[wire(domain = Flag)]
     pub fixed_pic_rate_within_cvs_flag: Option<bool>,
     /// Time between consecutive pictures at a fixed picture rate, expressed in clock ticks minus one.
+    #[wire(domain = Numeric)]
     pub elemental_duration_in_tc_minus1: Option<u16>,
     /// Conditional 1-bit low-delay HRD mode flag (when picture rate is not fixed). When 1, omits cpb_cnt_minus1 and sets CPB count to 1.
+    #[wire(domain = Flag)]
     pub low_delay_hrd_flag: Option<bool>,
-    /// Explicit count minus one only when neither NAL nor VCL carries a schedule. Otherwise the table length supplies the count.
-    #[wire(rename = "cpb_cnt_minus1")]
+    /// Number of CPB schedules minus one for this temporal sub-layer. A low-delay HRD infers a single schedule.
+    #[wire(domain = Numeric, rename = "cpb_cnt_minus1")]
     pub unscheduled_cpb_cnt_minus1: Option<u8>,
     /// NAL-level CPB delivery schedule entry indexed by schedule index (0..cpb_count), present when nal_hrd_parameters_present_flag is 1.
+    #[wire(domain = Structure)]
     pub nal_sub_layer_hrd_parameters: Vec<CpbSchedule>,
     /// VCL-level CPB delivery schedule entry indexed by schedule index (0..cpb_count), present when vcl_hrd_parameters_present_flag is 1.
+    #[wire(domain = Structure)]
     pub vcl_sub_layer_hrd_parameters: Vec<CpbSchedule>,
 }
 
@@ -451,12 +513,16 @@ pub struct HrdLayer {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
 pub struct CpbSchedule {
     /// Maximum CPB input bit rate mantissa minus 1 (ue(v)). Actual rate is (value + 1) * 2^(6 + bit_rate_scale) bits/s.
+    #[wire(domain = Numeric)]
     pub bit_rate_value_minus1: u32,
     /// CPB buffer size mantissa minus 1 (ue(v)). Actual size is (value + 1) * 2^(4 + cpb_size_scale) bits.
+    #[wire(domain = Numeric)]
     pub cpb_size_value_minus1: u32,
     /// Sub-picture HRD size and bit rate of a decoding unit.
+    #[wire(domain = Structure)]
     pub decoding_unit: Option<DecodingUnit>,
     /// 1-bit flag selecting constant bit rate (1) or intermittent/variable bit rate (0) operation for this CPB schedule.
+    #[wire(domain = Flag)]
     pub cbr_flag: bool,
 }
 
@@ -464,8 +530,10 @@ pub struct CpbSchedule {
 #[wire(spec = media_standards::H265_V10, syntax = "Annex E.2.2", semantics = "Annex E.3.2")]
 pub struct DecodingUnit {
     /// Sub-picture CPB buffer size mantissa minus 1 (ue(v)). Actual size is (value + 1) * 2^(4 + cpb_size_du_scale) bits.
+    #[wire(domain = Numeric)]
     pub cpb_size_du_value_minus1: u32,
     /// Sub-picture CPB input bit rate mantissa minus 1 (ue(v)). Actual rate is (value + 1) * 2^(6 + bit_rate_scale) bits/s.
+    #[wire(domain = Numeric)]
     pub bit_rate_du_value_minus1: u32,
 }
 
@@ -783,6 +851,20 @@ mod tests {
         let tree = report.tree;
         assert!(tree.diagnostics.is_empty(), "{tree}");
         assert_eq!(tree.root().unwrap().span.effective_bits as usize, bits);
+        for (field, label) in [
+            ("aspect_ratio_idc", "Extended_SAR"),
+            ("video_format", "Unspecified"),
+            ("chroma_sample_loc_type_top_field", "Centre"),
+            ("chroma_sample_loc_type_bottom_field", "TopLeft"),
+        ] {
+            let node = tree.find_by_path(field).unwrap();
+            assert_eq!(node.value_info().unwrap().label, label);
+            assert!(
+                node.semantics()
+                    .refs()
+                    .any(|r| r.spec == &media_standards::H265_V10)
+            );
+        }
         for (i, field) in [
             "colour_primaries",
             "transfer_characteristics",

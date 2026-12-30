@@ -31,56 +31,68 @@ use crate::slice::SliceType;
 )]
 #[wire_transient(
     cabac_alignment_one_bit,
+    domain = Reserved,
     doc = "Byte-alignment padding bit (fixed to 1) inserted after the slice header before CABAC initialization."
 )]
 #[wire_transient(
     cod_i_offset,
+    domain = Numeric,
     doc = "Nine-bit initial CABAC arithmetic offset (0 to 509) loaded at slice start or after an I_PCM macroblock."
 )]
 #[wire_transient(
     renormalization_bits,
+    domain = Numeric,
     doc = "Bitstream refill bits shifted into the CABAC offset register during interval renormalization."
 )]
 #[wire_transient(
     bypass_bit,
-    doc = "Single bitstream bit shifted into the CABAC offset register for an equiprobable bypass bin."
+    domain = Numeric,
+    doc = "Low bit added to the doubled CABAC offset when decoding an equiprobable bypass bin."
 )]
 #[wire_computed(
     ctx_idx,
+    domain = Numeric,
     semantics = "9.3.3.1",
     doc = "CABAC probability context selected for this bin from the syntax element and decoding state."
 )]
 #[wire_computed(
     bin_val,
+    domain = Contextual,
     semantics = "9.3.3.2",
-    doc = "Bin decoded by comparing the arithmetic offset with the context-dependent subinterval boundary."
+    doc = "Decision within the enclosing syntax element. Its binarization and the preceding bins determine what zero or one represents."
 )]
 #[wire_computed(
     bypass_val,
+    domain = Contextual,
     semantics = "9.3.3.2.3",
-    doc = "Bypass bin obtained by shifting in one bit and comparing the new offset with the arithmetic range."
+    doc = "Equiprobable decision interpreted by the enclosing syntax element, such as a coefficient sign or a motion-vector suffix."
 )]
 #[wire_computed(
     termination,
+    domain = Flag,
     semantics = "9.3.3.2.4",
     doc = "True when the arithmetic offset falls within the final two units of the interval."
 )]
 #[wire_computed(
     initial_offset,
+    domain = Numeric,
     semantics = "9.3.1.2",
     doc = "CABAC arithmetic offset initialized from nine lookahead bits at startup or after an I_PCM block."
 )]
 #[wire_transient(
     cabac_bin,
-    doc = "Context-coded CABAC bin symbol spanning the normalized arithmetic bits attributed to that bin."
+    domain = Contextual,
+    doc = "CABAC decision spanning its arithmetic bits. The enclosing syntax element and bin index determine its meaning."
 )]
 #[wire_transient(
     cabac_bypass,
-    doc = "Equiprobable bypass-coded CABAC bin symbol spanning the arithmetic bit attributed to that bin."
+    domain = Contextual,
+    doc = "CABAC bypass decision. The enclosing syntax element determines whether it supplies a sign, suffix or other bin."
 )]
 #[wire_transient(
     cabac_terminate,
-    doc = "CABAC termination bin symbol decoded against the final two units of the arithmetic interval (used for I_PCM and end_of_slice_flag)."
+    domain = Flag,
+    doc = "A true bin ends CABAC decoding for I_PCM or the end of the slice. False continues arithmetic decoding."
 )]
 #[wire_scope(
     macroblock,
@@ -88,28 +100,34 @@ use crate::slice::SliceType;
 )]
 #[wire_computed(
     mb_addr,
+    domain = Numeric,
     doc = "Current macroblock address as the decoder advances from the first macroblock of the slice."
 )]
 #[wire_computed(
     mb_origin_x,
+    domain = Numeric,
     unit = "px",
     doc = "Horizontal luma origin, 16 times the remainder of dividing the macroblock address by the row width in macroblocks."
 )]
 #[wire_computed(
     mb_origin_y,
+    domain = Numeric,
     unit = "px",
     doc = "Vertical luma origin, 16 times the integer quotient of the macroblock address and row width in macroblocks."
 )]
 #[wire_computed(
     skipped,
+    domain = Flag,
     doc = "True for a macroblock covered by a skip run or marked skipped by a CABAC skip flag."
 )]
 #[wire_computed(
     qp_y,
-    doc = "Luma quantizer after applying the macroblock delta, if present, to the previous quantizer modulo 52."
+    domain = Numeric,
+    doc = "Luma quantizer after applying the macroblock delta, if present, with wraparound determined by luma bit depth."
 )]
 #[wire_transient(
     mb_skip_run,
+    domain = Numeric,
     doc = "CAVLC Exp-Golomb codeword giving the number of consecutive skipped macroblocks in P or B slices."
 )]
 #[wire_scope(
@@ -212,6 +230,7 @@ use crate::slice::SliceType;
 )]
 #[wire_transient(
     trailing_ones_sign_flag,
+    domain = Flag,
     doc = "Single CAVLC sign bit for a trailing unit-magnitude coefficient in reverse scan order (true for -1, false for +1)."
 )]
 #[wire_scope(
@@ -220,10 +239,12 @@ use crate::slice::SliceType;
 )]
 #[wire_transient(
     level_prefix,
-    doc = "Bit of a CAVLC coefficient level prefix. The number of zeros before the terminating one gives the prefix value."
+    domain = Flag,
+    doc = "A zero continues the unary CAVLC coefficient level prefix. A one ends it after level_prefix zero bits."
 )]
 #[wire_transient(
     level_suffix,
+    domain = Numeric,
     doc = "Fixed-width unsigned suffix bits completing a CAVLC coefficient level codeword when required by suffix length or escape prefix."
 )]
 #[wire_scope(
@@ -236,29 +257,35 @@ use crate::slice::SliceType;
 )]
 #[wire_computed(
     total_coeff,
+    domain = Numeric,
     semantics = "9.2.1",
     doc = "Number of nonzero transform coefficients decoded from the CAVLC coefficient token."
 )]
 #[wire_computed(
     trailing_ones,
+    domain = Numeric,
     semantics = "9.2.1",
     doc = "Count of trailing coefficients of magnitude one from the CAVLC coefficient token, capped at three."
 )]
 #[wire_transient(
     code_num,
-    doc = "Raw CAVLC numeric codeword (Exp-Golomb, truncated Exp-Golomb, or fixed-width bits) decoded by the enclosing syntax element."
+    domain = Contextual,
+    doc = "CAVLC code number. The enclosing syntax element selects its interpretation, such as a macroblock type, coefficient token or signed quantizer delta."
 )]
 #[wire_transient(
     code_bit,
-    doc = "Single raw CAVLC flag bit or variable-length codeword bit read within the enclosing syntax element."
+    domain = Contextual,
+    doc = "One CAVLC bit. The enclosing element selects a flag or a bit of a variable-length codeword, whose interpretation also depends on the preceding bits."
 )]
 #[wire_computed(
     value,
+    domain = Contextual,
     semantics = "9",
-    doc = "Integer reconstructed by decoding the bins or codeword of the enclosing syntax element."
+    doc = "Decoded value of the enclosing syntax element, such as a block pattern, coefficient level or macroblock type. The slice type also selects the macroblock type table."
 )]
 #[wire_transient(
     pcm_alignment_zero_bit,
+    domain = Reserved,
     doc = "Byte-alignment padding bit (fixed to 0) preceding raw I_PCM sample bytes."
 )]
 #[wire_scope(
@@ -267,7 +294,8 @@ use crate::slice::SliceType;
 )]
 #[wire_transient(
     pcm_sample,
-    doc = "Uncompressed 8-bit luma or chroma sample in raster order within an I_PCM macroblock."
+    domain = Numeric,
+    doc = "Uncompressed luma or chroma sample in raster order within an I_PCM macroblock, at the active bit depth."
 )]
 #[wire_scope(
     end_of_slice_flag,
@@ -275,14 +303,17 @@ use crate::slice::SliceType;
 )]
 #[wire_transient(
     rbsp_stop_one_bit,
+    domain = Fixed,
     doc = "Fixed 1-bit RBSP trailing stop marker terminating CAVLC slice data before zero-bit alignment."
 )]
 #[wire_transient(
     rbsp_alignment_zero_bit,
+    domain = Reserved,
     doc = "Byte-alignment trailing padding bit (expected 0) completing the final byte of the slice RBSP."
 )]
 #[wire_transient(
     cabac_zero_word,
+    domain = Reserved,
     doc = "Sixteen-bit zero padding word (fixed to 0x0000) optionally appended after CABAC slice RBSP alignment."
 )]
 pub(super) struct Syntax;

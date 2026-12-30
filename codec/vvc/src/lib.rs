@@ -17,6 +17,7 @@ pub use nalu::{VvcLayerId, VvcNaluHeader, VvcNaluType, VvcTemporalIdPlus1};
 
 mod params;
 mod profile;
+pub use media_standards::{VvcLevelIdc, VvcProfileIdc};
 pub use params::{
     VvcApsPrefix, VvcApsType, VvcChromaFormat, VvcPpsPrefix, VvcSampleFormat, VvcSpsPrefix,
     VvcSpsWindow, VvcVpsPrefix,

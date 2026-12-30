@@ -68,6 +68,10 @@ impl SchemaItem {
     }
 
     fn handle_type_tokens(&self) -> TokenStream2 {
+        if !self.metadata.alternatives().is_empty() {
+            let count = self.metadata.alternatives().len();
+            return quote!(::wire_codec::ContextualField<#count>);
+        }
         match self.role {
             ItemRole::Stored | ItemRole::Transient | ItemRole::Opaque => {
                 quote!(::wire_codec::FieldSpec)
@@ -78,6 +82,27 @@ impl SchemaItem {
     }
 
     fn handle_ctor_tokens(&self, desc_expr: TokenStream2) -> TokenStream2 {
+        let alternatives = self.metadata.alternatives();
+        if !alternatives.is_empty() {
+            let count = alternatives.len();
+            return quote!({
+                static VARIANTS: &[::wire_codec::FieldSpec; #count] = &[#(
+                    {
+                        static SEMANTICS: ::wire_codec::Semantics = ::wire_codec::Semantics {
+                            domain: ::core::option::Option::Some(::wire_codec::ValueDomain::Code),
+                            values: ::core::option::Option::Some(<#alternatives as ::wire_codec::InspectValues>::TABLE),
+                            ..*(#desc_expr).semantics
+                        };
+                        static FIELD: ::wire_codec::FieldDescriptor = ::wire_codec::FieldDescriptor {
+                            semantics: &SEMANTICS,
+                            ..*(#desc_expr)
+                        };
+                        ::wire_codec::FieldSpec::from_static(&FIELD)
+                    }
+                ),*];
+                ::wire_codec::ContextualField::from_static(#desc_expr, VARIANTS)
+            });
+        }
         match self.role {
             ItemRole::Stored | ItemRole::Transient | ItemRole::Opaque => {
                 quote!(::wire_codec::FieldSpec::from_static(#desc_expr))

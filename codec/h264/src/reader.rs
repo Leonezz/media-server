@@ -88,20 +88,27 @@ impl NalUnit {
     ) -> Result<Self, H264CodecError> {
         let f = &Self::F;
         let header = cursor.scope(f.header, NaluHeader::decode_wire)?;
-        let body_start = cursor.current_byte_offset();
         let body = cursor.remaining_bytes(f.body);
         if C::TRACING {
-            let tree = match header.nal_unit_type {
-                NALUType::SPS => Sps::inspect_bytes(body.clone()).tree,
-                NALUType::PPS => Pps::inspect_bytes_with(body.clone(), chroma(&body)).tree,
-                NALUType::NonIDRSlice | NALUType::IDRSlice => {
-                    SliceHeader::inspect_ebsp(header, &body, sets).tree
+            match header.nal_unit_type {
+                NALUType::SPS => {
+                    cursor.inspect_last_bytes(f.body, || Sps::inspect_bytes(body.clone()).tree)
                 }
-                NALUType::SEI => crate::sei::inspect(&body, sets).tree,
-                NALUType::AccessUnitDelimiter => codec_h26x::inspect_aud(&body, false).tree,
-                _ => return Ok(Self { header, body }),
-            };
-            cursor.mount_subtree_here(body_start as u32, tree);
+                NALUType::PPS => cursor.inspect_last_bytes(f.body, || {
+                    Pps::inspect_bytes_with(body.clone(), chroma(&body)).tree
+                }),
+                NALUType::NonIDRSlice | NALUType::IDRSlice => cursor
+                    .inspect_last_bytes(f.body, || {
+                        SliceHeader::inspect_ebsp(header, &body, sets).tree
+                    }),
+                NALUType::SEI => {
+                    cursor.inspect_last_bytes(f.body, || crate::sei::inspect(&body, sets).tree)
+                }
+                NALUType::AccessUnitDelimiter => {
+                    cursor.inspect_last_bytes(f.body, || codec_h26x::inspect_aud(&body, false).tree)
+                }
+                _ => {}
+            }
         }
         Ok(Self { header, body })
     }
@@ -189,6 +196,78 @@ mod tests {
         sps_ext::SpsExt,
         vui::VuiParameters,
     };
+
+    #[test]
+    fn nal_and_annex_b_coverage_follow_the_mounted_body() {
+        use codec_h26x::annexb::AnnexB;
+
+        for (raw, opaque) in [
+            (&[0x18, 0x31, 0x74][..], true), // unspecified NAL unit type
+            (&[0x09, 0xf0][..], false),      // complete access unit delimiter
+            (&[0x67, 0x42, 0, 31, 0xfb, 0xc8][..], false), // complete SPS
+            (&[0x6f, 0x42, 0, 31, 0xfb, 0xc8][..], true), // same prefix, unparsed subset SPS
+            (&[0x68, 0xeb, 0xe3, 0xcb, 0x22, 0xc0][..], false), // complete PPS
+        ] {
+            let nal = NalUnit::inspect_slice(raw);
+            assert_eq!(nal.parsed.unwrap(), NalUnit::decode_exact(raw).unwrap());
+            let body = nal.tree.find_by_path("body").unwrap();
+            assert_eq!(body.span.byte_range(), 1..raw.len());
+            assert_eq!(nal.tree.find_by_path("rbsp_stop_one_bit").is_none(), opaque);
+            assert_eq!(
+                nal.tree.coverage_map().is_opaque(body.id),
+                opaque,
+                "{raw:x?}"
+            );
+            assert_eq!(
+                nal.tree.coverage().opaque_ranges,
+                usize::from(opaque),
+                "{raw:x?}"
+            );
+
+            let bytes = [&[0, 0, 1][..], raw].concat();
+            let mut framing = AnnexB::inspect_slice_with(&bytes, 3..bytes.len()).tree;
+            let payload = framing.find_by_path("payload").unwrap().id;
+            assert!(framing.coverage_map().is_opaque(payload));
+            framing.mount_subtree(payload, 3, nal.tree).unwrap();
+            let coverage = framing.coverage_map();
+            assert!(!coverage.is_opaque(payload));
+            assert_eq!(coverage.summary.opaque_ranges, usize::from(opaque));
+            assert_eq!(framing.is_partial(), opaque);
+            assert_eq!(
+                framing.find_by_path("body").unwrap().span.byte_range(),
+                4..bytes.len()
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_complete_rbsp_stop_and_alignment_resolve_the_sps_tail() {
+        for (tail, complete) in [
+            (&[0xc8][..], true),
+            (&[0xc0][..], false),    // no stop bit
+            (&[0xc4][..], false),    // data before the stop bit
+            (&[0xc9][..], false),    // nonzero alignment
+            (&[0xc8, 0][..], false), // excess byte
+        ] {
+            let raw = [&[0x67, 0x42, 0, 31, 0xfb][..], tail].concat();
+            let report = NalUnit::inspect_slice(&raw);
+            assert_eq!(
+                report.parsed.unwrap(),
+                NalUnit::decode_exact(&raw[..]).unwrap()
+            );
+            assert!(report.tree.diagnostics.is_empty());
+            let stop = report.tree.find_by_path("rbsp_stop_one_bit");
+            assert_eq!(stop.is_some(), complete);
+            assert_eq!(report.tree.is_partial(), !complete);
+            if let Some(stop) = stop {
+                assert_eq!(stop.span.start, BitPos::new(5, 4));
+                assert_eq!(
+                    report.tree.node_at_bit(stop.span.start),
+                    BitHit::Node(stop.id)
+                );
+            }
+        }
+    }
 
     fn failed_field(
         tree: &SyntaxTree,

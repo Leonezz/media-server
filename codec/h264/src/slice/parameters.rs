@@ -134,9 +134,7 @@ impl Sps {
     // signalled by this PPS when selecting the current SPS/PPS pair.
     // This does not validate the sequence or activate a picture on receipt.
     fn allows_pps_tools(&self, p: &Pps) -> bool {
-        const BASELINE: u8 = 66;
-        const EXTENDED: u8 = 88;
-        const CAVLC_444_INTRA: u8 = 44;
+        use crate::sps::profile::{BASELINE, CAVLC_444_INTRA, EXTENDED};
 
         if p.more_data.is_some() && self.profile_idc_related.is_none() {
             return false;

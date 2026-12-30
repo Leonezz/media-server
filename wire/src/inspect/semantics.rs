@@ -94,7 +94,7 @@
 
 use std::borrow::Cow;
 
-use super::{FieldDescriptor, NodeId, NodeStatus, SyntaxNode, SyntaxTree, SyntaxValue};
+use super::{FieldDescriptor, FieldSpec, NodeId, NodeStatus, SyntaxNode, SyntaxTree, SyntaxValue};
 
 /// A document identifier is local to its publisher. Revisions are immutable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -358,6 +358,70 @@ const fn text_before(a: &str, b: &str) -> bool {
     a.len() < b.len()
 }
 
+/// A single wire definition with code assignments determined by parsed context.
+/// The handle cannot be used as a leaf without an explicit choice. All variants
+/// retain the same field key, owner, display hints and syntax references.
+#[derive(Debug, Clone, Copy)]
+pub struct ContextualField<const N: usize = 1> {
+    raw: FieldSpec,
+    variants: &'static [FieldSpec; N],
+}
+
+impl<const N: usize> ContextualField<N> {
+    #[doc(hidden)]
+    pub const fn from_static(
+        raw: &'static FieldDescriptor,
+        variants: &'static [FieldSpec; N],
+    ) -> Self {
+        Self {
+            raw: FieldSpec::from_static(raw),
+            variants,
+        }
+    }
+
+    /// The canonical schema entry, before the discriminator is known.
+    pub const fn descriptor(self) -> &'static FieldDescriptor {
+        self.raw.descriptor()
+    }
+
+    /// Keep the raw code without asserting a table assignment.
+    pub const fn unresolved(self) -> FieldSpec {
+        self.raw
+    }
+
+    /// Destructure all alternatives in declaration order. Changing the
+    /// number of declared tables requires updating the selecting grammar.
+    pub const fn variants(self) -> [FieldSpec; N] {
+        *self.variants
+    }
+
+    /// Use the first table if applicable, or the fallback if one was declared.
+    pub const fn when(self, applies: bool) -> FieldSpec {
+        const {
+            assert!(
+                N == 1 || N == 2,
+                "destructure multiple tables with variants()"
+            )
+        };
+        if applies {
+            self.variants[0]
+        } else if N == 2 {
+            self.variants[1]
+        } else {
+            self.unresolved()
+        }
+    }
+
+    /// Resolve a field after reading a trailing discriminator with `select_fields`.
+    pub const fn binding(self) -> (FieldSpec, FieldSpec) {
+        self.binding_when(true)
+    }
+
+    pub const fn binding_when(self, applies: bool) -> (FieldSpec, FieldSpec) {
+        (self.raw, self.when(applies))
+    }
+}
+
 pub trait InspectValues {
     const TABLE: &'static ValueTable;
 }
@@ -496,6 +560,8 @@ pub struct Semantics {
     /// None for structural scopes and fields with no declared domain.
     pub domain: Option<ValueDomain>,
     pub values: Option<&'static ValueTable>,
+    /// Tables the syntax owner may select. Only `values` applies to a concrete node.
+    pub contextual_values: &'static [&'static ValueTable],
     pub quantity: Option<FieldQuantity>,
 }
 
@@ -507,6 +573,7 @@ impl Semantics {
         refs: &[],
         domain: None,
         values: None,
+        contextual_values: &[],
         quantity: None,
     };
 }
@@ -662,6 +729,84 @@ mod tests {
         assert_eq!(names.lookup_text("A").unwrap().label, "Audio");
         assert!(names.lookup_text("a").is_none());
         assert!(names.lookup(65).is_none());
+    }
+
+    #[test]
+    fn contextual_codes_require_a_successful_local_choice_and_keep_their_identity() {
+        use crate::{ByteCursor, ByteReader, InspectByteReader, WireCodecError};
+
+        crate::value_table! {
+            First, "test.first", FIRST, "Table 1", [
+                (Exact(1), Assigned, "First", "Defined in the first edition."),
+            ]
+        }
+        crate::value_table! {
+            Second, "test.second", FIRST, "Table 2", [
+                (Exact(1), Reserved, "Reserved", "Reserved in the next edition."),
+            ]
+        }
+        #[derive(WireSchema)]
+        #[wire(spec = FIRST)]
+        #[wire_transient(code, fallback_values = Second, contextual_values = First, doc = "Versioned code.")]
+        #[wire_transient(version, contextual_values = First, doc = "Format version.")]
+        struct Message;
+        let f = Message::F;
+        let raw = f.code.unresolved();
+        assert!(std::ptr::eq(raw.descriptor(), Message::SCHEMA.items[0]));
+        assert_eq!(
+            raw.descriptor().semantics.domain,
+            Some(ValueDomain::Contextual)
+        );
+        assert_eq!(
+            raw.descriptor().semantics.contextual_values,
+            &[First::TABLE, Second::TABLE]
+        );
+        assert_eq!(f.version.when(false), f.version.unresolved());
+        assert!(
+            raw.descriptor()
+                .resolve(Some(&SyntaxValue::UInt(1)))
+                .value
+                .is_none()
+        );
+        let input = bytes::Bytes::from_static(&[1, 1, 1, 1, 1]);
+        let mut plain = ByteReader::new(input.clone());
+        plain
+            .select_fields(|c| c.u8(raw), |_| panic!("selection on a plain reader"))
+            .unwrap();
+        assert_eq!(plain.remaining(), 4);
+        let mut c = InspectByteReader::new_root(Message::SCHEMA.root, input);
+        c.try_map_u8(raw, |_| Ok::<_, WireCodecError>(Tag::Video))
+            .unwrap();
+        c.try_map_u8(f.code.when(true), |_| Ok::<_, WireCodecError>(Tag::Video))
+            .unwrap();
+        const SECOND: &[(FieldSpec, FieldSpec)] = &[Message::F.code.binding_when(false)];
+        c.select_fields(|c| c.u8(raw), |_| SECOND).unwrap();
+        c.select_fields(|c| c.u8(raw), |_| &[]).unwrap();
+        let result = c.select_fields(
+            |c| {
+                c.u8(raw)?;
+                c.u8(f.version.unresolved())
+            },
+            |_| panic!("missing discriminator"),
+        );
+        let report = c.finish_exact(result);
+        assert!(report.parsed.is_err());
+        for (i, label) in [None, Some("First"), Some("Reserved"), None, None]
+            .into_iter()
+            .enumerate()
+        {
+            let node = &report.tree.nodes[i + 1];
+            assert_eq!(node.desc.key, raw.descriptor().key);
+            assert_eq!(node.desc.owner, raw.descriptor().owner);
+            assert_eq!(node.span.byte_range(), i..i + 1);
+            assert_eq!(node.value, SyntaxValue::UInt(1));
+            assert_eq!(node.value_info().map(|info| info.label), label);
+            assert_eq!(node.meaning.as_deref(), label);
+        }
+        assert_eq!(
+            report.tree.nodes[3].value_info().unwrap().status,
+            ValueStatus::Reserved
+        );
     }
 
     #[test]

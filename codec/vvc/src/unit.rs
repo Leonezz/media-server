@@ -29,6 +29,7 @@ use wire_codec::{
 )]
 #[wire_transient(
     fd_ff_byte,
+    domain = Fixed,
     doc = "Filler byte equal to 0xff.",
     syntax = "7.3.2.13",
     semantics = "7.4.3.13"
@@ -37,8 +38,8 @@ pub struct VvcNalUnit {
     /// Two-byte H.266 header.
     #[wire(skip)]
     header: VvcNaluHeader,
-    /// Original byte sequence including any emulation prevention bytes.
-    #[wire(rename = "ebsp_payload")]
+    /// Escaped bytes carrying the syntax selected by the NAL header, including emulation prevention bytes.
+    #[wire(rename = "ebsp_payload", domain = Structure)]
     payload: Bytes,
     #[wire(skip)]
     syntax: VvcSyntax,

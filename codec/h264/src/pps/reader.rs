@@ -333,7 +333,9 @@ impl WireInspectWith<Option<ChromaFormatIdc>> for Pps {
     ) -> Result<Self, Self::Error> {
         let rem = cursor.remaining();
         cursor.rbsp_bits(Self::F.rbsp, rem, |c| {
-            Self::read_optional_chroma(chroma_format_idc, c)
+            let pps = Self::read_optional_chroma(chroma_format_idc, c)?;
+            codec_h26x::read_optional_rbsp_trailing_bits(c)?;
+            Ok(pps)
         })
     }
 }

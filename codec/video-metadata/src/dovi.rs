@@ -9,6 +9,39 @@ use wire_codec::{
     inspect_rbsp,
 };
 
+const VDR_RPU_TYPE: u8 = 2;
+
+// The cited reference implementation defines a subset of these code spaces.
+// Preserve all other values as read without assigning them a status.
+wire_codec::value_table! {
+    RpuType, "dolby.rpu_type", media_standards::DOVI_RPU_HEADER_3_5, None,
+    [
+        (Exact(VDR_RPU_TYPE as u64), Assigned, "VDR", "A VDR processing header follows the type."),
+    ]
+}
+
+wire_codec::value_table! {
+    RpuFormat, "dolby.rpu_format", media_standards::DOVI_RPU_HEADER_3_5, None,
+    [
+        (Exact(18), Assigned, "VDR format 18", "Format used by the default profile 5 and 8 RPU headers, with explicit bit depths in sequence information."),
+    ]
+}
+
+wire_codec::value_table! {
+    VdrProfile, "dolby.vdr_rpu_profile", media_standards::DOVI_RPU_HEADER_3_5, None,
+    [
+        (Exact(0), Assigned, "VDR profile 0", "Used by Dolby Vision profile 5 with a full-range base layer."),
+        (Exact(1), Assigned, "VDR profile 1", "Shared by Dolby Vision profiles 4, 7 and 8. Sequence information distinguishes them."),
+    ]
+}
+
+wire_codec::value_table! {
+    VdrLevel, "dolby.vdr_rpu_level", media_standards::DOVI_RPU_HEADER_3_5, None,
+    [
+        (Exact(0), Assigned, "VDR level 0", "Processing level required by the Dolby Vision RPU header constraints."),
+    ]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(
     name = "dolby_vision_rpu",
@@ -18,54 +51,64 @@ use wire_codec::{
 )]
 #[wire_transient(
     rpu_nal_prefix,
+    domain = Fixed,
     hex,
     spec = media_standards::DOVI_AV1_3_5,
     doc = "HEVC RPU prefix byte (0x19), omitted inside the AV1 EMDF payload."
 )]
 #[wire_transient(
     emdf_version,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Version of the extensible metadata delivery format (EMDF) container."
+    doc = "Dolby Vision uses version 0 of the extensible metadata delivery format (EMDF)."
 )]
 #[wire_transient(
     key_id,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
     doc = "EMDF key identifier, 6 for the Dolby Vision envelope."
 )]
 #[wire_transient(
     emdf_payload_id,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Five-bit payload identifier. The escape value 31 introduces an extension."
+    doc = "The Dolby Vision payload identifier starts with the five-bit escape value 31."
 )]
 #[wire_transient(
     emdf_payload_id_ext,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
     doc = "Variable-length identifier extension, 225 for a Dolby Vision RPU."
 )]
 #[wire_transient(
     smploffste,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Signals the presence of a sample offset."
+    doc = "Zero omits the sample offset from the Dolby Vision envelope."
 )]
 #[wire_transient(
     duratione,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Signals the presence of a payload duration."
+    doc = "Zero omits the payload duration from the Dolby Vision envelope."
 )]
 #[wire_transient(
     groupide,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Signals the presence of a group identifier."
+    doc = "Zero omits the group identifier from the Dolby Vision envelope."
 )]
 #[wire_transient(
     codecdatae,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Signals the presence of codec-specific configuration data."
+    doc = "Zero omits codec-specific configuration data from the Dolby Vision envelope."
 )]
 #[wire_transient(
     discard_unknown_payload,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Indicates whether an unknown payload may be discarded."
+    doc = "One permits discarding an unrecognised payload in the Dolby Vision envelope."
 )]
 #[wire_scope(
     group,
@@ -74,41 +117,49 @@ use wire_codec::{
 )]
 #[wire_transient(
     value,
+    domain = Numeric,
     spec = media_standards::DOVI_EMDF_3_5,
     doc = "Data bits of this group, five for the identifier extension or eight for the payload size."
 )]
 #[wire_transient(
     read_more,
+    domain = Flag,
     spec = media_standards::DOVI_EMDF_3_5,
     doc = "One indicates another group in this integer."
 )]
 #[wire_transient(
     next_payload_id,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
     doc = "Zero terminates the EMDF payload list."
 )]
 #[wire_transient(
     protection_length_primary,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Length code for the primary EMDF protection field."
+    doc = "The Dolby Vision envelope uses code 1 for one primary protection byte."
 )]
 #[wire_transient(
     protection_length_secondary,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Length code for the secondary EMDF protection field."
+    doc = "The Dolby Vision envelope uses code 0 to omit secondary protection."
 )]
 #[wire_transient(
     protection_bits_primary,
+    domain = Fixed,
     spec = media_standards::DOVI_EMDF_3_5,
-    doc = "Primary protection byte following the payload list."
+    doc = "The primary protection byte is zero in the Dolby Vision envelope."
 )]
 #[wire_transient(
     emdf_padding_one_bit,
+    domain = Reserved,
     spec = media_standards::DOVI_AV1_3_5,
-    doc = "One bit padding the EMDF envelope to the next byte boundary."
+    doc = "One-valued padding bits aligning the EMDF envelope to a byte boundary."
 )]
 #[wire_transient(
     rpu_type,
+    values = RpuType,
     spec = media_standards::DOVI_RPU_HEADER_3_5,
     doc = "Six-bit RPU type. Type 2 carries the VDR header."
 )]
@@ -118,11 +169,11 @@ use wire_codec::{
     doc = "Remaining RPU bits after the type and any fixed fields, including the payload and trailer."
 )]
 pub struct Emdf {
-    #[wire(unit = "bytes",
+    #[wire(domain = Numeric, unit = "bytes",
     spec = media_standards::DOVI_EMDF_3_5,
     doc = "Length of the RPU data excluding the EMDF trailer.")]
     pub emdf_payload_size: u16,
-    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
+    #[wire(domain = Structure, spec = media_standards::DOVI_RPU_HEADER_3_5,
     doc = "RPU carried without the transport prefix or EMDF framing.")]
     pub rpu: RpuHeader,
 }
@@ -130,17 +181,17 @@ pub struct Emdf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5)]
 pub struct VdrHeader {
-    #[wire(hex,
+    #[wire(values = RpuFormat, hex,
     spec = media_standards::DOVI_RPU_HEADER_3_5,
-    doc = "Eleven-bit format code selecting the RPU syntax.")]
+    doc = "Eleven-bit RPU format code. Zero in its three high bits selects explicit bit-depth syntax when sequence information is present.")]
     pub rpu_format: u16,
-    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
+    #[wire(values = VdrProfile, spec = media_standards::DOVI_RPU_HEADER_3_5,
     doc = "VDR processing profile within the RPU, distinct from a container profile identifier.")]
     pub vdr_rpu_profile: u8,
-    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
+    #[wire(values = VdrLevel, spec = media_standards::DOVI_RPU_HEADER_3_5,
     doc = "VDR processing level within this RPU.")]
     pub vdr_rpu_level: u8,
-    #[wire(spec = media_standards::DOVI_RPU_HEADER_3_5,
+    #[wire(domain = Flag, spec = media_standards::DOVI_RPU_HEADER_3_5,
     doc = "Indicates whether video sequence information follows the fixed header.")]
     pub vdr_seq_info_present_flag: bool,
 }
@@ -171,7 +222,7 @@ fn fixed(
 fn rpu(c: &mut impl BitCursor, bits: u32) -> WireCodecResult<RpuHeader> {
     let f = Emdf::F;
     let kind = c.u8_bits(f.rpu_type, 6)?;
-    let (header, used) = if kind == 2 {
+    let (header, used) = if kind == VDR_RPU_TYPE {
         (
             RpuHeader::Vdr(VdrHeader {
                 rpu_format: c.u16_bits(VdrHeader::F.rpu_format, 11)?,

@@ -8,6 +8,7 @@ use crate::errors::{H264CodecError, H264CodecResult};
 #[wire(spec = media_standards::H264_V15, syntax = "7.3.2.1.1", semantics = "7.4.2.1.1")]
 pub struct SeqScalingMatrix {
     /// Per-slot flag indicating whether an explicit SPS scaling list follows (8 slots for non-4:4:4 or 12 slots for 4:4:4 chroma).
+    #[wire(domain = Flag)]
     pub(crate) seq_scaling_list_present_flag: [bool; 12], // u(1)
     // if seq_scaling_list_present_flag[i]
     #[wire(skip)]
@@ -21,6 +22,7 @@ pub struct SeqScalingMatrix {
 #[wire(name = "scaling_list")]
 pub struct ScalingListRaw<const C: usize> {
     /// Signed delta updating the previous scaling value modulo 256 (starting from 8). A result of 0 selects the default matrix at index 0 or repeats the last value thereafter.
+    #[wire(domain = Numeric)]
     pub(crate) delta_scale: [Option<i64>; C], // for write only
     #[wire(skip)]
     pub scale: [i64; C],

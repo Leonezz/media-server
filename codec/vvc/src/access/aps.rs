@@ -25,7 +25,8 @@ pub struct VvcAdaptationParameters {
     pub prefix: VvcApsPrefix,
     #[wire(skip)]
     pub data: VvcApsData,
-    /// Additional APS extension syntax is present.
+    /// Additional APS extension data may follow when set.
+    #[wire(domain = Flag)]
     pub aps_extension_flag: bool,
 }
 
@@ -85,18 +86,25 @@ impl VvcAdaptationParameters {
 #[wire_scope(bin, doc = "LMCS bin.")]
 pub struct VvcLmcsData {
     /// First mapped bin.
+    #[wire(domain = Numeric)]
     pub lmcs_min_bin_idx: u8,
     /// Difference from the last possible bin.
+    #[wire(domain = Numeric)]
     pub lmcs_delta_max_bin_idx: u8,
     /// Number of bits in a codeword magnitude minus one.
+    #[wire(domain = Numeric)]
     pub lmcs_delta_cw_prec_minus1: u8,
     /// Coded magnitudes for the active bins.
+    #[wire(domain = Numeric)]
     pub lmcs_delta_abs_cw: Vec<u16>,
-    /// Sign flags for nonzero bin deltas.
+    /// Set for a negative codeword delta and clear for a positive one.
+    #[wire(domain = Flag)]
     pub lmcs_delta_sign_cw_flag: Vec<Option<bool>>,
     /// Magnitude of the chroma residual scaling offset.
+    #[wire(domain = Numeric)]
     pub lmcs_delta_abs_crs: Option<u8>,
-    /// Sign of the nonzero chroma offset.
+    /// Set for a negative chroma offset and clear for a positive one.
+    #[wire(domain = Flag)]
     pub lmcs_delta_sign_crs_flag: Option<bool>,
 }
 
@@ -184,6 +192,18 @@ impl VvcLmcsData {
     }
 }
 
+// Each column of Table 8 has the same exponent offset for every BitDepth.
+// The APS alone does not establish the sample bit depth of a referencing SPS.
+wire_codec::value_table! {
+    AlfClipIndex, "vvc.alf_clip_idx", media_standards::H266_V4, "Table 8",
+    [
+        (Exact(0), Assigned, "2^BitDepth", "Clip at the full sample range."),
+        (Exact(1), Assigned, "2^(BitDepth - 3)", "Clip at one eighth of the full sample range."),
+        (Exact(2), Assigned, "2^(BitDepth - 5)", "Clip at one thirty-second of the full sample range."),
+        (Exact(3), Assigned, "2^(BitDepth - 7)", "Clip at one 128th of the full sample range."),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, WireSchema)]
 #[wire(name = "alf_data", spec = media_standards::H266_V4, syntax = "7.3.2.18", semantics = "7.4.3.18")]
 #[wire_scope(class, doc = "Luma filter class.")]
@@ -196,54 +216,75 @@ impl VvcLmcsData {
 #[wire_scope(clip, doc = "Clipping value in coding order.")]
 #[wire_transient(
     alf_luma_num_filters_signalled_minus1,
+    domain = Numeric,
     doc = "Number of luma filters minus one."
 )]
 #[wire_transient(
     alf_chroma_num_alt_filters_minus1,
+    domain = Numeric,
     doc = "Number of alternative chroma filters minus one."
 )]
 #[wire_transient(
     alf_cc_cb_filters_signalled_minus1,
+    domain = Numeric,
     doc = "Number of cross-component Cb filters minus one."
 )]
 #[wire_transient(
     alf_cc_cr_filters_signalled_minus1,
+    domain = Numeric,
     doc = "Number of cross-component Cr filters minus one."
 )]
 pub struct VvcAlfData {
     /// APS supplies luma filter coefficients.
+    #[wire(domain = Flag)]
     pub alf_luma_filter_signal_flag: bool,
     /// APS supplies chroma filter coefficients.
+    #[wire(domain = Flag)]
     pub alf_chroma_filter_signal_flag: Option<bool>,
     /// APS supplies cross-component Cb filter coefficients.
+    #[wire(domain = Flag)]
     pub alf_cc_cb_filter_signal_flag: Option<bool>,
     /// APS supplies cross-component Cr filter coefficients.
+    #[wire(domain = Flag)]
     pub alf_cc_cr_filter_signal_flag: Option<bool>,
-    /// Nonlinear clipping for luma filters.
+    /// Allow nonlinear luma filtering when set, require linear filtering when clear.
+    #[wire(domain = Flag)]
     pub alf_luma_clip_flag: Option<bool>,
     /// Index of the selected filter per luma class.
+    #[wire(domain = Numeric)]
     pub alf_luma_coeff_delta_idx: Vec<u8>,
     /// Luma coefficient magnitudes in filter and tap order.
+    #[wire(domain = Numeric)]
     pub alf_luma_coeff_abs: Vec<u8>,
-    /// Signs of nonzero luma coefficients.
+    /// Set for a negative luma coefficient and clear for a positive one.
+    #[wire(domain = Flag)]
     pub alf_luma_coeff_sign: Vec<Option<bool>>,
-    /// Two-bit luma clipping indices.
+    /// Select the luma clipping threshold for the active sample bit depth.
+    #[wire(values = AlfClipIndex)]
     pub alf_luma_clip_idx: Vec<u8>,
-    /// Nonlinear clipping for chroma filters.
+    /// Use nonlinear chroma filtering when set and linear filtering when clear.
+    #[wire(domain = Flag)]
     pub alf_chroma_clip_flag: Option<bool>,
     /// Chroma coefficient magnitudes in filter and tap order.
+    #[wire(domain = Numeric)]
     pub alf_chroma_coeff_abs: Vec<u8>,
-    /// Signs of nonzero chroma coefficients.
+    /// Set for a negative chroma coefficient and clear for a positive one.
+    #[wire(domain = Flag)]
     pub alf_chroma_coeff_sign: Vec<Option<bool>>,
-    /// Two-bit chroma clipping indices.
+    /// Select the chroma clipping threshold for the active sample bit depth.
+    #[wire(values = AlfClipIndex)]
     pub alf_chroma_clip_idx: Vec<u8>,
-    /// Mapped cross-component Cb coefficient magnitudes.
+    /// A mapped Cb magnitude of zero gives zero, otherwise the magnitude is 2^(value - 1).
+    #[wire(domain = Numeric)]
     pub alf_cc_cb_mapped_coeff_abs: Vec<u8>,
-    /// Signs of nonzero cross-component Cb coefficients.
+    /// Set for a negative cross-component Cb coefficient and clear for a positive one.
+    #[wire(domain = Flag)]
     pub alf_cc_cb_coeff_sign: Vec<Option<bool>>,
-    /// Mapped cross-component Cr coefficient magnitudes.
+    /// A mapped Cr magnitude of zero gives zero, otherwise the magnitude is 2^(value - 1).
+    #[wire(domain = Numeric)]
     pub alf_cc_cr_mapped_coeff_abs: Vec<u8>,
-    /// Signs of nonzero cross-component Cr coefficients.
+    /// Set for a negative cross-component Cr coefficient and clear for a positive one.
+    #[wire(domain = Flag)]
     pub alf_cc_cr_coeff_sign: Vec<Option<bool>>,
 }
 
@@ -430,15 +471,20 @@ impl VvcAlfData {
 pub struct VvcScalingList {
     #[wire(skip)]
     pub id: u8,
-    /// Copy a previous matrix.
+    /// Copy the reference scaling list when set, otherwise signal the prediction mode.
+    #[wire(domain = Flag)]
     pub scaling_list_copy_mode_flag: bool,
-    /// Predict coefficients from a previous matrix.
+    /// Predict from a reference scaling list when set, otherwise signal coefficients explicitly.
+    #[wire(domain = Flag)]
     pub scaling_list_pred_mode_flag: Option<bool>,
-    /// Difference between current and predictor indices.
+    /// Difference between current and reference indices, or zero for the flat predictor of 16.
+    #[wire(domain = Numeric)]
     pub scaling_list_pred_id_delta: Option<u8>,
     /// DC coefficient for large matrices.
+    #[wire(domain = Numeric)]
     pub scaling_list_dc_coef: Option<i32>,
     /// Coefficient deltas in transmission order.
+    #[wire(domain = Numeric)]
     pub scaling_list_delta_coef: Vec<i32>,
 }
 

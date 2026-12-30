@@ -9,15 +9,24 @@ use crate::{
     nalu_type::{H264_NALU_TYPE_U8_MASK, NALUType},
 };
 
+wire_codec::value_table! {
+    NalRefIdc, "h264.nal_ref_idc", media_standards::H264_V15, "7.4.1",
+    [
+        (Exact(0), Assigned, "Non-reference", "A coded slice or partition belongs to a non-reference picture. Also used for units such as SEI and AUD."),
+        (Range(1, 3), Assigned, "Reference", "A parameter set, a slice or partition of a reference picture, or its prefix NAL unit."),
+    ]
+}
+
 /// AVC NAL unit header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, WireSchema)]
 #[wire(name = "h264_nalu_header", spec = media_standards::H264_V15, syntax = "7.3.1", semantics = "7.4.1")]
 #[wire_scope(bits, doc = "Bit-packed fields of the one-byte NAL unit header.")]
 pub struct NaluHeader {
     /// Forbidden bit preceding the reference indicator.
-    #[wire(constraint = "7.4.1", note = "Must be zero.")]
+    #[wire(domain = Fixed, constraint = "7.4.1", note = "Must be zero.")]
     pub forbidden_zero_bit: bool,
     /// Indicates the relevance of this unit for reference picture reconstruction.
+    #[wire(values = NalRefIdc)]
     pub nal_ref_idc: u8,
     /// Selects the syntax of the raw byte sequence payload.
     #[wire(values = NALUType)]

@@ -287,6 +287,12 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
     let (dolby_code, dolby_width) = code(&emdf);
     assert_eq!((hdr_width, dolby_width), (16, 32));
     assert_ne!(hdr_code.key, dolby_code.key);
+    let hdr_table = hdr_code.semantics.values.unwrap();
+    let dolby_table = dolby_code.semantics.values.unwrap();
+    assert_eq!(hdr_table.lookup(1).unwrap().label, "DynamicMetadata");
+    assert_eq!(dolby_table.lookup(0x800).unwrap().label, "DolbyVisionEMDF");
+    assert!(hdr_table.lookup(0x800).is_none());
+    assert!(dolby_table.lookup(1).is_none());
     for (field, expected) in [
         (hdr_code, &media_standards::CTA_861_H),
         (dolby_code, &media_standards::DOVI_AV1_3_5),
@@ -297,6 +303,21 @@ fn emdf_and_escaped_nalu_share_the_header_but_keep_their_own_bit_domains() {
         assert!(refs.all(|spec| spec == expected));
     }
     for tree in [&emdf, &nal.tree] {
+        for (field, label) in [
+            ("rpu_type", "VDR"),
+            ("rpu_format", "VDR format 18"),
+            ("vdr_rpu_profile", "VDR profile 1"),
+            ("vdr_rpu_level", "VDR level 0"),
+        ] {
+            assert_eq!(
+                tree.find_by_path(field)
+                    .unwrap()
+                    .value_info()
+                    .unwrap()
+                    .label,
+                label
+            );
+        }
         let field = tree.find_by_path("vdr_rpu_profile").unwrap();
         assert_eq!(field.role(), wire_codec::FieldRole::Stored);
         let source = field.semantics().refs().next().unwrap().spec;
@@ -382,6 +403,15 @@ fn registered_captions_preserve_flags_and_invalid_constructs_without_consuming_t
         .unwrap();
     assert_eq!(kind.role(), wire_codec::FieldRole::Stored);
     assert_eq!(kind.span.start, BitPos::new(13, 6));
+    assert_eq!(kind.value_info().unwrap().label, "DtvccPacketStart");
+    assert_eq!(
+        tree.find_by_path("user_data_type_code")
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "cc_data"
+    );
     assert_eq!(kind.span.effective_bits, 2);
     assert_eq!(tree.node_at_bit(kind.span.start), BitHit::Node(kind.id));
     assert_eq!(
@@ -404,6 +434,110 @@ fn registered_captions_preserve_flags_and_invalid_constructs_without_consuming_t
             .unwrap()
             .status,
         NodeStatus::Invalid
+    );
+}
+
+#[test]
+fn t35_tables_separate_country_extension_and_us_registration_spaces() {
+    use wire_codec::{ValueKey, ValueStatus};
+
+    for (code, label) in [
+        (0, "Japan"),
+        (0x26, "China"),
+        (0x71, "Mauritania"),
+        (0xb5, "United States"),
+        (0xc4, "Zimbabwe"),
+    ] {
+        let tree = inspect(&[code]);
+        let node = tree.find_by_path("itu_t_t35_country_code").unwrap();
+        assert_eq!(node.value, SyntaxValue::UInt(code.into()));
+        let info = node.value_info().unwrap();
+        assert_eq!(
+            (info.key, info.label),
+            (ValueKey::Exact(code.into()), label)
+        );
+        assert_eq!(info.status, ValueStatus::Assigned);
+    }
+
+    let extension = "itu_t_t35_country_code_extension_byte";
+    let tree = inspect(&[0xff, 0xff]);
+    let escape = tree.find_by_path("itu_t_t35_country_code").unwrap();
+    assert_eq!(escape.value_info().unwrap().label, "Extension");
+    let extra = tree.find_by_path(extension).unwrap();
+    assert_eq!(extra.span.byte_range(), 1..2);
+    assert_eq!(extra.value_info().unwrap().status, ValueStatus::Reserved);
+    for table in [CountryCode::TABLE, CountryExtension::TABLE] {
+        assert_eq!(table.lookup(0xcf).unwrap().status, ValueStatus::Unassigned);
+        assert!(table.lookup(0xd0).is_none());
+        assert!(table.lookup(0xfe).is_none());
+    }
+    assert_eq!(
+        CountryExtension::TABLE.lookup(0).unwrap().status,
+        ValueStatus::Unassigned
+    );
+    for (raw, name) in [
+        (&[0xff][..], extension),
+        (&[0xb5, 0][..], "itu_t_t35_provider_code"),
+    ] {
+        let tree = inspect(raw);
+        let partial = tree.find_by_path(name).unwrap();
+        assert_eq!(partial.status, NodeStatus::Truncated);
+        assert!(partial.value_info().is_none());
+    }
+
+    let provider = "itu_t_t35_provider_code";
+    for (raw, expected) in [
+        (&[0xb5, 0, 0x31][..], "ATSC"),
+        (&EMDF[..], "Dolby"),
+        (HDR, "HDR10+ provider"),
+    ] {
+        let tree = inspect(raw);
+        let entry = tree.find_by_path(provider).unwrap().value_info().unwrap();
+        assert_eq!(entry.label, expected);
+    }
+    // A recognised provider alone does not identify the application.
+    let other = inspect(&[0xb5, 0, 0x3c, 0, 1, 0xff]);
+    assert_eq!(
+        other
+            .find_by_path(provider)
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "HDR10+ provider"
+    );
+    assert!(
+        other
+            .find_by_path("application_identifier")
+            .unwrap()
+            .value_info()
+            .is_none()
+    );
+    assert!(other.find_by_path("hdr10_plus").is_none());
+    let unknown = inspect(&[0xb5, 0xfe, 0x43]);
+    assert!(
+        unknown
+            .find_by_path(provider)
+            .unwrap()
+            .value_info()
+            .is_none()
+    );
+    let bars = inspect(&[0xb5, 0, 0x31, b'G', b'A', b'9', b'4', 6]);
+    assert_eq!(
+        bars.find_by_path("user_identifier")
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "GA94"
+    );
+    assert_eq!(
+        bars.find_by_path("user_data_type_code")
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "bar_data"
     );
 }
 
@@ -483,6 +617,31 @@ fn hdr_metadata_joins_the_three_runs_by_window_index() {
         assert_eq!(rows[1].column[1].peak_luminance, 3);
     }
     let tree = inspect(MULTI);
+    assert_eq!(
+        tree.find_by_path("application_identifier")
+            .unwrap()
+            .value_info()
+            .unwrap()
+            .label,
+        "HDR10+"
+    );
+    let version = tree.find_by_path("application_version").unwrap();
+    assert_eq!(version.value_info().unwrap().label, "Version 1");
+    let overlap = tree
+        .find_by_path("window[1].overlap_process_option")
+        .unwrap();
+    assert_eq!(overlap.value_info().unwrap().label, "Layering");
+    let mut future = HDR[..7].to_vec();
+    future[6] = 2;
+    let future = inspect(&future);
+    assert!(
+        future
+            .find_by_path("application_version")
+            .unwrap()
+            .value_info()
+            .is_none()
+    );
+    assert!(future.find_by_path("num_windows").is_none());
     for name in [
         "window[1].center_of_ellipse_y",
         "statistics[1].average_maxrgb",

@@ -95,6 +95,20 @@ pub trait TextCursor<'a>: Sized {
         self.remaining_str().is_empty()
     }
 
+    /// Read shared members once when their discriminator may arrive last.
+    /// On success, select the declaring fields from the parsed variant. Pairs
+    /// identify the original and selected handles of the same wire member.
+    /// Only this read's nodes are eligible, with their values (including
+    /// redaction), spans, and children intact. Plain cursors skip selection.
+    #[inline]
+    fn select_fields<T, E>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        _select: impl FnOnce(&T) -> &'static [(FieldSpec, FieldSpec)],
+    ) -> Result<T, E> {
+        read(self)
+    }
+
     /// Compute the 0-based byte offset of `sub` inside `root_str()` in `O(1)` via pointer bounds.
     #[inline]
     fn byte_offset_of(&self, sub: &str) -> Option<usize> {
@@ -880,6 +894,19 @@ impl<'a> InspectTextReader<'a> {
 impl<'a> TextCursor<'a> for InspectTextReader<'a> {
     const TRACING: bool = true;
 
+    fn select_fields<T, E>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, E>,
+        select: impl FnOnce(&T) -> &'static [(FieldSpec, FieldSpec)],
+    ) -> Result<T, E> {
+        let first = self.builder.next_node_id();
+        let parsed = read(self)?;
+        if first != self.builder.next_node_id() {
+            self.builder.select_fields_since(first, select(&parsed));
+        }
+        Ok(parsed)
+    }
+
     #[inline]
     fn root_str(&self) -> &'a str {
         self.root
@@ -1128,6 +1155,60 @@ mod tests {
     #[wire_transient(duration, local, doc = "Duration of this entry.")]
     #[wire_transient(other, local, doc = "Unrelated timing field.")]
     struct Timing {}
+
+    #[derive(WireSchema)]
+    #[wire(local, doc = "An alternative declaration for a timing entry.")]
+    #[wire_transient(duration, local, doc = "Duration under the selected variant.")]
+    struct SelectedTiming {}
+
+    #[test]
+    fn field_selection_is_local_to_the_successful_read_even_if_output_is_clipped() {
+        const FIELDS: &[(FieldSpec, FieldSpec)] =
+            &[(Timing::F.duration, SelectedTiming::F.duration)];
+        let input = "777";
+        let mut plain = PlainTextReader::new(input);
+        let first = plain.select_fields(
+            |c| c.take_bytes(1),
+            |_| panic!("the plain cursor must not run inspection logic"),
+        );
+        assert_eq!(first.unwrap(), "7");
+        assert_eq!(plain.remaining_str(), "77");
+
+        for (accepted, clipped) in [(false, false), (true, false), (true, true)] {
+            let mut cursor = InspectTextReader::new_root(Timing::SCHEMA.root, input);
+            let duration = Timing::F.duration;
+            cursor.record_str_indexed(duration, 0, &input[..1]);
+            let result = cursor.select_fields(
+                |c| {
+                    c.record_str_indexed(duration, 1, &input[1..2]);
+                    if clipped {
+                        c.builder.omit_output();
+                    }
+                    c.record_str_indexed(duration, 2, &input[2..]);
+                    accepted.then_some(()).ok_or("invalid discriminator")
+                },
+                |_| {
+                    assert!(accepted);
+                    FIELDS
+                },
+            );
+            assert_eq!(result.is_ok(), accepted);
+            let report = cursor.finish(result);
+            let tree = &report.tree;
+            assert_eq!(tree.output_budget_exhausted, clipped);
+            for (index, node) in tree.nodes[1..].iter().enumerate() {
+                let expected = if accepted && index > 0 {
+                    SelectedTiming::F.duration
+                } else {
+                    duration
+                };
+                assert_eq!(node.desc.key, expected.descriptor().key);
+                assert_eq!(node.span.byte_range(), index..index + 1);
+                assert_eq!(node.index, Some(index as u32));
+            }
+            assert_eq!(tree.nodes.len(), if clipped { 3 } else { 4 });
+        }
+    }
 
     #[test]
     fn decimal_conversion_runs_once_for_a_complete_token_even_when_clipped() {
