@@ -147,6 +147,26 @@ fn face_video_validates_counts_associated_instance_order_and_byte_identity() {
     other[1] += 1;
     other.push(0x80); // same parsed values, different extension bytes
     assert_eq!(err(&[f(), other]), 8);
+
+    // A reserved network transport still carries an unambiguous instance
+    // number. Ignoring the network must not mask a conflicting repetition.
+    let unused = || reserved_mode(7, None);
+    let extra = || reserved_mode(3, Some(7));
+    assert_eq!(err(&[unused(), f()]), 8);
+    assert_eq!(err(&[f(), unused()]), 8);
+    assert_eq!(err(&[f(), extra(), e()]), 9);
+    assert_eq!(err(&[f(), e(), extra()]), 9);
+    let ignored = next(
+        &mut VvcAccessUnitAssembler::default(),
+        &group(0, &[unused(), unused()]),
+    );
+    assert_eq!(
+        ignored
+            .face_video_updates()
+            .filter(|u| u.association == Ignored)
+            .count(),
+        2
+    );
     let ok = next(
         &mut VvcAccessUnitAssembler::default(),
         &group(0, &[f(), f(), e(), e(), g(), h()]),

@@ -181,11 +181,20 @@ impl Budget {
         // The chroma-key sentence says "first picture unit ... with
         // gfv_cnt equal to 0", without specifying an intervening other ID.
         // Compare only IDs common to consecutive such PUs in this layer.
-        let required = if queued.records.iter().any(|m| m.count == 0) {
-            std::mem::take(&mut history.chroma_keys)
-        } else {
-            BTreeSet::new()
-        };
+        // A reserved-mode base is known not to be a fusion picture, but
+        // an ignored-only PU cannot consume a check for another ID.
+        if !history.chroma_keys.is_empty() {
+            let mut advance = false;
+            for m in queued.records.iter().filter(|m| m.count == 0) {
+                if history.chroma_keys.contains(&m.key) && m.role != Some(Fusion) {
+                    return Err(m.error(id, "GFV chroma key is not followed by a fusion picture"));
+                }
+                advance |= m.role.is_some();
+            }
+            if advance {
+                history.chroma_keys.clear();
+            }
+        }
         for m in &queued.records {
             let source = Source {
                 id,
@@ -226,9 +235,7 @@ impl Budget {
                 if history.complete && !state.unavailable && state.base.is_none() && role != Base {
                     return Err(m.error(id, "first GFV in CLVS output order is not a base"));
                 }
-                if required.contains(&m.key) && role != Fusion {
-                    return Err(m.error(id, "GFV chroma key is not followed by a fusion picture"));
-                }
+
                 if role == Base {
                     state.base = Some(source);
                 }

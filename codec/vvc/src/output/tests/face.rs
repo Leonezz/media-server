@@ -231,6 +231,12 @@ fn face_video_chroma_key_checks_common_ids_of_successive_count_zero_pus() {
         2,
     );
     conflict(&ordered(&[key(7), drive(7)]), 1);
+    // The signalled base cannot be a fusion picture, even though its
+    // reserved network cannot supply a translator.
+    let blocked = || vec![223, 3, 0x11, 0xd9, 0x6d];
+    conflict(&ordered(&[key(7), blocked()]), 1);
+    // Ignored messages alone must not consume another ID's check.
+    conflict(&ordered(&[key(8), drive(8), blocked()]), 1);
     let out = events(&ordered(&[key(7), drive(7), base(9)]));
     assert!(out.iter().map(|e| e.gfv_id).eq([7, 9, 7]));
     let out = events(&ordered(&[

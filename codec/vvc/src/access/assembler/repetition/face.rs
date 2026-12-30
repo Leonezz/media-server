@@ -171,16 +171,15 @@ pub(super) struct Pending {
 }
 type Instance = (u32, u16);
 struct Face {
-    value: usize,
     rank: usize,
     base: bool,
 }
 
 #[derive(Default)]
 struct Pu {
-    // None identifies an ignored base with a valid ID. Its count was
-    // present, but it cannot supply a layout or a usable association.
-    faces: BTreeMap<Instance, Option<Face>>,
+    // The exact payload is comparable even when the network mode is
+    // reserved. Only a usable declaration can supply a layout or association.
+    faces: BTreeMap<Instance, (usize, Option<Face>)>,
     last_count: BTreeMap<u32, u16>,
     enhancements: BTreeMap<(u32, Instance), usize>,
     missing: BTreeSet<Instance>,
@@ -209,11 +208,33 @@ impl Pu {
             history.forget(layer, family);
             return Ok(());
         };
+        // §§8.36.1.2 and 8.36.2.2 require equal payloads for repeated
+        // instances. Check the original identity before discarding a base
+        // whose network transport is unknown. Reserved IDs do not bind.
+        if !e.signal.ignored() || e.signal.ignored_base() {
+            match e.signal {
+                Signal::Face { base, .. } => {
+                    let face = (!e.signal.ignored()).then_some(Face { rank: index, base });
+                    if self.faces.entry(instance).or_insert((value, face)).0 != value {
+                        return Err(VvcCodecError::picture(
+                            "GFV content differs for the same instance",
+                        ));
+                    }
+                }
+                Signal::Enhancement { id, .. } if self.faces.contains_key(&instance) => {
+                    if *self.enhancements.entry((id, instance)).or_insert(value) != value {
+                        return Err(VvcCodecError::picture(
+                            "GEFV content differs for the same association",
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
         if e.signal.ignored() {
             if e.signal.ignored_base() {
                 match e.signal {
                     Signal::Face { .. } => {
-                        self.faces.entry(instance).or_default();
                         history.invalidate(layer, Family::Face, id)?;
                     }
                     // §8.36.2.2 discards a GEFV with no corresponding GFV.
@@ -229,7 +250,7 @@ impl Pu {
             return Ok(());
         }
         match e.signal {
-            Signal::Face { base, .. } => {
+            Signal::Face { .. } => {
                 if self.missing.contains(&instance) {
                     return Err(VvcCodecError::picture("GFV follows its associated GEFV"));
                 }
@@ -238,16 +259,7 @@ impl Pu {
                         "GFV count lacks a predecessor in its PU",
                     ));
                 }
-                let first = self.faces.entry(instance).or_default().get_or_insert(Face {
-                    value,
-                    rank: index,
-                    base,
-                });
-                if first.value != value {
-                    return Err(VvcCodecError::picture(
-                        "GFV content differs for the same instance",
-                    ));
-                }
+
                 let last = self.last_count.entry(id).or_default();
                 *last = (*last).max(count);
                 e.base = history.bind(layer, Family::Face, id, e.source, layout, None)?;
@@ -259,7 +271,7 @@ impl Pu {
                 pupil_max,
                 ..
             } => {
-                let Some(Some(face)) = self.faces.get(&instance) else {
+                let Some((_, Some(face))) = self.faces.get(&instance) else {
                     if self.incomplete || self.faces.contains_key(&instance) {
                         if base {
                             history.invalidate(layer, Family::Enhancement, enhancement)?;
@@ -279,16 +291,7 @@ impl Pu {
                     return Err(VvcCodecError::picture("GEFV violates associated GFV order"));
                 }
                 self.last_associated = Some(face.rank);
-                if *self
-                    .enhancements
-                    .entry((enhancement, instance))
-                    .or_insert(value)
-                    != value
-                {
-                    return Err(VvcCodecError::picture(
-                        "GEFV content differs for the same association",
-                    ));
-                }
+
                 e.base = history.bind(
                     layer,
                     Family::Enhancement,
