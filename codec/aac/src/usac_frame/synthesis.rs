@@ -5,9 +5,7 @@ use super::{
     FrameEnd, Patching, PvcMode, SbrChannels, SbrPrefix, SecondChannel, UsacConfig, UsacFrame,
     extension::PreRoll,
 };
-use crate::mpeg4_configuration::usac_specific_config::{
-    Element, ExtensionType, FrameLength, StereoConfig,
-};
+use crate::mpeg4_configuration::usac_specific_config::{Element, ExtensionType, StereoConfig};
 use thiserror::Error;
 use yams_diagnostics::{Diagnostic, Reason, reason};
 
@@ -33,8 +31,6 @@ pub enum UnsupportedTool {
 /// decode failures, never a reason to disable an otherwise usable track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum SynthesisLimit {
-    #[error("USAC eSBR synthesis unavailable for {0:?}")]
-    Sbr(FrameLength),
     #[error("USAC stereo synthesis unavailable for {0:?}")]
     Mps(StereoConfig),
     #[error("USAC SBR with LFE is unsupported")]
@@ -52,7 +48,6 @@ pub enum SynthesisLimit {
 impl Diagnostic for SynthesisLimit {
     fn diagnostic(&self) -> Option<Reason> {
         Some(match *self {
-            Self::Sbr(frame) => reason!("aac.usac.sbr", index = u8::from(frame)),
             Self::Mps(mode) => reason!("aac.usac.mps", index = u8::from(mode)),
             Self::SbrLfe => reason!("aac.usac.sbr_lfe"),
             Self::TimeWarp => reason!("aac.usac.time_warp"),
@@ -78,9 +73,6 @@ impl UsacConfig {
     /// Configuration-only gate. The core domain and transitions can still
     /// change per access unit, even for an unchanged sample description.
     pub fn check_fd_synthesis(&self) -> Result<(), SynthesisLimit> {
-        if self.frame_length() == FrameLength::Sbr4To1 {
-            return Err(SynthesisLimit::Sbr(self.frame_length()));
-        }
         for element in self.elements() {
             let channel = match element {
                 Element::Single(ch) => ch,

@@ -16,13 +16,15 @@ mod cldfb;
 mod mps;
 mod prototype;
 
-/// Ordinary SBR carries six generated rows over a frame boundary. ELD
-/// needs only the two low-band predictor rows and uses different filters.
+/// SBR keeps two predictor rows and up to three envelope time slots of
+/// overlap. ELD has no such overlap and uses different filters.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Bank {
     Standard,
     /// USAC with a 768-sample core and the full SBR synthesis bank.
     Usac8To3,
+    /// USAC with a 1024-sample core and four QMF rows per time slot.
+    Usac4To1,
     LowDelay,
     Spatial,
 }
@@ -30,6 +32,7 @@ pub(super) enum Bank {
 impl Bank {
     pub(super) const fn analysis_bands(self) -> usize {
         match self {
+            Self::Usac4To1 => 16,
             Self::Usac8To3 => 24,
             Self::Standard | Self::LowDelay | Self::Spatial => 32,
         }
@@ -39,11 +42,22 @@ impl Bank {
         samples / self.analysis_bands()
     }
 
-    pub(super) const fn history(self) -> usize {
+    // ISO/IEC 23003-3:2020 §7.5.5.2. RATE scales the envelope
+    // boundaries and the three-slot overlap, but not the predictor order.
+    pub(super) const fn envelope_rate(self) -> usize {
         match self {
-            Self::Standard | Self::Usac8To3 => 8,
-            Self::LowDelay | Self::Spatial => 2,
+            Self::Usac4To1 => 4,
+            Self::Standard | Self::Usac8To3 => 2,
+            Self::LowDelay | Self::Spatial => 1,
         }
+    }
+
+    pub(super) const fn history(self) -> usize {
+        let overlap = match self {
+            Self::Standard | Self::Usac8To3 | Self::Usac4To1 => 3 * self.envelope_rate(),
+            Self::LowDelay | Self::Spatial => 0,
+        };
+        2 + overlap
     }
 }
 
@@ -60,10 +74,10 @@ impl Plan {
         let unit = PI / size as f64;
         let n = size / 2;
         let (analysis_phase, synthesis_phase, window) = match bank {
-            // ISO/IEC 23003-3:2020 §7.5.1.6, Figure 5. The 24-band bank
-            // samples the same prototype at fractional offsets. The phase
-            // shift is 3/8 of a sample instead of 1/2 for 32 bands.
-            Bank::Standard | Bank::Usac8To3 => (
+            // ISO/IEC 23003-3:2020 Figures 5 and 14. Sample the
+            // prototype every 64/N taps and shift by N/64 samples.
+            // Only the 24-band analysis bank needs interpolation.
+            Bank::Standard | Bank::Usac8To3 | Bank::Usac4To1 => (
                 -(n as f64 / 64.) * unit,
                 -255. * PI / 128.,
                 (0..n * 10)
@@ -108,8 +122,10 @@ impl Plan {
     }
 
     fn analysis(bank: Bank) -> &'static Self {
+        static USAC_16: OnceLock<Plan> = OnceLock::new();
         static USAC_24: OnceLock<Plan> = OnceLock::new();
         match bank {
+            Bank::Usac4To1 => USAC_16.get_or_init(|| Self::new(2 * bank.analysis_bands(), bank)),
             Bank::Usac8To3 => USAC_24.get_or_init(|| Self::new(2 * bank.analysis_bands(), bank)),
             Bank::Standard | Bank::LowDelay | Bank::Spatial => Self::bank(false, bank),
         }
@@ -125,8 +141,8 @@ impl Plan {
         let plan = match (bank, full_width) {
             (Bank::Spatial, false) => &MPS_SMALL,
             (Bank::Spatial, true) => &MPS_LARGE,
-            (Bank::Standard | Bank::Usac8To3, false) => &SMALL,
-            (Bank::Standard | Bank::Usac8To3, true) => &LARGE,
+            (Bank::Standard | Bank::Usac8To3 | Bank::Usac4To1, false) => &SMALL,
+            (Bank::Standard | Bank::Usac8To3 | Bank::Usac4To1, true) => &LARGE,
             (Bank::LowDelay, false) => &LD_SMALL,
             (Bank::LowDelay, true) => &LD_LARGE,
         };
@@ -238,30 +254,48 @@ impl Synthesis {
 mod tests {
     use super::*;
 
-    #[test]
-    fn usac_24_band_impulses_follow_the_fractional_window_and_phase() {
-        // Figure 5 with one nonzero input. Walk every window tap and
-        // compare each complex bin against the direct modulation matrix.
-        let bank = Bank::Usac8To3;
-        for position in 0..24 {
-            let mut core = [0.; 2 * 240];
+    // Walk every window tap of a stereo impulse and compare all complex
+    // bins against the direct modulation matrix from the standard.
+    fn check_analysis_impulses(
+        bank: Bank,
+        bands: usize,
+        shift: f64,
+        scale: f64,
+        window: impl Fn(usize) -> f64,
+    ) {
+        for position in 0..bands {
+            let mut core = vec![0.; 2 * 10 * bands];
             core[2 * position + 1] = 1. / 32768.;
             let rows = Analysis::default().split(&core, 2, 1, bank);
             assert_eq!(rows.len(), bank.history() + 10);
             for (slot, row) in rows[bank.history()..].iter().enumerate() {
-                let tap = slot * 24 + (23 - position);
-                let i = tap * 8 / 3;
-                let rem = (tap * 8 % 3) as f64;
-                let window = ((3. - rem) * prototype(i) + rem * prototype(i + 1)) / 3.;
-                let n = (tap % 48) as f64;
-                for (k, &bin) in row[..24].iter().enumerate() {
-                    let angle = PI * (k as f64 + 0.5) * (2. * n - 0.375) / 48.;
-                    let direct = C::from_polar(8. / 3., angle) * window;
+                let tap = slot * bands + (bands - 1 - position);
+                let n = (tap % (2 * bands)) as f64;
+                for (k, &bin) in row[..bands].iter().enumerate() {
+                    let angle = PI * (k as f64 + 0.5) * (2. * n - shift) / (2 * bands) as f64;
+                    let direct = C::from_polar(scale, angle) * window(tap);
                     assert!((bin - direct).norm() < 1e-12, "{tap} {k}");
                 }
-                assert_eq!(row[24..], SILENCE[24..]);
+                assert_eq!(row[bands..], SILENCE[bands..]);
             }
         }
+    }
+
+    #[test]
+    fn usac_24_band_impulses_follow_the_fractional_window_and_phase() {
+        // Figure 5.
+        check_analysis_impulses(Bank::Usac8To3, 24, 0.375, 8. / 3., |tap| {
+            let i = tap * 8 / 3;
+            let rem = (tap * 8 % 3) as f64;
+            ((3. - rem) * prototype(i) + rem * prototype(i + 1)) / 3.
+        });
+    }
+
+    #[test]
+    fn quad_rate_impulses_use_every_fourth_tap_and_a_quarter_sample_shift() {
+        // Figure 14.
+        assert_eq!(Bank::Usac4To1.history(), 14);
+        check_analysis_impulses(Bank::Usac4To1, 16, 0.25, 4., |tap| prototype(4 * tap));
     }
 
     #[test]

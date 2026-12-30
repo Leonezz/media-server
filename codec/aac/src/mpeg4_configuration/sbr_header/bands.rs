@@ -12,6 +12,10 @@ const MAX_NOISE_BANDS: usize = 5;
 /// Each table contains both outer boundaries, in increasing QMF band order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SbrFrequencies {
+    // Keep the mode and output clock that generated these boundaries.
+    // Both govern patch construction even when the borders coincide.
+    mode: BandMode,
+    output_rate: u32,
     master: Vec<u8>,
     crossover: usize,
     low: Vec<u8>,
@@ -53,7 +57,7 @@ impl SbrHeader {
         self.validate().ok()?;
         let rate = core_rate.checked_mul(2)?;
         let frequencies = BandMode::Aac.derive(rate, self.band_parameters()).ok()?;
-        frequencies.synthesis_bands(rate, self.extra2)
+        frequencies.synthesis_bands(self.extra2)
     }
 
     pub(crate) fn band_parameters(&self) -> BandParameters {
@@ -69,12 +73,13 @@ impl SbrHeader {
 impl SbrFrequencies {
     /// Build conventional patches and limiter bands on the same grid
     /// that delimited the envelope and noise data.
-    pub(crate) fn synthesis_bands(
-        self,
-        rate: u32,
-        extra2: Option<BsHeaderExtra2>,
-    ) -> Option<SbrBands> {
-        let patches = patches(self.master(), self.grid(true)[0], rate)?;
+    pub(crate) fn synthesis_bands(self, extra2: Option<BsHeaderExtra2>) -> Option<SbrBands> {
+        let patches = patches(
+            self.master(),
+            self.grid(true)[0],
+            self.output_rate,
+            self.mode,
+        )?;
         let limiter = limiter(
             self.grid(false),
             &patches,
@@ -159,6 +164,16 @@ fn base_frequency(rate: u32) -> u32 {
 }
 
 impl BandMode {
+    // Conventional transposition budget. In 4:1 mode, six patches
+    // are needed even for a 48 kHz default-scale grid from 9 to 42
+    // (FDK AAC 2.0.3 resetLppTransposer). Keep the regular AAC limit.
+    fn max_patches(self) -> usize {
+        match self {
+            Self::Usac4To1 => 6,
+            Self::Aac | Self::Usac => 5,
+        }
+    }
+
     // §7.5.1.6 changes the analysis filterbank for 8:3, but not the
     // MPEG-4 SBR crossover constraint. Only §7.5.5.2 lowers k_x to 16.
     fn max_crossover(self) -> u8 {
@@ -287,6 +302,8 @@ impl BandMode {
             noise.push(low[i]);
         }
         Ok(SbrFrequencies {
+            mode: self,
+            output_rate,
             master,
             crossover,
             low,
@@ -355,7 +372,12 @@ fn logarithmic(k0: u8, k2: u8, per_octave: u8, alter: bool) -> Option<Vec<u8>> {
     Some(widths)
 }
 
-fn patches(master: &[u8], kx: u8, rate: u32) -> Option<Vec<std::ops::Range<usize>>> {
+fn patches(
+    master: &[u8],
+    kx: u8,
+    rate: u32,
+    mode: BandMode,
+) -> Option<Vec<std::ops::Range<usize>>> {
     let k0 = master[0];
     let end = *master.last()?;
     let goal = ((2_048_000 + rate / 2) / rate).min(u32::from(end)) as u8;
@@ -373,7 +395,8 @@ fn patches(master: &[u8], kx: u8, rate: u32) -> Option<Vec<std::ops::Range<usize
         if len > 0 {
             let high = (k0 - odd) as usize;
             output.push(high.checked_sub(len as usize)?..high);
-            if output.len() > 6 {
+            // A final run shorter than three subbands is dropped below.
+            if output.len() > mode.max_patches() + 1 {
                 return None;
             }
             dest = border;
@@ -391,7 +414,7 @@ fn patches(master: &[u8], kx: u8, rate: u32) -> Option<Vec<std::ops::Range<usize
     if output.len() > 1 && output.last()?.len() < 3 {
         output.pop();
     }
-    (output.len() <= 5).then_some(output)
+    (output.len() <= mode.max_patches()).then_some(output)
 }
 
 fn limiter(low: &[u8], patches: &[std::ops::Range<usize>], density: u8) -> Vec<u8> {
@@ -454,6 +477,21 @@ mod tests {
             BandMode::Aac.range(40_000, &params(0, 0)),
             Err(BandError::Range)
         );
+    }
+
+    #[test]
+    fn six_conventional_patches_fit_only_the_quad_rate_budget() {
+        let quad = BandMode::Usac4To1;
+        let grid = quad.derive(48_000, params(5, 9)).unwrap();
+        assert!(patches(grid.master(), 9, 48_000, BandMode::Aac).is_none());
+        assert!(patches(grid.master(), 9, 48_000, BandMode::Usac).is_none());
+        let bands = grid.synthesis_bands(None).unwrap();
+        assert_eq!(bands.range(), 9..42);
+        assert_eq!(bands.patches(), &[1..8, 2..8, 4..9, 1..8, 4..8, 4..8]);
+        // Syntax remains inspectable even if the renderer would need seven.
+        let wider = quad.derive(48_000, params(7, 13)).unwrap();
+        assert_eq!(wider.grid(true).last(), Some(&64));
+        assert!(wider.synthesis_bands(None).is_none());
     }
 
     #[test]

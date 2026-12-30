@@ -2965,29 +2965,57 @@ fn usac_index_checks_pvc_reuse_only_across_contiguous_sbr_frames() {
 }
 
 #[test]
-fn usac_eight_to_three_uses_the_output_clock_for_playback_and_indexing() {
+fn usac_sbr_ratios_use_the_output_clock_for_playback_and_indexing() {
     let asc = &[0xf9, 0x46, 0x23, 0x41, 0, 0x0b, 0x20];
     let first = &[
         0x94, 0x80, 0x10, 0x49, 0xe3, 0x6d, 0x04, 0, 0x03, 0x23, 0xa0, 0x0b, 0xb2, 0x90, 0x02,
     ];
     let next = &[0x14, 0x80, 0x17, 0xd1, 0x70, 0x1c, 0, 0, 0, 0, 0, 0];
-    let bytes = audio_file(aac_entry(1, asc), &[(first, 2048), (next, 2048)], |_| {});
-    let s = analyzer_inputs::Inputs::from_bytes("usac.m4a", bytes, None).unwrap();
-    let caps = s.track_capabilities(TrackId(0)).unwrap();
-    assert!(caps.preview_compatible && caps.syntax_inspectable);
-    let ids = s.track_frames(TrackId(0));
-    let container = s.queries().container().unwrap();
-    assert_eq!(s.mp4_record(ids[2]).unwrap().clock().unwrap().dts, 2048);
-    // Round each absolute edge once. The second interval ends at
-    // 85,333 microseconds, one tick before twice the first endpoint.
-    for (id, ticks) in [(ids[1], 42_667), (ids[2], 42_666)] {
-        assert!(analyzer_inputs::record_preview_compatible(
-            &s,
-            s.frame(id).unwrap()
-        ));
-        assert_eq!(container.audible_samples(id, 48_000), Some(0..2048));
-        assert_eq!(s.mp4_record(id).unwrap().duration_us(), Some(42_667));
-        assert_eq!(container.audible_samples(id, 1_000_000), Some(0..ticks));
+    let quad = &[0xf9, 0x46, 0x23, 0x81, 0, 0x0b, 0x20];
+    let quad_first = &[
+        0x80, 0, 0x04, 0x10, 0, 0x28, 0x8e, 0x80, 0x2e, 0xca, 0x40, 0x08,
+    ];
+    let quad_next = &[0, 0, 0, 0x18, 0, 0, 0, 0, 0, 0];
+    // Round each absolute edge once at 48 kHz. The second interval can
+    // be a microsecond shorter (8:3) or longer (4:1) than the first.
+    // The standalone duration estimate instead rounds up each packet.
+    for (config, start, reuse, samples, duration_us, intervals) in [
+        (asc, &first[..], &next[..], 2048, 42_667, [42_667, 42_666]),
+        (
+            quad,
+            &quad_first[..],
+            &quad_next[..],
+            4096,
+            85_334,
+            [85_333, 85_334],
+        ),
+    ] {
+        let bytes = audio_file(
+            aac_entry(1, config),
+            &[(start, samples), (reuse, samples)],
+            |_| {},
+        );
+        let s = analyzer_inputs::Inputs::from_bytes("usac.m4a", bytes, None).unwrap();
+        let caps = s.track_capabilities(TrackId(0)).unwrap();
+        assert!(caps.preview_compatible && caps.syntax_inspectable);
+        let ids = s.track_frames(TrackId(0));
+        let container = s.queries().container().unwrap();
+        assert_eq!(
+            s.mp4_record(ids[2]).unwrap().clock().unwrap().dts,
+            u64::from(samples)
+        );
+        for (id, ticks) in [ids[1], ids[2]].into_iter().zip(intervals) {
+            assert!(analyzer_inputs::record_preview_compatible(
+                &s,
+                s.frame(id).unwrap()
+            ));
+            assert_eq!(
+                container.audible_samples(id, 48_000),
+                Some(0..samples as usize)
+            );
+            assert_eq!(s.mp4_record(id).unwrap().duration_us(), Some(duration_us));
+            assert_eq!(container.audible_samples(id, 1_000_000), Some(0..ticks));
+        }
     }
 }
 

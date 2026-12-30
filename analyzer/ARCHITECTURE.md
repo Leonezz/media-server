@@ -1417,7 +1417,13 @@ Only short windows within a frame unconditionally reuse the preceding
 window for the imaginary downmix. Unsupported tools fail the whole AU.
 Conventional eSBR uses a 1024-sample core with 32 analysis bands at 2:1
 or a 768-sample core with 24 analysis bands at 8:3. Both produce 32 QMF
-slots and 2048 samples per output channel. The probe uses the renderer's
+slots and 2048 samples per output channel. At 4:1 a 1024-sample core feeds
+16 analysis bands for 64 QMF slots and 4096 output samples. Each grid unit
+covers four slots and the analysis history retains twelve overlap rows
+plus two predictor rows. The frequency tables retain their mode and output
+rate for patch construction. Quad-rate synthesis allows up to six patches.
+Larger grids remain inspectable even if synthesis fails at the SBR element.
+The probe uses the renderer's
 nominal slot count to place envelope edges on the output clock, including
 when the final envelope extends into the next block.
 The USAC reader owns the header selection, frequency tables, grid and
@@ -1426,7 +1432,7 @@ predictor, patch construction, high-band adjustment and QMF banks. Coupled
 channels share timing and inverse filtering while retaining separate
 predictors. Embedded pre-roll primes the entire signal path. Publish the
 new history only after all elements have rendered successfully.
-Reject 4:1, LFE with SBR and MPEG Surround at binding. Check
+Reject LFE with SBR and MPEG Surround at binding. Check
 harmonic transposition and PVC mode on the actual frame, including any
 required pre-roll children. For conventional patches, the effective SBR
 info controls pre-processing even when the frequency header is inherited.

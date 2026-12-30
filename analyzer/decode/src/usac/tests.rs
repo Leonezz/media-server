@@ -440,6 +440,22 @@ fn eight_to_three_maps_eight_envelopes_to_the_output_clock() {
         0x08, 0x32, 0x3a, 0x01, 0x46, 0x47, 0x40, 0x30, 0xc8, 0xe8, 0x07, 0x19, 0x1d, 0, 0xc3,
         0x23, 0xa0, 0x14, 0x64, 0x74, 0x03, 0xae, 0xc5, 0xd9, 0x48, 0x01,
     ];
+    assert_eight_envelopes(asc, au, 768, 256, 4875.);
+}
+
+#[test]
+fn four_to_one_maps_eight_envelopes_to_the_output_clock() {
+    // Zero-band FD with inter-TES. Six high-band patches start at QMF 9.
+    let asc = &[0xf9, 0x46, 0x23, 0x81, 0, 0x4b, 0x20];
+    let au = &[
+        0x80, 0, 0, 0x13, 0, 0, 0x0c, 0x8e, 0x80, 0x06, 0x47, 0x40, 0x20, 0xc8, 0xe8, 0x05, 0x19,
+        0x1d, 0, 0xc3, 0x23, 0xa0, 0x1c, 0x64, 0x74, 0x03, 0x0c, 0x8e, 0x80, 0x51, 0x91, 0xd0,
+        0x0e, 0xbb, 0x17, 0x65, 0x20, 0x04,
+    ];
+    assert_eight_envelopes(asc, au, 1024, 512, 3375.);
+}
+
+fn assert_eight_envelopes(asc: &[u8], au: &[u8], core: usize, span: usize, crossover: f32) {
     let s = file(&[(asc, &[au, au])]);
     let mut cursor = crate::playback().audio();
     let cold = cursor.decode_audio(&s, FrameId(2)).unwrap();
@@ -447,15 +463,18 @@ fn eight_to_three_maps_eight_envelopes_to_the_output_clock() {
     let second = cursor.decode_audio(&s, FrameId(2)).unwrap();
     assert_eq!(second.samples, cold.samples);
     assert_ne!(second.samples, first.samples);
-    assert_eq!((second.sample_rate, second.samples.len()), (48_000, 2048));
+    assert_eq!(
+        (second.sample_rate, second.samples.len()),
+        (48_000, 8 * span)
+    );
     let probe = second.probe.unwrap();
-    assert_eq!(probe.regions[0].series[0].values.len(), 768);
+    assert_eq!(probe.regions[0].series[0].values.len(), core);
     let grid = probe
         .regions
         .iter()
         .find(|r| r.label.starts_with("SBR · "))
         .unwrap();
-    assert_eq!(grid.series[0].values[0], 4875.);
+    assert_eq!(grid.series[0].values[0], crossover);
     let envelopes = probe
         .regions
         .iter()
@@ -463,7 +482,7 @@ fn eight_to_three_maps_eight_envelopes_to_the_output_clock() {
         .collect::<Vec<_>>();
     assert_eq!(envelopes.len(), 8);
     for (i, e) in envelopes.into_iter().enumerate() {
-        assert_eq!(e.samples, i * 256..(i + 1) * 256);
+        assert_eq!(e.samples, i * span..(i + 1) * span);
         assert_eq!(e.sources, grid.sources);
     }
 }
@@ -478,9 +497,43 @@ fn eight_to_three_clips_the_variable_grid_at_the_actual_output_edge() {
     let next = &[
         0x94, 0x80, 0x10, 0x49, 0xe3, 0x6c, 0x06, 0xc0, 0, 0x64, 0x74, 0x01, 0x76, 0x52, 0, 0x40,
     ];
+    assert_variable_grid(
+        asc,
+        first,
+        next,
+        4875.,
+        [("0..38", 0..2048), ("6..32", 384..2048)],
+    );
+}
+
+#[test]
+fn four_to_one_retains_the_transmitted_tail_beyond_the_pcm_boundary() {
+    let asc = &[0xf9, 0x46, 0x23, 0x81, 0, 0x0b, 0x20];
+    let first = &[
+        0x80, 0, 0, 0x37, 0, 0x01, 0x91, 0xd0, 0x05, 0xd9, 0x48, 0x01,
+    ];
+    let next = &[
+        0x80, 0, 0, 0x1b, 0, 0x01, 0x91, 0xd0, 0x05, 0xd9, 0x48, 0x01,
+    ];
+    assert_variable_grid(
+        asc,
+        first,
+        next,
+        3375.,
+        [("0..76", 0..4096), ("12..64", 768..4096)],
+    );
+}
+
+fn assert_variable_grid(
+    asc: &[u8],
+    first: &[u8],
+    next: &[u8],
+    crossover: f32,
+    intervals: [(&str, std::ops::Range<usize>); 2],
+) {
     let s = file(&[(asc, &[first, next])]);
     let mut cursor = crate::playback().audio();
-    for (id, expected) in [(1, 0..2048), (2, 384..2048)] {
+    for (id, (slots, expected)) in [1, 2].into_iter().zip(intervals) {
         let frame = cursor.decode_audio(&s, FrameId(id)).unwrap();
         let probe = frame.probe.unwrap();
         let grid = probe
@@ -488,14 +541,20 @@ fn eight_to_three_clips_the_variable_grid_at_the_actual_output_edge() {
             .iter()
             .find(|r| r.label.starts_with("SBR · "))
             .unwrap();
-        assert_eq!(grid.samples, 0..2048);
-        assert_eq!(grid.series[0].values[0], 4875.);
+        assert_eq!(grid.samples, 0..expected.end);
+        assert_eq!(grid.series[0].values[0], crossover);
         let envelope = probe
             .regions
             .iter()
             .find(|r| r.series.iter().any(|s| s.label == "Envelope energy"))
             .unwrap();
         assert_eq!(envelope.samples, expected);
+        assert!(
+            envelope
+                .fields
+                .iter()
+                .any(|(key, value)| *key == "QMF slots" && value == slots)
+        );
     }
 }
 
@@ -664,6 +723,35 @@ fn replay_recovers_the_delayed_core_from_the_last_embedded_unit() {
     assert_eq!(current.frame_id, id);
     assert_eq!(current.bits, base + 353..base + 426);
     assert_eq!(probe.regions[0].sources[0].bits, base + 307..base + 353);
+}
+
+#[test]
+fn a_seventh_quad_rate_patch_fails_only_during_rendering() {
+    use yams_diagnostics::Diagnostic;
+
+    let asc = &[0xf9, 0x46, 0x23, 0x81, 0, 0x0f, 0xa0];
+    let au = &[0x80, 0, 0x04, 0x10, 0, 0x02, 0xd0, 0, 0, 0x58, 0];
+    let s = file(&[(asc, &[au])]);
+    let id = FrameId(1);
+    assert!(!s.frame(id).unwrap().is_corrupted, "{:?}", s.diagnostics);
+    let view = crate::audio::expanded_unit(&s, id);
+    assert!(view.tree.diagnostics.is_empty());
+    assert!(view.tree.find_by_path("sbr_sinusoidal_coding[0]").is_some());
+    assert!(view.tree.find_by_path("coded_data").is_none());
+
+    let mut decoder = UsacDecoder::default();
+    let error = decoder.decode_audio(&s, id).unwrap_err();
+    let DecodeError::DecoderFailed(failure) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(failure.frame_id(), id);
+    assert_eq!(failure.stage(), "usac.decode");
+    assert_eq!(failure.diagnostic().unwrap().code(), "aac.usac.sbr_patches");
+    assert!(matches!(
+        find_source::<codec_aac::decode::usac::DecodeError>(&failure),
+        Some(codec_aac::decode::usac::DecodeError::SbrPatches { bit: 21 })
+    ));
+    assert!(decoder.active.is_none());
 }
 
 #[test]
